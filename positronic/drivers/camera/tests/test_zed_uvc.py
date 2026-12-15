@@ -2,6 +2,8 @@
 
 import enum
 import errno
+import logging
+import os
 import shutil
 import time
 import types
@@ -20,6 +22,7 @@ from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
     BT601_LIMITED,
     DEFAULT_RECTIFICATION,
+    CameraMatrix,
     Rectification,
     Resolution,
     YuvToRgb,
@@ -32,6 +35,8 @@ from positronic.tests.testing_coutils import RecordingEmitter
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 ZED_2I_SERIAL = 20000001
+ZED_MINI_HID, ZED_MINI_VIDEO = 'f681', 'f682'
+ZED_2I_HID, ZED_2I_VIDEO = 'f881', 'f880'
 WIDTH, HEIGHT = 1280, 720
 
 
@@ -49,7 +54,9 @@ class FakeSysfs:
         hub.mkdir()
         return hub
 
-    def device(self, hub: Path, port: int, vendor: str = '2b03', serial: str | None = None) -> Path:
+    def device(
+        self, hub: Path, port: int, vendor: str = '2b03', serial: str | None = None, product: str | None = None
+    ) -> Path:
         """A device on port ``port`` of ``hub``, with its port directory and its links."""
         root = hub.name.startswith('usb')
         name = f'{hub.name[3:]}-{port}' if root else f'{hub.name}.{port}'
@@ -61,6 +68,8 @@ class FakeSysfs:
         (device / 'idVendor').write_text(f'{vendor}\n')
         if serial is not None:
             (device / 'serial').write_text(f'{serial}\n')
+        if product is not None:
+            (device / 'idProduct').write_text(f'{product}\n')
         (device / 'port').symlink_to(port_dir)
         (port_dir / 'device').symlink_to(device)
         (self.bus / name).symlink_to(device)
@@ -88,6 +97,33 @@ def sysfs(tmp_path, monkeypatch) -> FakeSysfs:
     return fake
 
 
+class FlashSerials:
+    """The serial that the ZED at each capture node in ``serials`` stores in its flash memory, and the nodes that the
+    reads open. The open of another node fails with EACCES."""
+
+    def __init__(self, monkeypatch, serials: dict[str, int]):
+        self.units = {Path(node): FakeExtensionUnit(serial=serial) for node, serial in serials.items()}
+        self.opened: list[Path] = []
+        self.open_units: dict[int, FakeExtensionUnit] = {}
+        node_os = types.SimpleNamespace(
+            open=self._open, close=self.open_units.pop, O_RDWR=os.O_RDWR, O_NONBLOCK=os.O_NONBLOCK
+        )
+        monkeypatch.setattr(zed_uvc, 'os', node_os)
+        monkeypatch.setattr(
+            zed_isp, 'fcntl', types.SimpleNamespace(ioctl=lambda fd, *args: self.open_units[fd].ioctl(fd, *args))
+        )
+        monkeypatch.setattr(zed_isp.ZedRegisters, '_FLASH_ANSWER_SEC', 0.0)
+
+    def _open(self, path: Path, flags: int) -> int:
+        node = Path(path)
+        self.opened.append(node)
+        if node not in self.units:
+            raise PermissionError(errno.EACCES, 'Permission denied', str(node))
+        fd = 100 + len(self.opened)
+        self.open_units[fd] = self.units[node]
+        return fd
+
+
 def test_a_zed_2i_behind_a_usb_3_hub_has_the_capture_node_of_the_video_half_beside_its_hid_half(sysfs):
     # A ZED 2i whose HID half is behind a hub inside the camera, on the high-speed half of an outer hub.
     high_speed, super_speed = sysfs.root_hub(3), sysfs.root_hub(4)
@@ -102,33 +138,155 @@ def test_a_zed_2i_behind_a_usb_3_hub_has_the_capture_node_of_the_video_half_besi
     assert zed_uvc.video_node(20000002) == Path('/dev/video0')
 
 
-def _two_zed_2i_and_a_zed_mini(sysfs: FakeSysfs) -> None:
-    """Two ZED 2i and a ZED Mini on the ports of a host. Each video half carries the serial OV0001."""
-    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+def _two_zed_2i(sysfs: FakeSysfs, high_speed: Path, super_speed: Path) -> None:
+    """Two ZED 2i on the ports of a host, with capture nodes 0 and 2. Each video half carries the serial OV0001."""
     for hs_port, ss_port, serial, first_node in ((2, 3, '20000003', 0), (6, 4, '20000004', 2)):
         camera_hub = sysfs.device(high_speed, hs_port)
-        sysfs.device(camera_hub, 2, serial=serial)
-        video = sysfs.device(super_speed, ss_port, serial='OV0001')
+        sysfs.device(camera_hub, 2, serial=serial, product=ZED_2I_HID)
+        video = sysfs.device(super_speed, ss_port, serial='OV0001', product=ZED_2I_VIDEO)
         sysfs.pair(camera_hub, video)
         sysfs.video(video, first_node)
-    mini_hid = sysfs.device(high_speed, 5, serial='10000002')
-    mini_video = sysfs.device(super_speed, 2)
+
+
+def _two_zed_2i_and_a_zed_mini(sysfs: FakeSysfs) -> None:
+    """Two ZED 2i and a ZED Mini on the ports of a host."""
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    _two_zed_2i(sysfs, high_speed, super_speed)
+    mini_hid = sysfs.device(high_speed, 5, serial='10000002', product=ZED_MINI_HID)
+    mini_video = sysfs.device(super_speed, 2, product=ZED_MINI_VIDEO)
     sysfs.pair(mini_hid, mini_video)
     sysfs.video(mini_video, 4)
 
 
-def test_each_of_two_zed_2i_and_a_zed_mini_has_its_own_capture_node(sysfs):
+def test_each_of_two_zed_2i_and_a_zed_mini_has_its_own_capture_node_and_opens_no_node_to_find_it(sysfs, monkeypatch):
     _two_zed_2i_and_a_zed_mini(sysfs)
+    flash = FlashSerials(monkeypatch, {})
 
     assert zed_uvc.video_node(20000003) == Path('/dev/video0')
     assert zed_uvc.video_node(20000004) == Path('/dev/video2')
     assert zed_uvc.video_node(10000002) == Path('/dev/video4')
+    assert flash.opened == []
+
+
+def test_a_zed_mini_whose_usb_halves_are_on_two_host_controllers_has_the_node_that_stores_its_serial(
+    sysfs, monkeypatch, caplog
+):
+    # A USB-C port whose USB 2 lines go to one host controller and whose SuperSpeed lines go to another: the kernel
+    # links no peer ports for it.
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    _two_zed_2i(sysfs, high_speed, super_speed)
+    sysfs.device(high_speed, 1, serial='10000002', product=ZED_MINI_HID)
+    sysfs.video(sysfs.device(sysfs.root_hub(4), 1, product=ZED_MINI_VIDEO), 4)
+    flash = FlashSerials(monkeypatch, {'/dev/video4': 10000002})
+
+    with caplog.at_level(logging.INFO, logger=zed_uvc.__name__):
+        assert zed_uvc.video_node(20000003) == Path('/dev/video0')
+        assert zed_uvc.video_node(20000004) == Path('/dev/video2')
+        assert not caplog.records
+        assert zed_uvc.video_node(10000002) == Path('/dev/video4')
+
+    assert flash.opened == [Path('/dev/video4')]
+    assert not flash.open_units
+    (record,) = caplog.records
+    assert all(text in record.getMessage() for text in ('10000002', 'no video half on a peer USB port', '/dev/video4'))
+
+
+def _zed_mini_with_no_peer_port(sysfs: FakeSysfs) -> tuple[Path, Path]:
+    """The HID half of ZED Mini 10000002 on a host whose kernel links no peer ports. The USB 2 and the SuperSpeed root
+    hub."""
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(4)
+    sysfs.device(high_speed, 1, serial='10000002', product=ZED_MINI_HID)
+    return high_speed, super_speed
+
+
+def test_the_video_half_of_the_camera_model_is_read_first_and_no_other_node_after_it_stores_the_serial(
+    sysfs, monkeypatch
+):
+    _, super_speed = _zed_mini_with_no_peer_port(sysfs)
+    # A ZED 2i video half whose HID half is not on the bus, at the lower node
+    sysfs.video(sysfs.device(super_speed, 1, product=ZED_2I_VIDEO), 0)
+    sysfs.video(sysfs.device(super_speed, 2, product=ZED_MINI_VIDEO), 2)
+    flash = FlashSerials(monkeypatch, {'/dev/video0': 20000005, '/dev/video2': 10000002})
+
+    assert zed_uvc.video_node(10000002) == Path('/dev/video2')
+    assert flash.opened == [Path('/dev/video2')]
+
+
+def test_a_zed_whose_video_half_of_its_model_stores_another_serial_has_the_node_of_another_model_that_stores_it(
+    sysfs, monkeypatch
+):
+    _, super_speed = _zed_mini_with_no_peer_port(sysfs)
+    sysfs.video(sysfs.device(super_speed, 1, product=ZED_2I_VIDEO), 0)
+    sysfs.video(sysfs.device(super_speed, 2, product=ZED_MINI_VIDEO), 2)
+    flash = FlashSerials(monkeypatch, {'/dev/video0': 10000002, '/dev/video2': 10000009})
+
+    assert zed_uvc.video_node(10000002) == Path('/dev/video0')
+    assert flash.opened == [Path('/dev/video2'), Path('/dev/video0')]
+
+
+def test_a_node_whose_serial_read_fails_is_logged_at_error_and_a_later_node_that_stores_the_serial_is_found(
+    sysfs, monkeypatch, caplog
+):
+    _, super_speed = _zed_mini_with_no_peer_port(sysfs)
+    sysfs.video(sysfs.device(super_speed, 1, product=ZED_MINI_VIDEO), 0)
+    sysfs.video(sysfs.device(super_speed, 2, product=ZED_2I_VIDEO), 2)
+    FlashSerials(monkeypatch, {'/dev/video2': 10000002})
+
+    with caplog.at_level(logging.ERROR, logger=zed_uvc.__name__):
+        assert zed_uvc.video_node(10000002) == Path('/dev/video2')
+
+    (record,) = caplog.records
+    assert record.levelno == logging.ERROR
+    assert all(text in record.getMessage() for text in ('10000002', '/dev/video0', 'Permission denied'))
+
+
+def test_a_zed_with_no_peer_port_and_no_node_that_stores_its_serial_has_no_capture_node_and_names_each_read(
+    sysfs, monkeypatch
+):
+    high_speed, super_speed = _zed_mini_with_no_peer_port(sysfs)
+    # The one unlinked ZED Mini video half is the one of ZED Mini 10000009, whose HID half is not on the bus.
+    sysfs.video(sysfs.device(super_speed, 1, product=ZED_MINI_VIDEO), 0)
+    sysfs.video(sysfs.device(super_speed, 2, product=ZED_2I_VIDEO), 2)
+    linked_hid = sysfs.device(high_speed, 3, serial='20000003', product=ZED_2I_HID)
+    linked_video = sysfs.device(sysfs.root_hub(2), 1, product=ZED_2I_VIDEO)
+    sysfs.pair(linked_hid, linked_video)
+    sysfs.video(linked_video, 4)
+    flash = FlashSerials(monkeypatch, {'/dev/video0': 10000009})
+
+    with pytest.raises(OSError, match='ZED 10000002 has no video half on a peer USB port') as raised:
+        zed_uvc.video_node(10000002)
+
+    assert raised.value.errno == errno.ENODEV
+    assert '/dev/video0: serial 10000009; /dev/video2: [Errno 13] Permission denied' in str(raised.value)
+    assert flash.opened == [Path('/dev/video0'), Path('/dev/video2')]
+
+
+def test_two_zed_mini_whose_usb_halves_have_no_peer_ports_each_have_the_node_that_stores_its_serial(sysfs, monkeypatch):
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(4)
+    for port, serial, first_node in ((1, '10000002', 0), (2, '10000003', 2)):
+        sysfs.device(high_speed, port, serial=serial, product=ZED_MINI_HID)
+        sysfs.video(sysfs.device(super_speed, port, product=ZED_MINI_VIDEO), first_node)
+    flash = FlashSerials(monkeypatch, {'/dev/video0': 10000003, '/dev/video2': 10000002})
+
+    assert zed_uvc.video_node(10000002) == Path('/dev/video2')
+    assert zed_uvc.video_node(10000003) == Path('/dev/video0')
+    assert not flash.open_units
+
+
+def test_a_zed_of_an_unknown_model_with_no_peer_port_has_the_node_that_stores_its_serial(sysfs, monkeypatch):
+    sysfs.device(sysfs.root_hub(1), 1, serial='10000002', product='f981')
+    sysfs.video(sysfs.device(sysfs.root_hub(4), 1, product='f980'), 0)
+    FlashSerials(monkeypatch, {'/dev/video0': 10000002})
+
+    assert zed_uvc.video_node(10000002) == Path('/dev/video0')
 
 
 def test_a_serial_that_no_device_carries_has_no_capture_node(sysfs):
     _two_zed_2i_and_a_zed_mini(sysfs)
 
-    assert zed_uvc.video_node(12345678) is None
+    with pytest.raises(OSError, match='No ZED with serial 12345678 on the USB bus') as raised:
+        zed_uvc.video_node(12345678)
+    assert raised.value.errno == errno.ENODEV
 
 
 def test_a_zed_whose_video_half_is_not_on_the_bus_has_no_capture_node(sysfs):
@@ -139,17 +297,21 @@ def test_a_zed_whose_video_half_is_not_on_the_bus_has_no_capture_node(sysfs):
     empty_port.mkdir(parents=True)
     (hid / 'port' / 'peer').symlink_to(empty_port)
 
-    assert zed_uvc.video_node(10000002) is None
+    with pytest.raises(OSError, match=r'ZED 10000002 has no video half .* \(none on the bus\)'):
+        zed_uvc.video_node(10000002)
 
 
-def test_a_capture_device_of_another_vendor_on_the_peer_port_is_not_the_zed(sysfs):
+def test_a_capture_device_of_another_vendor_on_the_peer_port_is_not_the_zed(sysfs, monkeypatch):
     high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
     hid = sysfs.device(high_speed, 5, serial='10000002')
     other = sysfs.device(super_speed, 2, vendor='046d')
     sysfs.pair(hid, other)
     sysfs.video(other, 0)
+    flash = FlashSerials(monkeypatch, {})
 
-    assert zed_uvc.video_node(10000002) is None
+    with pytest.raises(OSError, match='ZED 10000002 has no video half'):
+        zed_uvc.video_node(10000002)
+    assert flash.opened == []
 
 
 class PixelFormat(enum.Enum):
@@ -275,7 +437,10 @@ def _camera(
     monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
     monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
     monkeypatch.setattr(zed_uvc, 'BufferFlag', BufferFlag)
-    monkeypatch.setattr(zed_uvc, 'video_node', lambda serial: Path('/dev/video7') if serial == ZED_2I_SERIAL else None)
+    found = zed_uvc.video_node
+    monkeypatch.setattr(
+        zed_uvc, 'video_node', lambda serial: Path('/dev/video7') if serial == ZED_2I_SERIAL else found(serial)
+    )
     camera = zed_uvc.ZedUvcCamera(ZED_2I_SERIAL, calibration_dir=FIXTURES, rectification=rectification, **options)
     return camera, opened
 
@@ -318,7 +483,9 @@ def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_siz
     assert device.format == ('capture', 2 * WIDTH, HEIGHT, 'YUYV')
 
 
-def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_defaults(monkeypatch, extension_unit):
+def test_each_open_sets_the_image_settings_of_the_sdk_with_the_sharpening_of_the_camera_off(
+    monkeypatch, extension_unit
+):
     camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
     _first_image(camera)
 
@@ -328,7 +495,7 @@ def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_default
         'contrast': 4,
         'saturation': 4,
         'hue': 0,
-        'sharpness': 4,
+        'sharpness': 0,
         'gamma': 8,
         'white_balance_automatic': 1,
     }
@@ -477,6 +644,127 @@ def test_the_default_colour_conversion_is_bt601_in_full_range_as_the_zed_sdk_con
     assert image[HEIGHT // 2, WIDTH // 2].tolist() == [47, 116, 157]
 
 
+def _grey_step(dark: int, bright: int) -> np.ndarray:
+    """A side-by-side frame whose left image is ``dark`` left of its middle column and ``bright`` from it on."""
+    frame = _yuyv(HEIGHT, 2 * WIDTH, dark, 128, 128)
+    frame[:, WIDTH // 2 : WIDTH, 0] = bright
+    return frame
+
+
+def _middle_row_at_the_step(image: np.ndarray) -> tuple[np.ndarray, int, int]:
+    """The middle row of ``image`` near the step, and its levels far left and far right of the step."""
+    row = image[HEIGHT // 2].astype(int)
+    assert (row == row[:, :1]).all(), 'a grey step stays grey'
+    levels = row[:, 0]
+    return levels[WIDTH // 2 - 100 : WIDTH // 2 + 100], levels[WIDTH // 4], levels[3 * WIDTH // 4]
+
+
+def test_a_step_edge_gets_the_overshoot_on_both_sides_that_the_sdk_sharpening_gives(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(100, 140))
+
+    near, dark, bright = _middle_row_at_the_step(_first_image(camera))
+
+    # The SDK's kernel spans 1.5 to 2 times the step, at each sub-pixel position of the step
+    assert near.max() - near.min() >= 1.4 * (bright - dark)
+    assert near.min() < dark and near.max() > bright
+
+
+def test_a_camera_with_sharpening_0_keeps_a_step_edge_without_overshoot(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(100, 140), sharpening=0.0)
+
+    near, dark, bright = _middle_row_at_the_step(_first_image(camera))
+
+    assert near.min() == dark and near.max() == bright
+
+
+def test_the_sharpening_clips_a_strong_edge_to_0_and_255(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(30, 225))
+
+    near, _, _ = _middle_row_at_the_step(_first_image(camera))
+
+    assert near.min() == 0 and near.max() == 255
+
+
+def test_the_meta_of_a_camera_states_the_uvc_driver_its_serial_its_stream_and_its_image_settings(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), gamma_preset=5)
+
+    meta = camera.meta
+
+    assert {name: meta[name] for name in ('driver', 'serial', 'resolution', 'fps', 'gamma_preset')} == {
+        'driver': 'uvc',
+        'serial': ZED_2I_SERIAL,
+        'resolution': 'hd720',
+        'fps': 30,
+        'gamma_preset': 5,
+    }
+    assert meta['controls'] == [[name, value] for name, value in zed_uvc.ZED_SDK_IMAGE_SETTINGS]
+
+
+def test_the_meta_of_a_camera_states_its_colour_conversion_its_sharpening_and_its_border_colour(monkeypatch):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, colour=BT601_FULL, sharpening=0.25, border_rgb=(40, 80, 120))
+
+    meta = camera.meta
+
+    assert meta['colour'] == {'matrix': [list(row) for row in BT601_FULL.matrix], 'y_offset': BT601_FULL.y_offset}
+    assert meta['sharpening'] == 0.25
+    assert meta['border_rgb'] == [40, 80, 120]
+
+
+def test_the_meta_of_a_camera_states_the_sharpening_of_the_sdk_by_default(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    assert camera.meta['sharpening'] == zed_uvc.SDK_SHARPENING
+
+
+def test_the_meta_of_a_camera_carries_the_factory_calibration_that_it_reads(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+
+    recorded = camera.meta['calibration']
+
+    assert recorded['resolution'] == 'hd720'
+    for side, lens in (('left', calibration.left), ('right', calibration.right)):
+        assert recorded[side]['model'] == lens.model.value
+        np.testing.assert_array_equal(recorded[side]['camera_matrix'], lens.camera_matrix)
+        np.testing.assert_array_equal(recorded[side]['distortion'], lens.distortion)
+    np.testing.assert_array_equal(recorded['rotation_vector'], calibration.rotation_vector)
+    np.testing.assert_array_equal(recorded['translation'], calibration.translation)
+
+
+def test_the_meta_of_a_camera_with_a_camera_matrix_states_it_as_the_setting_and_as_the_camera_of_the_image(monkeypatch):
+    matrix = CameraMatrix(Resolution.HD720, 700.5, 701.25, 640.125, 360.0625)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, rectification=Rectification(camera=matrix))
+
+    meta = camera.meta
+
+    assert meta['rectification']['camera'] == {
+        'resolution': 'hd720',
+        'fx': 700.5,
+        'fy': 701.25,
+        'cx': 640.125,
+        'cy': 360.0625,
+    }
+    assert meta['camera_matrix'] == [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
+
+
+def test_the_meta_of_a_camera_with_the_default_rectification_states_the_rectified_camera_of_the_image(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+
+    meta = camera.meta
+
+    assert meta['rectification'] == {
+        'model': None,
+        'stereo': 'negated_baseline',
+        'alpha': 0.0,
+        'camera': 'rectified',
+        'focal_px': None,
+    }
+    np.testing.assert_allclose(meta['camera_matrix'], rectified_left(calibration, DEFAULT_RECTIFICATION)[1])
+
+
 def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):
     camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, WIDTH, 128, 128, 128), size=(WIDTH, HEIGHT))
     clock, frames = MockClock(), RecordingEmitter()
@@ -493,7 +781,9 @@ def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_t
     assert 'sent no frame' in str(error)
 
 
-def test_a_camera_whose_serial_is_not_on_the_bus_holds_a_camera_fault_that_names_the_serial(monkeypatch, tmp_path):
+def test_a_camera_whose_serial_is_not_on_the_bus_holds_a_camera_fault_that_names_the_serial(
+    monkeypatch, tmp_path, sysfs
+):
     shutil.copy(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', tmp_path / 'SN30000001.conf')
     _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
     camera = zed_uvc.ZedUvcCamera(30000001, calibration_dir=tmp_path)

@@ -161,6 +161,23 @@ def test_the_world_stopping_while_a_rebooted_camera_is_away_ends_the_open(zed_mo
     assert sdk.list_calls < zed_module.SLCamera.REBOOTED_CAMERA_MAX_POLLS
 
 
+def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_opens_the_camera_with(zed_module):
+    camera = zed_module.SLCamera(serial_number=SERIAL, fps=30, resolution='hd720', image_enhancement=True)
+
+    assert camera.meta == {
+        'driver': 'sdk',
+        'serial': SERIAL,
+        'resolution': 'hd720',
+        'fps': 30,
+        'view': 'left',
+        'image_enhancement': True,
+        'mono': False,
+        'depth_mode': 'none',
+        'max_depth': 10.0,
+        'depth_mask': False,
+    }
+
+
 def _noisy_scene(low: int, high: int, shape: tuple[int, int] = (72, 128)) -> np.ndarray:
     """A BGRA image whose colour values spread at random from ``low`` up to ``high``, with opaque alpha."""
     rng = np.random.default_rng(0)

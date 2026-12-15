@@ -9,9 +9,11 @@ import configparser
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Annotated
 
 import cv2
 import numpy as np
+from pydantic import PlainSerializer, PlainValidator
 
 SDK_CALIBRATION_DIR = Path('/usr/local/zed/settings')
 
@@ -68,12 +70,18 @@ class StereoReading(StrEnum):
     NONE = 'none'
 
 
+# A matrix or a vector, as nested lists in a dump
+Array = Annotated[
+    np.ndarray, PlainValidator(np.asarray), PlainSerializer(lambda array: array.tolist(), return_type=list)
+]
+
+
 @dataclass(frozen=True)
 class Lens:
     """The camera matrix and the distortion coefficients of one sensor at one resolution."""
 
-    camera_matrix: np.ndarray
-    distortion: np.ndarray
+    camera_matrix: Array
+    distortion: Array
     model: DistortionModel
 
 
@@ -83,9 +91,9 @@ class StereoCalibration:
 
     left: Lens
     right: Lens
-    rotation_vector: np.ndarray
+    rotation_vector: Array
     # Millimetres
-    translation: np.ndarray
+    translation: Array
     resolution: Resolution
 
 

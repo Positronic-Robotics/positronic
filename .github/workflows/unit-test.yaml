@@ -101,8 +101,9 @@ jobs:
       - name: Run tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
-        run: uv run pytest --timeout=300
+        # A hung test fails at 300 s; at 240 s faulthandler dumps each stack, also when a hang blocks that signal.
+        # The report lists the 30 slowest test phases of 30 s or more.
+        run: uv run pytest --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
 
       - name: Run Dream adapter tests with the SDK
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
