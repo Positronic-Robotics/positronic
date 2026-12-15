@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Platform client
+- `RigShape` has `trossen`, a single-arm Trossen WidowX AI, with the stored number 7. A plan that states its tasks can name `rig_shape: trossen`. A plan with `dagger: true` refuses it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.65
 - A `private_eval` plan that states its tasks can state `resumes`: the id of a failed rig plan of the same org. It states the tasks, the endpoint names and the episode counts of the first run again, and the run takes the episodes that the failed plan did not record ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.64
 
 ## [0.4.17] - 2026-12-15
@@ -18,7 +19,6 @@ A remote headset wearer can correct a model and return control within one privat
 | `positronic-wire` | 0.12.13 |
 
 ### Platform client
-- `RigShape` has `trossen`, a single-arm Trossen WidowX AI, with the stored number 7. A plan that states its tasks can name `rig_shape: trossen`. A plan with `dagger: true` refuses it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.64
 - With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
 
 ## [0.4.16] - 2026-12-15
