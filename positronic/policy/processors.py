@@ -76,6 +76,8 @@ class HoldLatestCommands(Policy):
     """
 
     WIRE_NAME = 'hold_latest_commands'
+    WIRE_VERSION = 2
+    ASYNC_VERSION = 1
 
     def __init__(self, fps: float, *, wait_for_first: bool = False) -> None:
         check_finite_positive(fps, 'fps')
@@ -109,10 +111,10 @@ class HoldLatestCommands(Policy):
         return {ACTION_FPS: 1e9 / self._period_ns}
 
     def to_spec(self) -> dict[str, Any]:
-        args: dict[str, Any] = {'fps': 1e9 / self._period_ns}
-        if self._wait_for_first:
-            args['wait_for_first'] = True
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
+        fps = 1e9 / self._period_ns
+        if not self._wait_for_first:
+            return {NAME: self.WIRE_NAME, VERSION: self.ASYNC_VERSION, ARGS: {'fps': fps}}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'fps': fps, 'wait_for_first': True}}
 
 
 class DurationEstimateRun(ABC):
