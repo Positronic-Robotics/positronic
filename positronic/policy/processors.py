@@ -14,7 +14,7 @@ Describe a local stack without creating episode state::
 
 from abc import ABC, abstractmethod
 from bisect import bisect_right, insort
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from enum import Enum
@@ -715,7 +715,7 @@ def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray
     A value is the ``(steps, width)`` table of the steps in row order, made flat; a step with no value of that width
     has NaN in its row.
     """
-    columns: dict[str, list[np.ndarray | None]] = {}
+    columns: defaultdict[str, list[np.ndarray | None]] = defaultdict(lambda: [None] * steps)
     for step, commands in enumerate(chunk[:steps]):
         for channel, command in commands.items():
             serialized = Serializers.command(command)
@@ -724,7 +724,7 @@ def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray
                 continue
             for name, value in expand_suffixed(channel, serialized):
                 if (row := _numeric_row(value)) is not None:
-                    columns.setdefault(name, [None] * steps)[step] = row
+                    columns[name][step] = row
     values = {}
     for name, column in columns.items():
         width = next(row.size for row in column if row is not None)
