@@ -119,7 +119,7 @@ def test_rule_with_base_entries_is_not_exempt():
     assert ratchet.newly_enabled_codes({}, {'reportReturnType': 'error'}, base) == set()
 
 
-def test_main_passes_growth_of_rule_the_change_turns_on(monkeypatch):
+def test_main_passes_growth_of_rule_the_change_turns_on_in_unchanged_files(monkeypatch):
     base = _baseline({'./a.py': ['reportReturnType']})
     current = _baseline({
         './a.py': ['reportReturnType', 'reportMissingParameterType'],
@@ -131,7 +131,43 @@ def test_main_passes_growth_of_rule_the_change_turns_on(monkeypatch):
     monkeypatch.setattr(ratchet, 'build_rename_map', lambda base_sha: {})
     monkeypatch.setattr(ratchet, '_load_base_settings', lambda base_sha: {})
     monkeypatch.setattr(ratchet, '_load_working_settings', lambda: {'reportMissingParameterType': 'error'})
+    monkeypatch.setattr(ratchet, 'unchanged_paths', lambda base_sha: {'a.py', 'b.py'})
     assert ratchet.main([]) == 0
+
+
+def test_main_fails_growth_of_rule_the_change_turns_on_in_files_it_adds_or_edits(monkeypatch):
+    base = _baseline({'./a.py': ['reportReturnType']})
+    current = _baseline({
+        './a.py': ['reportReturnType', 'reportMissingParameterType'],
+        './b.py': ['reportMissingParameterType'],
+    })
+    monkeypatch.setattr(ratchet, '_resolve_merge_base', lambda ref: 'basesha')
+    monkeypatch.setattr(ratchet, '_load_base_baseline', lambda base_sha: base)
+    monkeypatch.setattr(ratchet, '_load_working_baseline', lambda: current)
+    monkeypatch.setattr(ratchet, 'build_rename_map', lambda base_sha: {})
+    monkeypatch.setattr(ratchet, '_load_base_settings', lambda base_sha: {})
+    monkeypatch.setattr(ratchet, '_load_working_settings', lambda: {'reportMissingParameterType': 'error'})
+    monkeypatch.setattr(ratchet, 'unchanged_paths', lambda base_sha: set())
+    assert ratchet.main([]) == 1
+
+
+def test_unchanged_paths_holds_base_files_the_change_leaves_alone(tmp_path, monkeypatch):
+    repo = tmp_path
+    _git(repo, 'init', '-q')
+    _git(repo, 'config', 'user.email', 't@t')
+    _git(repo, 'config', 'user.name', 't')
+    for name in ('kept.py', 'edited.py', 'staged.py'):
+        (repo / name).write_text('x = 1\n')
+    _git(repo, 'add', 'kept.py', 'edited.py', 'staged.py')
+    _git(repo, 'commit', '-qm', 'base')
+    base = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, capture_output=True, text=True).stdout.strip()
+    (repo / 'edited.py').write_text('x = 2\n')
+    _git(repo, 'commit', '-qam', 'edit')
+    (repo / 'staged.py').write_text('x = 3\n')
+    (repo / 'added.py').write_text('x = 4\n')
+    _git(repo, 'add', 'staged.py', 'added.py')
+    monkeypatch.chdir(repo)
+    assert ratchet.unchanged_paths(base) == {'kept.py'}
 
 
 def test_main_fails_growth_of_rule_on_at_base(monkeypatch):

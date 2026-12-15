@@ -25,8 +25,10 @@ git calls fail.
 A change that turns a rule on in `[tool.basedpyright]` of `pyproject.toml` records every existing hit of
 that rule at once (CODE_RULES.md, grandfathered-violation: a gate landing on a codebase that already
 breaks it). Such a rule is exempt from the ratchet in that change only: the base config leaves it unset
-or off, the working config turns it on, and the base baseline holds no entry of its code. From the next
-change on, the base config names the rule, so its count can only shrink.
+or off, the working config turns it on, and the base baseline holds no entry of its code. The exemption
+covers only files that exist at the base and that the change leaves unchanged, so a file the change adds
+or edits lands clean. From the next change on, the base config names the rule, so its count can only
+shrink.
 
 Residual: a change that names a rule the type-check mode already reports, with no base entries, also
 gains the exemption. The `pyproject.toml` diff shows that rule to the reviewer.
@@ -152,6 +154,15 @@ def build_rename_map(base: str) -> dict[str, str]:
     return {**committed, **staged}
 
 
+def unchanged_paths(base: str) -> set[str]:
+    """Return the files at `base` that the working tree still holds unchanged; empty if git fails."""
+    base_files = _run_git('ls-tree', '-r', '--name-only', base)
+    changed = _run_git('diff', '--name-only', '--no-renames', base)
+    if base_files is None or changed is None:
+        return set()
+    return set(base_files.splitlines()) - set(changed.splitlines())
+
+
 def _run_git(*args: str) -> str | None:
     try:
         r = subprocess.run(['git', *args], capture_output=True, text=True, timeout=10)
@@ -218,8 +229,16 @@ def main(argv: list[str]) -> int:
     else:
         exempt = newly_enabled_codes(base_settings, _load_working_settings(), base_baseline)
     if exempt:
-        print(f'baseline-ratchet: this change turns on {sorted(exempt)}; their entries are exempt', file=sys.stderr)
-    grown = [g for g in grown_files(base_baseline, current_baseline, build_rename_map(base)) if g[1] not in exempt]
+        print(
+            f'baseline-ratchet: this change turns on {sorted(exempt)}; their entries in unchanged files are exempt',
+            file=sys.stderr,
+        )
+    unchanged = unchanged_paths(base) if exempt else set()
+    grown = [
+        (path, code, base_n, cur_n)
+        for path, code, base_n, cur_n in grown_files(base_baseline, current_baseline, build_rename_map(base))
+        if code not in exempt or path not in unchanged
+    ]
     if not grown:
         return 0
 
