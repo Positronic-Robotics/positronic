@@ -1,6 +1,6 @@
 """Write the kinematic and collision model of a CRON controller to a file. It takes no control and moves nothing.
 
-The tool connects to the controller, syncs the model of the robot and reads the DH table, the tool, the gravity, the
+The tool connects to the controller, syncs the model of the robot and reads the DH table, the gravity, the
 names of the vendor client and each ``model_get_*`` value that needs no argument. Then it reads the flange pose, the
 flange Jacobian and the collision check of the model at random joint sets. It sends no command to the arm:
 
@@ -71,13 +71,16 @@ def dump(ip: str, out: Path, samples: int, seed: int) -> None:
         _wait(lambda: rctl.get_cycle_count() > 0, 'data from the controller')
         rctl.sync_robot_model()
         _wait(rctl.is_model_valid, 'valid model of the robot')
+        # With a tool set, compute_fk gives the tool pose, and jacob still gives the flange
+        tool = np.asarray(rctl.get_tool(), dtype=np.float64)
+        if np.any(tool != 0):
+            raise RuntimeError(f'the controller has the tool {tool}: set it to zero for flange samples')
         names = sorted(dir(rctl))
         q = np.random.default_rng(seed).uniform(-np.pi, np.pi, (samples, JOINTS))
         rows = [_sample(joints) for joints in q]
         np.savez(
             out,
             dh=np.array([[row[key] for key in _DH_KEYS] for row in rctl.model_get_dh()], dtype=np.float64),
-            tool=np.asarray(rctl.get_tool(), dtype=np.float64),
             gravity=np.asarray(rctl.get_gravity(), dtype=np.float64),
             names=np.array(names),
             getters=np.array(_getters(names)),

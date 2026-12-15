@@ -123,3 +123,14 @@ def test_the_dump_disconnects_when_the_model_does_not_become_valid(fake, tmp_pat
 
     assert fake.calls[-1] == 'disconnect'
     assert not (tmp_path / 'model.npz').exists()
+
+
+def test_the_dump_stops_before_it_samples_when_the_controller_has_a_tool(fake, tmp_path):
+    fake.tool = np.array([0.0, 0.0, 0.1, 0.0, 0.0, 0.0])
+
+    with pytest.raises(RuntimeError, match='has the tool'):
+        dump_model.dump('10.0.0.1', tmp_path / 'model.npz', samples=5, seed=0)
+
+    assert 'compute_fk' not in fake.used
+    assert fake.calls[-1] == 'disconnect'
+    assert not (tmp_path / 'model.npz').exists()
