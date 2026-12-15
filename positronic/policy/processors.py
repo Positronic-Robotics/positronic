@@ -71,20 +71,25 @@ class EndOnField(Policy):
 class HoldLatestCommands(Policy):
     """Poll for one set of commands at a time and emit it until the next reply replaces it.
 
-    An empty command mapping releases all commands.
+    An empty command mapping releases all commands. With ``wait_for_first``, the first call completes
+    before the first step. Use it only for a bounded call where an empty step would release control.
     """
 
     WIRE_NAME = 'hold_latest_commands'
 
-    def __init__(self, fps: float) -> None:
+    def __init__(self, fps: float, *, wait_for_first: bool = False) -> None:
         check_finite_positive(fps, 'fps')
         self._period_ns = max(1, round(1e9 / fps))
+        self._wait_for_first = wait_for_first
 
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None
         next_poll_ns = runtime.time_ns
         obs = yield
+        if self._wait_for_first:
+            (latest,) = infer(obs)
+            next_poll_ns = runtime.time_ns + self._period_ns
         try:
             while True:
                 now_ns = runtime.time_ns
@@ -104,7 +109,10 @@ class HoldLatestCommands(Policy):
         return {ACTION_FPS: 1e9 / self._period_ns}
 
     def to_spec(self) -> dict[str, Any]:
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'fps': 1e9 / self._period_ns}}
+        args: dict[str, Any] = {'fps': 1e9 / self._period_ns}
+        if self._wait_for_first:
+            args['wait_for_first'] = True
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
 
 
 class DurationEstimateRun(ABC):

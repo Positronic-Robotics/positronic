@@ -14,7 +14,7 @@ from positronic_wire.wire import ClientWire
 
 from positronic import telemetry, telemetry_keys
 from positronic.offboard import protocol as legacy_protocol
-from positronic.utils import check_positive_int
+from positronic.utils import check_finite_positive, check_positive_int
 from positronic.utils.opening import opening_cancellation
 from positronic.utils.versions import Version, resolve_version
 
@@ -33,6 +33,8 @@ DEFAULT_CONNECT_DEADLINE = 900.0
 DEFAULT_UNRESOLVED_HOST_DEADLINE = 300.0
 # How often a pause between connect attempts asks the caller's cancel.
 CANCEL_POLL_S = 0.1
+# A server that declares this limit consumes live observations once. A new connection needs a new run.
+LIVE_FRAME_TIMEOUT_S = 'live_frame_timeout_s'
 # How long ``infer`` retries to rebuild a connection that dropped before its first answer.
 # FOOTGUN: the arm holds its last setpoint throughout, and an attended trial (``timeout_sec=None``) has no
 # episode deadline behind this one to end that stall.
@@ -87,7 +89,7 @@ class InferenceSession:
     """One connection using the protocol declared by its server. Finish inference before closing it.
 
     ``reopen`` returns a new session on the same server. A connection that drops before the server's first
-    answer reconnects through it, once, and sends the observation again. ``ready_by`` is the
+    answer reconnects through it once unless the server requires single-use live frames. ``ready_by`` is the
     ``time.monotonic()`` instant past which the status handshake waits for no further update. ``dial`` is the
     dial that opened ``conn``, which the first send records.
     """
@@ -113,6 +115,11 @@ class InferenceSession:
             'policy protocol',
         )
         self._metadata = ready[protocol.META]
+        if LIVE_FRAME_TIMEOUT_S in self._metadata:
+            limit = self._metadata[LIVE_FRAME_TIMEOUT_S]
+            check_finite_positive(limit, LIVE_FRAME_TIMEOUT_S)
+            self._infer_timeout = min(infer_timeout, limit)
+            self._reopen = None
         self._max_in_flight = check_positive_int(ready.get(protocol.MAX_IN_FLIGHT, 1), protocol.MAX_IN_FLIGHT)
         self._session_id = None if self._protocol is protocol.ProtocolVersion.V1 else ready[protocol.SESSION_ID]
         self._usage: dict[str, Any] | None = None

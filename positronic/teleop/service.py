@@ -38,7 +38,7 @@ from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import LEFT, RIGHT, ControllerButtons
 from positronic.gui.video_stream import AnnexBDecoder
-from positronic.offboard.client import DEFAULT_RECONNECT_DEADLINE
+from positronic.offboard.client import DEFAULT_RECONNECT_DEADLINE, LIVE_FRAME_TIMEOUT_S
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd
 from positronic.policy.codecs import (
@@ -1235,7 +1235,11 @@ class TeleopSession(Session):
     ):
         # Each H.264 frame must reach the decoder in the order the client encoded it.
         license = service.intervention_license
-        metadata = {policy_keys.LICENSE: license} if settings.takeover and license is not None else {}
+        metadata: dict[str, Any] = {}
+        if settings.takeover:
+            metadata[LIVE_FRAME_TIMEOUT_S] = service.silence_limit
+            if license is not None:
+                metadata[policy_keys.LICENSE] = license
         super().__init__(client_stack, max_in_flight=1, metadata=metadata)
         self._service = service
         self._cameras = settings.cameras
@@ -1312,7 +1316,7 @@ class TeleopModel(Model):
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand() & HelpFields()) | images
-        return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
+        return Sequential(EndOnField(), HoldLatestCommands(fps, wait_for_first=settings.takeover), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
         if self._open:
