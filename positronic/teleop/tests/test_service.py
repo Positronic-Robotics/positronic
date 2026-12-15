@@ -69,6 +69,7 @@ from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
+from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
@@ -1617,7 +1618,7 @@ def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params,
 @pytest.mark.parametrize(
     'params, encoder',
     [
-        ({'jpeg_quality': 70}, {'name': EncodeImages.WIRE_NAME, 'args': {'quality': 70}}),
+        ({'jpeg_quality': 70}, {'name': EncodeImages.WIRE_NAME, 'args': {'quality': 70, 'encoder': 'opencv'}}),
         (
             {'video_bitrate': 1_000_000, 'video_fps': 15},
             {
@@ -2150,11 +2151,11 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     assert not service.state().control
 
 
-def test_the_service_gets_each_camera_image_at_the_view_size_made_by_area_averaging(service, socket_path, runtime):
+def test_the_service_gets_each_camera_image_at_the_view_size_made_by_opencv_bilinear(service, socket_path, runtime):
     image = np.random.default_rng(0).integers(0, 256, (600, 960, 3), dtype=np.uint8)
     width, height = VIEW_SIZE
-    resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
-    sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality)))
+    resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.LINEAR)
+    sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality, opencv_jpeg)))
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
         obs = {**OBS, keys.EXTERIOR_IMAGE: image}

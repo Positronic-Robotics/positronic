@@ -1509,6 +1509,44 @@ def test_a_dagger_request_takes_only_a_boolean(option):
         })
 
 
+@pytest.mark.parametrize(
+    'over',
+    [
+        {'endpoints': [remote('person', teleop='remote')]},
+        {'tasks': [{'task_id': SPOONS, 'endpoints': [remote('person', teleop='rig_operator')]}]},
+        {
+            'endpoints': [remote('person', teleop='remote')],
+            'tasks': [{'task_id': SPOONS, 'endpoints': [{'name': 'person'}]}],
+        },
+    ],
+    ids=['plan', 'task', 'reference'],
+)
+def test_a_human_cannot_be_the_endpoint_of_a_model_correction(over):
+    a_plan(**over)
+    with pytest.raises(ValidationError, match='DAgger needs model endpoints'):
+        a_plan(**over, dagger=True, dagger_operator='remote')
+
+
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator)))
+def test_a_dagger_plan_names_the_headset_wearer_separately_from_its_models(operator):
+    plan = a_plan(dagger=True, dagger_operator=operator)
+    assert plan.model_dump(mode='json')['dagger_operator'] == operator
+    assert 'dagger_operator' not in a_plan(dagger=True).model_dump(mode='json')
+    assert 'dagger_operator' not in a_plan().model_dump(mode='json')
+
+
+@pytest.mark.parametrize('option', [None, False])
+def test_only_an_attended_plan_can_name_a_correction_operator(option):
+    with pytest.raises(ValidationError, match='dagger_operator requires'):
+        a_plan(dagger=option, dagger_operator='remote')
+
+
+@pytest.mark.parametrize('operator', [True, 1, 'partner', ''])
+def test_the_correction_operator_must_name_who_wears_the_headset(operator):
+    with pytest.raises(ValidationError, match='dagger_operator'):
+        a_plan(dagger=True, dagger_operator=operator)
+
+
 def a_resume(**over) -> EvalPlan:
     fields = {'request_type': PRIVATE, 'eval': 'molmo.x', 'endpoints': [_IMAGE_ENTRY], 'resumes': '2a'}
     return EvalPlan.model_validate({**fields, **over})

@@ -121,6 +121,7 @@ def trossen(robot_arm, cameras):
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
         static_meta=ROBOT_STATIC_META,
         meta_source=robot_arm.robot_meta,
+        arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={name: cam.ready for name, cam in cameras.items()},
         control_systems=(*cameras.values(), robot_arm),
         simulated=False,
