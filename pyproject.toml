@@ -49,7 +49,7 @@ dependencies = [
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
     "positronic-wire[websocket,grpc]==0.12.12",
-    "positronic-model-server[websocket,grpc]==0.3.20",
+    "positronic-model-server[websocket,grpc]==0.3.21",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
     "positronic-eval-vocabulary==0.7.8",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
@@ -268,7 +268,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 # Search roots, not a list of suites, so a new `tests/` directory is collected without being registered
-testpaths = ["client", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
+testpaths = ["client", "docker", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
 python_files = ["test_*.py", "*_test.py"]
 addopts = [
     # The suite waits on spawned processes and sockets about as much as it computes, so it scales with cores.
