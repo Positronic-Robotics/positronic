@@ -55,11 +55,21 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert platform.request.url.path == routes.SUBMISSIONS_CREATE
     assert platform.request.headers['authorization'] == f'Bearer {KEY}'
     assert platform.body['episodes_per_endpoint'] == 4
+    assert 'dagger' not in platform.body
     assert [task['task_id'] for task in platform.body['tasks']] == [SPOONS]
     assert [(entry['wire'], entry['address']) for entry in platform.body['endpoints']] == [
         ('websocket_tls', {**BASELINE, 'query': ''})
     ]
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
+
+
+def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path):
+    platform.answer(FILED)
+    run_command(run, from_file=a_plan_file(tmp_path, 'plan.yaml', PLAN_YAML + 'dagger: true\n'))
+
+    assert platform.body['dagger'] is True
+    assert platform.body['episodes_per_endpoint'] == 4
+    assert [entry['name'] for entry in platform.body['endpoints']] == ['baseline']
 
 
 def test_a_plan_file_s_scene_seed_is_filed_with_the_plan(platform, run_command, tmp_path: Path):
