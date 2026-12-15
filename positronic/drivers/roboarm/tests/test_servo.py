@@ -308,6 +308,23 @@ def test_the_target_of_an_ik_step_leads_the_ik_state_by_the_cap_at_most():
     assert 0.03 < lead <= 0.05 + 1e-6
 
 
+def test_the_target_of_an_ik_step_that_turns_the_tool_about_a_wrist_on_the_reach_keeps_the_wrist_in_the_reach():
+    pose = _servo().fk(START)
+    wrist = pose.translation - pose.rotation.as_rotation_matrix @ REACH.wrist_offset
+    # The reach passes through the wrist, and the turn swings a site interpolation of the wrist out of it
+    reach = Reach(center=wrist - np.array([0.5, 0.0, 0.0]), radius_m=0.5, wrist_offset=REACH.wrist_offset)
+    servo = _servo(reach=reach)
+    turned = geom.Rotation.from_rotvec(np.array([0.0, 0.95 * np.pi, 0.0])) * pose.rotation
+    servo.start(START, 0.0)
+    servo.aim(geom.Transform3D(wrist + turned.as_rotation_matrix @ REACH.wrist_offset, turned), TICK_S)
+    out = servo.step(TICK_S)
+    assert out.limits == Limit.LEAD_CAPPED
+    goal = servo.fk(out.goal)
+    assert np.linalg.norm(goal.translation - goal.rotation.as_rotation_matrix @ REACH.wrist_offset - reach.center) < 0.5
+    assert np.linalg.norm(goal.translation - pose.translation) <= servo.tuning.lead_m + 1e-3
+    assert (pose.rotation.inv * goal.rotation).angle <= servo.tuning.lead_rad + 1e-6
+
+
 def test_a_stream_that_stops_brings_the_arm_to_rest_on_the_last_target_without_passing_it():
     servo = _servo(hold_after_s=0.3)
     target = _moved(servo, (0.0, 0.3, 0.0))

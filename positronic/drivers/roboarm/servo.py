@@ -67,13 +67,13 @@ class ServoModel:
 class ServoTuning:
     """How the servo follows a stream.
 
-    The target of one IK step lies on the way from the pose of the IK state to the streamed target, at most ``lead_m``
-    and ``lead_rad`` ahead. In the IK, a turn of 1 rad about the tool axis (the z axis of the site) weighs as
-    ``turn_cost_m_per_rad`` m, and a tilt of the tool axis by 1 rad weighs as ``tilt_cost_m_per_rad`` m. So the IK
-    gives up the turn about the tool axis first, then the tilt, then the point. While the target lies past the reach,
-    both weigh ``past_reach_rotation_scale`` times as much, so the arm keeps the grip and gives up the point. The IK
-    state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint ``limit_margin_rad`` inside its range. A
-    late tick moves the output on by ``max_catch_up_s`` at most.
+    The target of one IK step lies at most ``lead_m`` and ``lead_rad`` ahead of the pose of the IK state, and its wrist
+    point lies on the line to the wrist point of the streamed target. In the IK, a turn of 1 rad about the tool axis
+    (the z axis of the site) weighs as ``turn_cost_m_per_rad`` m, and a tilt of the tool axis by 1 rad weighs as
+    ``tilt_cost_m_per_rad`` m. So the IK gives up the turn about the tool axis first, then the tilt, then the point.
+    While the target lies past the reach, both weigh ``past_reach_rotation_scale`` times as much, so the arm keeps the
+    grip and gives up the point. The IK state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint
+    ``limit_margin_rad`` inside its range. A late tick moves the output on by ``max_catch_up_s`` at most.
     """
 
     lead_m: float = 0.02
@@ -190,19 +190,23 @@ class Servo:
         """``target`` within the reach, and within the lead cap of ``ik_pose``, the pose of the IK state."""
         limits = Limit.NONE
         reach = self.arm.reach
-        p = np.array(target.translation, dtype=np.float64)
-        offset = target.rotation.as_rotation_matrix @ reach.wrist_offset
-        out = p - offset - reach.center
+        wrist = target.translation - target.rotation.as_rotation_matrix @ reach.wrist_offset
+        out = wrist - reach.center
         if (far := float(np.linalg.norm(out))) > reach.radius_m:
-            p, limits = reach.center + out * (reach.radius_m / far) + offset, limits | Limit.OUT_OF_REACH
-        clamped = geom.Transform3D(p, target.rotation)
-        ahead = float(np.linalg.norm(p - ik_pose.translation))
+            wrist, limits = reach.center + out * (reach.radius_m / far), limits | Limit.OUT_OF_REACH
+        ik_wrist = ik_pose.translation - ik_pose.rotation.as_rotation_matrix @ reach.wrist_offset
         turn = (ik_pose.rotation.inv * target.rotation).angle
+        # The site moves by the shift of the wrist plus the arc of the offset at most
+        ahead = float(np.linalg.norm(wrist - ik_wrist)) + turn * float(np.linalg.norm(reach.wrist_offset))
         # One fraction for the shift and the turn keeps their ratio, so the IK settles where the weighted error is least
         fraction = min(1.0, self.tuning.lead_m / max(ahead, 1e-12), self.tuning.lead_rad / max(turn, 1e-12))
         if fraction < 1.0:
-            clamped, limits = ik_pose.interpolate(clamped, fraction), limits | Limit.LEAD_CAPPED
-        return clamped, limits
+            rotation, limits = ik_pose.rotation.interpolate(target.rotation, fraction), limits | Limit.LEAD_CAPPED
+            # The wrist stays on the line between two wrist points in the reach, so it stays in the reach
+            wrist = ik_wrist + fraction * (wrist - ik_wrist)
+        else:
+            rotation = target.rotation
+        return geom.Transform3D(wrist + rotation.as_rotation_matrix @ reach.wrist_offset, rotation), limits
 
     def _smallest_singular_value(self, q: np.ndarray) -> float:
         """The smallest singular value of the Jacobian of the site at ``q``, with the turn rows in the site frame,
