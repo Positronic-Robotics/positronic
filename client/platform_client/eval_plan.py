@@ -12,7 +12,16 @@ from collections import Counter
 from pathlib import Path
 from typing import Annotated, ClassVar, Generic, Literal, Self
 
-from platform_client.enums import CameraVantage, EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
+from platform_client.enums import (
+    CameraVantage,
+    EndpointKind,
+    Placement,
+    RequestType,
+    RigShape,
+    StartPose,
+    TeleopOperator,
+    Wire,
+)
 from platform_client.ids import OrgSlug, SubmissionId, TransactionKey
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from platform_client.policy_images import PolicyImage
@@ -355,8 +364,8 @@ class _EndpointBase(Cascade):
     query: SessionQuery | None = Field(default=None, min_length=1)
     # The `spec` of the policy that the server at a remote endpoint's address serves, as a served endpoint names it.
     policy_spec: str | None = Field(default=None, min_length=1)
-    # True when a person drives the arm through the server at a remote endpoint's address, in place of a policy.
-    teleop: StrictBool | None = None
+    # Who drives the arm through the teleop server at a remote endpoint's address, in place of a policy.
+    teleop: Slugged[TeleopOperator] | None = None
 
     @model_validator(mode='before')
     @classmethod
@@ -495,7 +504,7 @@ class _EndpointBase(Cascade):
 
     @model_validator(mode='after')
     def _a_teleop_server_is_a_remote_address(self) -> Self:
-        if self.teleop:
+        if self.teleop is not None:
             self._refuse_off_a_remote_address(
                 'teleop', 'a person drives the arm through a teleop server at an address the caller provides'
             )
