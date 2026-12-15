@@ -1,6 +1,7 @@
 import io
 import json
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -113,17 +114,42 @@ def test_an_image_observation_gives_each_camera_the_pixels_of_its_own_transform(
         np.testing.assert_array_equal(encoded[f'image.{name}'], expected, strict=True)
 
 
-def test_an_image_observation_resizes_the_cameras_of_one_size_on_parallel_threads(monkeypatch):
+@pytest.fixture
+def image_cpus(monkeypatch):
+    """Set the count of CPUs that the image codecs see. The codecs start a new shared pool, and the test stops it."""
+    monkeypatch.setattr(image_codecs, '_pool', None)
+    yield lambda count: monkeypatch.setattr(image_codecs, '_available_cpus', lambda: count)
+    if image_codecs._pool is not None:
+        image_codecs._pool.shutdown()
+
+
+def _concurrency_check(cpus: int, calls: int) -> Callable[[], None]:
+    """A check for each of ``calls`` calls. With a CPU for each call, all calls must run at the same time: one after
+    another breaks the barrier. With one CPU, each call must run on the calling thread."""
+    caller = threading.current_thread()
+    barrier = threading.Barrier(calls, timeout=5)
+
+    def check() -> None:
+        if cpus >= calls:
+            barrier.wait()
+        else:
+            assert threading.current_thread() is caller
+
+    return check
+
+
+@pytest.mark.parametrize('cpus', [1, 3])
+def test_an_image_observation_resizes_the_cameras_of_one_size_on_a_thread_for_each_cpu(cpus, image_cpus, monkeypatch):
+    image_cpus(cpus)
     cameras = ('a', 'b', 'c')
-    # Each resize waits until all cameras resize at the same time; one after another breaks the barrier.
-    barrier = threading.Barrier(len(cameras), timeout=5)
+    check = _concurrency_check(cpus, len(cameras))
     transform_alone = TransformImages.transform_frame
 
-    def transform_together(self, frame):
-        barrier.wait()
+    def checked_transform(self, frame):
+        check()
         return transform_alone(self, frame)
 
-    monkeypatch.setattr(TransformImages, 'transform_frame', transform_together)
+    monkeypatch.setattr(TransformImages, 'transform_frame', checked_transform)
     codec = image_inference({name: (name, (64, 48)) for name in cameras})
     frame = np.zeros((600, 960, 3), dtype=np.uint8)
     encoded = codec.encode(dict.fromkeys(cameras, frame))
@@ -546,17 +572,18 @@ class TestEncodeImages:
         assert isinstance(restored, EncodeImages)
         assert restored.to_spec() == description
 
-    def test_an_opencv_encoder_encodes_the_images_on_parallel_threads(self, monkeypatch):
+    @pytest.mark.parametrize('cpus', [1, 3])
+    def test_an_opencv_encoder_encodes_the_images_on_a_thread_for_each_cpu(self, cpus, image_cpus, monkeypatch):
+        image_cpus(cpus)
         cameras = ('a', 'b', 'c')
-        # Each encode waits until all cameras encode at the same time; one after another breaks the barrier.
-        barrier = threading.Barrier(len(cameras), timeout=5)
+        check = _concurrency_check(cpus, len(cameras))
         opencv_jpeg = image_codecs.opencv_jpeg
 
-        def encode_together(frame, quality):
-            barrier.wait()
+        def checked_encode(frame, quality):
+            check()
             return opencv_jpeg(frame, quality)
 
-        monkeypatch.setattr(image_codecs, 'opencv_jpeg', encode_together)
+        monkeypatch.setattr(image_codecs, 'opencv_jpeg', checked_encode)
         frame = np.zeros((480, 640, 3), dtype=np.uint8)
         encoded = EncodeImages(encoder=JpegEncoder.OPENCV).encode(dict.fromkeys(cameras, frame))
         restored = serialization.deserialise(serialization.serialise(encoded))

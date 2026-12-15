@@ -21,13 +21,6 @@ from positronic.utils import check_positive_int
 from .base import Codec
 from .observation import SelectObservationFields
 
-
-def _image_paths(paths: list[list[str | int]]) -> tuple[tuple[str | int, ...], ...]:
-    if any(type(part) not in (str, int) for path in paths for part in path):
-        raise ValueError('Image paths contain only mapping keys and list indices')
-    return tuple(tuple(path) for path in paths)
-
-
 # One pool for all image codecs: a new pool for each call costs about 2 ms of thread starts on a loaded Jetson.
 _pool: ThreadPoolExecutor | None = None
 _pool_lock = threading.Lock()
@@ -49,11 +42,14 @@ T = TypeVar('T')
 R = TypeVar('R')
 
 
+def _available_cpus() -> int:
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+
+
 def _map_on_threads(fn: Callable[[T], R], items: Sequence[T], pixels: int) -> list[R]:
     """``fn`` of each item, in order: on parallel threads when the items hold ``_MIN_PARALLEL_PIXELS`` or more."""
     global _pool
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
-    workers = min(_MAX_WORKERS, cpus)
+    workers = min(_MAX_WORKERS, _available_cpus())
     if min(len(items), workers) <= 1 or pixels < _MIN_PARALLEL_PIXELS:
         return [fn(item) for item in items]
     with _pool_lock:  # One check and one assignment; the executor starts its threads in `map`, not here.
@@ -76,6 +72,12 @@ class JpegEncoder(Enum):
 
     PILLOW = 'pillow'
     OPENCV = 'opencv'
+
+
+def _image_paths(paths: list[list[str | int]]) -> tuple[tuple[str | int, ...], ...]:
+    if any(type(part) not in (str, int) for path in paths for part in path):
+        raise ValueError('Image paths contain only mapping keys and list indices')
+    return tuple(tuple(path) for path in paths)
 
 
 class EncodeImages(Codec):
