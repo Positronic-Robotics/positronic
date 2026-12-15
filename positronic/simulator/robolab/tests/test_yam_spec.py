@@ -7,6 +7,7 @@ import mujoco
 import numpy as np
 import pytest
 
+import positronic.cfg.hardware.roboarm as roboarm_cfg
 from positronic import keys
 from positronic.cfg import embodiment
 from positronic.simulator.env_server import protocol
@@ -149,6 +150,16 @@ def test_the_stand_is_under_the_plate_and_reaches_the_table_top():
     assert y0 <= -spec.PLATE_SIZE[1] / 2 and spec.PLATE_SIZE[1] / 2 <= y1
     assert z1 == 0.0
     assert 'PhysicsCollisionAPI' in spec.stand_usda()
+
+
+def test_the_plate_in_the_rig_world_is_the_yambox_plate_obstacle():
+    plate = roboarm_cfg.yambox_plate.instantiate()
+    root_x, root_y, root_z = spec.ROOT_IN_RIG_WORLD
+    (length, width), center = spec.PLATE_SIZE, spec.PLATE_CENTER_X
+    lower = (root_x + center - length / 2, root_y - width / 2, root_z)
+    upper = (root_x + center + length / 2, root_y + width / 2, root_z + spec.PLATE_THICKNESS)
+    assert lower == pytest.approx(plate.lower)
+    assert upper == pytest.approx(plate.upper)
 
 
 def test_the_arm_mounts_in_the_rig_world_are_those_of_the_rig():
