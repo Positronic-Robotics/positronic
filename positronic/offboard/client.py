@@ -556,7 +556,9 @@ class InferenceClient:
                 headers = conn.response_headers(min(STATUS_UPDATE_TIMEOUT_S, time_left(ready_by)))
                 if headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
                     raise RuntimeError('This server does not support session arguments')
-                conn.send(opening_arguments, timeout=time_left(ready_by))
+                # The server can refuse and end the call before the transport confirms the write.
+                with suppress(wire.PeerDisconnected):
+                    conn.send(opening_arguments, timeout=time_left(ready_by))
             return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)
         except BaseException:
             try:
