@@ -448,6 +448,21 @@ eval: molmo.franka_pick_mini_full
 sample: {percent: 10, seed: 7}           # or {count: 50, seed: 7}
 ```
 
+A `private_eval` plan that names an eval may state `resumes`: the id of a failed run of the same eval
+and org. The run takes only the trials that the failed run did not score, in the eval's own order. The
+platform refuses a run that did not fail, a run that scored no episode, a run that failed on a fault of
+the platform, and a run of a sample. A run that failed on a fault of the platform costs no credits, so
+run the whole eval again. A resume may resume a resumed run: it takes the trials that no run of the
+chain scored. A `nebius_competition` plan, a plan that states its tasks and a plan with a `sample`
+refuse `resumes`. `submissions.get` of the run shows `resumes`, and its eval shows `combined_scores`:
+the score over the resumed runs and this run, as one run of the whole eval.
+
+```yaml
+request_type: {type: private_eval, org: acme}
+eval: molmo.franka_pick_mini_full
+resumes: 4f2a9c01d3e5b678                 # the id of the failed run
+```
+
 An `image` endpoint whose registry serves no anonymous caller states `image_credential`. A plan
 file names the registry user and the FILE the password is in. `positronic eval run --from-file`
 reads it as `EvalPlan[EndpointFile]`, then `plan_with_secrets_read` gives the `EvalPlan`

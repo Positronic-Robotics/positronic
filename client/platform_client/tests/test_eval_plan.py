@@ -40,7 +40,7 @@ from platform_client.eval_plan import (
     plan_with_secrets_read,
     token_from_file,
 )
-from platform_client.ids import OrgSlug
+from platform_client.ids import OrgSlug, SubmissionId
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
@@ -1504,3 +1504,45 @@ def test_a_dagger_request_takes_only_a_boolean(option):
             'episodes_per_endpoint': 1,
             'dagger': option,
         })
+
+
+def a_resume(**over) -> EvalPlan:
+    fields = {'request_type': PRIVATE, 'eval': 'molmo.x', 'endpoints': [_IMAGE_ENTRY], 'resumes': '2a'}
+    return EvalPlan.model_validate({**fields, **over})
+
+
+def test_a_private_plan_of_a_named_eval_resumes_a_run_by_its_id():
+    plan = a_resume()
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
+    assert plan.model_dump(mode='json')['resumes'] == '2a'
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_plan_that_resumes_no_run_omits_the_field_from_its_dump(mode: str):
+    assert 'resumes' not in plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x')).model_dump(mode=mode)
+
+
+def test_a_resume_states_its_retries_per_episode():
+    plan = a_resume(endpoints=[{**_IMAGE_ENTRY, 'retries_per_episode': 2}])
+    assert plan.resumes is not None and plan.endpoints[0].retries_per_episode == 2
+
+
+def test_a_competition_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='a nebius_competition plan resumes the run 2a'):
+        a_resume(request_type={'type': 'nebius_competition'})
+
+
+def test_a_plan_that_states_its_tasks_resumes_no_run():
+    with pytest.raises(ValidationError, match='states its tasks and resumes the run 2a'):
+        a_plan(resumes='2a')
+
+
+def test_a_sampled_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='states a sample and resumes the run 2a'):
+        a_resume(sample={'count': 5})
+
+
+def test_a_resume_names_the_run_by_its_hex_id():
+    with pytest.raises(ValidationError, match='resumes'):
+        a_resume(resumes='not-hex')
