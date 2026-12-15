@@ -79,8 +79,9 @@ the corresponding receive state. For example, `EncodeVideo` starts each camera s
 fresh H.264 decoder can read.
 
 The server declares the client stack and owns the order in which it applies incoming requests to session state.
-For `EncodeVideo` and `ChangesOnly`, keep `Session(max_in_flight=1)` (the default) so encoding, sending, and
-decoding all follow submission order. A server that pipelines requests must preserve the order its codec requires.
+`RemotePolicy` runs a stack that holds a codec whose encode reads the state of the previous encode, such as
+`EncodeVideo` or `ChangesOnly`, one call at a time, whatever `max_in_flight` the server declares. Encoding, sending,
+and decoding then follow submission order. A server that pipelines requests must preserve the order its codec requires.
 A scheduler's `call_id` identifies submission order and can be used to reorder independently encoded observations.
 For H.264, the decoder needs frames in the order the encoder produced them.
 Place the codec inside the inference schedule so its state advances only for observations the schedule sends.
@@ -256,7 +257,7 @@ Both take an `EEFrame`: a site and an offset from it. A DROID checkpoint takes `
 
 A server built on positronic states its frame with the same configs: a server built for poses at the Franka Hand point, the FR3's `F_T_EE`, puts `ChangeEEFrame(cfg.codecs.franka_hand_frame.instantiate())` in its pipeline. A version 1 `change_ee_frame` spec is refused as an unsupported version.
 
-A `CartesianDelta` is the one command this cannot convert on its own: a delta has no anchor pose, so it carries `frame` and the driver composes it where the measured pose lives.
+A `CartesianDelta` is the one command this cannot convert on its own: a delta has no anchor pose, so it carries `frame` and the driver composes it at its own control frame.
 
 ## Control mode
 

@@ -37,7 +37,7 @@ class GrpcServerConnection(server_wire.ServerConnection):
     ):
         self._requests = requests
         self._context = context
-        self._headers = headers
+        self.headers = headers
         self._served_address = served_address
 
     @property
@@ -50,15 +50,11 @@ class GrpcServerConnection(server_wire.ServerConnection):
 
     @property
     def session_path(self) -> str:
-        return self._headers.get(SESSION_PATH_HEADER, wire.SESSION_PATH)
+        return self.headers.get(SESSION_PATH_HEADER, wire.SESSION_PATH)
 
     @property
     def query_params(self) -> list[tuple[str, str]]:
-        return parse_qsl(self._headers.get(SESSION_QUERY_HEADER, ''), keep_blank_values=True)
-
-    @property
-    def session_purpose(self) -> str | None:
-        return self._headers.get(wire.SESSION_PURPOSE_HEADER)
+        return parse_qsl(self.headers.get(SESSION_QUERY_HEADER, ''), keep_blank_values=True)
 
     async def send(self, message: bytes) -> None:
         try:
@@ -118,6 +114,8 @@ class GrpcWire(server_wire.Wire):
         session: server_wire.SessionHandler,
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
+        *,
+        accept_arguments: bool = True,
     ) -> None:
         """Bind the gRPC port, which carries sessions and the keepalive call."""
 
@@ -130,6 +128,10 @@ class GrpcWire(server_wire.Wire):
                 refusal = f'No session on {conn.session_path!r}; sessions open on {wire.SESSION_PATH}'
                 await context.abort(grpc.StatusCode.NOT_FOUND, refusal)
             try:
+                if accept_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) == wire.SESSION_ARGUMENTS_VALUE:
+                    await context.send_initial_metadata((
+                        (wire.SESSION_ARGUMENTS_HEADER, wire.SESSION_ARGUMENTS_VALUE),
+                    ))
                 await session(conn)
             except Exception as e:
                 # The session reports its own errors over the stream. One that reaches here reaches the client

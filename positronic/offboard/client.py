@@ -14,7 +14,7 @@ from positronic_wire.wire import ClientWire
 
 from positronic import telemetry, telemetry_keys
 from positronic.offboard import protocol as legacy_protocol
-from positronic.utils import check_positive_int
+from positronic.utils import check_finite_positive, check_positive_int
 from positronic.utils.opening import opening_cancellation
 from positronic.utils.versions import Version, resolve_version
 
@@ -33,6 +33,8 @@ DEFAULT_CONNECT_DEADLINE = 900.0
 DEFAULT_UNRESOLVED_HOST_DEADLINE = 300.0
 # How often a pause between connect attempts asks the caller's cancel.
 CANCEL_POLL_S = 0.1
+# A server that declares this limit consumes live observations once. A new connection needs a new run.
+LIVE_FRAME_TIMEOUT_S = 'live_frame_timeout_s'
 # How long ``infer`` retries to rebuild a connection that dropped before its first answer.
 # FOOTGUN: the arm holds its last setpoint throughout, and an attended trial (``timeout_sec=None``) has no
 # episode deadline behind this one to end that stall.
@@ -83,11 +85,18 @@ class Dial(NamedTuple):
     connect_ms: float
 
 
+class Reply(NamedTuple):
+    """What one inference returned, and the bytes of the answer as the wire carried it."""
+
+    result: Any
+    received: bytes
+
+
 class InferenceSession:
     """One connection using the protocol declared by its server. Finish inference before closing it.
 
     ``reopen`` returns a new session on the same server. A connection that drops before the server's first
-    answer reconnects through it, once, and sends the observation again. ``ready_by`` is the
+    answer reconnects through it once unless the server requires single-use live frames. ``ready_by`` is the
     ``time.monotonic()`` instant past which the status handshake waits for no further update. ``dial`` is the
     dial that opened ``conn``, which the first send records.
     """
@@ -113,6 +122,11 @@ class InferenceSession:
             'policy protocol',
         )
         self._metadata = ready[protocol.META]
+        if LIVE_FRAME_TIMEOUT_S in self._metadata:
+            limit = self._metadata[LIVE_FRAME_TIMEOUT_S]
+            check_finite_positive(limit, LIVE_FRAME_TIMEOUT_S)
+            self._infer_timeout = min(infer_timeout, limit)
+            self._reopen = None
         self._max_in_flight = check_positive_int(ready.get(protocol.MAX_IN_FLIGHT, 1), protocol.MAX_IN_FLIGHT)
         self._session_id = None if self._protocol is protocol.ProtocolVersion.V1 else ready[protocol.SESSION_ID]
         self._usage: dict[str, Any] | None = None
@@ -222,6 +236,10 @@ class InferenceSession:
         The first answer establishes the session before further sends, so a startup reconnect cannot
         lose queued observations.
         """
+        return self.infer_reply(obs).result
+
+    def infer_reply(self, obs: dict[str, Any]) -> Reply:
+        """``infer``, with the bytes of the answer that carried its result."""
         self.served_timing = self.wire_timing = {}
         self.sent_alone = None
         with self._startup:
@@ -229,17 +247,18 @@ class InferenceSession:
                 return self._first_call(obs)
         return self._round_trip(obs)
 
-    def _first_call(self, obs: dict[str, Any]) -> Any:
+    def _first_call(self, obs: dict[str, Any]) -> Reply:
         if self._closed:
             raise wire.PeerDisconnected('The inference session is closed')
         try:
             return self._round_trip(obs)
         except wire.PeerDisconnected as dropped:
             # After an answer the server's session holds state for this episode, which a new session lacks.
-            if self._reopen is None or self._answered:
+            reopen = self._reopen
+            if reopen is None:
                 raise
             logger.warning('Inference connection dropped before its first answer (%s); reconnecting', dropped)
-            self._adopt(self._reopen())
+            self._adopt(reopen())
             # A second drop is a server that cannot serve this observation, and reaches the caller.
             return self._round_trip(obs)
 
@@ -274,16 +293,14 @@ class InferenceSession:
         reopened.close()
         raise RuntimeError('The inference session is closing')
 
-    def _round_trip(self, obs: dict[str, Any]) -> Any:
+    def _round_trip(self, obs: dict[str, Any]) -> Reply:
         self.served_timing = self.wire_timing = {}
         request = (
             obs
             if self._protocol is protocol.ProtocolVersion.V1
             else {protocol.SESSION_ID: self._session_id, protocol.OBSERVATION: obs}
         )
-        serialised = (
-            serialization.serialise(request) if self._protocol is protocol.ProtocolVersion.V3 else serialise(request)
-        )
+        serialised = self.serialise(request)
         logger.debug('Size of serialised obs: %1.f KiB', len(serialised) / 1024)
         send_attrs: dict[str, Any] = {telemetry_keys.ATTR_WIRE_BYTES: len(serialised)}
         send_started = time.time_ns()
@@ -327,7 +344,7 @@ class InferenceSession:
             if sent_alone and protocol.TIMING_RECEIVED_NS in served and protocol.TIMING_SENT_NS in served:
                 wire_timing[UPLINK_MS] = (served[protocol.TIMING_RECEIVED_NS] - send_started) / 1e6
                 wire_timing[DOWNLINK_MS] = (answered - served[protocol.TIMING_SENT_NS]) / 1e6
-            return result
+            return Reply(result, received)
         except TimeoutError:
             # The observation is in flight but unanswered; the server's late response would sit in the socket and
             # the next ``recv`` would pair it with a future observation. Close so the desynced session can't be
@@ -347,6 +364,10 @@ class InferenceSession:
                     self._pending.remove(token)
                 self._responses.notify_all()
 
+    def serialise(self, value: Any) -> bytes:
+        """``value`` in the encoding of this session's protocol."""
+        return serialization.serialise(value) if self._protocol is protocol.ProtocolVersion.V3 else serialise(value)
+
     def _connection_attrs(self) -> dict[str, Any]:
         """The connection's attributes of the send about to go out on it. Call it under the send lock."""
         if self._sent_on_conn:
@@ -360,6 +381,7 @@ class InferenceSession:
 
     def _decode_answer(self, received: bytes) -> Any:
         self._answered = True
+        self._reopen = None
         response = (
             serialization.deserialise(received)
             if self._protocol is protocol.ProtocolVersion.V3
@@ -383,6 +405,7 @@ class InferenceSession:
         """End the server session and wait for its cleanup before closing the connection."""
         with self._send_lock:
             self._closing = True
+            self._reopen = None
         with self._responses:
             drained = self._responses.wait_for(lambda: not self._pending or self._closed, timeout=self._infer_timeout)
             if not drained:
@@ -507,7 +530,11 @@ class InferenceClient:
         self.reconnect_deadline = reconnect_deadline
 
     def _open_session(
-        self, ready_by: float, reopen: Callable[[], InferenceSession] | None, open_timeout: float
+        self,
+        ready_by: float,
+        reopen: Callable[[], InferenceSession] | None,
+        open_timeout: float,
+        opening_arguments: bytes | None,
     ) -> InferenceSession:
         """One attempt at a session, whose dial waits ``open_timeout`` at most and whose handshake waits for no
         status update past the ``time.monotonic()`` instant ``ready_by``. The connection closes when the handshake
@@ -517,9 +544,19 @@ class InferenceClient:
         transport handler, and a connection may hold a reader thread until it is closed.
         """
         dial_started = time.monotonic()
-        conn = self._wire.dial(self._address, self.headers, open_timeout)
+        headers = self.headers
+        if headers and any(name.lower() == wire.SESSION_ARGUMENTS_HEADER for name in headers):
+            raise ValueError(f'{wire.SESSION_ARGUMENTS_HEADER} is reserved for session arguments')
+        if opening_arguments is not None:
+            headers = {**(headers or {}), wire.SESSION_ARGUMENTS_HEADER: wire.SESSION_ARGUMENTS_VALUE}
+        conn = self._wire.dial(self._address, headers, open_timeout)
         dial = Dial(self.session_url, (time.monotonic() - dial_started) * 1000.0)
         try:
+            if opening_arguments is not None:
+                headers = conn.response_headers(min(STATUS_UPDATE_TIMEOUT_S, time_left(ready_by)))
+                if headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
+                    raise RuntimeError('This server does not support session arguments')
+                conn.send(opening_arguments, timeout=time_left(ready_by))
             return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)
         except BaseException:
             try:
@@ -528,7 +565,13 @@ class InferenceClient:
                 raise RuntimeError(f'Could not close the failed connection to {self.session_url}') from error
             raise
 
-    def new_session(self, cancelled: Callable[[], bool] | None = None) -> InferenceSession:
+    def new_session(
+        self,
+        cancelled: Callable[[], bool] | None = None,
+        *,
+        args: tuple[Any, ...] = (),
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> InferenceSession:
         """Creates a new inference session on the server's model.
 
         Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it. A rollout supplies
@@ -537,9 +580,17 @@ class InferenceClient:
         ``SessionOpeningCancelled``. An attempt in flight finishes first, and its dial waits ``open_timeout`` at most.
         A ready session gets at most one cancellation poll interval, within the opening deadline, to acknowledge close.
         """
+        opening_arguments = (
+            serialization.serialise({protocol.ARGS: args, protocol.KWARGS: dict(kwargs or {})})
+            if args or kwargs
+            else None
+        )
+        if opening_arguments is not None and len(opening_arguments) > wire.MAX_MESSAGE_BYTES:
+            raise ValueError(f'Serialized session arguments exceed the {wire.MAX_MESSAGE_BYTES}-byte message limit')
         return self._connect(
             self.connect_deadline,
-            reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
+            opening_arguments,
+            reopen=lambda: self._connect(self.reconnect_deadline, opening_arguments, reopen=None),
             cancelled=opening_cancellation(cancelled),
         )
 
@@ -565,13 +616,14 @@ class InferenceClient:
     def _connect(
         self,
         deadline_sec: float,
+        opening_arguments: bytes | None,
         reopen: Callable[[], InferenceSession] | None,
         cancelled: Callable[[], bool] | None = None,
     ) -> InferenceSession:
         """A session on the server, retrying a cold backend, by ``deadline_sec`` of wall clock from now."""
         deadline = time.monotonic() + deadline_sec
         session, last_refusal = self._retry(
-            deadline, lambda timeout: self._open_session(deadline, reopen, timeout), cancelled
+            deadline, lambda timeout: self._open_session(deadline, reopen, timeout, opening_arguments), cancelled
         )
         try:
             if cancelled is not None and cancelled():
