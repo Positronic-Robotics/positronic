@@ -993,6 +993,14 @@ class SlowModel:
         self._pending = None
 
 
+def test_ordinary_polling_stays_compatible_with_version_one():
+    old = {'name': 'hold_latest_commands', 'version': 1, 'args': {'fps': 10}}
+    assert HoldLatestCommands(fps=10).to_spec() == old
+    assert spec.from_spec(old).to_spec() == old
+    with pytest.raises(TypeError):
+        spec.from_spec({**old, 'args': {'fps': 10, 'wait_for_first': True}})
+
+
 def test_a_required_first_reply_precedes_any_step(execution):
     runtime, _ = execution
     poll = HoldLatestCommands(fps=10, wait_for_first=True)
@@ -2599,7 +2607,7 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
-        'hold_latest_commands': HoldLatestCommands(fps=10),
+        'hold_latest_commands': HoldLatestCommands(fps=10, wait_for_first=True),
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),
