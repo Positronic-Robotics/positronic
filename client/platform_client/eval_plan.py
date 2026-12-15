@@ -26,6 +26,7 @@ from pydantic import (
     SecretStr,
     SerializationInfo,
     SerializerFunctionWrapHandler,
+    StrictBool,
     field_serializer,
     model_serializer,
     model_validator,
@@ -691,7 +692,7 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     that `request_type` names.
     """
 
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample')
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample', 'dagger')
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
@@ -712,6 +713,18 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     transaction_key: TransactionKey | None = Field(default=None, min_length=1)
     # The trials of the named eval this run takes. None runs every trial.
     sample: Sample | None = None
+    # A rig operator may take control of the arm and hand it back to the model in each episode.
+    dagger: StrictBool | None = None
+
+    @model_validator(mode='after')
+    def _dagger_uses_an_attended_rig(self) -> Self:
+        if self.dagger and (
+            not isinstance(self.request_type, PrivateEval)
+            or self.names_an_eval
+            or self.rig_shape is not RigShape.franka
+        ):
+            raise ValueError('DAgger needs a private Franka plan with explicit tasks')
+        return self
 
     @property
     def names_an_eval(self) -> bool:

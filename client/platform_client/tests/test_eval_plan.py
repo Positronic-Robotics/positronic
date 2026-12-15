@@ -1388,3 +1388,22 @@ def test_a_sample_states_its_size_as_a_count_or_a_percent(sizes: dict):
 def test_a_plan_that_states_its_tasks_takes_no_sample():
     with pytest.raises(ValidationError, match='a sample draws from the trials of the eval a plan names'):
         a_plan(sample={'count': 1})
+
+
+@pytest.mark.parametrize('other', [{'rig_shape': 'yam'}, {'eval': 'fake.smoke', 'tasks': []}])
+def test_dagger_requires_an_attended_franka_with_explicit_tasks(other):
+    plan = {'request_type': PRIVATE, 'endpoints': [remote('base')], 'tasks': [SPOONS], 'episodes_per_endpoint': 1}
+    with pytest.raises(ValidationError, match='DAgger needs a private Franka plan'):
+        EvalPlan.model_validate({**plan, **other, 'dagger': True})
+
+
+@pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])
+def test_a_dagger_request_takes_only_a_boolean(option):
+    with pytest.raises(ValidationError, match='dagger'):
+        EvalPlan.model_validate({
+            'request_type': PRIVATE,
+            'endpoints': [remote('base')],
+            'tasks': [SPOONS],
+            'episodes_per_endpoint': 1,
+            'dagger': option,
+        })
