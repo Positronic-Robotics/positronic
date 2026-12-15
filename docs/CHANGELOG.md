@@ -14,7 +14,7 @@
 - A plan or a task can name `clutter_objects`: objects of the object kit, by their kit names, that go on the table of each run beside the task's own objects. The `clutter` draw adds its count on top of them, in the room that the named objects leave under the caps. A list names at least one object, and each object one time. `positronic-platform-client` goes to 0.47.56
 
 ### Platform client
-- An endpoint of a `private_eval` plan that names an eval can state `retries_per_episode`, from 0 to 10: the new tries of an episode that failed on the policy side. With no value, the platform tries such an episode 3 more times. A `nebius_competition` plan, a plan that states its tasks and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.57
+- An endpoint of a `private_eval` plan that names an eval can state `retries_per_episode`, from 0 to 10: the new tries of an episode that failed on the policy side. With no value, the platform tries such an episode 3 more times. A `nebius_competition` plan, a plan that states its tasks and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.58
 
 ## [0.4.15] - 2026-12-14
 
