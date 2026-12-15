@@ -1574,9 +1574,10 @@ def test_a_competition_plan_resumes_no_run():
         a_resume(request_type={'type': 'nebius_competition'})
 
 
-def test_a_plan_that_states_its_tasks_resumes_no_run():
-    with pytest.raises(ValidationError, match='states its tasks and resumes the run 2a'):
-        a_plan(resumes='2a')
+def test_a_plan_that_states_its_tasks_resumes_a_failed_rig_plan():
+    plan = a_plan(resumes='2a')
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
 
 
 def test_a_sampled_plan_resumes_no_run():
