@@ -2998,6 +2998,77 @@ def test_touch_waits_for_a_new_source_image_and_video_frame_after_each_camera_or
 
 
 @needs_node
+def test_only_a_new_give_up_hold_reaches_the_service_while_video_is_frozen():
+    script = (
+        _PHONE
+        + """
+        await start();
+        get('btnA').onpointerdown(point(0, 0));
+        await step();
+        get('btnA').onpointerup(point(0, 0));
+        await step({control: true});
+        get('up').onpointerdown(point(1, 0));
+        for (let i = 0; i < 3; i++) await step();
+        const last = sent.at(-1);
+        get('btnA').onpointerdown(point(2, 0));
+        get('btnB').onpointerdown(point(3, 0));
+        get('closeGrip').onpointerdown(point(4, 0));
+        get('btnCancel').onpointerdown(point(5, 0));
+        const released = await step();
+        const waiting = await step();
+        const paused = await step({control: false, tracked: false});
+        const disabled = ['btnA', 'btnB', 'closeGrip', 'up', 'btnCancel'].map(id => get(id).disabled);
+        get('btnA').onpointerdown(point(6, 0));
+        get('btnB').onpointerdown(point(7, 0));
+        get('btnCancel').onpointerdown(point(8, 0));
+        const held = [];
+        for (let i = 0; i <= 8; i++) held.push(await step());
+        const blocked = await step({control: true});
+        console.log(JSON.stringify({last, released, waiting, paused, disabled, held, blocked}));
+    """
+    )
+    result = _run_page_module('core.js', script, [])
+    assert result['released'] is result['waiting'] is result['blocked'] is None
+    assert result['disabled'] == [True, True, True, True, False]
+    assert result['paused']['position'] == result['last']['position']
+    assert not any(result['paused']['buttons'])
+    buttons = ButtonMap(1.0)
+    counts = (0,) * len(result['last']['presses'])
+    buttons.observe(ControllerButtons(counts, counts), 0)
+    events = []
+    # A service that missed the last Control sample must not receive that press after the pause.
+    for i, sample in enumerate([result['paused'], *result['held']]):
+        assert sample['position'] == result['last']['position']
+        assert sample['buttons'][Button.TRIGGER] == sample['buttons'][Button.A] == sample['buttons'][Button.B] == 0
+        events.extend(
+            buttons.events(ControllerButtons(tuple(sample['buttons']), tuple(sample['presses'])), i * 125_000_000)
+        )
+    assert events == [Event.GIVE_UP]
+
+
+@needs_node
+def test_a_state_request_from_before_the_release_cannot_enable_give_up():
+    script = (
+        _PHONE
+        + """
+        await start();
+        for (let i = 0; i < 5; i++) await step({control: true});
+        state.control = false;
+        const delayed = poll();
+        now += 125;
+        tick();
+        await delayed;
+        tick();
+        const pending = sent.at(-1);
+        const disabled = get('btnCancel').disabled;
+        await step();
+        console.log(JSON.stringify({pending, disabled, enabled: !get('btnCancel').disabled}));
+    """
+    )
+    assert _run_page_module('core.js', script, []) == {'pending': None, 'disabled': True, 'enabled': True}
+
+
+@needs_node
 def test_a_second_finger_changes_the_grip_while_the_first_steers():
     script = (
         _PHONE

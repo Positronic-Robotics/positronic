@@ -129,6 +129,7 @@ At a comfortable angle, press and hold **Hold to tilt**. Tilt from that angle to
 Both steering methods keep the gripper orientation fixed.
 
 Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
+If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
 Wait for live video and tap **Control** to resume. Reload the page to switch back to pose tracking.
 
 ### Two arms
