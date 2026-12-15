@@ -45,6 +45,15 @@ RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'
 SERVER_META = f'{POLICY_META}.{SERVER}'
+# The episode records the series ``name`` of ``Runtime.record`` as f'{LOG_PREFIX}{name}', so no output is named ``LOG``
+# or under it. The static items under ``LOG_META`` hold the version of the log and, by series, the counts of the
+# values that the log dropped from a full queue and of the values that it or the recording rejected.
+LOG = 'log'
+LOG_PREFIX = f'{OUTPUT_PREFIX}{LOG}.'
+LOG_META = 'policy_log'
+LOG_VERSION = 'version'
+LOG_DROPPED = 'dropped'
+LOG_REJECTED = 'rejected'
 
 OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'

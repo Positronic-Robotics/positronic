@@ -5809,7 +5809,7 @@ requires-dist = [
     { name = "positronic", extras = ["llm"], marker = "extra == 'llm-openai'" },
     { name = "positronic-eval-vocabulary", editable = "vocabulary" },
     { name = "positronic-evals", editable = "evals" },
-    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.10" },
+    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.12" },
     { name = "positronic-model-server", extras = ["websocket", "grpc"], editable = "model_server" },
     { name = "positronic-platform-client", editable = "client" },
     { name = "positronic-wire", extras = ["websocket", "grpc"], editable = "wire" },
@@ -5905,14 +5905,14 @@ requires-dist = [
 
 [[package]]
 name = "positronic-franka"
-version = "0.12.10"
+version = "0.12.12"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/89/fc/4c2b734ac9a5653ef5bdd178be6516c36c2fc647142ae0efa7d3dee19d71/positronic_franka-0.12.10.tar.gz", hash = "sha256:e5f4f45a9d6b0aa0adf128af274c58aacf881011045f77282d5e41231bd7d5f3", size = 1922965, upload-time = "2026-12-12T00:34:12.736Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/96/4d/3089e8b33780dd6f42f5cc6fffcc6c54e0dc2d4a870ad86566949faaeccb/positronic_franka-0.12.12.tar.gz", hash = "sha256:a7596ce3acd861ab210dbd3bb9fc21a5a47f25a3d93423876e9112a518354a90", size = 1924683, upload-time = "2026-12-15T04:06:37.282Z" }
 
 [[package]]
 name = "positronic-model-server"
@@ -5949,7 +5949,7 @@ provides-extras = ["websocket", "grpc"]
 
 [[package]]
 name = "positronic-platform-client"
-version = "0.47.55"
+version = "0.47.59"
 source = { editable = "client" }
 dependencies = [
     { name = "httpx" },

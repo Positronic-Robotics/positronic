@@ -3,6 +3,7 @@
 import json
 import threading
 from concurrent.futures import Future
+from contextlib import closing
 from datetime import date
 from sys import maxsize
 from typing import Any, cast
@@ -59,7 +60,7 @@ from positronic.policy.codecs.observation import (
     StateObservationCodec,
 )
 from positronic.policy.compatibility import CHUNKED_SCHEDULE, ObservationCodecV1, RTCScheduleV1
-from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus
 from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC
 from positronic.policy.processors import (
     ChunkedSchedule,
@@ -992,6 +993,65 @@ class SlowModel:
         assert self._pending is not None
         self._pending.set_result(actions)
         self._pending = None
+
+
+def test_ordinary_polling_stays_compatible_with_version_one():
+    old = {'name': 'hold_latest_commands', 'version': 1, 'args': {'fps': 10}}
+    assert HoldLatestCommands(fps=10).to_spec() == old
+    assert spec.from_spec(old).to_spec() == old
+    with pytest.raises(TypeError):
+        spec.from_spec({**old, 'args': {'fps': 10, 'synchronous': True}})
+
+
+@pytest.mark.parametrize('charge', [InferenceCharge.WALL, InferenceCharge.SERVER])
+def test_charged_simulation_refuses_synchronous_polls_before_the_first_call(charge):
+    infer = Mock(return_value=[{}])
+    with (
+        closing(Executor(lambda: 0, simulated=True, charge=charge)) as runtime,
+        closing(ExecutionRuntime(runtime)) as source,
+        closing(ExecutionRuntime(source)) as remote,
+    ):
+        for execution in (runtime, remote):
+            with pytest.raises(ValueError, match='InferenceCharge.NONE'):
+                execution.start(HoldLatestCommands(fps=10, synchronous=True), infer)
+        infer.assert_not_called()
+
+
+def test_real_time_allows_synchronous_polls_with_the_default_charge():
+    with closing(Executor(lambda: 0, simulated=False, charge=InferenceCharge.WALL)) as runtime:
+        with closing(runtime.start(HoldLatestCommands(fps=10, synchronous=True), lambda obs: [{MOTOR: 1}])) as run:
+            step = run.send({})
+            assert step is not None and step.commands == {MOTOR: 1}
+
+
+def test_a_required_first_reply_precedes_any_step(execution):
+    runtime, _ = execution
+    poll = HoldLatestCommands(fps=10, synchronous=True)
+    infer = Mock(side_effect=ConnectionError('lost'))
+    run = runtime.start(poll, infer)
+    with pytest.raises(ConnectionError, match='lost'):
+        run.send({})
+    infer.assert_called_once_with({})
+    run = runtime.start(poll, lambda obs: [{MOTOR: 1}])
+    assert run.send({}).commands == {MOTOR: 1}
+    run.close()
+
+
+def test_synchronous_polls_apply_each_switch_to_the_current_observation(execution):
+    runtime, clock = execution
+    poll = HoldLatestCommands(fps=10, synchronous=True)
+    # A release lets another source change the target before the next press.
+    infer = Mock(side_effect=lambda obs: [{MOTOR: obs[POSITION]} if obs else {}])
+    run = runtime.start(spec.from_spec(poll.to_spec()), infer)
+    assert run.send({POSITION: 0.8}).commands == {MOTOR: 0.8}
+    clock.advance_to_ns(100_000_000)
+    assert run.send({}).commands == {}
+    clock.advance_to_ns(150_000_000)
+    assert run.send({POSITION: 0.8}).commands == {}
+    clock.advance_to_ns(200_000_000)
+    assert run.send({POSITION: 0.15}).commands == {MOTOR: 0.15}
+    assert infer.call_count == 3
+    run.close()
 
 
 def test_hold_latest_commands_replaces_the_whole_reply(execution, monkeypatch):
@@ -2587,7 +2647,7 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
-        'hold_latest_commands': HoldLatestCommands(fps=10),
+        'hold_latest_commands': HoldLatestCommands(fps=10, synchronous=True),
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'encode_in_background': EncodeInBackground(EncodeImages([['camera']]), fps=30),
