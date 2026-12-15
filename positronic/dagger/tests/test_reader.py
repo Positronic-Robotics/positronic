@@ -18,6 +18,7 @@ from positronic.policy.control import CONTROL_END, CONTROL_SOURCE, MIX, NO_SOURC
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
 from positronic.teleop import protocol
+from positronic.utils import flatten_dict
 
 SOURCE = f'{OUTPUT_PREFIX}{CONTROL_SOURCE}'
 MODEL = f'{POLICY_META}.{BASE}.{SERVER}.{LICENSE}'
@@ -134,6 +135,8 @@ def test_no_corrections_for_a_record_without_a_takeover_or_with_mixed_commands(t
         {OPERATOR: 'none'},
         {OPERATOR: ['operator-terms']},
         {f'{POLICY_META}.{BASE}.{LICENSE}': 'restricted'},
+        flatten_dict({POLICY_META: {BASE: {LICENSE: {'weights': 'restricted'}}}}),
+        {f'{OPERATOR}.scope': 'restricted'},
     ],
 )
 def test_a_refused_record_contributes_no_correction(tmp_path, changes):

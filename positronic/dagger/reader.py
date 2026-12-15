@@ -77,16 +77,20 @@ class DaggerDataset(Dataset):
         if not self._is_finished_takeover(static):
             return
         sources = step_sources(record)
-        if MANAGER not in sources:
+        if MANAGER not in sources or not set(sources) <= {BASE, MANAGER, NO_SOURCE}:
             return
         uid = record.meta[META_UID]
         for source in set(sources) - {NO_SOURCE}:
             prefix = f'{POLICY_META}.{source}'
-            licenses = [static.get(f'{prefix}.{SERVER}.{LICENSE}')]
-            if f'{prefix}.{LICENSE}' in static:
-                licenses.append(static[f'{prefix}.{LICENSE}'])
-            if source not in (BASE, MANAGER) or any(not isinstance(v, str) or v not in self._allowed for v in licenses):
-                logging.warning('Skip record %s. Check the source %s and its licenses %s', uid, source, licenses)
+            server = f'{prefix}.{SERVER}.{LICENSE}'
+            direct = f'{prefix}.{LICENSE}'
+            # The recorder flattens structured declarations into child keys.
+            nested = any(name.startswith((f'{server}.', f'{direct}.')) for name in static)
+            terms = [static.get(server)]
+            if direct in static:
+                terms.append(static[direct])
+            if nested or any(not isinstance(term, str) or term not in self._allowed for term in terms):
+                logging.warning('Skip record %s. Check the licenses of %s', uid, source)
                 return
 
         instructions = record[eval_keys.INSTRUCTION]

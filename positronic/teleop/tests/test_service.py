@@ -3325,6 +3325,18 @@ def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video
     assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
 
 
+@pytest.mark.parametrize('terms', [None, 'MIT # research only', '1.3', '@operator'])
+def test_the_teleop_command_preserves_literal_station_terms(monkeypatch, terms):
+    if terms is None:
+        monkeypatch.delenv('POSITRONIC_INTERVENTION_LICENSE', raising=False)
+    else:
+        monkeypatch.setenv('POSITRONIC_INTERVENTION_LICENSE', terms)
+    with patch.object(command, 'TeleopService', side_effect=InterruptedError) as start:
+        with pytest.raises(InterruptedError):
+            command.serve.override(open_window=False, notice=None).instantiate()
+    assert start.call_args.kwargs.get('intervention_license') == terms
+
+
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
     # A message that comes later than the silence limit finds control off, so its presses must do nothing
     command_with = command.serve.override(silence_limit=0.1, open_window=False, notice=None)

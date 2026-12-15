@@ -40,9 +40,15 @@ with pos3.mirror(show_progress=False):
     print(migrate_dataset(corrections, str(output)))
 ```
 
+Use original station recordings. A custom Python task can change the recorded metadata.
+The [model server](../../docs/connect-your-model.md#state-the-end-effector-frame) must set `license`
+in its handshake metadata. The recording stores it as `inference.policy.base.server.license`.
+The [station](../teleop/README.md#record-operator-terms) supplies the operator terms separately.
+
 The reader requires a finished DAgger session with `manager.server.effective_params.takeover` set to true.
 It excludes failures, faults, cancellations and give-ups. Each source that drove must state an allowed
 server license. Any additional license on that source must also be allowed.
+Use a single string for each license. The reader rejects structured terms.
 
 Each continuous run of `manager` steps with one instruction becomes one episode.
 A model step or a hold (`none`) ends the run. Each correction keeps the original `record_uid`
