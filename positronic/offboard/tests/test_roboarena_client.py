@@ -80,7 +80,7 @@ def test_the_send_and_the_answer_of_an_exchange_share_its_timeout(exchange, limi
 def test_an_infer_timeout_given_to_the_client_bounds_the_send_and_the_answer_together(fake_clock):
     limit = 15.0
     connection = fake_clock.connection((limit * 0.6, serialize({})), send_s=limit * 0.6)
-    client = roboarena.RoboarenaClient('a-partner-host', 8000, infer_timeout=limit)
+    client = roboarena.RoboarenaClient('policy-server.example', 8000, infer_timeout=limit)
     client._connection = connection
 
     with pytest.raises(TimeoutError):
