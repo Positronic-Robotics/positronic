@@ -91,10 +91,32 @@ command, it holds at the grip of the arm. The grip follows the trigger or the sl
 or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
 gripper.
 
+### Take over from a model
+
+Use `session_query(takeover=True)` for one arm or `session_query(takeover=True, arms="BIMANUAL")` for two.
+Keep the right controller in view for one arm and both controllers in view for two. This mode requires a clutch.
+With two arms, **A** switches both together. **X** does nothing. Each hand controls its own arm and trigger.
+The rig waits for each headset reply before sending a command. A press uses the grip from that step.
+A dropped reply ends the attempt. The headset service bounds the wait by its controller silence limit.
+For a simulated takeover, set `Task.inference_charge` to `InferenceCharge.NONE`. The simulation clock stops during a headset call.
+A real rig uses wall time.
+
+1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
+2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
+3. Use the trigger to catch the grip. Each takeover starts from the last grip command that `SwitchHold` sent.
+   Before the first command, `SwitchHold` supplies the measured grip. A takeover requires this wrapper.
+4. Press **A** again to hand control back to the model. You can take over again.
+5. Hold **B** for Complete or hold the stick for Give up.
+
+The headset shows the selected source. The rig can hold a command at a switch.
+Loss of a required controller pose or its buttons fails the trial, even while the model drives.
+So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
+Each new takeover session waits for Ready, including a reconnect.
+
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
-and the right controller drives the right arm. Each arm has its own clutch. The other controls stay on the right
+and the right controller drives the right arm. Outside takeover mode each arm has its own clutch. The other controls stay on the right
 controller, as for one arm.
 
 | Phase | Quest (left controller) | Quest (right controller) | What it does |
@@ -400,6 +422,7 @@ one service serves runs with different parameters. A parameter that the run does
 |---|---|---|
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
+| `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
@@ -490,7 +513,7 @@ and vary how you come to the object.
   A Ctrl-C during the wait closes the session, and the service stops the wait.
 - The service serves one session at a time, and refuses a second one. Each trial opens a new session.
 - The scripted headset sends only the right controller, so it does the trials of one-arm sessions only.
-- When the connection drops after the first frame request and before the second one, the client opens the session
+- In ordinary teleop, when the connection drops after the first frame request and before the second one, the client opens the session
   again. The trial goes on with no second Ready. The service keeps such a trial for 45 s. A session that ends before
   its first frame request ends its trial at once, so the next session waits for Ready.
 - Each frame request carries the camera images, so the images go at the rate of the frames, about the rate of the
