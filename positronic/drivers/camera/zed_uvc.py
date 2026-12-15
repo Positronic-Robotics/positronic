@@ -123,6 +123,7 @@ def video_node(serial: int) -> Path:
             stored = _stored_serial(node)
         except OSError as e:
             # A later video half can store the serial
+            logger.error('ZED %s: cannot read the serial that %s stores: %s', serial, node, e)
             reads.append(f'{node}: {e}')
             continue
         reads.append(f'{node}: serial {stored}')

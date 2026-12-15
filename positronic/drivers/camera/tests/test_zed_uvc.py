@@ -223,6 +223,22 @@ def test_a_zed_whose_video_half_of_its_model_stores_another_serial_has_the_node_
     assert flash.opened == [Path('/dev/video2'), Path('/dev/video0')]
 
 
+def test_a_node_whose_serial_read_fails_is_logged_at_error_and_a_later_node_that_stores_the_serial_is_found(
+    sysfs, monkeypatch, caplog
+):
+    _, super_speed = _zed_mini_with_no_peer_port(sysfs)
+    sysfs.video(sysfs.device(super_speed, 1, product=ZED_MINI_VIDEO), 0)
+    sysfs.video(sysfs.device(super_speed, 2, product=ZED_2I_VIDEO), 2)
+    FlashSerials(monkeypatch, {'/dev/video2': 10000002})
+
+    with caplog.at_level(logging.ERROR, logger=zed_uvc.__name__):
+        assert zed_uvc.video_node(10000002) == Path('/dev/video2')
+
+    (record,) = caplog.records
+    assert record.levelno == logging.ERROR
+    assert all(text in record.getMessage() for text in ('10000002', '/dev/video0', 'Permission denied'))
+
+
 def test_a_zed_with_no_peer_port_and_no_node_that_stores_its_serial_has_no_capture_node_and_names_each_read(
     sysfs, monkeypatch
 ):
