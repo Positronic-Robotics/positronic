@@ -34,8 +34,8 @@ from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatu
 
 from .. import GuardReport, RobotStatus, State, command
 from .. import keys as roboarm_keys
-from ..guard import Guard, GuardSlots
-from ..models import TROSSEN_JOINT_NAMES, bundled_trossen_model
+from ..guard import BOUNDS_AT_REST_S, Guard, GuardSlots, SetpointRest, WorkspaceBox
+from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
 from .kinematics import TrossenKinematics
 
@@ -230,6 +230,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
         self._wanted = self._target.copy()
+        self._rest = SetpointRest()
+        self._rest.sent(self._target, clock.now())
         self._goal_time = _STREAM_GOAL_TIME_S
         self._anchor: geom.Transform3D | None = None  # the pose last asked for, which the next steps on from
         self._grip_target = self._grip_wanted = self._grip_of(self._output)
@@ -619,10 +621,10 @@ class _Arm(DriverRun[command.CommandType]):
         """
         deadline = self.clock.now() + _PARK_RETRY_S
         while True:
-            if self._opened_at is not None and self._cut(_REST_JOINTS):
+            if self._opened_at is not None and self._cut(TROSSEN_REST_JOINTS):
                 yield from self.travel_to(self._opened_at, 'the pose it opened at', at_teardown=True)
             if not (self.link_down or self.overspeed):
-                yield from self.travel_to(_REST_JOINTS, 'rest', at_teardown=True, past_guard=True)
+                yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=True, past_guard=True)
             if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
                 return
             yield from self.taking_control(until=deadline)
@@ -718,12 +720,19 @@ class _Arm(DriverRun[command.CommandType]):
             self.complain(f'The arm at {self.ip} did not take the setpoint: {exc}')
             self._command_dead = True
         else:
+            if self._arm_unsent:  # the arm reaches the setpoint of a planned move at the end of its goal time
+                planned = 0.0 if self._goal_time == _STREAM_GOAL_TIME_S else self._goal_time
+                self._rest.sent(self._target, self.clock.now() + planned)
             if self._arm_unsent and self._receipt is not None:
                 self._receipt.applied()
                 self._receipt = None
             self._arm_unsent, self._grip_unsent = False, False
             self._command_dead = False
         self._note_link(self.clock.now())
+
+    def rest_s(self) -> float:
+        """How long the setpoint sent rests; below 0 while a planned move runs to it."""
+        return self._rest.seconds(self.clock.now())
 
     def recover(self) -> None:
         """Open a new session once the link has been down long enough, and no more often than that again.
@@ -848,18 +857,12 @@ def _opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
                 logger.error(f'The session with the arm at {ip} did not close: {exc}')
 
 
-# Where the driver puts the arm at the end of a run: the arm rests at all joints zero. The controller holds the arm
-# only there: set idle anywhere else, the arm falls. Rest is on the lower limit of joints 1 and 2, where half the
-# directions out of it have no solution, so a run opens by taking the arm to its home joints.
-_REST_JOINTS = np.zeros(6)
-
-
 class Robot(pimm.ControlSystem):
     """Drives one Trossen WidowX AI arm over Ethernet, in the arm base frame.
 
     The gripper shares the arm's controller, so this driver carries the ``grip``/``target_grip``/``sync_grip``
     ports (SO-101 precedent). A run sends on ``arm_meta`` the workspace box that the guard holds, or an empty dict for
-    no box.
+    no box, at its start and after each ``set_bounds`` call that the arm applies.
     """
 
     def __init__(
@@ -877,7 +880,8 @@ class Robot(pimm.ControlSystem):
             home stop where the guard stops them, and a blocking move that the guard shortens answers BOUNDED. A box
             that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. So a travel to
             rest that the guard cuts goes by the pose the run opened at, and then on to rest past the guard. None
-            guards nothing. A guard needs ``shared_kinematics``.
+            guards nothing, and a ``set_bounds`` call with a box answers with an error. A guard needs
+            ``shared_kinematics``.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
@@ -886,8 +890,8 @@ class Robot(pimm.ControlSystem):
             raise ValueError(f'home_joints {home_joints} are not six finite joints')
         # The run builds its own guard: `World.start` pickles a background control system, and a guard does not pickle
         self._guard = guard
-        if guard is not None and (sides := TrossenGuard(guard).sides_past(_REST_JOINTS)):
-            raise ValueError(f'the arm at rest is past the {", ".join(sides)} side of the workspace box')
+        if guard is not None:
+            TrossenGuard(guard)  # refuses a box that the arm at rest breaks here, not in the run
         self._connect = connect
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
@@ -898,6 +902,32 @@ class Robot(pimm.ControlSystem):
         self.grip = pimm.ControlSystemEmitter[float](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
+        self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
+
+    def _emit_arm_meta(self, guard: TrossenGuard | None) -> None:
+        box = None if guard is None else guard.bounds_meta
+        self.arm_meta.emit({} if box is None else {roboarm_keys.WORKSPACE_BOUNDS: box})
+
+    def _set_bounds(
+        self, arm: _Arm, guard: TrossenGuard | None, call: pimm.calls.Call[WorkspaceBox | None, str | None]
+    ) -> None:
+        """Give the guard the box of ``call``, send it on ``arm_meta``, and answer its hash, or None for no box. A call
+        before the setpoint rests ``BOUNDS_AT_REST_S``, or that the guard refuses, answers with an error and changes
+        nothing."""
+        box = call.request
+        with pimm.calls.raise_to(call):
+            if box is not None and guard is None:
+                raise ValueError('a workspace box needs a guard in the arm config')
+            if arm.link_down:
+                raise ConnectionError(f'the link to the arm at {self._ip} is down')
+            if not arm.controlled or arm.overspeed or arm.moves.active or arm.rest_s() < BOUNDS_AT_REST_S:
+                raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
+            if guard is not None:
+                guard.set_box(box)
+            self._emit_arm_meta(guard)
+            meta = None if guard is None else guard.bounds_meta
+            call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         with _opened(self._connect, self._ip) as driver:
@@ -917,12 +947,15 @@ class Robot(pimm.ControlSystem):
             )
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
-                box = None if guard is None else guard.bounds_meta
-                self.arm_meta.emit({} if box is None else {roboarm_keys.WORKSPACE_BOUNDS: box})
+                self._emit_arm_meta(guard)
                 yield from arm.going_home(self._home_joints)
+                for call in self.set_bounds.incoming():
+                    call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
 
                 while not should_stop.value:
                     arm.read()
+                    for call in self.set_bounds.incoming():
+                        self._set_bounds(arm, guard, call)
                     if arm.link_down:
                         arm.recover()  # get the arm back first, so the state that goes out says where it is
                         arm.settle()

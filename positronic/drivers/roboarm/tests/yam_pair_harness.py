@@ -25,6 +25,7 @@ import numpy as np
 import pimm
 from pimm.tests.testing import MockClock
 from positronic.drivers.faults import DeviceFault
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import (
     ArmGap,
@@ -35,7 +36,6 @@ from positronic.drivers.roboarm.tests.menagerie_judge import (
     judge,
     judge_gap,
 )
-from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.arm_to_arm import Claim, overlap
 from positronic.drivers.roboarm.yam.guard import SharedSpace, yam_box
 from positronic.drivers.utils import MoveAbandoned, MoveStatus
@@ -191,7 +191,7 @@ class _Pair:
 
     def _clear_box_of_each_arm(self) -> None:
         """Send each arm a ``set_bounds`` call with no box at rest, and raise where an arm does not answer None."""
-        rest_until = self.clock.now() + yam.Robot.BOUNDS_AT_REST_S
+        rest_until = self.clock.now() + BOUNDS_AT_REST_S
         while self._live() and self.clock.now() < rest_until:
             self._tick()
         answers = [run.bounds_caller(None) for run in self.runs]
