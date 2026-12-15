@@ -332,6 +332,7 @@ class _EndpointBase(Cascade):
         'min_vram_gb',
         'query',
         'policy_spec',
+        'teleop',
     )
 
     name: str = Field(min_length=1)
@@ -354,6 +355,8 @@ class _EndpointBase(Cascade):
     query: SessionQuery | None = Field(default=None, min_length=1)
     # The `spec` of the policy that the server at a remote endpoint's address serves, as a served endpoint names it.
     policy_spec: str | None = Field(default=None, min_length=1)
+    # True when a person drives the arm through the server at a remote endpoint's address, in place of a policy.
+    teleop: StrictBool | None = None
 
     @model_validator(mode='before')
     @classmethod
@@ -487,6 +490,14 @@ class _EndpointBase(Cascade):
         if self.policy_spec is not None:
             self._refuse_off_a_remote_address(
                 'policy_spec', 'a served endpoint names its policy in `spec`, and an image endpoint in `image`'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _a_teleop_server_is_a_remote_address(self) -> Self:
+        if self.teleop:
+            self._refuse_off_a_remote_address(
+                'teleop', 'a person drives the arm through a teleop server at an address the caller provides'
             )
         return self
 
@@ -736,9 +747,9 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         if self.dagger and (
             not isinstance(self.request_type, PrivateEval)
             or self.names_an_eval
-            or self.rig_shape is not RigShape.franka
+            or self.rig_shape not in (RigShape.franka, RigShape.yam)
         ):
-            raise ValueError('DAgger needs a private Franka plan with explicit tasks')
+            raise ValueError('DAgger needs a private Franka or YAM plan with explicit tasks')
         return self
 
     @property

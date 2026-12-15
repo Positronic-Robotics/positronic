@@ -554,6 +554,53 @@ def test_a_policy_spec_is_not_empty():
         Endpoint.model_validate(remote('baseline', policy_spec=''))
 
 
+@pytest.mark.parametrize('model', [Endpoint, EndpointFile])
+def test_a_remote_endpoint_states_that_it_is_a_teleop_server(model: type[Endpoint] | type[EndpointFile]):
+    entry = model.model_validate(remote('operator', teleop=True))
+    assert entry.teleop is True
+    assert model.model_validate(entry.model_dump(mode='json')) == entry
+    assert model.model_validate(BASELINE).teleop is None
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_remote_endpoint_without_teleop_omits_it_from_its_dump(mode: str):
+    assert 'teleop' not in Endpoint.model_validate(BASELINE).model_dump(mode=mode)
+    assert Endpoint.model_validate(remote('operator', teleop=True)).model_dump(mode=mode)['teleop'] is True
+
+
+def test_a_teleop_endpoint_keeps_its_bearer_token():
+    entry = Endpoint.model_validate(remote('operator', teleop=True, auth_token='s3cret'))
+    assert entry.teleop is True
+    assert entry.auth_token is not None
+
+
+def test_a_plan_file_carries_teleop_into_the_plan_a_request_carries():
+    plan = EvalPlan[EndpointFile].model_validate({
+        'request_type': PRIVATE,
+        'tasks': [SPOONS],
+        'endpoints': [remote('operator', teleop=True)],
+        'episodes_per_endpoint': 1,
+    })
+    assert [entry.teleop for entry in plan_with_secrets_read(plan).endpoints] == [True]
+
+
+@pytest.mark.parametrize('entry', [_SERVED_ENTRY, _IMAGE_ENTRY], ids=['served', 'image'])
+def test_a_served_or_an_image_endpoint_is_no_teleop_server(entry: dict):
+    with pytest.raises(ValidationError, match='only a remote endpoint carries'):
+        Endpoint.model_validate({**entry, 'teleop': True})
+
+
+def test_a_label_states_no_teleop_of_its_own():
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({'name': 'operator', 'teleop': True})
+
+
+@pytest.mark.parametrize('option', ['true', 1])
+def test_teleop_takes_only_a_boolean(option):
+    with pytest.raises(ValidationError, match='teleop'):
+        Endpoint.model_validate(remote('operator', teleop=option))
+
+
 def test_an_image_endpoint_names_the_image_and_its_wire_and_nothing_else():
     entry = Endpoint(
         name='policy', kind=EndpointKind.image, wire=Wire.websocket, image=PolicyImage('org/policy@sha256:abc')
@@ -1432,11 +1479,19 @@ def test_a_plan_that_states_its_tasks_takes_no_sample():
         a_plan(sample={'count': 1})
 
 
-@pytest.mark.parametrize('other', [{'rig_shape': 'yam'}, {'eval': 'fake.smoke', 'tasks': []}])
-def test_dagger_requires_an_attended_franka_with_explicit_tasks(other):
-    plan = {'request_type': PRIVATE, 'endpoints': [remote('base')], 'tasks': [SPOONS], 'episodes_per_endpoint': 1}
-    with pytest.raises(ValidationError, match='DAgger needs a private Franka plan'):
-        EvalPlan.model_validate({**plan, **other, 'dagger': True})
+@pytest.mark.parametrize(
+    'other',
+    [
+        {'rig_shape': 'molmospaces'},
+        {'rig_shape': 'robolab'},
+        {'rig_shape': 'abc'},
+        {'eval': 'fake.smoke', 'tasks': []},
+        {'request_type': {'type': 'nebius_competition'}},
+    ],
+)
+def test_dagger_requires_an_attended_rig_with_explicit_tasks(other):
+    with pytest.raises(ValidationError, match='DAgger needs a private Franka or YAM plan'):
+        a_plan(**other, dagger=True)
 
 
 @pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])

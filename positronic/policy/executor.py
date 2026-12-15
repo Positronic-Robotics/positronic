@@ -465,3 +465,11 @@ class Executor(Runtime):
         for answer in self._answers:
             answer.discard()
         self._answers.clear()
+
+
+def check_synchronous_inference(runtime: Runtime) -> None:
+    """A synchronous call cannot advance a simulated clock while it waits for a reply."""
+    while isinstance(runtime, ExecutionRuntime):
+        runtime = runtime._runtime
+    if isinstance(runtime, Executor) and runtime._simulated and runtime._charge is not InferenceCharge.NONE:
+        raise ValueError('Synchronous inference in a simulation requires InferenceCharge.NONE')

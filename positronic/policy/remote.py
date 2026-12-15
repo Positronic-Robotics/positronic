@@ -230,6 +230,14 @@ class RemotePolicy(Policy):
         if run is not None:
             run.close()
 
+    @staticmethod
+    def _client_metadata(stack: dict[str, Any], version: ProtocolVersion) -> dict[str, Any]:
+        if version is not ProtocolVersion.V3:
+            return {}
+        if any(k == policy_keys.SERVER or k.startswith(f'{policy_keys.SERVER}.') for k in stack):
+            raise ValueError('The client stack cannot supply server metadata')
+        return stack
+
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
@@ -248,7 +256,7 @@ class RemotePolicy(Policy):
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
                 needs = joined_needs_entry(server_meta, stack_meta)
                 stack_meta.pop(policy_keys.NEEDS, None)
-                client_meta = stack_meta if session.protocol_version is ProtocolVersion.V3 else {}
+                client_meta = self._client_metadata(stack_meta, session.protocol_version)
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
                 # keyed by pose signal.
                 frames = _server_frames(server_meta.get(roboarm_keys.EE_FRAMES, {}), stack_frames)

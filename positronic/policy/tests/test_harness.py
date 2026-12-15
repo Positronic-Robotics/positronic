@@ -2863,6 +2863,23 @@ def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an
     assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
 
 
+def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episode_harness, tmp_path):
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            runtime.record('vector', np.array([1.5, -2.0], dtype='>f8'))
+            yield Step({MOTOR: 1}, runtime.time_ns + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    np.testing.assert_array_equal(episode[f'{policy_keys.LOG_PREFIX}vector'][0][0], [1.5, -2.0])
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
+
+
 def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_goes_on(episode_harness, tmp_path):
     class Record(Policy):
         def run(self, runtime):

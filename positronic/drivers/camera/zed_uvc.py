@@ -1,5 +1,6 @@
 import errno
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -16,7 +17,14 @@ from positronic.drivers.camera.linux_video import (
     V4l2Camera,
     _Stream,
 )
-from positronic.drivers.camera.usb import device_with_serial, parent_device, port_peer, vendor_id
+from positronic.drivers.camera.usb import (
+    device_with_serial,
+    devices_of_vendor,
+    parent_device,
+    port_peer,
+    product_id,
+    vendor_id,
+)
 from positronic.drivers.camera.zed_calibration import (
     BORDER_RGB,
     BT601_FULL,
@@ -38,6 +46,8 @@ with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
 logger = logging.getLogger(__name__)
 
 STEREOLABS_VENDOR_ID = '2b03'
+# The product ids of the HID half and the video half of the ZED Mini, the ZED 2 and the ZED 2i
+ZED_PRODUCT_IDS = {('f681', 'f682'), ('f781', 'f780'), ('f881', 'f880')}
 
 # The image settings that the ZED SDK documents as its defaults, as V4L2 controls. A camera keeps the values of the
 # last open. The SDK sharpens on the host (`SDK_SHARPENING`) and keeps the sharpness of the camera at 0.
@@ -66,19 +76,67 @@ def _capture_node(video_device: Path) -> Path | None:
     return None
 
 
-def video_node(serial: int) -> Path | None:
-    """The capture node of the ZED with the serial ``serial``, or None while the kernel shows none.
-
-    The HID half of a ZED carries the serial, and the video half does not. The video half is the SuperSpeed peer of
-    the HID half, or of the hub inside the camera above the HID half.
-    """
-    device = device_with_serial(str(serial))
-    while device is not None:
-        peer = port_peer(device)
+def _peer_capture_node(device: Path) -> Path | None:
+    """The capture node of the Stereolabs device on the SuperSpeed peer port of ``device``, or of a hub above it."""
+    current: Path | None = device
+    while current is not None:
+        peer = port_peer(current)
         if peer is not None and vendor_id(peer) == STEREOLABS_VENDOR_ID and (node := _capture_node(peer)):
             return node
-        device = parent_device(device)
+        current = parent_device(current)
     return None
+
+
+def _stored_serial(node: Path) -> int:
+    """The serial number in the flash memory of the ZED at the capture node ``node``."""
+    fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        return ZedRegisters(fd).stored_serial()
+    finally:
+        os.close(fd)
+
+
+def video_node(serial: int) -> Path:
+    """The capture node of the ZED with the serial ``serial``. Raises ``OSError`` while the kernel shows none.
+
+    The HID half of a ZED carries the serial, and the video half does not. The video half is the SuperSpeed peer of
+    the HID half, or of the hub inside the camera above the HID half. Without a peer, it is the video half that stores
+    the serial in its flash memory, of those that are no HID half's peer. Those of the camera's model are read first.
+    """
+    hid = device_with_serial(str(serial))
+    if hid is None:
+        raise OSError(errno.ENODEV, f'No ZED with serial {serial} on the USB bus')
+    # rules-allow: second-source — the peer link needs no open of a camera, so the stored serial is read only without it
+    if (node := _peer_capture_node(hid)) is not None:
+        return node
+    nodes = {device: _capture_node(device) for device in devices_of_vendor(STEREOLABS_VENDOR_ID)}
+    linked = {_peer_capture_node(device) for device, node in nodes.items() if node is None}
+    hid_product = product_id(hid)
+    suspects = sorted(
+        ((hid_product, product_id(device)) not in ZED_PRODUCT_IDS, node)
+        for device, node in nodes.items()
+        if node is not None and node not in linked
+    )
+    reads: list[str] = []
+    for _, node in suspects:
+        try:
+            stored = _stored_serial(node)
+        except OSError as e:
+            # A later video half can store the serial
+            logger.error('ZED %s: cannot read the serial that %s stores: %s', serial, node, e)
+            reads.append(f'{node}: {e}')
+            continue
+        reads.append(f'{node}: serial {stored}')
+        if stored == serial:
+            logger.info(
+                'ZED %s: no video half on a peer USB port; %s stores the serial (%s)', serial, node, '; '.join(reads)
+            )
+            return node
+    raise OSError(
+        errno.ENODEV,
+        f'ZED {serial} has no video half on a peer USB port, and no unlinked ZED capture node stores the serial '
+        f'({"; ".join(reads) or "none on the bus"})',
+    )
 
 
 class ZedUvcCamera(V4l2Camera):
@@ -124,10 +182,7 @@ class ZedUvcCamera(V4l2Camera):
         self._border_yuv = colour.yuv_of(border_rgb)
 
     def _device_node(self) -> Path:
-        node = video_node(self.serial)
-        if node is None:
-            raise OSError(errno.ENODEV, f'No ZED with serial {self.serial} on the USB bus')
-        return node
+        return video_node(self.serial)
 
     def _set_controls(self, device: Device) -> None:
         super()._set_controls(device)

@@ -49,6 +49,7 @@ from positronic.offboard.client import (
     DEFAULT_OPEN_TIMEOUT,
     DEFAULT_UNRESOLVED_HOST_DEADLINE,
     DOWNLINK_MS,
+    LIVE_FRAME_TIMEOUT_S,
     STATUS_UPDATE_TIMEOUT_S,
     UPLINK_MS,
     ConnectRetries,
@@ -860,6 +861,16 @@ class TestADroppedConnectionReconnects:
             session.infer({'image': 'test'})
 
         assert len(fake.dials) == 1
+
+    def test_a_live_frame_never_reopens_after_a_dropped_first_reply(self):
+
+        initial = _connection(_ready('first', {LIVE_FRAME_TIMEOUT_S: 0.5}), wire.PeerDisconnected('dropped'))
+        fake = _FakeWire(initial, _connection(_ready('second')))
+        session = InferenceClient(fake, _ADDRESS).new_session()
+        with pytest.raises(wire.PeerDisconnected, match='dropped'):
+            session.infer({'image': 'test'})
+        assert len(fake.dials) == 1
+        assert 0 < initial.recv.call_args.kwargs['timeout'] <= 0.5
 
     def test_a_new_session_that_declares_other_metadata_is_refused(self):
         """The caller built its stack from the first handshake, and the episode records it."""
@@ -2033,6 +2044,35 @@ def test_a_server_built_for_the_franka_hand_frame_states_its_poses_at_the_franka
     runtime.start(RemotePolicy('websocket', address)).close()
     frame = parse_ee_frames(runtime.metadata_snapshot()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
     assert (frame.site, frame.offset) == (GRIPPER_SITE, FRANKA_HAND_FRAME)
+
+
+@pytest.mark.parametrize(
+    ('first', 'second'), [('model-terms', 'model-terms'), ('restricted', 'model-terms'), ('model-terms', 'restricted')]
+)
+def test_a_mixed_client_stack_cannot_replace_a_license(runtime, first, second):
+    stack = spec.sequence(
+        Metadata({policy_keys.LICENSE: first}).to_spec(),
+        Metadata({policy_keys.LICENSE: second}).to_spec(),
+        spec.component('chunked_schedule', version=2, fps=10),
+    )
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack, policy_keys.LICENSE: 'model-terms'})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    if first != second:
+        with pytest.raises(PolicyCommandError, match='license'):
+            runtime.start(policy)
+    else:
+        runtime.start(policy).close()
+        assert runtime.metadata_snapshot()[policy_keys.LICENSE] == first
+
+
+def test_client_stack_cannot_declare_a_server_license(runtime):
+    claim = Metadata({f'{policy_keys.SERVER}.{policy_keys.LICENSE}': 'model-terms'})
+    stack = spec.sequence(claim.to_spec(), spec.component('chunked_schedule', version=2, fps=10))
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    with pytest.raises(PolicyCommandError, match='server metadata'):
+        runtime.start(policy)
+    session.infer.assert_not_called()
 
 
 def test_a_run_records_no_frames_for_a_server_that_states_none(runtime):
