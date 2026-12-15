@@ -78,6 +78,7 @@
     <script type="module">
         import { PANEL_MODE, WebXRVideoPlayer } from './video-player.js';
         import { bendQuestTrigger } from './quest-trigger.js';
+        import { buzz } from './haptics.js';
         import { PressCounter, controllerInFrame, countPresses } from './press-count.js';
         import { controllerSample, startXRApp, withPairingKey } from '/core.js';
 
@@ -328,6 +329,7 @@
           onInit,
           onFrame,
           onEveryFrame: ({ session }) => countPresses(session, pressCounters),
+          onMessage: buzz,
         });
       </script>
   </body>

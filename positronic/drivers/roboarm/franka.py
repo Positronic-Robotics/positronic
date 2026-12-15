@@ -1,11 +1,12 @@
 import contextlib
+import dataclasses
 import functools
 import logging
 import os
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -1078,6 +1079,18 @@ class _BrakeState(StrEnum):
     UNLOCKED = 'Unlocked'
 
 
+class Load(NamedTuple):
+    """The payload at the flange that the arm adds to its model: the mass in kg, the center of mass in m in the flange
+    frame, and the 3x3 inertia in kg m^2, row by row."""
+
+    mass: float
+    center_of_mass: Sequence[float]
+    inertia: Sequence[float]
+
+
+NO_LOAD = Load(0.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
+
 class Robot(pimm.ControlSystem):
     # The loop ticks at `_Arm._LOOP_HZ` for the arm, and reads the ready, set_bounds and recover calls once in this
     # period: across processes, each read is a round trip to the pipe manager.
@@ -1099,11 +1112,12 @@ class Robot(pimm.ControlSystem):
     ) -> None:
         """
         A run sends the model the arm reports each time it connects, and no model before its first connection. At each
-        connection, and after each ``set_bounds`` call that the arm applies, it also sends on ``arm_meta`` the workspace
-        box that the arm holds, or an empty dict for no box.
+        connection, and after each ``set_bounds`` call that the arm applies, it also sends on ``arm_meta`` the settings
+        that the arm runs with, and the workspace box that the arm holds, if it holds one.
 
         :param ip: IP address of the robot.
         :param relative_dynamics_factor: Relative dynamics factor in (0, 1]. Smaller values are more conservative.
+        :param load: The ``Load`` at the flange, as a tuple. None gives the arm ``NO_LOAD``.
         :param collision_coeff: Multiplier for collision thresholds. Higher = more tolerant.
         :param manage_desk: Run the Desk session from the driver: open the brakes and activate FCI on start, close
             them on stop. Requires ``FRANKA_DESK_USER`` and ``FRANKA_DESK_PASSWORD`` in the environment. A start that
@@ -1150,7 +1164,7 @@ class Robot(pimm.ControlSystem):
         self.recovery_step = pimm.ControlSystemEmitter[RecoveryStep](self)
         # What held each sync move that the guard cut short, sent before the move answers BOUNDED.
         self.move_holds = pimm.ControlSystemEmitter[MoveHold](self)
-        self._load = load
+        self._load = NO_LOAD if load is None else Load(*load)
         self._collision_coeff = collision_coeff
         self._desk_credentials = _read_desk_credentials() if manage_desk else None
         self._brake_after_idle_s = brake_after_idle_s
@@ -1195,28 +1209,30 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.GRIPPER: gripper,
         }
 
-    def _init_robot(self, robot):
+    @functools.cached_property
+    def _collision_thresholds(self) -> dict[str, list[float]]:
+        """The arguments of ``set_collision_behavior``, by name: each threshold times ``collision_coeff``."""
         coeff = self._collision_coeff
         torque_threshold_acceleration = np.array([20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0])
         torque_threshold_nominal = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
         force_threshold_acceleration = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
         force_threshold_nominal = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
-        robot.set_collision_behavior(
-            lower_torque_threshold_acceleration=(coeff * torque_threshold_acceleration).tolist(),
-            upper_torque_threshold_acceleration=(coeff * torque_threshold_acceleration).tolist(),
-            lower_torque_threshold_nominal=(coeff * torque_threshold_nominal).tolist(),
-            upper_torque_threshold_nominal=(coeff * torque_threshold_nominal * 2).tolist(),
-            lower_force_threshold_acceleration=(coeff * force_threshold_acceleration).tolist(),
-            upper_force_threshold_acceleration=(coeff * force_threshold_acceleration).tolist(),
-            lower_force_threshold_nominal=(coeff * force_threshold_nominal).tolist(),
-            upper_force_threshold_nominal=(coeff * force_threshold_nominal * 2).tolist(),
-        )
+        return {
+            'lower_torque_threshold_acceleration': (coeff * torque_threshold_acceleration).tolist(),
+            'upper_torque_threshold_acceleration': (coeff * torque_threshold_acceleration).tolist(),
+            'lower_torque_threshold_nominal': (coeff * torque_threshold_nominal).tolist(),
+            'upper_torque_threshold_nominal': (coeff * torque_threshold_nominal * 2).tolist(),
+            'lower_force_threshold_acceleration': (coeff * force_threshold_acceleration).tolist(),
+            'upper_force_threshold_acceleration': (coeff * force_threshold_acceleration).tolist(),
+            'lower_force_threshold_nominal': (coeff * force_threshold_nominal).tolist(),
+            'upper_force_threshold_nominal': (coeff * force_threshold_nominal * 2).tolist(),
+        }
+
+    def _init_robot(self, robot):
+        robot.set_collision_behavior(**self._collision_thresholds)
         robot.set_control_mode(pf.InternalImpedance())
-        if self._load is not None:
-            logger.info(f'Setting load to {self._load}')
-            robot.set_load(*self._load)
-        else:
-            robot.set_load(0.0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        logger.info(f'Setting load to {self._load}')
+        robot.set_load(*self._load)
 
     @staticmethod
     def _workspace_bounds(box: WorkspaceBox) -> 'pf.WorkspaceBounds':
@@ -1298,7 +1314,8 @@ class Robot(pimm.ControlSystem):
         return sk.guard(Robot._arm_model(guard))
 
     def _connect(self, arm: _Arm) -> None:
-        """Configure the libfranka handle, publish the model and the box it reports, and drive the arm over it.
+        """Configure the libfranka handle, publish the model and the box it reports with the settings of the arm, and
+        drive the arm over it.
 
         A handle that fails its configuration or its model read is dropped, so the next connection opens a new one.
         """
@@ -1319,11 +1336,20 @@ class Robot(pimm.ControlSystem):
         arm.connect(robot)
 
     def _emit_arm_meta(self, bounds: 'pf.WorkspaceBounds | None') -> None:
-        if bounds is None:
-            self.arm_meta.emit({})
-            return
-        box = workspace_bounds_meta(bounds.sides, bounds.base_pose, bounds.hash)
-        self.arm_meta.emit({roboarm_keys.WORKSPACE_BOUNDS: box})
+        """Send on ``arm_meta`` the settings that the arm runs with, and ``bounds`` as the box, if the arm holds one."""
+        guard = self._guard
+        meta = {
+            roboarm_keys.RELATIVE_DYNAMICS_FACTOR: self._relative_dynamics_factor,
+            roboarm_keys.LOAD: self._load._asdict(),
+            roboarm_keys.COLLISION_THRESHOLDS: self._collision_thresholds,
+            roboarm_keys.MAX_REFERENCE_SPEED: self._max_reference_speed,
+            roboarm_keys.MAX_GRIPPER_POINT_SPEED: self._max_gripper_point_speed,
+            roboarm_keys.CLIP_SELF_COLLISION: guard is not None and guard.clip_self_collision,
+            roboarm_keys.ATTACHMENTS: [] if guard is None else [dataclasses.asdict(a) for a in guard.attachments],
+        }
+        if bounds is not None:
+            meta[roboarm_keys.WORKSPACE_BOUNDS] = workspace_bounds_meta(bounds.sides, bounds.base_pose, bounds.hash)
+        self.arm_meta.emit(meta)
 
     def _set_bounds(self, arm: _Arm, call: pimm.calls.Call[WorkspaceBox | None, str | None]) -> None:
         """Give the arm the box of ``call``, send the box on ``arm_meta``, and answer its hash, or None for no box."""

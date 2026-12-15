@@ -161,6 +161,23 @@ def test_the_world_stopping_while_a_rebooted_camera_is_away_ends_the_open(zed_mo
     assert sdk.list_calls < zed_module.SLCamera.REBOOTED_CAMERA_MAX_POLLS
 
 
+def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_opens_the_camera_with(zed_module):
+    camera = zed_module.SLCamera(serial_number=SERIAL, fps=30, resolution='hd720', image_enhancement=True)
+
+    assert camera.meta == {
+        'driver': 'sdk',
+        'serial': SERIAL,
+        'resolution': 'hd720',
+        'fps': 30,
+        'view': 'left',
+        'image_enhancement': True,
+        'mono': False,
+        'depth_mode': 'none',
+        'max_depth': 10.0,
+        'depth_mask': False,
+    }
+
+
 def _noisy_scene(low: int, high: int, shape: tuple[int, int] = (72, 128)) -> np.ndarray:
     """A BGRA image whose colour values spread at random from ``low`` up to ``high``, with opaque alpha."""
     rng = np.random.default_rng(0)
@@ -680,41 +697,6 @@ def test_a_recover_call_whose_camera_keeps_its_usb_address_and_its_listing_answe
     _, reopened = sdk.cameras
     assert reopened.opened_at is not None and reopened.closed_at is None
     assert len(_frame_times(frames)) > sent
-
-
-def _sysfs_device(root: Path, name: str, **files: object) -> None:
-    """A device directory under ``root``, with one file for each of ``files``."""
-    (root / name).mkdir()
-    for file, value in files.items():
-        (root / name / file).write_text(f'{value}\n')
-
-
-def test_the_usb_address_of_a_camera_comes_from_the_kernel_device_with_its_serial(zed_module, tmp_path, monkeypatch):
-    _sysfs_device(tmp_path, '1-2', busnum=1, devnum=25)
-    _sysfs_device(tmp_path, '1-2.2', serial=SERIAL, busnum=USB_BUS, devnum=FIRST_DEVICE_NUMBER)
-    _sysfs_device(tmp_path, '1-2.2:1.0')
-    _sysfs_device(tmp_path, '2-3', serial='OV0001', busnum=2, devnum=39)
-    monkeypatch.setattr(zed_module, 'USB_DEVICES_DIR', tmp_path)
-
-    assert zed_module.usb_address(SERIAL) == (USB_BUS, FIRST_DEVICE_NUMBER)
-    assert zed_module.usb_address(SERIAL + 1) is None
-
-
-def test_the_usb_address_of_a_camera_whose_files_go_during_the_read_is_none(zed_module, tmp_path, monkeypatch):
-    # The kernel removed the device's busnum and devnum files after the serial file was read.
-    _sysfs_device(tmp_path, '1-2.2', serial=SERIAL)
-    monkeypatch.setattr(zed_module, 'USB_DEVICES_DIR', tmp_path)
-
-    assert zed_module.usb_address(SERIAL) is None
-
-
-def test_the_usb_address_raises_a_read_error_that_is_not_a_removed_device(zed_module, tmp_path, monkeypatch):
-    _sysfs_device(tmp_path, '1-2.2', serial=SERIAL)
-    (tmp_path / '1-2.2' / 'busnum').mkdir()
-    monkeypatch.setattr(zed_module, 'USB_DEVICES_DIR', tmp_path)
-
-    with pytest.raises(IsADirectoryError):
-        zed_module.usb_address(SERIAL)
 
 
 def test_a_recover_call_on_a_camera_that_does_not_come_back_answers_a_camera_fault_and_holds_it(zed_module, world):

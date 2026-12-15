@@ -1,17 +1,16 @@
-import errno
 import logging
 from collections.abc import Generator, Iterator
 from enum import Enum, auto
-from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Any, Literal
 
 import numpy as np
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
 from positronic.drivers.camera.device_open_lock import device_open_lock
+from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.utils import RecoveryOutcome
 
@@ -52,34 +51,6 @@ NEAR_BLACK_MEAN_LEVEL = 32
 def is_near_black(bgra: np.ndarray) -> bool:
     """Whether the mean colour level of every 8th pixel of every 8th row is below ``NEAR_BLACK_MEAN_LEVEL``."""
     return bool(bgra[::8, ::8, :3].mean() < NEAR_BLACK_MEAN_LEVEL)
-
-
-USB_DEVICES_DIR = Path('/sys/bus/usb/devices')
-
-
-class UsbAddress(NamedTuple):
-    """The bus and the device number of a USB device. The kernel gives a new device number at each enumeration."""
-
-    bus: int
-    device: int
-
-
-def usb_address(serial: int) -> UsbAddress | None:
-    """The address of the USB device with the serial ``serial``, or None while the kernel shows no such device.
-
-    The HID half of a ZED 2 or a ZED 2i carries the camera's serial number.
-    """
-    for serial_file in USB_DEVICES_DIR.glob('*/serial'):
-        try:
-            if serial_file.read_text().strip() != str(serial):
-                continue
-            device = serial_file.parent
-            return UsbAddress(int((device / 'busnum').read_text()), int((device / 'devnum').read_text()))
-        except OSError as e:
-            # A device that leaves the bus during the read removes its files: ENOENT at the open, ENODEV at the read.
-            if e.errno not in (errno.ENOENT, errno.ENODEV):
-                raise
-    return None
 
 
 class SLCamera(pimm.ControlSystem):
@@ -152,6 +123,23 @@ class SLCamera(pimm.ControlSystem):
         self._near_black_since: float | None = None
         # The hand-off time of the last frame sent. A recorder refuses a time that decreases.
         self._last_handoff_ns: int | None = None
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """The settings that this camera opens with, as JSON values. For the resolution `auto` and the frame rate None,
+        the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
+        return {
+            'driver': ZedDriver.SDK.value,
+            'serial': self._serial_number,
+            'resolution': self._resolution_name,
+            'fps': self._fps,
+            'view': self._view_name,
+            'image_enhancement': self._image_enhancement,
+            'mono': self._mono,
+            'depth_mode': self._depth_mode_name,
+            'max_depth': self.max_depth,
+            'depth_mask': self._depth_mask_requested,
+        }
 
     DEVICE_LIST_POLL_SEC = 0.5
     REBOOTED_CAMERA_MAX_POLLS = 60

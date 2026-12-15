@@ -17,10 +17,11 @@ from pimm.tests.testing import MockClock, wire_call
 from positronic import geom, telemetry
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.cfg.hardware.roboarm import DROID_WRIST_CAMERA
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
@@ -201,6 +202,9 @@ class FakeArm:
         # The joint speeds every state reports, and what only the forward kinematics raises.
         self.dq = np.zeros(7)
         self.fk_raises: Exception | None = None
+        # The arguments of the last `set_collision_behavior` and `set_load` calls.
+        self.collision_thresholds: dict[str, list[float]] = {}
+        self.load: tuple = ()
 
     def _record(self, call: Call) -> None:
         self.calls.append(call)
@@ -258,6 +262,7 @@ class FakeArm:
 
     def set_collision_behavior(self, **thresholds) -> None:
         self._record(Call.SET_COLLISION_BEHAVIOR)
+        self.collision_thresholds = thresholds
 
     def inverse_kinematics_with_limits(self, pose) -> np.ndarray:
         self._record(Call.INVERSE_KINEMATICS)
@@ -278,6 +283,7 @@ class FakeArm:
 
     def set_load(self, *load) -> None:
         self._record(Call.SET_LOAD)
+        self.load = load
 
     def set_workspace_bounds(self, bounds) -> None:
         """Hold ``bounds``, a ``pf.WorkspaceBounds``, or no box for None; raise as pf does while a move is in flight."""
@@ -3879,12 +3885,71 @@ def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(
     }
 
 
-def test_a_run_of_an_arm_with_no_box_sends_an_empty_arm_meta_and_the_model_with_no_box(desk, world):
+def test_a_run_of_an_arm_with_no_box_sends_no_box_on_the_arm_meta_and_the_model_with_no_box(desk, world):
     run = _start_run(world, _driver(FakeArm(PARK)))
 
     [model] = [data for _, data in run.meta.emitted]
     assert roboarm_keys.WORKSPACE_BOUNDS not in model
-    assert [data for _, data in run.arm_meta.emitted] == [{}]
+    assert [roboarm_keys.WORKSPACE_BOUNDS in data for _, data in run.arm_meta.emitted] == [False]
+
+
+# A payload at the flange, as a config gives it, and a part fixed to link7.
+PAYLOAD = (0.9, [0.0, 0.0, 0.057], [0.002768, 0.0, 0.0, 0.0, 0.003149, 0.0, 0.0, 0.0, 0.000564])
+CAMERA = Attachment(name='camera', mount_type='box', link='link7', a=(0.0, 0.0, 0.1), b=(0.0, 0.0, 0.2), radius=0.02)
+
+
+def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(desk, world, tmp_path):
+    arm = FakeArm(PARK)
+    driver = _driver(
+        arm,
+        relative_dynamics_factor=0.3,
+        load=PAYLOAD,
+        collision_coeff=3.0,
+        max_reference_speed=0.5,
+        max_gripper_point_speed=None,
+        guard=Guard(attachments=(CAMERA,)),
+    )
+    [meta] = [data for _, data in _start_run(world, driver).arm_meta.emitted]
+
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        for name, value in meta.items():
+            episode.set_static(name, value)
+    [recorded] = LocalDataset(tmp_path)
+
+    static = recorded.static
+    assert static[roboarm_keys.RELATIVE_DYNAMICS_FACTOR] == 0.3
+    assert static[roboarm_keys.LOAD] == {
+        'mass': 0.9,
+        'center_of_mass': [0.0, 0.0, 0.057],
+        'inertia': [0.002768, 0.0, 0.0, 0.0, 0.003149, 0.0, 0.0, 0.0, 0.000564],
+    }
+    assert arm.load == PAYLOAD
+    assert static[roboarm_keys.COLLISION_THRESHOLDS] == arm.collision_thresholds
+    assert static[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [60.0] * 7
+    assert static[roboarm_keys.COLLISION_THRESHOLDS]['lower_force_threshold_acceleration'] == [30.0] * 6
+    assert (static[roboarm_keys.MAX_REFERENCE_SPEED], static[roboarm_keys.MAX_GRIPPER_POINT_SPEED]) == (0.5, None)
+    assert static[roboarm_keys.CLIP_SELF_COLLISION] is True
+    assert static[roboarm_keys.ATTACHMENTS] == [
+        {
+            'name': 'camera',
+            'mount_type': 'box',
+            'link': 'link7',
+            'a': [0.0, 0.0, 0.1],
+            'b': [0.0, 0.0, 0.2],
+            'radius': 0.02,
+            'self_clearance': None,
+        }
+    ]
+
+
+def test_an_arm_with_no_load_and_no_guard_sends_the_zero_load_that_it_runs_with_and_no_clip(desk, world):
+    arm = FakeArm(PARK)
+    [meta] = [data for _, data in _start_run(world, _driver(arm)).arm_meta.emitted]
+
+    assert meta[roboarm_keys.LOAD]['mass'] == 0.0
+    assert franka.Load(**meta[roboarm_keys.LOAD]) == arm.load
+    assert meta[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [40.0] * 7
+    assert (meta[roboarm_keys.CLIP_SELF_COLLISION], meta[roboarm_keys.ATTACHMENTS]) == (False, [])
 
 
 class _BuiltArm:
@@ -4127,7 +4192,7 @@ def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none(desk
 
     assert answer is None
     assert arm.workspace_bounds is None
-    assert [data for _, data in run.arm_meta.emitted][-1] == {}
+    assert roboarm_keys.WORKSPACE_BOUNDS not in [data for _, data in run.arm_meta.emitted][-1]
 
 
 def test_a_set_bounds_call_with_a_box_on_an_arm_with_no_guard_is_refused(desk, world):
@@ -4177,7 +4242,7 @@ def test_a_reconnection_gives_the_arm_the_box_of_the_last_set_bounds_call(desk, 
     [_, _, at_reconnection] = [data for _, data in run.arm_meta.emitted]
     if box is None:
         assert reconnected.workspace_bounds is None
-        assert at_reconnection == {}
+        assert roboarm_keys.WORKSPACE_BOUNDS not in at_reconnection
     else:
         assert reconnected.workspace_bounds is not None
         assert reconnected.workspace_bounds.hash == applied

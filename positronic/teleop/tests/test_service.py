@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import os
@@ -42,6 +43,7 @@ from positronic_wire import registry, wire
 from positronic_wire.websocket import WebsocketUnixClientWire
 from positronic_wire.wire import SESSION_PATH, HostPortAddress, UnixSocketAddress
 from websockets.http11 import Request, Response
+from websockets.sync import client as ws_client
 from websockets.sync.client import unix_connect
 from websockets.sync.server import ServerConnection, serve
 
@@ -53,21 +55,23 @@ from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
+from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
+from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
-from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
+from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
@@ -106,6 +110,8 @@ OBS = {
     keys.EXTERIOR_IMAGE: np.full((48, 64, 3), 128, dtype=np.uint8),
 }
 FRAME_REQUEST = {protocol.TASK: OBS[keys.TASK], protocol.EE_POSE: OBS[keys.EE_POSE], protocol.GRIP: [OBS[keys.GRIP]]}
+# A frame request of the arm with a closed grip
+CLOSED_REQUEST = {**FRAME_REQUEST, protocol.GRIP: [0.8]}
 ARM_POSES = {
     keys.LEFT_ARM: geom.Transform3D(np.array([0.3, 0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
     keys.RIGHT_ARM: geom.Transform3D(np.array([0.3, -0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
@@ -416,13 +422,14 @@ def _press_in_ready_wait(service: TeleopService, headset: _Headset, **buttons: f
         yield
 
 
-def _drive(run, seconds: float, obs: dict = OBS) -> tuple[list[Step], PolicyEnd | None]:
-    """Send ``obs`` to the run for ``seconds``. Return its steps, and its end if it ended."""
+def _drive(run, seconds: float, obs: dict | Iterator[dict] = OBS) -> tuple[list[Step], PolicyEnd | None]:
+    """Send ``obs``, or each next one of ``obs``, to the run for ``seconds``. Return its steps, and its end if it
+    ended."""
     steps = []
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            step = run.send(obs)
+            step = run.send(obs if isinstance(obs, dict) else next(obs))
         except StopIteration as end:
             return steps, end.value
         assert step is not None
@@ -439,11 +446,14 @@ def _is_move(step: Step) -> bool:
     return keys.ROBOT_COMMAND in step.commands
 
 
-def _drive_until(run, condition: Callable[[Step], bool], seconds: float = 5.0, obs: dict = OBS) -> Step:
-    """Send ``obs`` to the run until it makes a step for which ``condition`` holds, and return that step."""
+def _drive_until(
+    run, condition: Callable[[Step], bool], seconds: float = 5.0, obs: dict | Iterator[dict] = OBS
+) -> Step:
+    """Send ``obs``, or each next one of ``obs``, to the run until it makes a step for which ``condition`` holds, and
+    return that step."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        step = run.send(obs)
+        step = run.send(obs if isinstance(obs, dict) else next(obs))
         assert step is not None
         if condition(step):
             return step
@@ -489,6 +499,51 @@ def test_a_teleoperator_readies_takes_control_and_completes_a_trial(service, soc
         _, end = _drive(run, 2.0)
         assert end is PolicyEnd.COMPLETE
         run.close()
+        _until_cleared(service)
+
+
+class _Grasp(Policy):
+    grip = 0.8
+
+    def run(self, runtime):
+        yield
+        while True:
+            yield Step({keys.TARGET_GRIP: self.grip}, runtime.time_ns + 10_000_000)
+
+
+def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
+    model = _Grasp()
+    policy = Dagger(model, _policy(socket_path, takeover=True))
+    limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    with service, _Headset(service) as headset:
+        with _press_in_ready_wait(service, headset, b=1.0):
+            run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        metadata = runtime.metadata_snapshot()[f'{MANAGER}.{policy_keys.SERVER}']
+        assert metadata[policy_keys.LICENSE] == 'operator-terms'
+        assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
+        first = _drive_until(run, lambda _: OBS[keys.TASK] in service.view_text().lines)
+        assert first.outputs[CONTROL_SOURCE] == BASE and first.commands == {keys.TARGET_GRIP: model.grip}
+        assert Badge('Model selected. Press A to take over.', service.CONTROL_OFF_COLOUR) in service.view_text().lines
+        headset.press(a=1.0)
+        taken = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
+        np.testing.assert_allclose(_target(taken).translation, ROBOT_POSE.translation, atol=1e-6)
+        assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.8)
+        assert Badge('Operator selected. Press A to hand back.', service.CONTROL_ON_COLOUR) in service.view_text().lines
+        headset.pose = _raised(HAND)
+        _drive_until(run, lambda step: bool(np.linalg.norm(_target(step).translation - ROBOT_POSE.translation) > 0.04))
+        model.grip = 0.15
+        headset.press(a=1.0)
+        returned = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
+        assert returned.commands == {keys.TARGET_GRIP: model.grip}
+        headset.press(a=1.0)
+        again = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
+        assert again.commands[keys.TARGET_GRIP] == pytest.approx(model.grip)
+        headset.press(a=1.0)
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
+        headset.pose = None
+        with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+            _drive(run, 5.0)
         _until_cleared(service)
 
 
@@ -784,6 +839,7 @@ def test_a_controller_with_too_few_buttons_turns_control_off_and_stops_sending_c
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
         headset.press(a=1.0)
+        _drive_until(run, lambda _: service.state().control)
         headset.buttons = _buttons(trigger=0.8)
         _drive_until(run, lambda step: _is_move(step) and step.commands[keys.TARGET_GRIP] == pytest.approx(0.8))
         headset.buttons = ControllerButtons((), ())
@@ -865,6 +921,55 @@ def _arm_moved(step: Step, arm: str, start: geom.Transform3D) -> bool:
     )
 
 
+class _TwoGrips(Policy):
+    def __init__(self, left, right):
+        self.commands = {ARM_TARGET_GRIPS[keys.LEFT_ARM]: left, ARM_TARGET_GRIPS[keys.RIGHT_ARM]: right}
+
+    def run(self, runtime):
+        yield
+        while True:
+            yield Step(self.commands, runtime.time_ns + 10_000_000)
+
+
+@pytest.mark.parametrize('lost', [webxr.LEFT, webxr.RIGHT])
+def test_bimanual_takeover_switches_both_arms_and_stops_on_either_loss(service, socket_path, runtime, lost):
+    left, right = keys.LEFT_ARM, keys.RIGHT_ARM
+    model = _TwoGrips(0.8, 0.25)
+    manager = _policy(socket_path, takeover=True, arms='BIMANUAL', hand_cutoff_hz=5.0)
+    limits = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    channels = (*ARM_COMMANDS.values(), *ARM_TARGET_GRIPS.values())
+    policy = SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
+    with _Headset(service) as headset:
+        with _press_in_ready_wait(service, headset, b=1.0):
+            run = runtime.start(policy)
+        assert run.send(BIMANUAL_OBS).commands == model.commands
+        headset.press_left(a=1.0)
+        assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == BASE
+        headset.press(a=1.0)
+        taken = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER, obs=BIMANUAL_OBS)
+        assert set(taken.commands) == set(channels)
+        for arm, pose in ARM_POSES.items():
+            np.testing.assert_allclose(_arm_target(taken, arm).translation, pose.translation, atol=1e-6)
+            assert taken.commands[ARM_TARGET_GRIPS[arm]] == pytest.approx(model.commands[ARM_TARGET_GRIPS[arm]])
+        headset.left_pose = _raised(LEFT_HAND)
+        headset.left_buttons = _buttons(trigger=0.9)
+        moved = _drive_until(run, lambda step: _arm_moved(step, left, ARM_POSES[left]), obs=BIMANUAL_OBS)
+        assert moved.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(0.9)
+        assert moved.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(0.25)
+        np.testing.assert_allclose(_arm_target(moved, right).translation, ARM_POSES[right].translation, atol=1e-6)
+        headset.press(a=1.0)
+        assert run.send(BIMANUAL_OBS).commands == model.commands
+        headset.press(a=1.0)
+        assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == MANAGER
+        if lost == webxr.LEFT:
+            headset.left_pose = None
+        else:
+            headset.pose = None
+        with pytest.raises(RuntimeError, match=f'Lost tracking of the {lost} controller'):
+            _drive(run, 5.0, obs=BIMANUAL_OBS)
+        assert not service.state().control
+
+
 def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_control_came_on(
     service, socket_path, runtime
 ):
@@ -891,6 +996,8 @@ def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_con
         headset.pose = _raised(_raised(HAND))
         right = keys.RIGHT_ARM
         moved = _drive_until(run, lambda step: _arm_moved(step, right, ARM_POSES[right]), obs=BIMANUAL_OBS)
+        assert moved.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(ARM_GRIPS[right])
+        assert moved.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(0.8)
         shift = _arm_target(moved, right).translation - ARM_POSES[right].translation
         np.testing.assert_allclose(np.linalg.norm(shift), 0.05, atol=1e-6)
         np.testing.assert_allclose(_arm_target(moved, left).translation, ARM_POSES[left].translation + shift, atol=1e-6)
@@ -1136,6 +1243,19 @@ def test_a_warm_up_parameter_is_refused_at_connect_as_an_unknown_parameter(servi
     assert service.phase is Phase.IDLE
 
 
+@pytest.mark.parametrize('parameter', ['license', 'intervention_license'])
+def test_the_client_cannot_state_the_intervention_license(service, socket_path, parameter):
+    with pytest.raises(RuntimeError, match='Unknown session parameters'):
+        _client(socket_path, f'takeover=true&{parameter}="terms"').new_session()
+    assert service.phase is Phase.IDLE
+
+
+@pytest.mark.parametrize('params', [{'operator_position': None}, {'takeover': 'false'}])
+def test_takeover_requires_a_boolean_and_a_clutch(params):
+    with pytest.raises(ValueError, match='takeover'):
+        session_query(**{'takeover': True, **params})
+
+
 def test_a_session_with_a_jpeg_quality_out_of_range_is_refused_at_connect(service, socket_path):
     with pytest.raises(RuntimeError, match='jpeg_quality must be an integer between 0 and 100'):
         _client(socket_path, 'jpeg_quality=101').new_session()
@@ -1155,6 +1275,10 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(cameras=[protocol.TASK])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(arms='BIMANUAL', cameras=[keys.arm_channel(protocol.GRIP, keys.LEFT_ARM)])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[protocol.EE_WRENCH])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[protocol.STATUS])
     with pytest.raises(ValueError, match='jpeg_quality must be an integer between 0 and 100'):
         session_query(jpeg_quality=90.5)
     with pytest.raises(ValueError, match='video_bitrate must be a positive integer'):
@@ -1206,6 +1330,256 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
         pose = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
         target = f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}'
         assert frames[pose] == frames[target] == EEFrame(site=GRIPPER_SITE)
+
+
+# A wrench estimate with no contact that is not zero, as the Franka gives with a gripper on it, and with a push of 15 N
+FREE_WRENCH = np.array([3.0, -2.0, 5.0, 0.0, 0.0, 0.0])
+PUSHED_WRENCH = FREE_WRENCH + np.array([0.0, 0.0, 15.0, 0.0, 0.0, 0.0])
+STATUSES = {
+    arm: f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.STATUS_SUFFIX}'
+    for arm in (*keys.ONE_ARM, *keys.BIMANUAL_ARMS)
+}
+CONTACT_OBS = {**OBS, STATUSES[None]: RobotStatus.AVAILABLE}
+
+
+def _estimates(obs: dict, *wrench_keys: str) -> Iterator[dict]:
+    """``obs`` without end. The torque of each wrench differs in each one, as in an estimate: a wrench that reads the
+    same is an arm error (`contact_frozen_sec`). A frame takes only some of them, so no two are the same."""
+    for index in itertools.count():
+        noise = np.array([0.0, 0.0, 0.0, 1e-4 * index, 0.0, 0.0])
+        yield {**obs, **{key: obs[key] + noise for key in wrench_keys}}
+
+
+@pytest.fixture
+def contact_service(socket_path, request):
+    """A service with the force rule and the lag rule on, or with the rules that the parameter of the test names."""
+    rules = getattr(request, 'param', {'contact_force': 10.0, 'contact_lag': 0.02})
+    with TeleopService(
+        ServedUnixSocket(socket_path),
+        ready_limit=60.0,
+        silence_limit=60.0,
+        hold_sec=HOLD_SEC,
+        contact_after_error_sec=1.0,
+        **rules,
+    ) as served:
+        yield served
+
+
+def _contact_logs(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if 'contact' in record.getMessage()]
+
+
+def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime, caplog):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    closed = {**CONTACT_OBS, keys.GRIP: 0.8}
+    free = _estimates({**closed, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    pushed = _estimates({**closed, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+        headset.press(a=1.0)
+        first = _drive_until(run, _is_move, obs=free)
+        assert first.commands[keys.TARGET_GRIP] == pytest.approx(closed[keys.GRIP])
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+        run.close()
+    assert _contact_logs(caplog) == ['Control contact (force): the force changed by 15.0 N and held for 0.1 s']
+
+
+@pytest.mark.parametrize(
+    'contact_service',
+    [{'contact_force': 10.0, 'contact_lag': 0.02}, {'contact_lag': 0.02}],
+    ids=['force and lag', 'lag only, no wrench'],
+    indirect=True,
+)
+def test_a_target_that_stays_below_the_arm_under_control_buzzes_its_controller_once(
+    contact_service, socket_path, runtime, caplog
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    # A frame of an arm with no wrench has only the status of the contact fields
+    free: dict | Iterator[dict] = CONTACT_OBS
+    if contact_service.contact_force is not None:
+        free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, -0.03, 0.0]), HAND.rotation)
+        pressed = _drive_until(
+            run,
+            lambda step: _is_move(step) and bool(_target(step).translation[2] < ROBOT_POSE.translation[2] - 0.02),
+            obs=free,
+        )
+        np.testing.assert_allclose(_target(pressed).translation, ROBOT_POSE.translation - [0.0, 0.0, 0.03], atol=1e-6)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=free)
+        _drive(run, 0.5, free)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+        run.close()
+    assert _contact_logs(caplog) == ['Control contact (lag): the target stayed 30 mm below the arm for 0.3 s']
+
+
+def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(contact_service, socket_path, runtime):
+    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    error = {**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH, STATUSES[None]: RobotStatus.ERROR}
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        _drive(run, 0.05, error)
+        errored_at = time.monotonic()
+        _drive(run, 0.1, free)
+        _drive(run, 0.3, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+        assert time.monotonic() - errored_at < 1.0
+        _drive(run, 0.7, free)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
+        run.close()
+
+
+def test_a_wrench_that_is_not_finite_gives_no_buzz_and_one_error_log_and_a_later_contact_buzzes_once(
+    contact_service, socket_path, runtime, caplog
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    bad_wrench = FREE_WRENCH + np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0])
+    bad = _estimates({**CONTACT_OBS, keys.EE_WRENCH: bad_wrench}, keys.EE_WRENCH)
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        _drive(run, 0.2, bad)
+        _drive(run, 0.5, free)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
+        _drive(run, 0.2, bad)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+        run.close()
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors == ['Control contact: a frame with a force that is not finite gives no buzz (one log in each trial)']
+
+
+def test_in_a_bimanual_session_a_contact_of_the_left_arm_buzzes_the_left_controller(
+    contact_service, socket_path, runtime
+):
+    wrenches = {arm: f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS}
+    statuses = {STATUSES[arm]: RobotStatus.AVAILABLE for arm in keys.BIMANUAL_ARMS}
+    free_obs = {**BIMANUAL_OBS, **statuses, **dict.fromkeys(wrenches.values(), FREE_WRENCH)}
+    free = _estimates(free_obs, *wrenches.values())
+    pushed = _estimates({**free_obs, wrenches[keys.LEFT_ARM]: PUSHED_WRENCH}, *wrenches.values())
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path, arms='BIMANUAL')
+        headset.press_left(a=1.0)
+        headset.press(a=1.0)
+        right_on = Badge('Right on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+        _drive_until(run, lambda _: right_on in contact_service.view_text().lines, obs=free)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.LEFT] == 1, obs=pushed)
+        assert contact_service.buzzes()[webxr.RIGHT] == 0
+        run.close()
+
+
+@pytest.mark.parametrize(
+    ('rules', 'status', 'wrench'),
+    [
+        ({}, False, False),
+        ({'contact_lag': 0.02}, True, False),
+        ({'contact_force': 10.0}, True, True),
+        ({'contact_force': 10.0, 'contact_lag': 0.02}, True, True),
+    ],
+    ids=['no rule', 'lag', 'force', 'force and lag'],
+)
+def test_a_session_asks_for_the_status_of_each_arm_with_a_rule_on_and_for_its_wrench_with_the_force_rule_on(
+    socket_path, rules, status, wrench
+):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, **rules)
+    settings = protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), arms=protocol.Arms.BIMANUAL)
+    stack = json.dumps(TeleopModel.client_stack(settings, service.contact_fields))
+    wrenches = [f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS]
+    assert all((STATUSES[arm] in stack) is status for arm in keys.BIMANUAL_ARMS)
+    assert all((field in stack) is wrench for field in wrenches)
+
+
+def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_and_at_each_change(
+    socket_path, monkeypatch
+):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
+    counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
+    monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    bridge = command._Headset(service)
+    buzzes = RecordingEmitter[dict[str, int]]()
+    bridge.buzz._bind(buzzes, clock=SystemClock())
+    bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+    bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+    next(loop)
+    counts[0] = {webxr.LEFT: 2, webxr.RIGHT: 6}
+    next(loop)
+    next(loop)
+    counts[0] = {webxr.LEFT: 3, webxr.RIGHT: 7}
+    next(loop)
+    assert [counts for _, counts in buzzes.emitted] == [
+        {webxr.LEFT: 2, webxr.RIGHT: 5},
+        {webxr.LEFT: 2, webxr.RIGHT: 6},
+        {webxr.LEFT: 3, webxr.RIGHT: 7},
+    ]
+
+
+def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_controllers(socket_path, monkeypatch):
+    """The bridge sees a contact of the left arm and then one of the right arm before the next message of the page. The
+    signal from the bridge to the WebXR driver keeps only its last value, and the page still gets both hands."""
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
+    counts = [{webxr.LEFT: 0, webxr.RIGHT: 0}]
+    monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    bridge = command._Headset(service)
+    port = free_port()
+    served = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
+    with pimm.World() as world:
+        emitter, receiver = world.local_pipe()
+        bridge.buzz._bind(emitter, clock=SystemClock())
+        served.buzz._bind(receiver)
+        bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+        bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+        for receiver_of_bridge in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+            receiver_of_bridge._bind(ManualCommandReceiver())
+        served.controller_positions._bind(RecordingEmitter(), clock=SystemClock())
+        served.buttons._bind(RecordingEmitter(), clock=SystemClock())
+        loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+        next(loop)
+        stop = types.SimpleNamespace(value=False)
+        server = served.run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None))
+        next(server)
+        try:
+            page = f'http://127.0.0.1:{port}'
+            while True:
+                try:
+                    httpx.get(page + STATE_PATH).raise_for_status()
+                    break
+                except httpx.TransportError:
+                    next(server)  # It raises when the server thread stops
+                    time.sleep(0.05)
+            pose = webxr.controller_message({webxr.RIGHT: geom.Transform3D()}, {webxr.RIGHT: _buttons()})
+            paired = f'?{webxr.PAIRING_FIELD}={PAIRING_KEY}'
+            with ws_client.connect(page.replace('http', 'ws') + webxr.CONTROLLER_PATH + paired) as ws:
+                ws.send(json.dumps(pose))
+                with pytest.raises(TimeoutError):
+                    ws.recv(timeout=0.3)
+                counts[0] = {webxr.LEFT: 1, webxr.RIGHT: 0}
+                next(loop)
+                counts[0] = {webxr.LEFT: 1, webxr.RIGHT: 1}
+                next(loop)
+                ws.send(json.dumps(pose))
+                assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
+        finally:
+            stop.value = True
+            list(server)
 
 
 @pytest.mark.parametrize(
@@ -1397,12 +1771,30 @@ def test_a_model_server_that_fails_after_its_start_stops_the_process(socket_path
         assert interrupted.wait(timeout=5)
 
 
-@pytest.mark.parametrize('name', ['ready_limit', 'silence_limit', 'heads_up_limit'])
+@pytest.mark.parametrize(
+    'name',
+    [
+        'ready_limit',
+        'silence_limit',
+        'heads_up_limit',
+        'contact_window_sec',
+        'contact_hold_sec',
+        'contact_gap_sec',
+        'contact_after_error_sec',
+        'contact_frozen_sec',
+    ],
+)
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_time_limit_that_is_not_finite_and_positive_is_refused(socket_path, name, value):
     limits = {'ready_limit': 1.0, 'silence_limit': 0.05, name: value}
     with pytest.raises(ValueError, match=f'{name} must be finite and positive'):
         TeleopService(ServedUnixSocket(socket_path), hold_sec=HOLD_SEC, **limits)
+
+
+@pytest.mark.parametrize('value', [-0.1, float('nan'), float('inf')])
+def test_a_grip_catch_that_is_not_finite_and_nonnegative_is_refused(socket_path, value):
+    with pytest.raises(ValueError, match='grip_catch must be finite and nonnegative'):
+        TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, grip_catch=value)
 
 
 def test_a_socket_directory_that_others_can_open_is_refused(tmp_path):
@@ -1462,6 +1854,119 @@ def _readied_connection(service: TeleopService, socket_path: Path, connect, quer
     _take(service, _buttons())
     connection.wait_open()
     return connection
+
+
+def test_each_takeover_waits_for_ready_and_only_takeovers_get_the_installed_license(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='terms') as service:
+        ordinary = _readied_connection(service, socket_path, connect)
+        assert policy_keys.LICENSE not in ordinary.session.metadata
+        assert LIVE_FRAME_TIMEOUT_S not in ordinary.session.metadata
+        ordinary.frame(FRAME_REQUEST)
+        ordinary.close()
+        for _ in range(2):
+            connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+            assert connection.session.metadata[policy_keys.LICENSE] == 'terms'
+            assert connection.session.metadata[LIVE_FRAME_TIMEOUT_S] == service.silence_limit
+            assert connection.frame(FRAME_REQUEST) == {}
+            connection.close()
+            _until_cleared(service)
+
+
+@pytest.mark.parametrize('loss', ['pose', 'silence'])
+def test_takeover_waits_for_ready_with_a_tracked_right_controller(service, socket_path, connect, loss):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    assert 'B: Ready. The model starts.' in service.view_text().lines
+    _take(service, _buttons())
+    if loss == 'silence':
+        _go_silent(service)
+        _take(service, _buttons(b=1))
+        service.silence_limit = 60
+    else:
+        service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: _buttons(b=1)})
+    _take(service, _buttons(presses={Button.B: 1}))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    _take(service, _buttons(b=1, presses={Button.B: 2}))
+    connection.wait_open()
+    assert connection.frame(FRAME_REQUEST) == {}
+
+
+def test_bimanual_takeover_needs_both_controllers_before_and_after_ready(service, socket_path, connect):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(service, Phase.READY_WAIT)
+    assert 'A takes both arms or hands them back' in service.view_text().lines
+    _take(service, _buttons())
+    _take(service, _buttons(b=1))
+    poses = {webxr.RIGHT: HAND, webxr.LEFT: LEFT_HAND}
+    buttons = {webxr.RIGHT: _buttons(presses={Button.B: 1}), webxr.LEFT: _buttons()}
+    service.take_sample(poses, buttons)
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    service.take_sample(poses, {**buttons, webxr.RIGHT: _buttons(b=1, presses={Button.B: 2})})
+    connection.wait_open()
+    # A fresh sample must not hide a brief tracking failure while the model drives.
+    service.take_sample(poses, {webxr.RIGHT: _buttons()})
+    service.take_sample(poses, buttons)
+    with pytest.raises(RuntimeError, match='Lost tracking of the left controller'):
+        connection.frame(FRAME_REQUEST)
+
+
+@pytest.mark.parametrize('intervening', [False, True])
+@pytest.mark.parametrize('loss', ['pose', 'buttons', 'left_only', 'silence', 'gap', 'invalid', 'bad_pose'])
+def test_takeover_latches_a_loss_even_between_frames_and_never_hands_back(
+    service, socket_path, connect, intervening, loss
+):
+    query = session_query(takeover=True, hand_cutoff_hz=5.0)
+    connection = _readied_connection(service, socket_path, connect, query)
+    assert policy_keys.LICENSE not in connection.session.metadata
+    if intervening:
+        _press_a(service, connection)
+    assert service.state().control == intervening
+    match loss:
+        case 'pose':
+            service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: _buttons(a=1)})
+        case 'buttons':
+            service.take_sample({webxr.RIGHT: HAND}, {})
+        case 'left_only':
+            service.take_sample({webxr.LEFT: LEFT_HAND}, {webxr.LEFT: _buttons()})
+        case 'silence' | 'gap':
+            _go_silent(service)
+        case 'invalid':
+            _take(service, _buttons(trigger=float('nan')))
+        case 'bad_pose':
+            invalid = geom.Transform3D(np.array([0.0, 0.0, np.nan]), HAND.rotation)
+            service.take_sample({webxr.RIGHT: invalid}, {webxr.RIGHT: _buttons()})
+    if loss != 'silence':
+        _take(service, _buttons(a=1))
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+    assert service.phase is Phase.ENDED and not service.state().control
+    _take(service, _buttons())
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+
+
+def test_each_takeover_uses_the_grip_in_its_frame(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    assert connection.frame(FRAME_REQUEST) == {}
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert connection.frame({**FRAME_REQUEST, protocol.GRIP: [0.6]})[ACTION][-1] == pytest.approx(0.6)
+    _take(service, _buttons(presses={Button.A: 2}))
+    assert connection.frame(FRAME_REQUEST) == {}
+    _take(service, _buttons(presses={Button.A: 3}))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize(
+    ('buttons', 'end'), [(_buttons(stick=1), PolicyEnd.GIVE_UP), (_buttons(b=1), PolicyEnd.COMPLETE)]
+)
+def test_takeover_keeps_the_operators_deliberate_trial_end(service, socket_path, connect, buttons, end):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, buttons)
+    time.sleep(HOLD_SEC + 0.05)
+    _take(service, buttons)
+    assert connection.frame(FRAME_REQUEST) == {END: end.value}
 
 
 def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect):
@@ -1562,6 +2067,52 @@ def test_two_presses_of_a_between_two_samples_take_control_again_from_the_new_pl
     reply = connection.frame(FRAME_REQUEST)
     assert service.state().control
     np.testing.assert_allclose(reply[ACTION][:3], OBS[keys.EE_POSE][:3], atol=1e-6)
+
+
+def test_the_grip_holds_when_control_comes_on_and_follows_the_trigger_once_the_trigger_comes_to_it(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(CLOSED_REQUEST)
+    _take(service, _buttons(a=1.0))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == 0.8, 'a released trigger does not open a closed grip'
+    _take(service, _buttons(trigger=0.5))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == 0.8
+    _take(service, _buttons(trigger=0.9))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    _take(service, _buttons(trigger=0.3))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize(('grip_catch', 'follows'), [(0.05, False), (0.35, True)])
+def test_the_grip_follows_the_trigger_once_the_trigger_is_within_the_grip_catch_of_the_service(
+    socket_path, connect, grip_catch, follows
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, grip_catch=grip_catch
+    ) as service:
+        connection = _readied_connection(service, socket_path, connect)
+        connection.frame(CLOSED_REQUEST)
+        _take(service, _buttons(a=1.0))
+        assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == 0.8
+        _take(service, _buttons(trigger=0.5))
+        assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.5 if follows else 0.8)
+        connection.close()
+
+
+def test_control_that_goes_off_and_on_in_one_frame_holds_the_grip_until_the_trigger_comes_to_it_again(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(CLOSED_REQUEST)
+    _take(service, _buttons(a=1.0))
+    connection.frame(CLOSED_REQUEST)
+    _take(service, _buttons(trigger=0.9))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    # A goes off and on again between two frames, with the trigger released. The trigger keeps its press count.
+    _take(service, _buttons(presses={Button.TRIGGER: 1, Button.A: 2}))
+    assert service.state().control
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
 
 
 def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_control_off(
@@ -2228,6 +2779,73 @@ QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
 
 
+# The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
+# serves two modules of ``core.js``, and the script has a stand-in for each.
+_CORE_JS_STAND_INS = """
+    import { register } from 'node:module';
+    const coreUrl = process.argv[1];
+    const served = {
+      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
+      '/webxr-button.js':
+        'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
+    };
+    register('data:text/javascript,' + encodeURIComponent(`
+      const served = ${JSON.stringify(served)};
+      export async function resolve(specifier, context, next) {
+        if (specifier in served) {
+          return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
+        }
+        return next(specifier, context);
+      }`));
+"""
+
+
+# The start of a node script that runs ``core.js`` with stand-ins: a socket, a page, three.js and an XR ``session``. The
+# socket keeps each message of the page in ``sent``, and each listener of the server messages in ``socketListeners``.
+_XR_SESSION_STAND_INS = (
+    _CORE_JS_STAND_INS
+    + """
+    const sent = [];
+    const socketListeners = [];
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      send(text) { sent.push(JSON.parse(text)); }
+      addEventListener(type, listener) { if (type === 'message') socketListeners.push(listener); }
+    };
+    const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', hash: '' }, innerWidth: 1, innerHeight: 1, addEventListener() {},
+    };
+    globalThis.document = { body: element(), createElement: element, querySelector: () => null };
+    const matrix = () => ({ fromArray() {} });
+    globalThis.THREE = {
+      Scene: class { add() {} },
+      AmbientLight: class {},
+      PerspectiveCamera: class { matrix = matrix(); projectionMatrix = matrix(); updateMatrixWorld() {} },
+      WebGLRenderer: class {
+        xr = { setSession() {} };
+        domElement = {};
+        setSize() {}
+        setPixelRatio() {}
+        render() {}
+        getContext() { return { bindFramebuffer() {}, viewport() {} }; }
+      },
+    };
+    let nextFrame = null;
+    const session = {
+      inputSources: [],
+      renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
+      addEventListener() {},
+      requestReferenceSpace: async () => ({}),
+      requestAnimationFrame: callback => { nextFrame = callback; },
+    };
+    const xr = { isSessionSupported: async () => true, requestSession: async () => session };
+    Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
+"""
+)
+
+
 def _run_page_module(module: str, script: str, data: object) -> Any:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
@@ -2264,31 +2882,73 @@ def _press_counts(frames: list[list[bool]]) -> list[list[int]]:
     return _run_page_module('press-count.js', script, frames)
 
 
+def _buzzes(message: dict) -> list[list]:
+    """The buzz that ``buzz`` of the headset page asks for ``message`` of the server of each controller of a session
+    with a left controller that has a haptic actuator, and a right controller that has only a vibration actuator."""
+    script = """
+    const { buzz } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const asked = [];
+    const left = { hapticActuators: [{ pulse: (value, ms) => asked.push(['left', 'pulse', value, ms]) }] };
+    const right = {
+      vibrationActuator: { playEffect: (effect, p) => asked.push(['right', effect, p.strongMagnitude, p.duration]) },
+    };
+    const session = {
+      inputSources: [
+        { handedness: 'left', gamepad: left }, { handedness: 'right', gamepad: right }, { handedness: 'none' },
+      ],
+    };
+    buzz(session, JSON.parse(input));
+    console.log(JSON.stringify(asked));
+    """
+    return _run_page_module('haptics.js', script, message)
+
+
+@needs_node
+def test_the_headset_page_buzzes_only_the_controllers_that_a_buzz_names_with_the_actuator_that_each_has():
+    both = [[webxr.LEFT, 'pulse', 0.8, 80], [webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes({webxr.BUZZ_FIELD: [webxr.RIGHT]}) == [[webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes({webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}) == both
+    assert _buzzes({webxr.BUZZ_FIELD: []}) == []
+    assert _buzzes({webxr.SIGNAL_FIELD: {}}) == []
+
+
+def _messages_of_core(messages: list[dict]) -> list:
+    """What ``onMessage`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
+    script = (
+        _XR_SESSION_STAND_INS
+        + """
+    const { startXRApp } = await import(coreUrl);
+    const got = [];
+    startXRApp({ onMessage: (gotSession, message) => got.push([gotSession === session, message]) });
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const deliver = () => {
+      for (const message of JSON.parse(input)) {
+        for (const listener of socketListeners) listener({ data: JSON.stringify(message) });
+      }
+    };
+    deliver();
+    await globalThis.xrButton.onRequestSession();
+    await new Promise(resolve => setTimeout(resolve));
+    deliver();
+    console.log(JSON.stringify(got));
+    """
+    )
+    return _run_page_module('core.js', script, messages)
+
+
+@needs_node
+def test_the_xr_app_passes_each_message_of_the_server_to_its_hook_only_in_the_session():
+    messages = [{webxr.BUZZ_FIELD: [webxr.RIGHT]}, {webxr.SIGNAL_FIELD: {}}]
+    assert _messages_of_core(messages) == [[True, message] for message in messages]
+
+
 @needs_node
 def test_the_headset_page_counts_each_press_of_a_button_once():
     frames = [[False, False], [True, False], [True, False], [False, True], [True, True], [False, False]]
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
-
-
-# The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
-# serves two modules of ``core.js``, and the script has a stand-in for each.
-_CORE_JS_STAND_INS = """
-    import { register } from 'node:module';
-    const coreUrl = process.argv[1];
-    const served = {
-      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
-      '/webxr-button.js':
-        'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
-    };
-    register('data:text/javascript,' + encodeURIComponent(`
-      const served = ${JSON.stringify(served)};
-      export async function resolve(specifier, context, next) {
-        if (specifier in served) {
-          return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
-        }
-        return next(specifier, context);
-      }`));
-"""
 
 
 def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
@@ -2299,44 +2959,8 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
     page hooks are those of the headset page."""
     script = (
-        _CORE_JS_STAND_INS
+        _XR_SESSION_STAND_INS
         + """
-    const sent = [];
-    globalThis.WebSocket = class {
-      static OPEN = 1;
-      readyState = 1;
-      send(text) { sent.push(JSON.parse(text)); }
-      addEventListener() {}
-    };
-    const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
-    globalThis.window = {
-      location: { protocol: 'http:', host: 'page', hash: '' }, innerWidth: 1, innerHeight: 1, addEventListener() {},
-    };
-    globalThis.document = { body: element(), createElement: element, querySelector: () => null };
-    const matrix = () => ({ fromArray() {} });
-    globalThis.THREE = {
-      Scene: class { add() {} },
-      AmbientLight: class {},
-      PerspectiveCamera: class { matrix = matrix(); projectionMatrix = matrix(); updateMatrixWorld() {} },
-      WebGLRenderer: class {
-        xr = { setSession() {} };
-        domElement = {};
-        setSize() {}
-        setPixelRatio() {}
-        render() {}
-        getContext() { return { bindFramebuffer() {}, viewport() {} }; }
-      },
-    };
-    let nextFrame = null;
-    const session = {
-      inputSources: [],
-      renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
-      addEventListener() {},
-      requestReferenceSpace: async () => ({}),
-      requestAnimationFrame: callback => { nextFrame = callback; },
-    };
-    const xr = { isSessionSupported: async () => true, requestSession: async () => session };
-    Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
 
     const { controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
@@ -2699,6 +3323,18 @@ def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video
     distance = np.linalg.norm(np.subtract(panel['position'], head))
     assert np.degrees(2 * np.arctan(panel['width'] / 2 / distance)) == pytest.approx(50)
     assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
+
+
+@pytest.mark.parametrize('terms', [None, 'MIT # research only', '1.3', '@operator'])
+def test_the_teleop_command_preserves_literal_station_terms(monkeypatch, terms):
+    if terms is None:
+        monkeypatch.delenv('POSITRONIC_INTERVENTION_LICENSE', raising=False)
+    else:
+        monkeypatch.setenv('POSITRONIC_INTERVENTION_LICENSE', terms)
+    with patch.object(command, 'TeleopService', side_effect=InterruptedError) as start:
+        with pytest.raises(InterruptedError):
+            command.serve.override(open_window=False, notice=None).instantiate()
+    assert start.call_args.kwargs.get('intervention_license') == terms
 
 
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
