@@ -102,13 +102,20 @@ export function startTouch({ signaling, sendControllers }, controls) {
     tilt.onpointerdown = null;
     tilt.onclick = async () => {
       try {
-        if (await orientation.requestPermission() !== 'granted') throw new Error('Motion denied');
-        tilt.textContent = 'Hold to tilt';
-        tilt.onclick = null;
-        tilt.onpointerdown = pressTilt;
-      } catch {
+        if (await orientation.requestPermission() !== 'granted') {
+          tilt.textContent = 'Tilt blocked';
+          return;
+        }
+      } catch (error) {
+        // The pad works without motion permission. Leave tilt disconnected until permission succeeds.
+        if (error.name !== 'NotAllowedError') throw error;
+        console.warn('Motion permission refused for tilt steering', error);
         tilt.textContent = 'Tilt blocked';
+        return;
       }
+      tilt.textContent = 'Hold to tilt';
+      tilt.onclick = null;
+      tilt.onpointerdown = pressTilt;
     };
   }
   const grips = ['openGrip', 'closeGrip'].map((id, value) => hold(get(id), () => setGrip(value)));
