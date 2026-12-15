@@ -1,4 +1,7 @@
 import json
+import math
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -20,6 +23,7 @@ from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
     EncodeImages,
+    EncodeInBackground,
     EncodeVideo,
     Resample,
     ResizeMode,
@@ -27,6 +31,7 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs.image import image_observation as image_inference
 from positronic.policy.keys import RTC
+from positronic.policy.processors import HoldLatestCommands
 
 
 @pytest.mark.parametrize(
@@ -505,3 +510,122 @@ class TestEncodeVideo:
     def test_a_bit_rate_or_frame_rate_that_is_not_a_positive_integer_is_refused(self, name, value):
         with pytest.raises(ValueError, match=f'{name} must be a positive integer'):
             EncodeVideo([['cam']], **{'bitrate': 500_000, 'fps': 15, name: value})
+
+
+class _GatedEncode(Codec):
+    """Encode the field ``n`` as ``seen`` when ``gate`` opens. ``started`` keeps each ``n`` whose encode started."""
+
+    def __init__(self, gate: threading.Event):
+        self._gate = gate
+        self.started: list[int] = []
+
+    def encode(self, data: dict) -> dict:
+        self.started.append(data['n'])
+        if not self._gate.wait(5):
+            raise TimeoutError('the test did not open the gate')
+        return {'seen': data['n']}
+
+
+def _first_result(codec: Codec, data: dict) -> dict:
+    """Encode ``data`` with ``codec`` until an encode returns a result, for about 5 s, and return that result."""
+    for _ in range(5000):
+        if encoded := codec.encode(data):
+            return encoded
+        time.sleep(0.001)
+    raise AssertionError('no encode returned a result')
+
+
+class _Clock:
+    """A monotonic clock that stands at ``now`` until the test moves it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch) -> _Clock:
+    clock = _Clock()
+    monkeypatch.setattr(time, 'monotonic', clock)
+    return clock
+
+
+class TestEncodeInBackground:
+    def test_an_encode_does_not_wait_for_the_inner_encode_and_a_later_encode_returns_its_result_once(self, clock):
+        gate = threading.Event()
+        inner = _GatedEncode(gate)
+        codec = EncodeInBackground(inner, fps=1000)
+        assert codec.encode({'n': 1}) == {}
+        clock.now = 1.0
+        assert codec.encode({'n': 2}) == {}, 'the encode of 1 runs'
+        gate.set()
+        assert _first_result(codec, {'n': 3}) == {'seen': 1}
+        clock.now = 2.0
+        assert _first_result(codec, {'n': 4}) == {'seen': 3}
+        assert inner.started[:2] == [1, 3], 'an inner encode starts only when no other one runs'
+
+    def test_the_inner_encode_starts_at_most_fps_times_a_second(self, clock):
+        gate = threading.Event()
+        gate.set()
+        inner = _GatedEncode(gate)
+        codec = EncodeInBackground(inner, fps=2)
+        assert _first_result(codec, {'n': 0}) == {'seen': 0}
+        clock.now = 0.49
+        assert codec.encode({'n': 1}) == {}
+        clock.now = 0.5
+        assert _first_result(codec, {'n': 2}) == {'seen': 2}
+        assert inner.started == [0, 2]
+
+    def test_a_late_start_keeps_the_start_times_on_their_grid_and_a_long_pause_gives_no_burst(self, clock):
+        gate = threading.Event()
+        gate.set()
+        inner = _GatedEncode(gate)
+        codec = EncodeInBackground(inner, fps=4)
+        assert _first_result(codec, {'n': 0}) == {'seen': 0}
+        clock.now = 0.375
+        assert _first_result(codec, {'n': 1}) == {'seen': 1}
+        clock.now = 0.5
+        assert _first_result(codec, {'n': 2}) == {'seen': 2}, 'the late start at 0.375 keeps the start at 0.5'
+        clock.now = 2.0
+        assert _first_result(codec, {'n': 3}) == {'seen': 3}
+        clock.now = 2.125
+        assert codec.encode({'n': 4}) == {}
+        clock.now = 2.25
+        assert _first_result(codec, {'n': 5}) == {'seen': 5}
+        assert inner.started == [0, 1, 2, 3, 5]
+
+    def test_an_inner_encode_that_fails_raises_in_the_encode_that_takes_its_result(self):
+        class _Fails(Codec):
+            def encode(self, data: dict) -> dict:
+                raise ValueError('no camera image')
+
+        codec = EncodeInBackground(_Fails(), fps=1000)
+        assert codec.encode({}) == {}
+        with pytest.raises(ValueError, match='no camera image'):
+            _first_result(codec, {})
+
+    def test_the_images_survive_the_component_spec_and_decode_and_meta_are_those_of_the_inner_codec(self):
+        inner = image_inference({'image': ('cam', (32, 24))}) | EncodeImages(quality=70)
+        codec = EncodeInBackground(inner, fps=15)
+        assert codec.to_spec()['args'] == {'codec': inner.to_spec(), 'fps': 15}
+        rebuilt = spec.from_spec(codec.to_spec())
+        assert isinstance(rebuilt, EncodeInBackground)
+        assert rebuilt.to_spec() == codec.to_spec()
+        image = np.full((48, 64, 3), 90, dtype=np.uint8)
+        restored = serialization.deserialise(serialization.serialise(_first_result(rebuilt, {'cam': image})))
+        assert restored.keys() == {'image'} and restored['image'].shape == (24, 32, 3)
+        np.testing.assert_allclose(restored['image'], 90, atol=2)
+        commands = [{'action': [1.0]}]
+        assert rebuilt.decode(commands) == inner.decode(commands)
+        assert rebuilt.meta == inner.meta
+
+    def test_a_spec_that_wraps_a_processor_is_refused(self):
+        with pytest.raises(ValueError, match='runs the encode of a codec'):
+            EncodeInBackground.from_spec_args(codec=HoldLatestCommands(10.0).to_spec(), fps=10)
+
+    @pytest.mark.parametrize('fps', [0, -1.0, math.inf, math.nan])
+    def test_a_rate_that_is_not_finite_and_positive_is_refused(self, fps):
+        with pytest.raises(ValueError, match='fps must be finite and positive'):
+            EncodeInBackground(EncodeImages(), fps=fps)

@@ -65,11 +65,13 @@ from positronic.policy.codecs import (
     ChangeEEFrame,
     ChangesOnly,
     Codec,
+    EncodeInBackground,
     EncodeVideo,
     EndCommand,
     Metadata,
     PolicyCommandError,
     ResizeMode,
+    SelectObservationFields,
     TransformImages,
 )
 from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
@@ -1748,6 +1750,11 @@ def _video():
     return EncodeVideo([['cam']], bitrate=500_000, fps=10)
 
 
+def _in_background(codec: Codec) -> Codec:
+    background = EncodeInBackground(SelectObservationFields({'background': 'cam'}) | codec, fps=100)
+    return background & TransformImages(16, 16, mode=ResizeMode.BOUND)
+
+
 @pytest.mark.parametrize(
     ('make_codec', 'in_flight'),
     [
@@ -1756,8 +1763,10 @@ def _video():
         (lambda: TransformImages(16, 16, mode=ResizeMode.BOUND) | _video(), 1),
         (lambda: _video() & EndCommand(), 1),
         (lambda: TransformImages(16, 16, mode=ResizeMode.BOUND), 4),
+        (lambda: _in_background(_video()), 1),
+        (lambda: _in_background(TransformImages(16, 16, mode=ResizeMode.BOUND)), 4),
     ],
-    ids=['video', 'changes_only', 'sequential', 'parallel', 'stateless'],
+    ids=['video', 'changes_only', 'sequential', 'parallel', 'stateless', 'background_video', 'background_stateless'],
 )
 def test_a_stack_whose_encodes_depend_on_each_other_runs_one_call_at_a_time(
     runtime, monkeypatch, make_codec, in_flight

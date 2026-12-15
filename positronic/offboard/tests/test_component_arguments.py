@@ -46,6 +46,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ),
     ('convert_pose', 1): _args(required=('output_rotation',), optional=('keys', 'input_rotation', 'rotation_offset')),
     ('encode_images', 1): _args(optional=('paths', 'quality')),
+    ('encode_in_background', 1): _args(required=('codec', 'fps')),
     ('encode_video', 1): _args(required=('paths', 'bitrate', 'fps')),
     ('end_command', 1): _args(optional=('field',)),
     ('end_on_field', 1): _args(),
