@@ -2121,6 +2121,21 @@ def test_a_session_with_a_limit_cue_marks_an_arm_under_control_near_a_joint_limi
     assert service.state().cued == ()
 
 
+def test_a_takeover_with_a_limit_cue_marks_the_operator_line_near_a_joint_limit(service, socket_path, connect):
+    query = session_query(takeover=True, limit_cue_deg=10.0)
+    connection = _readied_connection(service, socket_path, connect, query)
+    operator = Badge('Operator selected. Press A to hand back.', TeleopService.CONTROL_ON_COLOUR)
+    near = Badge('Operator selected: near a limit. Press A to hand back.', TeleopService.LIMIT_COLOUR)
+    _press_a_in(service, connection, _margin_request(30.0))
+    assert operator in service.view_text().lines and service.state().cued == ()
+
+    connection.frame(_margin_request(5.0))
+    assert near in service.view_text().lines and service.state().cued == (webxr.RIGHT,)
+
+    connection.frame(_margin_request(30.0))
+    assert operator in service.view_text().lines and service.state().cued == ()
+
+
 def test_a_session_with_a_limit_cue_marks_an_arm_while_its_lead_cap_holds_its_target(service, socket_path, connect):
     query = session_query(lead_cap_m=0.04, limit_cue_deg=10.0)
     connection = _readied_connection(service, socket_path, connect, query)

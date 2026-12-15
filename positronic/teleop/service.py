@@ -996,7 +996,9 @@ class TeleopService:
             request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason, how)
             # A press of B or of the stick answers an approve request, so it does not hold.
             ends = () if approve else ends
-        if snapshot.takeover:
+        if snapshot.takeover and snapshot.cued:
+            controls = [Badge('Operator selected: near a limit. Press A to hand back.', self.LIMIT_COLOUR)]
+        elif snapshot.takeover:
             controls = [
                 Badge('Operator selected. Press A to hand back.', self.CONTROL_ON_COLOUR)
                 if snapshot.state.control
