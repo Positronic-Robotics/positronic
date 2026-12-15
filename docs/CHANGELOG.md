@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Inference
+- The teleop client resizes the camera images with OpenCV bilinear interpolation, `Resample.LINEAR`, and JPEG-encodes them with OpenCV, `JpegEncoder.OPENCV`, one thread for each camera, on threads that the image codecs share. On a busy Jetson AGX Orin, three cameras of 960x600 take about 7 ms in place of 13 ms. `image_observation` resizes the cameras of one size with one `TransformImages`, on parallel threads. Each other codec keeps its pixels and its JPEG bytes. A `TransformImages` with `Resample.LINEAR` and an `EncodeImages` with `JpegEncoder.OPENCV` publish version 2, so a client that predates them refuses the stack with the versions it supports. `encode_jpeg` takes the function that writes each frame, and `positronic-model-server` goes to 0.3.23
 - `keepalive` and `probe` of the `websocket` and `websocket_tls` wires, and the `roboarena` probe, go through a proxy that the environment names, as `dial` does. The proxy resolves the server's name, so a client that only its proxy connects to a server reaches it on every call. Before, both calls looked the name up locally, and a name that only the proxy resolves read as `FINAL`. A tunnel that the proxy refuses reads as `SILENT`. `positronic-wire` goes to 0.12.13 and needs `websockets>=16.0`, and `positronic-model-server` goes to 0.3.22.
 
 ### Hardware

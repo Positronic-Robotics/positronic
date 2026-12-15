@@ -1,12 +1,15 @@
+import io
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
+import msgpack
 import numpy as np
 import pytest
 from PIL import Image as PilImage
 from positronic_model_server import serialization
-from positronic_model_server.spec import LATEST, NAME, component
+from positronic_model_server.spec import ARGS, LATEST, NAME, VERSION, component
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
 from positronic import keys
@@ -21,10 +24,12 @@ from positronic.policy.codecs import (
     Codec,
     EncodeImages,
     EncodeVideo,
+    JpegEncoder,
     Resample,
     ResizeMode,
     TransformImages,
 )
+from positronic.policy.codecs import image as image_codecs
 from positronic.policy.codecs.image import image_observation as image_inference
 from positronic.policy.keys import RTC
 
@@ -96,6 +101,44 @@ def test_image_observations_require_rgb_images():
         codec.encode({'camera': np.zeros((8, 8), dtype=np.uint8)})
 
 
+@pytest.mark.parametrize('resample', list(Resample))
+def test_an_image_observation_gives_each_camera_the_pixels_of_its_own_transform(resample):
+    rng = np.random.default_rng(3)
+    frames = {name: rng.integers(0, 256, (600, 960, 3), dtype=np.uint8) for name in 'abc'}
+    sizes = {'a': (64, 48), 'b': (64, 48), 'c': (32, 24)}
+    codec = image_inference({f'image.{name}': (name, size) for name, size in sizes.items()}, resample=resample)
+    encoded = codec.encode(frames)
+    for name, (width, height) in sizes.items():
+        expected = transform_frame(frames[name], width, height, mode=ResizeMode.PAD, resample=resample)
+        np.testing.assert_array_equal(encoded[f'image.{name}'], expected, strict=True)
+
+
+def test_an_image_observation_resizes_the_cameras_of_one_size_on_parallel_threads(monkeypatch):
+    cameras = ('a', 'b', 'c')
+    # Each resize waits until all cameras resize at the same time; one after another breaks the barrier.
+    barrier = threading.Barrier(len(cameras), timeout=5)
+    transform_alone = TransformImages.transform_frame
+
+    def transform_together(self, frame):
+        barrier.wait()
+        return transform_alone(self, frame)
+
+    monkeypatch.setattr(TransformImages, 'transform_frame', transform_together)
+    codec = image_inference({name: (name, (64, 48)) for name in cameras})
+    frame = np.zeros((600, 960, 3), dtype=np.uint8)
+    encoded = codec.encode(dict.fromkeys(cameras, frame))
+    assert {name: image.shape for name, image in encoded.items()} == dict.fromkeys(cameras, (48, 64, 3))
+
+
+@pytest.mark.parametrize('resample, version', [(Resample.BILINEAR, 1), (Resample.AREA, 1), (Resample.LINEAR, 2)])
+def test_only_a_linear_transform_publishes_version_2(resample, version):
+    description = TransformImages(64, 48, mode=ResizeMode.BOUND, resample=resample).to_spec()
+    assert description[VERSION] == version
+    restored = spec.from_spec(json.loads(json.dumps(description)))
+    assert isinstance(restored, TransformImages)
+    assert restored.to_spec() == description
+
+
 def test_image_observations_support_different_camera_sizes_and_no_images():
     codec = image_observation(images={'front': ('a', (8, 6)), 'wrist': ('b', (4, 4))})
     frame = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -124,11 +167,11 @@ def test_transforms_use_the_selected_interpolation_for_frames_and_history(mode, 
     else:
         size = (6, 4)
     for frame in frames:
-        pixels = (
-            cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
-            if resample is Resample.AREA
-            else np.asarray(PilImage.fromarray(frame).resize(size, PilImage.Resampling.BILINEAR))
-        )
+        if resample is Resample.BILINEAR:
+            pixels = np.asarray(PilImage.fromarray(frame).resize(size, PilImage.Resampling.BILINEAR))
+        else:
+            interpolation = cv2.INTER_AREA if resample is Resample.AREA else cv2.INTER_LINEAR
+            pixels = cv2.resize(frame, size, interpolation=interpolation)
         expected.append(np.pad(pixels, ((1, 1), (0, 0), (0, 0))) if mode is ResizeMode.PAD else pixels)
     codec = TransformImages(6, 6, mode=mode, resample=resample)
     restored = spec.from_spec(json.loads(json.dumps(codec.to_spec())))
@@ -464,6 +507,60 @@ class TestEncodeImages:
         np.testing.assert_allclose(restored['selected'][0], selected, atol=2)
         assert obs['selected'][0] is selected
         assert rebuilt.decode(obs) is obs
+
+    # rules-allow: hardcoded-keys — the frames of the JPEG marker are the bytes that each encoder writes.
+    @pytest.mark.parametrize('shape', [(48, 64, 3), (2, 48, 64, 3)])
+    def test_the_default_encoder_writes_the_jpeg_bytes_of_pillow(self, shape):
+        image = np.random.default_rng(4).integers(0, 256, shape, dtype=np.uint8)
+        encoded = EncodeImages(quality=80).encode({'camera': image, 'state': np.zeros(3)})
+        frames = msgpack.unpackb(serialization.serialise(encoded))['camera'][b'frames']
+        expected = []
+        for frame in image.reshape(-1, *shape[-3:]):
+            buffer = io.BytesIO()
+            PilImage.fromarray(frame).save(buffer, format='JPEG', quality=80)
+            expected.append(buffer.getvalue())
+        assert frames == expected
+
+    @pytest.mark.parametrize('paths', [None, [['camera'], ['nested', 0]]])
+    def test_an_opencv_encoder_writes_jpeg_that_decodes_to_the_images(self, paths):
+        rows, columns = np.mgrid[0:48, 0:64]
+        camera = np.stack([rows * 4, columns * 3, rows + columns], axis=-1).astype(np.uint8)
+        stack = np.stack([camera, camera[::-1]])
+        obs = {'camera': camera, 'nested': [stack], 'task': 'pick cube'}
+        encoded = EncodeImages(paths, encoder=JpegEncoder.OPENCV).encode(obs)
+        restored = serialization.deserialise(serialization.serialise(encoded))
+        assert restored['camera'].shape == camera.shape
+        assert restored['nested'][0].shape == stack.shape
+        np.testing.assert_allclose(restored['camera'], camera, atol=8)
+        np.testing.assert_allclose(restored['nested'][0], stack, atol=8)
+        assert restored['task'] == 'pick cube'
+        assert obs['camera'] is camera and obs['nested'][0] is stack
+
+    @pytest.mark.parametrize('encoder, version', [(JpegEncoder.PILLOW, 1), (JpegEncoder.OPENCV, 2)])
+    def test_only_an_opencv_encoder_publishes_version_2(self, encoder, version):
+        description = EncodeImages(quality=70, encoder=encoder).to_spec()
+        assert description[VERSION] == version
+        expected_args = {'quality': 70} if encoder is JpegEncoder.PILLOW else {'quality': 70, 'encoder': 'opencv'}
+        assert description[ARGS] == expected_args
+        restored = spec.from_spec(json.loads(json.dumps(description)))
+        assert isinstance(restored, EncodeImages)
+        assert restored.to_spec() == description
+
+    def test_an_opencv_encoder_encodes_the_images_on_parallel_threads(self, monkeypatch):
+        cameras = ('a', 'b', 'c')
+        # Each encode waits until all cameras encode at the same time; one after another breaks the barrier.
+        barrier = threading.Barrier(len(cameras), timeout=5)
+        opencv_jpeg = image_codecs.opencv_jpeg
+
+        def encode_together(frame, quality):
+            barrier.wait()
+            return opencv_jpeg(frame, quality)
+
+        monkeypatch.setattr(image_codecs, 'opencv_jpeg', encode_together)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        encoded = EncodeImages(encoder=JpegEncoder.OPENCV).encode(dict.fromkeys(cameras, frame))
+        restored = serialization.deserialise(serialization.serialise(encoded))
+        assert {name: image.shape for name, image in restored.items()} == dict.fromkeys(cameras, frame.shape)
 
     @pytest.mark.parametrize('quality', [-1, 101, True, 1.5])
     def test_invalid_quality_is_rejected_before_encoding(self, quality):

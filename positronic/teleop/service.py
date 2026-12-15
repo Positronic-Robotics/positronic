@@ -47,6 +47,7 @@ from positronic.policy.codecs import (
     EncodeImages,
     EncodeVideo,
     EndCommand,
+    JpegEncoder,
     StateObservationCodec,
 )
 from positronic.policy.codecs.image import image_observation
@@ -1321,7 +1322,7 @@ class TeleopModel(Model):
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
-            images = EncodeImages(quality=settings.jpeg_quality)
+            images = EncodeImages(quality=settings.jpeg_quality, encoder=JpegEncoder.OPENCV)
             fps = cls.FRAME_FPS
         else:
             images = EncodeVideo([[name] for name in settings.cameras], settings.video_bitrate, settings.video_fps)
@@ -1340,7 +1341,7 @@ class TeleopModel(Model):
                 state[keys.arm_channel(field, arm)] = {f'{arm_state}{suffix}': size}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
+            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.LINEAR)
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
