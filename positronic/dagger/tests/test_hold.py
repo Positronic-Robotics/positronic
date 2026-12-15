@@ -441,3 +441,28 @@ def test_a_hold_of_a_base_that_pauses_while_it_does_not_drive_is_refused():
     base = Source([{}], meta=needs_entry(Needs(pause_while_not_driving=True)))
     with pytest.raises(ValueError, match=f"does not support a source that pauses while it does not drive: \\['{B}'\\]"):
         SwitchHold(Dagger(base, Source([{}])), CHANNELS, {})
+
+
+@pytest.mark.parametrize(
+    ('target', 'obs'),
+    [
+        ({ROBOT_COMMAND: _joints(5.0, 0.0)}, {_Q: [0.0, float('nan')]}),
+        ({ROBOT_COMMAND: _joints(float('nan'), 0.0)}, {_Q: [0.0, 0.0]}),
+        ({TARGET_GRIP: float('nan')}, {GRIP: 0.0}),
+    ],
+)
+def test_a_switch_holds_when_the_distance_cannot_be_measured(target, obs):
+    steps = _held_steps([{}], [{}, target], [obs] * 2)
+    assert steps[1].commands == {}
+    assert _sources(steps) == [B, NO_SOURCE]
+
+
+@pytest.mark.parametrize('delayed', [5.0, float('nan')])
+def test_releasing_a_hold_rechecks_an_arm_target_withheld_while_only_the_grip_was_unchecked(delayed):
+    near = {ROBOT_COMMAND: _joints(0.0, 0.0)}
+    manager = [{}, near, {TARGET_GRIP: 1.0, ROBOT_COMMAND: _joints(delayed, 0.0)}, {TARGET_GRIP: 0.0}, near]
+    steps = _held_steps([near], manager, [{_Q: [0.0, 0.0], GRIP: 0.0}] * 5)
+    assert _sources(steps) == [B, M, NO_SOURCE, NO_SOURCE, M]
+    assert steps[3].commands == {}
+    assert steps[4].commands[TARGET_GRIP] == 0.0
+    np.testing.assert_allclose(_rig_joints(steps), np.zeros((5, 2)))

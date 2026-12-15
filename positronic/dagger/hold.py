@@ -49,11 +49,11 @@ class StepLimit(BaseModel):
         state = keys.arm_channel(keys.ROBOT_STATE, arm)
         command = targets.get(keys.arm_channel(keys.ROBOT_COMMAND, arm))
         if isinstance(command, JointDelta):
-            if (far := float(np.max(np.abs(command.velocities)))) > self.joints:
+            if not (far := float(np.max(np.abs(command.velocities)))) <= self.joints:
                 return f'a joint delta of {state} is {far:.3f} rad'
         elif isinstance(command, JointPosition):
             measured_joints = np.asarray(obs[state + keys.JOINTS_SUFFIX], dtype=float)
-            if (far := float(np.max(np.abs(command.positions - measured_joints)))) > self.joints:
+            if not (far := float(np.max(np.abs(command.positions - measured_joints)))) <= self.joints:
                 return f'a joint of {state} is {far:.3f} rad from its command'
         elif isinstance(command, CartesianPosition | CartesianDelta):
             pose = state + keys.EE_POSE_SUFFIX
@@ -66,15 +66,15 @@ class StepLimit(BaseModel):
             measured = geom.Transform3D.from_vector(measured_pose, geom.Rotation.Representation.QUAT)
             # The driver composes a delta onto the pose that it measures, in the frame of the delta.
             target = command.pose if isinstance(command, CartesianPosition) else command.apply(measured)
-            if (far := float(np.linalg.norm(target.translation - measured.translation))) > self.position:
+            if not (far := float(np.linalg.norm(target.translation - measured.translation))) <= self.position:
                 return f'{state} is {far:.3f} m from its command'
-            if (far := (measured.rotation.inv * target.rotation).angle) > self.rotation:
+            if not (far := (measured.rotation.inv * target.rotation).angle) <= self.rotation:
                 return f'{state} is {far:.3f} rad of rotation from its command'
         grip_channel = keys.arm_channel(keys.TARGET_GRIP, arm)
         if (grip_command := targets.get(grip_channel)) is not None:
             grip = keys.arm_channel(keys.GRIP, arm)
             references = [float(obs[grip]), *([float(sent[grip_channel])] if grip_channel in sent else [])]
-            if (far := min(abs(float(grip_command) - reference) for reference in references)) > self.grip:
+            if not (far := min(abs(float(grip_command) - reference) for reference in references)) <= self.grip:
                 return f'{grip} is {far:.3f} from its command, and from the grip that the rig got last'
         return None
 
@@ -96,7 +96,7 @@ class _Hold:
     targets, while a target on an unchecked channel is over the limit, and from the switch until a target on one is
     within the limit. A target is the newest absolute command of the owner on a channel, also from before the switch, or
     its delta of the step. The rig gets each target that comes within the limit, and at the end of a hold the newest
-    command that the owner sent during the hold on each channel."""
+    command that the owner sent during the hold on each channel. The rig checks all of them again on release."""
 
     def __init__(self, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
         self._channels = channels
@@ -164,7 +164,9 @@ class _Hold:
             newest = {
                 channel: target for channel, target in {**targets, **commands}.items() if channel in self._unchecked
             }
-            if (over := self._over_limit(newest, obs)) is not None:
+            # An already checked channel may have moved far while another channel held the rig.
+            targets_to_send = {**self._withheld, **newest, **commands} if self._holding else newest
+            if (over := self._over_limit(targets_to_send, obs)) is not None:
                 cause = over
                 if not self._hold_logged:
                     self._hold_logged = True
