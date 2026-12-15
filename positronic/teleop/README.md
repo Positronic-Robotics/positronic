@@ -113,10 +113,6 @@ Loss of a required controller pose or its buttons fails the trial, even while th
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
 Each new takeover session waits for Ready, including a reconnect.
 
-If a license covers the interventions, start `positronic teleop` with `--intervention_license=<license>` on the operator station.
-Use the license that applies to these interventions. The episode records it in `inference.policy.manager.server.license`.
-The service states no license by default. A run cannot supply one in its query.
-
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
