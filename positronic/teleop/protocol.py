@@ -102,6 +102,7 @@ class SessionParams:
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
+    With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -112,6 +113,7 @@ class SessionParams:
     video_bitrate: int | None = None
     video_fps: int = 30
     hand_cutoff_hz: float | None = None
+    takeover: bool = False
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -121,6 +123,10 @@ class SessionParams:
             )
         if not isinstance(self.arms, Arms):
             raise ValueError(f'arms must be one of {", ".join(Arms.__members__)}, got {self.arms!r}')
+        if not isinstance(self.takeover, bool):
+            raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
+        if self.takeover and self.operator_position is None:
+            raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
         if self.video_bitrate is not None:
             check_positive_int(self.video_bitrate, 'video_bitrate')
