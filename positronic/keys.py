@@ -23,6 +23,8 @@ GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
+# The least distance in radians of a joint of an arm to its joint limit, as ``State.joint_limit_margin`` gives it.
+JOINT_LIMIT_MARGIN_SUFFIX = '.joint_limit_margin'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 

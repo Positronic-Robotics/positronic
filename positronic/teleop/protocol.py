@@ -38,6 +38,9 @@ GRIP = 'grip'
 EE_WRENCH = 'ee_wrench'
 # The `RobotStatus` value of each arm, named by `keys.arm_channel`.
 STATUS = 'status'
+# The joint limit margin of each arm in radians (`State.joint_limit_margin`), named by `keys.arm_channel`. Only a
+# session with a limit cue carries it.
+LIMIT_MARGIN = 'limit_margin'
 # SessionParams.to_json records this field under the server's effective parameters.
 TAKEOVER = 'takeover'
 
@@ -67,8 +70,9 @@ class Arms(Enum):
     BIMANUAL = keys.BIMANUAL_ARMS
 
     def arm_fields(self) -> tuple[str, ...]:
-        """The fields of a frame request that carry the state of the arms."""
-        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, EE_WRENCH, STATUS))
+        """The fields of a frame request that can carry the state of the arms."""
+        fields = (EE_POSE, GRIP, EE_WRENCH, STATUS, LIMIT_MARGIN)
+        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in fields)
 
 
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.
@@ -106,6 +110,8 @@ class SessionParams:
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     A ``LeadCap`` holds the target of each arm at most ``lead_cap_m`` and ``lead_cap_deg`` from the pose of the arm.
+    With a ``limit_cue_deg``, the client sends the joint limit margin of each arm. The view and the controller then mark
+    an arm under control while its lead cap holds its target, or while a joint is within ``limit_cue_deg`` of its limit.
     With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
     """
 
@@ -119,6 +125,7 @@ class SessionParams:
     hand_cutoff_hz: float | None = None
     lead_cap_m: float | None = None
     lead_cap_deg: float | None = None
+    limit_cue_deg: float | None = None
     takeover: bool = False
 
     def __post_init__(self) -> None:
@@ -139,9 +146,13 @@ class SessionParams:
         check_positive_int(self.video_fps, 'video_fps')
         if self.hand_cutoff_hz is not None:
             check_finite_positive(self.hand_cutoff_hz, 'hand_cutoff_hz')
-        for name, cap in (('lead_cap_m', self.lead_cap_m), ('lead_cap_deg', self.lead_cap_deg)):
-            if cap is not None:
-                check_finite_positive(cap, name)
+        for name, value in (
+            ('lead_cap_m', self.lead_cap_m),
+            ('lead_cap_deg', self.lead_cap_deg),
+            ('limit_cue_deg', self.limit_cue_deg),
+        ):
+            if value is not None:
+                check_finite_positive(value, name)
         if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):
             raise ValueError(f'a camera name must not be a field of a frame request, got {sorted(fields)}')
         if self.headset_camera is not None and self.headset_camera not in self.cameras:
@@ -172,6 +183,10 @@ class SessionParams:
         """The cap on the lead of each target."""
         turn = None if self.lead_cap_deg is None else math.radians(self.lead_cap_deg)
         return LeadCap(self.lead_cap_m, turn)
+
+    def limit_cue(self) -> float | None:
+        """The joint limit margin in radians below which the limit cue marks an arm, or ``None`` for no limit cue."""
+        return None if self.limit_cue_deg is None else math.radians(self.limit_cue_deg)
 
 
 def session_query(**params: Any) -> str:

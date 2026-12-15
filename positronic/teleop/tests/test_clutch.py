@@ -128,6 +128,17 @@ def test_a_lead_cap_holds_only_the_part_of_the_lead_that_is_past_the_cap():
     np.testing.assert_array_equal(held.rotation.as_quat, shifted.rotation.as_quat)
 
 
+def test_a_lead_cap_gives_the_target_itself_only_while_it_holds_no_part():
+    near = geom.Transform3D(ROBOT.translation + [0.0, 0.03, 0.0], ROBOT.rotation)
+    far = geom.Transform3D(ROBOT.translation + [0.5, 0.0, 0.0], ROBOT.rotation)
+    turned = geom.Transform3D(ROBOT.translation, geom.Rotation.from_rotvec(np.array([1.0, 0.0, 0.0])) * ROBOT.rotation)
+
+    assert LEAD_CAP.hold(near, ROBOT) is near
+    assert LEAD_CAP.hold(far, ROBOT) is not far
+    assert LEAD_CAP.hold(turned, ROBOT) is not turned
+    assert LeadCap().hold(far, ROBOT) is far
+
+
 def test_a_lead_cap_with_no_cap_on_a_part_leaves_that_part_as_it_is():
     far = geom.Transform3D(
         ROBOT.translation + [0.5, 0.0, 0.0], geom.Rotation.from_rotvec(np.array([1.0, 0.0, 0.0])) * ROBOT.rotation
