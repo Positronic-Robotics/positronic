@@ -267,9 +267,8 @@ def test_the_guard_checks_an_attachment_against_the_box():
     # A peg fixed to the upper arm reaches below the desk top at ABOVE, while the arm itself stays above it
     peg = Attachment('peg', 'rigid', 'link_2', a=(0.0, 0.0, 0.0), b=(0.1, 0.0, 0.0), radius=0.01)
 
-    rest = trossen_driver._REST_JOINTS
-    assert TrossenGuard(Guard(DESK), rest).sides_past(ABOVE) == []
-    assert TrossenGuard(Guard(DESK, attachments=(peg,)), rest).sides_past(ABOVE) == [BoxSide.DESK.value]
+    assert TrossenGuard(Guard(DESK)).sides_past(ABOVE) == []
+    assert TrossenGuard(Guard(DESK, attachments=(peg,))).sides_past(ABOVE) == [BoxSide.DESK.value]
 
 
 def _arm_meta(guard: Guard | None) -> dict:

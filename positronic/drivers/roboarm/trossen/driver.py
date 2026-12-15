@@ -34,8 +34,8 @@ from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatu
 
 from .. import GuardReport, RobotStatus, State, command
 from .. import keys as roboarm_keys
-from ..guard import BOUNDS_AT_REST_S, Guard, GuardSlots, WorkspaceBox
-from ..models import TROSSEN_JOINT_NAMES, bundled_trossen_model
+from ..guard import BOUNDS_AT_REST_S, Guard, GuardSlots, SetpointRest, WorkspaceBox
+from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
 from .kinematics import TrossenKinematics
 
@@ -230,8 +230,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
         self._wanted = self._target.copy()
-        # The setpoint sent when its rest began, and the time the arm reaches it: a planned move takes its goal time
-        self._rest_target, self._rest_since = self._target.copy(), clock.now()
+        self._rest = SetpointRest()
+        self._rest.sent(self._target, clock.now())
         self._goal_time = _STREAM_GOAL_TIME_S
         self._anchor: geom.Transform3D | None = None  # the pose last asked for, which the next steps on from
         self._grip_target = self._grip_wanted = self._grip_of(self._output)
@@ -621,10 +621,10 @@ class _Arm(DriverRun[command.CommandType]):
         """
         deadline = self.clock.now() + _PARK_RETRY_S
         while True:
-            if self._opened_at is not None and self._cut(_REST_JOINTS):
+            if self._opened_at is not None and self._cut(TROSSEN_REST_JOINTS):
                 yield from self.travel_to(self._opened_at, 'the pose it opened at', at_teardown=True)
             if not (self.link_down or self.overspeed):
-                yield from self.travel_to(_REST_JOINTS, 'rest', at_teardown=True, past_guard=True)
+                yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=True, past_guard=True)
             if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
                 return
             yield from self.taking_control(until=deadline)
@@ -720,8 +720,9 @@ class _Arm(DriverRun[command.CommandType]):
             self.complain(f'The arm at {self.ip} did not take the setpoint: {exc}')
             self._command_dead = True
         else:
-            if self._arm_unsent:
-                self._note_rest()
+            if self._arm_unsent:  # the arm reaches the setpoint of a planned move at the end of its goal time
+                planned = 0.0 if self._goal_time == _STREAM_GOAL_TIME_S else self._goal_time
+                self._rest.sent(self._target, self.clock.now() + planned)
             if self._arm_unsent and self._receipt is not None:
                 self._receipt.applied()
                 self._receipt = None
@@ -729,16 +730,9 @@ class _Arm(DriverRun[command.CommandType]):
             self._command_dead = False
         self._note_link(self.clock.now())
 
-    def _note_rest(self) -> None:
-        """Start the rest of the setpoint again where the setpoint sent moves."""
-        if np.array_equal(self._target, self._rest_target):
-            return
-        planned = 0.0 if self._goal_time == _STREAM_GOAL_TIME_S else self._goal_time
-        self._rest_target, self._rest_since = self._target.copy(), self.clock.now() + planned
-
     def rest_s(self) -> float:
         """How long the setpoint sent rests; below 0 while a planned move runs to it."""
-        return self.clock.now() - self._rest_since
+        return self._rest.seconds(self.clock.now())
 
     def recover(self) -> None:
         """Open a new session once the link has been down long enough, and no more often than that again.
@@ -863,12 +857,6 @@ def _opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
                 logger.error(f'The session with the arm at {ip} did not close: {exc}')
 
 
-# Where the driver puts the arm at the end of a run: the arm rests at all joints zero. The controller holds the arm
-# only there: set idle anywhere else, the arm falls. Rest is on the lower limit of joints 1 and 2, where half the
-# directions out of it have no solution, so a run opens by taking the arm to its home joints.
-_REST_JOINTS = np.zeros(6)
-
-
 class Robot(pimm.ControlSystem):
     """Drives one Trossen WidowX AI arm over Ethernet, in the arm base frame.
 
@@ -903,7 +891,7 @@ class Robot(pimm.ControlSystem):
         # The run builds its own guard: `World.start` pickles a background control system, and a guard does not pickle
         self._guard = guard
         if guard is not None:
-            TrossenGuard(guard, _REST_JOINTS)  # refuses a box that the arm at rest breaks here, not in the run
+            TrossenGuard(guard)  # refuses a box that the arm at rest breaks here, not in the run
         self._connect = connect
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
@@ -944,7 +932,7 @@ class Robot(pimm.ControlSystem):
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         with _opened(self._connect, self._ip) as driver:
             fingers = Moves[float](self.sync_grip, self.target_grip)
-            guard = None if self._guard is None else TrossenGuard(self._guard, _REST_JOINTS)
+            guard = None if self._guard is None else TrossenGuard(self._guard)
             arm = _Arm(
                 driver,
                 self._ip,
