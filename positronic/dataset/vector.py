@@ -273,6 +273,8 @@ class SimpleSignalWriter(SignalWriter[T]):
 
         if isinstance(value, np.ndarray):
             if self._expected_shape is None:
+                if self._expected_dtype is not None:
+                    raise ValueError(f"Data shape {value.shape} doesn't match expected scalar {self._expected_dtype}")
                 self._expected_shape = value.shape
                 self._expected_dtype = value.dtype
             else:

@@ -157,6 +157,10 @@ class WithTraining(Codec):
         return self._inference.meta
 
     @property
+    def _encode_depends_on_previous(self):
+        return self._inference._encode_depends_on_previous
+
+    @property
     def training_encoder(self):
         return self._training
 

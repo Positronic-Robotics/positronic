@@ -1,11 +1,12 @@
 import contextlib
+import dataclasses
 import functools
 import logging
 import os
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -67,10 +68,6 @@ def _flange_to_gripper() -> geom.Transform3D:
 def _gripper_pose(flange: np.ndarray) -> geom.Transform3D:
     """The pose of ``GRIPPER_SITE`` on ``flange``, a flange pose as pf gives one: (tx, ty, tz, qw, qx, qy, qz)."""
     return geom.Transform3D.from_vector(np.asarray(flange), _QUAT) * _flange_to_gripper()
-
-
-def _check_error(is_error, was_error):
-    return is_error, is_error and not was_error
 
 
 DESK_USER_ENV = 'FRANKA_DESK_USER'
@@ -382,6 +379,8 @@ class _Arm(DriverRun[command.CommandType]):
     _REFUSAL_QUIET_S = 2.0
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
+    # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
+    _LOOP_HZ = 1000
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
     # The goal statuses that end a move, and the answer each gives
     _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
@@ -403,7 +402,7 @@ class _Arm(DriverRun[command.CommandType]):
         kinematics_guard: 'Callable[[], sk.Guard] | None',
         at_rest_joint_speed: float,
     ):
-        super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
+        super().__init__(sync_move, async_move, should_stop, clock, hz=self._LOOP_HZ)
         self.holds = holds
         self._at_rest_joint_speed = at_rest_joint_speed
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
@@ -433,6 +432,8 @@ class _Arm(DriverRun[command.CommandType]):
         # A sync move that arrived while the arm errors, with its receipt, held until the error clears or the grace
         # runs out.
         self._held: tuple[pimm.calls.Call[command.CommandType, MoveStatus], CommandReceipt | None] | None = None
+        # Whether the last reading of the driver loop had an error.
+        self.last_reading_errored = False
         self._error_started = 0.0
         self._q_at_error = np.zeros(len(_PARK_JOINTS))
         self._moved_in_error = 0.0
@@ -578,6 +579,14 @@ class _Arm(DriverRun[command.CommandType]):
             held, self._held = self._held, None
             return held
         return self.moves.next_request(), self.moves.take()
+
+    def read(self) -> tuple[pf.State, pf.Goal] | None:
+        """The state and the goal of the arm. None where the read fails, which ends the connection."""
+        try:
+            return self.robot.state(), self.robot.goal()
+        except RuntimeError as exc:  # pybind11 raises every libfranka failure as a RuntimeError
+            self.lose_control(exc)
+            return None
 
     def lose_control(self, cause: Exception) -> None:
         """Stop the control loop, and drive the arm no more, for ``cause``, until a recover call connects again."""
@@ -1070,7 +1079,23 @@ class _BrakeState(StrEnum):
     UNLOCKED = 'Unlocked'
 
 
+class Load(NamedTuple):
+    """The payload at the flange that the arm adds to its model: the mass in kg, the center of mass in m in the flange
+    frame, and the 3x3 inertia in kg m^2, row by row."""
+
+    mass: float
+    center_of_mass: Sequence[float]
+    inertia: Sequence[float]
+
+
+NO_LOAD = Load(0.0, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
+
 class Robot(pimm.ControlSystem):
+    # The loop ticks at `_Arm._LOOP_HZ` for the arm, and reads the ready, set_bounds and recover calls once in this
+    # period: across processes, each read is a round trip to the pipe manager.
+    _CONTROL_CALL_PERIOD_S = 0.01
+
     def __init__(
         self,
         ip: str,
@@ -1087,11 +1112,12 @@ class Robot(pimm.ControlSystem):
     ) -> None:
         """
         A run sends the model the arm reports each time it connects, and no model before its first connection. At each
-        connection, and after each ``set_bounds`` call that the arm applies, it also sends on ``arm_meta`` the workspace
-        box that the arm holds, or an empty dict for no box.
+        connection, and after each ``set_bounds`` call that the arm applies, it also sends on ``arm_meta`` the settings
+        that the arm runs with, and the workspace box that the arm holds, if it holds one.
 
         :param ip: IP address of the robot.
         :param relative_dynamics_factor: Relative dynamics factor in (0, 1]. Smaller values are more conservative.
+        :param load: The ``Load`` at the flange, as a tuple. None gives the arm ``NO_LOAD``.
         :param collision_coeff: Multiplier for collision thresholds. Higher = more tolerant.
         :param manage_desk: Run the Desk session from the driver: open the brakes and activate FCI on start, close
             them on stop. Requires ``FRANKA_DESK_USER`` and ``FRANKA_DESK_PASSWORD`` in the environment. A start that
@@ -1138,7 +1164,7 @@ class Robot(pimm.ControlSystem):
         self.recovery_step = pimm.ControlSystemEmitter[RecoveryStep](self)
         # What held each sync move that the guard cut short, sent before the move answers BOUNDED.
         self.move_holds = pimm.ControlSystemEmitter[MoveHold](self)
-        self._load = load
+        self._load = NO_LOAD if load is None else Load(*load)
         self._collision_coeff = collision_coeff
         self._desk_credentials = _read_desk_credentials() if manage_desk else None
         self._brake_after_idle_s = brake_after_idle_s
@@ -1183,28 +1209,30 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.GRIPPER: gripper,
         }
 
-    def _init_robot(self, robot):
+    @functools.cached_property
+    def _collision_thresholds(self) -> dict[str, list[float]]:
+        """The arguments of ``set_collision_behavior``, by name: each threshold times ``collision_coeff``."""
         coeff = self._collision_coeff
         torque_threshold_acceleration = np.array([20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0])
         torque_threshold_nominal = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
         force_threshold_acceleration = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
         force_threshold_nominal = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
-        robot.set_collision_behavior(
-            lower_torque_threshold_acceleration=(coeff * torque_threshold_acceleration).tolist(),
-            upper_torque_threshold_acceleration=(coeff * torque_threshold_acceleration).tolist(),
-            lower_torque_threshold_nominal=(coeff * torque_threshold_nominal).tolist(),
-            upper_torque_threshold_nominal=(coeff * torque_threshold_nominal * 2).tolist(),
-            lower_force_threshold_acceleration=(coeff * force_threshold_acceleration).tolist(),
-            upper_force_threshold_acceleration=(coeff * force_threshold_acceleration).tolist(),
-            lower_force_threshold_nominal=(coeff * force_threshold_nominal).tolist(),
-            upper_force_threshold_nominal=(coeff * force_threshold_nominal * 2).tolist(),
-        )
+        return {
+            'lower_torque_threshold_acceleration': (coeff * torque_threshold_acceleration).tolist(),
+            'upper_torque_threshold_acceleration': (coeff * torque_threshold_acceleration).tolist(),
+            'lower_torque_threshold_nominal': (coeff * torque_threshold_nominal).tolist(),
+            'upper_torque_threshold_nominal': (coeff * torque_threshold_nominal * 2).tolist(),
+            'lower_force_threshold_acceleration': (coeff * force_threshold_acceleration).tolist(),
+            'upper_force_threshold_acceleration': (coeff * force_threshold_acceleration).tolist(),
+            'lower_force_threshold_nominal': (coeff * force_threshold_nominal).tolist(),
+            'upper_force_threshold_nominal': (coeff * force_threshold_nominal * 2).tolist(),
+        }
+
+    def _init_robot(self, robot):
+        robot.set_collision_behavior(**self._collision_thresholds)
         robot.set_control_mode(pf.InternalImpedance())
-        if self._load is not None:
-            logger.info(f'Setting load to {self._load}')
-            robot.set_load(*self._load)
-        else:
-            robot.set_load(0.0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        logger.info(f'Setting load to {self._load}')
+        robot.set_load(*self._load)
 
     @staticmethod
     def _workspace_bounds(box: WorkspaceBox) -> 'pf.WorkspaceBounds':
@@ -1286,7 +1314,8 @@ class Robot(pimm.ControlSystem):
         return sk.guard(Robot._arm_model(guard))
 
     def _connect(self, arm: _Arm) -> None:
-        """Configure the libfranka handle, publish the model and the box it reports, and drive the arm over it.
+        """Configure the libfranka handle, publish the model and the box it reports with the settings of the arm, and
+        drive the arm over it.
 
         A handle that fails its configuration or its model read is dropped, so the next connection opens a new one.
         """
@@ -1307,11 +1336,20 @@ class Robot(pimm.ControlSystem):
         arm.connect(robot)
 
     def _emit_arm_meta(self, bounds: 'pf.WorkspaceBounds | None') -> None:
-        if bounds is None:
-            self.arm_meta.emit({})
-            return
-        box = workspace_bounds_meta(bounds.sides, bounds.base_pose, bounds.hash)
-        self.arm_meta.emit({roboarm_keys.WORKSPACE_BOUNDS: box})
+        """Send on ``arm_meta`` the settings that the arm runs with, and ``bounds`` as the box, if the arm holds one."""
+        guard = self._guard
+        meta = {
+            roboarm_keys.RELATIVE_DYNAMICS_FACTOR: self._relative_dynamics_factor,
+            roboarm_keys.LOAD: self._load._asdict(),
+            roboarm_keys.COLLISION_THRESHOLDS: self._collision_thresholds,
+            roboarm_keys.MAX_REFERENCE_SPEED: self._max_reference_speed,
+            roboarm_keys.MAX_GRIPPER_POINT_SPEED: self._max_gripper_point_speed,
+            roboarm_keys.CLIP_SELF_COLLISION: guard is not None and guard.clip_self_collision,
+            roboarm_keys.ATTACHMENTS: [] if guard is None else [dataclasses.asdict(a) for a in guard.attachments],
+        }
+        if bounds is not None:
+            meta[roboarm_keys.WORKSPACE_BOUNDS] = workspace_bounds_meta(bounds.sides, bounds.base_pose, bounds.hash)
+        self.arm_meta.emit(meta)
 
     def _set_bounds(self, arm: _Arm, call: pimm.calls.Call[WorkspaceBox | None, str | None]) -> None:
         """Give the arm the box of ``call``, send the box on ``arm_meta``, and answer its hash, or None for no box."""
@@ -1557,6 +1595,73 @@ class Robot(pimm.ControlSystem):
                 raise RuntimeError(f'the arm rejects every move, and its fault stays: {arm.safe_inputs.why_not_clear}')
             call.set_result(None)
 
+    @staticmethod
+    def _park_if_connected(arm: _Arm, brakes: _Brakes, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
+        if arm.connected:
+            with brakes.opened():
+                yield from arm.park(at_teardown=at_teardown)
+
+    def _answer_ready_and_bounds(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> None:
+        for call in self.ready.incoming():
+            self._ready(session, arm, brakes, call)
+        for call in self.set_bounds.incoming():
+            self._set_bounds(arm, call)
+
+    def _serve_without_connection(
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool
+    ) -> None:
+        arm.emit_state()  # the emergency stop's error comes and goes over the missing connection's
+        arm.refuse_moves()
+        if control_calls_due and (asked_to_recover := list(self.recover.incoming())):
+            self._recover(session, arm, brakes, asked_to_recover)
+
+    @staticmethod
+    def _serve_next_request(arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
+        """Make the move that the next request asks for. With no request, close the brakes once the arm is idle."""
+        asked, receipt = arm.next_request()
+        if isinstance(asked, pimm.calls.Call):
+            with brakes.opened():
+                yield from arm.sync_move(asked, receipt)
+        elif asked is not None:
+            with brakes.opened(), log_failure(asked):
+                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+        else:
+            brakes.close_if_idle(goal)
+
+    def _serve_connected_arm(
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool, st: pf.State, goal: pf.Goal
+    ) -> Iterator[pimm.Command]:
+        arm.publish(st)
+        arm.note_goal(goal)
+
+        in_error = st.error != 0
+        entered_error = in_error and not arm.last_reading_errored
+        arm.last_reading_errored = in_error
+        if entered_error:
+            logger.warning(f'Robot error: {st.error_message}')
+
+        asked_to_recover = list(self.recover.incoming()) if control_calls_due else []
+        if asked_to_recover or in_error:
+            # This tick commands nothing; the next one reads the arm the recovery left behind.
+            outcome = self._recover(session, arm, brakes, asked_to_recover)
+            if in_error:
+                arm.hold_through_error(st, entered_error, outcome)
+        else:
+            yield from self._serve_next_request(arm, brakes, goal)
+
+    def _tick(
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool
+    ) -> Iterator[pimm.Command]:
+        if control_calls_due:
+            self._answer_ready_and_bounds(session, arm, brakes)
+        if not arm.connected:
+            self._serve_without_connection(session, arm, brakes, control_calls_due)
+        elif (reading := arm.read()) is None:
+            return
+        else:
+            yield from self._serve_connected_arm(session, arm, brakes, control_calls_due, *reading)
+        yield arm.limiter.wait()
+
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         safe_inputs = _SafeInputs(self._ip, self._desk_credentials)
         session = _DeskSession(self._ip, self._desk_credentials)
@@ -1564,61 +1669,14 @@ class Robot(pimm.ControlSystem):
             self.recovery_step.emit(RecoveryStep.IDLE)
             brakes = _Brakes(session, arm, clock, self._brake_after_idle_s)
             self._start(session, arm, brakes)
-
-            if arm.connected:
-                with brakes.opened():
-                    yield from arm.park()
-
-            in_error = False
-
+            yield from self._park_if_connected(arm, brakes)
+            control_calls_due_at = clock.now()
             while not should_stop.value:
-                for call in self.ready.incoming():
-                    self._ready(session, arm, brakes, call)
-                for call in self.set_bounds.incoming():
-                    self._set_bounds(arm, call)
-                if not arm.connected:
-                    arm.emit_state()  # the emergency stop's error comes and goes over the missing connection's
-                    arm.refuse_moves()
-                    if asked_to_recover := list(self.recover.incoming()):
-                        self._recover(session, arm, brakes, asked_to_recover)
-                    yield arm.limiter.wait()
-                    continue
-                try:
-                    st, goal = arm.robot.state(), arm.robot.goal()
-                except RuntimeError as exc:  # pybind11 raises every libfranka failure as a RuntimeError
-                    arm.lose_control(exc)
-                    continue
-                arm.publish(st)
-                arm.note_goal(goal)
-
-                in_error, entered_error = _check_error(st.error != 0, in_error)
-                if entered_error:
-                    logger.warning(f'Robot error: {st.error_message}')
-
-                asked_to_recover = list(self.recover.incoming())
-                if asked_to_recover or in_error:
-                    outcome = self._recover(session, arm, brakes, asked_to_recover)
-                    if in_error:
-                        arm.hold_through_error(st, entered_error, outcome)
-                    # This tick commands nothing; the next one reads the arm the recovery left behind.
-                    yield arm.limiter.wait()
-                    continue
-
-                asked, receipt = arm.next_request()
-                if isinstance(asked, pimm.calls.Call):
-                    with brakes.opened():
-                        yield from arm.sync_move(asked, receipt)
-                elif asked is not None:
-                    with brakes.opened(), log_failure(asked):
-                        arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
-                else:
-                    brakes.close_if_idle(goal)
-
-                yield arm.limiter.wait()
-
-            if arm.connected:
-                with brakes.opened():
-                    yield from arm.park(at_teardown=True)
+                control_calls_due = clock.now() >= control_calls_due_at
+                if control_calls_due:
+                    control_calls_due_at = clock.now() + self._CONTROL_CALL_PERIOD_S
+                yield from self._tick(session, arm, brakes, control_calls_due)
+            yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
 
 if __name__ == '__main__':

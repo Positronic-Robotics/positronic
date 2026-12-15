@@ -47,6 +47,11 @@ class Codec:
     def meta(self) -> dict:
         return {}
 
+    @property
+    def _encode_depends_on_previous(self) -> bool:
+        """Each encode reads the state that the previous encode left, so calls through this codec run one at a time."""
+        return False
+
     @overload
     def wrap(
         self, function: cabc.Callable[[dict], Any], *, level: telemetry.Level = telemetry.Level.CALL
@@ -221,6 +226,10 @@ class _ComposedCodec(Codec):
             )
         return _merged_meta(left, right)
 
+    @property
+    def _encode_depends_on_previous(self):
+        return self._left._encode_depends_on_previous or self._right._encode_depends_on_previous
+
     def to_spec(self):
         return {SEQ: [self._left.to_spec(), self._right.to_spec()]}
 
@@ -245,6 +254,10 @@ class _ParallelCodec(Codec):
     @property
     def meta(self):
         return _merged_meta(self._left.meta, self._right.meta)
+
+    @property
+    def _encode_depends_on_previous(self):
+        return self._left._encode_depends_on_previous or self._right._encode_depends_on_previous
 
     def to_spec(self):
         return {PAR: [self._left.to_spec(), self._right.to_spec()]}

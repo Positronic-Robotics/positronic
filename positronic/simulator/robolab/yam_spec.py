@@ -6,7 +6,8 @@ Frames:
 
 - The robot root is the centre of the bottom face of the base plate (link ``base_plate``). x points forward from the
   arms, y to the left arm, z up. The root is at the env origin, on the plane of the task table top.
-- Each arm base frame is at the bottom of its arm base (the i2rt URDF frame), on the top face of the plate.
+- Each arm base frame is at the bottom of its arm base (the i2rt URDF frame), ``BASE_UNDER_PLATE_TOP`` under the top
+  face of the plate.
 - The link ``<side>_gripper`` is at ``GRIPPER_SITE`` of the i2rt model, the point that the rig reports poses at.
 """
 
@@ -46,15 +47,17 @@ GRIPPER_SITE = 'gripper'
 FINGER_CLOSED = 0.0
 FINGER_OPEN = 0.0475
 
-# The bases are 0.61 m apart, in line and parallel, on a 0.022 m plate, as on the rig.
+# The bases are 0.61 m apart, in line and parallel, on a 0.003 m plate, as on the rig. A base frame is 9.5 mm under the
+# top of the plate, as on every YAM mount: the base meshes stand that much into the plate.
 MOUNT_Y = 0.305
-PLATE_THICKNESS = 0.022
-# The plate is a box under both bases, its front edge at x 0.037 as measured on the rig. A base footprint is x +-0.035,
-# y +-0.1 about its mount.
-PLATE_SIZE = (0.137, 0.86)
-PLATE_CENTER_X = -0.0315
-# The robot root in the world frame of the rig recordings: the mounts of ``yam_bimanual_yambox`` minus the plate.
-ROOT_IN_RIG_WORLD = (0.30, 0.0, 0.3125 - PLATE_THICKNESS)
+PLATE_THICKNESS = 0.003
+BASE_UNDER_PLATE_TOP = 0.0095
+# The plate is a box under both bases, from x -0.23 to 0.04, as `yambox_plate` of `positronic.cfg.hardware.roboarm`
+# gives it. A base footprint is x +-0.035, y +-0.1 about its mount.
+PLATE_SIZE = (0.27, 0.76)
+PLATE_CENTER_X = -0.095
+# The robot root in the world frame of the rig recordings: the bottom of the plate, on the table top.
+ROOT_IN_RIG_WORLD = (0.30, 0.0, 0.30)
 
 # Arm drives: the i2rt gains, the peak motor torques, and assumed velocity limits (the URDF has 1 rad/s placeholders).
 # The sim robot has gravity off, as the real arm compensates it.
@@ -140,7 +143,7 @@ GRIPPER_CLOSURE = {
 }
 
 # The robot stand: a static box under the plate, from the plate down past the floor (robot frame).
-STAND_X = (-0.25, 0.037)
+STAND_X = (-0.25, 0.04)
 STAND_Y = (-0.50, 0.50)
 STAND_Z = (-0.75, 0.0)
 
@@ -150,7 +153,7 @@ I2RT_URDF = Path(__file__).resolve().parents[2] / 'assets' / 'i2rt_yam' / 'yam.u
 
 def mount_xyz(side: str) -> tuple[float, float, float]:
     """The arm base frame of ``side`` in the robot root frame."""
-    return (0.0, MOUNT_Y if side == LEFT else -MOUNT_Y, PLATE_THICKNESS)
+    return (0.0, MOUNT_Y if side == LEFT else -MOUNT_Y, PLATE_THICKNESS - BASE_UNDER_PLATE_TOP)
 
 
 @dataclass(frozen=True)
@@ -176,9 +179,13 @@ def _apertures(focal_px: float) -> tuple[float, float]:
 
 
 # Fitted to recordings of the YAM rig: the top camera to the arm outlines, each wrist camera to its finger outlines.
+# The fit put the top camera 0.893 m above the arm base frames.
 CAMERAS = {
     keys.TOP_CAMERA: CameraSpec(
-        'base_plate', (-0.1274, 0.049, 0.915), (0.658569, 0.25417, -0.22937, -0.670129), *_apertures(364.8)
+        'base_plate',
+        (-0.1274, 0.049, mount_xyz(LEFT)[2] + 0.893),
+        (0.658569, 0.25417, -0.22937, -0.670129),
+        *_apertures(364.8),
     ),
     keys.LEFT_WRIST_CAMERA: CameraSpec(
         f'{LEFT}_{WRIST_LINK}', (-0.0624, 0.0035, -0.1163), (0.680659, -0.2334, -0.21422, 0.660559), *_apertures(322.5)

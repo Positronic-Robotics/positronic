@@ -1,10 +1,10 @@
-"""The fault of a RoboLab clone's arm state, checked without Isaac Lab on the Panda joint limits."""
+"""The fault of an arm state, checked on the Panda joint limits."""
 
 import numpy as np
 import pytest
 
-from positronic.simulator.robolab import keys
-from positronic.simulator.robolab.arm_fault import arm_faults
+from positronic.simulator.env_server import protocol
+from positronic.simulator.env_server.arm_fault import arm_faults
 
 _LOWER = np.array([-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973])
 _UPPER = np.array([2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973])
@@ -32,16 +32,16 @@ def test_an_arm_inside_its_limits_has_no_fault():
 
 @pytest.mark.parametrize('value', [float('nan'), float('inf'), -float('inf')])
 def test_a_joint_or_joint_velocity_that_is_not_finite_is_a_nonfinite_fault(value):
-    assert _faults(_with(_HOME, 6, value)) == [keys.FAULT_NONFINITE_ARM]
-    assert _faults(_HOME, _with(np.zeros(7), 6, value)) == [keys.FAULT_NONFINITE_ARM]
+    assert _faults(_with(_HOME, 6, value)) == [protocol.FAULT_NONFINITE_ARM]
+    assert _faults(_HOME, _with(np.zeros(7), 6, value)) == [protocol.FAULT_NONFINITE_ARM]
 
 
 def test_a_finite_joint_far_past_its_limit_is_an_out_of_range_fault():
-    assert _faults(_with(_HOME, 6, -37.5)) == [keys.FAULT_ARM_OUT_OF_RANGE]
+    assert _faults(_with(_HOME, 6, -37.5)) == [protocol.FAULT_ARM_OUT_OF_RANGE]
 
 
 def test_a_finite_joint_speed_far_past_any_arm_speed_is_an_out_of_range_fault():
-    assert _faults(_HOME, _with(np.zeros(7), 4, 141.0)) == [keys.FAULT_ARM_OUT_OF_RANGE]
+    assert _faults(_HOME, _with(np.zeros(7), 4, 141.0)) == [protocol.FAULT_ARM_OUT_OF_RANGE]
 
 
 def test_contact_overshoot_at_a_limit_and_fast_chatter_have_no_fault():
@@ -56,22 +56,22 @@ def test_a_joint_faults_only_past_one_joint_range_beyond_a_limit(joint):
     lower, upper, span = float(_LOWER[joint]), float(_UPPER[joint]), float(_RANGE[joint])
     assert _faults(_with(_HOME, joint, lower - 0.999 * span)) == [None]
     assert _faults(_with(_HOME, joint, upper + 0.999 * span)) == [None]
-    assert _faults(_with(_HOME, joint, lower - 1.001 * span)) == [keys.FAULT_ARM_OUT_OF_RANGE]
-    assert _faults(_with(_HOME, joint, upper + 1.001 * span)) == [keys.FAULT_ARM_OUT_OF_RANGE]
+    assert _faults(_with(_HOME, joint, lower - 1.001 * span)) == [protocol.FAULT_ARM_OUT_OF_RANGE]
+    assert _faults(_with(_HOME, joint, upper + 1.001 * span)) == [protocol.FAULT_ARM_OUT_OF_RANGE]
 
 
 @pytest.mark.parametrize('joint', range(7))
 def test_a_joint_speed_faults_only_past_one_joint_range_per_control_step(joint):
     limit = float(_RANGE[joint]) / _CONTROL_DT
     assert _faults(_HOME, _with(np.zeros(7), joint, -0.999 * limit)) == [None]
-    assert _faults(_HOME, _with(np.zeros(7), joint, -1.001 * limit)) == [keys.FAULT_ARM_OUT_OF_RANGE]
+    assert _faults(_HOME, _with(np.zeros(7), joint, -1.001 * limit)) == [protocol.FAULT_ARM_OUT_OF_RANGE]
 
 
 def test_a_state_both_not_finite_and_out_of_range_is_a_nonfinite_fault():
     state = _with(_with(_HOME, 6, -37.5), 0, float('nan'))
-    assert _faults(state) == [keys.FAULT_NONFINITE_ARM]
+    assert _faults(state) == [protocol.FAULT_NONFINITE_ARM]
 
 
 def test_each_slot_has_its_own_fault():
     joint_pos = np.stack([_HOME, _with(_HOME, 6, -37.5), _HOME, _with(_HOME, 2, float('nan'))])
-    assert _faults(joint_pos) == [None, keys.FAULT_ARM_OUT_OF_RANGE, None, keys.FAULT_NONFINITE_ARM]
+    assert _faults(joint_pos) == [None, protocol.FAULT_ARM_OUT_OF_RANGE, None, protocol.FAULT_NONFINITE_ARM]
