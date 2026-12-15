@@ -1087,10 +1087,10 @@ class TeleopService:
         pose: geom.Transform3D
         grip: float
 
-    def _arm_state(self, request: Mapping[str, Any], arm: str | None) -> _ArmState:
+    @staticmethod
+    def _arm_state(request: Mapping[str, Any], arm: str | None) -> _ArmState:
         pose = np.asarray(request[keys.arm_channel(EE_POSE, arm)], dtype=float)
-        grip_field = CONTROL_GRIP if self._takeover and CONTROL_GRIP in request else keys.arm_channel(GRIP, arm)
-        grip = np.asarray(request[grip_field], dtype=float).reshape(-1)[0]
+        grip = np.asarray(request[keys.arm_channel(GRIP, arm)], dtype=float).reshape(-1)[0]
         return TeleopService._ArmState(geom.Transform3D.from_vector(pose, QUAT), float(grip))
 
     def _sense_contacts(
@@ -1299,7 +1299,9 @@ class TeleopModel(Model):
             pose = f'{arm_state}{keys.EE_POSE_SUFFIX}'
             command = keys.arm_channel(keys.ROBOT_COMMAND, arm)
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
-            state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
+            # SwitchHold supplies the last command or, before the first command, the measured grip.
+            grip = CONTROL_GRIP if settings.takeover else keys.arm_channel(keys.GRIP, arm)
+            state[keys.arm_channel(GRIP, arm)] = {grip: 1}
             for field in contact_fields:
                 suffix, size = CONTACT_FIELDS[field]
                 state[keys.arm_channel(field, arm)] = {f'{arm_state}{suffix}': size}
@@ -1309,7 +1311,7 @@ class TeleopModel(Model):
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
-        codec = frame | (observation & action & EndCommand() & HelpFields(settings.takeover)) | images
+        codec = frame | (observation & action & EndCommand() & HelpFields()) | images
         return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:

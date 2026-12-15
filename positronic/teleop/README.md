@@ -99,7 +99,7 @@ Keep the right controller in view from Ready until the trial ends.
 1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
 2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
 3. Use the trigger to catch the grip. Each takeover starts from the last grip command that `SwitchHold` sent.
-   Without that command, the service uses the measured grip.
+   Before the first command, `SwitchHold` supplies the measured grip. A takeover requires this wrapper.
 4. Press **A** again to hand control back to the model. You can take over again.
 5. Hold **B** for Complete or hold the stick for Give up.
 
