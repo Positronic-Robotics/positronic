@@ -70,13 +70,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
-from positronic.policy.control import (
-    CONTROL_GRIP,
-    CONTROL_LAST_HELP_ANSWER,
-    CONTROL_SOURCE,
-    CONTROL_WAITING_HELP,
-    NO_SOURCE,
-)
+from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
@@ -1876,11 +1870,11 @@ def test_takeover_latches_a_loss_even_between_frames_and_never_hands_back(
         connection.frame(FRAME_REQUEST)
 
 
-def test_takeover_uses_the_current_measured_grip_when_the_run_sends_no_grip_command(service, socket_path, connect):
+def test_each_takeover_uses_the_grip_in_its_frame(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     assert connection.frame(FRAME_REQUEST) == {}
     _take(service, _buttons(presses={Button.A: 1}))
-    assert connection.frame({**FRAME_REQUEST, CONTROL_GRIP: 0.6})[ACTION][-1] == pytest.approx(0.6)
+    assert connection.frame({**FRAME_REQUEST, protocol.GRIP: [0.6]})[ACTION][-1] == pytest.approx(0.6)
     _take(service, _buttons(presses={Button.A: 2}))
     assert connection.frame(FRAME_REQUEST) == {}
     _take(service, _buttons(presses={Button.A: 3}))
