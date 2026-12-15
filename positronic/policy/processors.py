@@ -71,27 +71,24 @@ class EndOnField(Policy):
 class HoldLatestCommands(Policy):
     """Poll for one set of commands at a time and emit it until the next reply replaces it.
 
-    An empty command mapping releases all commands. With ``wait_for_first``, the first call completes
-    before the first step. Use it only for a bounded call where an empty step would release control.
+    An empty command mapping releases all commands. With ``synchronous``, every poll completes in the
+    step that supplied its observation. Use it only for bounded calls that need the current state at a switch.
     """
 
     WIRE_NAME = 'hold_latest_commands'
     WIRE_VERSION = 2
     ASYNC_VERSION = 1
 
-    def __init__(self, fps: float, *, wait_for_first: bool = False) -> None:
+    def __init__(self, fps: float, *, synchronous: bool = False) -> None:
         check_finite_positive(fps, 'fps')
         self._period_ns = max(1, round(1e9 / fps))
-        self._wait_for_first = wait_for_first
+        self._synchronous = synchronous
 
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None
         next_poll_ns = runtime.time_ns
         obs = yield
-        if self._wait_for_first:
-            (latest,) = infer(obs)
-            next_poll_ns = runtime.time_ns + self._period_ns
         try:
             while True:
                 now_ns = runtime.time_ns
@@ -100,7 +97,10 @@ class HoldLatestCommands(Policy):
                     pending = None
                 if now_ns >= next_poll_ns:
                     if pending is None and END not in latest:
-                        pending = runtime.submit(infer, obs)
+                        if self._synchronous:
+                            (latest,) = infer(obs)
+                        else:
+                            pending = runtime.submit(infer, obs)
                     next_poll_ns = now_ns + self._period_ns
                 obs = yield Step(latest, next_poll_ns)
         finally:
@@ -112,9 +112,9 @@ class HoldLatestCommands(Policy):
 
     def to_spec(self) -> dict[str, Any]:
         fps = 1e9 / self._period_ns
-        if not self._wait_for_first:
+        if not self._synchronous:
             return {NAME: self.WIRE_NAME, VERSION: self.ASYNC_VERSION, ARGS: {'fps': fps}}
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'fps': fps, 'wait_for_first': True}}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'fps': fps, 'synchronous': True}}
 
 
 class DurationEstimateRun(ABC):

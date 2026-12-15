@@ -92,10 +92,11 @@ gripper.
 
 ### Take over from a model
 
-Use `session_query(takeover=True)` for the teleop manager of a one-arm DAgger run. This mode requires a clutch.
-Keep the right controller in view from Ready until the trial ends.
-The model waits for the first headset frame. A dropped first reply ends the attempt.
-The headset service bounds each reply by its controller silence limit.
+Use `session_query(takeover=True)` for one arm or `session_query(takeover=True, arms="BIMANUAL")` for two.
+Keep the right controller in view for one arm and both controllers in view for two. This mode requires a clutch.
+With two arms, **A** switches both together. **X** does nothing. Each hand controls its own arm and trigger.
+The rig waits for each headset reply before sending a command. A press uses the grip from that step.
+A dropped reply ends the attempt. The headset service bounds the wait by its controller silence limit.
 
 1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
 2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
@@ -105,7 +106,7 @@ The headset service bounds each reply by its controller silence limit.
 5. Hold **B** for Complete or hold the stick for Give up.
 
 The headset shows the selected source. The rig can hold a command at a switch.
-Loss of the right pose or buttons fails the trial, even while the model drives.
+Loss of a required controller pose or its buttons fails the trial, even while the model drives.
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
 Each new takeover session waits for Ready, including a reconnect.
 
@@ -133,7 +134,7 @@ Wait for live video and tap **Control** to resume. Reload the page to switch bac
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
-and the right controller drives the right arm. Each arm has its own clutch. The other controls stay on the right
+and the right controller drives the right arm. Outside takeover mode each arm has its own clutch. The other controls stay on the right
 controller, as for one arm.
 
 | Phase | Quest (left controller) | Quest (right controller) | What it does |
