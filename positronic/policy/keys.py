@@ -7,6 +7,8 @@
 TYPE = 'type'
 CHECKPOINT_ID = 'checkpoint_id'
 CHECKPOINT_PATH = 'checkpoint_path'
+# The license of the weights or the code that a policy runs. A remote policy states it in its server metadata.
+LICENSE = 'license'
 EXPERIMENT_NAME = 'experiment_name'
 CONFIG_NAME = 'config_name'
 # The `provider:model` id that an API policy calls.
@@ -45,6 +47,15 @@ RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'
 SERVER_META = f'{POLICY_META}.{SERVER}'
+# The episode records the series ``name`` of ``Runtime.record`` as f'{LOG_PREFIX}{name}', so no output is named ``LOG``
+# or under it. The static items under ``LOG_META`` hold the version of the log and, by series, the counts of the
+# values that the log dropped from a full queue and of the values that it or the recording rejected.
+LOG = 'log'
+LOG_PREFIX = f'{OUTPUT_PREFIX}{LOG}.'
+LOG_META = 'policy_log'
+LOG_VERSION = 'version'
+LOG_DROPPED = 'dropped'
+LOG_REJECTED = 'rejected'
 
 OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'
@@ -55,6 +66,28 @@ ELAPSED_SEC = 'elapsed_sec'
 
 PLAN = 'plan'
 REPLAN_NOW = 'replan_now'
+
+
+class CallLog:
+    """The series that a remote policy records with ``Runtime.record`` for each call, under ``NAME``.
+
+    ``ID`` is the ``CALL_ID`` of the observation, when it carries one. ``REQUEST`` holds the observation as
+    ``remote.request_digest`` gives it, with ``SHAPE`` and ``SHA256`` in place of each large value.
+    """
+
+    NAME = 'call'
+    ID = 'id'
+    SENT_NS = 'sent_ns'
+    ANSWERED_NS = 'answered_ns'
+    ELAPSED_MS = 'elapsed_ms'
+    SERVED_MS = 'served_ms'
+    UPLINK_MS = 'uplink_ms'
+    DOWNLINK_MS = 'downlink_ms'
+    ANSWER = 'answer'
+    REQUEST = 'request'
+    ERROR = 'error'
+    SHAPE = 'shape'
+    SHA256 = 'sha256'
 
 
 class RTC:

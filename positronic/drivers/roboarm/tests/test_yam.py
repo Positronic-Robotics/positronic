@@ -4087,6 +4087,17 @@ def test_a_powered_off_arm_refuses_a_move_and_keeps_a_call_with_the_chain_closed
     assert len(rig.states.emitted) == states
 
 
+def test_a_powered_off_arm_refuses_a_set_bounds_call(world, rig):
+    _power_off_a_raised_arm(rig)
+    caller = pimm.calls.ControlSystemCaller[Any, str | None](rig.driver)
+    wire_call(world, caller, rig.driver.set_bounds)
+    answer = caller(None)
+    _until_answered(rig, answer)
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        answer.result()
+
+
 @pytest.mark.parametrize('kept', [None, 'ready', 'recover'])
 def test_a_powered_off_arm_opens_at_the_start_pose_once_its_power_off_turns_off(world, rig, kept):
     reopened, opens = _power_off_a_raised_arm(rig)

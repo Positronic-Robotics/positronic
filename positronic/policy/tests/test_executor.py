@@ -10,10 +10,12 @@ from typing import cast
 
 import pytest
 
+from pimm.time import Time
 from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
 from positronic.policy import executor as module
 from positronic.policy.base import NotAnswered, Policy, PolicyEnd, QueueFull, Step
+from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitResult, WaitStatus, _UnchargedAnswer
 
 
@@ -823,3 +825,20 @@ def test_closing_an_execution_leaves_other_executions_usable(executors):
         answer = second.submit(lambda: 42)
         assert runtime.wait(timeout_sec=1).status is WaitStatus.ANSWERS_READY
         assert answer.result() == 42
+
+
+def test_a_submitted_function_records_through_an_execution_runtime_into_the_episode_log():
+    stamps = iter(range(1, 100))
+    log = EpisodeLog(lambda: Time(world=next(stamps)))
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE, log=log)) as runtime:
+        execution = ExecutionRuntime(runtime)
+        try:
+            execution.record('plan', 1)
+            answer = execution.submit(lambda: execution.record('call', {'id': 2}))
+            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            answer.result()
+        finally:
+            execution.close()
+    written = []
+    log.drain(lambda series, value, time: written.append((series, value, time['world'])))
+    assert written == [('plan', 1, 1), ('call.id', 2, 2)]
