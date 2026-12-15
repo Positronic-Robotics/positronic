@@ -297,6 +297,7 @@ class ResolvedPlan(BaseModel):
     tasks: list[ResolvedTask] = Field(min_length=1)
     rig_shape: Slugged[RigShape]
     credit_quote: CreditQuote | None = None
+    dagger: bool = False
 
     @model_validator(mode='after')
     def _the_total_is_the_sum(self) -> Self:
@@ -442,6 +443,8 @@ class EvalView(BaseModel):
     eval: EvalRef | None = None
     status: Slugged[SubmissionStatus]
     scores: Scores | None = None
+    # The scores over this run and each run it resumes, as one run of the whole eval. None on a run that resumes none.
+    combined_scores: Scores | None = None
     artifacts: ArtifactRefs | None = None
     episodes: EpisodeCounts = Field(default_factory=EpisodeCounts)
     runs: list[RunSummary] = Field(default_factory=list)
@@ -470,6 +473,8 @@ class _TaggedView(BaseModel):
     evals: list[EvalView] = Field(default_factory=list)
     # A rig plan as it runs; `submissions.create` answered with the same. None on a simulator run.
     resolved: ResolvedPlan | None = None
+    # The failed run whose remaining trials this run takes (`EvalPlan.resumes`).
+    resumes: SubmissionId | None = None
 
     @model_validator(mode='before')
     @classmethod

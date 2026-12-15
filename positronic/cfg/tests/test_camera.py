@@ -6,6 +6,17 @@ import pytest
 
 from positronic import keys
 from positronic.cfg.hardware import camera
+from positronic.drivers.camera.zed_calibration import DEFAULT_RECTIFICATION, CameraMatrix, Rectification, Resolution
+
+
+@pytest.fixture(autouse=True)
+def _no_camera_matrix_settings(monkeypatch):
+    for env in (
+        camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV,
+        camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV,
+        camera.FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
 
 
 def _serial_settings(cameras: dict) -> dict[str, str]:
@@ -58,7 +69,75 @@ def test_with_the_uvc_driver_each_camera_of_each_droid_set_opens_its_serial_at_h
     for cameras in (camera.droid, camera.droid_3cam, camera.droid_left, camera.droid_right):
         for cfg in cameras.values():
             built = cfg.instantiate()
-            assert built == {'uvc_serial': serials[cfg.kwargs['serial_env']], 'fps': 30, 'resolution': 'hd720'}
+            assert built == {
+                'uvc_serial': serials[cfg.kwargs['serial_env']],
+                'fps': 30,
+                'resolution': 'hd720',
+                'rectification': DEFAULT_RECTIFICATION,
+            }
+
+
+def test_with_the_uvc_driver_each_camera_matrix_setting_sets_the_output_camera_of_its_own_camera(monkeypatch):
+    _uvc_driver(monkeypatch)
+    serials = {
+        camera.FRANKA_WRIST_ZED_SERIAL_ENV: 11,
+        camera.FRANKA_LEFT_ZED_SERIAL_ENV: 22,
+        camera.FRANKA_RIGHT_ZED_SERIAL_ENV: 33,
+    }
+    for env, serial in serials.items():
+        monkeypatch.setenv(env, str(serial))
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, 'hd720,700.5,701.25,640.125,360.0625')
+    monkeypatch.setenv(camera.FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV, 'hd720,540,540,639.5,352.5')
+    expected = {
+        11: Rectification(camera=CameraMatrix(Resolution.HD720, 700.5, 701.25, 640.125, 360.0625)),
+        22: DEFAULT_RECTIFICATION,
+        33: Rectification(camera=CameraMatrix(Resolution.HD720, 540.0, 540.0, 639.5, 352.5)),
+    }
+
+    for cameras in (camera.droid_3cam, camera.droid_right):
+        built = [cfg.instantiate() for cfg in cameras.values()]
+        assert {each['uvc_serial']: each['rectification'] for each in built} == expected
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        '',
+        '700,700,640,360',
+        'hd720,700,700,640',
+        'hd720,700,700,640,360,1',
+        '4k,700,700,640,360',
+        'hd720,700,fy,640,360',
+        'hd720,nan,700,640,360',
+    ],
+)
+def test_a_camera_matrix_setting_that_is_not_a_camera_matrix_refuses_and_names_the_setting(monkeypatch, value):
+    _uvc_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_SERIAL_ENV, '11')
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, value)
+
+    with pytest.raises(
+        RuntimeError, match=f'Set {camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV} to resolution,fx,fy,cx,cy'
+    ):
+        camera.droid[keys.WRIST_IMAGE].instantiate()
+
+
+def test_a_camera_matrix_for_another_resolution_than_the_stream_refuses_and_names_both(monkeypatch):
+    _uvc_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_SERIAL_ENV, '11')
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, 'vga,350,350,336,188')
+
+    with pytest.raises(RuntimeError, match='is a camera matrix for vga, but the camera sends hd720'):
+        camera.droid[keys.WRIST_IMAGE].instantiate()
+
+
+def test_with_the_zed_sdk_a_camera_matrix_setting_refuses_and_names_the_setting(monkeypatch):
+    monkeypatch.delenv(camera.FRANKA_ZED_DRIVER_ENV, raising=False)
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_SERIAL_ENV, '11')
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, 'hd720,700,700,640,360')
+
+    with pytest.raises(RuntimeError, match=f'Unset {camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV}, or set'):
+        camera.droid[keys.WRIST_IMAGE].instantiate()
 
 
 def test_a_zed_driver_setting_that_names_no_driver_refuses_and_names_the_setting(monkeypatch):

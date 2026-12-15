@@ -1,12 +1,14 @@
 """The workspace guard of the Trossen WidowX AI arm with its wxai_v0 follower gripper, from ``shared_kinematics``."""
 
+from typing import Any
+
 import numpy as np
 
 from positronic.drivers import vendor_import
 
 from .. import GuardReport
 from .. import keys as roboarm_keys
-from ..guard import Guard, GuardTally, shared_attachments, shared_box
+from ..guard import Guard, GuardTally, bounds_hash, shared_attachments, shared_box, workspace_bounds_meta
 from ..models import bundled_trossen_model
 
 _HINT = 'Re-run with the trossen extra:\n  uv run --locked --extra trossen ...\n'
@@ -33,13 +35,23 @@ class TrossenGuard:
         if not guard.clip_self_collision:
             no_pairs = sk.SelfCollision([], [], model.self_collision.clearance)
             model = sk.ArmModel(model.chain, model.bodies, no_pairs, model.base_pose)
-        self._guard: sk.Guard = sk.guard(model, None if box is None else shared_box(box))
+        shared = None if box is None else shared_box(box)
+        self._guard: sk.Guard = sk.guard(model, shared)
         self._tally = None if box is None else GuardTally()
+        self._bounds_meta = None
+        if shared is not None:
+            planes, pose = shared.planes(), model.base_pose
+            self._bounds_meta = workspace_bounds_meta(planes, pose, bounds_hash(planes, pose))
 
     @property
     def report(self) -> GuardReport | None:
         """The report since the guard was built; None with no box."""
         return None if self._tally is None else self._tally.report
+
+    @property
+    def bounds_meta(self) -> dict[str, Any] | None:
+        """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no box."""
+        return self._bounds_meta
 
     def record_depth(self, q: np.ndarray) -> None:
         """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q``."""

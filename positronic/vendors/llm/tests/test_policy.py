@@ -25,14 +25,14 @@ from pydantic_ai.messages import (
 from pydantic_ai.settings import ModelSettings
 
 from pimm.world import VirtualClock
-from positronic import keys
+from positronic import geom, keys
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.vendors.llm.client import Endpoint
-from positronic.vendors.llm.motion import Motion, MoveArmsPath, MovePath
+from positronic.vendors.llm.motion import Motion, MoveArmsPath, MovePath, Waypoint
 from positronic.vendors.llm.policy import Conversation, Images, LLMPolicy, Tool, llm, llm_bimanual
 
 
@@ -642,6 +642,32 @@ def test_an_arm_that_a_waypoint_leaves_out_holds_its_previous_target_or_else_its
     assert observed['cameras'] == [keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE]
     accepted = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'accepted'][-1]
     assert [(w['left']['x'], w['right']['x']) for w in accepted['waypoints']] == [(0.08, 0.02)]
+
+
+@pytest.mark.parametrize('arm', [None, keys.LEFT_ARM])
+def test_an_observation_reports_the_remaining_rotation_and_its_twist_about_hand_z(arm):
+    tilt = geom.Rotation.from_euler([0.0, 1.0, 0.5])
+    # The target turns the hand by 0.1 rad about its x axis and by 0.2 rad about its z axis.
+    turned = Waypoint.at(geom.Transform3D([0, 0.3, 0.1], tilt * geom.Rotation.from_euler([0.1, 0, 0.2])), 0)
+    metadata = {}
+    if arm is None:
+        conversation = Conversation(llm(model='test', image_size=8), metadata.__setitem__)
+        obs, path = observation(), [turned.model_dump()]
+    else:
+        conversation = Conversation(llm_bimanual(model='test', image_size=8), metadata.__setitem__)
+        obs, path = bimanual_observation(), [{arm: turned.model_dump()}]
+    pose_key = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
+    obs[pose_key] = np.array([0, 0.3, 0.1, *tilt.as_quat])
+    call = ToolCallPart(Tool.MOVE_PATH.value, {'waypoints': path, 'note': 'Turn.'}, tool_call_id='turn')
+    decide(conversation, obs, ModelResponse([call]))
+    conversation.request(obs, 0)
+    observed = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'observation'][-1]
+    hand = observed if arm is None else observed['arms'][arm]
+    assert hand['remaining_rotation_rad'] == pytest.approx(2 * np.arccos(np.cos(0.05) * np.cos(0.1)))
+    assert hand['remaining_twist_rad'] == pytest.approx(0.2)
+    if arm is not None:
+        held = observed['arms'][keys.RIGHT_ARM]
+        assert (held['remaining_rotation_rad'], held['remaining_twist_rad']) == pytest.approx((0, 0))
 
 
 def test_a_path_with_an_unknown_arm_is_rejected():
