@@ -279,6 +279,12 @@ most that many sessions open to the policy at once. A server that serves one ses
 its `image` states it: a label on a task takes the value of the plan endpoint it names. A
 `nebius_competition` plan states no limit: the run opens the published count of sessions.
 
+An endpoint of a `private_eval` plan that names an eval may state `retries_per_episode`, an integer
+from 0 to 10. It is the count of new tries of an episode after the episode fails on the policy side,
+for example on a lost session or a missed deadline. With no value, the platform tries such an episode
+3 more times. A failed try costs no credits. Only an entry that names its `address`, its `spec` or its
+`image` states it. A `nebius_competition` plan and a plan that states its tasks refuse it.
+
 An `image` endpoint may state `min_vram_gb`, the least GPU memory the image needs, in GB of 10^9
 bytes. The platform gives the run the smallest GPU slice that holds it. With no value, the image gets
 the published slice of 24192 MiB. A need that no slice of the run's GPU holds is refused at submit,
@@ -331,6 +337,29 @@ with no grant. Its credits pay for the run ([Credit accounts](#credit-accounts))
 `image` and `remote` endpoints, and the tasks that `positronic eval catalog` lists for every
 registered user. A `served` endpoint, or a task that a grant adds, needs a grant: write to
 hi@phail.ai.
+
+### Ask for a human correction
+
+Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape: franka` or `rig_shape: yam`.
+Confirm that the platform accepts attended orders on that rig. A bimanual YAM needs a model for both arms.
+The rig operator uses a paired headset to take over and return control in the same episode.
+Keep the model as the endpoint. The rig supplies the headset and the switch limits.
+Each episode counts once, even if the operator intervenes several times.
+
+Use a model that shares the gripper frame with the headset. Confirm operator availability
+and recording rights before filing. The [example](../positronic/cli/examples/dagger_plan.yaml)
+uses a placeholder model address. Replace it and choose a task your organization can run.
+The command below submits a real request on a platform that supports DAgger.
+
+```sh
+positronic eval run --from-file=dagger_plan.yaml --org=YOUR_ORG
+```
+
+Use `positronic eval status` to check that the resolved plan carries `dagger: true`.
+The recording distinguishes the model, the operator and held steps in `policy.control.source`.
+A run with no takeover has no human corrections.
+
+### Check a request
 
 Each run of a rig plan carries `episodes`: what the run took on, and what it recorded. `done` moves
 as the rig records each episode. A finished rig plan also carries `replay`, a page that plays back its

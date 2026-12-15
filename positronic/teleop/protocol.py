@@ -41,6 +41,8 @@ STATUS = 'status'
 # The joint limit margin of each arm in radians (`State.joint_limit_margin`), named by `keys.arm_channel`. Only a
 # session with a limit cue carries it.
 LIMIT_MARGIN = 'limit_margin'
+# SessionParams.to_json records this field under the server's effective parameters.
+TAKEOVER = 'takeover'
 
 
 class HelpFields(Codec):
@@ -110,6 +112,7 @@ class SessionParams:
     A ``LeadCap`` holds the target of each arm at most ``lead_cap_m`` and ``lead_cap_deg`` from the pose of the arm.
     With a ``limit_cue_deg``, the client sends the joint limit margin of each arm. The view and the controller then mark
     an arm under control while its lead cap holds its target, or while a joint is within ``limit_cue_deg`` of its limit.
+    With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -123,6 +126,7 @@ class SessionParams:
     lead_cap_m: float | None = None
     lead_cap_deg: float | None = None
     limit_cue_deg: float | None = None
+    takeover: bool = False
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -132,6 +136,10 @@ class SessionParams:
             )
         if not isinstance(self.arms, Arms):
             raise ValueError(f'arms must be one of {", ".join(Arms.__members__)}, got {self.arms!r}')
+        if not isinstance(self.takeover, bool):
+            raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
+        if self.takeover and self.operator_position is None:
+            raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
         if self.video_bitrate is not None:
             check_positive_int(self.video_bitrate, 'video_bitrate')
