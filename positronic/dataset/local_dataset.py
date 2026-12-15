@@ -201,6 +201,9 @@ class DiskEpisodeWriter(EpisodeWriter):
         if signal_name in self._writers:
             self._writers[signal_name].append(data, timestamps)
             return
+        # Each signal is a file of the episode directory.
+        if Path(signal_name).name != signal_name:
+            raise ValueError(f"Signal name '{signal_name}' is not a file name")
 
         writer = self._waiting.pop(signal_name, None)
         if writer is not None and not (self._is_video_frame(data) and data.shape[:2] == writer.frame_size):

@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 import pytest
-from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
+from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, TeleopOperator, Wire
 from platform_client.eval_plan import (
     _ENDPOINT_OVERRIDES,
     _PER_TASK_ONLY,
@@ -40,11 +40,11 @@ from platform_client.eval_plan import (
     plan_with_secrets_read,
     token_from_file,
 )
-from platform_client.ids import OrgSlug
+from platform_client.ids import OrgSlug, SubmissionId
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
-from positronic_evals.slug import slug_of
+from positronic_evals.slug import members_by_slug, slug_of
 from positronic_wire import registry, wire
 from pydantic import TypeAdapter, ValidationError
 
@@ -179,6 +179,7 @@ A_PER_TASK_VALUE = {
     'camera_vantage': 'phail',
     'external_cameras': {'side': 'left'},
     'clutter': {'count_min': 1, 'count_max': 2},
+    'clutter_objects': ['Steel spoon'],
     'scene_seed': 'scene-a',
     'start_pose': 'droid_reset',
 }
@@ -411,6 +412,38 @@ def test_an_endpoint_without_a_session_limit_omits_it_from_its_dump(mode: str):
     assert stated['max_concurrent_sessions'] == 3
 
 
+@pytest.mark.parametrize('retries', [0, 3, 10])
+def test_an_endpoint_of_a_private_plan_of_a_named_eval_states_its_retries_per_episode(retries: int):
+    plan = EvalPlan.model_validate({
+        'request_type': PRIVATE,
+        'eval': 'molmo.x',
+        'endpoints': [{**_IMAGE_ENTRY, 'retries_per_episode': retries}],
+    })
+    assert plan.endpoints[0].retries_per_episode == retries
+    assert EvalPlan.model_validate(plan.model_dump(mode='json')) == plan
+
+
+@pytest.mark.parametrize('retries', [-1, 11])
+def test_retries_per_episode_outside_0_to_10_are_refused(retries: int):
+    with pytest.raises(ValidationError, match='retries_per_episode'):
+        Endpoint.model_validate({**_IMAGE_ENTRY, 'retries_per_episode': retries})
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_an_endpoint_without_retries_per_episode_omits_them_from_its_dump(mode: str):
+    assert 'retries_per_episode' not in Endpoint.model_validate(_IMAGE_ENTRY).model_dump(mode=mode)
+
+
+def test_a_label_states_no_retries_per_episode_of_its_own():
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({'name': 'policy', 'retries_per_episode': 2})
+
+
+def test_a_plan_that_states_its_tasks_states_no_retries_per_episode():
+    with pytest.raises(ValidationError, match='states retries_per_episode on solo'):
+        a_plan(tasks=[{'task_id': SPOONS, 'endpoints': [remote('solo', retries_per_episode=2)]}])
+
+
 def test_an_image_endpoint_states_the_least_gpu_memory_it_needs():
     entry = Endpoint.model_validate({**_IMAGE_ENTRY, 'min_vram_gb': 40})
     assert entry.min_vram_gb == 40
@@ -519,6 +552,56 @@ def test_a_label_states_no_policy_spec_of_its_own():
 def test_a_policy_spec_is_not_empty():
     with pytest.raises(ValidationError):
         Endpoint.model_validate(remote('baseline', policy_spec=''))
+
+
+@pytest.mark.parametrize('model', [Endpoint, EndpointFile])
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator).values()), ids=slug_of)
+def test_a_remote_endpoint_states_who_drives_its_teleop_server(
+    model: type[Endpoint] | type[EndpointFile], operator: TeleopOperator
+):
+    entry = model.model_validate(remote('operator', teleop=slug_of(operator)))
+    assert entry.teleop is operator
+    assert model.model_validate(entry.model_dump(mode='json')) == entry
+    assert model.model_validate(BASELINE).teleop is None
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_remote_endpoint_without_teleop_omits_it_from_its_dump(mode: str):
+    assert 'teleop' not in Endpoint.model_validate(BASELINE).model_dump(mode=mode)
+    assert Endpoint.model_validate(remote('operator', teleop='remote')).model_dump(mode=mode)['teleop'] == 'remote'
+
+
+def test_a_teleop_endpoint_keeps_its_bearer_token():
+    entry = Endpoint.model_validate(remote('operator', teleop='remote', auth_token='s3cret'))
+    assert entry.teleop is TeleopOperator.remote
+    assert entry.auth_token is not None
+
+
+def test_a_plan_file_carries_teleop_into_the_plan_a_request_carries():
+    plan = EvalPlan[EndpointFile].model_validate({
+        'request_type': PRIVATE,
+        'tasks': [SPOONS],
+        'endpoints': [remote('operator', teleop='rig_operator')],
+        'episodes_per_endpoint': 1,
+    })
+    assert [entry.teleop for entry in plan_with_secrets_read(plan).endpoints] == [TeleopOperator.rig_operator]
+
+
+@pytest.mark.parametrize('entry', [_SERVED_ENTRY, _IMAGE_ENTRY], ids=['served', 'image'])
+def test_a_served_or_an_image_endpoint_is_no_teleop_server(entry: dict):
+    with pytest.raises(ValidationError, match='only a remote endpoint carries'):
+        Endpoint.model_validate({**entry, 'teleop': 'rig_operator'})
+
+
+def test_a_label_states_no_teleop_of_its_own():
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({'name': 'operator', 'teleop': 'remote'})
+
+
+@pytest.mark.parametrize('option', [True, 'true', 1, 'INVALID', 'operator'])
+def test_teleop_takes_only_the_name_of_who_drives(option):
+    with pytest.raises(ValidationError, match="'rig_operator' or 'remote'"):
+        Endpoint.model_validate(remote('operator', teleop=option))
 
 
 def test_an_image_endpoint_names_the_image_and_its_wire_and_nothing_else():
@@ -829,6 +912,41 @@ def test_a_count_below_one_is_refused_at_every_level():
 def test_a_clutter_draw_needs_a_range():
     with pytest.raises(ValidationError, match='which is no range'):
         a_plan(clutter={'count_min': 8, 'count_max': 4})
+
+
+def test_a_plan_and_a_task_each_name_clutter_objects():
+    plan = a_plan(clutter_objects=['Bowl'], tasks=[SPOONS, {'task_id': MUG, 'clutter_objects': ['Steel fork', 'Bowl']}])
+    assert (plan.clutter_objects, plan.tasks[0].clutter_objects) == (['Bowl'], None)
+    assert plan.tasks[1].clutter_objects == ['Steel fork', 'Bowl']
+    sent = plan.model_dump(mode='json')
+    assert sent['clutter_objects'] == ['Bowl'] and sent['tasks'][1]['clutter_objects'] == ['Steel fork', 'Bowl']
+    assert 'clutter_objects' not in sent['tasks'][0]
+    assert EvalPlan.model_validate(sent) == plan
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_level_that_names_no_clutter_objects_omits_them_from_its_dump(mode: str):
+    """A platform that does not declare the field refuses it as unknown, so a plan that names no clutter object
+    must send none."""
+    sent = a_plan().model_dump(mode=mode)
+    assert 'clutter_objects' not in sent
+    assert 'clutter_objects' not in sent['tasks'][0]
+    assert not any('clutter_objects' in entry for entry in sent['endpoints'])
+
+
+@pytest.mark.parametrize(
+    ('names', 'match'),
+    [
+        ([], 'at least 1 item'),
+        ([''], 'at least 1 character'),
+        (['Bowl', 'Steel fork', 'Bowl'], 'clutter_objects names Bowl more than once'),
+    ],
+)
+def test_clutter_objects_name_each_object_once_and_name_at_least_one(names: list[str], match: str):
+    with pytest.raises(ValidationError, match=match):
+        a_plan(clutter_objects=names)
+    with pytest.raises(ValidationError, match=match):
+        a_plan(tasks=[{'task_id': SPOONS, 'clutter_objects': names}])
 
 
 # No assertion below may find this value in a rendering of a plan.
@@ -1306,6 +1424,16 @@ def test_a_competition_plan_states_no_session_limit(entry: dict[str, str]):
 
 
 @pytest.mark.parametrize('entry', [_IMAGE_ENTRY, _SERVED_ENTRY])
+def test_a_competition_plan_states_no_retries_per_episode(entry: dict[str, str]):
+    with pytest.raises(ValidationError, match=f'nebius_competition plan states retries_per_episode on {entry["name"]}'):
+        EvalPlan.model_validate({
+            'request_type': {'type': 'nebius_competition'},
+            'eval': 'molmo.x',
+            'endpoints': [{**entry, 'retries_per_episode': 2}],
+        })
+
+
+@pytest.mark.parametrize('entry', [_IMAGE_ENTRY, _SERVED_ENTRY])
 def test_a_private_plan_of_a_named_eval_states_a_session_limit_on_its_endpoint(entry: dict[str, str]):
     plan = EvalPlan.model_validate({
         'request_type': PRIVATE,
@@ -1352,3 +1480,72 @@ def test_a_sample_states_its_size_as_a_count_or_a_percent(sizes: dict):
 def test_a_plan_that_states_its_tasks_takes_no_sample():
     with pytest.raises(ValidationError, match='a sample draws from the trials of the eval a plan names'):
         a_plan(sample={'count': 1})
+
+
+@pytest.mark.parametrize(
+    'other',
+    [
+        {'rig_shape': 'molmospaces'},
+        {'rig_shape': 'robolab'},
+        {'rig_shape': 'abc'},
+        {'eval': 'fake.smoke', 'tasks': []},
+        {'request_type': {'type': 'nebius_competition'}},
+    ],
+)
+def test_dagger_requires_an_attended_rig_with_explicit_tasks(other):
+    with pytest.raises(ValidationError, match='DAgger needs a private Franka or YAM plan'):
+        a_plan(**other, dagger=True)
+
+
+@pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])
+def test_a_dagger_request_takes_only_a_boolean(option):
+    with pytest.raises(ValidationError, match='dagger'):
+        EvalPlan.model_validate({
+            'request_type': PRIVATE,
+            'endpoints': [remote('base')],
+            'tasks': [SPOONS],
+            'episodes_per_endpoint': 1,
+            'dagger': option,
+        })
+
+
+def a_resume(**over) -> EvalPlan:
+    fields = {'request_type': PRIVATE, 'eval': 'molmo.x', 'endpoints': [_IMAGE_ENTRY], 'resumes': '2a'}
+    return EvalPlan.model_validate({**fields, **over})
+
+
+def test_a_private_plan_of_a_named_eval_resumes_a_run_by_its_id():
+    plan = a_resume()
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
+    assert plan.model_dump(mode='json')['resumes'] == '2a'
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_plan_that_resumes_no_run_omits_the_field_from_its_dump(mode: str):
+    assert 'resumes' not in plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x')).model_dump(mode=mode)
+
+
+def test_a_resume_states_its_retries_per_episode():
+    plan = a_resume(endpoints=[{**_IMAGE_ENTRY, 'retries_per_episode': 2}])
+    assert plan.resumes is not None and plan.endpoints[0].retries_per_episode == 2
+
+
+def test_a_competition_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='a nebius_competition plan resumes the run 2a'):
+        a_resume(request_type={'type': 'nebius_competition'})
+
+
+def test_a_plan_that_states_its_tasks_resumes_no_run():
+    with pytest.raises(ValidationError, match='states its tasks and resumes the run 2a'):
+        a_plan(resumes='2a')
+
+
+def test_a_sampled_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='states a sample and resumes the run 2a'):
+        a_resume(sample={'count': 5})
+
+
+def test_a_resume_names_the_run_by_its_hex_id():
+    with pytest.raises(ValidationError, match='resumes'):
+        a_resume(resumes='not-hex')

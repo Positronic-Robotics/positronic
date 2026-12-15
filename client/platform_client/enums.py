@@ -253,3 +253,16 @@ class StartPose(IntEnum):
     yam_near_high = 6
     yam_mid_low = 7
     yam_far_raised = 8
+
+
+@unique
+class TeleopOperator(IntEnum):
+    """Who wears the headset and drives the arm through a teleop server.
+
+    `rig_operator` is the operator at the rig, with the rig's headset. `remote` is a person away from the rig,
+    with a headset of their own.
+    """
+
+    INVALID = 0
+    rig_operator = 1
+    remote = 2
