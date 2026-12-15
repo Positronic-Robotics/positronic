@@ -1245,18 +1245,6 @@ def _estimates(obs: dict, *wrench_keys: str) -> Iterator[dict]:
         yield {**obs, **{key: obs[key] + noise for key in wrench_keys}}
 
 
-# A frame request of the arm with no contact, and the time between two frames of a session that a test drives
-CONTACT_REQUEST = {**FRAME_REQUEST, protocol.STATUS: RobotStatus.AVAILABLE}
-FRAME_SEC = 0.01
-
-
-def _contact_frames(connection, clock: _FakeTime, requests: Iterator[dict], seconds: float) -> None:
-    """Send each next one of ``requests`` as one frame each ``FRAME_SEC`` of ``clock``, for ``seconds``."""
-    for _ in range(round(seconds / FRAME_SEC)):
-        connection.frame(next(requests))
-        clock.now += FRAME_SEC
-
-
 @pytest.fixture
 def contact_service(socket_path, request):
     """A service with the force rule and the lag rule on, or with the rules that the parameter of the test names."""
@@ -1325,6 +1313,18 @@ def test_a_target_that_stays_below_the_arm_under_control_buzzes_its_controller_o
         assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
         run.close()
     assert _contact_logs(caplog) == ['Control contact (lag): the target stayed 30 mm below the arm for 0.3 s']
+
+
+# A frame request of the arm with no contact, and the time between two frames of a session that a test drives
+CONTACT_REQUEST = {**FRAME_REQUEST, protocol.STATUS: RobotStatus.AVAILABLE}
+FRAME_SEC = 0.01
+
+
+def _contact_frames(connection, clock: _FakeTime, requests: Iterator[dict], seconds: float) -> None:
+    """Send each next one of ``requests`` as one frame each ``FRAME_SEC`` of ``clock``, for ``seconds``."""
+    for _ in range(round(seconds / FRAME_SEC)):
+        connection.frame(next(requests))
+        clock.now += FRAME_SEC
 
 
 def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(
