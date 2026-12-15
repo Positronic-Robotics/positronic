@@ -130,10 +130,13 @@ class HeldClient(FakeClient):
         return super().infer_reply(observation)
 
 
-def endpoint_over(client, config=None, runtime=None):
+def endpoint_over(client, config=None, runtime=None, connection_lock=None):
     """The inference one episode submits, built the way the policy builds it, on `runtime` or on one with no log."""
     runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE) if runtime is None else runtime
-    return roboarena_policy.RoboarenaEndpoint(runtime, client, announced() if config is None else config)
+    connection_lock = threading.Lock() if connection_lock is None else connection_lock
+    return roboarena_policy.RoboarenaEndpoint(
+        runtime, client, announced() if config is None else config, connection_lock
+    )
 
 
 def start_stack(client, clock: Clock):
@@ -579,3 +582,25 @@ class TestTheCallLog:
         assert call(series, CallLog.SENT_NS) == [UPTIME_NS]
         assert 'CUDA out of memory' in call(series, CallLog.ERROR)[0]
         assert f'{CallLog.NAME}.{CallLog.ANSWER}' not in series
+
+    def test_a_call_holds_the_connection_only_for_its_round_trip(self):
+        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+        connection_lock = threading.Lock()
+        client = FakeClient(np.zeros((32, 8), dtype=np.float32))
+        held = {'round_trip': [], 'record': []}
+        answer = client.infer_reply
+
+        def round_trip(message):
+            held['round_trip'].append(connection_lock.locked())
+            return answer(message)
+
+        def record(*_):
+            held['record'].append(connection_lock.locked())
+
+        with (
+            patch.object(client, 'infer_reply', side_effect=round_trip),
+            patch.object(runtime, 'record', side_effect=record),
+        ):
+            endpoint_over(client, ANNOUNCED, runtime, connection_lock)(encoded())
+
+        assert held == {'round_trip': [True], 'record': [False]}

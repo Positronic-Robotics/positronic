@@ -120,12 +120,13 @@ class RoboarenaEndpoint:
 
     It gives the server's own ``infer_ms`` to ``report_server_time``. Each call records the series of ``CallLog`` with
     ``runtime.record``, with no ID: the codec in front of it keeps only the keys of the server, so no ``CALL_ID``
-    arrives.
+    arrives. It holds ``connection_lock`` for the round trip alone.
     """
 
-    def __init__(self, runtime: Runtime, client: RoboarenaClient, config: Mapping[str, Any]):
+    def __init__(self, runtime: Runtime, client: RoboarenaClient, config: Mapping[str, Any], connection_lock: Lock):
         self._runtime = runtime
         self._client = client
+        self._connection_lock = connection_lock
         self._keys = wanted_keys(config)
         self._renames = renaming()
         # A stateful server tells episodes apart by this id, so each episode gets its own.
@@ -143,7 +144,8 @@ class RoboarenaEndpoint:
 
     def _reply(self, message: Mapping[str, Any]) -> Reply:
         try:
-            return self._client.infer_reply(message)
+            with self._connection_lock:  # one round trip on the connection, which the infer timeout bounds
+                return self._client.infer_reply(message)
         except roboarena_wire.TextAnswer as e:
             raise RuntimeError(
                 f'the roboarena server at {self._client.url} answered an error instead of an action chunk: {e.text}'
@@ -227,17 +229,12 @@ class RoboarenaPolicy(Policy):
             self._connect_deadline,
             infer_timeout=self._infer_timeout,
         )
-        # Held by each inference, so a failure that closes the episode waits for the one in flight.
+        # Held by each round trip, so a failure that closes the episode waits for the one in flight.
         connection_lock = Lock()
         config = client.connect()
         try:
-            endpoint = RoboarenaEndpoint(runtime, client, config)
-
-            def infer(obs: Mapping[str, Any]) -> list[dict[str, Any]]:
-                with connection_lock:
-                    return endpoint(obs)
-
-            with closing(runtime.start(local_stack(config), infer)) as stack:
+            endpoint = RoboarenaEndpoint(runtime, client, config, connection_lock)
+            with closing(runtime.start(local_stack(config), endpoint)) as stack:
                 obs = yield
                 while True:
                     try:
