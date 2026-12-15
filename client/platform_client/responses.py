@@ -24,6 +24,7 @@ from platform_client.enums import (
     RigShape,
     StartPose,
     SubmissionStatus,
+    TeleopOperator,
     Wire,
 )
 from platform_client.eval_plan import Clutter, EndpointAddress, SessionQuery
@@ -298,6 +299,7 @@ class ResolvedPlan(BaseModel):
     rig_shape: Slugged[RigShape]
     credit_quote: CreditQuote | None = None
     dagger: bool = False
+    dagger_operator: Slugged[TeleopOperator] | None = Field(default=None, exclude_if=lambda operator: operator is None)
 
     @model_validator(mode='after')
     def _the_total_is_the_sum(self) -> Self:

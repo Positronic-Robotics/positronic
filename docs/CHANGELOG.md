@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Platform client
+- With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
+
 ### Inference
 - `keepalive` and `probe` of the `websocket` and `websocket_tls` wires, and the `roboarena` probe, go through a proxy that the environment names, as `dial` does. The proxy resolves the server's name, so a client that only its proxy connects to a server reaches it on every call. Before, both calls looked the name up locally, and a name that only the proxy resolves read as `FINAL`. A tunnel that the proxy refuses reads as `SILENT`. `positronic-wire` goes to 0.12.13 and needs `websockets>=16.0`, and `positronic-model-server` goes to 0.3.22.
 

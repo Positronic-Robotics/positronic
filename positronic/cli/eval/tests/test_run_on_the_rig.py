@@ -64,10 +64,15 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
 
 
 @pytest.mark.parametrize('shape', ['franka', 'yam'])
-def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape):
+@pytest.mark.parametrize('operator', [None, 'remote', 'rig_operator'])
+def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape, operator):
     platform.answer(FILED)
     plan = PLAN_YAML + f'rig_shape: {shape}\ndagger: true\n'
+    if operator is not None:
+        plan += f'dagger_operator: {operator}\n'
     run_command(run, from_file=a_plan_file(tmp_path, 'plan.yaml', plan))
+    assert platform.body.get('dagger_operator') == operator
+    assert 'teleop' not in platform.body['endpoints'][0]
     assert platform.body['rig_shape'] == shape
 
     assert platform.body['dagger'] is True

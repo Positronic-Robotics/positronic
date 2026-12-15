@@ -362,8 +362,20 @@ hi@phail.ai.
 
 Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape: franka` or `rig_shape: yam`.
 Confirm that the platform accepts attended orders on that rig. A bimanual YAM needs a model for both arms.
-The rig operator uses a paired headset to take over and return control in the same episode.
-Keep the model as the endpoint. The rig supplies the headset and the switch limits.
+The rig operator normally wears the headset. For a remote wearer, add one line to the plan.
+
+```yaml
+dagger: true
+dagger_operator: remote
+```
+
+Keep the model as the endpoint. Leave its `teleop` field unset.
+An endpoint with `teleop: remote` lets a person drive the entire episode.
+For corrections, the remote operator pairs a headset with the rig's service over an approved connection.
+The operator at the rig still checks the scene, starts the episode and stays beside the stop control.
+Use `dagger_operator: rig_operator` or omit the field for local corrections.
+Confirm support and permission for remote operation before filing. Check the returned `resolved.dagger_operator`.
+The rig supplies the switch limits.
 Each episode counts once, even if the operator intervenes several times.
 
 Use a model that shares the gripper frame with the headset. Confirm operator availability
