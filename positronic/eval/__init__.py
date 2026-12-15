@@ -1,7 +1,13 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from types import BuiltinFunctionType, FunctionType
 from typing import Any
+
+import configuronic as cfn
+import numpy as np
+from configuronic.config import INSTANTIATE_PREFIX
+from pydantic_core import to_jsonable_python
 
 import pimm
 from positronic.dataset.serializers import Serializer
@@ -9,6 +15,7 @@ from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import keys as eval_keys
 from positronic.keys import EE_POSE, JOINTS, TARGET_EE_POSE
+from positronic.utils import redact_secrets
 
 # Embodiment-level static meta of one arm: how recorded signals map to the canonical robot fields, and the site
 # each pose signal is reported at.
@@ -33,6 +40,21 @@ def only_keep_written_signals(static: dict[str, Any], written: set[str]) -> dict
             if key in static
         },
     }
+
+
+def rig_config_meta(config: cfn.Config) -> dict[str, Any]:
+    """The static meta that records ``config`` under ``RIG_CONFIG``: its tree with the defaults of each target, as JSON
+    data, with each secret redacted."""
+    tree = to_jsonable_python(config.to_dict(defaults=True), fallback=_config_leaf_as_json)
+    return {eval_keys.RIG_CONFIG: redact_secrets(tree)}
+
+
+def _config_leaf_as_json(value: Any) -> Any:
+    if isinstance(value, np.ndarray | np.generic):
+        return value.tolist()
+    if isinstance(value, type | FunctionType | BuiltinFunctionType):
+        return f'{INSTANTIATE_PREFIX}{value.__module__}.{value.__qualname__}'
+    return repr(value)
 
 
 @dataclass

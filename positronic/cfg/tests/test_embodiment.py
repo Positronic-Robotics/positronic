@@ -1,6 +1,7 @@
 import inspect
 import subprocess
 import sys
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -13,6 +14,7 @@ from positronic import geom, keys
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.hardware import camera, gripper, roboarm
+from positronic.dataset.episode import _is_valid_static_value
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAMERAS, zed_uvc
@@ -27,7 +29,7 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
-from positronic.eval import ROBOT_STATIC_META, Embodiment
+from positronic.eval import ROBOT_STATIC_META, Embodiment, rig_config_meta
 from positronic.eval import keys as eval_keys
 
 
@@ -260,3 +262,62 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             else:
                 for command in commands:
                     np.testing.assert_equal(Serializers.command(command), channel.serializer(command), err_msg=name)
+
+
+def test_the_rig_config_of_each_rig_holds_its_settings_and_the_defaults_as_a_static_value():
+    for config in (embodiment.droid_3cam, embodiment.yam_bimanual, embodiment.yam_bimanual_yambox):
+        ((name, rendered),) = rig_config_meta(config).items()
+
+        assert name == eval_keys.RIG_CONFIG
+        assert _is_valid_static_value(rendered)
+        assert rendered['@target'] == f'@{config.target.__module__}.{config.target.__name__}'
+    franka = rig_config_meta(embodiment.droid_3cam)[eval_keys.RIG_CONFIG]['robot_arm']
+    assert franka['ip'] == '172.168.0.2'
+    assert franka['relative_dynamics_factor'] == 0.2
+    assert 'brake_after_idle_s' in franka  # a default that the config does not set
+
+
+# It repeats its own start so a secret scanner reads it as a fixture.
+SECRET = 'Zx9QvT7Zx9Qv'
+
+
+def _client(host: str, headers: dict, token: str, api_key: str, password: str, retries: int = 3):
+    return host, headers, token, api_key, password, retries
+
+
+def test_the_rig_config_redacts_each_value_that_a_secret_name_holds():
+    client = cfn.Config(_client, host='10.0.0.7', headers={'Modal-Key': SECRET}, token=SECRET)
+    config = cfn.Config(apply_rig, client=client.override(api_key=SECRET, password=SECRET), name='bench')
+
+    rendered = rig_config_meta(config)[eval_keys.RIG_CONFIG]
+
+    assert rendered['client'] == {
+        '@target': f'@{__name__}._client',
+        'host': '10.0.0.7',
+        'headers': '<redacted>',
+        'token': '<redacted>',
+        'api_key': '<redacted>',
+        'password': '<redacted>',
+        'retries': 3,
+    }
+    assert SECRET not in repr(rendered)
+
+
+class _Mode(Enum):
+    FAST = 'fast'
+
+
+def apply_rig(client, name: str, calibration=None, mode=_Mode.FAST, root=Path('/data'), codec=LinuxVideo):
+    return client, name, calibration, mode, root, codec
+
+
+def test_the_rig_config_writes_each_value_as_json_data():
+    config = cfn.Config(apply_rig, client=None, name='bench', calibration=np.eye(2))
+
+    rendered = rig_config_meta(config)[eval_keys.RIG_CONFIG]
+
+    assert rendered['calibration'] == [[1.0, 0.0], [0.0, 1.0]]
+    assert rendered['mode'] == 'fast'
+    assert rendered['root'] == '/data'
+    assert rendered['codec'] == f'@{LinuxVideo.__module__}.{LinuxVideo.__qualname__}'
+    assert _is_valid_static_value(rendered)
