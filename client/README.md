@@ -311,6 +311,21 @@ endpoints:
     policy_spec: pi05
 ```
 
+A `remote` endpoint may state `teleop: true`: the server at its address is a teleop server, and a
+person drives the arm through it in place of a policy. The platform waits for the operator to be
+ready before each episode. The platform decides which organizations may run a teleop endpoint, and
+refuses a plan that it does not allow. With no value, the endpoint serves a policy, and a dump of
+the plan leaves the field out. Only an entry that names its `address` states it: a label on a task
+takes the value of the plan endpoint it names. A `served` or an `image` endpoint states no `teleop`.
+
+```yaml
+endpoints:
+  - name: operator
+    wire: websocket
+    address: {host: teleop.example, port: 5005, path: /api/v1/session}
+    teleop: true
+```
+
 Each address field holds one grammar. The wire writes each value into what it dials with no change,
 so the grammar admits only a value the wire can write as it is:
 
