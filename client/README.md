@@ -279,6 +279,12 @@ most that many sessions open to the policy at once. A server that serves one ses
 its `image` states it: a label on a task takes the value of the plan endpoint it names. A
 `nebius_competition` plan states no limit: the run opens the published count of sessions.
 
+An endpoint of a `private_eval` plan that names an eval may state `retries_per_episode`, an integer
+from 0 to 10. It is the count of new tries of an episode after the episode fails on the policy side,
+for example on a lost session or a missed deadline. With no value, the platform tries such an episode
+3 more times. A failed try costs no credits. Only an entry that names its `address`, its `spec` or its
+`image` states it. A `nebius_competition` plan and a plan that states its tasks refuse it.
+
 An `image` endpoint may state `min_vram_gb`, the least GPU memory the image needs, in GB of 10^9
 bytes. The platform gives the run the smallest GPU slice that holds it. With no value, the image gets
 the published slice of 24192 MiB. A need that no slice of the run's GPU holds is refused at submit,
