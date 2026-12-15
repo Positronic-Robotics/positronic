@@ -224,7 +224,7 @@ class CameraVantage(IntEnum):
 
 @unique
 class RigShape(IntEnum):
-    """The embodiment a rig plan runs on: a single-arm Franka, a bimanual YAM, or one of three simulators."""
+    """The embodiment a rig plan runs on: a single-arm Franka, a bimanual YAM, or one of four simulators."""
 
     INVALID = 0
     franka = 1
@@ -233,6 +233,7 @@ class RigShape(IntEnum):
     molmospaces = 4
     robolab = 5
     abc = 6
+    robodojo = 7
 
 
 @unique
