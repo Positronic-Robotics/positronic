@@ -29,8 +29,8 @@ uv run --locked python positronic/policy/examples/mix.py
 
 `mix` raises `ValueError` at each weight for these inputs:
 
-- A delta command (`JointDelta`, `CartesianDelta`) on a channel. A delta moves the arm one time from the measured
-  pose, so a mix of two deltas has no clear target.
+- A delta command (`JointDelta`, `CartesianDelta`) on a channel. A delta moves the arm one time from the pose it
+  starts at, so a mix of two deltas has no clear target.
 - Two command types on one channel, for example a joint target from the base and a pose from the manager. The two
   commands are not in one action space.
 - A weight that is not in the range 0 to 1.

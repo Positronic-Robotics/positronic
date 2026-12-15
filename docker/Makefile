@@ -11,7 +11,7 @@ IMAGE_NAME_ROBOLAB := positro/robolab
 IMAGE_NAME_MOLMOSPACES := positro/molmospaces
 # One serving image per checkpoint, including weights and starting offline: positro/<name>.
 # Dockerfile.serve-<name> is the default path; vendor-local files override it. Not in `build` or `push`.
-SERVE_IMAGES := pi05-droid gr00t-n17-droid gr00t-n17-droid-rtc molmoact2-droid flux3-action cosmos3-nano dreamzero-droid
+SERVE_IMAGES := pi05-droid gr00t-n17-droid gr00t-n17-droid-rtc molmoact2-droid flux3-action cosmos3-nano dreamzero-droid spirit-v18-droid
 SERVE_DOCKERFILE_dreamzero-droid := ../positronic/vendors/dreamzero/Dockerfile.serve-droid
 
 VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' ../pyproject.toml | head -n 1)

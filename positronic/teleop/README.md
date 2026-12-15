@@ -86,6 +86,11 @@ confirms that the person holds the controller. The window on the laptop offers o
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
 
+When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
+command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
+or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
+gripper.
+
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
@@ -102,6 +107,7 @@ controller, as for one arm.
 | The trial runs | | hold B for 1 s | Complete: the episode ends |
 | The trial runs | | hold the stick for 1 s | Give up: the episode ends |
 | Each phase | press or hold Y | | the camera and the panel (see Cameras) |
+| Each phase | press the stick | | the place of the panel (see Cameras) |
 
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
@@ -144,6 +150,39 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Contact buzz
+
+The Quest controller of an arm under control buzzes when a contact of the arm starts. A contact starts by the force rule
+or by the lag rule. `--contact_force=<newtons>` turns on the force rule, and `--contact_lag=<metres>` turns on the lag
+rule. The service has no buzz when both are unset. The force rule needs the wrench of the arm, so use it only on a robot
+whose driver estimates the wrench. The Franka driver does, and the YAM driver does not. On the Franka, use both rules,
+for example `--contact_force=12 --contact_lag=0.02`. On the YAM, use `--contact_lag` only.
+
+By the force rule: the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by
+default), and the change is still at least `contact_force` `--contact_hold_sec` later (0.1 s by default), and does not
+fall below half of `contact_force` in the time between. The force estimate of the
+Franka drifts slowly with the pose and the speed of the arm, so only a fast change counts. When the arm accelerates, the
+estimate changes by about 10 N for a short time, so a change that does not hold gives no buzz. A push that holds gives
+one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the last contact.
+
+By the lag rule: a press on a table or a book makes almost no change of the force on a Franka, but the arm stays behind
+its target. So a contact also starts when the target stays `--contact_lag` or more below the arm for
+`--contact_lag_hold_sec` (0.3 s by default), while the arm moves toward the target slower than `--contact_approach`
+(0.025 m/s by default), as a mean over `--contact_approach_sec` (0.1 s by default). A block keeps its start over
+`--contact_bridge_frames` frames with no block (2 by default), so a frame rate of the rig far from 100 Hz needs another
+value. `--contact_lag_down` is the cosine of the largest angle from straight down to the direction of the target (0.9 by
+default, about 25°). The contact ends after `--contact_lag_hold_sec` with no lag of this kind.
+
+An arm buzzes again only `--contact_gap_sec` after its last buzz by either rule (1.5 s by default). No buzz comes for
+`--contact_after_error_sec` after an arm error (1.5 s by default). An arm error is an ERROR status of the arm, or a
+wrench that reads the same for `--contact_frozen_sec` (0.1 s by default) with the force rule on. A Franka estimate
+differs in each reading. A collision stop of the Franka freezes its state for about 0.5 s, and the force
+then starts again near zero. An arm error also clears the force before it, so the drop after a stop gives no buzz.
+
+With a rule on, each session asks for the status of each arm. With the force rule on, it also asks for the wrench of
+each arm. The service logs each contact with the rule that started it, and with
+the change of the force or the lag. Set the values on the rig.
 
 ### Help requests
 
@@ -195,15 +234,20 @@ Conversion for training picks its own keys from the recording.
 - The headset video shows all the cameras of the session. The main camera fills the left part. A column on the right
   shows each other camera, with its name. The teleoperator's last choice sets the main camera. With no choice, the
   session parameter `headset_camera` sets it, else the first camera. The choice holds over the trials.
-- The panel in the headset has the aspect of the video: 4:3 for one camera, 2:1 with the column.
+- The panel in the headset has the aspect of the video: 4:3 for one camera, 2:1 with the column. It is 2 m from the
+  head and 50° wide.
+- The panel stays in its place in the room, so a turn of the head shows other parts of it. At the start of the AR
+  session, the page puts the centre of the panel on the line of view of the head, also up or down. The panel faces
+  the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
+  again. A recenter of the headset does the same.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
   images came in the last 30 s (also between trials), and the camera that the headset shows.
 - In the headset, Y on the left controller works the video panel. On the PlayStation VR2 it is Triangle (△). A press
   of Y makes the next camera whose images come now the main camera. A hold of 1 s cycles the panel: on black with the
   camera, on black with the camera and no task (the control line and the hints stay), the text alone over the room
   (the service then sends the view with no camera, and the page shows black as clear), and hidden. A page that loads
-  starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera and the
-  use of Y, with the Quest names as for B and A.
+  starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera, the
+  use of Y and the use of the left stick, with the Quest names as for B and A.
 - The phone page shows no video.
 - Each frame request carries the camera images at 640 x 480, as JPEG. A camera with another aspect gets black bars.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the

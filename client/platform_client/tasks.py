@@ -1,4 +1,4 @@
-"""The catalogue task a rollout request names: `TaskRef('eight-spoons-into-grey-tote')`.
+"""The catalogue task a rollout request names: `TaskRef('eight-spoons-into-grey-tote')`, `TaskRef('ToyInBinTask')`.
 
 The platform owns the catalogue, so an id unknown to this client still reaches the server. This
 module refuses only a value that cannot be a catalogue key.
@@ -11,11 +11,9 @@ import re
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
 
-# The id shape the rollouts catalogue accepts, copied from `rollouts_contract.tasks.is_task_id`
-# because neither distribution imports the other.
-MAX_ID_WORDS = 5
-_TASK_ID = re.compile(rf'[a-z0-9]+(?:-[a-z0-9]+){{0,{MAX_ID_WORDS - 1}}}')
-TASK_ID_HINT = f'lowercase words joined by single hyphens, at most {MAX_ID_WORDS}'
+# Each segment starts with a letter or a digit, so no segment is empty, `.` or `..`. A rig task id is one segment.
+_TASK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*')
+TASK_ID_HINT = 'letters, digits, dot, dash or underscore, in segments joined by single slashes'
 
 
 class TaskRef(str):

@@ -36,6 +36,7 @@ from .codecs.action import JointPositionAction
 from .compatibility import from_v1_spec
 from .executor import ExecutionRuntime, report_server_time
 from .needs import joined_needs_entry
+from .sequential import Sequential
 from .spec import from_spec
 
 
@@ -158,6 +159,11 @@ def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict
     return {**from_stack, **declared}
 
 
+def _encodes_in_order(stack: Processor) -> bool:
+    """A codec of the stack reads the state that its previous encode left, so its calls run one at a time."""
+    return isinstance(stack, Sequential) and stack._encode_depends_on_previous
+
+
 class RemotePolicy(Policy):
     """Run the server-declared client stack around an ordinary remote inference call.
 
@@ -233,7 +239,9 @@ class RemotePolicy(Policy):
             try:
                 server_meta = dict(session.metadata)
                 stack = declared_stack(server_meta, session.protocol_version)
-                execution = ExecutionRuntime(runtime, max_in_flight=session.max_in_flight)
+                execution = ExecutionRuntime(
+                    runtime, max_in_flight=1 if _encodes_in_order(stack) else session.max_in_flight
+                )
                 stack_meta = dict(stack.meta())
                 # The declared stack runs on this client under every protocol, so its frames and its needs count for
                 # each server.
