@@ -22,29 +22,6 @@ from positronic.policy.keys import LICENSE, POLICY_META, SERVER, TYPE
 from positronic.teleop.protocol import TAKEOVER
 
 RECORD_UID = 'record_uid'
-_TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.{TAKEOVER}'
-
-
-def _is_finished_takeover(static: Mapping[str, Any]) -> bool:
-    if static.get(f'{POLICY_META}.{TYPE}') != Dagger.TYPE or static.get(_TAKEOVER) is not True:
-        return False
-    if static.get(eval_keys.TERMINATED) is not True or eval_keys.FAULT in static:
-        return False
-    if eval_keys.SUCCESS in static and static[eval_keys.SUCCESS] is not True:
-        return False
-    for name, value in static.items():
-        if name == eval_keys.POLICY_END or name.startswith(f'{POLICY_META}.{CONTROL_END}.'):
-            if value != PolicyEnd.COMPLETE:
-                return False
-    match static.get(eval_keys.ENDED_BY):
-        case eval_keys.EndedBy.OPERATOR:
-            return True
-        case eval_keys.EndedBy.POLICY:
-            return static.get(eval_keys.POLICY_END) == PolicyEnd.COMPLETE
-        case None:
-            return static.get(eval_keys.SUCCESS) is True
-        case _:
-            return False
 
 
 class DaggerDataset(Dataset):
@@ -71,9 +48,33 @@ class DaggerDataset(Dataset):
         self._names = self._labels.union(observations)
         self._allowed = frozenset(allowed_licenses)
 
+    _TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.{TAKEOVER}'
+
+    @staticmethod
+    def _is_finished_takeover(static: Mapping[str, Any]) -> bool:
+        if static.get(f'{POLICY_META}.{TYPE}') != Dagger.TYPE or static.get(DaggerDataset._TAKEOVER) is not True:
+            return False
+        if static.get(eval_keys.TERMINATED) is not True or eval_keys.FAULT in static:
+            return False
+        if eval_keys.SUCCESS in static and static[eval_keys.SUCCESS] is not True:
+            return False
+        for name, value in static.items():
+            if name == eval_keys.POLICY_END or name.startswith(f'{POLICY_META}.{CONTROL_END}.'):
+                if value != PolicyEnd.COMPLETE:
+                    return False
+        match static.get(eval_keys.ENDED_BY):
+            case eval_keys.EndedBy.OPERATOR:
+                return True
+            case eval_keys.EndedBy.POLICY:
+                return static.get(eval_keys.POLICY_END) == PolicyEnd.COMPLETE
+            case None:
+                return static.get(eval_keys.SUCCESS) is True
+            case _:
+                return False
+
     def _runs(self, record: Episode) -> Iterator[tuple[range, str]]:
         static = record.static
-        if not _is_finished_takeover(static):
+        if not self._is_finished_takeover(static):
             return
         sources = step_sources(record)
         if MANAGER not in sources:
