@@ -21,8 +21,8 @@ A private Franka or YAM plan can request human corrections. The platform must en
 
 ### Teleoperation
 - On a [headset takeover](../positronic/teleop/README.md), press A to take control. Press A again to return control to the model. Loss of tracking on a required controller ends the attempt. ([#1753](https://github.com/Positronic-Robotics/positronic/pull/1753))
-- At a change of control, `SwitchHold` checks the new targets against the limits for each arm. It withholds commands until the targets pass the checks. The trigger must match the last grip command before it controls the grip. ([#1614](https://github.com/Positronic-Robotics/positronic/pull/1614), [#1637](https://github.com/Positronic-Robotics/positronic/pull/1637), [#1751](https://github.com/Positronic-Robotics/positronic/pull/1751))
-- With `positronic teleop --contact_force=<newtons>`, the Quest controller vibrates when its arm detects contact. ([#1521](https://github.com/Positronic-Robotics/positronic/pull/1521))
+- At a change of control, `SwitchHold` checks the new targets against the limits for each arm. It withholds commands until the targets pass the checks. The grip follows the trigger when the trigger comes within the configured tolerance or passes the held grip value. ([#1614](https://github.com/Positronic-Robotics/positronic/pull/1614), [#1637](https://github.com/Positronic-Robotics/positronic/pull/1637), [#1751](https://github.com/Positronic-Robotics/positronic/pull/1751))
+- The Quest controller can vibrate when its arm detects contact. On Franka, `positronic teleop --contact_force=<newtons>` uses the force estimate. On YAM, use only `--contact_lag=<metres>`. ([#1521](https://github.com/Positronic-Robotics/positronic/pull/1521))
 
 ### Datasets
 - [`DaggerDataset`](../positronic/dagger/README.md) selects operator corrections in a recording. Verify the outcome and recording ID before export. The reader checks the licenses of the sources that drove the robot against the licenses you accept. ([#1754](https://github.com/Positronic-Robotics/positronic/pull/1754), [#1767](https://github.com/Positronic-Robotics/positronic/pull/1767))
