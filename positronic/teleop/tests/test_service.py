@@ -55,6 +55,7 @@ from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
+from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
@@ -69,8 +70,14 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
-from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
-from positronic.policy.dagger import Dagger
+from positronic.policy.control import (
+    CONTROL_GRIP,
+    CONTROL_LAST_HELP_ANSWER,
+    CONTROL_SOURCE,
+    CONTROL_WAITING_HELP,
+    NO_SOURCE,
+)
+from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
@@ -498,6 +505,51 @@ def test_a_teleoperator_readies_takes_control_and_completes_a_trial(service, soc
         _, end = _drive(run, 2.0)
         assert end is PolicyEnd.COMPLETE
         run.close()
+        _until_cleared(service)
+
+
+class _Grasp(Policy):
+    grip = 0.8
+
+    def run(self, runtime):
+        yield
+        while True:
+            yield Step({keys.TARGET_GRIP: self.grip}, runtime.time_ns + 10_000_000)
+
+
+def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
+    model = _Grasp()
+    policy = Dagger(model, _policy(socket_path, takeover=True))
+    limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    with service, _Headset(service) as headset:
+        with _press_in_ready_wait(service, headset, b=1.0):
+            run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        metadata = runtime.metadata_snapshot()[f'{MANAGER}.{policy_keys.SERVER}']
+        assert metadata[policy_keys.LICENSE] == 'operator-terms'
+        assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
+        first = _drive_until(run, lambda _: OBS[keys.TASK] in service.view_text().lines)
+        assert first.outputs[CONTROL_SOURCE] == BASE and first.commands == {keys.TARGET_GRIP: model.grip}
+        assert Badge('Model selected. Press A to take over.', service.CONTROL_OFF_COLOUR) in service.view_text().lines
+        headset.press(a=1.0)
+        taken = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
+        np.testing.assert_allclose(_target(taken).translation, ROBOT_POSE.translation, atol=1e-6)
+        assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.8)
+        assert Badge('Operator selected. Press A to hand back.', service.CONTROL_ON_COLOUR) in service.view_text().lines
+        headset.pose = _raised(HAND)
+        _drive_until(run, lambda step: bool(np.linalg.norm(_target(step).translation - ROBOT_POSE.translation) > 0.04))
+        model.grip = 0.15
+        headset.press(a=1.0)
+        returned = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
+        assert returned.commands == {keys.TARGET_GRIP: model.grip}
+        headset.press(a=1.0)
+        again = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
+        assert again.commands[keys.TARGET_GRIP] == pytest.approx(model.grip)
+        headset.press(a=1.0)
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
+        headset.pose = None
+        with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+            _drive(run, 5.0)
         _until_cleared(service)
 
 
@@ -1148,6 +1200,19 @@ def test_a_warm_up_parameter_is_refused_at_connect_as_an_unknown_parameter(servi
     assert service.phase is Phase.IDLE
 
 
+@pytest.mark.parametrize('parameter', ['license', 'intervention_license'])
+def test_the_client_cannot_state_the_intervention_license(service, socket_path, parameter):
+    with pytest.raises(RuntimeError, match='Unknown session parameters'):
+        _client(socket_path, f'takeover=true&{parameter}="terms"').new_session()
+    assert service.phase is Phase.IDLE
+
+
+@pytest.mark.parametrize('params', [{'operator_position': None}, {'arms': 'BIMANUAL'}, {'takeover': 'false'}])
+def test_takeover_requires_a_boolean_one_arm_and_a_clutch(params):
+    with pytest.raises(ValueError, match='takeover'):
+        session_query(**{'takeover': True, **params})
+
+
 def test_a_session_with_a_jpeg_quality_out_of_range_is_refused_at_connect(service, socket_path):
     with pytest.raises(RuntimeError, match='jpeg_quality must be an integer between 0 and 100'):
         _client(socket_path, 'jpeg_quality=101').new_session()
@@ -1746,6 +1811,91 @@ def _readied_connection(service: TeleopService, socket_path: Path, connect, quer
     _take(service, _buttons())
     connection.wait_open()
     return connection
+
+
+def test_each_takeover_waits_for_ready_and_only_takeovers_get_the_installed_license(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='terms') as service:
+        ordinary = _readied_connection(service, socket_path, connect)
+        assert policy_keys.LICENSE not in ordinary.session.metadata
+        ordinary.frame(FRAME_REQUEST)
+        ordinary.close()
+        for _ in range(2):
+            connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+            assert connection.session.metadata[policy_keys.LICENSE] == 'terms'
+            assert connection.frame(FRAME_REQUEST) == {}
+            connection.close()
+            _until_cleared(service)
+
+
+def test_takeover_waits_for_ready_with_a_tracked_right_controller(service, socket_path, connect):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    assert 'B: Ready. The model starts.' in service.view_text().lines
+    _take(service, _buttons())
+    service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: _buttons(b=1)})
+    _take(service, _buttons(presses={Button.B: 1}))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    _take(service, _buttons(b=1, presses={Button.B: 2}))
+    connection.wait_open()
+    assert connection.frame(FRAME_REQUEST) == {}
+
+
+@pytest.mark.parametrize('intervening', [False, True])
+@pytest.mark.parametrize('loss', ['pose', 'buttons', 'left_only', 'silence', 'gap', 'invalid', 'bad_pose'])
+def test_takeover_latches_a_loss_even_between_frames_and_never_hands_back(
+    service, socket_path, connect, intervening, loss
+):
+    query = session_query(takeover=True, hand_cutoff_hz=5.0)
+    connection = _readied_connection(service, socket_path, connect, query)
+    assert policy_keys.LICENSE not in connection.session.metadata
+    if intervening:
+        _press_a(service, connection)
+    assert service.state().control == intervening
+    match loss:
+        case 'pose':
+            service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: _buttons(a=1)})
+        case 'buttons':
+            service.take_sample({webxr.RIGHT: HAND}, {})
+        case 'left_only':
+            service.take_sample({webxr.LEFT: LEFT_HAND}, {webxr.LEFT: _buttons()})
+        case 'silence' | 'gap':
+            _go_silent(service)
+        case 'invalid':
+            _take(service, _buttons(trigger=float('nan')))
+        case 'bad_pose':
+            invalid = geom.Transform3D(np.array([0.0, 0.0, np.nan]), HAND.rotation)
+            service.take_sample({webxr.RIGHT: invalid}, {webxr.RIGHT: _buttons()})
+    if loss != 'silence':
+        _take(service, _buttons(a=1))
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+    assert service.phase is Phase.ENDED and not service.state().control
+    _take(service, _buttons())
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+
+
+def test_takeover_uses_the_current_measured_grip_when_the_run_sends_no_grip_command(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    assert connection.frame(FRAME_REQUEST) == {}
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert connection.frame({**FRAME_REQUEST, CONTROL_GRIP: 0.6})[ACTION][-1] == pytest.approx(0.6)
+    _take(service, _buttons(presses={Button.A: 2}))
+    assert connection.frame(FRAME_REQUEST) == {}
+    _take(service, _buttons(presses={Button.A: 3}))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize(
+    ('buttons', 'end'), [(_buttons(stick=1), PolicyEnd.GIVE_UP), (_buttons(b=1), PolicyEnd.COMPLETE)]
+)
+def test_takeover_keeps_the_operators_deliberate_trial_end(service, socket_path, connect, buttons, end):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, buttons)
+    time.sleep(HOLD_SEC + 0.05)
+    _take(service, buttons)
+    assert connection.frame(FRAME_REQUEST) == {END: end.value}
 
 
 def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect):

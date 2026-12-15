@@ -16,11 +16,11 @@ from typing import Any
 from urllib.parse import urlencode
 
 from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range
-from positronic_model_server.spec import NAME, VERSION
+from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import geom, keys
 from positronic.policy.codecs import Codec
-from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.control import CONTROL_GRIP, CONTROL_WAITING_HELP
 from positronic.policy.keys import ANSWER
 from positronic.utils import check_finite_positive, check_positive_int
 
@@ -40,19 +40,25 @@ STATUS = 'status'
 
 
 class HelpFields(Codec):
-    """Put the help request that waits in the frame request, and the answer press of a frame element in the commands.
-    A run with no selector sends no request, and a frame element with no press gives no answer."""
+    """The optional help request and answer press, and the last grip command for a takeover."""
 
     WIRE_NAME = 'teleop_help_fields'
 
+    def __init__(self, takeover: bool = False):
+        self._takeover = takeover
+
     def encode(self, data: dict) -> dict:
-        return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
+        fields = (CONTROL_WAITING_HELP, CONTROL_GRIP) if self._takeover else (CONTROL_WAITING_HELP,)
+        return {field: data[field] for field in fields if field in data}
 
     def _decode_single(self, data: dict) -> dict:
         return {ANSWER: data[ANSWER]} if ANSWER in data else {}
 
     def to_spec(self) -> dict[str, Any]:
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
+        spec: dict[str, Any] = {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
+        if self._takeover:
+            spec[ARGS] = {'takeover': True}
+        return spec
 
 
 class Arms(Enum):
@@ -102,6 +108,7 @@ class SessionParams:
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
+    With ``takeover``, the clutch switches one arm between a model and the operator. Tracking loss stops the trial.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -112,6 +119,7 @@ class SessionParams:
     video_bitrate: int | None = None
     video_fps: int = 30
     hand_cutoff_hz: float | None = None
+    takeover: bool = False
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -121,13 +129,20 @@ class SessionParams:
             )
         if not isinstance(self.arms, Arms):
             raise ValueError(f'arms must be one of {", ".join(Arms.__members__)}, got {self.arms!r}')
+        if not isinstance(self.takeover, bool):
+            raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
+        if self.takeover and (self.arms is not Arms.ONE or self.operator_position is None):
+            raise ValueError('takeover requires one arm and a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
         if self.video_bitrate is not None:
             check_positive_int(self.video_bitrate, 'video_bitrate')
         check_positive_int(self.video_fps, 'video_fps')
         if self.hand_cutoff_hz is not None:
             check_finite_positive(self.hand_cutoff_hz, 'hand_cutoff_hz')
-        if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):
+        reserved = {TASK, *self.arms.arm_fields()}
+        if self.takeover:
+            reserved.add(CONTROL_GRIP)
+        if fields := reserved & set(self.cameras):
             raise ValueError(f'a camera name must not be a field of a frame request, got {sorted(fields)}')
         if self.headset_camera is not None and self.headset_camera not in self.cameras:
             raise ValueError(
