@@ -3,6 +3,7 @@
 import json
 import threading
 from concurrent.futures import Future
+from contextlib import closing
 from datetime import date
 from sys import maxsize
 from typing import Any, cast
@@ -58,7 +59,7 @@ from positronic.policy.codecs.observation import (
     StateObservationCodec,
 )
 from positronic.policy.compatibility import CHUNKED_SCHEDULE, ObservationCodecV1, RTCScheduleV1
-from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus
 from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC
 from positronic.policy.processors import (
     ChunkedSchedule,
@@ -999,6 +1000,27 @@ def test_ordinary_polling_stays_compatible_with_version_one():
     assert spec.from_spec(old).to_spec() == old
     with pytest.raises(TypeError):
         spec.from_spec({**old, 'args': {'fps': 10, 'synchronous': True}})
+
+
+@pytest.mark.parametrize('charge', [InferenceCharge.WALL, InferenceCharge.SERVER])
+def test_charged_simulation_refuses_synchronous_polls_before_the_first_call(charge):
+    infer = Mock(return_value=[{}])
+    with (
+        closing(Executor(lambda: 0, simulated=True, charge=charge)) as runtime,
+        closing(ExecutionRuntime(runtime)) as source,
+        closing(ExecutionRuntime(source)) as remote,
+    ):
+        for execution in (runtime, remote):
+            with pytest.raises(ValueError, match='InferenceCharge.NONE'):
+                execution.start(HoldLatestCommands(fps=10, synchronous=True), infer)
+        infer.assert_not_called()
+
+
+def test_real_time_allows_synchronous_polls_with_the_default_charge():
+    with closing(Executor(lambda: 0, simulated=False, charge=InferenceCharge.WALL)) as runtime:
+        with closing(runtime.start(HoldLatestCommands(fps=10, synchronous=True), lambda obs: [{MOTOR: 1}])) as run:
+            step = run.send({})
+            assert step is not None and step.commands == {MOTOR: 1}
 
 
 def test_a_required_first_reply_precedes_any_step(execution):
