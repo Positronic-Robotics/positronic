@@ -998,12 +998,12 @@ def test_ordinary_polling_stays_compatible_with_version_one():
     assert HoldLatestCommands(fps=10).to_spec() == old
     assert spec.from_spec(old).to_spec() == old
     with pytest.raises(TypeError):
-        spec.from_spec({**old, 'args': {'fps': 10, 'wait_for_first': True}})
+        spec.from_spec({**old, 'args': {'fps': 10, 'synchronous': True}})
 
 
 def test_a_required_first_reply_precedes_any_step(execution):
     runtime, _ = execution
-    poll = HoldLatestCommands(fps=10, wait_for_first=True)
+    poll = HoldLatestCommands(fps=10, synchronous=True)
     infer = Mock(side_effect=ConnectionError('lost'))
     run = runtime.start(poll, infer)
     with pytest.raises(ConnectionError, match='lost'):
@@ -1011,6 +1011,23 @@ def test_a_required_first_reply_precedes_any_step(execution):
     infer.assert_called_once_with({})
     run = runtime.start(poll, lambda obs: [{MOTOR: 1}])
     assert run.send({}).commands == {MOTOR: 1}
+    run.close()
+
+
+def test_synchronous_polls_apply_each_switch_to_the_current_observation(execution):
+    runtime, clock = execution
+    poll = HoldLatestCommands(fps=10, synchronous=True)
+    # A release lets another source change the target before the next press.
+    infer = Mock(side_effect=lambda obs: [{MOTOR: obs[POSITION]} if obs else {}])
+    run = runtime.start(spec.from_spec(poll.to_spec()), infer)
+    assert run.send({POSITION: 0.8}).commands == {MOTOR: 0.8}
+    clock.advance_to_ns(100_000_000)
+    assert run.send({}).commands == {}
+    clock.advance_to_ns(150_000_000)
+    assert run.send({POSITION: 0.8}).commands == {}
+    clock.advance_to_ns(200_000_000)
+    assert run.send({POSITION: 0.15}).commands == {MOTOR: 0.15}
+    assert infer.call_count == 3
     run.close()
 
 
@@ -2607,7 +2624,7 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
-        'hold_latest_commands': HoldLatestCommands(fps=10, wait_for_first=True),
+        'hold_latest_commands': HoldLatestCommands(fps=10, synchronous=True),
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),
