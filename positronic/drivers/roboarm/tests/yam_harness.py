@@ -28,6 +28,7 @@ from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, State, command
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S
 from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
@@ -450,7 +451,7 @@ def run_case(case: Case, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) ->
         run = _Run(case, world, robot_kwargs)
         run.ready()
         if bounds is not None:
-            run.run_for(yam.Robot.BOUNDS_AT_REST_S)
+            run.run_for(BOUNDS_AT_REST_S)
             run.set_bounds(bounds).result()
         start = run.clock.now()
         if case.faults.stop_at_s is not None:
