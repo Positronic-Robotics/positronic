@@ -19,9 +19,10 @@ from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, NO_SOURCE, step_sources
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.keys import LICENSE, POLICY_META, SERVER, TYPE
+from positronic.teleop.protocol import TAKEOVER
 
 RECORD_UID = 'record_uid'
-_TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.takeover'
+_TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.{TAKEOVER}'
 
 
 def _is_finished_takeover(static: Mapping[str, Any]) -> bool:

@@ -3,6 +3,7 @@ import weakref
 import numpy as np
 import pos3
 import pytest
+from positronic_model_server.keys import EFFECTIVE_PARAMS
 
 from positronic import keys
 from positronic.dagger import RECORD_UID, DaggerDataset
@@ -16,15 +17,16 @@ from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, CONTROL_SOURCE, MIX, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
+from positronic.teleop import protocol
 
 SOURCE = f'{OUTPUT_PREFIX}{CONTROL_SOURCE}'
 MODEL = f'{POLICY_META}.{BASE}.{SERVER}.{LICENSE}'
 OPERATOR = f'{POLICY_META}.{MANAGER}.{SERVER}.{LICENSE}'
-TAKEOVER = 'inference.policy.manager.server.effective_params.takeover'
+TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.{protocol.TAKEOVER}'
 TERMS = {'model-terms', 'operator-terms'}
 FINISHED = {
     f'{POLICY_META}.{TYPE}': Dagger.TYPE,
-    TAKEOVER: True,
+    TAKEOVER: protocol.SessionParams(takeover=True).to_json()[protocol.TAKEOVER],
     MODEL: 'model-terms',
     OPERATOR: 'operator-terms',
     eval_keys.TERMINATED: True,

@@ -37,6 +37,8 @@ GRIP = 'grip'
 EE_WRENCH = 'ee_wrench'
 # The `RobotStatus` value of each arm, named by `keys.arm_channel`.
 STATUS = 'status'
+# SessionParams.to_json records this field under the server's effective parameters.
+TAKEOVER = 'takeover'
 
 
 class HelpFields(Codec):
