@@ -311,19 +311,24 @@ endpoints:
     policy_spec: pi05
 ```
 
-A `remote` endpoint may state `teleop: true`: the server at its address is a teleop server, and a
-person drives the arm through it in place of a policy. The platform waits for the operator to be
-ready before each episode. The platform decides which organizations may run a teleop endpoint, and
-refuses a plan that it does not allow. With no value, the endpoint serves a policy, and a dump of
-the plan leaves the field out. Only an entry that names its `address` states it: a label on a task
-takes the value of the plan endpoint it names. A `served` or an `image` endpoint states no `teleop`.
+A `remote` endpoint may state `teleop`: the server at its address is a teleop server, and a person
+drives the arm through it in place of a policy. The value tells who wears the headset:
+
+- `rig_operator`: the operator at the rig drives, with the rig's headset.
+- `remote`: a person away from the rig drives, with a headset of their own.
+
+The platform waits for the operator to be ready before each episode. The platform decides which
+organizations may run a teleop endpoint, and refuses a plan that it does not allow. With no value,
+the endpoint serves a policy, and a dump of the plan leaves the field out. Only an entry that names
+its `address` states it: a label on a task takes the value of the plan endpoint it names. A `served`
+or an `image` endpoint states no `teleop`.
 
 ```yaml
 endpoints:
   - name: operator
     wire: websocket
     address: {host: teleop.example, port: 5005, path: /api/v1/session}
-    teleop: true
+    teleop: remote
 ```
 
 Each address field holds one grammar. The wire writes each value into what it dials with no change,
@@ -446,6 +451,21 @@ leaderboard. A plan that states its own tasks takes no sample. On the command li
 ```yaml
 eval: molmo.franka_pick_mini_full
 sample: {percent: 10, seed: 7}           # or {count: 50, seed: 7}
+```
+
+A `private_eval` plan that names an eval may state `resumes`: the id of a failed run of the same eval
+and org. The run takes only the trials that the failed run did not score, in the eval's own order. The
+platform refuses a run that did not fail, a run that scored no episode, a run that failed on a fault of
+the platform, and a run of a sample. A run that failed on a fault of the platform costs no credits, so
+run the whole eval again. A resume may resume a resumed run: it takes the trials that no run of the
+chain scored. A `nebius_competition` plan, a plan that states its tasks and a plan with a `sample`
+refuse `resumes`. `submissions.get` of the run shows `resumes`, and its eval shows `combined_scores`:
+the score over the resumed runs and this run, as one run of the whole eval.
+
+```yaml
+request_type: {type: private_eval, org: acme}
+eval: molmo.franka_pick_mini_full
+resumes: 4f2a9c01d3e5b678                 # the id of the failed run
 ```
 
 An `image` endpoint whose registry serves no anonymous caller states `image_credential`. A plan
