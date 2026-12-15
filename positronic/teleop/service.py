@@ -1026,6 +1026,18 @@ class TeleopService:
             return None
         return self._sample
 
+    def _limit_cued(self, request: Mapping[str, Any], capped: frozenset[str | None]) -> frozenset[str | None]:
+        """The arms under control that are in ``capped``, or that have a joint within the limit cue of its limit in
+        ``request``; no arm in a session with no limit cue. Hold the lock."""
+        if self._limit_cue is None:
+            return frozenset()
+        cue = self._limit_cue
+        return frozenset(
+            arm
+            for arm, tracker in self._trackers.items()
+            if tracker.on and (arm in capped or np.asarray(request[keys.arm_channel(LIMIT_MARGIN, arm)]).item() < cue)
+        )
+
     def next_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Take the state of the arms in ``request``, and answer with the element of the next frame: the target of the
         teleoperator, with the end of the trial once the teleoperator ends it."""
@@ -1118,18 +1130,6 @@ class TeleopService:
         """The count of the contacts since the service started, by the controller that drives the arm."""
         with self._locked():
             return dict(self._buzzes)
-
-    def _limit_cued(self, request: Mapping[str, Any], capped: frozenset[str | None]) -> frozenset[str | None]:
-        """The arms under control that are in ``capped``, or that have a joint within the limit cue of its limit in
-        ``request``; no arm in a session with no limit cue. Hold the lock."""
-        if self._limit_cue is None:
-            return frozenset()
-        cue = self._limit_cue
-        return frozenset(
-            arm
-            for arm, tracker in self._trackers.items()
-            if tracker.on and (arm in capped or np.asarray(request[keys.arm_channel(LIMIT_MARGIN, arm)]).item() < cue)
-        )
 
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
         """End the trial with ``end``, and return the element that ends it. Hold the lock."""
