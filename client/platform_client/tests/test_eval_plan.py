@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 import pytest
-from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
+from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, TeleopOperator, Wire
 from platform_client.eval_plan import (
     _ENDPOINT_OVERRIDES,
     _PER_TASK_ONLY,
@@ -40,11 +40,11 @@ from platform_client.eval_plan import (
     plan_with_secrets_read,
     token_from_file,
 )
-from platform_client.ids import OrgSlug
+from platform_client.ids import OrgSlug, SubmissionId
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
-from positronic_evals.slug import slug_of
+from positronic_evals.slug import members_by_slug, slug_of
 from positronic_wire import registry, wire
 from pydantic import TypeAdapter, ValidationError
 
@@ -555,9 +555,12 @@ def test_a_policy_spec_is_not_empty():
 
 
 @pytest.mark.parametrize('model', [Endpoint, EndpointFile])
-def test_a_remote_endpoint_states_that_it_is_a_teleop_server(model: type[Endpoint] | type[EndpointFile]):
-    entry = model.model_validate(remote('operator', teleop=True))
-    assert entry.teleop is True
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator).values()), ids=slug_of)
+def test_a_remote_endpoint_states_who_drives_its_teleop_server(
+    model: type[Endpoint] | type[EndpointFile], operator: TeleopOperator
+):
+    entry = model.model_validate(remote('operator', teleop=slug_of(operator)))
+    assert entry.teleop is operator
     assert model.model_validate(entry.model_dump(mode='json')) == entry
     assert model.model_validate(BASELINE).teleop is None
 
@@ -565,12 +568,12 @@ def test_a_remote_endpoint_states_that_it_is_a_teleop_server(model: type[Endpoin
 @pytest.mark.parametrize('mode', ['python', 'json'])
 def test_a_remote_endpoint_without_teleop_omits_it_from_its_dump(mode: str):
     assert 'teleop' not in Endpoint.model_validate(BASELINE).model_dump(mode=mode)
-    assert Endpoint.model_validate(remote('operator', teleop=True)).model_dump(mode=mode)['teleop'] is True
+    assert Endpoint.model_validate(remote('operator', teleop='remote')).model_dump(mode=mode)['teleop'] == 'remote'
 
 
 def test_a_teleop_endpoint_keeps_its_bearer_token():
-    entry = Endpoint.model_validate(remote('operator', teleop=True, auth_token='s3cret'))
-    assert entry.teleop is True
+    entry = Endpoint.model_validate(remote('operator', teleop='remote', auth_token='s3cret'))
+    assert entry.teleop is TeleopOperator.remote
     assert entry.auth_token is not None
 
 
@@ -578,26 +581,26 @@ def test_a_plan_file_carries_teleop_into_the_plan_a_request_carries():
     plan = EvalPlan[EndpointFile].model_validate({
         'request_type': PRIVATE,
         'tasks': [SPOONS],
-        'endpoints': [remote('operator', teleop=True)],
+        'endpoints': [remote('operator', teleop='rig_operator')],
         'episodes_per_endpoint': 1,
     })
-    assert [entry.teleop for entry in plan_with_secrets_read(plan).endpoints] == [True]
+    assert [entry.teleop for entry in plan_with_secrets_read(plan).endpoints] == [TeleopOperator.rig_operator]
 
 
 @pytest.mark.parametrize('entry', [_SERVED_ENTRY, _IMAGE_ENTRY], ids=['served', 'image'])
 def test_a_served_or_an_image_endpoint_is_no_teleop_server(entry: dict):
     with pytest.raises(ValidationError, match='only a remote endpoint carries'):
-        Endpoint.model_validate({**entry, 'teleop': True})
+        Endpoint.model_validate({**entry, 'teleop': 'rig_operator'})
 
 
 def test_a_label_states_no_teleop_of_its_own():
     with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
-        Endpoint.model_validate({'name': 'operator', 'teleop': True})
+        Endpoint.model_validate({'name': 'operator', 'teleop': 'remote'})
 
 
-@pytest.mark.parametrize('option', ['true', 1])
-def test_teleop_takes_only_a_boolean(option):
-    with pytest.raises(ValidationError, match='teleop'):
+@pytest.mark.parametrize('option', [True, 'true', 1, 'INVALID', 'operator'])
+def test_teleop_takes_only_the_name_of_who_drives(option):
+    with pytest.raises(ValidationError, match="'rig_operator' or 'remote'"):
         Endpoint.model_validate(remote('operator', teleop=option))
 
 
@@ -1504,3 +1507,45 @@ def test_a_dagger_request_takes_only_a_boolean(option):
             'episodes_per_endpoint': 1,
             'dagger': option,
         })
+
+
+def a_resume(**over) -> EvalPlan:
+    fields = {'request_type': PRIVATE, 'eval': 'molmo.x', 'endpoints': [_IMAGE_ENTRY], 'resumes': '2a'}
+    return EvalPlan.model_validate({**fields, **over})
+
+
+def test_a_private_plan_of_a_named_eval_resumes_a_run_by_its_id():
+    plan = a_resume()
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
+    assert plan.model_dump(mode='json')['resumes'] == '2a'
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_plan_that_resumes_no_run_omits_the_field_from_its_dump(mode: str):
+    assert 'resumes' not in plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x')).model_dump(mode=mode)
+
+
+def test_a_resume_states_its_retries_per_episode():
+    plan = a_resume(endpoints=[{**_IMAGE_ENTRY, 'retries_per_episode': 2}])
+    assert plan.resumes is not None and plan.endpoints[0].retries_per_episode == 2
+
+
+def test_a_competition_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='a nebius_competition plan resumes the run 2a'):
+        a_resume(request_type={'type': 'nebius_competition'})
+
+
+def test_a_plan_that_states_its_tasks_resumes_no_run():
+    with pytest.raises(ValidationError, match='states its tasks and resumes the run 2a'):
+        a_plan(resumes='2a')
+
+
+def test_a_sampled_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='states a sample and resumes the run 2a'):
+        a_resume(sample={'count': 5})
+
+
+def test_a_resume_names_the_run_by_its_hex_id():
+    with pytest.raises(ValidationError, match='resumes'):
+        a_resume(resumes='not-hex')

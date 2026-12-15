@@ -1372,22 +1372,39 @@ def _contact_logs(caplog) -> list[str]:
     return [record.getMessage() for record in caplog.records if 'contact' in record.getMessage()]
 
 
-def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime, caplog):
+# A frame request of the arm with no contact, and the time between two frames of a session that a test drives
+CONTACT_REQUEST = {**FRAME_REQUEST, protocol.STATUS: RobotStatus.AVAILABLE}
+FRAME_SEC = 0.01
+
+
+def _contact_frames(connection, clock: _FakeTime, requests: Iterator[dict], seconds: float) -> None:
+    """Send each next one of ``requests`` as one frame each ``FRAME_SEC`` of ``clock``, for ``seconds``."""
+    for _ in range(round(seconds / FRAME_SEC)):
+        connection.frame(next(requests))
+        clock.now += FRAME_SEC
+
+
+def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(
+    contact_service, socket_path, connect, monkeypatch, caplog
+):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    closed = {**CONTACT_OBS, keys.GRIP: 0.8}
-    free = _estimates({**closed, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
-    pushed = _estimates({**closed, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
-    with _Headset(contact_service) as headset:
-        run = _readied_run(contact_service, headset, runtime, socket_path)
-        _drive(run, 0.2, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
-        headset.press(a=1.0)
-        first = _drive_until(run, _is_move, obs=free)
-        assert first.commands[keys.TARGET_GRIP] == pytest.approx(closed[keys.GRIP])
-        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
-        _drive(run, 0.2, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
-        run.close()
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
+    closed = {**CONTACT_REQUEST, protocol.GRIP: [0.8]}
+    free = _estimates({**closed, protocol.EE_WRENCH: FREE_WRENCH}, protocol.EE_WRENCH)
+    pushed = _estimates({**closed, protocol.EE_WRENCH: PUSHED_WRENCH}, protocol.EE_WRENCH)
+    connection = _readied_connection(contact_service, socket_path, connect)
+    _contact_frames(connection, clock, pushed, 0.2)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+    _take(contact_service, _buttons(a=1.0))
+    _take(contact_service, _buttons())
+    assert connection.frame(next(free))[ACTION][-1] == pytest.approx(0.8)
+    clock.now += FRAME_SEC
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+    _contact_frames(connection, clock, pushed, 0.2)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
     assert _contact_logs(caplog) == ['Control contact (force): the force changed by 15.0 N and held for 0.1 s']
 
 
@@ -1421,18 +1438,6 @@ def test_a_target_that_stays_below_the_arm_under_control_buzzes_its_controller_o
         assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
         run.close()
     assert _contact_logs(caplog) == ['Control contact (lag): the target stayed 30 mm below the arm for 0.3 s']
-
-
-# A frame request of the arm with no contact, and the time between two frames of a session that a test drives
-CONTACT_REQUEST = {**FRAME_REQUEST, protocol.STATUS: RobotStatus.AVAILABLE}
-FRAME_SEC = 0.01
-
-
-def _contact_frames(connection, clock: _FakeTime, requests: Iterator[dict], seconds: float) -> None:
-    """Send each next one of ``requests`` as one frame each ``FRAME_SEC`` of ``clock``, for ``seconds``."""
-    for _ in range(round(seconds / FRAME_SEC)):
-        connection.frame(next(requests))
-        clock.now += FRAME_SEC
 
 
 def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(
