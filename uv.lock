@@ -5628,6 +5628,7 @@ dependencies = [
     { name = "grpcio" },
     { name = "httpx" },
     { name = "jinja2" },
+    { name = "mink" },
     { name = "msgpack" },
     { name = "msgpack-numpy" },
     { name = "mujoco" },
@@ -5789,6 +5790,7 @@ requires-dist = [
     { name = "lerobot", marker = "extra == 'lerobot-0-3-3'", specifier = "==0.3.3" },
     { name = "lerobot", extras = ["smolvla"], marker = "extra == 'lerobot'", specifier = "==0.4.3" },
     { name = "linuxpy", marker = "extra == 'hardware'" },
+    { name = "mink", specifier = ">=1.1.0" },
     { name = "msgpack" },
     { name = "msgpack-numpy", specifier = "==0.4.8" },
     { name = "mujoco" },
@@ -5809,7 +5811,7 @@ requires-dist = [
     { name = "positronic", extras = ["llm"], marker = "extra == 'llm-openai'" },
     { name = "positronic-eval-vocabulary", editable = "vocabulary" },
     { name = "positronic-evals", editable = "evals" },
-    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.12" },
+    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.13" },
     { name = "positronic-model-server", extras = ["websocket", "grpc"], editable = "model_server" },
     { name = "positronic-platform-client", editable = "client" },
     { name = "positronic-wire", extras = ["websocket", "grpc"], editable = "wire" },
@@ -5905,18 +5907,18 @@ requires-dist = [
 
 [[package]]
 name = "positronic-franka"
-version = "0.12.12"
+version = "0.12.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/96/4d/3089e8b33780dd6f42f5cc6fffcc6c54e0dc2d4a870ad86566949faaeccb/positronic_franka-0.12.12.tar.gz", hash = "sha256:a7596ce3acd861ab210dbd3bb9fc21a5a47f25a3d93423876e9112a518354a90", size = 1924683, upload-time = "2026-12-15T04:06:37.282Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/da/2e681f3ccf5e2b5d4c543476c279ab01cfced556f7a2ec157f8bb7a08498/positronic_franka-0.12.13.tar.gz", hash = "sha256:a6df61a7e74657499c574d78b4d184ee5335c35b562df4a68878a826a57c07fc", size = 1926453, upload-time = "2026-12-15T12:32:35.187Z" }
 
 [[package]]
 name = "positronic-model-server"
-version = "0.3.20"
+version = "0.3.22"
 source = { editable = "model_server" }
 dependencies = [
     { name = "msgpack" },
@@ -5949,7 +5951,7 @@ provides-extras = ["websocket", "grpc"]
 
 [[package]]
 name = "positronic-platform-client"
-version = "0.47.60"
+version = "0.47.62"
 source = { editable = "client" }
 dependencies = [
     { name = "httpx" },
@@ -5971,7 +5973,7 @@ requires-dist = [
 
 [[package]]
 name = "positronic-wire"
-version = "0.12.12"
+version = "0.12.13"
 source = { editable = "wire" }
 
 [package.optional-dependencies]
@@ -5985,7 +5987,7 @@ websocket = [
 [package.metadata]
 requires-dist = [
     { name = "grpcio", marker = "extra == 'grpc'" },
-    { name = "websockets", marker = "extra == 'websocket'", specifier = ">=15.0.1" },
+    { name = "websockets", marker = "extra == 'websocket'", specifier = ">=16.0" },
 ]
 provides-extras = ["websocket", "grpc"]
 

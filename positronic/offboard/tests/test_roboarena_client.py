@@ -284,7 +284,7 @@ def test_readiness_raises_the_text_a_server_answers_in():
     """A backend that reports a failure is not a backend still starting, so a readiness poll does not retry it."""
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
-    with patch('positronic_wire.roboarena.connected_socket'), patch('positronic_wire.roboarena.connect') as connect:
+    with patch('positronic_wire.roboarena.connected_socket_to'), patch('positronic_wire.roboarena.connect') as connect:
         connect.return_value.recv.return_value = 'CUDA out of memory'
         with pytest.raises(roboarena_wire.TextAnswer, match='CUDA out of memory'):
             client.probe()
@@ -293,7 +293,7 @@ def test_readiness_raises_the_text_a_server_answers_in():
 def test_a_peer_that_closes_before_announcing_is_not_ready():
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
-    with patch('positronic_wire.roboarena.connected_socket'), patch('positronic_wire.roboarena.connect') as connect:
+    with patch('positronic_wire.roboarena.connected_socket_to'), patch('positronic_wire.roboarena.connect') as connect:
         connect.return_value.recv.side_effect = ConnectionClosedError(None, None)
         assert client.probe() is wire.Refusal.COLD
 

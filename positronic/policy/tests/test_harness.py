@@ -47,6 +47,7 @@ from positronic.eval import (
 )
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
+from positronic.offboard.client import Reply
 from positronic.policy import control
 from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
@@ -111,14 +112,12 @@ class RemoteStubPolicy(StubPolicy):
     """Exercise round-trip telemetry without a network or model dependency."""
 
     def run(self, runtime):
-        session = Mock(
-            infer=Mock(return_value=[{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]),
-            served_timing={},
-            wire_timing={},
-            sent_alone=True,
-        )
+        answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
+        reply = Mock(return_value=Reply(answer, b''))
+        session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
         return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(
-            runtime, lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False))
+            runtime,
+            lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False).reply.result),
         )
 
 
@@ -2860,6 +2859,23 @@ def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an
     assert list(plan.timestamps(HARNESS_WORLD)) == list(plan.timestamps(EMITTED_WORLD))
     assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_VERSION}'] == 1
     assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_DROPPED}'] == {}
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
+
+
+def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episode_harness, tmp_path):
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            runtime.record('vector', np.array([1.5, -2.0], dtype='>f8'))
+            yield Step({MOTOR: 1}, runtime.time_ns + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    np.testing.assert_array_equal(episode[f'{policy_keys.LOG_PREFIX}vector'][0][0], [1.5, -2.0])
     assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
 
 
