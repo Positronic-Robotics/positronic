@@ -318,7 +318,9 @@ def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_siz
     assert device.format == ('capture', 2 * WIDTH, HEIGHT, 'YUYV')
 
 
-def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_defaults(monkeypatch, extension_unit):
+def test_each_open_sets_the_image_settings_of_the_sdk_with_the_sharpening_of_the_camera_off(
+    monkeypatch, extension_unit
+):
     camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
     _first_image(camera)
 
@@ -328,7 +330,7 @@ def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_default
         'contrast': 4,
         'saturation': 4,
         'hue': 0,
-        'sharpness': 4,
+        'sharpness': 0,
         'gamma': 8,
         'white_balance_automatic': 1,
     }
@@ -466,6 +468,56 @@ def test_a_set_border_colour_is_the_colour_of_a_pixel_that_no_sensor_pixel_reach
     image = _first_image(camera)
 
     assert np.abs(image[0, 0].astype(int) - np.array(border)).max() <= 2
+
+
+def test_the_default_colour_conversion_is_bt601_in_full_range_as_the_zed_sdk_converts(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 100, 160, 90))
+
+    image = _first_image(camera)
+
+    # R = Y + 1.402 (V - 128), G = Y - 0.344 (U - 128) - 0.714 (V - 128), B = Y + 1.772 (U - 128)
+    assert image[HEIGHT // 2, WIDTH // 2].tolist() == [47, 116, 157]
+
+
+def _grey_step(dark: int, bright: int) -> np.ndarray:
+    """A side-by-side frame whose left image is ``dark`` left of its middle column and ``bright`` from it on."""
+    frame = _yuyv(HEIGHT, 2 * WIDTH, dark, 128, 128)
+    frame[:, WIDTH // 2 : WIDTH, 0] = bright
+    return frame
+
+
+def _middle_row_at_the_step(image: np.ndarray) -> tuple[np.ndarray, int, int]:
+    """The middle row of ``image`` near the step, and its levels far left and far right of the step."""
+    row = image[HEIGHT // 2].astype(int)
+    assert (row == row[:, :1]).all(), 'a grey step stays grey'
+    levels = row[:, 0]
+    return levels[WIDTH // 2 - 100 : WIDTH // 2 + 100], levels[WIDTH // 4], levels[3 * WIDTH // 4]
+
+
+def test_a_step_edge_gets_the_overshoot_on_both_sides_that_the_sdk_sharpening_gives(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(100, 140))
+
+    near, dark, bright = _middle_row_at_the_step(_first_image(camera))
+
+    # The SDK's kernel spans 1.5 to 2 times the step, at each sub-pixel position of the step
+    assert near.max() - near.min() >= 1.4 * (bright - dark)
+    assert near.min() < dark and near.max() > bright
+
+
+def test_a_camera_with_sharpening_0_keeps_a_step_edge_without_overshoot(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(100, 140), sharpening=0.0)
+
+    near, dark, bright = _middle_row_at_the_step(_first_image(camera))
+
+    assert near.min() == dark and near.max() == bright
+
+
+def test_the_sharpening_clips_a_strong_edge_to_0_and_255(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(30, 225))
+
+    near, _, _ = _middle_row_at_the_step(_first_image(camera))
+
+    assert near.min() == 0 and near.max() == 255
 
 
 def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):

@@ -278,6 +278,7 @@ def serve(
     contact_lag_hold_sec: float = 0.3,
     contact_approach_sec: float = 0.1,
     contact_bridge_frames: int = 2,
+    grip_catch: float = 0.05,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -292,6 +293,8 @@ def serve(
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
+    When control of an arm comes on, its grip command stays at the held grip until the trigger is within ``grip_catch``
+    of it or passes it.
     ``contact_force`` in newtons and ``contact_lag`` in metres buzz the controller of an arm under control at the start
     of a contact (`ContactSense`). Each one turns on its rule, and None turns it off. By the force rule, a contact
     starts on a change of the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds,
@@ -346,6 +349,7 @@ def serve(
         contact_lag_hold_sec=contact_lag_hold_sec,
         contact_approach_sec=contact_approach_sec,
         contact_bridge_frames=contact_bridge_frames,
+        grip_catch=grip_catch,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
