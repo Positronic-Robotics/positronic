@@ -261,18 +261,19 @@ def rectification_maps(calibration: StereoCalibration, rectification: Rectificat
 
 @dataclass(frozen=True)
 class YuvToRgb:
-    """RGB = ``matrix`` x (Y - ``y_offset``, U - 128, V - 128), rounded and clipped to 0..255.
+    """RGB = ``matrix`` x (Y - ``y_offset``, U - 128, V - 128), rounded and clipped to 0..255. Y below ``y_offset``
+    is not clipped.
 
-    The default is BT.601 in limited range, with no clip of Y below ``y_offset``. The SDK gives the YUV pixel of
-    zeros the colour (0, 135, 0) in RGB, as this does. OpenCV's `cvtColor` clips Y first and gives (0, 154, 0).
+    The default is BT.601 in full range, as the ZED SDK converts the image of a ZED. It gives the YUV pixel of zeros
+    the colour (0, 135, 0) in RGB, as the SDK does.
     """
 
     matrix: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]] = (
-        (1.164, 0.0, 1.596),
-        (1.164, -0.391, -0.813),
-        (1.164, 2.018, 0.0),
+        (1.0, 0.0, 1.402),
+        (1.0, -0.344, -0.714),
+        (1.0, 1.772, 0.0),
     )
-    y_offset: float = 16.0
+    y_offset: float = 0.0
 
     def affine(self) -> np.ndarray:
         """The 3x4 matrix of `cv2.transform` from a YUV pixel to an RGB pixel."""
@@ -288,8 +289,9 @@ class YuvToRgb:
         return y, u, v
 
 
-BT601_LIMITED = YuvToRgb()
-BT601_FULL = YuvToRgb(matrix=((1.0, 0.0, 1.402), (1.0, -0.344, -0.714), (1.0, 1.772, 0.0)), y_offset=0.0)
+BT601_FULL = YuvToRgb()
+# OpenCV's `cvtColor` of YUYV, except that OpenCV clips Y below 16 first and gives the YUV pixel of zeros (0, 154, 0)
+BT601_LIMITED = YuvToRgb(matrix=((1.164, 0.0, 1.596), (1.164, -0.391, -0.813), (1.164, 2.018, 0.0)), y_offset=16.0)
 
 # The colour of an output pixel that no sensor pixel reaches
 BORDER_RGB = (0, 0, 0)
