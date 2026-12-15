@@ -5916,7 +5916,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/82/da/2e681f3ccf5e2b5d4
 
 [[package]]
 name = "positronic-model-server"
-version = "0.3.22"
+version = "0.3.23"
 source = { editable = "model_server" }
 dependencies = [
     { name = "msgpack" },
@@ -5949,7 +5949,7 @@ provides-extras = ["websocket", "grpc"]
 
 [[package]]
 name = "positronic-platform-client"
-version = "0.47.60"
+version = "0.47.62"
 source = { editable = "client" }
 dependencies = [
     { name = "httpx" },
@@ -5971,7 +5971,7 @@ requires-dist = [
 
 [[package]]
 name = "positronic-wire"
-version = "0.12.12"
+version = "0.12.13"
 source = { editable = "wire" }
 
 [package.optional-dependencies]
@@ -5985,7 +5985,7 @@ websocket = [
 [package.metadata]
 requires-dist = [
     { name = "grpcio", marker = "extra == 'grpc'" },
-    { name = "websockets", marker = "extra == 'websocket'", specifier = ">=15.0.1" },
+    { name = "websockets", marker = "extra == 'websocket'", specifier = ">=16.0" },
 ]
 provides-extras = ["websocket", "grpc"]
 

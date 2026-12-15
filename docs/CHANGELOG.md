@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Inference
+- `keepalive` and `probe` of the `websocket` and `websocket_tls` wires, and the `roboarena` probe, go through a proxy that the environment names, as `dial` does. The proxy resolves the server's name, so a client that only its proxy connects to a server reaches it on every call. Before, both calls looked the name up locally, and a name that only the proxy resolves read as `FINAL`. A tunnel that the proxy refuses reads as `SILENT`. `positronic-wire` goes to 0.12.13 and needs `websockets>=16.0`, and `positronic-model-server` goes to 0.3.22.
+
 ### Hardware
 - `DROID_WRIST_CAMERA` puts the wrist camera 0.05 m on the -x side of the FR3 link7, where the camera of a DROID wrist mount is. Before, the guard put it on the +x side, as the MolmoSpaces DROID robot model does. So a folded wrist that turns link7 +x toward the forearm brought the model camera within 5 mm of link5, and the guard held each joint move from that pose, the home move too. At that pose the camera is now 90 mm from link5. At the nominal pose it is 25 mm from the nearest arm link.
 - Each episode of a Franka rig records in its statics the settings that the arm runs with, under the joint signal of the arm. The settings are `relative_dynamics_factor`, the payload `load`, the `collision_thresholds`, `max_reference_speed`, `max_gripper_point_speed`, and the `clip_self_collision` and `attachments` of the guard. The Franka driver sends them on `arm_meta` with the workspace box. An arm with no box sends them in place of an empty `arm_meta`
@@ -12,13 +15,14 @@
 - Each episode of a DROID rig records the `meta` of each camera in its statics, under `cameras` and the image signal of the camera. The meta of a `ZedUvcCamera` holds the serial, the stream, the image settings and the gamma preset, the factory calibration, the rectification, the camera matrix of the image, the colour conversion and the host sharpening. The meta of an `SLCamera` holds the settings that it opens the camera with. Each meta names its driver, `uvc` or `sdk`
 
 ### Platform client
-- A `remote` endpoint of a plan can state `teleop: true`: the server at its address is a teleop server, and a person drives the arm through it in place of a policy. The platform decides which organizations may run a teleop endpoint. With no value, the dump of the plan leaves the field out. A `served` endpoint, an `image` endpoint and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.60
+- A `remote` endpoint of a plan can state `teleop`: the server at its address is a teleop server, and a person drives the arm through it in place of a policy. The value tells who wears the headset: `rig_operator` is the operator at the rig, with the rig's headset, and `remote` is a person away from the rig, with a headset of their own. The platform decides which organizations may run a teleop endpoint. With no value, the dump of the plan leaves the field out. A `served` endpoint, an `image` endpoint and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.62
 - Private YAM plans can request human corrections with `dagger: true` on an equipped platform. The client version is 0.47.59.
 - Private Franka plans can request human corrections with `dagger: true` on a platform that supports them. The client version is 0.47.57.
 - A plan or a task can name `clutter_objects`: objects of the object kit, by their kit names, that go on the table of each run beside the task's own objects. The `clutter` draw adds its count on top of them, in the room that the named objects leave under the caps. A list names at least one object, and each object one time. `positronic-platform-client` goes to 0.47.56
 
 ### Platform client
 - An endpoint of a `private_eval` plan that names an eval can state `retries_per_episode`, from 0 to 10: the new tries of an episode that failed on the policy side. With no value, the platform tries such an episode 3 more times. A `nebius_competition` plan, a plan that states its tasks and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.58
+- A `private_eval` plan that names an eval can state `resumes`: the id of a failed run of the same eval. The run takes the trials that the failed run did not score. A `nebius_competition` plan, a plan that states its tasks and a plan with a `sample` refuse it. `submissions.get` shows `resumes` on the view and `combined_scores` on its eval: the score over the resumed runs and this run, as one run of the whole eval ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.61
 
 ## [0.4.15] - 2026-12-14
 
