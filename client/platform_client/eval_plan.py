@@ -770,6 +770,12 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
             or self.rig_shape not in (RigShape.franka, RigShape.yam)
         ):
             raise ValueError('DAgger needs a private Franka or YAM plan with explicit tasks')
+        if self.dagger:
+            entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
+            if any(entry.teleop is not None for entry in entries):
+                raise ValueError(
+                    'DAgger needs model endpoints. Remove endpoint teleop. Use dagger_operator for the wearer.'
+                )
         return self
 
     @property

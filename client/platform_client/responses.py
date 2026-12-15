@@ -32,7 +32,16 @@ from platform_client.ids import ApiKey, OrgSlug, SubmissionId, UserId
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged, slug_of
-from pydantic import AwareDatetime, BaseModel, Discriminator, Field, Tag, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Discriminator,
+    Field,
+    SerializerFunctionWrapHandler,
+    Tag,
+    model_serializer,
+    model_validator,
+)
 
 
 class Scores(BaseModel):
@@ -299,7 +308,20 @@ class ResolvedPlan(BaseModel):
     rig_shape: Slugged[RigShape]
     credit_quote: CreditQuote | None = None
     dagger: bool = False
-    dagger_operator: Slugged[TeleopOperator] | None = Field(default=None, exclude_if=lambda operator: operator is None)
+    dagger_operator: Slugged[TeleopOperator] | None = None
+
+    @model_validator(mode='after')
+    def _only_corrections_have_an_operator(self) -> Self:
+        if self.dagger_operator is not None and not self.dagger:
+            raise ValueError('dagger_operator requires dagger: true')
+        return self
+
+    @model_serializer(mode='wrap')
+    def _without_unstated_operator(self, handler: SerializerFunctionWrapHandler):
+        serialized: dict[str, object] = handler(self)
+        if self.dagger_operator is None:
+            serialized.pop('dagger_operator', None)
+        return serialized
 
     @model_validator(mode='after')
     def _the_total_is_the_sum(self) -> Self:

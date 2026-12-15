@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Platform client
-- With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
-
 ### Inference
 - `keepalive` and `probe` of the `websocket` and `websocket_tls` wires, and the `roboarena` probe, go through a proxy that the environment names, as `dial` does. The proxy resolves the server's name, so a client that only its proxy connects to a server reaches it on every call. Before, both calls looked the name up locally, and a name that only the proxy resolves read as `FINAL`. A tunnel that the proxy refuses reads as `SILENT`. `positronic-wire` goes to 0.12.13 and needs `websockets>=16.0`, and `positronic-model-server` goes to 0.3.22.
 
@@ -20,6 +17,7 @@
 - Each episode of a DROID rig records the `meta` of each camera in its statics, under `cameras` and the image signal of the camera. The meta of a `ZedUvcCamera` holds the serial, the stream, the image settings and the gamma preset, the factory calibration, the rectification, the camera matrix of the image, the colour conversion and the host sharpening. The meta of an `SLCamera` holds the settings that it opens the camera with. Each meta names its driver, `uvc` or `sdk`
 
 ### Platform client
+- With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
 - A `remote` endpoint of a plan can state `teleop`: the server at its address is a teleop server, and a person drives the arm through it in place of a policy. The value tells who wears the headset: `rig_operator` is the operator at the rig, with the rig's headset, and `remote` is a person away from the rig, with a headset of their own. The platform decides which organizations may run a teleop endpoint. With no value, the dump of the plan leaves the field out. A `served` endpoint, an `image` endpoint and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.62
 - Private YAM plans can request human corrections with `dagger: true` on an equipped platform. The client version is 0.47.59.
 - Private Franka plans can request human corrections with `dagger: true` on a platform that supports them. The client version is 0.47.57.

@@ -1509,7 +1509,25 @@ def test_a_dagger_request_takes_only_a_boolean(option):
         })
 
 
-@pytest.mark.parametrize('operator', ['remote', 'rig_operator'])
+@pytest.mark.parametrize(
+    'over',
+    [
+        {'endpoints': [remote('person', teleop='remote')]},
+        {'tasks': [{'task_id': SPOONS, 'endpoints': [remote('person', teleop='rig_operator')]}]},
+        {
+            'endpoints': [remote('person', teleop='remote')],
+            'tasks': [{'task_id': SPOONS, 'endpoints': [{'name': 'person'}]}],
+        },
+    ],
+    ids=['plan', 'task', 'reference'],
+)
+def test_a_human_cannot_be_the_endpoint_of_a_model_correction(over):
+    a_plan(**over)
+    with pytest.raises(ValidationError, match='DAgger needs model endpoints'):
+        a_plan(**over, dagger=True, dagger_operator='remote')
+
+
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator)))
 def test_a_dagger_plan_names_the_headset_wearer_separately_from_its_models(operator):
     plan = a_plan(dagger=True, dagger_operator=operator)
     assert plan.model_dump(mode='json')['dagger_operator'] == operator
