@@ -52,7 +52,15 @@ from positronic.cfg.eval import number_trials, spec
 from positronic.cfg.eval.real import droid as real_droid
 from positronic.cfg.video_encoder import jetson_h264
 from positronic.cli.account.gateway import CommandFailed, Fault
-from positronic.cli.eval.run import TaskDriver, _pass_span, main, prepare_output_dir, scoped_env_var, timed_pass
+from positronic.cli.eval.run import (
+    TaskDriver,
+    _pass_span,
+    main,
+    prepare_output_dir,
+    run_world,
+    scoped_env_var,
+    timed_pass,
+)
 from positronic.dataset.episode import META_UID, META_WRITER_VIDEO_ENCODER
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.vector import SimpleSignalWriter
@@ -265,6 +273,76 @@ def test_a_failed_episode_ends_the_run_and_no_task_runs_twice(failure):
         _drive(tasks, episodes)
 
     assert episodes.asked == [tasks[0]]
+
+
+class _AsksForNoTask(pimm.ControlSystem):
+    """A driver that asks for no task and runs until the world stops."""
+
+    def __init__(self):
+        self.instruction = pimm.ControlSystemEmitter[str](self)
+        self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict](self)
+
+    def run(self, should_stop, clock):
+        while not should_stop.value:
+            yield pimm.Sleep(0.01)
+
+
+class _KeepsItsProcess(pimm.ControlSystem):
+    """Keeps the ID of the process that runs it, and returns."""
+
+    def __init__(self):
+        self.processes: list[int] = []
+
+    def run(self, should_stop, clock):
+        self.processes.append(os.getpid())
+        yield from ()
+
+
+@pytest.mark.timeout(30.0)
+def test_a_control_system_of_the_run_runs_in_the_process_of_the_world_on_a_real_embodiment():
+    kept = _KeepsItsProcess()
+
+    run_world(make_embodiment(simulated=False), _AsksForNoTask(), control_systems=[kept])
+
+    assert kept.processes == [os.getpid()]
+
+
+class _Emits(pimm.ControlSystem):
+    def __init__(self, value: str):
+        self._value = value
+        self.signal = pimm.ControlSystemEmitter[str](self)
+
+    def run(self, should_stop, clock):
+        self.signal.emit(self._value)
+        while not should_stop.value:
+            yield pimm.Sleep(0.01)
+
+
+class _ReadsOnce(pimm.ControlSystem):
+    """Keeps the first value that it reads, and returns."""
+
+    def __init__(self):
+        self.signal = pimm.ControlSystemReceiver[str](self)
+        self.values: list[str] = []
+
+    def run(self, should_stop, clock):
+        while (message := self.signal.read()) is None:
+            yield pimm.Sleep(0.01)
+        self.values.append(message.data)
+
+
+@pytest.mark.timeout(30.0)
+def test_a_connection_of_the_run_reaches_its_receiver():
+    emits, reads = _Emits('the ground truth'), _ReadsOnce()
+
+    run_world(
+        make_embodiment(simulated=True),
+        _AsksForNoTask(),
+        control_systems=[emits, reads],
+        connections=[(emits.signal, reads.signal)],
+    )
+
+    assert reads.values == ['the ground truth']
 
 
 @pytest.mark.timeout(3.0)
