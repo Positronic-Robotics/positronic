@@ -1,12 +1,12 @@
 import dataclasses
 import math
 import os
-from enum import StrEnum
 from typing import TYPE_CHECKING
 
 import configuronic as cfn
 
 from positronic import keys
+from positronic.drivers.camera import ZedDriver
 from positronic.drivers.fakes.zed import FakeSLCamera
 
 if TYPE_CHECKING:
@@ -51,13 +51,6 @@ FRANKA_ZED_DRIVER_ENV = 'FRANKA_ZED_DRIVER'
 FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV = 'FRANKA_WRIST_ZED_CAMERA_MATRIX'
 FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_LEFT_ZED_CAMERA_MATRIX'
 FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_RIGHT_ZED_CAMERA_MATRIX'
-
-
-class ZedDriver(StrEnum):
-    """The driver of a ZED camera: the ZED SDK, or plain USB video for a host with no NVIDIA GPU."""
-
-    SDK = 'sdk'
-    UVC = 'uvc'
 
 
 def _serial_from_env(serial_env: str, serial_name: str) -> str:

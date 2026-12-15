@@ -646,11 +646,39 @@ def test_an_older_server_receives_no_arguments_as_an_observation():
     conn.close.assert_called_once()
 
 
+def test_a_refusal_that_ends_the_call_during_the_argument_send_is_reported_not_retried():
+    refusal = legacy_protocol.serialise({
+        protocol.STATUS: protocol.ServerStatus.ERROR,
+        protocol.ERROR: "Unknown session parameters: ['unknown']",
+    })
+    conn = _connection(refusal, wire.PeerDisconnected('the server ended the call'))
+    conn.response_headers.return_value = {wire.SESSION_ARGUMENTS_HEADER: wire.SESSION_ARGUMENTS_VALUE}
+    conn.send.side_effect = wire.PeerDisconnected('the server ended the call before the write receipt')
+    transport = _FakeWire(conn)
+    with pytest.raises(RuntimeError, match='Unknown session parameters'):
+        InferenceClient(transport, _ADDRESS).new_session(args=('pick',))
+    assert len(transport.dials) == 1
+    conn.close.assert_called_once()
+
+
+def test_a_server_lost_during_the_argument_send_is_retried():
+    lost = _connection(wire.PeerDisconnected('the server ended the call'))
+    reopened = _connection(_ready('second', version=protocol.ProtocolVersion.V3))
+    for conn in (lost, reopened):
+        conn.response_headers.return_value = {wire.SESSION_ARGUMENTS_HEADER: wire.SESSION_ARGUMENTS_VALUE}
+    lost.send.side_effect = wire.PeerDisconnected('the server ended the call before the write receipt')
+    transport = _FakeWire(lost, reopened)
+    with patch.object(wire, 'retry_pauses', return_value=iter([0.0] * 5)):
+        session = InferenceClient(transport, _ADDRESS).new_session(args=('pick',))
+    assert session.session_id == 'second'
+    assert len(transport.dials) == 2
+
+
 def test_replacement_session_receives_the_original_arguments():
     dropped = _connection(_ready('first', version=protocol.ProtocolVersion.V3), wire.PeerDisconnected('gone'))
     reopened = _connection(_ready('second', version=protocol.ProtocolVersion.V3), _answer('ok'))
     for conn in (dropped, reopened):
-        conn.response_headers.return_value = {wire.SESSION_ARGUMENTS_HEADER: '1'}
+        conn.response_headers.return_value = {wire.SESSION_ARGUMENTS_HEADER: wire.SESSION_ARGUMENTS_VALUE}
     target = [1]
     session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session(args=(target,))
     target.append(2)
