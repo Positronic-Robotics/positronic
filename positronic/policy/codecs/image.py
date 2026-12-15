@@ -21,12 +21,6 @@ from positronic.utils import check_positive_int
 from .base import Codec
 from .observation import SelectObservationFields
 
-_MIN_PARALLEL_PIXELS = 256 * 256
-_MAX_WORKERS = 8
-
-T = TypeVar('T')
-R = TypeVar('R')
-
 
 def _image_paths(paths: list[list[str | int]]) -> tuple[tuple[str | int, ...], ...]:
     if any(type(part) not in (str, int) for path in paths for part in path):
@@ -48,6 +42,13 @@ def _forget_pool() -> None:
 os.register_at_fork(after_in_child=_forget_pool)
 
 
+_MIN_PARALLEL_PIXELS = 256 * 256
+_MAX_WORKERS = 8
+
+T = TypeVar('T')
+R = TypeVar('R')
+
+
 def _map_on_threads(fn: Callable[[T], R], items: Sequence[T], pixels: int) -> list[R]:
     """``fn`` of each item, in order: on parallel threads when the items hold ``_MIN_PARALLEL_PIXELS`` or more."""
     global _pool
@@ -55,7 +56,7 @@ def _map_on_threads(fn: Callable[[T], R], items: Sequence[T], pixels: int) -> li
     workers = min(_MAX_WORKERS, cpus)
     if min(len(items), workers) <= 1 or pixels < _MIN_PARALLEL_PIXELS:
         return [fn(item) for item in items]
-    with _pool_lock:
+    with _pool_lock:  # One check and one assignment; the executor starts its threads in `map`, not here.
         if _pool is None:
             _pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='image-codec')
         pool = _pool

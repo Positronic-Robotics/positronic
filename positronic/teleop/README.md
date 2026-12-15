@@ -279,8 +279,6 @@ Conversion for training picks its own keys from the recording.
   use of Y and the use of the left stick, with the Quest names as for B and A.
 - The phone page shows no video.
 - Each frame request carries the camera images at 640 x 480, as JPEG. A camera with another aspect gets black bars.
-  The client resizes each image with OpenCV bilinear interpolation and encodes it with OpenCV, one thread for each
-  camera.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a
   session asks for frames at most `video_fps` times a second, so the target of the robot updates at most that often.

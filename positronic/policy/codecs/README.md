@@ -200,7 +200,6 @@ Choose `ResizeMode.BOUND` to shrink within bounds, `PAD` to fit and pad to the e
 `STRETCH` to resize exactly, allowing distortion. Bilinear is the default interpolation;
 `Resample.AREA` and `Resample.LINEAR` produce different pixels, so choose the filter to match the model.
 `Resample.LINEAR` is OpenCV bilinear with no antialiasing, the fastest filter, and publishes version 2.
-`image_observation` resizes the cameras of one size with one `TransformImages`, on parallel threads.
 
 `IKJointsAction` requires Python construction; it does not provide a JSON component description.
 
