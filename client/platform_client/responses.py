@@ -297,6 +297,7 @@ class ResolvedPlan(BaseModel):
     tasks: list[ResolvedTask] = Field(min_length=1)
     rig_shape: Slugged[RigShape]
     credit_quote: CreditQuote | None = None
+    dagger: bool = False
 
     @model_validator(mode='after')
     def _the_total_is_the_sum(self) -> Self:
