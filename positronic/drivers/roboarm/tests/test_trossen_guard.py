@@ -10,7 +10,8 @@ import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.roboarm import BoxSide, GuardReport, command
-from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox, bounds_hash, shared_box
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _drain, _held, _homed, _settle
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
@@ -259,3 +260,51 @@ def test_the_guard_checks_an_attachment_against_the_box():
 
     assert TrossenGuard(Guard(DESK)).sides_past(ABOVE) == []
     assert TrossenGuard(Guard(DESK, attachments=(peg,))).sides_past(ABOVE) == [BoxSide.DESK.value]
+
+
+def _arm_meta(guard: Guard | None) -> dict:
+    """The arm meta of a run of the driver, after the travel home."""
+    arm, metas = FakeArm(), RecordingEmitter()
+    driver, loop = _driven(arm, guard)
+    driver.arm_meta._bind(metas, clock=MockClock())
+    _homed(loop)
+    assert len(metas.emitted) == 1
+    return metas.emitted[0][1]
+
+
+def test_the_arm_meta_carries_the_box_of_the_guard_with_the_base_pose_and_the_hash():
+    base_pose = geom.Transform3D(translation=np.array([0.1, 0.0, 0.05]))
+    box = WorkspaceBox(
+        {BoxSide.FRONT: Side('virtual', (-1.0, 0.0, 0.0), 0.8), BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)},
+        finger_bend_travel=0.004,
+        base_pose=base_pose,
+    )
+    meta = _arm_meta(Guard(box))[roboarm_keys.WORKSPACE_BOUNDS]
+    pose = base_pose.as_matrix
+    assert meta == {
+        roboarm_keys.BOUNDS_HASH: bounds_hash(shared_box(box).planes(), pose),
+        roboarm_keys.BOUNDS_BASE_POSE: pose.tolist(),
+        roboarm_keys.BOUNDS_SIDES: [
+            {
+                roboarm_keys.SIDE_NAME: 'desk',
+                roboarm_keys.SIDE_KIND: 'surface',
+                roboarm_keys.SIDE_NORMAL: [0.0, 0.0, 1.0],
+                roboarm_keys.SIDE_OFFSET: 0.0,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: 0.004,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -0.005,
+            },
+            {
+                roboarm_keys.SIDE_NAME: 'front',
+                roboarm_keys.SIDE_KIND: 'virtual',
+                roboarm_keys.SIDE_NORMAL: [-1.0, 0.0, 0.0],
+                roboarm_keys.SIDE_OFFSET: 0.8,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: 0.0,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -0.005,
+            },
+        ],
+    }
+
+
+def test_an_arm_with_no_box_sends_an_empty_arm_meta():
+    assert _arm_meta(Guard(box=None)) == {}
+    assert _arm_meta(None) == {}

@@ -68,6 +68,42 @@ PLAN = 'plan'
 REPLAN_NOW = 'replan_now'
 
 
+class CallLog:
+    """The series that a remote policy records with ``Runtime.record`` for each call, under ``NAME``.
+
+    ``ID`` is the ``CALL_ID`` of the observation, when it carries one. ``REQUEST`` holds the observation as
+    ``remote.request_digest`` gives it, with ``SHAPE`` and ``SHA256`` in place of each large value.
+    """
+
+    NAME = 'call'
+    ID = 'id'
+    SENT_NS = 'sent_ns'
+    ANSWERED_NS = 'answered_ns'
+    ELAPSED_MS = 'elapsed_ms'
+    SERVED_MS = 'served_ms'
+    UPLINK_MS = 'uplink_ms'
+    DOWNLINK_MS = 'downlink_ms'
+    ANSWER = 'answer'
+    REQUEST = 'request'
+    ERROR = 'error'
+    SHAPE = 'shape'
+    SHA256 = 'sha256'
+
+
+class PlanLog:
+    """The series that an inference schedule records with ``Runtime.record`` for each answer it reads, under ``NAME``.
+
+    ``CHUNK`` holds each numeric command value of the chunk as f'{CHUNK}.<channel><suffix>'.
+    """
+
+    NAME = 'plan'
+    ID = 'id'
+    USED = 'used'
+    START_NS = 'start_ns'
+    LEN = 'len'
+    CHUNK = 'chunk'
+
+
 class RTC:
     """Observation fields describing the scheduler's remaining plan and timing."""
 
