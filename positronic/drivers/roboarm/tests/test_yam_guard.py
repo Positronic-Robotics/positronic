@@ -15,7 +15,7 @@ from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Side, bounds_hash
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, SetpointRest, Side, bounds_hash
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
@@ -146,6 +146,22 @@ def test_the_box_hash_is_the_hash_of_the_franka_bounds_for_the_same_box():
     assert bounds_hash([front, desk], np.eye(4)) == 'b18324065e351f39'
 
 
+def test_the_joints_sent_rest_from_their_first_send_while_they_stay_within_the_rest_tolerance():
+    rest = SetpointRest()
+    assert rest.seconds(5.0) == 0.0
+    rest.sent(np.zeros(6), at=1.0)
+    rest.sent(np.full(6, SetpointRest.REST_RAD / 2), at=2.0)
+    assert rest.seconds(3.0) == 2.0
+    rest.sent(np.full(6, 2 * SetpointRest.REST_RAD), at=3.0)
+    assert rest.seconds(3.5) == 0.5
+
+
+def test_the_rest_of_joints_sent_with_a_later_arrival_begins_at_that_arrival():
+    rest = SetpointRest()
+    rest.sent(np.ones(6), at=4.0)
+    assert rest.seconds(3.0) == -1.0
+
+
 @pytest.mark.parametrize('seed', range(CASES))
 def test_with_the_guard_no_random_case_sends_the_arm_past_a_side(seed, judge_model):
     """The judge checks the joints that the driver sent."""
@@ -168,7 +184,7 @@ def _at_rest(world: pimm.World, **robot_kwargs) -> harness._Run:
     case = harness.Case(0, (), harness.Faults(), duration_s=0.0)
     run = harness._Run(case, world, {'base_pose': harness.RIGHT_MOUNT, **robot_kwargs})
     run.ready()
-    run.run_for(yam.Robot.BOUNDS_AT_REST_S)
+    run.run_for(BOUNDS_AT_REST_S)
     return run
 
 
