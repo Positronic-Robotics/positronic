@@ -79,18 +79,36 @@ def _paint_arms(stage: Any, rgb: tuple[float, float, float]) -> None:
     stage.GetRootLayer().Save()
 
 
+def _collider_edges(prim: Any, cache: Any) -> tuple[float, float, float]:
+    """The edge lengths of the box of a collider prim, with its own transform and without its parents'."""
+    bound = cache.ComputeLocalBound(prim)
+    size, matrix = bound.GetRange().GetSize(), bound.GetMatrix()
+    return tuple(float(size[i] * matrix.GetRow3(i).GetLength()) for i in range(3))
+
+
 def _bind_finger_friction(stage: Any, fingers: spec.Fingers) -> None:
     """Bind a material of ``fingers.pad_friction`` to each pad collider and of ``fingers.carriage_friction`` to each
     carriage collider, the boxes of ``spec.FINGER_BOXES``. A friction of None binds nothing to its boxes.
 
     The importer can write the colliders of a link as an instance, which takes no binding, so each finger instance
-    becomes a plain prim first.
+    becomes a plain prim first. The importer drops the collision names, so ``spec.finger_box`` tells the boxes apart by
+    their size.
     """
+    if fingers.pad_friction is None and fingers.carriage_friction is None:
+        return
     root = stage.GetDefaultPrim()
     links = {spec.finger_label(side, finger) for side in spec.SIDES for finger in spec.FINGER_LINKS}
     finger_prims = [prim for prim in Usd.PrimRange(root) if prim.GetName() in links]
     for instance in [part for prim in finger_prims for part in Usd.PrimRange(prim) if part.IsInstance()]:
         instance.SetInstanceable(False)
+    purposes = [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide]
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), purposes)
+    colliders = {
+        part: _collider_edges(part, cache)
+        for prim in finger_prims
+        for part in Usd.PrimRange(prim)
+        if part.HasAPI(UsdPhysics.CollisionAPI)
+    }
     for box, friction in (('pad', fingers.pad_friction), ('carriage', fingers.carriage_friction)):
         if friction is None:
             continue
@@ -104,12 +122,13 @@ def _bind_finger_friction(stage: Any, fingers: spec.Fingers) -> None:
         bound = set()
         for prim in finger_prims:
             for part in Usd.PrimRange(prim):
-                if part.HasAPI(UsdPhysics.CollisionAPI) and part.GetName().endswith(f'_{box}'):
+                if part in colliders and spec.finger_box(colliders[part]) == box:
                     binding = UsdShade.MaterialBindingAPI.Apply(part)
                     binding.Bind(material, UsdShade.Tokens.strongerThanDescendants, 'physics')
                     bound.add(prim.GetName())
         if bound != links:
-            raise RuntimeError(f'no {box} collider found under the finger links {sorted(links - bound)}')
+            found = {str(part.GetPath()): tuple(round(e, 4) for e in edges) for part, edges in colliders.items()}
+            raise RuntimeError(f'no {box} collider found under the finger links {sorted(links - bound)}; {found}')
     stage.GetRootLayer().Save()
 
 

@@ -122,6 +122,23 @@ def finger_label(side: str, finger: str) -> str:
     return f'{side}_{finger}'
 
 
+# How far a collider's edge may lie from the edge of its ``FINGER_BOXES`` box, in m.
+FINGER_BOX_TOLERANCE = 0.002
+
+
+def finger_box(edges: tuple[float, float, float]) -> str | None:
+    """The name of the ``FINGER_BOXES`` box whose edges, in any order, match ``edges`` within
+    ``FINGER_BOX_TOLERANCE``; None when no box matches.
+
+    The URDF importer does not keep the names of the collisions, so the size tells the pad from the carriage.
+    """
+    found = sorted(edges)
+    for name, box in FINGER_BOXES.items():
+        if all(abs(a - b) <= FINGER_BOX_TOLERANCE for a, b in zip(found, sorted(box['size']), strict=True)):
+            return name
+    return None
+
+
 # The RoboLab labels. A contact sensor label must match one prim per env, so each finger has a label of its own. The
 # group of a side covers both fingers of that hand, and the group ``CONTACT_GRIPPERS`` covers all four fingers.
 CONTACT_GRIPPERS = 'gripper'

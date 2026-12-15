@@ -421,6 +421,15 @@ def test_the_abc_fingers_take_the_finger_drive_and_pad_friction_of_abc():
     assert spec.YAMBOX.fingers is spec.YAMBOX_FINGERS
 
 
+def test_finger_box_tells_the_pad_from_the_carriage_by_size_in_any_order():
+    pad, carriage = (spec.FINGER_BOXES[name]['size'] for name in ('pad', 'carriage'))
+    assert spec.finger_box(pad) == 'pad'
+    assert spec.finger_box(tuple(reversed(pad))) == 'pad'
+    assert spec.finger_box(tuple(e + 0.001 for e in carriage)) == 'carriage'
+    assert spec.finger_box((0.1, 0.1, 0.1)) is None
+    assert spec.finger_box(tuple(e + 0.003 for e in pad)) is None
+
+
 def test_the_abc_home_joints_are_inside_the_limits():
     for side in spec.SIDES:
         for q, (lo, hi) in zip(spec.ABC.home_joints[side], spec.ARM_LIMITS, strict=True):
