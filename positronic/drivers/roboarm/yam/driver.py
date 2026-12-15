@@ -41,6 +41,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
+from ..guard import BOUNDS_AT_REST_S, SetpointRest
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..obstacles import NO_OBSTACLES, Obstacles
 from . import chain_log
@@ -452,8 +453,6 @@ class _Arm(DriverRun[command.CommandType]):
     _MAX_CATCH_UP_S = 0.04
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
-    # The joints sent rest while they stay this near the joints sent when the rest began
-    _REST_RAD = 1e-6
 
     def __init__(
         self,
@@ -500,8 +499,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._readings_withheld = False
         self._publish_failure_logged = False
         self._setpoint: Setpoint | None = None  # None until the chain receives its first command
-        self._rest_joints: np.ndarray | None = None  # the joints sent when their rest began; None before the first
-        self._rest_since = 0.0  # when the rest of the joints sent began
+        self._rest = SetpointRest()
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
@@ -643,9 +641,7 @@ class _Arm(DriverRun[command.CommandType]):
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
-        rest = self._rest_joints
-        if rest is None or not np.allclose(self._setpoint.q, rest, rtol=0.0, atol=self._REST_RAD):
-            self._rest_joints, self._rest_since = self._setpoint.q, sent_at
+        self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
         self._follow = None
         # A move, a hold and a park end at rest
@@ -653,7 +649,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def rest_s(self) -> float:
         """How long the joints sent rest; 0 before the first send."""
-        return 0.0 if self._rest_joints is None else self.clock.now() - self._rest_since
+        return self._rest.seconds(self.clock.now())
 
     def take_guard(self, guard: YamGuard | None) -> None:
         """Guard each command with ``guard`` from now on, and emit the arm meta with its box."""
@@ -1584,8 +1580,6 @@ class Robot(pimm.ControlSystem):
     """
 
     shutdown_policy = pimm.ShutdownPolicy.WAIT_FOR_COMPLETION
-    # A set_bounds call needs the joints sent to rest this long, in s
-    BOUNDS_AT_REST_S = 0.2
 
     def __init__(
         self,
@@ -1954,8 +1948,8 @@ class Robot(pimm.ControlSystem):
         before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
         error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
         with pimm.calls.raise_to(call):
-            if serving.parking is not None or arm.rest_s() < self.BOUNDS_AT_REST_S:
-                raise RuntimeError(f'the arm takes a box only after {self.BOUNDS_AT_REST_S} s at rest, and it moves')
+            if serving.parking is not None or arm.rest_s() < BOUNDS_AT_REST_S:
+                raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
             self._take_box(call.request)
             arm.take_guard(self._guard)
             meta = None if self._guard is None else self._guard.bounds_meta

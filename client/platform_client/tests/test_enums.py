@@ -29,6 +29,7 @@ from platform_client.enums import (
     RigShape,
     StartPose,
     SubmissionStatus,
+    TeleopOperator,
     Wire,
 )
 from positronic_evals.slug import members_by_slug
@@ -116,6 +117,8 @@ START_POSE_VALUES = {
     'yam_far_raised': 8,
 }
 
+TELEOP_OPERATOR_VALUES = {'INVALID': 0, 'rig_operator': 1, 'remote': 2}
+
 PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (BillingMode, {'INVALID': 0, 'packaged': 1, 'pay_as_you_go': 2}),
     (BillingRole, {'INVALID': 0, 'none': 1, 'spender': 2}),
@@ -134,6 +137,7 @@ PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (RequestType, REQUEST_TYPE_VALUES),
     (RigShape, RIG_SHAPE_VALUES),
     (StartPose, START_POSE_VALUES),
+    (TeleopOperator, TELEOP_OPERATOR_VALUES),
 ]
 
 

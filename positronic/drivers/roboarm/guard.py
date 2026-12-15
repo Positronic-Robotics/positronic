@@ -13,6 +13,29 @@ from . import keys as roboarm_keys
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
+# A set_bounds call needs the joints that a driver sends to rest this long, in s
+BOUNDS_AT_REST_S = 0.2
+
+
+class SetpointRest:
+    """How long the joints that a driver sends rest. They rest while they stay within ``REST_RAD`` of the joints sent
+    when the rest began."""
+
+    REST_RAD = 1e-6
+
+    def __init__(self) -> None:
+        self._joints: np.ndarray | None = None
+        self._since = 0.0
+
+    def sent(self, joints: np.ndarray, at: float) -> None:
+        """Keep ``joints`` as the joints sent. Where they move, their rest begins at ``at``, the arrival time."""
+        if self._joints is None or not np.allclose(joints, self._joints, rtol=0.0, atol=self.REST_RAD):
+            self._joints, self._since = np.array(joints, dtype=np.float64), at
+
+    def seconds(self, now: float) -> float:
+        """How long the joints sent rest at ``now``: 0 before the first send, below 0 before the arm reaches them."""
+        return 0.0 if self._joints is None else now - self._since
+
 
 @dataclass(frozen=True)
 class Side:
