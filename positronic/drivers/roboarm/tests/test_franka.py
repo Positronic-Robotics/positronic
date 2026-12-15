@@ -145,6 +145,8 @@ class _Bounds:
     sides: list[_Side]
     base_pose: np.ndarray
     hash: str
+    touch_speed: float = 0.05
+    press_cap: float = 10.0
 
 
 def _held_bounds(bounds) -> _Bounds:
@@ -156,8 +158,9 @@ def _held_bounds(bounds) -> _Bounds:
         for side in bounds.sides
     ]
     base_pose = np.asarray(bounds.base_pose, dtype=np.float64)
-    digest = hashlib.sha256(repr(([dataclasses.astuple(side) for side in sides], base_pose.tolist())).encode())
-    return _Bounds(sides, base_pose, digest.hexdigest()[:16])
+    numbers = (base_pose.tolist(), bounds.touch_speed, bounds.press_cap)
+    digest = hashlib.sha256(repr(([dataclasses.astuple(side) for side in sides], numbers)).encode())
+    return _Bounds(sides, base_pose, digest.hexdigest()[:16], bounds.touch_speed, bounds.press_cap)
 
 
 def _flange_at(q: np.ndarray) -> geom.Transform3D:
@@ -3850,6 +3853,8 @@ DESK_AND_BACK = _Bounds(
     ],
     base_pose=np.array([[1.0, 0.0, 0.0, 0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
     hash='deadbeefdeadbeef',
+    touch_speed=0.02,
+    press_cap=6.0,
 )
 
 
@@ -3864,6 +3869,8 @@ def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(
     assert meta[roboarm_keys.WORKSPACE_BOUNDS] == {
         roboarm_keys.BOUNDS_HASH: 'deadbeefdeadbeef',
         roboarm_keys.BOUNDS_BASE_POSE: DESK_AND_BACK.base_pose.tolist(),
+        roboarm_keys.BOUNDS_TOUCH_SPEED: 0.02,
+        roboarm_keys.BOUNDS_PRESS_CAP: 6.0,
         roboarm_keys.BOUNDS_SIDES: [
             {
                 roboarm_keys.SIDE_NAME: 'back',
@@ -3984,6 +3991,8 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
             },
             finger_bend_travel=0.004,
             margin=0.01,
+            touch_speed=0.02,
+            press_cap=6.0,
             base_pose=base_pose,
         )
     )
@@ -3997,6 +4006,7 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
         'back': (franka.pf.SideKind.VIRTUAL, [1.0, 0.0, 0.0], 0.1, 0.0, -0.01),
     }
     np.testing.assert_array_equal(bounds.base_pose, base_pose.as_matrix)
+    assert (bounds.touch_speed, bounds.press_cap) == (0.02, 6.0)
     assert built.kwargs['clip_joint_targets_self_collision'] is True
 
 
@@ -4078,7 +4088,7 @@ def _distance_to_segment(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> flo
 
 
 @needs_arm_model
-def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
+def test_the_fingers_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     import shared_kinematics as sk  # noqa: PLC0415
 
     model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']
@@ -4088,15 +4098,20 @@ def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     gripper = frames[model.chain.find(GRIPPER_SITE)]
     np.testing.assert_allclose(np.linalg.inv(frames[flange]) @ gripper, flange_to_gripper, atol=1e-12)
 
-    pads = [body.capsule for body in model.bodies if body.role == sk.Role.PAD]
-    assert len(pads) == 2 and all(pad.link == flange for pad in pads)
+    pads = {body.capsule.name: body.capsule for body in model.bodies if body.role == sk.Role.PAD}
+    assert set(pads) == {'left_linkage', 'left_finger', 'right_linkage', 'right_finger'}
+    assert all(pad.link == flange for pad in pads.values())
     point = flange_to_gripper[:3, 3]
-    for pad in pads:
-        assert _distance_to_segment(point, pad.a, pad.b) <= pad.radius
-    # The pads close along y of the gripper point, so each pad is the mirror image of the other across its x-z plane
+    for finger in (pads['left_finger'], pads['right_finger']):
+        assert _distance_to_segment(point, finger.a, finger.b) <= finger.radius
+    # The pads close along y of the gripper point, so each left pad is the mirror image of its right pad across x-z
     to_gripper = np.linalg.inv(flange_to_gripper)
-    ends = [[(to_gripper @ np.append(end, 1.0))[:3] for end in (pad.a, pad.b)] for pad in pads]
-    np.testing.assert_allclose(np.array(ends[0]) * [1.0, -1.0, 1.0], np.array(ends[1]), atol=1e-3)
+    for part in ('linkage', 'finger'):
+        left, right = (
+            [(to_gripper @ np.append(end, 1.0))[:3] for end in (pads[f'{side}_{part}'].a, pads[f'{side}_{part}'].b)]
+            for side in ('left', 'right')
+        )
+        np.testing.assert_allclose(np.array(left) * [1.0, -1.0, 1.0], np.array(right), atol=1e-3)
 
 
 # The box that a set_bounds call gives the arm: a desk under the arm base and a virtual side in front of it.
