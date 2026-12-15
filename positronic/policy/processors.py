@@ -701,41 +701,6 @@ class TrajectoryMerge:
         return trajectory
 
 
-def _numeric_row(value: Any) -> np.ndarray | None:
-    """``value`` as a row of a chunk table, when it is a number or a numeric array of at most one dimension."""
-    if not isinstance(value, np.ndarray | np.generic | bool | int | float):
-        return None
-    array = np.asarray(value)
-    return array.ravel() if array.dtype.kind in ARRAY_KINDS and array.ndim <= 1 else None
-
-
-def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray]:
-    """Each numeric command value of the first ``steps`` steps of ``chunk``, as f'{PlanLog.CHUNK}.<channel><suffix>'.
-
-    A value is the ``(steps, width)`` table of the steps in row order, made flat; a step with no value of that width
-    has NaN in its row.
-    """
-    columns: defaultdict[str, list[np.ndarray | None]] = defaultdict(lambda: [None] * steps)
-    for step, commands in enumerate(chunk[:steps]):
-        for channel, command in commands.items():
-            serialized = Serializers.command(command)
-            # Only a mapping keyed by suffixes expands into names.
-            if isinstance(serialized, dict) and not all(isinstance(suffix, str) for suffix in serialized):
-                continue
-            for name, value in expand_suffixed(channel, serialized):
-                if (row := _numeric_row(value)) is not None:
-                    columns[name][step] = row
-    values = {}
-    for name, column in columns.items():
-        width = next(row.size for row in column if row is not None)
-        table = np.full((steps, width), np.nan)
-        for step, row in enumerate(column):
-            if row is not None and row.size == width:
-                table[step] = row
-        values[f'{PlanLog.CHUNK}.{name}'] = table.ravel()
-    return values
-
-
 class _PlanRecord:
     """Record the series of ``PlanLog`` for each answer that one run reads.
 
@@ -747,6 +712,41 @@ class _PlanRecord:
         self._runtime = runtime
         self._steps: int | None = None
 
+    @staticmethod
+    def _numeric_row(value: Any) -> np.ndarray | None:
+        """``value`` as a row of a chunk table, when it is a number or a numeric array of at most one dimension."""
+        if not isinstance(value, np.ndarray | np.generic | bool | int | float):
+            return None
+        array = np.asarray(value)
+        return array.ravel() if array.dtype.kind in ARRAY_KINDS and array.ndim <= 1 else None
+
+    @staticmethod
+    def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray]:
+        """Each numeric command value in ``chunk[:steps]``, as f'{PlanLog.CHUNK}.<channel><suffix>'.
+
+        A value is the ``(steps, width)`` table of the steps in row order, made flat; a step with no value of that width
+        has NaN in its row.
+        """
+        columns: defaultdict[str, list[np.ndarray | None]] = defaultdict(lambda: [None] * steps)
+        for step, commands in enumerate(chunk[:steps]):
+            for channel, command in commands.items():
+                serialized = Serializers.command(command)
+                # Only a mapping keyed by suffixes expands into names.
+                if isinstance(serialized, dict) and not all(isinstance(suffix, str) for suffix in serialized):
+                    continue
+                for name, value in expand_suffixed(channel, serialized):
+                    if (row := _PlanRecord._numeric_row(value)) is not None:
+                        columns[name][step] = row
+        values = {}
+        for name, column in columns.items():
+            width = next(row.size for row in column if row is not None)
+            table = np.full((steps, width), np.nan)
+            for step, row in enumerate(column):
+                if row is not None and row.size == width:
+                    table[step] = row
+            values[f'{PlanLog.CHUNK}.{name}'] = table.ravel()
+        return values
+
     def __call__(self, call_id: int, chunk: Sequence[Commands] | None, placed: Trajectory | None) -> None:
         values: dict[str, Any] = {
             PlanLog.ID: call_id,
@@ -757,7 +757,7 @@ class _PlanRecord:
             values[PlanLog.START_NS] = placed.start_ns
         if chunk:
             self._steps = self._steps or len(chunk)
-            values |= _chunk_values(chunk, self._steps)
+            values |= self._chunk_values(chunk, self._steps)
         self._runtime.record(PlanLog.NAME, values)
 
 
