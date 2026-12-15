@@ -84,6 +84,11 @@ class EpisodeLog:
             raise RuntimeError('The policy log counts its losses until it closes')
         return dict(counts)
 
+    @staticmethod
+    def _owned(value: Any) -> Any:
+        """``value``, with an array copied in the native byte order, which the recording stores."""
+        return value.astype(value.dtype.newbyteorder('=')) if isinstance(value, np.ndarray) else value
+
     def put(self, name: str, value: Any) -> None:
         """Queue ``value`` as the next value of the series ``name``, or of ``<name>.<key>`` for each mapping key.
 
@@ -105,11 +110,6 @@ class EpisodeLog:
         kept = [(series, self._owned(leaves[series]), size) for series, size in reserved.items()]
         if kept and not self._append(kept):
             self._report_loss(name)
-
-    @staticmethod
-    def _owned(value: Any) -> Any:
-        """``value``, with an array copied in the native byte order, which the recording stores."""
-        return value.astype(value.dtype.newbyteorder('=')) if isinstance(value, np.ndarray) else value
 
     @staticmethod
     def _queued_bytes(value: Any) -> int | None:
