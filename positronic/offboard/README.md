@@ -258,8 +258,10 @@ version working until an upgrade installs a release that explicitly removes it. 
 currently deprecated.
 
 To evolve a component, add a `Version(factory)` under a new integer in `COMPONENTS` and set the
-emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Breaking changes
-to message shapes or composition grammar instead need a new protocol version. Mark a version
+emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Its input includes
+the argument names that a spec can give and the names that a spec must give, so a new argument or a new
+default needs a new version.
+Breaking changes to message shapes or composition grammar instead need a new protocol version. Mark a version
 deprecated by attaching `Deprecation(announced_on, remove_after, replacement)` to its registry entry;
 removal replaces the factory with `None` and records `removed_on`. Both registries use the same
 validation in `positronic.utils.versions`. Compatibility tests cover wire messages and behavior,
@@ -382,7 +384,9 @@ checkpoints, start one server for each.
 
 **Python Client:** A Python client (`positronic.offboard.client.InferenceClient`) handles the protocol. The API is in alpha and may change.
 
-Servers can set `Session(max_in_flight=...)` above its default of one to pipeline ordinary calls.
+Servers can set `Session(max_in_flight=...)` above its default of one to pipeline the calls of a client stack that
+keeps no state between encodes. The client runs a stack that keeps such state, such as one with `EncodeVideo` or
+`ChangesOnly`, one call at a time.
 The ready handshake carries this setting separately from metadata.
 Each remote session owns its workers and limit: calls occupy capacity until their answers are read
 or cancelled calls finish. Sessions share episode timing and completion delivery, without a shared

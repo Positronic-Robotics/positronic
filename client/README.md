@@ -171,6 +171,17 @@ and `start_pose`. An endpoint states its count, its `cap_per_episode_sec` and it
 no other field of the cascade. `episodes_total` is a checksum a caller may state.
 `max_cap_per_episode_sec` is the upper bound on every cap a plan states, an endpoint's cap included.
 
+`clutter_objects` and `clutter` set the other objects on the table of a task. `clutter_objects` names objects of
+the object kit by their kit names, and each run lays them out beside the task's own objects. The platform then
+draws more kit objects onto the table, as many as the `clutter` block states. The named objects take the room
+under `large_cap` and `medium_cap` first, and the draw fills the room that is left. A task with no `clutter`
+block at a level and none in its catalogue entry gets the named objects and no draw. The nearest level that
+names objects replaces the list of each level above it. A list names at least one object, and each object one
+time. `submissions.create` refuses a plan `bad_request` when a name is not in the kit, or names an object that
+the task cannot have as clutter: an object of the task, an object that a noun of the task's instruction names,
+or an object that the operator cannot put back on the table fast. The refusal names the task and the object.
+`resolved` lists the named objects first in `clutter_objects`, then the drawn objects.
+
 An endpoint's cap and preset take the same order as its count: the entry on the task, then the plan
 endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
 each with its own episode window, in one random episode order. A task or the plan still states a cap and
@@ -356,7 +367,9 @@ recorded part. A level that states a side lays out that side. The platform recor
 `clutter` block that a plan states for the task, and one table for a plan that states none, drawn within the
 task's own block. A later plan with the same seed that states the same block, or states none, lays out the
 recorded table, whatever block the task catalogue gives the task now. A plan that states another block draws
-its own table and records it. `submissions.create` refuses a plan `bad_request` when the task no longer offers
+its own table and records it. A recorded table holds the drawn objects alone, so a later plan lays out the
+objects that it names and the recorded objects beside them. An object that the plan names and the recorded table
+holds goes on the table one time. `submissions.create` refuses a plan `bad_request` when the task no longer offers
 a recorded side or no longer defines a recorded camera mount, or when an object of the recorded table has left
 the kit or the task now names it. The refusal names the task and the side, the mount or the object. To file
 the plan, state the side, state another `clutter` block, or state another `scene_seed`. Another organization

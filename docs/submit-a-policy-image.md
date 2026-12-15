@@ -18,7 +18,7 @@ vendor stack. The FLUX 3 Action and Cosmos3-Nano recipes build the vendor stack 
 recipe adds the weights, the positronic source with an offline environment, `EXPOSE 8000` and a
 start command. Weight downloads use separate build stages, so source changes reuse the cached downloads.
 The FLUX adapter and weights use `COPY --link` after package installation. An adapter-only change
-reuses the package installation and weight layers. CI publishes all five images to Docker Hub.
+reuses the package installation and weight layers. CI publishes the first five images to Docker Hub.
 Build from the root of a positronic checkout:
 
 | Model | Recipe | Base | Serves |
@@ -28,6 +28,7 @@ Build from the root of a positronic checkout:
 | MolmoAct2 DROID | [`docker/Dockerfile.serve-molmoact2-droid`](../docker/Dockerfile.serve-molmoact2-droid), published as `positro/molmoact2-droid` | `ghcr.io/astral-sh/uv:python3.13-bookworm` | `allenai/MolmoAct2-DROID` at a pinned revision |
 | FLUX 3 Action DROID | [`docker/Dockerfile.serve-flux3-action`](../docker/Dockerfile.serve-flux3-action), published as `positro/flux3-action` | `python:3.12-slim-bookworm` | `black-forest-labs/flux-3-action-droid`, `variants/gd`; see [FLUX 3 Action](#flux-3-action) |
 | Cosmos3-Nano DROID | [`docker/Dockerfile.serve-cosmos3-nano`](../docker/Dockerfile.serve-cosmos3-nano), published as `positro/cosmos3-nano` | `nvidia/cuda:13.0.2-cudnn-devel-ubuntu24.04` | `nvidia/Cosmos3-Nano-Policy-DROID`; see [Cosmos3-Nano](#cosmos3-nano) |
+| Spirit v1.8 DROID | [`docker/Dockerfile.serve-spirit-v18-droid`](../docker/Dockerfile.serve-spirit-v18-droid), not published | `python:3.12-slim-bookworm` | `Spirit-AI-robotics/Spirit-v1.8-Franka` at a pinned revision; see [Spirit v1.8](#spirit-v18) |
 
 `positro/gr00t-n17-droid-rtc` is the GR00T image with the `droid_rtc` start command, which serves
 [real-time chunking](../positronic/vendors/gr00t/README.md#real-time-chunking). Its recipe,
@@ -154,6 +155,22 @@ published image as a submission.
 - The guardrails are off. Their model repository is gated, and they serve only the video and text
   generation paths, which the action server does not use.
 - The GPU memory peaks at about 32 500 MiB.
+
+### Spirit v1.8
+
+`docker/Dockerfile.serve-spirit-v18-droid` builds Spirit v1.8 Franka, the DROID fine-tune of the Spirit AI Team, with
+the Spirit AI code and the weights. CI does not publish it. Build it with
+`make -C docker build-serve-spirit-v18-droid`.
+
+- The thin server runs in Spirit's Python environment on port 8000 and calls Spirit's `SpiritExecutor` and Franka
+  processor directly. Model loading and warm-up finish before the listener binds.
+- The policy reads three views: `image.exterior`, the wrist view and `image.exterior_2`. On an eval with one exterior
+  view, each observation fails. The `image_mappings` session param sets which view goes to which camera of the
+  checkpoint.
+- The policy reads and commands the DROID flange pose, and the client converts it from the grip point. A grip target
+  above 0.5 closes the gripper.
+- The client plays each chunk of 16 actions at 15 Hz. `horizon_sec=<seconds>` limits playback before replanning.
+- The GPU memory is about 20 500 MiB.
 
 ### Build and push
 
