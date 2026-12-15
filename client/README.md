@@ -200,8 +200,9 @@ tasks and the endpoint kinds it may use. `nebius_competition` names one eval and
 endpoint, and counts against the daily quota. `--org` states a `private_eval` on the command line.
 
 `rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
-`yam`, a bimanual YAM, `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator,
-or `abc`, the ABC simulator. The client refuses every other name, and the refusal lists these five.
+`yam`, a bimanual YAM, `trossen`, a single-arm Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator,
+`robolab`, the RoboLab simulator, or `abc`, the ABC simulator. The client refuses every other name, and the
+refusal lists these six.
 A plan that names none runs on a `franka`. The platform picks the rig of that shape. A plan that names an eval runs on the
 embodiment the eval pins, and it is refused when it names a `rig_shape` other than `franka`. The
 platform runs every task of a plan on the rig its `rig_shape` names. Each task in `catalog.tasks` lists the shapes it runs on in
@@ -211,7 +212,7 @@ states `rig_shape: yam`.
 
 ```yaml
 request_type: {type: private_eval, org: acme}   # or {type: nebius_competition}
-rig_shape: franka                        # franka | yam | molmospaces | robolab | abc
+rig_shape: franka                        # franka | yam | molmospaces | robolab | abc | trossen
 tasks:
   - eight-spoons-into-grey-tote          # a bare id takes the plan's endpoints and counts
   - task_id: marker-in-mug               # a mapping overrides for that task alone
@@ -361,6 +362,7 @@ hi@phail.ai.
 ### Ask for a human correction
 
 Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape: franka` or `rig_shape: yam`.
+The client refuses `dagger: true` on every other rig shape.
 Confirm that the platform accepts attended orders on that rig. A bimanual YAM needs a model for both arms.
 The rig operator normally wears the headset. For a remote wearer, add one line to the plan.
 
