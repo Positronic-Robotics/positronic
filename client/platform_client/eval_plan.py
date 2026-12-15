@@ -304,6 +304,9 @@ def credential_from_file(username: str, password_file: Path) -> RegistryCredenti
 _ENDPOINT_OVERRIDES = frozenset({'episodes_per_endpoint', 'cap_per_episode_sec', 'policy_preset'})
 _PER_TASK_ONLY = frozenset(Cascade.model_fields) - _ENDPOINT_OVERRIDES
 
+# The most new tries of one episode that an endpoint states.
+MAX_RETRIES_PER_EPISODE = 10
+
 
 class _EndpointBase(Cascade):
     """One policy to run, where it comes from, and the wire a session with it runs over.
@@ -325,6 +328,7 @@ class _EndpointBase(Cascade):
     _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (
         *Cascade._OMITTED_WHEN_NONE,
         'max_concurrent_sessions',
+        'retries_per_episode',
         'min_vram_gb',
         'query',
         'policy_spec',
@@ -341,6 +345,8 @@ class _EndpointBase(Cascade):
     image: PolicyImage | None = None
     # The most sessions the platform holds open to the policy at once. None leaves the count to the platform.
     max_concurrent_sessions: int | None = Field(default=None, ge=1)
+    # The new tries of an episode after a failure on the policy side. None takes the platform's default.
+    retries_per_episode: int | None = Field(default=None, ge=0, le=MAX_RETRIES_PER_EPISODE)
     # The least GPU memory an image needs, in GB of 10**9 bytes. The platform gives the run a GPU slice that
     # holds it. None takes the published slice.
     min_vram_gb: int | None = Field(default=None, ge=1)
@@ -431,6 +437,15 @@ class _EndpointBase(Cascade):
         if self.max_concurrent_sessions is not None and not self.names_a_locator:
             raise ValueError(
                 f'endpoint {self.name!r} states max_concurrent_sessions and names no address, spec or image: state '
+                'it on the plan endpoint this label names'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _retries_recover_an_endpoint_that_names_its_policy(self) -> Self:
+        if self.retries_per_episode is not None and not self.names_a_locator:
+            raise ValueError(
+                f'endpoint {self.name!r} states retries_per_episode and names no address, spec or image: state '
                 'it on the plan endpoint this label names'
             )
         return self
@@ -775,6 +790,24 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
             raise ValueError(
                 f'a nebius_competition plan states max_concurrent_sessions on {", ".join(limited)}: the run opens '
                 'the published count of sessions'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_private_run_of_a_named_eval_retries_an_episode(self) -> Self:
+        entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
+        retried = sorted({entry.name for entry in entries if entry.retries_per_episode is not None})
+        if not retried:
+            return self
+        if isinstance(self.request_type, NebiusCompetition):
+            raise ValueError(
+                f'a nebius_competition plan states retries_per_episode on {", ".join(retried)}: the run tries '
+                'each episode once'
+            )
+        if not self.names_an_eval:
+            raise ValueError(
+                f'the plan states retries_per_episode on {", ".join(retried)} and states its tasks: only a plan '
+                'that names an eval reads it'
             )
         return self
 
