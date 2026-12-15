@@ -512,7 +512,7 @@ class _Grasp(Policy):
 
 
 def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
-    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC)
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
     model = _Grasp()
     policy = Dagger(model, _policy(socket_path, takeover=True))
     limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
@@ -520,6 +520,7 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
         with _press_in_ready_wait(service, headset, b=1.0):
             run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
         metadata = runtime.metadata_snapshot()[f'{MANAGER}.{policy_keys.SERVER}']
+        assert metadata[policy_keys.LICENSE] == 'operator-terms'
         assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
         first = _drive_until(run, lambda _: OBS[keys.TASK] in service.view_text().lines)
         assert first.outputs[CONTROL_SOURCE] == BASE and first.commands == {keys.TARGET_GRIP: model.grip}
@@ -1242,6 +1243,13 @@ def test_a_warm_up_parameter_is_refused_at_connect_as_an_unknown_parameter(servi
     assert service.phase is Phase.IDLE
 
 
+@pytest.mark.parametrize('parameter', ['license', 'intervention_license'])
+def test_the_client_cannot_state_the_intervention_license(service, socket_path, parameter):
+    with pytest.raises(RuntimeError, match='Unknown session parameters'):
+        _client(socket_path, f'takeover=true&{parameter}="terms"').new_session()
+    assert service.phase is Phase.IDLE
+
+
 @pytest.mark.parametrize('params', [{'operator_position': None}, {'takeover': 'false'}])
 def test_takeover_requires_a_boolean_and_a_clutch(params):
     with pytest.raises(ValueError, match='takeover'):
@@ -1848,14 +1856,16 @@ def _readied_connection(service: TeleopService, socket_path: Path, connect, quer
     return connection
 
 
-def test_each_takeover_waits_for_ready_and_only_takeovers_bound_the_frame_time(socket_path, connect):
-    with TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC) as service:
+def test_each_takeover_waits_for_ready_and_only_takeovers_get_the_installed_license(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='terms') as service:
         ordinary = _readied_connection(service, socket_path, connect)
+        assert policy_keys.LICENSE not in ordinary.session.metadata
         assert LIVE_FRAME_TIMEOUT_S not in ordinary.session.metadata
         ordinary.frame(FRAME_REQUEST)
         ordinary.close()
         for _ in range(2):
             connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+            assert connection.session.metadata[policy_keys.LICENSE] == 'terms'
             assert connection.session.metadata[LIVE_FRAME_TIMEOUT_S] == service.silence_limit
             assert connection.frame(FRAME_REQUEST) == {}
             connection.close()
@@ -1909,6 +1919,7 @@ def test_takeover_latches_a_loss_even_between_frames_and_never_hands_back(
 ):
     query = session_query(takeover=True, hand_cutoff_hz=5.0)
     connection = _readied_connection(service, socket_path, connect, query)
+    assert policy_keys.LICENSE not in connection.session.metadata
     if intervening:
         _press_a(service, connection)
     assert service.state().control == intervening

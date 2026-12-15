@@ -6,7 +6,7 @@ import pytest
 from positronic_model_server.keys import EFFECTIVE_PARAMS
 
 from positronic import keys
-from positronic.dagger.reader import RECORD_UID, _DaggerDataset
+from positronic.dagger import RECORD_UID, DaggerDataset
 from positronic.dataset import Time
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -16,14 +16,19 @@ from positronic.eval import keys as eval_keys
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, CONTROL_SOURCE, MIX, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
-from positronic.policy.keys import OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
+from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
 from positronic.teleop import protocol
 
 SOURCE = f'{OUTPUT_PREFIX}{CONTROL_SOURCE}'
+MODEL = f'{POLICY_META}.{BASE}.{SERVER}.{LICENSE}'
+OPERATOR = f'{POLICY_META}.{MANAGER}.{SERVER}.{LICENSE}'
 TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.{protocol.TAKEOVER}'
+TERMS = {'model-terms', 'operator-terms'}
 FINISHED = {
     f'{POLICY_META}.{TYPE}': Dagger.TYPE,
     TAKEOVER: protocol.SessionParams(takeover=True).to_json()[protocol.TAKEOVER],
+    MODEL: 'model-terms',
+    OPERATOR: 'operator-terms',
     eval_keys.TERMINATED: True,
     eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR,
 }
@@ -61,8 +66,8 @@ def test_one_episode_per_instruction_and_run_of_manager_steps(tmp_path):
         [BASE, MANAGER, MANAGER, MANAGER, NO_SOURCE, MANAGER, BASE, MANAGER],
         instructions={0: 'lift', 2: 'lift', 3: 'place'},
     )
-    second = write_record(tmp_path, [MANAGER])
-    ds = _DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS)
+    second = write_record(tmp_path, [MANAGER], static={name: val for name, val in FINISHED.items() if name != MODEL})
+    ds = DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
 
     assert [ep[RECORD_UID] for ep in ds] == [uid, uid, uid, uid, second]
     assert [ep[keys.TASK] for ep in ds] == ['lift', 'place', 'place', 'place', 'lift']
@@ -76,7 +81,7 @@ def test_one_episode_per_instruction_and_run_of_manager_steps(tmp_path):
 def test_camera_and_labels_stay_on_their_steps_through_migration(tmp_path):
     records, output = tmp_path / 'records', tmp_path / 'training'
     uid = write_record(records, [BASE, MANAGER, MANAGER, MANAGER, BASE], camera_steps=(0, 2, 4), repeat_at=2)
-    ds = _DaggerDataset(LocalDataset(records), [keys.JOINTS, keys.WRIST_IMAGE], LABELS)
+    ds = DaggerDataset(LocalDataset(records), [keys.JOINTS, keys.WRIST_IMAGE], LABELS, TERMS)
 
     with pos3.mirror(show_progress=False):
         assert migrate_dataset(ds, str(output)) == 1
@@ -94,7 +99,7 @@ def test_camera_and_labels_stay_on_their_steps_through_migration(tmp_path):
 
 def test_the_dataset_releases_the_camera_after_a_read(tmp_path):
     write_record(tmp_path, [MANAGER], camera_steps=(0,))
-    ds = _DaggerDataset(LocalDataset(tmp_path), [keys.WRIST_IMAGE], LABELS)
+    ds = DaggerDataset(LocalDataset(tmp_path), [keys.WRIST_IMAGE], LABELS, TERMS)
     episode = ds[0]
     camera = weakref.ref(episode[keys.WRIST_IMAGE])
     del episode
@@ -104,7 +109,7 @@ def test_the_dataset_releases_the_camera_after_a_read(tmp_path):
 @pytest.mark.parametrize('sources', [[BASE, BASE], [NO_SOURCE], [BASE, NO_SOURCE, BASE], [MIX, MANAGER]])
 def test_no_corrections_for_a_record_without_a_takeover_or_with_mixed_commands(tmp_path, sources):
     write_record(tmp_path, sources)
-    assert not _DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS)
+    assert not DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
 
 
 @pytest.mark.parametrize(
@@ -123,12 +128,24 @@ def test_no_corrections_for_a_record_without_a_takeover_or_with_mixed_commands(t
         {eval_keys.ENDED_BY: eval_keys.EndedBy.POLICY},
         {eval_keys.POLICY_END: PolicyEnd.GIVE_UP},
         {f'{POLICY_META}.{CONTROL_END}.{MANAGER}': PolicyEnd.GIVE_UP},
+        {MODEL: None},
+        {MODEL: 'restricted'},
+        {OPERATOR: None},
+        {OPERATOR: 'none'},
+        {OPERATOR: ['operator-terms']},
+        {f'{POLICY_META}.{BASE}.{LICENSE}': 'restricted'},
     ],
 )
 def test_a_refused_record_contributes_no_correction(tmp_path, changes):
     static = {k: v for k, v in {**FINISHED, **changes}.items() if v is not None}
     write_record(tmp_path, [MANAGER, BASE], static=static)
-    assert not _DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS)
+    assert not DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
+
+
+@pytest.mark.parametrize('terms', [set(), 'operator-terms', {'none'}, {' '}])
+def test_a_license_list_requires_explicit_terms(tmp_path, terms):
+    with pytest.raises(ValueError, match='license'):
+        DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, terms)
 
 
 @pytest.mark.parametrize(
@@ -142,10 +159,10 @@ def test_a_refused_record_contributes_no_correction(tmp_path, changes):
 def test_a_missing_sample_cannot_take_a_label_or_frame_from_another_step(tmp_path, observations, options, match):
     write_record(tmp_path, [BASE, MANAGER, MANAGER], **options)
     with pytest.raises(ValueError, match=match):
-        _ = _DaggerDataset(LocalDataset(tmp_path), observations, LABELS)[0]
+        _ = DaggerDataset(LocalDataset(tmp_path), observations, LABELS, TERMS)[0]
 
 
 def test_an_observation_name_does_not_include_child_signals(tmp_path):
     write_record(tmp_path, [MANAGER])
     with pytest.raises(KeyError, match=keys.ROBOT_STATE):
-        _ = _DaggerDataset(LocalDataset(tmp_path), [keys.ROBOT_STATE], LABELS)[0]
+        _ = DaggerDataset(LocalDataset(tmp_path), [keys.ROBOT_STATE], LABELS, TERMS)[0]
