@@ -901,6 +901,8 @@ def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_con
         headset.pose = _raised(_raised(HAND))
         right = keys.RIGHT_ARM
         moved = _drive_until(run, lambda step: _arm_moved(step, right, ARM_POSES[right]), obs=BIMANUAL_OBS)
+        assert moved.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(ARM_GRIPS[right])
+        assert moved.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(0.8)
         shift = _arm_target(moved, right).translation - ARM_POSES[right].translation
         np.testing.assert_allclose(np.linalg.norm(shift), 0.05, atol=1e-6)
         np.testing.assert_allclose(_arm_target(moved, left).translation, ARM_POSES[left].translation + shift, atol=1e-6)
@@ -1261,14 +1263,16 @@ def _contact_logs(caplog) -> list[str]:
 
 def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime, caplog):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
-    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    closed = {**CONTACT_OBS, keys.GRIP: 0.8}
+    free = _estimates({**closed, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    pushed = _estimates({**closed, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
     with _Headset(contact_service) as headset:
         run = _readied_run(contact_service, headset, runtime, socket_path)
         _drive(run, 0.2, pushed)
         assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
         headset.press(a=1.0)
-        _drive_until(run, _is_move, obs=free)
+        first = _drive_until(run, _is_move, obs=free)
+        assert first.commands[keys.TARGET_GRIP] == pytest.approx(closed[keys.GRIP])
         _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
         _drive(run, 0.2, pushed)
         assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
