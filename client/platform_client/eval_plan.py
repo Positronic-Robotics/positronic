@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Annotated, ClassVar, Generic, Literal, Self
 
 from platform_client.enums import CameraVantage, EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
-from platform_client.ids import OrgSlug, TransactionKey
+from platform_client.ids import OrgSlug, SubmissionId, TransactionKey
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
@@ -718,7 +718,7 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     that `request_type` names.
     """
 
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample', 'dagger')
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample', 'dagger', 'resumes')
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
@@ -741,6 +741,8 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     sample: Sample | None = None
     # A rig operator may take control of the arm and hand it back to the model in each episode.
     dagger: StrictBool | None = None
+    # The failed run of the same eval whose remaining trials this run takes. None runs every trial.
+    resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
     def _dagger_uses_an_attended_rig(self) -> Self:
@@ -819,6 +821,25 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
             raise ValueError(
                 f'the plan states retries_per_episode on {", ".join(retried)} and states its tasks: only a plan '
                 'that names an eval reads it'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_private_run_of_a_whole_named_eval_resumes_a_run(self) -> Self:
+        if self.resumes is None:
+            return self
+        if isinstance(self.request_type, NebiusCompetition):
+            raise ValueError(
+                f'a nebius_competition plan resumes the run {self.resumes}: only a private_eval plan resumes one'
+            )
+        if not self.names_an_eval:
+            raise ValueError(
+                f'the plan states its tasks and resumes the run {self.resumes}: a resume takes the remaining trials of '
+                'the eval a plan names'
+            )
+        if self.sample is not None:
+            raise ValueError(
+                f'the plan states a sample and resumes the run {self.resumes}: a resume takes every remaining trial'
             )
         return self
 

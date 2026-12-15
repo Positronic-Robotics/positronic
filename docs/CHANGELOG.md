@@ -19,6 +19,7 @@
 
 ### Platform client
 - An endpoint of a `private_eval` plan that names an eval can state `retries_per_episode`, from 0 to 10: the new tries of an episode that failed on the policy side. With no value, the platform tries such an episode 3 more times. A `nebius_competition` plan, a plan that states its tasks and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.58
+- A `private_eval` plan that names an eval can state `resumes`: the id of a failed run of the same eval. The run takes the trials that the failed run did not score. A `nebius_competition` plan, a plan that states its tasks and a plan with a `sample` refuse it. `submissions.get` shows `resumes` on the view and `combined_scores` on its eval: the score over the resumed runs and this run, as one run of the whole eval ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.61
 
 ## [0.4.15] - 2026-12-14
 
