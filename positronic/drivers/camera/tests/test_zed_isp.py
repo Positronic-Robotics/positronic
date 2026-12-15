@@ -12,6 +12,7 @@ from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
 def _registers(monkeypatch, unit: FakeExtensionUnit) -> zed_isp.ZedRegisters:
     monkeypatch.setattr(zed_isp, 'fcntl', types.SimpleNamespace(ioctl=unit.ioctl))
     monkeypatch.setattr(zed_isp.ZedRegisters, '_ANSWER_SEC', 0.0)
+    monkeypatch.setattr(zed_isp.ZedRegisters, '_FLASH_ANSWER_SEC', 0.0)
     return zed_isp.ZedRegisters(fd=3)
 
 
@@ -53,3 +54,26 @@ def test_a_register_that_reads_another_value_after_a_write_raises_an_error_that_
 def test_a_preset_outside_1_to_9_raises(monkeypatch, preset):
     with pytest.raises(ValueError, match=f'not {preset}'):
         _registers(monkeypatch, FakeExtensionUnit()).set_gamma_preset(preset)
+
+
+def test_the_stored_serial_is_the_number_in_the_serial_record_of_the_flash_memory(monkeypatch):
+    unit = FakeExtensionUnit(serial=10000002)
+
+    assert _registers(monkeypatch, unit).stored_serial() == 10000002
+    assert set(unit.sizes) == {384}
+
+
+def test_a_stored_serial_read_tries_again_until_the_camera_answers_the_serial_record(monkeypatch):
+    unit = FakeExtensionUnit(serial=10000002, blank_reads=2)
+
+    assert _registers(monkeypatch, unit).stored_serial() == 10000002
+    assert unit.flash_reads == 3
+
+
+def test_a_camera_that_answers_no_serial_record_raises_after_the_last_try(monkeypatch):
+    unit = FakeExtensionUnit()
+
+    with pytest.raises(OSError, match='not its serial record') as raised:
+        _registers(monkeypatch, unit).stored_serial()
+    assert raised.value.errno == errno.EIO
+    assert unit.flash_reads == zed_isp.ZedRegisters._SERIAL_TRIES
