@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 import pytest
-from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
+from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, TeleopOperator, Wire
 from platform_client.eval_plan import (
     _ENDPOINT_OVERRIDES,
     _PER_TASK_ONLY,
@@ -44,7 +44,7 @@ from platform_client.ids import OrgSlug, SubmissionId
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
-from positronic_evals.slug import slug_of
+from positronic_evals.slug import members_by_slug, slug_of
 from positronic_wire import registry, wire
 from pydantic import TypeAdapter, ValidationError
 
@@ -555,9 +555,12 @@ def test_a_policy_spec_is_not_empty():
 
 
 @pytest.mark.parametrize('model', [Endpoint, EndpointFile])
-def test_a_remote_endpoint_states_that_it_is_a_teleop_server(model: type[Endpoint] | type[EndpointFile]):
-    entry = model.model_validate(remote('operator', teleop=True))
-    assert entry.teleop is True
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator).values()), ids=slug_of)
+def test_a_remote_endpoint_states_who_drives_its_teleop_server(
+    model: type[Endpoint] | type[EndpointFile], operator: TeleopOperator
+):
+    entry = model.model_validate(remote('operator', teleop=slug_of(operator)))
+    assert entry.teleop is operator
     assert model.model_validate(entry.model_dump(mode='json')) == entry
     assert model.model_validate(BASELINE).teleop is None
 
@@ -565,12 +568,12 @@ def test_a_remote_endpoint_states_that_it_is_a_teleop_server(model: type[Endpoin
 @pytest.mark.parametrize('mode', ['python', 'json'])
 def test_a_remote_endpoint_without_teleop_omits_it_from_its_dump(mode: str):
     assert 'teleop' not in Endpoint.model_validate(BASELINE).model_dump(mode=mode)
-    assert Endpoint.model_validate(remote('operator', teleop=True)).model_dump(mode=mode)['teleop'] is True
+    assert Endpoint.model_validate(remote('operator', teleop='remote')).model_dump(mode=mode)['teleop'] == 'remote'
 
 
 def test_a_teleop_endpoint_keeps_its_bearer_token():
-    entry = Endpoint.model_validate(remote('operator', teleop=True, auth_token='s3cret'))
-    assert entry.teleop is True
+    entry = Endpoint.model_validate(remote('operator', teleop='remote', auth_token='s3cret'))
+    assert entry.teleop is TeleopOperator.remote
     assert entry.auth_token is not None
 
 
@@ -578,26 +581,26 @@ def test_a_plan_file_carries_teleop_into_the_plan_a_request_carries():
     plan = EvalPlan[EndpointFile].model_validate({
         'request_type': PRIVATE,
         'tasks': [SPOONS],
-        'endpoints': [remote('operator', teleop=True)],
+        'endpoints': [remote('operator', teleop='rig_operator')],
         'episodes_per_endpoint': 1,
     })
-    assert [entry.teleop for entry in plan_with_secrets_read(plan).endpoints] == [True]
+    assert [entry.teleop for entry in plan_with_secrets_read(plan).endpoints] == [TeleopOperator.rig_operator]
 
 
 @pytest.mark.parametrize('entry', [_SERVED_ENTRY, _IMAGE_ENTRY], ids=['served', 'image'])
 def test_a_served_or_an_image_endpoint_is_no_teleop_server(entry: dict):
     with pytest.raises(ValidationError, match='only a remote endpoint carries'):
-        Endpoint.model_validate({**entry, 'teleop': True})
+        Endpoint.model_validate({**entry, 'teleop': 'rig_operator'})
 
 
 def test_a_label_states_no_teleop_of_its_own():
     with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
-        Endpoint.model_validate({'name': 'operator', 'teleop': True})
+        Endpoint.model_validate({'name': 'operator', 'teleop': 'remote'})
 
 
-@pytest.mark.parametrize('option', ['true', 1])
-def test_teleop_takes_only_a_boolean(option):
-    with pytest.raises(ValidationError, match='teleop'):
+@pytest.mark.parametrize('option', [True, 'true', 1, 'INVALID', 'operator'])
+def test_teleop_takes_only_the_name_of_who_drives(option):
+    with pytest.raises(ValidationError, match="'rig_operator' or 'remote'"):
         Endpoint.model_validate(remote('operator', teleop=option))
 
 
