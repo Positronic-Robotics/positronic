@@ -109,8 +109,10 @@ def test_the_arm_meta_carries_the_box_of_the_guard_with_its_sides_in_the_order_o
     box = trace.arm_meta[roboarm_keys.WORKSPACE_BOUNDS]
     base_pose = harness.RIGHT_MOUNT.as_matrix
     assert box == {
-        roboarm_keys.BOUNDS_HASH: bounds_hash(BOX.planes(), base_pose),
+        roboarm_keys.BOUNDS_HASH: bounds_hash(BOX.planes(), base_pose, BOX.touch_speed, BOX.press_cap),
         roboarm_keys.BOUNDS_BASE_POSE: base_pose.tolist(),
+        roboarm_keys.BOUNDS_TOUCH_SPEED: BOX.touch_speed,
+        roboarm_keys.BOUNDS_PRESS_CAP: BOX.press_cap,
         roboarm_keys.BOUNDS_SIDES: [
             {
                 roboarm_keys.SIDE_NAME: 'desk',
@@ -142,8 +144,15 @@ def test_the_box_hash_is_the_hash_of_the_franka_bounds_for_the_same_box():
 
     desk = sk.Plane('desk', sk.SideKind.SURFACE, np.array([0.0, 0.0, 1.0]), 0.02, 0.006, -0.005)
     front = sk.Plane('front', sk.SideKind.SURFACE, np.array([-1.0, 0.0, 0.0]), 0.8, 0.0, -0.005)
-    assert bounds_hash([desk, front], np.eye(4)) == 'b18324065e351f39'
-    assert bounds_hash([front, desk], np.eye(4)) == 'b18324065e351f39'
+    assert bounds_hash([desk, front], np.eye(4), 0.05, 10.0) == '0db70f23eea547b4'
+    assert bounds_hash([front, desk], np.eye(4), 0.05, 10.0) == '0db70f23eea547b4'
+
+
+def test_the_touch_speed_and_the_press_cap_change_the_box_hash():
+    planes = BOX.planes()
+    known = bounds_hash(planes, np.eye(4), 0.05, 10.0)
+    assert bounds_hash(planes, np.eye(4), 0.02, 10.0) != known
+    assert bounds_hash(planes, np.eye(4), 0.05, 6.0) != known
 
 
 def test_the_joints_sent_rest_from_their_first_send_while_they_stay_within_the_rest_tolerance():
@@ -200,7 +209,7 @@ def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of
     with pimm.World() as world:
         run = _at_rest(world)
         answer = run.set_bounds(BOX).result()
-    assert answer == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix)
+    assert answer == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix, BOX.touch_speed, BOX.press_cap)
     assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == answer
 
 
@@ -267,7 +276,7 @@ def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box()
         _stream(run, hold, 2.0)  # the arm reaches the pose
         answer = run.bounds_caller(BOX)
         _stream(run, hold, 1.0)
-    assert answer.result() == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix)
+    assert answer.result() == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix, BOX.touch_speed, BOX.press_cap)
 
 
 def test_a_set_bounds_call_while_the_chain_is_lost_answers_with_its_fault():
