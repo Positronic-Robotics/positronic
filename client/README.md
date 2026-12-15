@@ -171,6 +171,17 @@ and `start_pose`. An endpoint states its count, its `cap_per_episode_sec` and it
 no other field of the cascade. `episodes_total` is a checksum a caller may state.
 `max_cap_per_episode_sec` is the upper bound on every cap a plan states, an endpoint's cap included.
 
+`clutter_objects` and `clutter` set the other objects on the table of a task. `clutter_objects` names objects of
+the object kit by their kit names, and each run lays them out beside the task's own objects. The platform then
+draws more kit objects onto the table, as many as the `clutter` block states. The named objects take the room
+under `large_cap` and `medium_cap` first, and the draw fills the room that is left. A task with no `clutter`
+block at a level and none in its catalogue entry gets the named objects and no draw. The nearest level that
+names objects replaces the list of each level above it. A list names at least one object, and each object one
+time. `submissions.create` refuses a plan `bad_request` when a name is not in the kit, or names an object that
+the task cannot have as clutter: an object of the task, an object that a noun of the task's instruction names,
+or an object that the operator cannot put back on the table fast. The refusal names the task and the object.
+`resolved` lists the named objects first in `clutter_objects`, then the drawn objects.
+
 An endpoint's cap and preset take the same order as its count: the entry on the task, then the plan
 endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
 each with its own episode window, in one random episode order. A task or the plan still states a cap and
@@ -268,6 +279,12 @@ most that many sessions open to the policy at once. A server that serves one ses
 its `image` states it: a label on a task takes the value of the plan endpoint it names. A
 `nebius_competition` plan states no limit: the run opens the published count of sessions.
 
+An endpoint of a `private_eval` plan that names an eval may state `retries_per_episode`, an integer
+from 0 to 10. It is the count of new tries of an episode after the episode fails on the policy side,
+for example on a lost session or a missed deadline. With no value, the platform tries such an episode
+3 more times. A failed try costs no credits. Only an entry that names its `address`, its `spec` or its
+`image` states it. A `nebius_competition` plan and a plan that states its tasks refuse it.
+
 An `image` endpoint may state `min_vram_gb`, the least GPU memory the image needs, in GB of 10^9
 bytes. The platform gives the run the smallest GPU slice that holds it. With no value, the image gets
 the published slice of 24192 MiB. A need that no slice of the run's GPU holds is refused at submit,
@@ -321,6 +338,29 @@ with no grant. Its credits pay for the run ([Credit accounts](#credit-accounts))
 registered user. A `served` endpoint, or a task that a grant adds, needs a grant: write to
 hi@phail.ai.
 
+### Ask for a human correction
+
+Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape: franka` or `rig_shape: yam`.
+Confirm that the platform accepts attended orders on that rig. A bimanual YAM needs a model for both arms.
+The rig operator uses a paired headset to take over and return control in the same episode.
+Keep the model as the endpoint. The rig supplies the headset and the switch limits.
+Each episode counts once, even if the operator intervenes several times.
+
+Use a model that shares the gripper frame with the headset. Confirm operator availability
+and recording rights before filing. The [example](../positronic/cli/examples/dagger_plan.yaml)
+uses a placeholder model address. Replace it and choose a task your organization can run.
+The command below submits a real request on a platform that supports DAgger.
+
+```sh
+positronic eval run --from-file=dagger_plan.yaml --org=YOUR_ORG
+```
+
+Use `positronic eval status` to check that the resolved plan carries `dagger: true`.
+The recording distinguishes the model, the operator and held steps in `policy.control.source`.
+A run with no takeover has no human corrections.
+
+### Check a request
+
 Each run of a rig plan carries `episodes`: what the run took on, and what it recorded. `done` moves
 as the rig records each episode. A finished rig plan also carries `replay`, a page that plays back its
 episodes, `report`, a page that shows their results, and `outcome`, the kept, judged and successful
@@ -356,7 +396,9 @@ recorded part. A level that states a side lays out that side. The platform recor
 `clutter` block that a plan states for the task, and one table for a plan that states none, drawn within the
 task's own block. A later plan with the same seed that states the same block, or states none, lays out the
 recorded table, whatever block the task catalogue gives the task now. A plan that states another block draws
-its own table and records it. `submissions.create` refuses a plan `bad_request` when the task no longer offers
+its own table and records it. A recorded table holds the drawn objects alone, so a later plan lays out the
+objects that it names and the recorded objects beside them. An object that the plan names and the recorded table
+holds goes on the table one time. `submissions.create` refuses a plan `bad_request` when the task no longer offers
 a recorded side or no longer defines a recorded camera mount, or when an object of the recorded table has left
 the kit or the task now names it. The refusal names the task and the side, the mount or the object. To file
 the plan, state the side, state another `clutter` block, or state another `scene_seed`. Another organization
