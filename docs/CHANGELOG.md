@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Platform client
+- With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
+
 ## [0.4.16] - 2026-12-15
 
 This release requires `positronic-platform-client` 0.47.62 and `positronic-evals` 0.2.29. A private Franka or YAM plan can request human corrections. The platform must enable attended orders for the rig type. The operator at the rig uses a paired headset to take control and return it to the model. The release also adds a USB driver for ZED cameras and a way to record values during a policy run.
@@ -43,7 +46,6 @@ Wrist camera mount ([#1693](https://github.com/Positronic-Robotics/positronic/pu
 Camera and arm settings ([#1741](https://github.com/Positronic-Robotics/positronic/pull/1741), [#1742](https://github.com/Positronic-Robotics/positronic/pull/1742), [#1747](https://github.com/Positronic-Robotics/positronic/pull/1747)). CRON controller model ([#1746](https://github.com/Positronic-Robotics/positronic/pull/1746)). YAM joint rest time ([#1757](https://github.com/Positronic-Robotics/positronic/pull/1757)). Trossen workspace updates ([#1749](https://github.com/Positronic-Robotics/positronic/pull/1749)).
 
 ### Platform client
-- With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
 - A `remote` endpoint of a plan can state `teleop`: the server at its address is a teleop server, and a person drives the arm through it in place of a policy. The value tells who wears the headset: `rig_operator` is the operator at the rig, with the rig's headset, and `remote` is a person away from the rig, with a headset of their own. The platform decides which organizations may run a teleop endpoint. With no value, the dump of the plan leaves the field out. A `served` endpoint, an `image` endpoint and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.62
 - Private YAM plans can request human corrections with `dagger: true` on an equipped platform. The client version is 0.47.59.
 - Private Franka plans can request human corrections with `dagger: true` on a platform that supports them. The client version is 0.47.57.
