@@ -7,9 +7,9 @@ Three solvers for reconstructing joint-space targets from recorded EE targets:
 """
 
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from functools import lru_cache, partial
-from typing import Any
+from typing import Any, TypeVar
 
 import mujoco as mj
 import numpy as np
@@ -208,7 +208,30 @@ def _nullspace_method(jac_joints, delta, regularization_strength):
     return np.linalg.lstsq(hess_approx, joint_delta, rcond=-1)[0]
 
 
-def qpos_from_site_pose(
+T = TypeVar('T')
+
+
+def run_to_end(steps: Generator[Any, None, T]) -> T:
+    """Run ``steps`` to its end and return its value."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def qpos_from_site_pose(model, data, site_id, dof_indices, target_pos, target_quat, **options: Any):
+    """``site_pose_steps`` run to its end, with ``options`` as its keyword arguments."""
+    return run_to_end(site_pose_steps(model, data, site_id, dof_indices, target_pos, target_quat, **options))
+
+
+def _site_kinematics(model, data) -> None:
+    """Compute the site poses and the Jacobian inputs of ``data`` from its ``qpos``."""
+    mj.mj_kinematics(model, data)
+    mj.mj_comPos(model, data)
+
+
+def site_pose_steps(
     model,
     data,
     site_id,
@@ -223,13 +246,14 @@ def qpos_from_site_pose(
     max_update_norm=2.0,
     progress_thresh=20.0,
     max_steps=100,
-):
-    """Levenberg-Marquardt IK for a site's 6-DoF pose, searched in place on ``data``.
+) -> Generator[int, None, tuple[np.ndarray, float, bool]]:
+    """Levenberg-Marquardt IK for a site's 6-DoF pose, searched in place on ``data``. It yields 1 after each step.
 
     Warm-starts from ``data.qpos`` and perturbs only ``dof_indices`` until site ``site_id``
     reaches ``target_pos``/``target_quat``. Returns ``(qpos, err_norm, success)``: ``qpos`` is the
     ``data.qpos`` view, set to the iterate with the lowest ``err_norm``, and ``success`` is whether
-    that ``err_norm`` is below ``tol``.
+    that ``err_norm`` is below ``tol``. ``data`` holds the kinematics and the centers of mass of that
+    iterate, which the Jacobian needs, and no other computed field.
     """
     dof_indices = np.asarray(dof_indices)
     jac = np.empty((6, model.nv))
@@ -241,7 +265,7 @@ def qpos_from_site_pose(
     neg_site_xquat = np.empty(4)
     err_rot_quat = np.empty(4)
 
-    mj.mj_fwdPosition(model, data)
+    _site_kinematics(model, data)
     site_xpos = data.site_xpos[site_id]
     site_xmat = data.site_xmat[site_id]
 
@@ -274,12 +298,13 @@ def qpos_from_site_pose(
 
         update_nv[dof_indices] = update_joints
         mj.mj_integratePos(model, data.qpos, update_nv, 1.0)
-        mj.mj_fwdPosition(model, data)
+        _site_kinematics(model, data)
+        yield 1
 
     if not np.array_equal(data.qpos, best_qpos):
         data.qpos[:] = best_qpos
-        mj.mj_fwdPosition(model, data)
-    return data.qpos, best_err, bool(best_err < tol)
+        _site_kinematics(model, data)
+    return data.qpos, float(best_err), bool(best_err < tol)
 
 
 class _SolverBase:
