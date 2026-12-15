@@ -547,6 +547,12 @@ class TeleopService:
         self._server.shutdown()
         self._thread.join(timeout=10)
 
+    def _newest_sample(self) -> _Sample | None:
+        """The newest sample, or None when it is older than the silence limit. Hold the lock."""
+        if time.monotonic_ns() - self._sample.taken_ns > self.silence_limit * 1e9:
+            return None
+        return self._sample
+
     def take_sample(
         self, poses: Mapping[str, geom.Transform3D | None], buttons: Mapping[str, ControllerButtons | None]
     ) -> None:
@@ -1075,12 +1081,6 @@ class TeleopService:
             raise TrialNotStarted('the teleoperator cancelled the trial')
         not_ready = 'the teleoperator was not ready within the ready limit of the service'
         raise TrialNotStarted(not_ready if tracked_in_wait else f'{not_ready}, and no controller data came in the wait')
-
-    def _newest_sample(self) -> _Sample | None:
-        """The newest sample, or None when it is older than the silence limit. Hold the lock."""
-        if time.monotonic_ns() - self._sample.taken_ns > self.silence_limit * 1e9:
-            return None
-        return self._sample
 
     def next_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Take the state of the arms in ``request``, and answer with the element of the next frame: the target of the

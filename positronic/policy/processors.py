@@ -33,6 +33,7 @@ from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.executor import check_synchronous_inference
 from positronic.policy.keys import ACTION_FPS, END
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 from positronic.utils.lazy import LazyDict, OverlayMapping
@@ -85,6 +86,8 @@ class HoldLatestCommands(Policy):
         self._synchronous = synchronous
 
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
+        if self._synchronous:
+            check_synchronous_inference(runtime)
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None
         next_poll_ns = runtime.time_ns
