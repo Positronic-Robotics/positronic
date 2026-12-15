@@ -67,12 +67,9 @@ ARM_DAMPING = (5.0, 5.0, 5.0, 1.5, 1.5, 1.5)
 ARM_EFFORT = (28.0, 28.0, 28.0, 10.0, 10.0, 10.0)
 ARM_VELOCITY = (5.0, 5.0, 5.0, 20.0, 20.0, 20.0)
 ARM_ARMATURE = (0.032, 0.032, 0.032, 0.0018, 0.0018, 0.0018)
-# Finger drive per finger, in N/m, N s/m, N and m/s. The effort limit caps the grasp force of each finger. These values
-# are assumed: no measured grasp force of the linear_4310 gripper is available.
-FINGER_STIFFNESS = 10000.0
-FINGER_DAMPING = 50.0
-FINGER_EFFORT = 40.0
-FINGER_VELOCITY = 0.2
+# A finger collider material combines its friction with the other part by 'max', as MuJoCo does at equal priority. A
+# pad friction above the part's friction is then the contact friction, as ABC's priority 2 pads make it.
+FINGER_FRICTION_COMBINE = 'max'
 # The i2rt joint limits.
 ARM_LIMITS = (
     (-2.61799, 3.14159),
@@ -220,12 +217,43 @@ AMBIENT_COLOR_SETTING = '/rtx/sceneDb/ambientLightColor'
 AMBIENT_COLOR = (0.1, 0.1, 0.1)  # RTX's default, kept so that ``ambient`` keeps its calibration
 
 
+@dataclass(frozen=True)
+class Fingers:
+    """The drive of each finger joint and the friction of the finger colliders.
+
+    ``effort`` caps the grasp force of each finger. ``armature`` None keeps the value of the URDF import. A friction of
+    None leaves those colliders on the scene's default material.
+    """
+
+    stiffness: float  # N/m
+    damping: float  # N s/m
+    effort: float  # N
+    velocity: float  # m/s
+    armature: float | None  # kg
+    pad_friction: float | None
+    carriage_friction: float | None
+
+
+# Assumed values: no measured grasp force of the linear_4310 gripper is available.
+YAMBOX_FINGERS = Fingers(
+    stiffness=10000.0, damping=50.0, effort=40.0, velocity=0.2, armature=None, pad_friction=None, carriage_friction=None
+)
+# The ``finger`` class of ABC's YAM model: a position actuator of kp 400 and kv 14 with no force range, armature 0.1.
+# ABC caps neither the force nor the speed; kp 400 over the 0.0475 m travel gives at most 19 N, so these caps never
+# bind. The pads are ABC's pad boxes, friction 4.0 at priority 2; the carriage is ABC's finger capsules, friction 2.0.
+# The joint frictionloss of 0.1 N stays out: PhysX's joint friction is a coefficient, not a force.
+ABC_FINGERS = Fingers(
+    stiffness=400.0, damping=14.0, effort=100.0, velocity=10.0, armature=0.1, pad_friction=4.0, carriage_friction=2.0
+)
+
+
 @dataclass(frozen=True, eq=False)
 class Station:
     """Where the two arms stand and how the env sees and steps them: one station of the robot.
 
     ``YAMBOX`` is the YAM rig, ``ABC`` the station of Amazon ABC's sim scenes. The plate footprint and the arms are the
-    same at each; the mounts, the plate thickness, the stand, the start pose, the cameras and the control period differ.
+    same at each; the mounts, the plate thickness, the stand, the start pose, the cameras, the control period and the
+    finger drive and friction differ.
     """
 
     name: str
@@ -240,6 +268,7 @@ class Station:
     physics_dt: float  # s
     decimation: int  # physics steps per action
     look: Look | None  # None keeps RoboLab's sphere light, home office background and the URDF import's colours
+    fingers: Fingers
 
 
 YAMBOX = Station(
@@ -255,6 +284,7 @@ YAMBOX = Station(
     physics_dt=1 / 120,
     decimation=8,
     look=None,
+    fingers=YAMBOX_FINGERS,
 )
 
 # positronic's ABC eval renders ABC's cameras at 416 x 260, with square pixels.
@@ -325,6 +355,7 @@ ABC = Station(
     physics_dt=0.0085,
     decimation=4,
     look=ABC_LOOK,
+    fingers=ABC_FINGERS,
 )
 STATIONS = {station.name: station for station in (YAMBOX, ABC)}
 
@@ -417,7 +448,7 @@ def _joint_frame(joint: ET.Element) -> np.ndarray:
     return frame
 
 
-def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str) -> list[ET.Element]:
+def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str, fingers: Fingers) -> list[ET.Element]:
     """The links and joints of one arm, renamed with ``<side>_``, with collisions, limits and the finger mimic."""
     joints = {j.attrib['name']: j for j in source.findall('joint')}
     out = []
@@ -450,7 +481,7 @@ def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str) -> list[ET.Elem
             lower, upper = ARM_LIMITS[i]
             effort, velocity = ARM_EFFORT[i], ARM_VELOCITY[i]
         else:
-            lower, upper, effort, velocity = FINGER_CLOSED, FINGER_OPEN, FINGER_EFFORT, FINGER_VELOCITY
+            lower, upper, effort, velocity = FINGER_CLOSED, FINGER_OPEN, fingers.effort, fingers.velocity
             if name == FINGER_MIMIC_JOINT:
                 ET.SubElement(new, 'mimic', joint=f'{side}_{FINGER_JOINT}', multiplier='1', offset='0')
         limit.attrib.update(lower=_fmt([lower]), upper=_fmt([upper]), effort=_fmt([effort]), velocity=_fmt([velocity]))
@@ -481,7 +512,7 @@ def bimanual_urdf(source: Path = I2RT_URDF, station: Station = YAMBOX) -> str:
         _origin(mount, mount_xyz(side, station), (0.0, 0.0, 0.0))
         ET.SubElement(mount, 'parent', link='base_plate')
         ET.SubElement(mount, 'child', link=f'{side}_base')
-        robot.extend(_prefixed_arm(arm, source.parent, side))
+        robot.extend(_prefixed_arm(arm, source.parent, side, station.fingers))
     ET.indent(robot, space='  ')
     return '<?xml version="1.0"?>\n' + ET.tostring(robot, encoding='unicode') + '\n'
 
