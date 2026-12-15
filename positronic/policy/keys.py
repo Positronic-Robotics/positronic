@@ -90,6 +90,20 @@ class CallLog:
     SHA256 = 'sha256'
 
 
+class PlanLog:
+    """The series that an inference schedule records with ``Runtime.record`` for each answer it reads, under ``NAME``.
+
+    ``CHUNK`` holds each numeric command value of the chunk as f'{CHUNK}.<channel><suffix>'.
+    """
+
+    NAME = 'plan'
+    ID = 'id'
+    USED = 'used'
+    START_NS = 'start_ns'
+    LEN = 'len'
+    CHUNK = 'chunk'
+
+
 class RTC:
     """Observation fields describing the scheduler's remaining plan and timing."""
 

@@ -49,7 +49,7 @@ dependencies = [
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
     "positronic-wire[websocket,grpc]==0.12.12",
-    "positronic-model-server[websocket,grpc]==0.3.20",
+    "positronic-model-server[websocket,grpc]==0.3.21",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
     "positronic-eval-vocabulary==0.7.8",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
@@ -99,7 +99,7 @@ hardware = [
 # The Franka arm, apart from `hardware`, because `positronic-franka` ships no wheel: it builds against a
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
-    "positronic-franka>=0.12.12; sys_platform == 'linux'",
+    "positronic-franka>=0.12.13; sys_platform == 'linux'",
     # The arm model that a guard of the arm needs. Its wheels are for Linux only.
     "shared-kinematics>=0.1.7; sys_platform == 'linux'",
 ]
