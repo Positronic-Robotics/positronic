@@ -23,7 +23,7 @@ _NUMBERS = (bool, float, np.bool_, np.integer, np.floating)
 # The range of a Python int that the recording stores.
 _INT64 = range(-(2**63), 2**63)
 # The dtype kinds of an array that the log keeps: bool, signed integer, unsigned integer and float.
-_ARRAY_KINDS = 'biuf'
+ARRAY_KINDS = 'biuf'
 # The bytes of the widest NumPy number that the recording stores.
 _WIDEST_NUMBER = 8
 
@@ -123,7 +123,7 @@ class EpisodeLog:
             return ENTRY_BYTES
         if isinstance(value, str | bytes):
             return ENTRY_BYTES + len(value)
-        if isinstance(value, np.ndarray) and value.ndim == 1 and value.dtype.kind in _ARRAY_KINDS:
+        if isinstance(value, np.ndarray) and value.ndim == 1 and value.dtype.kind in ARRAY_KINDS:
             return ENTRY_BYTES + value.nbytes
         return None
 
