@@ -1432,11 +1432,19 @@ def test_a_plan_that_states_its_tasks_takes_no_sample():
         a_plan(sample={'count': 1})
 
 
-@pytest.mark.parametrize('other', [{'rig_shape': 'yam'}, {'eval': 'fake.smoke', 'tasks': []}])
-def test_dagger_requires_an_attended_franka_with_explicit_tasks(other):
-    plan = {'request_type': PRIVATE, 'endpoints': [remote('base')], 'tasks': [SPOONS], 'episodes_per_endpoint': 1}
-    with pytest.raises(ValidationError, match='DAgger needs a private Franka plan'):
-        EvalPlan.model_validate({**plan, **other, 'dagger': True})
+@pytest.mark.parametrize(
+    'other',
+    [
+        {'rig_shape': 'molmospaces'},
+        {'rig_shape': 'robolab'},
+        {'rig_shape': 'abc'},
+        {'eval': 'fake.smoke', 'tasks': []},
+        {'request_type': {'type': 'nebius_competition'}},
+    ],
+)
+def test_dagger_requires_an_attended_rig_with_explicit_tasks(other):
+    with pytest.raises(ValidationError, match='DAgger needs a private Franka or YAM plan'):
+        a_plan(**other, dagger=True)
 
 
 @pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])

@@ -356,6 +356,7 @@ class TeleopService:
         contact_approach_sec: float = 0.1,
         contact_bridge_frames: int = 2,
         grip_catch: float = 0.05,
+        intervention_license: str | None = None,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -379,6 +380,11 @@ class TeleopService:
         for name, value in limits:
             check_finite_positive(value, name)
         check_finite_nonnegative(grip_catch, 'grip_catch')
+        if intervention_license is not None and (
+            not isinstance(intervention_license, str) or not intervention_license.strip()
+        ):
+            raise ValueError('intervention_license must be a nonempty string')
+        self.intervention_license = intervention_license
         if contact_lag_down > 1:
             raise ValueError(f'contact_lag_down is a cosine, so it must not exceed 1, got {contact_lag_down:g}')
         self.contact_force = contact_force
@@ -1279,9 +1285,12 @@ class TeleopSession(Session):
         on_close: Callable[[], None],
     ):
         # Each H.264 frame must reach the decoder in the order the client encoded it.
+        license = service.intervention_license
         metadata: dict[str, Any] = {}
         if settings.takeover:
             metadata[LIVE_FRAME_TIMEOUT_S] = service.silence_limit
+            if license is not None:
+                metadata[policy_keys.LICENSE] = license
         super().__init__(client_stack, max_in_flight=1, metadata=metadata)
         self._service = service
         self._cameras = settings.cameras

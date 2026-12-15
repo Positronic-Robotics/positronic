@@ -63,9 +63,12 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
 
 
-def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path):
+@pytest.mark.parametrize('shape', ['franka', 'yam'])
+def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape):
     platform.answer(FILED)
-    run_command(run, from_file=a_plan_file(tmp_path, 'plan.yaml', PLAN_YAML + 'dagger: true\n'))
+    plan = PLAN_YAML + f'rig_shape: {shape}\ndagger: true\n'
+    run_command(run, from_file=a_plan_file(tmp_path, 'plan.yaml', plan))
+    assert platform.body['rig_shape'] == shape
 
     assert platform.body['dagger'] is True
     assert platform.body['episodes_per_endpoint'] == 4

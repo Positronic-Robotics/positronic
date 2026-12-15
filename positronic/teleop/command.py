@@ -309,6 +309,7 @@ def serve(
     ``--controller_axes=None`` counts the moves in the axes of the headset.
     When control of an arm comes on, its grip command stays at the held grip until the trigger is within ``grip_catch``
     of it or passes it.
+    ``POSITRONIC_INTERVENTION_LICENSE`` in the environment states the terms for takeovers only.
     ``contact_force`` in newtons and ``contact_lag`` in metres buzz the controller of an arm under control at the start
     of a contact (`ContactSense`). Each one turns on its rule, and None turns it off. By the force rule, a contact
     starts on a change of the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds,
@@ -364,6 +365,7 @@ def serve(
         contact_approach_sec=contact_approach_sec,
         contact_bridge_frames=contact_bridge_frames,
         grip_catch=grip_catch,
+        intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
     )
     headset = _Headset(service, webxr.video_fps, webxr.frontend)
     ready_text = (

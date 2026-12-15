@@ -10,6 +10,7 @@
 - `python -m positronic.drivers.camera.zed_uvc_fit` fits the CPU rectification of a ZED to images that the ZED SDK made of the same view. It matches SIFT features between raw side-by-side frames and the SDK images, and reports the residual in pixels for each distortion model and each reading of the stereo extrinsics, with and without a turn of the camera and a free output camera. It also compares the colour of the warped raw image with the SDK image
 
 ### Platform client
+- Private YAM plans can request human corrections with `dagger: true` on an equipped platform. The client version is 0.47.59.
 - Private Franka plans can request human corrections with `dagger: true` on a platform that supports them. The client version is 0.47.57.
 - A plan or a task can name `clutter_objects`: objects of the object kit, by their kit names, that go on the table of each run beside the task's own objects. The `clutter` draw adds its count on top of them, in the room that the named objects leave under the caps. A list names at least one object, and each object one time. `positronic-platform-client` goes to 0.47.56
 
