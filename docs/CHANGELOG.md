@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Platform client
+- A `private_eval` plan that states its tasks can state `resumes`: the id of a failed rig plan of the same org. It states the tasks, the endpoint names and the episode counts of the first run again, and the run takes the episodes that the failed plan did not record ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.64
+
 ## [0.4.17] - 2026-12-15
 
 A remote headset wearer can correct a model and return control within one private DAgger episode. The organization needs `rig_teleop` approval and a compatible platform. An operator stays at the rig. The plan does not connect the headset or enable orders. See [#1777](https://github.com/Positronic-Robotics/positronic/pull/1777).

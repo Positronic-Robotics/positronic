@@ -757,7 +757,7 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     # The headset wearer may take over and hand control back to the model in each episode.
     dagger: StrictBool | None = None
     dagger_operator: Slugged[TeleopOperator] | None = None
-    # The failed run of the same eval whose remaining trials this run takes. None runs every trial.
+    # The failed run, of the same eval or tasks, whose remaining trials this run takes. None runs every trial.
     resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
@@ -849,17 +849,12 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         return self
 
     @model_validator(mode='after')
-    def _only_a_private_run_of_a_whole_named_eval_resumes_a_run(self) -> Self:
+    def _only_a_private_run_of_every_trial_resumes_a_run(self) -> Self:
         if self.resumes is None:
             return self
         if isinstance(self.request_type, NebiusCompetition):
             raise ValueError(
                 f'a nebius_competition plan resumes the run {self.resumes}: only a private_eval plan resumes one'
-            )
-        if not self.names_an_eval:
-            raise ValueError(
-                f'the plan states its tasks and resumes the run {self.resumes}: a resume takes the remaining trials of '
-                'the eval a plan names'
             )
         if self.sample is not None:
             raise ValueError(
