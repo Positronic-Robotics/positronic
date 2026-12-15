@@ -42,19 +42,19 @@ def only_keep_written_signals(static: dict[str, Any], written: set[str]) -> dict
     }
 
 
-def rig_config_meta(config: cfn.Config) -> dict[str, Any]:
-    """The static meta that records ``config`` under ``RIG_CONFIG``: its tree with the defaults of each target, as JSON
-    data, with each secret redacted."""
-    tree = to_jsonable_python(config.to_dict(defaults=True), fallback=_config_leaf_as_json)
-    return {eval_keys.RIG_CONFIG: redact_secrets(tree)}
-
-
 def _config_leaf_as_json(value: Any) -> Any:
     if isinstance(value, np.ndarray | np.generic):
         return value.tolist()
     if isinstance(value, type | FunctionType | BuiltinFunctionType):
         return f'{INSTANTIATE_PREFIX}{value.__module__}.{value.__qualname__}'
     return repr(value)
+
+
+def rig_config_meta(config: cfn.Config) -> dict[str, Any]:
+    """The static meta that records ``config`` under ``RIG_CONFIG``: its tree with the defaults of each target, as JSON
+    data, with each secret redacted."""
+    tree = to_jsonable_python(config.to_dict(defaults=True), fallback=_config_leaf_as_json)
+    return {eval_keys.RIG_CONFIG: redact_secrets(tree)}
 
 
 @dataclass
