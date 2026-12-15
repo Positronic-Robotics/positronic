@@ -993,6 +993,19 @@ class SlowModel:
         self._pending = None
 
 
+def test_a_required_first_reply_precedes_any_step(execution):
+    runtime, _ = execution
+    poll = HoldLatestCommands(fps=10, wait_for_first=True)
+    infer = Mock(side_effect=ConnectionError('lost'))
+    run = runtime.start(poll, infer)
+    with pytest.raises(ConnectionError, match='lost'):
+        run.send({})
+    infer.assert_called_once_with({})
+    run = runtime.start(poll, lambda obs: [{MOTOR: 1}])
+    assert run.send({}).commands == {MOTOR: 1}
+    run.close()
+
+
 def test_hold_latest_commands_replaces_the_whole_reply(execution, monkeypatch):
     runtime, clock = execution
     model = SlowModel(runtime)

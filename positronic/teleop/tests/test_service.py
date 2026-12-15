@@ -65,7 +65,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
-from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
+from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
@@ -1811,11 +1811,13 @@ def test_each_takeover_waits_for_ready_and_only_takeovers_get_the_installed_lice
     with TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='terms') as service:
         ordinary = _readied_connection(service, socket_path, connect)
         assert policy_keys.LICENSE not in ordinary.session.metadata
+        assert LIVE_FRAME_TIMEOUT_S not in ordinary.session.metadata
         ordinary.frame(FRAME_REQUEST)
         ordinary.close()
         for _ in range(2):
             connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
             assert connection.session.metadata[policy_keys.LICENSE] == 'terms'
+            assert connection.session.metadata[LIVE_FRAME_TIMEOUT_S] == service.silence_limit
             assert connection.frame(FRAME_REQUEST) == {}
             connection.close()
             _until_cleared(service)

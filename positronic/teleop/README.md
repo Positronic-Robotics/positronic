@@ -95,6 +95,8 @@ gripper.
 
 Use `session_query(takeover=True)` for the teleop manager of a one-arm DAgger run. This mode requires a clutch.
 Keep the right controller in view from Ready until the trial ends.
+The model waits for the first headset frame. A dropped first reply ends the attempt.
+The headset service bounds each reply by its controller silence limit.
 
 1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
 2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
