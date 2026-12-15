@@ -938,6 +938,12 @@ class TeleopService:
                 lines.append(Badge(f'{name} off{cause} ({clutch}: on)', self.CONTROL_OFF_COLOUR))
         return lines
 
+    @staticmethod
+    def _lost_controllers(arms: Collection[str | None]) -> str:
+        if len(arms) > 1:
+            return 'both controllers'
+        return f'the {ARM_CONTROLLERS[next(iter(arms))]} controller'
+
     def _text_of(self, snapshot: _ViewSnapshot, task: bool) -> ViewText:
         footer = (CAMERA_HINT,)
         match snapshot.state.phase:
@@ -1075,12 +1081,6 @@ class TeleopService:
         if time.monotonic_ns() - self._sample.taken_ns > self.silence_limit * 1e9:
             return None
         return self._sample
-
-    @staticmethod
-    def _lost_controllers(arms: Collection[str | None]) -> str:
-        if len(arms) > 1:
-            return 'both controllers'
-        return f'the {ARM_CONTROLLERS[next(iter(arms))]} controller'
 
     def next_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Take the state of the arms in ``request``, and answer with the element of the next frame: the target of the
