@@ -22,6 +22,7 @@ from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
     BT601_LIMITED,
     DEFAULT_RECTIFICATION,
+    CameraMatrix,
     Rectification,
     Resolution,
     YuvToRgb,
@@ -682,6 +683,86 @@ def test_the_sharpening_clips_a_strong_edge_to_0_and_255(monkeypatch):
     near, _, _ = _middle_row_at_the_step(_first_image(camera))
 
     assert near.min() == 0 and near.max() == 255
+
+
+def test_the_meta_of_a_camera_states_the_uvc_driver_its_serial_its_stream_and_its_image_settings(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), gamma_preset=5)
+
+    meta = camera.meta
+
+    assert {name: meta[name] for name in ('driver', 'serial', 'resolution', 'fps', 'gamma_preset')} == {
+        'driver': 'uvc',
+        'serial': ZED_2I_SERIAL,
+        'resolution': 'hd720',
+        'fps': 30,
+        'gamma_preset': 5,
+    }
+    assert meta['controls'] == [[name, value] for name, value in zed_uvc.ZED_SDK_IMAGE_SETTINGS]
+
+
+def test_the_meta_of_a_camera_states_its_colour_conversion_its_sharpening_and_its_border_colour(monkeypatch):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, colour=BT601_FULL, sharpening=0.25, border_rgb=(40, 80, 120))
+
+    meta = camera.meta
+
+    assert meta['colour'] == {'matrix': [list(row) for row in BT601_FULL.matrix], 'y_offset': BT601_FULL.y_offset}
+    assert meta['sharpening'] == 0.25
+    assert meta['border_rgb'] == [40, 80, 120]
+
+
+def test_the_meta_of_a_camera_states_the_sharpening_of_the_sdk_by_default(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    assert camera.meta['sharpening'] == zed_uvc.SDK_SHARPENING
+
+
+def test_the_meta_of_a_camera_carries_the_factory_calibration_that_it_reads(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+
+    recorded = camera.meta['calibration']
+
+    assert recorded['resolution'] == 'hd720'
+    for side, lens in (('left', calibration.left), ('right', calibration.right)):
+        assert recorded[side]['model'] == lens.model.value
+        np.testing.assert_array_equal(recorded[side]['camera_matrix'], lens.camera_matrix)
+        np.testing.assert_array_equal(recorded[side]['distortion'], lens.distortion)
+    np.testing.assert_array_equal(recorded['rotation_vector'], calibration.rotation_vector)
+    np.testing.assert_array_equal(recorded['translation'], calibration.translation)
+
+
+def test_the_meta_of_a_camera_with_a_camera_matrix_states_it_as_the_setting_and_as_the_camera_of_the_image(monkeypatch):
+    matrix = CameraMatrix(Resolution.HD720, 700.5, 701.25, 640.125, 360.0625)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, rectification=Rectification(camera=matrix))
+
+    meta = camera.meta
+
+    assert meta['rectification']['camera'] == {
+        'resolution': 'hd720',
+        'fx': 700.5,
+        'fy': 701.25,
+        'cx': 640.125,
+        'cy': 360.0625,
+    }
+    assert meta['camera_matrix'] == [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
+
+
+def test_the_meta_of_a_camera_with_the_default_rectification_states_the_rectified_camera_of_the_image(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+
+    meta = camera.meta
+
+    assert meta['rectification'] == {
+        'model': None,
+        'stereo': 'negated_baseline',
+        'alpha': 0.0,
+        'camera': 'rectified',
+        'focal_px': None,
+    }
+    np.testing.assert_allclose(meta['camera_matrix'], rectified_left(calibration, DEFAULT_RECTIFICATION)[1])
 
 
 def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):
