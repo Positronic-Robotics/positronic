@@ -91,6 +91,27 @@ command, it holds at the grip of the arm. The grip follows the trigger or the sl
 or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
 gripper.
 
+### Take over from a model
+
+Use `session_query(takeover=True)` for the teleop manager of a one-arm DAgger run. This mode requires a clutch.
+Keep the right controller in view from Ready until the trial ends.
+
+1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
+2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
+3. Use the trigger to catch the grip. Each takeover starts from the last grip command that `SwitchHold` sent.
+   Without that command, the service uses the measured grip.
+4. Press **A** again to hand control back to the model. You can take over again.
+5. Hold **B** for Complete or hold the stick for Give up.
+
+The headset shows the selected source. The rig can hold a command at a switch.
+Loss of the right pose or buttons fails the trial, even while the model drives.
+So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
+Each new takeover session waits for Ready, including a reconnect.
+
+If a license covers the interventions, start `positronic teleop` with `--intervention_license=<license>` on the operator station.
+Use the license that applies to these interventions. The episode records it in `inference.policy.manager.server.license`.
+The service states no license by default. A run cannot supply one in its query.
+
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
@@ -400,6 +421,7 @@ one service serves runs with different parameters. A parameter that the run does
 |---|---|---|
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
+| `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
@@ -490,7 +512,7 @@ and vary how you come to the object.
   A Ctrl-C during the wait closes the session, and the service stops the wait.
 - The service serves one session at a time, and refuses a second one. Each trial opens a new session.
 - The scripted headset sends only the right controller, so it does the trials of one-arm sessions only.
-- When the connection drops after the first frame request and before the second one, the client opens the session
+- In ordinary teleop, when the connection drops after the first frame request and before the second one, the client opens the session
   again. The trial goes on with no second Ready. The service keeps such a trial for 45 s. A session that ends before
   its first frame request ends its trial at once, so the next session waits for Ready.
 - Each frame request carries the camera images, so the images go at the rate of the frames, about the rate of the
