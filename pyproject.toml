@@ -268,7 +268,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 # Search roots, not a list of suites, so a new `tests/` directory is collected without being registered
-testpaths = ["client", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
+testpaths = ["client", "docker", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
 python_files = ["test_*.py", "*_test.py"]
 addopts = [
     # The suite waits on spawned processes and sockets about as much as it computes, so it scales with cores.
