@@ -26,20 +26,25 @@ def test_the_limits_keep_a_read_only_copy_of_each_value():
         limits.jerk[0] = 1.0
 
 
+ONES = [1.0, 1.0]
+
+
 @pytest.mark.parametrize(
-    'fields',
+    ('speed', 'accel', 'jerk'),
     [
-        {'speed': [1.0, 0.0]},
-        {'speed': [1.0, -1.0]},
-        {'accel': [1.0, np.inf]},
-        {'jerk': [1.0, np.nan]},
-        {'speed': [[1.0, 1.0]]},
-        {'speed': [1.0]},
+        ([1.0, 0.0], ONES, ONES),
+        ([1.0, -1.0], ONES, ONES),
+        (ONES, [1.0, np.inf], ONES),
+        (ONES, ONES, [1.0, np.nan]),
+        ([ONES], ONES, ONES),
+        ([1.0], ONES, ONES),
     ],
 )
-def test_the_limits_refuse_a_value_that_is_not_finite_and_positive_or_a_count_of_joints_that_differs(fields):
+def test_the_limits_refuse_a_value_that_is_not_finite_and_positive_or_a_count_of_joints_that_differs(
+    speed, accel, jerk
+):
     with pytest.raises(ValueError):
-        JointMotionLimits(**({'speed': [1.0, 1.0], 'accel': [1.0, 1.0], 'jerk': [1.0, 1.0]} | fields))
+        JointMotionLimits(speed=np.array(speed), accel=np.array(accel), jerk=np.array(jerk))
 
 
 def test_a_share_of_a_step_keeps_each_joint_within_its_own_speed_limit_and_keeps_the_line():
