@@ -68,13 +68,6 @@ class Rollout:
     cancelled: Callable[[], bool] | None = None
 
 
-# The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
-_SCHEDULE_ATTRS = {
-    telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS: f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}',
-    telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS: f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}',
-}
-
-
 class _MsCounts:
     """Count durations in milliseconds: all of them, the ones at or above each bound, and their sum."""
 
@@ -249,11 +242,25 @@ class _EpisodeTelemetry:
             encodes.bins[bisect_left(self._SLOW_ENCODE_NS, encode_ns)] += 1
             encodes.sum_ns += encode_ns
 
+    # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
+    _SCHEDULE_ATTRS = {
+        attr: f'{eval_keys.SCHEDULE}.{name}'
+        for attr, name in (
+            (telemetry_keys.ATTR_WAYPOINTS_SCHEDULED, eval_keys.SCHEDULED),
+            (telemetry_keys.ATTR_WAYPOINTS_EMITTED, eval_keys.EMITTED),
+            (telemetry_keys.ATTR_WAYPOINTS_DROPPED, eval_keys.DROPPED),
+            (telemetry_keys.ATTR_WAYPOINTS_LATE_SUM_MS, eval_keys.LATE_SUM_MS),
+            (telemetry_keys.ATTR_WAYPOINTS_LATE_MAX_MS, eval_keys.LATE_MAX_MS),
+            (telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS, eval_keys.HOLD_SUM_MS),
+            (telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS, eval_keys.HOLD_MAX_MS),
+        )
+    }
+
     def describe_schedule(self, policy_meta: dict[str, Any]) -> None:
-        """Copy the schedule's holds from the policy's recorded metadata onto the open episode span."""
+        """Copy the schedule's account from the policy's recorded metadata onto the open episode span."""
         if self._span is None:
             return
-        held = {attr: policy_meta[name] for attr, name in _SCHEDULE_ATTRS.items() if name in policy_meta}
+        held = {attr: policy_meta[name] for attr, name in self._SCHEDULE_ATTRS.items() if name in policy_meta}
         telemetry.set_attrs(self._span, **held)
 
     @staticmethod
