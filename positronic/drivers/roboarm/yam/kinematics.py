@@ -4,6 +4,7 @@ The driver solves FK/IK here, so its joint order and control frame must match th
 """
 
 from collections.abc import Callable, Generator
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import mujoco as mj
@@ -11,6 +12,7 @@ import numpy as np
 
 from positronic import geom
 from positronic.drivers import vendor_import
+from positronic.utils import package_assets_path
 
 from ..ik import run_to_end, site_pose_steps
 from ..mjcf_kinematics import CHECK_STEPS, MjcfKinematics
@@ -65,7 +67,7 @@ class YamKinematics(MjcfKinematics):
     _clear_shapes: tuple[ClearShape, ...] | None = None
 
     def __init__(self):
-        super().__init__(YAM_MJCF_PATH, YAM_JOINT_NAMES)
+        super().__init__(Path(package_assets_path(YAM_MJCF_PATH)), YAM_JOINT_NAMES)
         self._open_fingers = {
             self._model.joint(n).qposadr.item(): self._model.joint(n).range[1] for n in FINGER_JOINT_NAMES
         }

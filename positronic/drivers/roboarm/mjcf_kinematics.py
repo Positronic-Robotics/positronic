@@ -1,12 +1,12 @@
 """FK and a damped least squares follow of an arm on its vendored MJCF, at ``GRIPPER_SITE``, in the arm-base frame."""
 
 from collections.abc import Generator, Sequence
+from pathlib import Path
 
 import mujoco as mj
 import numpy as np
 
 from positronic import geom
-from positronic.utils import package_assets_path
 
 from .dls import damped_step
 from .ik import run_to_end
@@ -30,10 +30,10 @@ CHECK_STEPS = 4
 
 
 class MjcfKinematics:
-    """FK on the MJCF at ``mjcf_path`` at ``GRIPPER_SITE``, over ``joint_names``, in the arm-base frame."""
+    """FK on the MJCF file at ``mjcf_path`` at ``GRIPPER_SITE``, over ``joint_names``, in the arm-base frame."""
 
-    def __init__(self, mjcf_path: str, joint_names: Sequence[str]):
-        self._model = mj.MjModel.from_xml_path(package_assets_path(mjcf_path))
+    def __init__(self, mjcf_path: Path, joint_names: Sequence[str]):
+        self._model = mj.MjModel.from_xml_path(str(mjcf_path))
         self._data = mj.MjData(self._model)
         self._search_data = mj.MjData(self._model)  # the data of `ik_steps`, which keeps its state between its steps
         self._site_id = mj.mj_name2id(self._model, mj.mjtObj.mjOBJ_SITE, GRIPPER_SITE)
