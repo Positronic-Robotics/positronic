@@ -6,7 +6,8 @@ it cannot read.
 """
 
 import ast
-from collections.abc import Iterator, Mapping
+import re
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -174,20 +175,97 @@ def _kind(node: ast.ClassDef, imports: Mapping[str, str], enum_bases: Mapping[st
     )
 
 
-def _enum_bases(
-    classes: list[tuple[Path, str, ast.ClassDef]], imports: Mapping[Path, Mapping[str, str]]
-) -> dict[str, _Kind]:
+@dataclass
+class _Module:
+    imports: dict[str, str] = field(default_factory=dict)  # local name of each name imported from `enum`: its name
+    classes: list[tuple[str, ast.ClassDef]] = field(default_factory=list)  # each class, by its qualified name
+    enum_calls: list[ast.Call] = field(default_factory=list)  # each call of an enum class
+
+
+def _enum_bases(modules: Mapping[Path, _Module]) -> dict[str, _Kind]:
     """The enum classes without members, by name. A subclass of one holds the members and takes its kind."""
     bases: dict[str, _Kind] = {}
     while True:
         found = {}
-        for path, _, node in classes:
-            kind = _kind(node, imports[path], bases)
-            if kind is not None and not _read_members(node, kind, imports[path]).names:
-                found[node.name] = kind
+        for module in modules.values():
+            for _, node in module.classes:
+                kind = _kind(node, module.imports, bases)
+                if kind is not None and not _read_members(node, kind, module.imports).names:
+                    found[node.name] = kind
         if found == bases:
             return bases
         bases = found
+
+
+def _blocks(statement: ast.stmt) -> Iterator[list[ast.stmt]]:
+    """The statement lists nested in a statement: the bodies of if, for, while, with, try and match."""
+    for name in ('body', 'orelse', 'finalbody'):
+        block = getattr(statement, name, None)
+        if isinstance(block, list):
+            yield block
+    for clause in [*getattr(statement, 'handlers', []), *getattr(statement, 'cases', [])]:
+        yield clause.body
+
+
+def _scan(statements: list[ast.stmt], module: _Module, scope: str = '') -> _Module:
+    """Collect the imports from `enum` and the classes from statements, and from the statements nested in them."""
+    for statement in statements:
+        if isinstance(statement, ast.ImportFrom) and statement.module == 'enum':
+            module.imports.update((alias.asname or alias.name, alias.name) for alias in statement.names)
+        elif isinstance(statement, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            name = f'{scope}{statement.name}'
+            if isinstance(statement, ast.ClassDef):
+                module.classes.append((name, statement))
+            _scan(statement.body, module, f'{name}.')
+        else:
+            for block in _blocks(statement):
+                _scan(block, module, scope)
+    return module
+
+
+def _words(names: Iterable[str], end: str = r'\b') -> re.Pattern[str]:
+    """A pattern that finds any of the names as a whole word, followed by `end`."""
+    return re.compile(r'\b(?:' + '|'.join(map(re.escape, names)) + ')' + end)
+
+
+def _module(path: Path, source: str) -> _Module:
+    tree = ast.parse(source, filename=str(path))
+    module = _scan(tree.body, _Module())
+    names = _ENUM_CLASSES | {local for local, name in module.imports.items() if name in _ENUM_CLASSES}
+    # Only a module that calls an enum class by name pays for a walk of each expression.
+    if _words(names, end=r'\s*\(').search(source):
+        module.enum_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and node.args and _name(node.func, module.imports) in _ENUM_CLASSES
+        ]
+    return module
+
+
+def _parse(sources: Mapping[Path, str]) -> tuple[dict[Path, _Module], dict[str, _Kind]]:
+    """Scan each module that can hold an integer enum, and find the enum bases among them.
+
+    A module that names no enum class holds none, unless it subclasses an enum base, so the parse skips it.
+    """
+    names_an_enum_class = _words(_ENUM_CLASSES)
+    modules = {
+        path: _module(path, source)
+        for path, source in sources.items()
+        if 'Enum' in source and names_an_enum_class.search(source)
+    }
+    enum_bases = _enum_bases(modules)
+    while enum_bases:
+        names_a_base = _words(enum_bases)
+        more = {
+            path: _module(path, source)
+            for path, source in sources.items()
+            if path not in modules and names_a_base.search(source)
+        }
+        if not more:
+            break
+        modules |= more
+        enum_bases = _enum_bases(modules)
+    return modules, enum_bases
 
 
 def _problem(kind: _Kind, members: _Members) -> str | None:
@@ -206,27 +284,6 @@ def _problem(kind: _Kind, members: _Members) -> str | None:
     return None
 
 
-def _enum_imports(tree: ast.Module) -> dict[str, str]:
-    """Map the local name of each name that the module imports from `enum` to its name there."""
-    return {
-        alias.asname or alias.name: alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module == 'enum'
-        for alias in node.names
-    }
-
-
-def _classes(tree: ast.AST, scope: str = '') -> Iterator[tuple[str, ast.ClassDef]]:
-    for node in ast.iter_child_nodes(tree):
-        if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
-            name = f'{scope}{node.name}'
-            if isinstance(node, ast.ClassDef):
-                yield name, node
-            yield from _classes(node, f'{name}.')
-        else:
-            yield from _classes(node, scope)
-
-
 @dataclass(frozen=True)
 class Violation:
     path: Path
@@ -235,34 +292,30 @@ class Violation:
     problem: str
 
 
-def _enum_calls(path: Path, tree: ast.Module, imports: Mapping[str, str]) -> Iterator[Violation]:
+def _enum_calls(path: Path, module: _Module) -> Iterator[Violation]:
     """Each enum that the module creates by a call to an enum class, which the check does not read."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and node.args and _name(node.func, imports) in _ENUM_CLASSES:
-            first = node.args[0]
-            name = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else '<call>'
-            yield Violation(
-                path,
-                node.lineno,
-                name,
-                'is made by a call to an enum class, which the check does not read; write a class statement',
-            )
+    for call in module.enum_calls:
+        first = call.args[0]
+        name = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else '<call>'
+        yield Violation(
+            path,
+            call.lineno,
+            name,
+            'is made by a call to an enum class, which the check does not read; write a class statement',
+        )
 
 
 def violations(sources: Mapping[Path, str]) -> list[Violation]:
     """Each integer enum that breaks the rule, or that the check cannot read."""
-    trees = {path: ast.parse(source, filename=str(path)) for path, source in sorted(sources.items())}
-    imports = {path: _enum_imports(tree) for path, tree in trees.items()}
-    classes = [(path, name, node) for path, tree in trees.items() for name, node in _classes(tree)]
-    enum_bases = _enum_bases(classes, imports)
+    modules, enum_bases = _parse(sources)
     found = []
-    for path, name, node in classes:
-        kind = _kind(node, imports[path], enum_bases)
-        problem = None if kind is None else _problem(kind, _read_members(node, kind, imports[path]))
-        if problem is not None:
-            found.append(Violation(path, node.lineno, name, problem))
-    for path, tree in trees.items():
-        found.extend(_enum_calls(path, tree, imports[path]))
+    for path, module in sorted(modules.items()):
+        for name, node in module.classes:
+            kind = _kind(node, module.imports, enum_bases)
+            problem = None if kind is None else _problem(kind, _read_members(node, kind, module.imports))
+            if problem is not None:
+                found.append(Violation(path, node.lineno, name, problem))
+        found.extend(_enum_calls(path, module))
     return found
 
 

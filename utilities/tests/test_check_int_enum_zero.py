@@ -88,6 +88,18 @@ def test_a_nested_enum_is_named_by_its_scope():
     assert problems(source) == [('Driver.State', 'gives 0 to IDLE'), ('make.Mode', 'gives 0 to A')]
 
 
+def test_a_subclass_of_an_enum_base_in_a_module_without_an_enum_class_is_checked():
+    sources = {
+        Path('base.py'): 'from enum import IntEnum\nclass Base(IntEnum):\n    def describe(self):\n        return 0\n',
+        Path('state.py'): 'from base import Base\nclass State(Base):\n    IDLE = 0\n',
+    }
+    assert violations(sources) == [Violation(Path('state.py'), 2, 'State', 'gives 0 to IDLE')]
+
+
+def test_a_module_that_names_no_enum_class_is_not_parsed():
+    assert not violations({Path('other.py'): 'class Color(StrEnum):\n    def (:\n'})
+
+
 def test_a_class_nested_in_an_enum_is_no_member():
     # Python 3.13 keeps it as a plain attribute; before 3.13 an integer enum fails at import with one.
     assert not problems('class State(IntEnum):\n    INVALID = 0\n    class Helper:\n        pass\n')
