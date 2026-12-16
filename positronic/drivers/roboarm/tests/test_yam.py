@@ -77,6 +77,14 @@ DEFAULT_TUNING = yam.PARK_SETTLE
 # The speed limit of each joint, and its travel in one control tick
 JOINT_SPEED = yam.DEFAULT_MOTION.speed
 STREAMED_STEPS = JOINT_SPEED / yam._CONTROL_HZ
+
+
+def _stream_s(start: np.ndarray, target: np.ndarray) -> float:
+    """How long a stream takes from ``start`` to ``target`` at the joint speed limits, with a ramp at the acceleration
+    limits and 0.1 s to spare."""
+    return float(np.max(np.abs(target - start) / JOINT_SPEED + JOINT_SPEED / yam.DEFAULT_MOTION.accel)) + 0.1
+
+
 # The highest joint speed and acceleration limit of the arm
 MAX_JOINT_SPEED = float(np.max(JOINT_SPEED))
 MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
@@ -378,7 +386,7 @@ class Rig:
     def raise_arm(self):
         self.ready()
         self.commands.push(command.JointPosition(RAISED))
-        self.tick(0.5)
+        self.tick(_stream_s(self.vendor._pos[:6], RAISED))
         np.testing.assert_allclose(self.vendor._pos[:6], RAISED, atol=0.005)
 
 
@@ -568,7 +576,7 @@ def test_an_arm_that_cannot_reach_the_start_pose_reads_error_and_takes_commands(
     assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
     rig.vendor.stuck = False
     rig.commands.push(command.JointPosition(RAISED))
-    rig.tick(0.5)
+    rig.tick(_stream_s(PARK, RAISED))
     np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=0.005)
 
 
@@ -1080,7 +1088,7 @@ def test_a_far_streamed_target_is_approached_in_a_line_at_the_speed_cap(rig):
     rig.rest()
     sent = len(rig.vendor.targets)
     rig.commands.push(command.JointPosition(RAISED))
-    rig.tick(0.5)
+    rig.tick(_stream_s(PARK, RAISED))
     asked = _asked(rig)[sent - 1 :]
     shares = np.max(np.abs(np.diff(asked, axis=0)) / STREAMED_STEPS, axis=1)
     assert shares[0] == pytest.approx(1.0)
@@ -3130,26 +3138,34 @@ I2RT_HALT_PAST_LIMIT_RAD = 0.1
 JOINT3 = 2
 
 
-def test_a_streamed_target_past_the_chain_limit_stops_short_of_where_the_chain_halts(rig):
-    rig.raise_arm()
-    folded = RAISED.copy()
-    folded[JOINT3] = 3.6  # past the chain's range
-    sent = len(rig.vendor.targets)
-    rig.commands.push(command.JointPosition(folded))
-    rig.tick(0.9)
-    asked = _asked(rig)[sent:]
-    halts_above = I2RT_YAM_LIMITS[JOINT3, 1] + I2RT_HALT_PAST_LIMIT_RAD
-    assert np.max(asked[:, JOINT3]) < halts_above - yam._Arm._CHAIN_LIMIT_MARGIN_RAD
-    assert asked[-1][JOINT3] == pytest.approx(I2RT_YAM_LIMITS[JOINT3, 1] - yam._Arm._CHAIN_LIMIT_MARGIN_RAD)
+def test_a_streamed_target_past_the_chain_limit_stops_short_of_where_the_chain_halts():
+    rig = Rig(park_after_idle_s=60.0)  # no idle park before the stream ends
+    try:
+        rig.raise_arm()
+        folded = RAISED.copy()
+        folded[JOINT3] = 3.6  # past the chain's range
+        sent = len(rig.vendor.targets)
+        rig.commands.push(command.JointPosition(folded))
+        rig.tick(_stream_s(RAISED, folded))
+        asked = _asked(rig)[sent:]
+        halts_above = I2RT_YAM_LIMITS[JOINT3, 1] + I2RT_HALT_PAST_LIMIT_RAD
+        assert np.max(asked[:, JOINT3]) < halts_above - yam._Arm._CHAIN_LIMIT_MARGIN_RAD
+        assert asked[-1][JOINT3] == pytest.approx(I2RT_YAM_LIMITS[JOINT3, 1] - yam._Arm._CHAIN_LIMIT_MARGIN_RAD)
+    finally:
+        rig.loop.close()
 
 
-def test_a_streamed_target_inside_the_chain_limits_reaches_the_chain_unchanged(rig):
-    rig.raise_arm()
-    folded = RAISED.copy()
-    folded[JOINT3] = 3.0
-    rig.commands.push(command.JointPosition(folded))
-    rig.tick(0.9)
-    np.testing.assert_array_equal(_asked(rig)[-1], folded)
+def test_a_streamed_target_inside_the_chain_limits_reaches_the_chain_unchanged():
+    rig = Rig(park_after_idle_s=60.0)  # no idle park before the stream ends
+    try:
+        rig.raise_arm()
+        folded = RAISED.copy()
+        folded[JOINT3] = 3.0
+        rig.commands.push(command.JointPosition(folded))
+        rig.tick(_stream_s(RAISED, folded))
+        np.testing.assert_array_equal(_asked(rig)[-1], folded)
+    finally:
+        rig.loop.close()
 
 
 def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world, rig):
@@ -4564,7 +4580,7 @@ def test_a_ready_call_after_a_reached_start_does_not_move_the_arm_to_the_start_p
     caplog.set_level(logging.INFO)
     rig.ready()
     rig.commands.push(command.JointPosition(PARK))
-    rig.tick(0.5)
+    rig.tick(_stream_s(RAISED, PARK))
 
     answer = _readier(world, rig)(None)
     rig.tick()
