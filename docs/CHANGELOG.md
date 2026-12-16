@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Teleop
+- Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
+
 ## [0.4.18] - 2026-12-16
 
 The platform can refuse a submission before it runs. Client 0.47.66 reads the reason: `not_runnable` or `not_served`. A client older than 0.47.66 cannot read the status of a submission that ends with either reason. The release also adds the `trossen` rig shape, the resume of a failed plan that states its tasks, the camera meta of YAM and Trossen rigs, and a faster image encode in the teleop client. See [#1790](https://github.com/Positronic-Robotics/positronic/pull/1790).
