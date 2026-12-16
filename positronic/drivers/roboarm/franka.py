@@ -364,6 +364,23 @@ class _SafeInputs:
             self.sample()
 
 
+# The fault of an arm that a reflex holds in Reflex with no error flag.
+EMPTY_REFLEX = 'The arm is in Reflex mode with an empty reflex list'
+
+
+def _arm_fault(st: pf.State) -> str | None:
+    """The fault that the arm holds in ``st``, or None where it holds none.
+
+    A reflex can stop the arm with an empty reflex list. libfranka then holds the arm in Reflex mode with ``error`` 0,
+    and the arm refuses every move until a recovery, as after a reflex that sets the error flag.
+    """
+    if st.error != 0:
+        return st.error_message
+    if st.robot_mode == pf.RobotMode.Reflex:
+        return EMPTY_REFLEX
+    return None
+
+
 class _Arm(DriverRun[command.CommandType]):
     """The arm the driver drives: the robot handle while the driver has a connection, and the state and moves that
     go with it."""
@@ -492,7 +509,7 @@ class _Arm(DriverRun[command.CommandType]):
     def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
         """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
         if status is None:
-            faulted = self.moves.errored or st.error != 0
+            faulted = self.moves.errored or _arm_fault(st) is not None
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
         self.state.encode(st, status)
         self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
@@ -563,8 +580,8 @@ class _Arm(DriverRun[command.CommandType]):
             self._held = None
             logger.warning(f'Refused the move held through an error: {stalled}')
 
-    def hold_through_error(self, st: pf.State, entered: bool, outcome: 'RecoveryOutcome') -> None:
-        """Take one tick of an arm error for the sync move that waits on it.
+    def hold_through_error(self, st: pf.State, fault: str, entered: bool, outcome: 'RecoveryOutcome') -> None:
+        """Take one tick of the arm error ``fault`` for the sync move that waits on it.
 
         It drops a jog the arm cannot move on and holds one waiting sync move. ``next_request`` serves the
         held move once the error clears. ``MoveRefused`` answers it once the error outlasts the grace.
@@ -583,11 +600,9 @@ class _Arm(DriverRun[command.CommandType]):
         elif self._held is not None and now - self._error_started >= self._RECOVERY_GRACE_S:
             logger.warning(
                 f'The arm error persists after {self._RECOVERY_GRACE_S}s; refusing the waiting move: '
-                f'{st.error_message}, moved {self._moved_in_error:.3f} rad'
+                f'{fault}, moved {self._moved_in_error:.3f} rad'
             )
-            self._held[0].set_exception(
-                device_fault(MoveRefused(st.error_message, self._moved_in_error), FaultKind.ARM)
-            )
+            self._held[0].set_exception(device_fault(MoveRefused(fault, self._moved_in_error), FaultKind.ARM))
             self._held = None
 
     def next_request(
@@ -765,7 +780,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Clear a fault the arm holds, so the move about to go out is not rejected before it starts.
 
         A reflex latches libfranka into ``Reflex`` mode, where the arm rejects every move, and the latch
-        outlives the error flags ``state().error`` reads — a refused goal is the only sign of it here.
+        outlives the error flags ``state().error`` reads. This clear reads the latch from a refused goal.
         Recovery clears the latch and commands no motion; it runs only on a reading that found every safe
         input clear, because a person may hold the arm and only they release it. An unread control box is
         left alone too: a stale or missing reading names no input, which is not the same as a clear one.
@@ -812,7 +827,7 @@ class _Arm(DriverRun[command.CommandType]):
             with self.lose_control_on_failure():
                 st = self.robot.state()
             self.publish(st, RobotStatus.BUSY)
-            if st.error != 0 and not at_teardown:
+            if _arm_fault(st) is not None and not at_teardown:
                 self.recover()
             return self.limiter.wait()
 
@@ -1626,7 +1641,7 @@ class Robot(pimm.ControlSystem):
                 if (still := arm.control_box_fault) is not None:
                     raise RuntimeError(still)
             with arm.lose_control_on_failure():
-                faulted = arm.robot.state().error != 0
+                faulted = _arm_fault(arm.robot.state()) is not None
             if faulted and arm.recover() is RecoveryOutcome.NOT_CLEARED:
                 with arm.lose_control_on_failure():
                     remaining = arm.robot.state().error_message
@@ -1675,18 +1690,19 @@ class Robot(pimm.ControlSystem):
         arm.publish(st)
         arm.note_goal(goal)
 
-        in_error = st.error != 0
+        fault = _arm_fault(st)
+        in_error = fault is not None
         entered_error = in_error and not arm.last_reading_errored
         arm.last_reading_errored = in_error
         if entered_error:
-            logger.warning(f'Robot error: {st.error_message}')
+            logger.warning(f'Robot error: {fault}')
 
         asked_to_recover = list(self.recover.incoming()) if control_calls_due else []
         if asked_to_recover or in_error:
             # This tick commands nothing; the next one reads the arm the recovery left behind.
             outcome = self._recover(session, arm, brakes, asked_to_recover)
-            if in_error:
-                arm.hold_through_error(st, entered_error, outcome)
+            if fault is not None:
+                arm.hold_through_error(st, fault, entered_error, outcome)
         else:
             yield from self._serve_next_request(arm, brakes, goal)
 

@@ -73,13 +73,13 @@ class Call(StrEnum):
     REBOOT = 'reboot'
 
 
-class _StatusFromCpp:
-    """A goal status as pybind11 hands one back: equal to the canonical member, and not identical to it.
+class _MemberFromCpp:
+    """An enum member as pybind11 hands one back: equal to the canonical member, and not identical to it.
 
     The type in play is the stub on a default sync, and the real pybind11 enum with the franka extra.
     """
 
-    def __init__(self, member: 'franka.pf.GoalStatus'):
+    def __init__(self, member: 'franka.pf.GoalStatus | franka.pf.RobotMode'):
         self._member = member
 
     def __eq__(self, other: object) -> bool:
@@ -100,8 +100,8 @@ class _Goal:
     reason: str | None
 
     @property
-    def status(self) -> _StatusFromCpp:
-        return _StatusFromCpp(self._status)
+    def status(self) -> _MemberFromCpp:
+        return _MemberFromCpp(self._status)
 
 
 # A goal the arm would not take, and one it did.
@@ -122,6 +122,7 @@ class _ArmState:
     bindings: dict[str, int] = field(default_factory=dict)
     deepest: dict[str, float] = field(default_factory=dict)
     committed_target: np.ndarray | None = None
+    robot_mode: _MemberFromCpp = field(default_factory=lambda: _MemberFromCpp(franka.pf.RobotMode.Idle))
 
 
 class _SideKind(Enum):
@@ -178,16 +179,17 @@ class FakeArm:
     set, is what every call but ``stop`` raises, ``ik_raises`` what only the solver raises,
     ``recover_raises`` what only ``recover_from_errors`` raises, and ``stop_raises`` what only ``stop``
     raises; ``error`` is the vendor fault flag every state carries beside ``error_message``, and
-    ``recover_clears`` whether a recovery puts it back to 0. ``during_recovery``, once set, runs inside each
-    ``recover_from_errors``, as the time that a recovery blocks the caller. ``recover_waits_for``, once set, is an
-    event that ``recover_from_errors`` waits on for up to ``RECOVERY_WAIT_LIMIT_S``, as a control box that does not
-    answer.
+    ``recover_clears`` whether a recovery puts it back to 0. ``robot_mode`` is the mode every state carries; a
+    recovery takes the arm out of ``Reflex``. ``during_recovery``, once set, runs inside each ``recover_from_errors``,
+    as the time that a recovery blocks the caller. ``recover_waits_for``, once set, is an event that
+    ``recover_from_errors`` waits on for up to ``RECOVERY_WAIT_LIMIT_S``, as a control box that does not answer.
     """
 
     def __init__(self, q, *, polls_to_reach: int = 2, goal_status: 'franka.pf.GoalStatus | None' = None):
         self.q = np.asarray(q, dtype=np.float64)
         self.error = 0
         self.error_message = ''
+        self.robot_mode = franka.pf.RobotMode.Idle
         self.calls: list[Call] = []
         self.targets: list[np.ndarray] = []
         self.modes: list[Any] = []
@@ -238,6 +240,7 @@ class FakeArm:
             dict(self.bindings),
             dict(self.deepest),
             self.committed_target,
+            _MemberFromCpp(self.robot_mode),
         )
 
     def goal(self) -> _Goal:
@@ -263,6 +266,8 @@ class FakeArm:
             self.recover_waits_for.wait(RECOVERY_WAIT_LIMIT_S)
         if self.recover_raises is not None:
             raise self.recover_raises
+        if self.robot_mode == franka.pf.RobotMode.Reflex:
+            self.robot_mode = franka.pf.RobotMode.Idle
         if self.recover_clears:
             self.error, self.error_message = 0, ''
         return self.error == 0
@@ -1228,6 +1233,74 @@ def test_a_console_recover_call_that_clears_makes_an_arm_that_stopped_short_read
 
     assert answer.result() is RecoveryOutcome.CLEARED
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def test_an_arm_in_reflex_with_no_error_flag_reads_error_and_the_driver_recovers_it(caplog):
+    """A reflex with an empty reflex list leaves the arm in Reflex with error 0, and the arm refuses every streamed
+    target. The driver reads ERROR and recovers on its own, as for a reflex that sets the error flag."""
+    caplog.set_level(logging.WARNING, logger=franka.__name__)
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(2):  # through the opening move
+        next(loop)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    feed.push(command.JointPosition(positions=PARK))
+    next(loop)
+
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
+
+    feed.push(command.JointPosition(positions=JOGGED))
+    next(loop)
+
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    np.testing.assert_allclose(arm.targets[-1], JOGGED)
+    assert caplog.messages.count(f'Robot error: {franka.EMPTY_REFLEX}') == 1
+
+
+def test_a_ready_call_recovers_an_arm_in_reflex_with_no_error_flag(desk, world):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    ready = _readier(world, driver)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+
+    answer = ready(None)
+    next(loop)
+
+    assert answer.result() is None
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
+
+
+def test_a_sync_move_recovers_an_arm_that_enters_reflex_with_no_error_flag(world):
+    arm = FakeArm(PARK, polls_to_reach=3)
+    driver = _driver(arm, manage_desk=False)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(2):  # through the opening move
+        next(loop)
+    answer = _mover(world, driver)(command.JointPosition(JOGGED))
+    next(loop)  # the move goes out
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    next(loop)
+
+    assert not answer.done()
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
 
 
 def test_a_console_recover_call_that_does_not_clear_leaves_the_arm_reading_error(world, monkeypatch):
