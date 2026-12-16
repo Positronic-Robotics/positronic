@@ -56,12 +56,13 @@ def _make_mimic_rigid(stage: Any) -> None:
 
 
 _ARM_LOOK = 'look_arm'
+_CASE_LOOK = 'look_case'
 
 
-def _paint_arms(stage: Any, rgb: tuple[float, float, float]) -> None:
-    """Bind one diffuse material of colour ``rgb`` to every visual of the robot, stronger than the import's own."""
-    root = stage.GetDefaultPrim()
-    material = UsdShade.Material.Define(stage, root.GetPath().AppendChild(_ARM_LOOK))
+def _paint(stage: Any, roots: list[Any], name: str, rgb: tuple[float, float, float]) -> None:
+    """Bind one diffuse material ``name`` of colour ``rgb`` to every visual under ``roots``, stronger than the import's
+    own."""
+    material = UsdShade.Material.Define(stage, stage.GetDefaultPrim().GetPath().AppendChild(name))
     shader = UsdShade.Shader.Define(stage, material.GetPath().AppendChild('Shader'))
     shader.CreateIdAttr('UsdPreviewSurface')
     shader.CreateInput('useSpecularWorkflow', Sdf.ValueTypeNames.Int).Set(1)
@@ -69,8 +70,8 @@ def _paint_arms(stage: Any, rgb: tuple[float, float, float]) -> None:
     shader.CreateInput('roughness', Sdf.ValueTypeNames.Float).Set(1.0)
     shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
     material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
-    for prim in Usd.PrimRange(root):
-        if prim.IsInstanceProxy() or not prim.IsA(UsdGeom.Imageable) or prim.GetName() == _ARM_LOOK:
+    for prim in (prim for root in roots for prim in Usd.PrimRange(root)):
+        if prim.IsInstanceProxy() or not prim.IsA(UsdGeom.Imageable) or prim.GetName() in (_ARM_LOOK, _CASE_LOOK):
             continue
         if prim.IsInstance() or prim.IsA(UsdGeom.Mesh) or prim.GetName() == 'visuals':
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(
@@ -79,7 +80,19 @@ def _paint_arms(stage: Any, rgb: tuple[float, float, float]) -> None:
     stage.GetRootLayer().Save()
 
 
-def _collider_edges(prim: Any, cache: Any) -> tuple[float, float, float]:
+def _paint_robot(stage: Any, look: spec.Look, case: spec.WristCase | None) -> None:
+    """Paint every robot visual ``look.arm_rgb``, then each wrist case its own colour."""
+    root = stage.GetDefaultPrim()
+    _paint(stage, [root], _ARM_LOOK, look.arm_rgb)
+    if case is not None:
+        links = {spec.case_link(side) for side in spec.SIDES}
+        cases = [prim for prim in Usd.PrimRange(root) if prim.GetName() in links]
+        if {prim.GetName() for prim in cases} != links:
+            raise RuntimeError(f'the robot USD lacks the wrist case links {sorted(links)}')
+        _paint(stage, cases, _CASE_LOOK, case.rgb)
+
+
+def _collider_edges(prim: Any, cache: Any) -> tuple[float, ...]:
     """The edge lengths of the box of a collider prim, with its own transform and without its parents'."""
     bound = cache.ComputeLocalBound(prim)
     size, matrix = bound.GetRange().GetSize(), bound.GetMatrix()
@@ -136,8 +149,8 @@ def convert(out_dir: Path, station: spec.Station = spec.YAMBOX) -> tuple[Path, P
     """The robot USD and the stand USD of ``station``, written into ``out_dir``.
 
     The fixed joints stay, so the ``gripper`` links keep prims of their own. The mesh colliders become convex hulls.
-    A station with a look paints every robot visual its ``arm_rgb``. The finger colliders get the friction of
-    ``station.fingers``.
+    A station with a look paints every robot visual its ``arm_rgb``, and each wrist case the case colour. The finger
+    colliders get the friction of ``station.fingers``.
     """
     urdf = out_dir / 'yam_bimanual.urdf'
     urdf.write_text(spec.bimanual_urdf(station=station))
@@ -163,7 +176,7 @@ def convert(out_dir: Path, station: spec.Station = spec.YAMBOX) -> tuple[Path, P
     )
     _make_mimic_rigid(Usd.Stage.Open(converter.usd_path))
     if station.look is not None:
-        _paint_arms(Usd.Stage.Open(converter.usd_path), station.look.arm_rgb)
+        _paint_robot(Usd.Stage.Open(converter.usd_path), station.look, station.wrist_case)
     _bind_finger_friction(Usd.Stage.Open(converter.usd_path), station.fingers)
     return Path(converter.usd_path), stand
 

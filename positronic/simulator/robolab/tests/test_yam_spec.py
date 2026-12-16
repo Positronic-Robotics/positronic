@@ -416,6 +416,7 @@ def test_the_abc_fingers_take_the_finger_drive_and_pad_friction_of_abc():
     for side in spec.SIDES:
         for name in (spec.FINGER_JOINT, spec.FINGER_MIMIC_JOINT):
             limit = urdf.find(f"joint[@name='{side}_{name}']/limit")
+            assert limit is not None
             caps = (float(limit.attrib['effort']), float(limit.attrib['velocity']))
             assert caps == (fingers.effort, fingers.velocity)
     assert spec.YAMBOX.fingers is spec.YAMBOX_FINGERS
@@ -457,3 +458,59 @@ def test_a_pose_command_at_abc_solves_in_the_world_of_abc():
     reached_pos, reached_rot, _ = chain.kinematics(values[:6].astype(float))
     np.testing.assert_allclose(reached_pos + spec.ABC.root_in_world, target_pos, atol=1e-3)
     np.testing.assert_allclose(reached_rot, rot, atol=1e-2)
+
+
+# ABC's body ``<side>_camera_d405`` in ABC's ``link_6``, and ABC's ``link_6`` in the i2rt ``link6``, ABC 6c467ce.
+_ABC_D405_IN_LINK_6 = ((-0.0107, 0.095, 0.062), (0.906, 0.423, 0.0, 0.0))
+_ABC_LINK_6_IN_WRIST = ((0.0, 0.0, 0.0003), ((0.0, -1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, -1.0)))
+
+
+def test_only_the_abc_station_has_a_wrist_case():
+    assert spec.YAMBOX.wrist_case is None
+    urdf = ET.fromstring(spec.bimanual_urdf())
+    assert not [link for link in urdf.findall('link') if link.attrib['name'].endswith('_d405')]
+
+
+def test_the_abc_wrist_case_is_abc_d405_on_each_wrist():
+    case = spec.ABC.wrist_case
+    assert case is not None
+    compiler = '<mujoco><compiler discardvisual="false" fusestatic="false" strippath="false"/></mujoco>'
+    text = spec.bimanual_urdf(station=spec.ABC)
+    model = mujoco.MjModel.from_xml_string(
+        text.replace('<robot name="yam_bimanual">', '<robot name="yam_bimanual">' + compiler, 1)
+    )
+    data = mujoco.MjData(model)
+    pos, quat = _ABC_D405_IN_LINK_6
+    rot = np.empty(9)
+    mujoco.mju_quat2Mat(rot, np.asarray(quat) / np.linalg.norm(quat))
+    link_6_pos, link_6_rot = (np.asarray(v) for v in _ABC_LINK_6_IN_WRIST)
+    rng = np.random.default_rng(7)
+    for side in spec.SIDES:
+        data.qpos[:] = 0
+        _set_joints(
+            model,
+            data,
+            side,
+            dict(zip(spec.ARM_JOINTS, [rng.uniform(lo, hi) for lo, hi in spec.ARM_LIMITS], strict=True)),
+        )
+        wrist = model.body(f'{side}_{spec.WRIST_LINK}').id
+        body = model.body(spec.case_link(side)).id
+        wrist_rot = data.xmat[wrist].reshape(3, 3)
+        expected_pos = data.xpos[wrist] + wrist_rot @ (link_6_pos + link_6_rot @ pos)
+        np.testing.assert_allclose(data.xpos[body], expected_pos, atol=1e-9)
+        np.testing.assert_allclose(data.xmat[body].reshape(3, 3), wrist_rot @ link_6_rot @ rot.reshape(3, 3), atol=1e-9)
+    # ABC's case is a 42 x 42 x 23 mm mesh of rgba (0.22, 0.22, 0.24), with a 0.02 m sphere that collides.
+    stl = case.mesh.read_bytes()
+    count = int(np.frombuffer(stl, np.uint32, 1, 80)[0])
+    triangles = np.frombuffer(stl, np.dtype([('normal', '<f4', 3), ('v', '<f4', (3, 3)), ('attr', '<u2')]), count, 84)
+    vertices = triangles['v'].reshape(-1, 3)
+    np.testing.assert_allclose(vertices.max(0) - vertices.min(0), (0.042, 0.042, 0.023), atol=5e-4)
+    for side in spec.SIDES:
+        geoms = [g for g in range(model.ngeom) if model.geom_bodyid[g] == model.body(spec.case_link(side)).id]
+        assert sorted(int(model.geom_type[g]) for g in geoms) == sorted([
+            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+            int(mujoco.mjtGeom.mjGEOM_MESH),
+        ])
+        sphere = next(g for g in geoms if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_SPHERE)
+        assert model.geom_size[sphere][0] == pytest.approx(0.02)
+    assert case.rgb == (0.22, 0.22, 0.24)
