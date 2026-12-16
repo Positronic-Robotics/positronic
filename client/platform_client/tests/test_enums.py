@@ -64,6 +64,8 @@ REASON_CODE_VALUES = {
     'quota_exceeded': 10,
     'provision_wedged': 11,
     'runner_unresponsive': 12,
+    'not_runnable': 13,
+    'not_served': 14,
 }
 
 SUBMISSION_STATUS_VALUES = {
