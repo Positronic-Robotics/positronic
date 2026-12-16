@@ -115,3 +115,9 @@ def test_a_ramp_at_speed_toward_the_joint_limit_brakes_to_stop_inside_the_range(
         sent = sent + speeds * TICK_S
         assert sent[0] <= 3.0 + 1e-12
     assert speeds[0] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_a_ramp_with_a_joint_a_float_rounding_from_its_target_moves_the_others_on():
+    sent, target = np.zeros(6), np.array([0.5, 1e-20, 0.0, 0.0, 0.0, 0.0])
+    speeds = ramped_speeds(sent, np.zeros(6), target, TICK_S, SPEED, ACCEL, JOINT_RANGE)
+    assert speeds[0] == pytest.approx(ACCEL[0] * TICK_S)

@@ -71,8 +71,10 @@ def ramped_speeds(
     turns = np.abs(step)
     wanted = np.zeros_like(step)
     if np.any(moving := turns > 0):
-        fastest = np.minimum(top, stop_speed(turns, dt, accel))
-        wanted = step * float(np.min(fastest[moving] / turns[moving]))
+        # The share brakes for the farthest joint, which also stops each nearer joint in time
+        farthest = float(np.max(turns))
+        stop = float(np.min(stop_speed(farthest, dt, accel))) / farthest
+        wanted = step * min(float(np.min(top[moving] / turns[moving])), stop)
     # One scale for the change of every joint keeps the direction of the change
     change = wanted - speeds
     if np.any(changing := change != 0):
