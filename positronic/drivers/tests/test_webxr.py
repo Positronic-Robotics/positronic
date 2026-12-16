@@ -1168,25 +1168,50 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
 
 
 def _encoded(encoder: H264Encoder, bitrates: list[int]) -> None:
-    """Encode one frame at each target bitrate of ``bitrates``."""
-    for index, bitrate in enumerate(bitrates):
-        encoder.target_bitrate = bitrate
+    """Encode one frame at the start bitrate, then one frame at each target bitrate of ``bitrates``."""
+    for index, bitrate in enumerate([None, *bitrates]):
+        if bitrate is not None:
+            encoder.target_bitrate = bitrate
         frame = av.VideoFrame.from_ndarray(np.zeros((48, 64, 3), np.uint8), format='rgb24')
         frame.pts = index * 3000
         frame.time_base = VIDEO_TIME_BASE
         encoder.encode(frame)
 
 
-def test_the_video_sender_logs_each_start_of_its_h264_encoder_with_the_target_bitrate(caplog):
+def _starts(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [line for line in caplog.messages if 'video encoder starts' in line]
+
+
+@pytest.fixture
+def h264_encoder(caplog) -> H264Encoder:
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
     h264 = RTCRtpCodecParameters(mimeType='video/H264', clockRate=90000, payloadType=102)
     encoder = rtcrtpsender.get_encoder(h264)  # pyright: ignore[reportPrivateImportUsage]
     assert isinstance(encoder, H264Encoder)
-    _encoded(encoder, [1_000_000, 1_050_000, 1_500_000, 1_400_000])
-    starts = [line for line in caplog.messages if 'video encoder starts' in line]
-    assert starts == [
-        'The video encoder starts with a keyframe at 1000 kbps',
+    return encoder
+
+
+def test_the_h264_encoder_of_the_video_sender_starts_at_2000_kbps(h264_encoder, caplog):
+    _encoded(h264_encoder, [])
+    assert _starts(caplog) == ['The video encoder starts with a keyframe at 2000 kbps']
+
+
+def test_the_h264_encoder_keeps_its_codec_until_the_target_bitrate_moves_by_half_of_the_codec_bitrate(
+    h264_encoder, caplog
+):
+    _encoded(h264_encoder, [1_100_000, 2_900_000, 3_000_000, 1_600_000, 1_500_000])
+    assert _starts(caplog) == [
+        'The video encoder starts with a keyframe at 2000 kbps',
+        'The video encoder starts with a keyframe at 3000 kbps',
         'The video encoder starts with a keyframe at 1500 kbps',
+    ]
+
+
+def test_the_h264_encoder_holds_the_target_bitrate_at_1000_kbps_or_more(h264_encoder, caplog):
+    _encoded(h264_encoder, [500_000, 300_000])
+    assert _starts(caplog) == [
+        'The video encoder starts with a keyframe at 2000 kbps',
+        'The video encoder starts with a keyframe at 1000 kbps',
     ]
 
 

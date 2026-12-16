@@ -47,9 +47,34 @@ _RTP_PAYLOAD_MAX = 1100
 h264.PACKET_MAX = vpx.PACKET_MAX = _RTP_PAYLOAD_MAX
 
 
-class _H264Encoder(h264.H264Encoder):
-    """aiortc's H264 encoder, which logs each start of its codec. The encoder starts its codec again, with a keyframe,
-    each time the target bitrate moves by more than 10% or the frame size changes."""
+# The bitrates of the H264 video. Each new codec starts with a keyframe, which is large and blurs the picture for a
+# moment, so the encoder starts a new codec only when the target moves by this part of the codec bitrate or more.
+_H264_START_BITRATE = 2_000_000
+_H264_MIN_BITRATE = 1_000_000
+_H264_RESTART_CHANGE = 0.5
+
+
+class _SteadyH264Encoder(h264.H264Encoder):
+    """aiortc's H264 encoder, which keeps its codec through small changes of the target bitrate and logs each start
+    of its codec."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._target_bitrate = _H264_START_BITRATE
+
+    # HACK: aiortc's encoder starts a new codec when ``target_bitrate`` moves by more than 10% from the codec
+    # bitrate, and it has no option for this limit. So the getter gives the codec bitrate until the change is large.
+    # A new codec has no bitrate until aiortc sets it from this getter.
+    @property
+    def target_bitrate(self) -> int:
+        codec_bitrate = self.codec.bit_rate if self.codec is not None else None
+        if codec_bitrate and abs(self._target_bitrate - codec_bitrate) < _H264_RESTART_CHANGE * codec_bitrate:
+            return codec_bitrate
+        return self._target_bitrate
+
+    @target_bitrate.setter
+    def target_bitrate(self, bitrate: int) -> None:
+        self._target_bitrate = max(_H264_MIN_BITRATE, min(bitrate, h264.MAX_BITRATE))
 
     def _encode_frame(self, frame: av.VideoFrame, force_keyframe: bool) -> Iterator[bytes]:
         codec = self.codec
@@ -59,7 +84,7 @@ class _H264Encoder(h264.H264Encoder):
 
 
 def _get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
-    return _H264Encoder() if codec.mimeType.lower() == 'video/h264' else get_encoder(codec)
+    return _SteadyH264Encoder() if codec.mimeType.lower() == 'video/h264' else get_encoder(codec)
 
 
 # HACK: aiortc has no option for its encoder. Its sender calls the encoder factory by this module name.
