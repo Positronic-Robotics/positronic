@@ -656,16 +656,6 @@ class CanState(enum.IntEnum):
     SLEEPING = 6
 
 
-_CAN_STATE_OF_KERNEL_NUMBER = {
-    0: CanState.ERROR_ACTIVE,
-    1: CanState.ERROR_WARNING,
-    2: CanState.ERROR_PASSIVE,
-    3: CanState.BUS_OFF,
-    4: CanState.STOPPED,
-    5: CanState.SLEEPING,
-}
-
-
 @enum.unique
 class ChainStopKind(enum.IntEnum):
     """Why the motors of a chain stopped answering, from its CAN link ``_CLASSIFY_S`` after the stop."""
@@ -736,6 +726,16 @@ def _queued(queues: list[bytes], ifindex: int) -> int:
         if index == ifindex and parent == _TC_H_ROOT and _TCA_STATS_QUEUE in stats:
             return struct.unpack_from('=I', stats[_TCA_STATS_QUEUE])[0]
     return 0
+
+
+_CAN_STATE_OF_KERNEL_NUMBER = {
+    0: CanState.ERROR_ACTIVE,
+    1: CanState.ERROR_WARNING,
+    2: CanState.ERROR_PASSIVE,
+    3: CanState.BUS_OFF,
+    4: CanState.STOPPED,
+    5: CanState.SLEEPING,
+}
 
 
 def parse_link(links: list[bytes], queues: list[bytes], channel: str) -> LinkReading | None:
