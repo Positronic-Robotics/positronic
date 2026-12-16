@@ -74,17 +74,8 @@ from positronic.utils import package_assets_path
 PARK = np.zeros(6)
 RAISED = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 DEFAULT_TUNING = yam.PARK_SETTLE
-# The speed limit of each joint, and its travel in one control tick
+# The speed limit of each joint
 JOINT_SPEED = yam.DEFAULT_MOTION.speed
-STREAMED_STEPS = JOINT_SPEED / yam._CONTROL_HZ
-
-
-def _stream_s(start: np.ndarray, target: np.ndarray) -> float:
-    """How long a stream takes from ``start`` to ``target`` at the joint speed limits, with a ramp at the acceleration
-    limits and 0.1 s to spare."""
-    return float(np.max(np.abs(target - start) / JOINT_SPEED + JOINT_SPEED / yam.DEFAULT_MOTION.accel)) + 0.1
-
-
 # The highest joint speed and acceleration limit of the arm
 MAX_JOINT_SPEED = float(np.max(JOINT_SPEED))
 MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
@@ -283,6 +274,12 @@ class Watched:
             return attr(*args, **kwargs)
 
         return call
+
+
+def _stream_s(start: np.ndarray, target: np.ndarray) -> float:
+    """How long a stream takes from ``start`` to ``target`` at the joint speed limits, with a ramp at the acceleration
+    limits and 0.1 s to spare."""
+    return float(np.max(np.abs(target - start) / JOINT_SPEED + JOINT_SPEED / yam.DEFAULT_MOTION.accel)) + 0.1
 
 
 class Rig:
@@ -1050,6 +1047,10 @@ def test_a_blocking_move_never_corrects_past_a_joint_limit(world, rig):
     assert min(target[1] for target in rig.vendor.targets[sent:]) >= I2RT_YAM_RANGES[1, 0] - 1e-12
 
 
+# The travel of each joint in one control tick at its speed limit
+STREAMED_STEPS = JOINT_SPEED / yam._CONTROL_HZ
+
+
 def test_a_streamed_target_one_tick_of_travel_away_reaches_the_chain_unchanged_and_uncorrected(rig):
     rig.rest()
     rig.vendor.bias = np.array([0.0, 0.0, -0.0285, 0.0, 0.0, 0.0])
@@ -1127,12 +1128,6 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
     assert np.all(np.abs(np.diff(asked, axis=0)) <= STREAMED_STEPS * (1 + 1e-9))
 
 
-# Joints 2 and 3, the shoulder and the elbow, move no faster than this on each path
-SHOULDER_AND_ELBOW, SHOULDER_AND_ELBOW_RAD_S = [1, 2], 2.0
-# Far from RAISED on joints 1, 2 and 3: each path asks joints 2 and 3 for more than their speed limit
-FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
-
-
 def _record_commands(rig, monkeypatch) -> list[tuple[float, np.ndarray]]:
     """From now on, the time on the rig clock and the joints of each command sent."""
     sent, send = [], rig.vendor.command_joint_pos
@@ -1145,11 +1140,19 @@ def _record_commands(rig, monkeypatch) -> list[tuple[float, np.ndarray]]:
     return sent
 
 
+# Joints 2 and 3, the shoulder and the elbow, move no faster than this on each path
+SHOULDER_AND_ELBOW, SHOULDER_AND_ELBOW_RAD_S = [1, 2], 2.0
+
+
 def _shoulder_and_elbow_speeds(sent: list[tuple[float, np.ndarray]]) -> np.ndarray:
     """The speeds of joints 2 and 3 between the last commands of each tick in ``sent``."""
     last = dict(sent)
     times, joints = np.array(list(last)), np.array(list(last.values()))
     return np.abs(np.diff(joints, axis=0) / np.diff(times)[:, None])[:, SHOULDER_AND_ELBOW]
+
+
+# Far from RAISED on joints 1, 2 and 3: each path asks joints 2 and 3 for more than their speed limit
+FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
 
 
 @pytest.mark.parametrize('ramped', [False, True], ids=['stream', 'ramp'])
