@@ -2,8 +2,7 @@
 
 An integer enum subclasses `IntEnum`, or `int` and `Enum`, or is an `Enum` with an integer literal for a member; a
 flag enum is exempt. The check reads the members as `enum` does in Python 3.11 to 3.13, and reports each form that
-it cannot read. The list of the old enums only shrinks against the base: `--base REF`, else `$RATCHET_BASE`, else
-`origin/main`.
+it cannot read.
 """
 
 import argparse
