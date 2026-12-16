@@ -64,9 +64,12 @@ class ButtonHold:
         self._held_at = -math.inf
 
     def held(self, clock: pimm.Clock) -> bool:
-        """Whether the last beat is True and came within ``HOLD_S``."""
+        """Whether the last beat is True and was emitted within ``HOLD_S``. A beat is dated by its emit, not its read:
+        a beat that waited behind a stalled sender, or for a read, is that much older."""
         if (beat := pimm.read_updated(self._beats)) is not None:
-            self._held_at = clock.now() if beat.data is True else -math.inf
+            emitted = beat.time.get(EMITTED_WALL)  # every clock stamps this timeline from the host monotonic clock
+            age_s = math.inf if emitted is None else (time.monotonic_ns() - emitted) / 1e9
+            self._held_at = clock.now() - age_s if beat.data is True else -math.inf
         return clock.now() - self._held_at <= self.HOLD_S
 
 

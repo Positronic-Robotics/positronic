@@ -7,9 +7,17 @@ import numpy as np
 import pytest
 
 import pimm
-from pimm.tests.testing import FakeCall, Passive, wire_call
+from pimm.tests.testing import FakeCall, MockClock, Passive, wire_call
 from positronic import telemetry
-from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned, Moves, MoveStatus, StallRefusal, grip_setpoint
+from positronic.drivers.utils import (
+    _GRIP_TIMEOUT_S,
+    ButtonHold,
+    MoveAbandoned,
+    Moves,
+    MoveStatus,
+    StallRefusal,
+    grip_setpoint,
+)
 from positronic.telemetry_keys import ATTR_COMMAND_AGE_MS, ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver
 
@@ -384,3 +392,12 @@ def test_the_calls_behind_a_move_in_flight_through_a_stall_are_refused_when_it_e
     assert moves.refuse_after_stall(now=Moves.STALL_S + 2, stalled=stalled) is StallRefusal.REFUSED
     with pytest.raises(RuntimeError, match='stalled'):
         late.result()
+
+
+@pytest.mark.parametrize('age_s', [0.0, ButtonHold.HOLD_S + 0.2, 5.0], ids=['fresh', 'just past', 'long ago'])
+def test_a_true_beat_holds_the_button_only_within_hold_s_of_its_emit(age_s):
+    """A beat that waited, behind a stalled sender or a driver that did not read, is no hold when it is read."""
+    beats = ManualCommandReceiver[bool]()
+    beats.push(True, ts=time.monotonic_ns() - int(age_s * 1e9))
+
+    assert ButtonHold(beats).held(MockClock(100.0)) is (age_s <= ButtonHold.HOLD_S)
