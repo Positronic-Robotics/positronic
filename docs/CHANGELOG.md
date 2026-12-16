@@ -5,6 +5,9 @@
 ### Teleop
 - Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
 
+### Platform client
+- `trossen` is a bimanual Trossen WidowX AI. `RigShape.is_real_robot` tells a real robot from a simulator. A private plan with `dagger: true` takes every real robot, `trossen` too, and refuses a simulator ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.67
+
 ## [0.4.18] - 2026-12-16
 
 The platform can refuse a submission before it runs. Client 0.47.66 reads the reason: `not_runnable` or `not_served`. A client older than 0.47.66 cannot read the status of a submission that ends with either reason. The release also adds the `trossen` rig shape, the resume of a failed plan that states its tasks, the camera meta of YAM and Trossen rigs, and a faster image encode in the teleop client. See [#1790](https://github.com/Positronic-Robotics/positronic/pull/1790).
@@ -25,7 +28,7 @@ The platform can refuse a submission before it runs. Client 0.47.66 reads the re
 
 ### Platform client
 - `ReasonCode` has two reasons for a submission that the platform refuses before it runs. `not_runnable` (13) is a caller fault: no machine runs the submission as it is written, so change it. `not_served` (14) is a platform fault: no machine serves it now, and the same submission can run later. A client older than this version cannot read the status of a submission that ends with either reason ([Failure reasons](submit-a-policy-image.md#failure-reasons)). `positronic-platform-client` goes to 0.47.66
-- `RigShape` has `trossen`, a bimanual Trossen WidowX AI, with the stored number 7. A plan that states its tasks can name `rig_shape: trossen`. `RigShape.is_real_robot` tells a real robot from a simulator. A private plan with `dagger: true` takes every real robot and refuses a simulator ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.67
+- `RigShape` has `trossen`, a single-arm Trossen WidowX AI, with the stored number 7. A plan that states its tasks can name `rig_shape: trossen`. A plan with `dagger: true` refuses it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.65
 - A `private_eval` plan that states its tasks can state `resumes`: the id of a failed plan of the same org that stated its tasks, on a rig or on a simulator. It states the tasks, the endpoint names and the episode counts of the first run again, and the run takes the episodes that the failed plan did not record ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.64
 
 ### Datasets
