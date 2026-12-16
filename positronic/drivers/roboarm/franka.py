@@ -7,6 +7,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import Future, wait
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -26,6 +27,7 @@ from positronic.drivers.utils import (
     MoveStatus,
     RecoveryOutcome,
     RecoveryStep,
+    StallRefusal,
     log_failure,
 )
 
@@ -169,6 +171,11 @@ _PARK_JOINTS = np.array([0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0])
 SAFE_INPUT_STATE = 'safeInputState'
 # The field Desk answers the recoverable safety errors in, each by name.
 RECOVERABLE_ERRORS = 'recoverableErrors'
+# The field Desk answers the safety controller's state in, and the state that only a control box reboot clears.
+SAFETY_CONTROLLER_STATUS = 'safetyControllerStatus'
+SAFETY_ERROR = 'SafetyError'
+# The field Desk answers the reasons for that state in, each by name, with one flag or one flag for each joint.
+SAFETY_CONTROLLER_STATUS_REASON = 'safetyControllerStatusReason'
 # The safe input the emergency stop is wired to.
 EMERGENCY_STOP_INPUT = 'x31'
 # The error the arm's state carries, and a ready call answers, while the emergency stop is pressed.
@@ -213,6 +220,8 @@ class _Reading(NamedTuple):
     triggered: frozenset[str]
     levels: Mapping[str, _SafeInputLevel | None] = {}
     recoverable_errors: frozenset[str] = frozenset()
+    # The reasons Desk names while the safety controller is in SafetyError; None in every other state.
+    safety_error: tuple[str, ...] | None = None
 
 
 class _SafeInputs:
@@ -279,6 +288,12 @@ class _SafeInputs:
         reading = self._reading
         return sorted(reading.recoverable_errors) if reading.sampled else []
 
+    @property
+    def safety_error(self) -> tuple[str, ...] | None:
+        """The reasons of the SafetyError the last reading found; None where it found none, or no reading is in hand."""
+        reading = self._reading
+        return reading.safety_error if reading.sampled else None
+
     @staticmethod
     def _level(reading: object) -> _SafeInputLevel | None:
         """The level Desk sent, or None where Desk sent a value that names no level."""
@@ -341,7 +356,11 @@ class _SafeInputs:
             else:
                 logger.info('The control box permits motion: every safe input is clear')
         recoverable = frozenset(name for name, active in status[RECOVERABLE_ERRORS].items() if active)
-        self._reading = _Reading(True, triggered, levels, recoverable)
+        safety_error = None
+        if status[SAFETY_CONTROLLER_STATUS] == SAFETY_ERROR:
+            reasons: Mapping[str, bool | list[bool]] = status[SAFETY_CONTROLLER_STATUS_REASON]
+            safety_error = tuple(name for name, flags in reasons.items() if np.any(flags))
+        self._reading = _Reading(True, triggered, levels, recoverable, safety_error)
 
     def __enter__(self) -> '_SafeInputs':
         """Take the first reading, then keep it fresh on a thread until the block ends."""
@@ -362,6 +381,23 @@ class _SafeInputs:
             self.sample()
 
 
+# The fault of an arm that a reflex holds in Reflex with no error flag.
+EMPTY_REFLEX = 'The arm is in Reflex mode with an empty reflex list'
+
+
+def _arm_fault(st: pf.State) -> str | None:
+    """The fault that the arm holds in ``st``, or None where it holds none.
+
+    A reflex can stop the arm with an empty reflex list. libfranka then holds the arm in Reflex mode with ``error`` 0,
+    and the arm refuses every move until a recovery, as after a reflex that sets the error flag.
+    """
+    if st.error != 0:
+        return st.error_message
+    if st.robot_mode == pf.RobotMode.Reflex:
+        return EMPTY_REFLEX
+    return None
+
+
 class _Arm(DriverRun[command.CommandType]):
     """The arm the driver drives: the robot handle while the driver has a connection, and the state and moves that
     go with it."""
@@ -379,6 +415,10 @@ class _Arm(DriverRun[command.CommandType]):
     _REFUSAL_QUIET_S = 2.0
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
+    # How long a recovery may run before the driver counts the connection as lost. libfranka waits for the answer of
+    # the control box with no deadline, and pf first stops a stuck control loop, which takes up to 10 s. The wait ends
+    # at the deadline only where pf releases the GIL in `recover_from_errors`.
+    _RECOVERY_DEADLINE_S = 15.0
     # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
     _LOOP_HZ = 1000
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
@@ -486,7 +526,7 @@ class _Arm(DriverRun[command.CommandType]):
     def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
         """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
         if status is None:
-            faulted = self.moves.errored or st.error != 0
+            faulted = self.moves.errored or _arm_fault(st) is not None
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
         self.state.encode(st, status)
         self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
@@ -545,8 +585,20 @@ class _Arm(DriverRun[command.CommandType]):
         cause = self.disconnect_cause or RuntimeError('the driver has no connection')
         return device_fault(cause, FaultKind.ARM, self.no_connection)
 
-    def hold_through_error(self, st: pf.State, entered: bool, outcome: 'RecoveryOutcome') -> None:
-        """Take one tick of an arm error for the sync move that waits on it.
+    def _refuse_late_moves(self) -> None:
+        """Refuse each move that waited through a stall of the loop, the move held through an error too."""
+        stalled = DeviceFault(
+            f'the driver loop did not run for over {self.moves.STALL_S:g} s, so the arm makes no move asked before',
+            FaultKind.ARM,
+        )
+        refusal = self.moves.refuse_after_stall(self.clock.now(), stalled)
+        if refusal is StallRefusal.REFUSED and self._held is not None:
+            self._held[0].set_exception(stalled)
+            self._held = None
+            logger.warning(f'Refused the move held through an error: {stalled}')
+
+    def hold_through_error(self, st: pf.State, fault: str, entered: bool, outcome: 'RecoveryOutcome') -> None:
+        """Take one tick of the arm error ``fault`` for the sync move that waits on it.
 
         It drops a jog the arm cannot move on and holds one waiting sync move. ``next_request`` serves the
         held move once the error clears. ``MoveRefused`` answers it once the error outlasts the grace.
@@ -556,6 +608,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._error_started, self._q_at_error, self._moved_in_error = now, st.q, 0.0
         self._moved_in_error = max(self._moved_in_error, float(np.max(np.abs(st.q - self._q_at_error))))
         self.moves.drain_async()
+        self._refuse_late_moves()
         if self._held is None:
             asked = self.moves.next_request()
             self._held = (asked, self.moves.take()) if isinstance(asked, pimm.calls.Call) else None
@@ -564,17 +617,16 @@ class _Arm(DriverRun[command.CommandType]):
         elif self._held is not None and now - self._error_started >= self._RECOVERY_GRACE_S:
             logger.warning(
                 f'The arm error persists after {self._RECOVERY_GRACE_S}s; refusing the waiting move: '
-                f'{st.error_message}, moved {self._moved_in_error:.3f} rad'
+                f'{fault}, moved {self._moved_in_error:.3f} rad'
             )
-            self._held[0].set_exception(
-                device_fault(MoveRefused(st.error_message, self._moved_in_error), FaultKind.ARM)
-            )
+            self._held[0].set_exception(device_fault(MoveRefused(fault, self._moved_in_error), FaultKind.ARM))
             self._held = None
 
     def next_request(
         self,
     ) -> tuple[pimm.calls.Call[command.CommandType, MoveStatus] | command.CommandType | None, CommandReceipt | None]:
         """The sync move held through an error, before anything ``moves`` is asked for, with its receipt."""
+        self._refuse_late_moves()
         if self._held is not None:
             held, self._held = self._held, None
             return held
@@ -712,11 +764,30 @@ class _Arm(DriverRun[command.CommandType]):
             self._refusals = 0
 
     def recover(self) -> RecoveryOutcome:
-        """Run the vendor's error recovery. NOT_CLEARED with no connection: only the Desk step reaches the arm then."""
+        """Run the vendor's error recovery. NOT_CLEARED with no connection: only the Desk step reaches the arm then.
+
+        A recovery that does not return within ``_RECOVERY_DEADLINE_S`` ends the connection and raises. The call goes on
+        in a thread of its own, on the handle that the driver drops, and the driver loop goes on.
+        """
         if not self.connected:
             return RecoveryOutcome.NOT_CLEARED
         self._holds_committed_target = False  # the recovery leaves the arm where it stopped
-        return RecoveryOutcome.CLEARED if self.robot.recover_from_errors() else RecoveryOutcome.NOT_CLEARED
+        robot = self.robot
+        cleared: Future[bool] = Future()
+
+        def recover() -> None:
+            try:
+                cleared.set_result(robot.recover_from_errors())
+            except BaseException as failure:
+                cleared.set_exception(failure)
+
+        threading.Thread(target=recover, name='franka-recovery', daemon=True).start()
+        if not wait([cleared], timeout=self._RECOVERY_DEADLINE_S).done:
+            lost = RuntimeError(f'the control box did not answer the recovery in {self._RECOVERY_DEADLINE_S:g} s')
+            logger.error(f'{lost}; the driver drops its connection to the arm')
+            self.disconnect(lost)  # no call may reach the handle that the recovery still holds
+            raise lost
+        return RecoveryOutcome.CLEARED if cleared.result() else RecoveryOutcome.NOT_CLEARED
 
     def forget_missed_target(self) -> None:
         """Read AVAILABLE again after a move that missed: a cleared fault leaves the arm holding where it is."""
@@ -726,7 +797,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Clear a fault the arm holds, so the move about to go out is not rejected before it starts.
 
         A reflex latches libfranka into ``Reflex`` mode, where the arm rejects every move, and the latch
-        outlives the error flags ``state().error`` reads — a refused goal is the only sign of it here.
+        outlives the error flags ``state().error`` reads. This clear reads the latch from a refused goal.
         Recovery clears the latch and commands no motion; it runs only on a reading that found every safe
         input clear, because a person may hold the arm and only they release it. An unread control box is
         left alone too: a stale or missing reading names no input, which is not the same as a clear one.
@@ -773,7 +844,7 @@ class _Arm(DriverRun[command.CommandType]):
             with self.lose_control_on_failure():
                 st = self.robot.state()
             self.publish(st, RobotStatus.BUSY)
-            if st.error != 0 and not at_teardown:
+            if _arm_fault(st) is not None and not at_teardown:
                 self.recover()
             return self.limiter.wait()
 
@@ -1052,7 +1123,8 @@ class _Brakes:
             self._idle_since = self._clock.now()
 
     def close_if_idle(self, goal: pf.Goal) -> None:
-        """Close the brakes once the idle time passes with the arm at rest.
+        """Close the brakes once the idle time passes with the arm at rest. A close that fails ends the driver's control
+        of the arm.
 
         A streamed setpoint is published and done with, so ``goal`` is the only thing that says the arm is
         still travelling towards it.
@@ -1065,7 +1137,11 @@ class _Brakes:
         if self._clock.now() - self._idle_since < self._after_idle_s:
             return
         logger.info(f'No command and no move for {self._after_idle_s}s, closing the brakes')
-        self.close()
+        try:
+            self.close()
+        # rules-allow: swallowed-error — the arm streams the failure, and a recover call connects again
+        except Exception as exc:
+            self._arm.lose_control(exc)
 
 
 # The field Desk answers the state of each joint brake in.
@@ -1440,6 +1516,19 @@ class Robot(pimm.ControlSystem):
         return arm.safe_inputs.confirmed_clear
 
     @staticmethod
+    def _safety_error_behind_the_safe_inputs(arm: _Arm) -> tuple[str, ...] | None:
+        """The reasons of a SafetyError where the safe inputs read triggered and the emergency stop reads released;
+        None otherwise.
+
+        In SafetyError, Desk reports every safe input Active, so the enabling device reads as pressed. Only a reboot
+        clears the state, and a reboot opens no brake.
+        """
+        inputs = arm.safe_inputs
+        if inputs.confirmed_clear or inputs.level(EMERGENCY_STOP_INPUT) is not _SafeInputLevel.ACTIVE:
+            return None
+        return inputs.safety_error
+
+    @staticmethod
     def _held_by_the_safe_inputs(arm: _Arm) -> RecoveryOutcome:
         """NOT_CLEARED. An arm with no connection streams the safe inputs as the reason, not an earlier failure."""
         if not arm.connected:
@@ -1474,9 +1563,16 @@ class Robot(pimm.ControlSystem):
             return False
 
     def _clear_with_desk_prepare(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> RecoveryOutcome:
-        """Run ``_prepare_and_connect`` where the driver runs the Desk session and every safe input reads clear."""
+        """Run ``_prepare_and_connect`` where the driver runs the Desk session and every safe input reads clear. Raise
+        ``SafetyControllerError`` where ``_safety_error_behind_the_safe_inputs`` finds one."""
         if not session.managed:
             return RecoveryOutcome.NOT_CLEARED
+        if (reasons := self._safety_error_behind_the_safe_inputs(arm)) is not None:
+            logger.warning(
+                f'The safety controller is in SafetyError and the emergency stop reads released; '
+                f'safe inputs {arm.safe_inputs.triggered} do not hold back the reboot'
+            )
+            raise SafetyControllerError(list(reasons))
         if not self._safe_to_prepare(arm):
             return self._held_by_the_safe_inputs(arm)
         logger.warning('The recovery did not clear the fault; preparing the arm through Desk as a run starts')
@@ -1587,7 +1683,7 @@ class Robot(pimm.ControlSystem):
                 if (still := arm.control_box_fault) is not None:
                     raise RuntimeError(still)
             with arm.lose_control_on_failure():
-                faulted = arm.robot.state().error != 0
+                faulted = _arm_fault(arm.robot.state()) is not None
             if faulted and arm.recover() is RecoveryOutcome.NOT_CLEARED:
                 with arm.lose_control_on_failure():
                     remaining = arm.robot.state().error_message
@@ -1636,18 +1732,19 @@ class Robot(pimm.ControlSystem):
         arm.publish(st)
         arm.note_goal(goal)
 
-        in_error = st.error != 0
+        fault = _arm_fault(st)
+        in_error = fault is not None
         entered_error = in_error and not arm.last_reading_errored
         arm.last_reading_errored = in_error
         if entered_error:
-            logger.warning(f'Robot error: {st.error_message}')
+            logger.warning(f'Robot error: {fault}')
 
         asked_to_recover = list(self.recover.incoming()) if control_calls_due else []
         if asked_to_recover or in_error:
             # This tick commands nothing; the next one reads the arm the recovery left behind.
             outcome = self._recover(session, arm, brakes, asked_to_recover)
-            if in_error:
-                arm.hold_through_error(st, entered_error, outcome)
+            if fault is not None:
+                arm.hold_through_error(st, fault, entered_error, outcome)
         else:
             yield from self._serve_next_request(arm, brakes, goal)
 
@@ -1673,11 +1770,15 @@ class Robot(pimm.ControlSystem):
             self._start(session, arm, brakes)
             yield from self._park_if_connected(arm, brakes)
             control_calls_due_at = clock.now()
+            arm.moves.resumed(clock.now())
             while not should_stop.value:
                 control_calls_due = clock.now() >= control_calls_due_at
                 if control_calls_due:
                     control_calls_due_at = clock.now() + self._CONTROL_CALL_PERIOD_S
-                yield from self._tick(session, arm, brakes, control_calls_due)
+                for command in self._tick(session, arm, brakes, control_calls_due):
+                    arm.moves.yielded(clock.now())
+                    yield command
+                    arm.moves.resumed(clock.now())
             yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
 

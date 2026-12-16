@@ -312,7 +312,9 @@ def test_a_plan_names_each_rig_shape_it_takes(shape: RigShape):
 
 @pytest.mark.parametrize('shape', ['ur5', 'sim'])
 def test_a_rig_shape_outside_the_closed_set_is_refused_with_the_shapes_it_takes(shape: str):
-    with pytest.raises(ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab' or 'abc'"):
+    with pytest.raises(
+        ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab', 'abc' or 'trossen'"
+    ):
         a_plan(rig_shape=shape)
 
 
@@ -1488,6 +1490,7 @@ def test_a_plan_that_states_its_tasks_takes_no_sample():
         {'rig_shape': 'molmospaces'},
         {'rig_shape': 'robolab'},
         {'rig_shape': 'abc'},
+        {'rig_shape': 'trossen'},
         {'eval': 'fake.smoke', 'tasks': []},
         {'request_type': {'type': 'nebius_competition'}},
     ],
@@ -1574,9 +1577,10 @@ def test_a_competition_plan_resumes_no_run():
         a_resume(request_type={'type': 'nebius_competition'})
 
 
-def test_a_plan_that_states_its_tasks_resumes_no_run():
-    with pytest.raises(ValidationError, match='states its tasks and resumes the run 2a'):
-        a_plan(resumes='2a')
+def test_a_plan_that_states_its_tasks_resumes_a_failed_rig_plan():
+    plan = a_plan(resumes='2a')
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
 
 
 def test_a_sampled_plan_resumes_no_run():

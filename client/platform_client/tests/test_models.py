@@ -917,12 +917,14 @@ def test_every_reason_code_is_on_one_side_of_the_fault_split():
         ReasonCode.policy_oom,
         ReasonCode.latency_budget_exceeded,
         ReasonCode.wall_clock_exceeded,
+        ReasonCode.not_runnable,
     }
     platform = {
         ReasonCode.internal_error,
         ReasonCode.quota_exceeded,
         ReasonCode.provision_wedged,
         ReasonCode.runner_unresponsive,
+        ReasonCode.not_served,
     }
     assert caller | platform == set(ReasonCode)
     assert {reason for reason in ReasonCode if reason.is_platform_fault} == platform

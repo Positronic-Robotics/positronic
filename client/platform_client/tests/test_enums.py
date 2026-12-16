@@ -64,6 +64,8 @@ REASON_CODE_VALUES = {
     'quota_exceeded': 10,
     'provision_wedged': 11,
     'runner_unresponsive': 12,
+    'not_runnable': 13,
+    'not_served': 14,
 }
 
 SUBMISSION_STATUS_VALUES = {
@@ -103,7 +105,7 @@ CAMERA_VANTAGE_VALUES = {'INVALID': 0, 'droid': 1, 'phail': 2}
 
 REQUEST_TYPE_VALUES = {'INVALID': 0, 'nebius_competition': 1, 'private_eval': 2}
 
-RIG_SHAPE_VALUES = {'INVALID': 0, 'franka': 1, 'yam': 2, 'molmospaces': 4, 'robolab': 5, 'abc': 6}
+RIG_SHAPE_VALUES = {'INVALID': 0, 'franka': 1, 'yam': 2, 'molmospaces': 4, 'robolab': 5, 'abc': 6, 'trossen': 7}
 
 START_POSE_VALUES = {
     'INVALID': 0,
@@ -189,4 +191,4 @@ def test_rig_shapes_keep_their_stored_numbers_and_leave_the_retired_number_unrea
     assert RigShape(2) is RigShape.yam
     with pytest.raises(ValueError, match='3 is not a valid RigShape'):
         RigShape(3)
-    assert set(members_by_slug(RigShape)) == {'franka', 'yam', 'molmospaces', 'robolab', 'abc'}
+    assert set(members_by_slug(RigShape)) == {'franka', 'yam', 'molmospaces', 'robolab', 'abc', 'trossen'}
