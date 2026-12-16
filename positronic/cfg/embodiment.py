@@ -12,7 +12,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
-from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, robot_static_meta
+from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, mount_vector, robot_static_meta
 from positronic.eval import keys as eval_keys
 
 if TYPE_CHECKING:
@@ -94,7 +94,7 @@ def yam(robot_arm, cameras):
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
         static_meta={
             **ROBOT_STATIC_META,
-            eval_keys.MOUNTS: {keys.JOINTS: robot_arm.base_pose.translation.tolist()},
+            eval_keys.MOUNTS: {keys.JOINTS: mount_vector(robot_arm.base_pose)},
             **cameras_entry(cameras),
         },
         meta_source=robot_arm.robot_meta,
@@ -162,7 +162,7 @@ def bimanual(
     joint_signals = {side: keys.arm_signal(keys.JOINTS, side) for side in sides}
     static_meta = {
         **robot_static_meta(sides),
-        eval_keys.MOUNTS: {signal: arms[side].base_pose.translation.tolist() for side, signal in joint_signals.items()},
+        eval_keys.MOUNTS: {signal: mount_vector(arms[side].base_pose) for side, signal in joint_signals.items()},
         **cameras_entry(cameras),
     }
     return Embodiment(

@@ -10,7 +10,9 @@ import mujoco
 import numpy as np
 import pytest
 
+from positronic import geom
 from positronic.eval import keys as eval_keys
+from positronic.eval import mount_pose
 from positronic.simulator.amazon_abc import mapping
 from positronic.simulator.amazon_abc.adapter import CAMERAS, AbcAdapter
 from positronic.simulator.env_server import protocol
@@ -225,7 +227,19 @@ def test_each_mount_is_where_the_bundled_yam_model_stands_under_its_abc_arm(env)
     # The fake scene's arm bases stand at y = +-0.3 on the world axes.
     for arm, y in (('left', 0.3), ('right', -0.3)):
         signal = protocol.arm_channel(protocol.ROBOT_STATE, arm) + protocol.JOINTS_SUFFIX
-        np.testing.assert_allclose(mounts[signal], np.array([0.0, y, 0.0]) + mapping.BUNDLED_YAM_BASE, atol=1e-12)
+        assert mount_pose(mounts[signal]) == geom.Transform3D(np.array([0.0, y, 0.0]) + mapping.BUNDLED_YAM_BASE)
+
+
+def test_each_mount_carries_the_rotation_of_its_abc_arm_base(env, scene):
+    # A quarter turn about x also turns the offset of the bundled base, which is along z.
+    quarter_turn = [np.cos(np.pi / 4), np.sin(np.pi / 4), 0.0, 0.0]
+    scene.model.body_quat[scene.model.body('right_base').id] = quarter_turn
+
+    mounts = env.reset(_TOKEN)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+
+    base_body = geom.Transform3D(np.array([0.0, -0.3, 0.0]), geom.Rotation.from_quat(quarter_turn))
+    bundled_base = base_body * geom.Transform3D(np.array(mapping.BUNDLED_YAM_BASE))
+    assert mount_pose(mounts['robot_state.right.q']) == bundled_base
 
 
 def test_the_zed_x_view_turns_each_wrist_camera_from_abcs_pose_and_keeps_it_on_its_body(env, scene):

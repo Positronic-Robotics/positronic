@@ -248,7 +248,10 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
             'robot_command.left.pose',
             'robot_command.right.pose',
         ],
-        'mounts': {'robot_state.left.q': [0.30, 0.305, 0.3015], 'robot_state.right.q': [0.30, -0.305, 0.3015]},
+        'mounts': {
+            'robot_state.left.q': [0.30, 0.305, 0.3015, 1.0, 0.0, 0.0, 0.0],
+            'robot_state.right.q': [0.30, -0.305, 0.3015, 1.0, 0.0, 0.0, 0.0],
+        },
         roboarm_keys.EE_FRAMES: dict.fromkeys(
             [
                 'robot_state.left.ee_pose',
@@ -264,6 +267,18 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.arm_meta_sources == {'robot_state.left.q': left.arm_meta, 'robot_state.right.q': right.arm_meta}
     assert built.control_systems == (top, left, right)
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
+
+
+def test_bimanual_records_the_rotation_of_each_arm_base():
+    facing = geom.Transform3D(np.array([0.6, 0.0, 0.3]), geom.Rotation.from_quat([0.0, 0.0, 0.0, 1.0]))
+    arms = {keys.LEFT_ARM: MagicMock(base_pose=geom.Transform3D.identity), keys.RIGHT_ARM: MagicMock(base_pose=facing)}
+
+    built = embodiment.bimanual('bimanual', arms, {})
+
+    assert built.static_meta[eval_keys.MOUNTS] == {
+        'robot_state.left.q': [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        'robot_state.right.q': [0.6, 0.0, 0.3, 0.0, 0.0, 0.0, 1.0],
+    }
 
 
 def test_bimanual_refuses_arms_that_are_not_the_two_sides():
