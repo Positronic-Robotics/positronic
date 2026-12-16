@@ -4,10 +4,12 @@ from abc import abstractmethod
 from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import av
 import cv2
 import numpy as np
+from pydantic import TypeAdapter
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
@@ -263,12 +265,31 @@ class V4l2Camera(pimm.ControlSystem):
             self._release()
 
 
+@dataclass(frozen=True)
+class LinuxVideoMeta:
+    """What shapes each image of a `LinuxVideo`: its device node, its stream and the V4L2 controls that each open
+    sets."""
+
+    device: Path
+    width: int
+    height: int
+    fps: int
+    pixel_format: str
+    controls: tuple[tuple[str | int, int], ...]
+
+
 class LinuxVideo(V4l2Camera):
     """The V4L2 camera at ``device_path``."""
 
     def __init__(self, device_path: str, width: int, height: int, fps: int, pixel_format: str):
         super().__init__(device_path, width, height, fps, pixel_format)
         self.device_path = device_path
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """The `LinuxVideoMeta` of this camera, as JSON values."""
+        meta = LinuxVideoMeta(self._device_node(), self.width, self.height, self.fps, self.pixel_format, self.controls)
+        return TypeAdapter(LinuxVideoMeta).dump_python(meta, mode='json')
 
     def _device_node(self) -> Path:
         return Path(self.device_path)
