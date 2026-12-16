@@ -379,6 +379,8 @@ class _Arm(DriverRun[command.CommandType]):
     _REFUSAL_QUIET_S = 2.0
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
+    # A loop run with no yield longer than this refuses each move that waited: its asker may have given up on it.
+    _LATE_START_S = 30.0
     # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
     _LOOP_HZ = 1000
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
@@ -436,6 +438,10 @@ class _Arm(DriverRun[command.CommandType]):
         self.last_reading_errored = False
         self._error_started = 0.0
         self._q_at_error = np.zeros(len(_PARK_JOINTS))
+        # When the driver loop last took control back from the world, and whether a run of the loop since the last
+        # refusal of late moves went past `_LATE_START_S` with no yield.
+        self._resumed_at = clock.now()
+        self._ran_late = False
         self._moved_in_error = 0.0
         model = ET.fromstring(self._FR3_URDF)
         self._joint_names = _revolute_joint_names(self._FR3_URDF)
@@ -556,6 +562,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._error_started, self._q_at_error, self._moved_in_error = now, st.q, 0.0
         self._moved_in_error = max(self._moved_in_error, float(np.max(np.abs(st.q - self._q_at_error))))
         self.moves.drain_async()
+        self._refuse_late_moves()
         if self._held is None:
             asked = self.moves.next_request()
             self._held = (asked, self.moves.take()) if isinstance(asked, pimm.calls.Call) else None
@@ -575,10 +582,43 @@ class _Arm(DriverRun[command.CommandType]):
         self,
     ) -> tuple[pimm.calls.Call[command.CommandType, MoveStatus] | command.CommandType | None, CommandReceipt | None]:
         """The sync move held through an error, before anything ``moves`` is asked for, with its receipt."""
+        self._refuse_late_moves()
         if self._held is not None:
             held, self._held = self._held, None
             return held
         return self.moves.next_request(), self.moves.take()
+
+    def yielded(self) -> None:
+        """Note that the driver loop gives control back to the world now."""
+        self._ran_late |= self.clock.now() - self._resumed_at > self._LATE_START_S
+
+    def resumed(self) -> None:
+        """Note that the driver loop has control again."""
+        self._resumed_at = self.clock.now()
+
+    def _refuse_late_moves(self) -> None:
+        """After a run of the loop longer than ``_LATE_START_S`` with no yield, refuse each sync move that waits and
+        drop the streamed setpoint that waits. The arm does not make a move whose asker may have given up on it."""
+        if not self._ran_late and self.clock.now() - self._resumed_at <= self._LATE_START_S:
+            return
+        if self.moves.busy:
+            self._ran_late = True  # the move in flight goes on; the moves that wait behind it are refused after it
+            return
+        self._ran_late, self._resumed_at = False, self.clock.now()
+        late = DeviceFault(
+            f'the driver loop did not run for over {self._LATE_START_S:g} s, so the arm makes no move asked before',
+            FaultKind.ARM,
+        )
+        refused = 0
+        if self._held is not None:
+            self._held[0].set_exception(late)
+            self._held, refused = None, 1
+        while isinstance(asked := self.moves.next_request(), pimm.calls.Call):
+            asked.set_exception(late)
+            refused += 1
+        self.moves.take()
+        if refused or asked is not None:
+            logger.warning(f'Refused {refused} sync moves and dropped {int(asked is not None)} setpoints: {late}')
 
     def read(self) -> tuple[pf.State, pf.Goal] | None:
         """The state and the goal of the arm. None where the read fails, which ends the connection."""
@@ -1673,11 +1713,15 @@ class Robot(pimm.ControlSystem):
             self._start(session, arm, brakes)
             yield from self._park_if_connected(arm, brakes)
             control_calls_due_at = clock.now()
+            arm.resumed()
             while not should_stop.value:
                 control_calls_due = clock.now() >= control_calls_due_at
                 if control_calls_due:
                     control_calls_due_at = clock.now() + self._CONTROL_CALL_PERIOD_S
-                yield from self._tick(session, arm, brakes, control_calls_due)
+                for command in self._tick(session, arm, brakes, control_calls_due):
+                    arm.yielded()
+                    yield command
+                    arm.resumed()
             yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
 
