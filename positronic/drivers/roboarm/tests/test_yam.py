@@ -3949,13 +3949,17 @@ def test_a_chain_stop_stays_on_the_state_and_the_grip_until_a_ready_call_opens_t
     assert 'Its CAN link tells no cause' in str(_last(rig.states))
     reopened = FakeYam()
     rig.driver._connect = lambda channel, sim, compensation: reopened
-    answer = _readier(world, rig)(None)
-    rig.tick(0.1)
-    rig.ready()
-    assert answer.result() is None
-    np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=0.005)
+    ready = _readier(world, rig)
+    opened = ready(None)
+    _until_answered(rig, opened)
+    with pytest.raises(DeviceFault, match='fell as its chain stopped'):
+        opened.result()
     for emitter in (rig.states, rig.grips):
         assert not isinstance(_last(emitter), pimm.SignalError)
+    answer = ready(None)
+    _until_answered(rig, answer)
+    assert answer.result() is None
+    np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=0.005)
 
 
 def test_a_move_after_the_motors_stop_answering_is_answered_with_an_e_stop_fault(world, rig):
@@ -4593,6 +4597,25 @@ def test_an_arm_that_the_open_holds_where_it_lies_gets_no_idle_park_past_the_idl
     assert _last(rig.states).status == RobotStatus.ERROR
 
 
+def test_the_shutdown_releases_an_arm_that_the_open_holds_where_it_lies_with_no_park(rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    rig.finish()
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], FALLEN, atol=0.005)
+
+
+def test_the_shutdown_parks_an_arm_that_a_call_moved_from_where_the_open_held_it(world, rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    answer = _recoverer(world, rig)(None)
+    _until_answered(rig, answer)
+    answer.result()
+    rig.finish()
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+
+
 def test_power_off_parks_no_arm_that_the_open_holds_where_it_lies(rig):
     rig.vendor._pos[:6] = FALLEN
     rig.ready()
@@ -4641,22 +4664,29 @@ def test_a_call_moves_an_arm_that_the_open_holds_where_it_lies_to_the_start_pose
     assert _last(rig.states).status == RobotStatus.AVAILABLE
 
 
-def test_a_call_that_opens_the_chain_again_over_an_arm_that_fell_holds_it_where_it_lies_and_answers_why(world, rig):
+@pytest.mark.parametrize('lies_at', [FALLEN, PARK], ids=['away-from-park', 'at-park'])
+def test_a_call_that_opens_the_chain_again_after_a_fall_holds_the_arm_where_it_lies_and_says_why(world, rig, lies_at):
     rig.raise_arm()
     rig.vendor.stop_loop()
     rig.tick(1)
     fallen = FakeYam()
-    fallen._pos[:6] = FALLEN
+    fallen._pos[:6] = lies_at
     rig.driver._connect = lambda channel, sim, compensation: fallen
 
-    answer = _recoverer(world, rig)(None)
+    recover = _recoverer(world, rig)
+    answer = recover(None)
     _until_answered(rig, answer)
 
-    with pytest.raises(DeviceFault, match='lies away from its parking pose') as answered:
+    with pytest.raises(DeviceFault, match='fell as its chain stopped') as answered:
         answer.result()
     assert answered.value.kind is FaultKind.ARM
-    np.testing.assert_allclose(fallen._pos[:6], FALLEN, atol=0.005)
+    np.testing.assert_allclose(fallen._pos[:6], lies_at, atol=0.005)
     assert _last(rig.states).status == RobotStatus.ERROR
+
+    lift = recover(None)
+    _until_answered(rig, lift)
+    lift.result()
+    np.testing.assert_allclose(fallen._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
 
 
 _START_MOVE_LOG = 'Moving the arm to the start pose'
