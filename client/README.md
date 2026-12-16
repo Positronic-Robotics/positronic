@@ -202,7 +202,7 @@ endpoint, and counts against the daily quota. `--org` states a `private_eval` on
 `rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
 `yam`, a bimanual YAM, `trossen`, a bimanual Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator,
 `robolab`, the RoboLab simulator, or `abc`, the ABC simulator. The client refuses every other name, and the
-refusal lists these six.
+refusal lists these six. `RigShape.is_real_robot` is true for a real robot and false for a simulator.
 A plan that names none runs on a `franka`. The platform picks the rig of that shape. A plan that names an eval runs on the
 embodiment the eval pins, and it is refused when it names a `rig_shape` other than `franka`. The
 platform runs every task of a plan on the rig its `rig_shape` names. Each task in `catalog.tasks` lists the shapes it runs on in
@@ -361,9 +361,9 @@ hi@phail.ai.
 
 ### Ask for a human correction
 
-Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape` to `franka`, `yam` or `trossen`.
-The client refuses `dagger: true` on every other rig shape.
-Confirm that the platform accepts attended orders on that rig. A bimanual YAM or Trossen rig needs a model for both arms.
+Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape` to a real robot.
+The client refuses `dagger: true` on a simulator.
+Confirm that the platform accepts attended orders on that rig. A bimanual rig needs a model for both arms.
 The rig operator normally wears the headset. For a remote wearer, add one line to the plan.
 
 ```yaml

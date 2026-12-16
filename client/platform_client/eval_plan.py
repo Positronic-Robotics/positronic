@@ -765,11 +765,9 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         if self.dagger_operator is not None and not self.dagger:
             raise ValueError('dagger_operator requires dagger: true')
         if self.dagger and (
-            not isinstance(self.request_type, PrivateEval)
-            or self.names_an_eval
-            or self.rig_shape not in (RigShape.franka, RigShape.yam, RigShape.trossen)
+            not isinstance(self.request_type, PrivateEval) or self.names_an_eval or not self.rig_shape.is_real_robot
         ):
-            raise ValueError('DAgger needs a private Franka, YAM or Trossen plan with explicit tasks')
+            raise ValueError('DAgger needs a private plan with explicit tasks on a real robot')
         if self.dagger:
             entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
             if any(entry.teleop is not None for entry in entries):

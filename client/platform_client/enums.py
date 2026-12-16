@@ -244,6 +244,14 @@ class RigShape(IntEnum):
     abc = 6
     trossen = 7
 
+    @property
+    def is_real_robot(self) -> bool:
+        """Whether the shape is a robot on a rig. A simulator is not, and `INVALID`, an unread shape, is not."""
+        return self is not RigShape.INVALID and self not in _SIMULATOR_RIG_SHAPES
+
+
+_SIMULATOR_RIG_SHAPES = frozenset({RigShape.molmospaces, RigShape.robolab, RigShape.abc})
+
 
 @unique
 class StartPose(IntEnum):
