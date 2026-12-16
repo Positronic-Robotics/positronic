@@ -239,6 +239,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
             stream=MagicMock(),
+            motion=MagicMock(),
             obstacles=MagicMock(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
