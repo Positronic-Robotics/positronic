@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import pickle
+import struct
 import subprocess
 import sys
 import threading
@@ -5742,6 +5743,24 @@ def test_each_can_link_of_a_rig_parses_to_what_ip_reads():
         assert 0 <= shown['tx_packets'] - reading.tx_packets < 1000  # ip read the counters some ms after the dump
         assert reading.queued == shown['qlen']
     assert chain_log.parse_link(links, queues, 'lo') is None
+
+
+def _netlink_attribute(kind: int, data: bytes) -> bytes:
+    return struct.pack('=HH', 4 + len(data), kind) + data + bytes(-len(data) % 4)
+
+
+@pytest.mark.parametrize(
+    ('number', 'state'), [(0, CanState.ERROR_ACTIVE), (2, CanState.ERROR_PASSIVE), (99, CanState.INVALID)]
+)
+def test_a_state_number_of_the_kernel_parses_to_its_can_state_and_an_unknown_one_to_invalid(number, state):
+    # if_link.h: IFLA_IFNAME 3, IFLA_LINKINFO 18 > IFLA_INFO_DATA 2 > IFLA_CAN_STATE 4, IFLA_STATS64 23; ARPHRD_CAN 280
+    link = (
+        struct.pack('=BxHiII', 0, 280, 7, 0, 0)
+        + _netlink_attribute(3, b'can_arm\0')
+        + _netlink_attribute(18, _netlink_attribute(2, _netlink_attribute(4, struct.pack('=I', number))))
+        + _netlink_attribute(23, struct.pack('=8Q', 0, 1000, 0, 0, 0, 0, 0, 0))
+    )
+    assert chain_log.parse_link([link], [], 'can_arm') == chain_log.LinkReading(state, 1000, 0, has_device=False)
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='rtnetlink is a Linux interface')
