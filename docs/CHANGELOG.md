@@ -14,6 +14,9 @@
 ### Evals
 - A MolmoSpaces server runs the episodes of each hook file in an env server process of its own, and the episodes without a hook in one more. A hook file can change the state of its process: the import path, the cached modules and what it registers. So two versions of one hook can now run on one server, and an episode without a hook never runs after an episode with one. `serve_molmo_spaces` and `python -m positronic.simulator.molmo_spaces.launcher` run a router (`hook_router.HookRouter`) on the address that the eval dials. The router starts the env server of a hook file at the first request that names it, and keeps it until the router stops. A request that names a hook file outside the hook root gets an error and starts no process
 
+### Hardware
+- An open of the chain of a YAM arm moves the arm to its start pose only where each joint is within 0.1 rad of the parking pose. An arm that lies away from it, as after a fall, holds where it lies and reads `ERROR`, with no idle park, until a `ready` or a `recover` call moves it to the start pose. A call that opens the chain over such an arm gets the reason as its error
+
 ## [0.4.18] - 2026-12-16
 
 The platform can refuse a submission before it runs. Client 0.47.66 reads the reason: `not_runnable` or `not_served`. A client older than 0.47.66 cannot read the status of a submission that ends with either reason. The release also adds the `trossen` rig shape, the resume of a failed plan that states its tasks, the camera meta of YAM and Trossen rigs, and a faster image encode in the teleop client. See [#1790](https://github.com/Positronic-Robotics/positronic/pull/1790).

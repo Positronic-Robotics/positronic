@@ -4550,6 +4550,59 @@ def test_a_recover_call_whose_start_move_misses_answers_the_miss(world, rig):
     assert _last(rig.states).status == RobotStatus.ERROR
 
 
+# An arm that fell onto the table: joints 2 and 3 rest above their stops, and joint 1 is turned.
+FALLEN = np.array([0.4, 0.5, 0.3, 0.0, 0.2, 0.0])
+
+
+def test_an_arm_that_lies_away_from_its_parking_pose_at_the_open_holds_where_it_lies_and_reads_error(rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    rig.tick(5)  # past the idle time
+
+    assert _last(rig.states).status == RobotStatus.ERROR
+    np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005)
+    np.testing.assert_allclose(_asked(rig), np.tile(FALLEN, (len(rig.vendor.targets), 1)), atol=0.005)
+
+
+def test_an_arm_that_lies_near_its_parking_pose_at_the_open_moves_to_the_start_pose(rig):
+    rig.vendor._pos[:6] = np.full(6, 0.09)
+    rig.ready()
+
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+
+
+@pytest.mark.parametrize('call', ['ready', 'recover'])
+def test_a_call_moves_an_arm_that_the_open_holds_where_it_lies_to_the_start_pose(world, rig, call):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+
+    answer = (_readier(world, rig) if call == 'ready' else _recoverer(world, rig))(None)
+    _until_answered(rig, answer)
+
+    answer.result()
+    np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+
+
+def test_a_call_that_opens_the_chain_again_over_an_arm_that_fell_holds_it_where_it_lies_and_answers_why(world, rig):
+    rig.raise_arm()
+    rig.vendor.stop_loop()
+    rig.tick(1)
+    fallen = FakeYam()
+    fallen._pos[:6] = FALLEN
+    rig.driver._connect = lambda channel, sim, compensation: fallen
+
+    answer = _recoverer(world, rig)(None)
+    _until_answered(rig, answer)
+
+    with pytest.raises(DeviceFault, match='lies away from its parking pose') as answered:
+        answer.result()
+    assert answered.value.kind is FaultKind.ARM
+    np.testing.assert_allclose(fallen._pos[:6], FALLEN, atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
+
+
 _START_MOVE_LOG = 'Moving the arm to the start pose'
 
 
