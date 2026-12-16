@@ -26,8 +26,10 @@ rule: `keys.arm_channel(eval_keys.ARM, side)`.
 
 - A simulator behind the env wire: its `EnvAdapter` states the names of its arms in `arms` and `grip_arms`.
   `remote_embodiment` then makes the channels and the static meta of each arm.
-- A real rig: the embodiment names the channels and the handlers of each arm with the functions above, and makes its
-  static meta with `eval.robot_static_meta`. For example, `cfg.embodiment.yam_bimanual` does this for two YAM arms.
+- A real rig with two arms: make the driver of each arm, and give them to `cfg.embodiment.bimanual` keyed by side.
+  It makes the channels, the handlers and the static meta of each arm. Each driver has the ports of
+  `cfg.embodiment.BimanualArm` and gives its world-frame mount as `base_pose`. For example,
+  `cfg.embodiment.yam_bimanual` makes two YAM drivers and calls it.
 - A codec or a policy takes the arms as a parameter, for example `FlipGrip(arms=keys.BIMANUAL_ARMS)` or
   `channel_suffix=side`, and names the fields of each arm with `keys.arm_channel` and `keys.arm_signal`.
 
