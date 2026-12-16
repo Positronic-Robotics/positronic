@@ -966,20 +966,9 @@ class _Arm(DriverRun[command.CommandType]):
         applies the result.
         """
         self._to_pf_mode(cmd.mode)  # refuses a mode the arm cannot run
-        match cmd:
-            case command.CartesianPosition(pose):
-                target = self._ik(pose)
-            case command.CartesianDelta() as delta_cmd:
-                target = self._ik(delta_cmd.apply(self._delta_start_pose()))
-            case command.JointPosition(positions):
-                target = np.asarray(positions, dtype=np.float64)
-            case command.JointDelta(velocities=joint_delta):
-                target = self._delta_start_joints() + joint_delta
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
         # The robot raises on a bad target too late to name the command; one velocity limit per joint sets the width.
-        if np.shape(target) != self._MAX_JOINT_VELOCITY.shape or not np.all(np.isfinite(target)):
-            raise ValueError(f'{cmd} does not name a joint target this arm can hold: {target}')
+        joints = self._MAX_JOINT_VELOCITY.size
+        target = command.joint_target(cmd, joints, self._delta_start_joints, self._delta_start_pose, self._ik)
         return self._clamp(target)
 
     def sync_move(
