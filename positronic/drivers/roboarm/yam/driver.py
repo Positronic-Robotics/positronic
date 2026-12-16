@@ -66,8 +66,6 @@ logger = logging.getLogger(__name__)
 
 # Joints 2 and 3 rest on their lower mechanical stops at zero.
 _PARK_JOINTS = np.zeros(6)
-# The largest joint offset from the parking pose at which an open of the chain reads the arm as parked.
-_PARKED_RAD = 0.1
 # The menagerie "home" keyframe, folded up and back.
 _START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 _OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
@@ -87,10 +85,6 @@ _MOTORS_SILENT = 'the motors stopped answering, so the control loop of the chain
 _SILENT_MOTOR_ERROR = 'fail to communicate with the motor'  # i2rt/motor_drivers/can_interface.py:71
 _RELEASED_UNPARKED = f'Releasing the arm with no park and no hold: {_LOOP_STOPPED}'
 _POWERED_OFF = 'the YAM arm is parked with its motors off while its power_off input is on'
-_LIES_UNPARKED = (
-    'the YAM arm lies away from its parking pose, as after a fall, so it holds where it lies. '
-    'A ready or a recover call moves it to the start pose'
-)
 
 
 class ChainFault(RuntimeError):
@@ -1156,16 +1150,20 @@ class _Arm(DriverRun[command.CommandType]):
         self.publish(obs)
         return np.asarray(obs[_JOINT_POS], dtype=np.float64), self.read_grip(obs)
 
-    def lies_parked(self) -> bool:
-        """Whether each joint reads within ``_PARKED_RAD`` of the parking pose."""
-        return bool(np.all(np.abs(self.observations()[_JOINT_POS] - _PARK_JOINTS) <= _PARKED_RAD))
+    def lies_parked(self, within_rad: float) -> bool:
+        """Whether each joint reads within ``within_rad`` of the parking pose."""
+        return bool(np.all(np.abs(self.observations()[_JOINT_POS] - _PARK_JOINTS) <= within_rad))
 
     def hold_where_it_lies(self) -> tuple[np.ndarray, float, Exception]:
         """Hold the measured position with ERROR on the state, and return the joints and the grip to hold, with the
         reason that the arm did not move to the start pose."""
         self.moves.errored = True
-        logger.warning(f'Holding the arm where it lies: {_LIES_UNPARKED}')
-        return *self.hold_where_it_stopped(), RuntimeError(_LIES_UNPARKED)
+        reason = (
+            'the YAM arm lies away from its parking pose, as after a fall, so it holds where it lies. '
+            'A ready or a recover call moves it to the start pose'
+        )
+        logger.warning(f'Holding the arm where it lies: {reason}')
+        return *self.hold_where_it_stopped(), RuntimeError(reason)
 
     # A pose target with a coordinate past this in the arm-base frame is refused: the kinematics cannot take it
     _MAX_TARGET_M = 10.0
@@ -1694,6 +1692,7 @@ class Robot(pimm.ControlSystem):
         compensation: Compensation = I2RT_COMPENSATION,
         park_after_idle_s: float | None = 60.0,
         park_tuning: SettleTuning = PARK_SETTLE,
+        parked_within_rad: float = 0.1,
         move_tuning: SettleTuning = MOVE_SETTLE,
         grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
@@ -1713,6 +1712,8 @@ class Robot(pimm.ControlSystem):
             is on, counted from the end of a blocking move, of the start, or of the moment ``idle_park_on`` turns on.
             None disables idle parking; the driver still parks on shutdown.
         :param park_tuning: How the park settles on this arm.
+        :param parked_within_rad: An open of the chain moves the arm to the start pose when each joint reads within
+            this of the parking pose. An arm farther off holds where it lies until a ready or a recover call.
         :param move_tuning: How a blocking ``sync_move`` settles on this arm. Streamed commands are not settled.
         :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With None and no
             force cap, the gripper closes at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
@@ -1751,6 +1752,8 @@ class Robot(pimm.ControlSystem):
                 raise ValueError(f'coulomb_friction needs one finite, non-negative value per arm joint, not {friction}')
         self._park_after_idle_s = park_after_idle_s
         self._park_tuning = park_tuning
+        check_finite_positive(parked_within_rad, 'parked_within_rad')
+        self._parked_within_rad = parked_within_rad
         self._move_tuning = move_tuning
         self._grasp_tuning = grasp_tuning
         self._channel = channel
@@ -1887,8 +1890,8 @@ class Robot(pimm.ControlSystem):
         clock: pimm.Clock,
     ) -> Generator[pimm.Command, None, _Lost | None]:
         """Open the chain, set its friction, refuse it while a motor is hot, move a parked arm to the start pose or hold
-        an unparked arm where it lies (``_open_onto``), answer ``asked``, and serve the arm until ``should_stop``, or
-        until it parks for ``power_off``. Park and release it after.
+        an unparked arm where it lies (``_start_or_hold``), answer ``asked``, and serve the arm until ``should_stop``,
+        or until it parks for ``power_off``. Park and release it after.
 
         A ``ChainFault`` goes on the state and the grip once, before a park that publishes no readings. It answers
         ``asked`` if the start move has not ended, and comes back in the return value once the arm is parked, or
@@ -1938,7 +1941,7 @@ class Robot(pimm.ControlSystem):
                 self.robot_meta.emit(meta)
                 arm.emit_meta()
                 arm.refuse_while_hot()
-                serving = yield from self._open_onto(arm, clock)
+                serving = yield from self._start_or_hold(arm, clock)
                 self._answer_start_calls(asked, serving.failed_move)
                 asked = []
                 self._refuse_bounds_calls()
@@ -1961,11 +1964,10 @@ class Robot(pimm.ControlSystem):
             raise fault
         return lost
 
-    @staticmethod
-    def _open_onto(arm: _Arm, clock: pimm.Clock) -> Generator[pimm.Command, None, _Serving]:
+    def _start_or_hold(self, arm: _Arm, clock: pimm.Clock) -> Generator[pimm.Command, None, _Serving]:
         """Move a parked arm to the start pose. Hold an arm that lies away from the parking pose where it lies, with no
         idle park, until a ready or a recover call: an open of the chain moves no arm that fell."""
-        if not arm.lies_parked():
+        if not arm.lies_parked(self._parked_within_rad):
             return _Serving(*arm.hold_where_it_lies())
         joints, grip, missed = yield from arm.go_to_start()
         return _Serving(joints, grip, missed, idle_since=clock.now())

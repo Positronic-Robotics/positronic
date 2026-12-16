@@ -4572,6 +4572,23 @@ def test_an_arm_that_lies_near_its_parking_pose_at_the_open_moves_to_the_start_p
     np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
 
 
+def test_an_open_moves_an_arm_within_a_wider_parked_within_rad_to_the_start_pose():
+    vendor = FakeYam()
+    vendor._pos[:6] = FALLEN
+    rig = Rig(driver=yam.Robot(connect=lambda channel, sim, compensation: vendor, parked_within_rad=0.6))
+    rig.ready()
+
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    np.testing.assert_allclose(vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+    rig.loop.close()
+
+
+@pytest.mark.parametrize('within_rad', [0, -0.1, float('nan')])
+def test_an_invalid_parked_within_rad_is_rejected(within_rad):
+    with pytest.raises(ValueError, match='parked_within_rad'):
+        yam.Robot(parked_within_rad=within_rad)
+
+
 @pytest.mark.parametrize('call', ['ready', 'recover'])
 def test_a_call_moves_an_arm_that_the_open_holds_where_it_lies_to_the_start_pose(world, rig, call):
     rig.vendor._pos[:6] = FALLEN
