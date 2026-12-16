@@ -276,8 +276,8 @@ def test_bimanual_records_the_rotation_of_each_arm_base():
     built = embodiment.bimanual('bimanual', arms, {})
 
     assert built.static_meta[eval_keys.MOUNTS] == {
-        'robot_state.left.q': [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-        'robot_state.right.q': [0.6, 0.0, 0.3, 0.0, 0.0, 0.0, 1.0],
+        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): [0.6, 0.0, 0.3, 0.0, 0.0, 0.0, 1.0],
     }
 
 

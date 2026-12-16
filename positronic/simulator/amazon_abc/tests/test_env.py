@@ -239,7 +239,8 @@ def test_each_mount_carries_the_rotation_of_its_abc_arm_base(env, scene):
 
     base_body = geom.Transform3D(np.array([0.0, -0.3, 0.0]), geom.Rotation.from_quat(quarter_turn))
     bundled_base = base_body * geom.Transform3D(np.array(mapping.BUNDLED_YAM_BASE))
-    assert mount_pose(mounts['robot_state.right.q']) == bundled_base
+    right = protocol.arm_channel(protocol.ROBOT_STATE, 'right') + protocol.JOINTS_SUFFIX
+    assert mount_pose(mounts[right]) == bundled_base
 
 
 def test_the_zed_x_view_turns_each_wrist_camera_from_abcs_pose_and_keeps_it_on_its_body(env, scene):
