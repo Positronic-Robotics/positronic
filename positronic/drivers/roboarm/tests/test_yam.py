@@ -4616,6 +4616,52 @@ def test_the_shutdown_parks_an_arm_that_a_call_moved_from_where_the_open_held_it
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
 
 
+# The calls that lift an arm that holds where it fell: a person asks for each, and the console guards it with a press
+LIFT_CALLS = {'ready', 'recover'}
+
+
+def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
+    """A message or a call on each other input of the driver, which must move no arm that holds where it fell."""
+    mover = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
+    wire_call(world, mover, rig.driver.sync_move)
+    bounds = pimm.calls.ControlSystemCaller[Any, str | None](rig.driver)
+    wire_call(world, bounds, rig.driver.set_bounds)
+    gripper = _gripper(world, rig)
+    return {
+        'commands': lambda: rig.commands.push(command.JointPosition(RAISED)),
+        'sync_move': lambda: mover(command.JointPosition(RAISED)),
+        'servo_on': lambda: (rig.servo_on.push(True), rig.commands.push(command.JointPosition(RAISED))),
+        'target_grip': lambda: rig.grip.push(0.7),
+        'sync_grip': lambda: gripper(0.3),
+        'idle_park_on': lambda: (rig.idle_park_on.push(False), rig.idle_park_on.push(True)),
+        'power_off': lambda: rig.power_off.push(True),
+        'gripper_force_cap_n': lambda: rig.gripper_force_cap.push(5.0),
+        'set_bounds': lambda: bounds(None),
+        'other_claim': lambda: None,  # read only by the guard between two arms, which only holds an arm back
+    }
+
+
+def test_no_input_but_a_lift_call_moves_an_arm_that_holds_where_it_fell(world, rig):
+    inputs = _hold_inputs(world, rig)
+    ports = {
+        name
+        for name, port in vars(rig.driver).items()
+        if isinstance(port, pimm.ControlSystemReceiver | pimm.calls.ControlSystemHandler)
+    }
+    assert ports == inputs.keys() | LIFT_CALLS, 'say in _hold_inputs how a new input of the driver respects the hold'
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+
+    for name, send in inputs.items():
+        answer = send()
+        rig.tick(3)
+        np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005, err_msg=f'{name} moved the held arm')
+        if name == 'sync_move':
+            with pytest.raises(DeviceFault, match='holds where it fell'):
+                answer.result()
+    assert _last(rig.states).status == RobotStatus.ERROR
+
+
 def test_power_off_parks_no_arm_that_the_open_holds_where_it_lies(rig):
     rig.vendor._pos[:6] = FALLEN
     rig.ready()

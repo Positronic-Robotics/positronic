@@ -522,7 +522,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._base_pose = base_pose
         self._kin = kinematics
         self._shutting_down = False
-        self.holds_where_it_fell = False  # from a hold at the open until a move arrives: the shutdown parks no such arm
+        # From a hold at the open until a ready or a recover call lifts the arm: no other command moves it, and the
+        # shutdown parks no such arm
+        self.holds_where_it_fell = False
+        self._refusal_logged = False  # whether the hold logged a streamed command that it drops
         self._readings_withheld = False
         self._publish_failure_logged = False
         self._setpoint: Setpoint | None = None  # None until the chain receives its first command
@@ -1148,9 +1151,20 @@ class _Arm(DriverRun[command.CommandType]):
         reason ``why`` that the arm did not move to the start pose."""
         self.moves.errored = True
         self.holds_where_it_fell = True
+        self._refusal_logged = False
         reason = f'{why}, so it holds where it lies. A ready or a recover call moves it to the start pose'
         logger.warning(f'Holding the arm where it lies: {reason}')
         return *self.hold_where_it_stopped(), RuntimeError(reason)
+
+    def refuse_while_it_holds(self, asked: pimm.calls.Call | command.CommandType) -> None:
+        """Answer the call ``asked`` with a fault, or drop the streamed command ``asked``: an arm that holds where it
+        fell moves only on a ready or a recover call. Log the first streamed command that each hold drops."""
+        reason = 'the YAM arm holds where it fell, and moves only on a ready or a recover call'
+        if isinstance(asked, pimm.calls.Call):
+            asked.set_exception(_chain_fault(RuntimeError(reason)))
+        elif not self._refusal_logged:
+            self._refusal_logged = True
+            logger.warning(f'{asked} not applied: {reason}')
 
     # A pose target with a coordinate past this in the arm-base frame is refused: the kinematics cannot take it
     _MAX_TARGET_M = 10.0
@@ -2191,13 +2205,15 @@ class Robot(pimm.ControlSystem):
         q: np.ndarray,
         clock: pimm.Clock,
     ) -> Generator[pimm.Command, None, CommandReceipt | None]:
-        """Run a blocking move, take a streamed target, or start an idle park where no move failed. ``receipt`` is of
-        ``asked``.
+        """Run a blocking move, take a streamed target, or start an idle park where no move failed. Refuse ``asked``
+        while the arm holds where it fell. ``receipt`` is of ``asked``.
 
         Return the receipt of the streamed target taken, for the command that steps toward it; None otherwise.
         """
         taken = None
-        if isinstance(asked, pimm.calls.Call):
+        if arm.holds_where_it_fell and asked is not None:
+            arm.refuse_while_it_holds(asked)
+        elif isinstance(asked, pimm.calls.Call):
             serving.goal, serving.grip_target = yield from arm.sync_move(asked, q, receipt)
             self._refuse_bounds_calls()
             serving.idle_since = clock.now()
