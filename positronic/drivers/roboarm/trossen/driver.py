@@ -20,9 +20,8 @@ itself once either half stops working, and resumes from wherever it finds the ar
 """
 
 import contextlib
-import dataclasses
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
@@ -231,6 +230,7 @@ class _Arm(DriverRun[command.CommandType]):
         # goal without it -- which reads as a dead command channel and sends the run through recovery.
         self.controlled = False
         self.homing = False  # on the way to the pose a run opens at, where no command is read
+        self.at_home = False  # the last travel to the pose a run opens at arrived there
         self._opened_at: np.ndarray | None = None  # the pose the run opened at, once the travel there began
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
@@ -488,18 +488,6 @@ class _Arm(DriverRun[command.CommandType]):
         self._anchor = stepped
         return solution
 
-    def _in_arm_frame(self, cmd: command.CommandType) -> command.CommandType:
-        """``cmd`` with its world-frame pose or delta carried into the arm base frame."""
-        match cmd:
-            case command.CartesianPosition(pose):
-                return dataclasses.replace(cmd, pose=self._base_pose.inv * pose)
-            case command.CartesianDelta(delta):
-                # A world-frame delta adds its translation and left-multiplies its rotation, so only the turn of
-                # the base carries it into the arm base frame
-                turn = geom.Transform3D(rotation=self._base_pose.rotation)
-                return dataclasses.replace(cmd, delta=turn.inv * delta * turn)
-        return cmd
-
     def _target_of(self, cmd: command.CommandType, *, streamed: bool = True) -> np.ndarray:
         """The joints ``cmd`` asks the arm to hold, clipped to the range the controller reports."""
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its joints
@@ -564,7 +552,7 @@ class _Arm(DriverRun[command.CommandType]):
         Held to what a joint may travel in a tick. Teleoperation is paced by the hand it follows, so this
         only bounds what one wild target can ask the arm for.
         """
-        cmd = self._in_arm_frame(cmd)
+        cmd = command.in_base_frame(cmd, self._base_pose)
         # Composed before `_target_of`, which steps the anchor a delta is measured from, and kept only
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
@@ -625,7 +613,7 @@ class _Arm(DriverRun[command.CommandType]):
         try:
             while not self.should_stop.value:
                 yield from self.taking_control()
-                yield from self.travel_to(joints, 'the pose it opens at')
+                self.at_home = yield from self.travel_to(joints, 'the pose it opens at')
                 if not (self.link_down or self.overspeed):
                     return
         finally:
@@ -650,8 +638,8 @@ class _Arm(DriverRun[command.CommandType]):
 
     def travel_to(
         self, joints: np.ndarray, what: str, *, at_teardown: bool = False, past_guard: bool = False
-    ) -> Iterator[pimm.Command]:
-        """Put the arm at ``joints`` and yield until it reads back there.
+    ) -> Generator[pimm.Command, None, bool]:
+        """Put the arm at ``joints`` and yield until it reads back there; return whether it arrived.
 
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
@@ -676,18 +664,19 @@ class _Arm(DriverRun[command.CommandType]):
                 yield self.limiter.wait()
                 self.read()
                 if bool(np.all(np.abs(self.q - target) < self._arrived_tol)):
-                    return
+                    return True
                 if self.link_down:
                     logger.error(f'The arm at {self.ip} stopped answering on its way to {what}')
-                    return
+                    return False
                 if self.overspeed:  # a joint past its limit faults the controller and drops the arm
                     self.stand_down()
                     logger.error(f'The arm at {self.ip} ran too fast on its way to {what}; it holds where it is')
-                    return
+                    return False
                 if self.clock.now() >= deadline:  # a goal left there moves the arm once nothing blocks it
                     self.hold()
                     logger.error(f'The arm at {self.ip} stopped at {np.round(self.q, 3)}, short of {what}')
-                    return
+                    return False
+            return False  # the run stops before the arm arrives
         finally:
             self._goal_time = _STREAM_GOAL_TIME_S  # what a streamed setpoint is paced by
 
@@ -699,7 +688,7 @@ class _Arm(DriverRun[command.CommandType]):
         does itself is as smooth, and a move somebody waits on is exactly where that shows.
         """
         with pimm.calls.raise_to(call):
-            asked = self._target_of(self._in_arm_frame(call.request), streamed=False)
+            asked = self._target_of(command.in_base_frame(call.request, self._base_pose), streamed=False)
             target = self._guarded(asked)
             travel = float(np.max(np.abs(target - self.q)))
             self._target = self._wanted = target
@@ -932,7 +921,7 @@ class Robot(pimm.ControlSystem):
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # Answers once the arm is home and takes moves, and with the error while the link is down or a joint runs
-        # too fast
+        # too fast. After a travel home that stops short, each call travels home again and fails until it arrives
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
@@ -948,6 +937,8 @@ class Robot(pimm.ControlSystem):
                 raise ConnectionError(f'the link to the arm at {self._ip} is down')
             if not arm.controlled or arm.overspeed:
                 raise RuntimeError(f'the arm at {self._ip} does not take moves: it runs too fast')
+            if not arm.at_home:
+                raise RuntimeError(f'the arm at {self._ip} stopped short of the pose it opens at')
             call.set_result(None)
 
     def _emit_arm_meta(self, guard: TrossenGuard | None) -> None:
@@ -1004,6 +995,8 @@ class Robot(pimm.ControlSystem):
                     for call in self.set_bounds.incoming():
                         self._set_bounds(arm, guard, call)
                     for call in self.ready.incoming():
+                        if not (arm.at_home or arm.link_down):
+                            yield from arm.going_home(self._home_joints)
                         self._ready(arm, call)
                     if arm.link_down:
                         arm.recover()  # get the arm back first, so the state that goes out says where it is

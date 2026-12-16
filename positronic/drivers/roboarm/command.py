@@ -10,7 +10,7 @@ pinning a mode the driver may not run.
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -167,6 +167,20 @@ class CartesianDelta:
 
 
 CommandType = CartesianPosition | JointPosition | JointDelta | CartesianDelta
+
+
+def in_base_frame(cmd: CommandType, base_pose: geom.Transform3D) -> CommandType:
+    """``cmd`` with its world-frame pose or delta carried into the frame of an arm base at ``base_pose``."""
+    match cmd:
+        case CartesianPosition(pose):
+            return replace(cmd, pose=base_pose.inv * pose)
+        case CartesianDelta(delta):
+            # A world-frame delta adds its translation and left-multiplies its rotation, so only the turn of the base
+            # carries it into the base frame
+            turn = geom.Transform3D(rotation=base_pose.rotation)
+            return replace(cmd, delta=turn.inv * delta * turn)
+    return cmd
+
 
 # The wire field that carries `CartesianDelta.frame` and `Impedance.frame`.
 FRAME_FIELD = 'frame'

@@ -10,6 +10,7 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
+from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.roboarm import BoxSide, GuardReport, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import (
@@ -157,6 +158,12 @@ def test_a_box_that_the_arm_at_rest_breaks_is_refused():
     raised = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.05)})
     with pytest.raises(ValueError, match='rest'):
         trossen_driver.Robot('192.168.1.4', HOME.tolist(), guard=Guard(raised), connect=lambda ip: FakeArm())
+
+
+def test_the_trossen_config_takes_its_guard_as_the_third_argument():
+    raised = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.05)})
+    with pytest.raises(ValueError, match='rest'):
+        roboarm_cfg.trossen.target('192.168.1.4', HOME.tolist(), Guard(raised))
 
 
 def _moved(world, guard: Guard | None, target: np.ndarray) -> tuple[MoveStatus, np.ndarray]:

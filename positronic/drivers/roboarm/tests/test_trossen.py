@@ -768,6 +768,34 @@ def test_a_ready_call_answers_once_the_arm_is_home_and_with_the_error_while_the_
         down.result()
 
 
+def test_a_ready_call_after_a_travel_home_that_stopped_short_travels_home_again_and_fails_until_it_arrives(world):
+    arm = FakeArm()
+    clock = MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+    arm.blocked = True
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    next(loop)
+
+    short = caller(None)
+    for _ in range(5):  # the call sends the arm home again
+        next(loop)
+    assert not short.done()
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)  # and that travel times out too
+    _answered(loop, short)
+    with pytest.raises(RuntimeError, match='short of'):
+        short.result()
+
+    arm.blocked = False
+    home = caller(None)
+    _answered(loop, home)
+    home.result()
+    np.testing.assert_allclose(arm.get_robot_output().joint.arm.positions, HOME, atol=0.1)
+
+
 def test_a_sync_grip_answers_once_the_fingers_read_back_at_it(world):
     arm = FakeArm()
     driver, _, loop = _driven(arm)
