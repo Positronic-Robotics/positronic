@@ -1357,6 +1357,7 @@ _PLAN = f'{policy_keys.LOG_PREFIX}{policy_keys.PlanLog.NAME}'
 _PLAN_START = f'{_PLAN}.{policy_keys.PlanLog.START_NS}'
 _JOINTS_CHUNK = f'{_PLAN}.{policy_keys.PlanLog.CHUNK}.{keys.TARGET_JOINTS}'
 _ACTION_FPS = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_FPS}'
+_ACTION_HORIZON = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_HORIZON_SEC}'
 _SECOND = 1_000_000_000
 
 
@@ -1417,6 +1418,25 @@ def test_a_chunk_drawn_over_its_command_is_not_named_as_a_signal_left_out_of_the
 
     assert _JOINTS_CHUNK not in signals.plotted_lines
     assert _JOINTS_CHUNK not in signals.unplotted
+
+
+def test_a_chunk_longer_than_the_horizon_of_the_policy_shows_only_the_steps_before_the_horizon(tmp_path, monkeypatch):
+    sent = _capture_scalars(monkeypatch)
+    at = Time(**{HARNESS_WORLD: _SECOND, EMITTED_WORLD: _SECOND, HARNESS_WALL: _SECOND})
+    chunk = np.stack([np.arange(100.0), -np.arange(100.0)], axis=1)
+    with LocalDatasetWriter(tmp_path / 'ds') as ds, ds.new_episode() as writer:
+        writer.append(keys.TARGET_JOINTS, np.zeros(2), at)
+        writer.append(_PLAN_START, _SECOND, at)
+        writer.append(_JOINTS_CHUNK, chunk.ravel(), at)
+        writer.set_static(_ACTION_FPS, 15.0)
+        writer.set_static(_ACTION_HORIZON, 1.0)
+
+    b''.join(stream_episode_rrd(LocalDataset(tmp_path / 'ds'), 0))
+
+    # At 15 fps, the first 15 of the 100 steps are due before the horizon of 1 s.
+    due = [round(i * _SECOND / 15) for i in range(15)]
+    on_world_clocks = {HARNESS_WORLD: due, EMITTED_WORLD: due}
+    assert sent[f'/signals/{keys.TARGET_JOINTS}/chunk/0'] == on_world_clocks | {'values': list(range(15))}
 
 
 def test_a_chunk_is_not_drawn_where_the_episode_states_no_action_rate(tmp_path, monkeypatch):

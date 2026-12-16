@@ -14,6 +14,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
+from math import inf
 from pathlib import Path
 from typing import Any, cast
 
@@ -287,6 +288,7 @@ _PLAN = f'{policy_keys.LOG_PREFIX}{policy_keys.PlanLog.NAME}'
 _PLAN_START = f'{_PLAN}.{policy_keys.PlanLog.START_NS}'
 _CHUNK_PREFIX = f'{_PLAN}.{policy_keys.PlanLog.CHUNK}.'
 _ACTION_FPS = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_FPS}'
+_ACTION_HORIZON = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_HORIZON_SEC}'
 
 
 # The clocks that the start of a chunk is on.
@@ -300,13 +302,17 @@ def _coordinates(sig: Signal, timelines: Iterable[str]) -> list[tuple[int, ...]]
 
 @dataclass(frozen=True)
 class _PlanTiming:
-    """The start of each played chunk of the policy log, by the coordinates on ``timelines`` that the start and the
-    chunk of one answer share, and the time from one step of a chunk to the next: ``1 / action_fps`` of the policy.
-    A chunk that a replan made old has no start."""
+    """When each step of a played chunk of the policy log is due.
+
+    ``start_at`` holds the start of each chunk, by the coordinates on ``timelines`` that the start and the chunk of one
+    answer share. A chunk that a replan made old has no start. ``period_ns`` is ``1 / action_fps`` of the policy.
+    ``horizon_ns`` is its ``action_horizon_sec``: a step due at or after it does not play.
+    """
 
     timelines: tuple[str, ...]
     start_at: dict[tuple[int, ...], int]
     period_ns: float
+    horizon_ns: float
 
     @classmethod
     def of(cls, ep: Episode, ep_signals: dict[str, Signal]) -> '_PlanTiming | None':
@@ -317,18 +323,20 @@ class _PlanTiming:
             return None
         timelines = tuple(starts.timelines)
         start_at = dict(zip(_coordinates(starts, timelines), starts.values(), strict=True))
-        return cls(timelines, start_at, 1e9 / ep.static[_ACTION_FPS])
+        horizon_ns = round(ep.static[_ACTION_HORIZON] * 1e9) if _ACTION_HORIZON in ep.static else inf
+        return cls(timelines, start_at, 1e9 / ep.static[_ACTION_FPS], horizon_ns)
 
     def played_steps(self, chunks: Signal, width: int) -> PlayedSteps:
-        """Each step of each chunk in ``chunks`` that has a start, as ``width`` values. A step of NaN values is left
-        out."""
+        """Each step of each chunk in ``chunks`` that has a start, as ``width`` values. A step of NaN values and a step
+        due at or after the horizon are left out."""
         tables = np.asarray(chunks.values(), dtype=np.float64).reshape(len(chunks), -1, width)
         due, rows = [np.empty(0, dtype=np.int64)], [np.empty((0, width))]
         for coordinates, table in zip(_coordinates(chunks, self.timelines), tables, strict=True):
             if (start_ns := self.start_at.get(coordinates)) is None:
                 continue
-            steps = np.flatnonzero(~np.isnan(table).all(axis=1))
-            due.append(start_ns + np.round(steps * self.period_ns).astype(np.int64))
+            offsets_ns = np.round(np.arange(len(table)) * self.period_ns)
+            steps = np.flatnonzero(~np.isnan(table).all(axis=1) & (offsets_ns < self.horizon_ns))
+            due.append(start_ns + offsets_ns[steps].astype(np.int64))
             rows.append(table[steps])
         due_ns = np.concatenate(due)
         order = np.argsort(due_ns, kind='stable')
