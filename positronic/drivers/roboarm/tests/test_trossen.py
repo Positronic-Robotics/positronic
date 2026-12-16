@@ -83,9 +83,14 @@ class FakeArm(trossen_driver._FakeTrossen):
             super()._servo()
 
 
-def _driven(arm: FakeArm, clock: MockClock | None = None, stop: StopFlag | None = None):
+def _driven(
+    arm: FakeArm,
+    clock: MockClock | None = None,
+    stop: StopFlag | None = None,
+    base_pose: geom.Transform3D | None = None,
+):
     """A driver over ``arm`` with its state recorded, and its loop ready to pump."""
-    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), connect=lambda ip: arm)
+    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), base_pose=base_pose, connect=lambda ip: arm)
     states, clock = RecordingEmitter(), clock or MockClock()
     driver.state._bind(states, clock=clock)
     return driver, states, driver.run(stop or StopFlag(), clock)
@@ -716,6 +721,53 @@ def test_a_sync_move_answers_once_the_arm_reads_back_at_its_target(world):
     np.testing.assert_allclose(states.emitted[-1][1].q, JOGGED, atol=0.1)
 
 
+def test_the_setpoint_that_goes_out_is_the_joints_and_the_grip_last_written_to_the_arm():
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    setpoints, commands, grip = RecordingEmitter(), ManualCommandReceiver(), ManualCommandReceiver()
+    driver.setpoint._bind(setpoints, clock=MockClock())
+    driver.commands._bind(commands)
+    driver.target_grip._bind(grip)
+    _homed(loop)
+
+    commands.push(command.JointPosition(JOGGED))
+    grip.push(1.0)
+    _settle(loop)
+
+    sent = setpoints.emitted[-1][1]
+    np.testing.assert_allclose(sent.q, _held(arm), atol=1e-9)
+    np.testing.assert_allclose(sent.q, JOGGED, atol=1e-6)
+    assert sent.grip == pytest.approx(1.0)
+
+
+def _answered(loop, answer, ticks: int = 400) -> None:
+    for _ in range(ticks):
+        if answer.done():
+            return
+        next(loop)
+    raise AssertionError('the call got no answer')
+
+
+def test_a_ready_call_answers_once_the_arm_is_home_and_with_the_error_while_the_link_is_down(world):
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+
+    home = caller(None)
+    _answered(loop, home)
+    home.result()
+    np.testing.assert_allclose(arm.get_robot_output().joint.arm.positions, HOME, atol=0.1)
+
+    _reject_writes(arm, commands, loop)
+    down = caller(None)
+    _answered(loop, down)
+    with pytest.raises(ConnectionError):
+        down.result()
+
+
 def test_a_sync_grip_answers_once_the_fingers_read_back_at_it(world):
     arm = FakeArm()
     driver, _, loop = _driven(arm)
@@ -927,6 +979,49 @@ def test_a_streamed_cartesian_command_takes_the_end_effector_there():
 def test_a_cartesian_delta_composes_onto_the_pose_the_joints_put_the_arm_at():
     arm = FakeArm()
     driver, states, loop = _driven(arm)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    started = _ee(states).translation.copy()
+
+    commands.push(command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.01, 0.0]))))
+    _settle(loop)
+
+    np.testing.assert_allclose(_ee(states).translation, started + np.array([0.0, 0.01, 0.0]), atol=2e-3)
+
+
+# An arm base in the world frame: off the origin, and a quarter turn about z
+MOUNT = geom.Transform3D(np.array([0.3, 0.305, 0.3]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.pi / 2])))
+
+
+def test_a_mounted_arm_states_its_pose_in_the_world_frame():
+    _, at_base, loop = _driven(FakeArm())
+    _, mounted, mounted_loop = _driven(FakeArm(), base_pose=MOUNT)
+
+    next(loop)
+    next(mounted_loop)
+
+    world = MOUNT * _ee(at_base)
+    np.testing.assert_allclose(_ee(mounted).translation, world.translation, atol=1e-6)
+    np.testing.assert_allclose(_ee(mounted).rotation.as_rotation_matrix, world.rotation.as_rotation_matrix, atol=1e-6)
+
+
+def test_a_mounted_arm_takes_a_streamed_pose_in_the_world_frame():
+    driver, states, loop = _driven(FakeArm(), base_pose=MOUNT)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    target = geom.Transform3D(_ee(states).translation + np.array([0.0, 0.04, -0.03]), _ee(states).rotation)
+
+    for _ in range(60):
+        commands.push(command.CartesianPosition(target))
+        _settle(loop, 10)
+
+    np.testing.assert_allclose(_ee(states).translation, target.translation, atol=2e-3)
+
+
+def test_a_mounted_arm_moves_a_delta_along_the_world_axes():
+    driver, states, loop = _driven(FakeArm(), base_pose=MOUNT)
     commands = ManualCommandReceiver()
     driver.commands._bind(commands)
     _homed(loop)

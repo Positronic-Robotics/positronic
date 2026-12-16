@@ -20,6 +20,7 @@ itself once either half stops working, and resumes from wherever it finds the ar
 """
 
 import contextlib
+import dataclasses
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from types import SimpleNamespace
@@ -32,7 +33,7 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
-from .. import GuardReport, RobotStatus, State, command
+from .. import GuardReport, RobotStatus, Setpoint, State, command
 from .. import keys as roboarm_keys
 from ..guard import BOUNDS_AT_REST_S, Guard, GuardSlots, SetpointRest, WorkspaceBox
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
@@ -183,8 +184,10 @@ class _Arm(DriverRun[command.CommandType]):
         fingers: Moves[float],
         out: pimm.SignalEmitter[TrossenState],
         grip_out: pimm.SignalEmitter[float],
+        setpoint_out: pimm.SignalEmitter[Setpoint],
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
+        base_pose: geom.Transform3D,
         guard: TrossenGuard | None = None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
@@ -194,6 +197,9 @@ class _Arm(DriverRun[command.CommandType]):
         self.ip = ip
         self.out = out
         self.grip_out = grip_out
+        self.setpoint_out = setpoint_out
+        self._base_pose = base_pose
+        self._sent: Setpoint | None = None  # None until the controller takes the first setpoint
         self.state = TrossenState()
         limits = driver.get_joint_limits()
         self._q_lower = np.array([limits[i].position_min for i in range(_ARM_JOINTS)])
@@ -482,6 +488,18 @@ class _Arm(DriverRun[command.CommandType]):
         self._anchor = stepped
         return solution
 
+    def _in_arm_frame(self, cmd: command.CommandType) -> command.CommandType:
+        """``cmd`` with its world-frame pose or delta carried into the arm base frame."""
+        match cmd:
+            case command.CartesianPosition(pose):
+                return dataclasses.replace(cmd, pose=self._base_pose.inv * pose)
+            case command.CartesianDelta(delta):
+                # A world-frame delta adds its translation and left-multiplies its rotation, so only the turn of
+                # the base carries it into the arm base frame
+                turn = geom.Transform3D(rotation=self._base_pose.rotation)
+                return dataclasses.replace(cmd, delta=turn.inv * delta * turn)
+        return cmd
+
     def _target_of(self, cmd: command.CommandType, *, streamed: bool = True) -> np.ndarray:
         """The joints ``cmd`` asks the arm to hold, clipped to the range the controller reports."""
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its joints
@@ -546,6 +564,7 @@ class _Arm(DriverRun[command.CommandType]):
         Held to what a joint may travel in a tick. Teleoperation is paced by the hand it follows, so this
         only bounds what one wild target can ask the arm for.
         """
+        cmd = self._in_arm_frame(cmd)
         # Composed before `_target_of`, which steps the anchor a delta is measured from, and kept only
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
@@ -680,7 +699,7 @@ class _Arm(DriverRun[command.CommandType]):
         does itself is as smooth, and a move somebody waits on is exactly where that shows.
         """
         with pimm.calls.raise_to(call):
-            asked = self._target_of(call.request, streamed=False)
+            asked = self._target_of(self._in_arm_frame(call.request), streamed=False)
             target = self._guarded(asked)
             travel = float(np.max(np.abs(target - self.q)))
             self._target = self._wanted = target
@@ -727,6 +746,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._receipt.applied()
                 self._receipt = None
             self._arm_unsent, self._grip_unsent = False, False
+            self._sent = Setpoint(self._target.copy(), self._grip_target)
             self._command_dead = False
         self._note_link(self.clock.now())
 
@@ -830,9 +850,11 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is not None:
             self._guard.record_depth(self.q)
         report = None if self._guard is None else self._guard.report
-        self.state.encode(self.q, velocities, self.ee_pose, status, report)
+        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report)
         self.out.emit(self.state)
         self.grip_out.emit(self._grip_of(self._output))
+        if self._sent is not None:
+            self.setpoint_out.emit(self._sent)
 
 
 @contextlib.contextmanager
@@ -858,11 +880,13 @@ def _opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
 
 
 class Robot(pimm.ControlSystem):
-    """Drives one Trossen WidowX AI arm over Ethernet, in the arm base frame.
+    """Drives one Trossen WidowX AI arm over Ethernet.
 
-    The gripper shares the arm's controller, so this driver carries the ``grip``/``target_grip``/``sync_grip``
-    ports (SO-101 precedent). A run sends on ``arm_meta`` the workspace box that the guard holds, or an empty dict for
-    no box, at its start and after each ``set_bounds`` call that the arm applies.
+    ``base_pose`` places the arm base in the world frame: the ``ee_pose`` that goes out and each Cartesian command are
+    in the world frame, so a bimanual embodiment mounts both arms in one frame. The gripper shares the arm's
+    controller, so this driver carries the ``grip``/``target_grip``/``sync_grip`` ports (SO-101 precedent). A run sends
+    on ``arm_meta`` the workspace box that the guard holds, or an empty dict for no box, at its start and after each
+    ``set_bounds`` call that the arm applies.
     """
 
     def __init__(
@@ -870,12 +894,14 @@ class Robot(pimm.ControlSystem):
         ip: str,
         home_joints: Sequence[float],
         *,
+        base_pose: geom.Transform3D | None = None,
         guard: Guard | None = None,
         connect: Callable[[str], Any] = _connect,
     ) -> None:
         """
         :param ip: Address of the arm controller.
         :param home_joints: The joints the arm travels to when a run opens, away from its rest pose.
+        :param base_pose: Arm-base mount pose in the world frame; None keeps everything in the arm-base frame.
         :param guard: The workspace box and the self-collision clip of the arm. Each joint target and the travel
             home stop where the guard stops them, and a blocking move that the guard shortens answers BOUNDED. A box
             that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. So a travel to
@@ -893,6 +919,7 @@ class Robot(pimm.ControlSystem):
         if guard is not None:
             TrossenGuard(guard)  # refuses a box that the arm at rest breaks here, not in the run
         self._connect = connect
+        self._base_pose = base_pose if base_pose is not None else geom.Transform3D.identity
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -900,10 +927,28 @@ class Robot(pimm.ControlSystem):
         self.sync_grip = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         self.state = pimm.ControlSystemEmitter[TrossenState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
+        # The joints and the grip that the controller took last, with each state the run publishes
+        self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        # Answers once the arm is home and takes moves, and with the error while the link is down or a joint runs
+        # too fast
+        self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
+
+    @property
+    def base_pose(self) -> geom.Transform3D:
+        """The arm-base mount pose in the world frame."""
+        return self._base_pose
+
+    def _ready(self, arm: _Arm, call: pimm.calls.Call[None, None]) -> None:
+        with pimm.calls.raise_to(call):
+            if arm.link_down:
+                raise ConnectionError(f'the link to the arm at {self._ip} is down')
+            if not arm.controlled or arm.overspeed:
+                raise RuntimeError(f'the arm at {self._ip} does not take moves: it runs too fast')
+            call.set_result(None)
 
     def _emit_arm_meta(self, guard: TrossenGuard | None) -> None:
         box = None if guard is None else guard.bounds_meta
@@ -941,8 +986,10 @@ class Robot(pimm.ControlSystem):
                 fingers,
                 self.state,
                 self.grip,
+                self.setpoint,
                 should_stop,
                 clock,
+                self._base_pose,
                 guard,
             )
             with arm:
@@ -956,6 +1003,8 @@ class Robot(pimm.ControlSystem):
                     arm.read()
                     for call in self.set_bounds.incoming():
                         self._set_bounds(arm, guard, call)
+                    for call in self.ready.incoming():
+                        self._ready(arm, call)
                     if arm.link_down:
                         arm.recover()  # get the arm back first, so the state that goes out says where it is
                         arm.settle()

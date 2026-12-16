@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 import configuronic as cfn
 
 import positronic.cfg.hardware.motors
+from positronic import geom
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import BoxSide, command
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
@@ -143,11 +144,11 @@ def so101(motor_bus):
     return Robot(motor_bus=motor_bus)
 
 
-@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS, guard=None)
-def trossen(ip: str, home_joints: list[float], guard: Guard | None = None):
+@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS, base_pose=None, guard=None)
+def trossen(ip: str, home_joints: list[float], base_pose: geom.Transform3D | None = None, guard: Guard | None = None):
     from positronic.drivers.roboarm.trossen.driver import Robot
 
-    return Robot(ip, home_joints, guard=guard)
+    return Robot(ip, home_joints, base_pose=base_pose, guard=guard)
 
 
 @cfn.config()
