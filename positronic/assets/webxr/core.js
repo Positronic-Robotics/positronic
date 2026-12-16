@@ -68,7 +68,7 @@ function showNotPaired(shown) {
   document.querySelector('header')?.appendChild(added);
 }
 
-// One controller in a message on `/ws`: its position, its wxyz orientation, the value of each button and the number
+// One controller in a controller message: its position, its wxyz orientation, the value of each button and the number
 // of presses of each button since the page loaded
 export function controllerSample(position, orientation, buttons, presses) {
   return { position, orientation, buttons, presses };
@@ -117,8 +117,34 @@ export class SocketSignaling {
   }
 }
 
-// `onMessage(session, message)` gets each message of `/ws` while the immersive session runs
-export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// The label of the data channel of the controller messages (`CONTROLLER_CHANNEL` of `positronic/drivers/webxr.py`)
+const CONTROLLER_CHANNEL = 'controllers';
+
+// The controller messages on a data channel of the video connection. The channel is unordered and does not send a lost
+// message again: the next message replaces it. While the channel is not open, or holds a message that did not go out,
+// the page sends no message. `onmessage` gets each message of the service on the channel
+export class ControllerChannel {
+  constructor() {
+    this.channel = null;
+    this.onmessage = null;
+  }
+
+  // Send on a new channel of `connection`, in place of the channel before it
+  open(connection) {
+    const channel = connection.createDataChannel(CONTROLLER_CHANNEL, { ordered: false, maxRetransmits: 0 });
+    channel.onmessage = (event) => this.onmessage?.(JSON.parse(event.data));
+    this.channel = channel;
+  }
+
+  send(message) {
+    if (this.channel?.readyState !== 'open' || this.channel.bufferedAmount > 0) return;
+    this.channel.send(JSON.stringify(message));
+  }
+}
+
+// `onMessage(session, message)` gets each message of the service while the immersive session runs. With a
+// `controllerChannel` (a `ControllerChannel`), the page sends its controller messages on it, else on `/ws`
+export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   let xrSession = null;
   const signaling = new SocketSignaling();
@@ -176,11 +202,19 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, reference
     try { document.body && document.body.classList.remove('xr-active'); } catch {}
   }
 
+  function takeMessage(message) {
+    if (xrSession && typeof onMessage === 'function') onMessage(xrSession, message);
+  }
+  if (controllerChannel !== null) controllerChannel.onmessage = takeMessage;
+
   function sendControllers(controllers) {
-    if (websocket.readyState !== WebSocket.OPEN) return;
     // The timestamp is on the monotonic clock of the page, so that the service can find a message that comes late
     const payload = { controllers, timestamp: performance.now() };
-    websocket.send(JSON.stringify(payload));
+    if (controllerChannel !== null) {
+      controllerChannel.send(payload);
+    } else if (websocket.readyState === WebSocket.OPEN) {
+      websocket.send(JSON.stringify(payload));
+    }
   }
 
   function onXRFrame(t, frame) {
@@ -222,9 +256,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, reference
     websocket = new WebSocket(`${protocol}//${window.location.host}${withPairingKey('/ws')}`);
     signaling.attach(websocket);
     websocket.addEventListener('open', () => showNotPaired(false));
-    websocket.addEventListener('message', (event) => {
-      if (xrSession && typeof onMessage === 'function') onMessage(xrSession, JSON.parse(event.data));
-    });
+    websocket.addEventListener('message', (event) => takeMessage(JSON.parse(event.data)));
     websocket.onclose = (event) => {
       if (event.code !== NOT_PAIRED_CODE) {
         console.log('Controller WebSocket closed, attempting to reconnect...');

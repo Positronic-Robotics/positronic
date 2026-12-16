@@ -1,8 +1,8 @@
 """A scripted headset: it does the trials of ``positronic teleop`` with no person, for a timing run.
 
-It connects to the page of the service as the headset does. It sends a sample of the right controller at the rate of a
-headset, and reads the phase of the trial from the page state. In each trial it presses Ready, turns control on, moves
-the hand on a circle, and holds B for Complete. Start it beside the service and a run with ``--timing=True``:
+It sends a sample of the right controller at the rate of a headset on ``/ws``, as the phone page does, and reads the
+phase of the trial from the page state. In each trial it presses Ready, turns control on, moves the hand on a circle,
+and holds B for Complete. Start it beside the service and a run with ``--timing=True``:
 
     uv run --locked python -m positronic.teleop.scripted_headset --page='https://127.0.0.1:5005/#key=<key>' --trials=3
 
