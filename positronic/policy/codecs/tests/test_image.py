@@ -362,6 +362,21 @@ class TestTransformImages:
         assert result['video']['cam'].shape == (48, 64, 3)
         assert result['seq'][0].shape == (48, 64, 3)
 
+    @pytest.mark.parametrize('resample', list(Resample))
+    @pytest.mark.parametrize(('mode', 'height', 'padding'), [(ResizeMode.BOUND, 90, 0), (ResizeMode.PAD, 160, 35)])
+    def test_a_point_goes_to_the_scaled_pixel_centre(self, resample, mode, height, padding):
+        u, v = 328.3, 179.6
+        rows, columns = np.mgrid[0:360, 0:640]
+        blob = 255 * np.exp(-((columns - u) ** 2 + (rows - v) ** 2) / (2 * 8.0**2))
+        frame = np.repeat(np.rint(blob).astype(np.uint8)[..., None], 3, axis=2)
+
+        shrunk = TransformImages(160, height, mode=mode, resample=resample).encode({'cam': frame})['cam']
+
+        weight = shrunk[..., 0].astype(float)
+        rows, columns = np.mgrid[0 : shrunk.shape[0], 0 : shrunk.shape[1]]
+        centroid = ((weight * columns).sum() / weight.sum(), (weight * rows).sum() / weight.sum())
+        np.testing.assert_allclose(centroid, (0.25 * (u + 0.5) - 0.5, 0.25 * (v + 0.5) - 0.5 + padding), atol=0.02)
+
     def test_non_image_values_pass_through(self):
         obs = {'state': np.array([1.0, 2.0]), 'task': 'pick cube', 'flag': True}
         result = TransformImages(64, 48, mode=ResizeMode.BOUND).encode(obs)
