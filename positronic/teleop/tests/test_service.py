@@ -62,6 +62,7 @@ from positronic.drivers import webxr
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
+from positronic.drivers.webrtc import VideoReport
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
@@ -3551,7 +3552,7 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     assert _video_streams_at_each_close() == [None, None]
 
 
-def _video_report(selected: str | None) -> dict:
+def _video_report(selected: str | None) -> VideoReport:
     """The report that the headset page sends on its timing channel when ``getStats`` gives the stats of a video
     that came over a relay, and of two nominated pairs: a direct pair, then a relay pair. ``selected`` names the pair
     that the transport selected, or ``None`` for no transport."""
@@ -3586,7 +3587,7 @@ def _video_report(selected: str | None) -> dict:
     rtc.close();
     console.log(JSON.stringify(sent.at(-1).report));
     """
-    return _run_page_module('webrtc-video.js', script, selected)
+    return VideoReport.model_validate(_run_page_module('webrtc-video.js', script, selected))
 
 
 @needs_node
@@ -3597,13 +3598,13 @@ def test_the_headset_page_reports_the_rtt_and_the_path_of_the_candidate_pair_tha
     selected, rtt_ms, path
 ):
     report = _video_report(selected)
-    assert (report['rtt_ms'], report['path']) == (pytest.approx(rtt_ms), path)
+    assert (report.rtt_ms, report.path) == (pytest.approx(rtt_ms), path)
 
 
 @needs_node
 def test_the_headset_page_reports_the_keyframes_and_the_freezes_of_its_video_since_the_connect():
     report = _video_report('relay')
-    assert (report['keyframes'], report['freezes'], report['freeze_ms']) == (75, 22, 9700)
+    assert (report.keyframes, report.freezes, report.freeze_ms) == (75, 22, 9700)
 
 
 def _panel_after_each(steps: list[dict]) -> list[dict]:
