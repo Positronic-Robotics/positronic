@@ -54,13 +54,16 @@ class WorkspaceBox:
     """The workspace box of one arm: its sides by name, the allowances, and the arm base pose in the rig frame.
 
     A finger pad may go below a ``surface`` desk side by ``finger_bend_travel``, m. Every other part keeps ``margin``,
-    m, inside every side. ``base_pose`` is the arm base in the rig frame. A box with no side, or with a key of
-    ``sides`` that is not a ``BoxSide``, raises ValueError.
+    m, inside every side. A pad meets a side that it may pass at ``touch_speed``, m/s, and presses past it with at most
+    ``press_cap``, N. ``base_pose`` is the arm base in the rig frame. A box with no side, or with a key of ``sides``
+    that is not a ``BoxSide``, raises ValueError.
     """
 
     sides: Mapping[BoxSide, Side]
     finger_bend_travel: float = 0.0
     margin: float = 0.005
+    touch_speed: float = 0.05
+    press_cap: float = 10.0
     base_pose: geom.Transform3D = field(default_factory=geom.Transform3D)
 
     def __post_init__(self):
@@ -114,7 +117,13 @@ def shared_box(box: WorkspaceBox) -> 'sk.Box':
     """``box`` as the box of ``shared_kinematics``, with the allowances of each side."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return sk.Box(sides=shared_sides(box.sides), finger_bend_travel=box.finger_bend_travel, margin=box.margin)
+    return sk.Box(
+        sides=shared_sides(box.sides),
+        finger_bend_travel=box.finger_bend_travel,
+        margin=box.margin,
+        touch_speed=box.touch_speed,
+        press_cap=box.press_cap,
+    )
 
 
 def shared_attachments(guard: Guard) -> list['sk.Attachment']:
@@ -128,11 +137,13 @@ def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
     return sorted(planes, key=lambda plane: plane.name.encode())
 
 
-def bounds_hash(planes: Iterable['sk.Plane'], base_pose: np.ndarray) -> str:
-    """The hash that ``pf.WorkspaceBounds`` gives the box of ``planes`` with the arm base at ``base_pose`` (4x4).
+def bounds_hash(planes: Iterable['sk.Plane'], base_pose: np.ndarray, touch_speed: float, press_cap: float) -> str:
+    """The hash that ``pf.WorkspaceBounds`` gives the box of ``planes`` with the arm base at ``base_pose`` (4x4), the
+    touch speed ``touch_speed`` and the press cap ``press_cap``.
 
     It is 16 hex digits of the 64-bit FNV-1a hash of the bytes of each side in the order of the names: the name length
-    and the name, the kind, the normal, the offset and the allowances. The base pose follows, column by column.
+    and the name, the kind, the normal, the offset and the allowances. The base pose follows, column by column, then
+    the touch speed and the press cap.
     """
     h = 0xCBF29CE484222325
     data = bytearray()
@@ -142,17 +153,23 @@ def bounds_hash(planes: Iterable['sk.Plane'], base_pose: np.ndarray) -> str:
         numbers = [*plane.n, plane.d, plane.pad_allowance, plane.rigid_allowance]
         data += struct.pack('<6d', *(float(v) + 0.0 for v in numbers))  # -0.0 hashes as 0.0
     data += struct.pack('<16d', *(float(v) + 0.0 for v in np.asarray(base_pose, dtype=np.float64).ravel(order='F')))
+    data += struct.pack('<2d', float(touch_speed) + 0.0, float(press_cap) + 0.0)
     for byte in data:
         h = ((h ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return f'{h:016x}'
 
 
-def workspace_bounds_meta(planes: Iterable['sk.Plane'], base_pose: np.ndarray, box_hash: str) -> dict[str, Any]:
-    """The box of ``planes`` with the arm base at ``base_pose`` (4x4) and the hash ``box_hash``, as plain values in the
-    shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states. A ``pf.Side`` of the Franka arm is also a plane."""
+def workspace_bounds_meta(
+    planes: Iterable['sk.Plane'], base_pose: np.ndarray, touch_speed: float, press_cap: float, box_hash: str
+) -> dict[str, Any]:
+    """The box of ``planes`` with the arm base at ``base_pose`` (4x4), the touch speed ``touch_speed``, the press cap
+    ``press_cap`` and the hash ``box_hash``, as plain values in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states.
+    A ``pf.Side`` of the Franka arm is also a plane."""
     return {
         roboarm_keys.BOUNDS_HASH: box_hash,
         roboarm_keys.BOUNDS_BASE_POSE: np.asarray(base_pose, dtype=np.float64).tolist(),
+        roboarm_keys.BOUNDS_TOUCH_SPEED: float(touch_speed),
+        roboarm_keys.BOUNDS_PRESS_CAP: float(press_cap),
         roboarm_keys.BOUNDS_SIDES: [
             {
                 roboarm_keys.SIDE_NAME: plane.name,

@@ -312,7 +312,9 @@ def test_a_plan_names_each_rig_shape_it_takes(shape: RigShape):
 
 @pytest.mark.parametrize('shape', ['ur5', 'sim'])
 def test_a_rig_shape_outside_the_closed_set_is_refused_with_the_shapes_it_takes(shape: str):
-    with pytest.raises(ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab' or 'abc'"):
+    with pytest.raises(
+        ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab', 'abc' or 'trossen'"
+    ):
         a_plan(rig_shape=shape)
 
 
@@ -1485,16 +1487,19 @@ def test_a_plan_that_states_its_tasks_takes_no_sample():
 @pytest.mark.parametrize(
     'other',
     [
-        {'rig_shape': 'molmospaces'},
-        {'rig_shape': 'robolab'},
-        {'rig_shape': 'abc'},
+        *({'rig_shape': slug} for slug, shape in members_by_slug(RigShape).items() if not shape.is_real_robot),
         {'eval': 'fake.smoke', 'tasks': []},
         {'request_type': {'type': 'nebius_competition'}},
     ],
 )
-def test_dagger_requires_an_attended_rig_with_explicit_tasks(other):
-    with pytest.raises(ValidationError, match='DAgger needs a private Franka or YAM plan'):
+def test_dagger_requires_a_private_plan_with_explicit_tasks_on_a_real_robot(other):
+    with pytest.raises(ValidationError, match='DAgger needs a private plan with explicit tasks on a real robot'):
         a_plan(**other, dagger=True)
+
+
+@pytest.mark.parametrize('shape', [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot])
+def test_dagger_takes_a_private_plan_on_each_real_robot(shape: str):
+    assert a_plan(rig_shape=shape, dagger=True).dagger is True
 
 
 @pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])
@@ -1507,6 +1512,44 @@ def test_a_dagger_request_takes_only_a_boolean(option):
             'episodes_per_endpoint': 1,
             'dagger': option,
         })
+
+
+@pytest.mark.parametrize(
+    'over',
+    [
+        {'endpoints': [remote('person', teleop='remote')]},
+        {'tasks': [{'task_id': SPOONS, 'endpoints': [remote('person', teleop='rig_operator')]}]},
+        {
+            'endpoints': [remote('person', teleop='remote')],
+            'tasks': [{'task_id': SPOONS, 'endpoints': [{'name': 'person'}]}],
+        },
+    ],
+    ids=['plan', 'task', 'reference'],
+)
+def test_a_human_cannot_be_the_endpoint_of_a_model_correction(over):
+    a_plan(**over)
+    with pytest.raises(ValidationError, match='DAgger needs model endpoints'):
+        a_plan(**over, dagger=True, dagger_operator='remote')
+
+
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator)))
+def test_a_dagger_plan_names_the_headset_wearer_separately_from_its_models(operator):
+    plan = a_plan(dagger=True, dagger_operator=operator)
+    assert plan.model_dump(mode='json')['dagger_operator'] == operator
+    assert 'dagger_operator' not in a_plan(dagger=True).model_dump(mode='json')
+    assert 'dagger_operator' not in a_plan().model_dump(mode='json')
+
+
+@pytest.mark.parametrize('option', [None, False])
+def test_only_an_attended_plan_can_name_a_correction_operator(option):
+    with pytest.raises(ValidationError, match='dagger_operator requires'):
+        a_plan(dagger=option, dagger_operator='remote')
+
+
+@pytest.mark.parametrize('operator', [True, 1, 'partner', ''])
+def test_the_correction_operator_must_name_who_wears_the_headset(operator):
+    with pytest.raises(ValidationError, match='dagger_operator'):
+        a_plan(dagger=True, dagger_operator=operator)
 
 
 def a_resume(**over) -> EvalPlan:
@@ -1536,9 +1579,10 @@ def test_a_competition_plan_resumes_no_run():
         a_resume(request_type={'type': 'nebius_competition'})
 
 
-def test_a_plan_that_states_its_tasks_resumes_no_run():
-    with pytest.raises(ValidationError, match='states its tasks and resumes the run 2a'):
-        a_plan(resumes='2a')
+def test_a_plan_that_states_its_tasks_resumes_a_failed_rig_plan():
+    plan = a_plan(resumes='2a')
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
 
 
 def test_a_sampled_plan_resumes_no_run():
