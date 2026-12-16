@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from platform_client import routes
-from platform_client.enums import TeleopOperator
+from platform_client.enums import RigShape, TeleopOperator
 from platform_client.ids import SubmissionId
 from positronic_evals.slug import members_by_slug
 
@@ -65,7 +65,7 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
 
 
-@pytest.mark.parametrize('shape', ['franka', 'yam'])
+@pytest.mark.parametrize('shape', [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot])
 @pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
 def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape, operator):
     platform.answer(FILED)

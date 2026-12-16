@@ -232,7 +232,7 @@ class CameraVantage(IntEnum):
 class RigShape(IntEnum):
     """The embodiment a rig plan runs on.
 
-    It is a single-arm Franka, a bimanual YAM, a single-arm Trossen WidowX AI, or one of three simulators.
+    It is a single-arm Franka, a bimanual YAM, a bimanual Trossen WidowX AI, or one of three simulators.
     """
 
     INVALID = 0
@@ -243,6 +243,14 @@ class RigShape(IntEnum):
     robolab = 5
     abc = 6
     trossen = 7
+
+    @property
+    def is_real_robot(self) -> bool:
+        """Whether the shape is a robot on a rig. A simulator is not, and `INVALID`, an unread shape, is not."""
+        return self is not RigShape.INVALID and self not in _SIMULATOR_RIG_SHAPES
+
+
+_SIMULATOR_RIG_SHAPES = frozenset({RigShape.molmospaces, RigShape.robolab, RigShape.abc})
 
 
 @unique
