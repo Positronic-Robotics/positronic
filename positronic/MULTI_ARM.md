@@ -24,21 +24,18 @@ The arms of an embodiment are a tuple of names. `keys.ONE_ARM` is `(None,)`. `ke
 `('left', 'right')`. Each list with one entry per arm follows the order of this tuple, for example the static meta
 and the state vector of a codec. So the left arm comes first.
 
+An entry of the statics that has a value for each arm, such as `mounts`, uses the joint signal of the arm as its
+key: `keys.arm_signal(keys.JOINTS, side)`.
+
 The handlers that a trial calls before it starts follow the same rule: `arm` and `gripper` for one arm, `arm.left`
 and `gripper.left` for the left arm of two (`keys.arm_channel(eval_keys.ARM, side)`).
-
-## Static meta
-
-`eval.robot_static_meta(arms)` gives the `joint_signals`, the `pose_signals` and the `ee_frames` of the arms.
-`ROBOT_STATIC_META` is the static meta of one arm. An entry of the statics that has a value for each arm, such as
-`mounts` or the meta of each arm, uses the joint signal of the arm as the key: `keys.arm_signal(keys.JOINTS, side)`.
 
 ## A new embodiment with more than one arm
 
 - A simulator behind the env wire: its `EnvAdapter` states the names of its arms in `arms` and `grip_arms`.
   `remote_embodiment` then makes the channels and the static meta of each arm.
-- A real rig: `cfg.embodiment.yam_bimanual` makes the channels and the static meta of each arm with the functions
-  above. A new two-arm rig does the same.
+- A real rig: `cfg.embodiment.yam_bimanual` makes the channels of each arm with the functions above, and its static
+  meta with `eval.robot_static_meta`. A new two-arm rig does the same.
 - A codec or a policy takes the arms as a parameter, for example `FlipGrip(arms=keys.BIMANUAL_ARMS)` or
   `channel_suffix=side`, and names the fields of each arm with `keys.arm_channel` and `keys.arm_signal`.
 
