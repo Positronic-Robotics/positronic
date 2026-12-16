@@ -475,6 +475,7 @@ class _Arm(DriverRun[command.CommandType]):
         # it is given, and a follow from the reading would have to cover that standoff too.
         stepped = self._stepped(pose)
         solution = self._kin.follow(stepped, self._target, self._q_lower, self._q_upper)
+        # TODO(Positronic-Robotics/internal#1012): hold at the edge of reach with the shared pose pacer, as the YAM does
         # The next step goes on from the pose the arm is asked for: past the reach of the arm, that is short of
         # the step, so the target cannot walk on out of reach
         position, turn = self._kin.miss(stepped, solution)
