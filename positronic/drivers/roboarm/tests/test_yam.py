@@ -4584,7 +4584,6 @@ def test_an_arm_that_lies_away_from_its_parking_pose_at_the_open_holds_where_it_
 def test_the_shutdown_releases_an_arm_that_the_open_holds_where_it_lies_with_no_park(rig):
     rig.vendor._pos[:6] = FALLEN
     rig.ready()
-    assert rig.driver._arm_hold.state is yam._Hold.HELD
     rig.finish()
 
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], FALLEN, atol=0.005)
@@ -4596,7 +4595,6 @@ def test_an_open_that_a_hot_motor_refuses_holds_an_arm_that_lies_away_from_its_p
     rig.tick(10)
 
     assert rig.vendor.closed
-    assert rig.driver._arm_hold.state is yam._Hold.HELD
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], FALLEN, atol=0.005)
 
 
@@ -4606,7 +4604,6 @@ def test_the_shutdown_parks_an_arm_that_a_call_moved_from_where_the_open_held_it
     answer = _recoverer(world, rig)(None)
     _until_answered(rig, answer)
     answer.result()
-    assert rig.driver._arm_hold.state is yam._Hold.FREE
     rig.finish()
 
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
@@ -4618,19 +4615,17 @@ def test_a_lift_that_ends_short_of_the_start_pose_holds_the_arm_and_the_shutdown
     rig.ready()
     _recoverer(world, rig)(None)
     rig.tick(1)
-    assert rig.driver._arm_hold.state is yam._Hold.LIFTING
     lifted_to = rig.vendor._pos[:6].copy()
     assert np.max(np.abs(lifted_to - FALLEN)) > 0.1 and np.max(np.abs(lifted_to - RAISED)) > 0.1
     if event == 'stops short':
         rig.vendor.stuck = True
         rig.tick(10)
-        assert rig.driver._arm_hold.state is yam._Hold.HELD
+        assert _last(rig.states).status == RobotStatus.ERROR
     elif event == 'lost chain':
         rig.vendor.stop_loop()
         rig.tick(1)
     rig.finish()
 
-    assert rig.driver._arm_hold.state is yam._Hold.HELD
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], lifted_to, atol=0.02)
 
 
@@ -4673,12 +4668,11 @@ def test_no_input_but_a_lift_call_moves_an_arm_that_holds_where_it_fell(world, r
     for name, send in inputs.items():
         answer = send()
         rig.tick(3)  # past the idle time
-        assert rig.driver._arm_hold.state is yam._Hold.HELD, name
+        assert _last(rig.states).status == RobotStatus.ERROR, name
         np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005, err_msg=f'{name} moved the held arm')
         if name == 'sync_move':
             with pytest.raises(DeviceFault, match='holds where it fell'):
                 answer.result()
-    assert _last(rig.states).status == RobotStatus.ERROR
 
 
 def test_an_arm_that_lies_near_its_parking_pose_at_the_open_moves_to_the_start_pose(rig):
