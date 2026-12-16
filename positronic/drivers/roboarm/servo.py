@@ -22,6 +22,8 @@ import ruckig
 
 from positronic import geom
 
+from .motion import Motion
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,15 +35,6 @@ class Reach:
     center: np.ndarray
     radius_m: float
     wrist_offset: np.ndarray
-
-
-@dataclass(frozen=True)
-class Motion:
-    """The speed, acceleration and jerk limit of each joint, in rad/s, rad/s^2 and rad/s^3."""
-
-    speed: np.ndarray
-    accel: np.ndarray
-    jerk: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -140,7 +133,10 @@ class Servo:
         return scale * np.array([tuning.tilt_cost_m_per_rad, tuning.tilt_cost_m_per_rad, tuning.turn_cost_m_per_rad])
 
     def __init__(self, arm: ServoModel, tuning: ServoTuning):
+        if arm.motion.jerk is None:
+            raise ValueError('The servo plans with a jerk limit, and its Motion has no jerk')
         self.arm, self.tuning = arm, tuning
+        self._jerk = arm.motion.jerk
         model = arm.model
         self._dofs = model.nv
         self._config = mink.Configuration(model)
@@ -160,7 +156,7 @@ class Servo:
         self._input = ruckig.InputParameter(self._dofs)
         self._input.max_velocity = arm.motion.speed.tolist()
         self._input.max_acceleration = arm.motion.accel.tolist()
-        self._input.max_jerk = arm.motion.jerk.tolist()
+        self._input.max_jerk = self._jerk.tolist()
         self._input.target_velocity = [0.0] * self._dofs
         self._input.target_acceleration = [0.0] * self._dofs
         self._trajectory = ruckig.Trajectory(self._dofs)
@@ -272,7 +268,7 @@ class Servo:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The state ``dt`` after ``q``, ``dq`` and ``ddq``, with the acceleration of each joint moved toward zero at
         the jerk limit."""
-        limit = self.arm.motion.jerk
+        limit = self._jerk
         jerk = -np.sign(ddq) * limit
         t = np.minimum(np.abs(ddq) / limit, dt)
         end_dq = dq + ddq * t + jerk * t**2 / 2
