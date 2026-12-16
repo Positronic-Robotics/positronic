@@ -1664,7 +1664,7 @@ class _Lost(NamedTuple):
     """How a run of the chain ended with a fault."""
 
     error: DeviceFault
-    link: chain_log.StoppedLink | None  # the CAN link of a chain whose motors stopped answering
+    diagnosis: chain_log.StopDiagnosis | None  # for a chain whose motors stopped answering
 
 
 class Robot(pimm.ControlSystem):
@@ -1855,7 +1855,7 @@ class Robot(pimm.ControlSystem):
                 hot = lost.error.kind is FaultKind.OVERHEAT
                 cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
                 asked = yield from self._hold(
-                    lost.error, asked, should_stop, clock, cool_until=cool_until, link=lost.link
+                    lost.error, asked, should_stop, clock, cool_until=cool_until, diagnosis=lost.diagnosis
                 )
 
     def _arm_to_arm(self, guard: YamGuard | None, clock: pimm.Clock) -> ArmToArmGuard | None:
@@ -1886,7 +1886,7 @@ class Robot(pimm.ControlSystem):
         A ``ChainFault`` goes on the state and the grip once, before a park that publishes no readings. It answers
         ``asked`` if the start move has not ended, and comes back in the return value once the arm is parked, or
         released where the control loop of the chain stopped. For a ``ChainStopped``, the return value also carries
-        the CAN link read at the stop. Any other fault is raised again.
+        the diagnosis of the stop, begun with a read of its CAN link. Any other fault is raised again.
         """
         try:
             with _chain_call():
@@ -1941,7 +1941,7 @@ class Robot(pimm.ControlSystem):
                     logger.exception('The chain failed during the run; parking the arm before it lets go')
                 error = self._report_lost(exc)
                 stopped = isinstance(exc, ChainStopped)
-                lost = _Lost(error, chain_log.StoppedLink(self._channel, clock.now()) if stopped else None)
+                lost = _Lost(error, chain_log.StopDiagnosis.begin(self._channel, clock.now()) if stopped else None)
                 for call in asked:
                     call.set_exception(error)
             except Exception as exc:
@@ -2002,12 +2002,11 @@ class Robot(pimm.ControlSystem):
         clock: pimm.Clock,
         *,
         cool_until: float | None = None,
-        link: chain_log.StoppedLink | None = None,
+        diagnosis: chain_log.StopDiagnosis | None = None,
     ) -> Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]]:
         """Keep the chain closed. Answer every move with ``error``, which is on the state and the grip already, or with
-        ``_POWERED_OFF`` where there is no error. Keep ``asked`` and each ready or recover call. Once the CAN ``link``
-        of a chain whose motors stopped answering gives the kind of the stop, put an error with that kind in place of
-        ``error``.
+        ``_POWERED_OFF`` where there is no error. Keep ``asked`` and each ready or recover call. Once the ``diagnosis``
+        of a stop of the motors gives its kind, put an error with that kind in place of ``error``.
 
         Return those calls once ``power_off`` is off and ``cool_until`` has passed, so that hot motors stay off while
         they cool. After an error, wait for a call too. Where the world stops first, answer them with the refusal and
@@ -2020,9 +2019,9 @@ class Robot(pimm.ControlSystem):
             Moves[float](self.sync_grip, self.target_grip),
         )
         while not should_stop.value:
-            if link is not None and (kind := link.read_kind(clock.now())) is not None:
-                link, error = None, _chain_fault(ChainStopped(_MOTORS_SILENT, kind))
-                refusal = error
+            if diagnosis is not None and (kind := diagnosis.poll(clock.now())) is not None:
+                diagnosis = None
+                refusal = error = _chain_fault(ChainStopped(_MOTORS_SILENT, kind))
                 self._emit_error(error)
             for moves in refused:
                 while isinstance(move := moves.next_request(), pimm.calls.Call):

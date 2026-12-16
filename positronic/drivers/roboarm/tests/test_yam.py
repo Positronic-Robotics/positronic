@@ -5862,20 +5862,21 @@ SILENT_BOARD_READS = (
 @pytest.mark.parametrize(
     ('calls', 'reads'), [([1.0, 2.0, 2.5, 3.0], [0.0, 2.0, 3.0]), ([5.0, 5.5, 6.0], [0.0, 5.0, 6.0])], ids=str
 )
-def test_a_stopped_link_reads_at_the_stop_and_1_s_before_and_at_3_s_after_it_or_later(
+def test_a_stop_diagnosis_reads_the_link_at_the_stop_and_1_s_before_and_at_3_s_after_it_or_later(
     monkeypatch, caplog, calls, reads
 ):
-    """A first call later than 3 s after the stop, as after a long power-off, still reads 1 s apart."""
+    """A first poll later than 3 s after the stop, as after a long power-off, still reads 1 s apart. A poll after the
+    kind reads nothing and gives the same kind."""
     caplog.set_level(logging.INFO)
     link = FakeLinkReads(*SILENT_BOARD_READS)
     monkeypatch.setattr(chain_log, 'read_link', link.read)
-    stopped = chain_log.StoppedLink('can_arm', 0.0)
+    diagnosis = chain_log.StopDiagnosis.begin('can_arm', 0.0)
     kinds = []
-    for now in calls:
+    for now in [*calls, 9.0]:
         link.now = now
-        kinds.append(stopped.read_kind(now))
+        kinds.append(diagnosis.poll(now))
 
-    assert kinds == [None] * (len(calls) - 1) + [ChainStopKind.SILENT_BOARD]
+    assert kinds == [None] * (len(calls) - 1) + [ChainStopKind.SILENT_BOARD] * 2
     assert link.read_at == reads
     assert _chain_log_lines(caplog) == [
         f'CAN chain can_arm stopped: SILENT_BOARD, {reads[-1]:.1f} s after the stop. The link at the stop: '

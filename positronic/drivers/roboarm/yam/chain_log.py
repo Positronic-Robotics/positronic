@@ -790,20 +790,31 @@ def _reading_text(reading: LinkReading | None) -> str:
     return f'{state}, tx_packets {reading.tx_packets}, {reading.queued} queued{device}'
 
 
-class StoppedLink:
-    """The CAN link of a chain whose motors stopped answering: read at the stop, and ``_STILL_S`` before and at
-    ``_CLASSIFY_S`` after it, or later where the first call comes later."""
+class StopDiagnosis:
+    """The kind of a stop of a chain, from its CAN link: read at the stop, and ``_STILL_S`` before and at
+    ``_CLASSIFY_S`` after it, or later where the first poll comes later. Poll it: it never blocks."""
 
-    def __init__(self, channel: str, now: float):
-        """Read the link of ``channel`` at the stop, at the time ``now`` of the clock that ``read_kind`` reads."""
+    def __init__(self, channel: str, stopped_at: float, at_stop: LinkReading | None):
         self._channel = channel
-        self._stopped_at = now
-        self._at_stop = read_link(channel)
+        self._stopped_at = stopped_at
+        self._at_stop = at_stop
         self._before: LinkReading | None = None
         self._before_at: float | None = None
+        self._kind: ChainStopKind | None = None
 
-    def read_kind(self, now: float) -> ChainStopKind | None:
-        """Read the link where its time came, and log and return the kind of the stop once it is known; else None."""
+    @classmethod
+    def begin(cls, channel: str, stopped_at: float) -> 'StopDiagnosis':
+        """Read the link of ``channel`` at the stop, at ``stopped_at`` on the clock that ``poll`` gets."""
+        return cls(channel, stopped_at, read_link(channel))
+
+    def poll(self, now: float) -> ChainStopKind | None:
+        """None while the diagnosis runs; the kind once the link was read late enough, the same on each later poll.
+        Read the link where a read is due, and log the kind once."""
+        if self._kind is None:
+            self._kind = self._kind_after_due_reads(now)
+        return self._kind
+
+    def _kind_after_due_reads(self, now: float) -> ChainStopKind | None:
         if self._before_at is None:
             if now < self._stopped_at + _CLASSIFY_S - _STILL_S:
                 return None
