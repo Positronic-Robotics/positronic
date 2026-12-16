@@ -19,6 +19,7 @@ import rerun.recording as rr_recording
 import rerun_bindings
 from eval_vocabulary.episode import LEGACY_TIME_COLUMN
 from eval_vocabulary.progress import PROGRESS_CHANNEL, STATE_SIGNAL
+from positronic_model_server.serialization import serialise
 from rerun.urdf import UrdfTree
 
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
@@ -526,6 +527,42 @@ def test_a_text_signal_is_logged_where_its_value_changes(rec, tmp_path, monkeypa
     assert sent[f'/signals/{STATE_SIGNAL}'] == (changes, [[0.0], [1.0], [2.0], [1.0], [4.0]])
     names = styles[f'/signals/{STATE_SIGNAL}'].names.as_arrow_array().to_pylist()
     assert names == [_STATE_LEGEND]
+
+
+def _logged_texts(rec, ep, monkeypatch) -> dict[str, list[Any]]:
+    """The text of each entry that `_log_text_signals` sends to the text log of each signal of ``ep``."""
+    sent: dict[str, list[Any]] = {}
+
+    def send_columns(path, indexes, columns, recording=None):
+        sent[path] = [value for column in columns for value in column.as_arrow_array().to_pylist()]
+
+    monkeypatch.setattr(rerun_replay.rr, 'send_columns', send_columns)
+    monkeypatch.setattr(rerun_replay.rr, 'log', lambda *args, **kwargs: None)
+    list(rerun_replay._log_text_signals(rec, ep, _collect_signal_groups(ep), _null_drainer(rec), _RAW_AXES))
+    prefix = f'{rerun_replay._TEXT_LOG_ENTITY}/'
+    return {path.removeprefix(prefix): texts for path, texts in sent.items() if path.startswith(prefix)}
+
+
+def test_a_bytes_signal_shows_in_the_text_log_as_the_value_of_its_msgpack(rec, tmp_path, monkeypatch):
+    answers = [
+        serialise({'actions': np.zeros((32, 8), dtype=np.float32), 'timing': {'infer_ms': 125.0}}),
+        serialise({'actions': np.array([0.5, 1.0]), 'image': b'\xff' * 64}),
+    ]
+    ep = _text_episode(tmp_path / 'ep', {'policy.log.call.answer': answers})
+
+    assert _logged_texts(rec, ep, monkeypatch) == {
+        'policy.log.call.answer': [
+            ['{"actions": "float32[32, 8]", "timing": {"infer_ms": 125.0}}'],
+            ['{"actions": [0.5, 1.0], "image": "64 bytes"}'],
+        ]
+    }
+
+
+def test_bytes_that_hold_no_msgpack_value_show_their_size(rec, tmp_path, monkeypatch):
+    ep = _text_episode(tmp_path / 'ep', {'policy.log.blob': [b'\xc1\xc1\xc1']})
+
+    assert _collect_signal_groups(ep).neither_numeric_nor_text == []
+    assert _logged_texts(rec, ep, monkeypatch) == {'policy.log.blob': [['3 bytes']]}
 
 
 def test_a_text_log_entry_keeps_all_its_coordinates(rec, tmp_path, monkeypatch):
