@@ -115,8 +115,9 @@ def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, ju
     assert set(verdict.nearest) == {side.name for side in harness.RIGHT_ARM_SIDES}
 
 
-# The highest joint speed and acceleration limit of the arm
-JOINT_SPEED_CAP_RAD_S = float(np.max(yam.DEFAULT_MOTION.speed))
+# The speed limit of each joint, and the highest joint speed and acceleration limit of the arm
+JOINT_SPEED_RAD_S = yam.DEFAULT_MOTION.speed
+JOINT_SPEED_CAP_RAD_S = float(np.max(JOINT_SPEED_RAD_S))
 JOINT_ACCEL_CAP_RAD_S2 = float(np.max(yam.DEFAULT_MOTION.accel))
 # A joint takes at least 0.25 s from rest to the speed cap
 JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
@@ -241,11 +242,12 @@ def test_the_return_into_reach_after_refused_targets_ramps_the_joint_speed(boxed
 
 
 def _unramped_step(step: _StreamStep) -> np.ndarray:
-    """The joints that a stream with no ramp sends: toward the target at the speed cap, counting one tick at most."""
+    """The joints that a stream with no ramp sends: toward the target, each joint at its speed limit at most, counting
+    one tick at most."""
     toward = step.target - step.sent
-    farthest = float(np.max(np.abs(toward)))
-    max_step = JOINT_SPEED_CAP_RAD_S * min(step.at_s - step.from_s, 1 / yam._CONTROL_HZ)
-    return step.target if farthest <= max_step else step.sent + toward * (max_step / farthest)
+    turns, most = np.abs(toward), JOINT_SPEED_RAD_S * min(step.at_s - step.from_s, 1 / yam._CONTROL_HZ)
+    share = min(1.0, float(np.min(most[turns > 0] / turns[turns > 0]))) if np.any(turns > 0) else 1.0
+    return step.target if share >= 1.0 else step.sent + toward * share
 
 
 @pytest.mark.parametrize('seed', range(CASES))
@@ -323,7 +325,7 @@ def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
 
 
 def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint_return):
-    assert np.max(np.abs(joint_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
+    assert np.all(np.abs(joint_return.speeds()) <= JOINT_SPEED_RAD_S * (1 + reach_return.CAP_ROUNDING))
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=CLIPPED_TARGET_STARTS_NO_RAMP)
@@ -362,7 +364,7 @@ def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
 
 
 def test_a_turn_back_into_reach_moves_no_joint_past_the_speed_cap_in_a_tick(turn_return):
-    assert np.max(np.abs(turn_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
+    assert np.all(np.abs(turn_return.speeds()) <= JOINT_SPEED_RAD_S * (1 + reach_return.CAP_ROUNDING))
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=LONG_TURN)
@@ -383,7 +385,7 @@ def test_the_return_into_reach_on_the_servo_turns_the_grip_less_than_30_degrees(
 
 
 def test_a_turn_back_into_reach_on_the_servo_moves_no_joint_past_the_speed_cap_in_a_tick(servo_turn_return):
-    assert np.max(np.abs(servo_turn_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
+    assert np.all(np.abs(servo_turn_return.speeds()) <= JOINT_SPEED_RAD_S * (1 + reach_return.CAP_ROUNDING))
 
 
 def test_a_turn_back_into_reach_on_the_servo_turns_the_grip_less_than_30_degrees(servo_turn_return):

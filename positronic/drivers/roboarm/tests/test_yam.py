@@ -74,8 +74,11 @@ from positronic.utils import package_assets_path
 PARK = np.zeros(6)
 RAISED = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 DEFAULT_TUNING = yam.PARK_SETTLE
+# The speed limit of each joint, and its travel in one control tick
+JOINT_SPEED = yam.DEFAULT_MOTION.speed
+STREAMED_STEPS = JOINT_SPEED / yam._CONTROL_HZ
 # The highest joint speed and acceleration limit of the arm
-MAX_JOINT_SPEED = float(np.max(yam.DEFAULT_MOTION.speed))
+MAX_JOINT_SPEED = float(np.max(JOINT_SPEED))
 MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
 MAX_STREAMED_STEP = MAX_JOINT_SPEED / yam._CONTROL_HZ
 # The largest change of the joint speed of a streamed step in one tick after a refused command
@@ -1042,7 +1045,7 @@ def test_a_blocking_move_never_corrects_past_a_joint_limit(world, rig):
 def test_a_streamed_target_one_tick_of_travel_away_reaches_the_chain_unchanged_and_uncorrected(rig):
     rig.rest()
     rig.vendor.bias = np.array([0.0, 0.0, -0.0285, 0.0, 0.0, 0.0])
-    target = np.array([0.0, MAX_STREAMED_STEP, MAX_STREAMED_STEP / 2, 0.0, -MAX_STREAMED_STEP, 0.0])
+    target = np.array([0.0, STREAMED_STEPS[1], STREAMED_STEPS[2] / 2, 0.0, -STREAMED_STEPS[4], 0.0])
     rig.commands.push(command.JointPosition(target))
     rig.tick()
     # The cap can trim ~1e-16 rad: the mock clock's elapsed time carries float rounding.
@@ -1079,9 +1082,9 @@ def test_a_far_streamed_target_is_approached_in_a_line_at_the_speed_cap(rig):
     rig.commands.push(command.JointPosition(RAISED))
     rig.tick(0.5)
     asked = _asked(rig)[sent - 1 :]
-    steps = np.max(np.abs(np.diff(asked, axis=0)), axis=1)
-    assert steps[0] == pytest.approx(MAX_STREAMED_STEP)
-    assert np.all(steps <= MAX_STREAMED_STEP * (1 + 1e-9))
+    shares = np.max(np.abs(np.diff(asked, axis=0)) / STREAMED_STEPS, axis=1)
+    assert shares[0] == pytest.approx(1.0)
+    assert np.all(shares <= 1.0 + 1e-9)
     np.testing.assert_array_equal(asked[:, 1], asked[:, 2])
     assert not asked[:, [0, 3, 4, 5]].any()
     np.testing.assert_array_equal(asked[-1], RAISED)
@@ -1101,8 +1104,8 @@ def test_a_late_tick_moves_the_streamed_target_no_faster_than_the_cap(rig, monke
     rig.tick(0.05)
     rig.clock.advance(0.0095)  # the loop wakes 9.5 ms late, and its next tick comes 0.5 ms later
     rig.tick(0.05)
-    steps = np.max(np.abs(np.diff(_asked(rig)[-len(sent_at) :], axis=0)), axis=1)
-    assert np.all(steps <= MAX_JOINT_SPEED * np.diff(sent_at) + 1e-12)
+    steps = np.abs(np.diff(_asked(rig)[-len(sent_at) :], axis=0))
+    assert np.all(steps <= JOINT_SPEED * np.diff(sent_at)[:, None] + 1e-12)
 
 
 def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes(rig):
@@ -1113,7 +1116,76 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
     rig.clock.advance(0.2)  # the loop stalls for twenty ticks
     rig.tick()
     asked = _asked(rig)[sent - 1 :]
-    assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
+    assert np.all(np.abs(np.diff(asked, axis=0)) <= STREAMED_STEPS * (1 + 1e-9))
+
+
+# Joints 2 and 3, the shoulder and the elbow, move no faster than this on each path
+SHOULDER_AND_ELBOW, SHOULDER_AND_ELBOW_RAD_S = [1, 2], 2.0
+# Far from RAISED on joints 1, 2 and 3: each path asks joints 2 and 3 for more than their speed limit
+FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
+
+
+def _record_commands(rig, monkeypatch) -> list[tuple[float, np.ndarray]]:
+    """From now on, the time on the rig clock and the joints of each command sent."""
+    sent, send = [], rig.vendor.command_joint_pos
+
+    def record(joint_pos: np.ndarray) -> None:
+        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+        send(joint_pos)
+
+    monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
+    return sent
+
+
+def _shoulder_and_elbow_speeds(sent: list[tuple[float, np.ndarray]]) -> np.ndarray:
+    """The speeds of joints 2 and 3 between the last commands of each tick in ``sent``."""
+    last = dict(sent)
+    times, joints = np.array(list(last)), np.array(list(last.values()))
+    return np.abs(np.diff(joints, axis=0) / np.diff(times)[:, None])[:, SHOULDER_AND_ELBOW]
+
+
+@pytest.mark.parametrize('ramped', [False, True], ids=['stream', 'ramp'])
+def test_a_streamed_joint_target_turns_joints_2_and_3_no_faster_than_their_speed_limit(ramped, monkeypatch):
+    rig = Rig(park_after_idle_s=60.0)
+    try:
+        rig.raise_arm()
+        if ramped:
+            _refuse_a_command(rig)
+        sent = _record_commands(rig, monkeypatch)
+        rig.commands.push(command.JointPosition(FAR))
+        rig.tick(1.5)
+        assert np.max(_shoulder_and_elbow_speeds(sent)) == pytest.approx(SHOULDER_AND_ELBOW_RAD_S)
+        np.testing.assert_array_equal(_asked(rig)[-1], FAR)
+    finally:
+        rig.loop.close()
+
+
+@STREAMS
+def test_a_streamed_cartesian_target_turns_joints_2_and_3_no_faster_than_their_speed_limit(servo, monkeypatch):
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(servo=servo))
+    try:
+        rig.ready()
+        sent = _record_commands(rig, monkeypatch)
+        _stream_poses(rig, [YamKinematics().fk(FAR)] * 150)
+        speeds = _shoulder_and_elbow_speeds(sent)
+        assert np.max(speeds) <= SHOULDER_AND_ELBOW_RAD_S * (1 + 1e-6)
+        assert np.max(speeds) > 0.9 * SHOULDER_AND_ELBOW_RAD_S, 'the stream did not ask for the speed limit'
+    finally:
+        rig.loop.close()
+
+
+def test_a_blocking_move_turns_joints_2_and_3_no_faster_than_their_speed_limit(world, monkeypatch):
+    fast = dataclasses.replace(yam.MOVE_SETTLE, max_speed_rad_s=3.0, min_ramp_s=0.1)
+    rig = Rig(park_after_idle_s=60.0, move_tuning=fast)
+    try:
+        rig.ready()
+        sent = _record_commands(rig, monkeypatch)
+        answer = _sync_caller(world, rig)(command.JointPosition(FAR))
+        _until_answered(rig, answer)
+        assert answer.result() is MoveStatus.ARRIVED
+        assert np.max(_shoulder_and_elbow_speeds(sent)) == pytest.approx(SHOULDER_AND_ELBOW_RAD_S)
+    finally:
+        rig.loop.close()
 
 
 # A streamed command that the driver refuses
@@ -1762,7 +1834,7 @@ def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration
     rig.commands.push(command.JointPosition(RAISED))
     rig.tick(0.2)
     first = _asked(rig)[sent] - _asked(rig)[sent - 1]
-    assert np.max(np.abs(first)) == pytest.approx(MAX_STREAMED_STEP, rel=1e-6)
+    assert np.max(np.abs(first) / STREAMED_STEPS) == pytest.approx(1.0, rel=1e-6)
     rig.loop.close()
 
 
@@ -2902,7 +2974,7 @@ def test_a_servo_stream_that_stops_brings_the_arm_to_rest_on_its_last_target_wit
         _stream_poses(rig, _line(start.translation, there, start.rotation, 0.3))
         rig.tick(2.0)
         times, joints = np.array([t for t, _ in sent]), np.array([q for _, q in sent])
-        assert np.max(np.abs(_speeds(times, joints))) <= MAX_JOINT_SPEED * (1 + 1e-6)
+        assert np.all(np.abs(_speeds(times, joints)) <= JOINT_SPEED * (1 + 1e-6))
         assert np.max(np.abs(_accelerations(times, joints))) <= MAX_JOINT_ACCEL * (1 + 1e-6)
         still = joints[times >= times[-1] - 0.5]
         assert np.ptp(still, axis=0).max() < 1e-9, 'the arm moved on with no command'

@@ -1603,8 +1603,11 @@ class _Serving:
     parking: Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]] | None = None
 
 
-# The joint motion limits of a YAM arm on each move
-DEFAULT_MOTION = JointMotionLimits(speed=np.full(6, np.pi), accel=np.full(6, 12.0), jerk=np.full(6, 1000.0))
+# The joint motion limits of a YAM arm on each move. Joints 2 and 3, the shoulder and the elbow, move no faster than
+# 2.0 rad/s: each recorded chain fault came after a faster move of one of them (Positronic-Robotics/internal#3934)
+DEFAULT_MOTION = JointMotionLimits(
+    speed=np.array([np.pi, 2.0, 2.0, np.pi, np.pi, np.pi]), accel=np.full(6, 12.0), jerk=np.full(6, 1000.0)
+)
 
 
 class Robot(pimm.ControlSystem):

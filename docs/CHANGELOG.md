@@ -3,7 +3,8 @@
 ## [Unreleased]
 
 ### Hardware
-- A YAM arm takes the speed, acceleration and jerk limit of each joint as `motion`, a `JointMotionLimits` of `positronic.drivers.roboarm.joint_motion`. The `yam_motion` config holds its defaults: π rad/s, 12 rad/s² and 1000 rad/s³ on each joint. Each move keeps the speed limit of each joint: a stream, a posture turn, the servo, a blocking move and a park. `yam_motion` `accel` and `jerk` take the place of `StreamTuning.max_joint_accel_rad_s2` and `StreamTuning.max_joint_jerk_rad_s3` ([YAM: the joint motion limits, the stream and the obstacles](../positronic/drivers/roboarm/yam/README.md))
+- Joints 2 and 3 of a YAM arm, the shoulder and the elbow, move no faster than 2.0 rad/s on each move, on a policy run and on teleop. A step that one of them would take faster is scaled down on all joints, so the arm keeps its line in joint space. The other joints keep π rad/s. Each recorded chain fault of a YAM arm came after a move of joint 2 or 3 faster than 2.5 rad/s in the second before (Positronic-Robotics/internal#3934)
+- A YAM arm takes the speed, acceleration and jerk limit of each joint as `motion`, a `JointMotionLimits` of `positronic.drivers.roboarm.joint_motion`. The `yam_motion` config holds its defaults: 2.0 rad/s on joints 2 and 3 and π rad/s on the other joints, 12 rad/s² and 1000 rad/s³ on each joint. Each move keeps the speed limit of each joint: a stream, a posture turn, the servo, a blocking move and a park. `yam_motion` `accel` and `jerk` take the place of `StreamTuning.max_joint_accel_rad_s2` and `StreamTuning.max_joint_jerk_rad_s3` ([YAM: the joint motion limits, the stream and the obstacles](../positronic/drivers/roboarm/yam/README.md))
 
 ## [0.4.18] - 2026-12-16
 

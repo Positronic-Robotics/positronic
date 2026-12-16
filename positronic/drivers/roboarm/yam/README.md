@@ -16,7 +16,7 @@ takes each as a parameter of its own: `motion`, `stream` and `obstacles`. The co
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `speed` | π rad/s on each joint | Caps the speed of each joint on each move: a stream, a posture turn, the servo, a blocking move and a park. A step that one joint would take too fast is scaled down on all joints, so the arm keeps its line in joint space. A blocking move and a park also keep the speed of their settle tuning. |
+| `speed` | 2.0 rad/s on joints 2 and 3, the shoulder and the elbow, and π rad/s on the other joints | Caps the speed of each joint on each move: a stream, a posture turn, the servo, a blocking move and a park. A step that one joint would take too fast is scaled down on all joints, so the arm keeps its line in joint space. A blocking move and a park also keep the speed of their settle tuning. |
 | `accel` | 12 rad/s² on each joint | Caps the joint acceleration of a followed Cartesian target, of a posture turn and of the servo. A joint target keeps the speed limit alone, until a target that the driver refuses or the guard cuts, or a step that the guard holds. From there the acceleration limit holds until the arm stops on a target. |
 | `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. |
 
