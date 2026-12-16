@@ -69,7 +69,8 @@ def _members(node: ast.ClassDef) -> list[tuple[str, ast.expr]]:
         for statement in node.body
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1
         for target in statement.targets
-        if isinstance(target, ast.Name) and not target.id.startswith('_')
+        # Enum leaves out the sunder (_x_), dunder (__x__) and private (__x) names.
+        if isinstance(target, ast.Name) and not (target.id.startswith('__') or target.id[0] == target.id[-1] == '_')
     ]
 
 
@@ -77,13 +78,16 @@ def _is_integer_enum(node: ast.ClassDef, members: list[tuple[str, ast.expr]]) ->
     bases = _base_names(node)
     if 'IntEnum' in bases or {'int', 'Enum'} <= bases:
         return True
-    return 'Enum' in bases and bool(members) and all(_literal_int(value) is not None for _, value in members)
+    return 'Enum' in bases and all(_literal_int(value) is not None for _, value in members)
 
 
 def _int_values(node: ast.ClassDef) -> dict[str, int | None] | None:
-    """Map each member to its number, `None` where the source does not say; `None` for a non-integer enum."""
+    """Map each member to its number, `None` where the source does not say.
+
+    `None` for a class that is no integer enum, or an enum base with no members.
+    """
     members = _members(node)
-    if not _is_integer_enum(node, members):
+    if not members or not _is_integer_enum(node, members):
         return None
     values: dict[str, int | None] = {}
     last: int | None = 0

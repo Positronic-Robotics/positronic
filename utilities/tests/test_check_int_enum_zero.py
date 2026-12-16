@@ -63,8 +63,16 @@ def test_flag_enums_and_other_classes_are_exempt(source):
     assert not problems(source)
 
 
-def test_names_with_an_underscore_are_not_members():
-    assert not problems('class State(IntEnum):\n    _ignore_ = 0\n    INVALID = 0\n    IDLE = 1\n')
+def test_sunder_dunder_and_private_names_are_not_members():
+    assert not problems('class State(IntEnum):\n    _ignore_ = 0\n    __x__ = 0\n    __y = 0\n    INVALID = 0\n')
+
+
+def test_a_name_with_one_leading_underscore_is_a_member():
+    assert problems('class State(IntEnum):\n    _IDLE = 0\n    RUN = 1\n') == [('State', 'gives 0 to _IDLE')]
+
+
+def test_an_enum_base_without_members_is_not_checked():
+    assert not problems('class Base(IntEnum):\n    def describe(self):\n        return self.name\n')
 
 
 def test_a_nested_enum_is_named_by_its_scope():
