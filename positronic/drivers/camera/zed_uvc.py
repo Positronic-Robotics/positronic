@@ -57,10 +57,13 @@ ZED_PRODUCT_IDS = {('f681', 'f682'), ('f781', 'f780'), ('f881', 'f880')}
 
 # The image settings that the ZED SDK documents as its defaults, as V4L2 controls. A camera keeps the values of the
 # last open. The SDK sharpens on the host (`SDK_SHARPENING`) and keeps the sharpness of the camera at 0.
+# A ZED powers on with automatic hue, and uvcvideo refuses a write to hue while automatic hue is on. So automatic hue
+# goes off before the hue write. Automatic hue does not change the image of a ZED.
 ZED_SDK_IMAGE_SETTINGS: tuple[tuple[str | int, int], ...] = (
     ('brightness', 4),
     ('contrast', 4),
     ('saturation', 4),
+    ('hue_automatic', 0),
     ('hue', 0),
     ('sharpness', 0),
     ('white_balance_automatic', 1),
