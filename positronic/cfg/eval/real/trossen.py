@@ -3,7 +3,8 @@ from functools import partial
 import configuronic as cfn
 import numpy as np
 
-from positronic.cfg.embodiment import trossen
+from positronic.cfg.embodiment import trossen, trossen_bimanual
+from positronic.cfg.eval.real.bimanual import bimanual_trials
 from positronic.cfg.hardware.roboarm import TROSSEN_NOMINAL_JOINTS
 from positronic.drivers.roboarm import command
 from positronic.eval import Eval, Task
@@ -28,3 +29,9 @@ def _trials(instruction: str, timeout: float | None, trial_count: int) -> list[T
 def single(embodiment, instruction: str, timeout: float | None, trial_count: int):
     """A real Trossen WidowX AI eval: the operator sets the scene and annotates the outcome."""
     return Eval(embodiment, partial(_trials, instruction, timeout, trial_count))
+
+
+@cfn.config(embodiment=trossen_bimanual, instruction='pick up the roll of tape', timeout=60, trial_count=1)
+def bimanual(embodiment, instruction: str, timeout: float | None, trial_count: int):
+    """A real bimanual Trossen WidowX AI eval: the operator sets the scene and annotates the outcome."""
+    return Eval(embodiment, partial(bimanual_trials, TROSSEN_NOMINAL_JOINTS, instruction, timeout, trial_count))

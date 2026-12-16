@@ -13,6 +13,7 @@ import pytest
 from positronic import geom, keys
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
+from positronic.cfg.eval.real.bimanual import bimanual_trials
 from positronic.cfg.hardware import camera, gripper, roboarm
 from positronic.dataset.episode import _is_valid_static_value
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -27,6 +28,7 @@ from positronic.drivers.roboarm.command import (
     JointPosition,
     PositionControl,
 )
+from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
 from positronic.eval import ROBOT_STATIC_META, Embodiment, rig_config_meta
@@ -286,6 +288,46 @@ def test_bimanual_refuses_arms_that_are_not_the_two_sides():
         embodiment.bimanual('bimanual', {keys.LEFT_ARM: MagicMock(), 'middle': MagicMock()}, {})
 
 
+TROSSEN_D405_SERIALS = {
+    keys.EXTERIOR_IMAGE: (camera.TROSSEN_TOP_D405_SERIAL_ENV, '51'),
+    keys.EXTERIOR_IMAGE_2: (camera.TROSSEN_BOTTOM_D405_SERIAL_ENV, '52'),
+    keys.WRIST_LEFT_IMAGE: (camera.TROSSEN_WRIST_LEFT_D405_SERIAL_ENV, '53'),
+    keys.WRIST_RIGHT_IMAGE: (camera.TROSSEN_WRIST_RIGHT_D405_SERIAL_ENV, '54'),
+}
+
+
+def test_the_bimanual_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch):
+    for serial_env, serial in TROSSEN_D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
+
+    built = embodiment.trossen_bimanual.instantiate()
+
+    arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
+    assert [arm.base_pose.translation.tolist() for arm in arms] == [[0.30, 0.305, 0.30], [0.30, -0.305, 0.30]]
+    assert built.static_meta[eval_keys.MOUNTS] == {
+        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): [0.30, 0.305, 0.30],
+        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): [0.30, -0.305, 0.30],
+    }
+    for name, (_, serial) in TROSSEN_D405_SERIALS.items():
+        source = built.observations[name].source.owner
+        assert isinstance(source, LinuxVideo)
+        assert source.device_path == camera.D405_COLOR_DEVICE.format(serial=serial)
+    arm_channels = {keys.arm_channel(eval_keys.ARM, side) for side in keys.BIMANUAL_ARMS}
+    assert set(built.ready_handlers) == {*arm_channels, *TROSSEN_D405_SERIALS}
+    rig = trossen_eval.bimanual.override(embodiment=built).instantiate()
+    assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
+
+
+def test_each_bimanual_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_grippers_open():
+    tasks = bimanual_trials(roboarm.TROSSEN_NOMINAL_JOINTS, 'fold the towel', 60.0, 2)
+
+    for task in tasks:
+        for side in keys.BIMANUAL_ARMS:
+            arm = task.prepare_args[keys.arm_channel(eval_keys.ARM, side)]
+            np.testing.assert_array_equal(arm.positions, roboarm.TROSSEN_NOMINAL_JOINTS)
+            assert task.prepare_args[keys.arm_channel(eval_keys.GRIPPER, side)] == 0.0
+
+
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
     """A shadow of ``Dagger`` goes through ``Serializers.command``, and the rig's command goes through its channel."""
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
@@ -308,6 +350,13 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             obstacles=MagicMock(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
+        embodiment.trossen_bimanual.target: embodiment.trossen_bimanual.target(
+            '192.168.1.4',
+            '192.168.1.5',
+            mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),
+            guard=dict.fromkeys(keys.BIMANUAL_ARMS),
+            cameras={},
+        ),
         embodiment.bimanual: embodiment.bimanual('bimanual', {side: MagicMock() for side in keys.BIMANUAL_ARMS}, {}),
         embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),
     }

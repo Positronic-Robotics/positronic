@@ -408,6 +408,24 @@ of the target and lags the hand by 32 ms. The station has no camera, so the pers
    the arm goes back to its rest pose, because the controller holds the arm only there.
 3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
 
+## Collect demonstrations on the bimanual Trossen WidowX AI
+
+`teleop_trossen_bimanual` drives the two arms of `cfg.embodiment.trossen_bimanual`, as `teleop_yam` drives the YAM.
+It shows the same three cameras, and it filters the hand at 5 Hz, as `teleop_trossen` does. The embodiment also
+records `image.exterior_2`. The station's environment names the USB serial of each D405 camera in
+`TROSSEN_TOP_D405_SERIAL`, `TROSSEN_BOTTOM_D405_SERIAL`, `TROSSEN_WRIST_LEFT_D405_SERIAL` and
+`TROSSEN_WRIST_RIGHT_D405_SERIAL`. Each arm controller needs its own address.
+
+```bash
+uv run --locked --extra trossen positronic eval run \
+  --eval=@positronic.cfg.eval.real.trossen.bimanual --eval.trial_count=10 \
+  --eval.embodiment.left_ip=192.168.1.4 --eval.embodiment.right_ip=192.168.1.5 \
+  --policy=@positronic.cfg.policy.teleop_trossen_bimanual \
+  --output_dir=~/datasets/trossen_bimanual_demos
+```
+
+The headset controls are those of the bimanual YAM. No station has run this embodiment yet.
+
 ## Time a run with no person
 
 `positronic.teleop.scripted_headset` does the trials in place of the person and the headset. It connects to the page

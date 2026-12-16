@@ -97,6 +97,18 @@ def test_the_trossen_teleop_policy_puts_the_person_at_the_back_and_filters_the_h
     assert parse_params(parse_qsl(query)) == {'operator_position': 'BACK', 'hand_cutoff_hz': 5.0}
 
 
+def test_the_bimanual_trossen_teleop_policy_drives_both_arms_as_on_the_yam_and_filters_the_hand_at_5_hz():
+    query = policy_cfg.teleop_trossen_bimanual.instantiate()._client.session_url.split('?', 1)[1]
+    cameras = list(policy_cfg.TELEOP_YAM_CAMERAS)
+    assert parse_params(parse_qsl(query)) == {
+        'operator_position': 'BACK',
+        'arms': 'BIMANUAL',
+        'cameras': cameras,
+        'hand_cutoff_hz': 5.0,
+    }
+    assert set(cameras) <= set(embodiment.trossen_bimanual.kwargs['cameras'])
+
+
 @pytest.mark.parametrize('name', ['teleop', 'teleop_network'])
 def test_a_run_sets_one_session_parameter_of_a_teleop_policy(monkeypatch, name):
     monkeypatch.setenv(AUTH_TOKEN_ENV, 'token')
