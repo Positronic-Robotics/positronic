@@ -646,12 +646,6 @@ ARM_CHARTS: Charts = {
 }
 
 
-def _arm_signal(name: str, arm: str | None) -> str:
-    """``name``, a signal of a one-arm robot, as the signal of ``arm``: the arm follows the channel."""
-    channel, dot, rest = name.partition('.')
-    return f'{keys.arm_channel(channel, arm)}{dot}{rest}'
-
-
 # TODO(#839): read the arms, and which signals are each arm's, from signal meta.
 def _recorded_arms(names: Iterable[str]) -> list[str | None]:
     """The arms whose state ``names`` record. None is the unnamed arm of a one-arm robot, and comes first."""
@@ -659,7 +653,7 @@ def _recorded_arms(names: Iterable[str]) -> list[str | None]:
     for name in names:
         # ``robot_state.left.q`` puts the arm between the channel and the last part.
         arm = name.partition('.')[2].rpartition('.')[0] or None
-        if name in {_arm_signal(state, arm) for state in (keys.JOINTS, keys.EE_POSE, keys.JOINT_VEL)}:
+        if name in {keys.arm_signal(state, arm) for state in (keys.JOINTS, keys.EE_POSE, keys.JOINT_VEL)}:
             arms.add(arm)
     return sorted(arms, key=lambda arm: (arm is not None, arm or ''))
 
@@ -667,9 +661,9 @@ def _recorded_arms(names: Iterable[str]) -> list[str | None]:
 def _arm_charts(arm: str | None) -> Charts:
     """``ARM_CHARTS`` by the signal names of ``arm``."""
     return {
-        chart: {label: _arm_signal(signal, arm) for label, signal in lines.items()}
+        chart: {label: keys.arm_signal(signal, arm) for label, signal in lines.items()}
         if isinstance(lines, dict)
-        else [_arm_signal(signal, arm) for signal in lines]
+        else [keys.arm_signal(signal, arm) for signal in lines]
         for chart, lines in ARM_CHARTS.items()
     }
 

@@ -9,8 +9,8 @@ from positronic import keys
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_BASE_IN_EARLIER_BASE, EEFrame, ee_frames_entry
-from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation
+from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
+from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, robot_static_meta
 from positronic.eval import keys as eval_keys
 
 if TYPE_CHECKING:
@@ -210,27 +210,28 @@ def yam_bimanual(
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
     observations = {
-        **{f'{keys.ROBOT_STATE}.{s}': Observation(arm.state, Serializers.robot_state) for s, arm in arms.items()},
-        **{f'{keys.GRIP}.{s}': Observation(arm.grip, None) for s, arm in arms.items()},
         **{
-            keys.arm_channel(keys.ROBOT_SETPOINT, s): Observation(arm.setpoint, Serializers.setpoint)
-            for s, arm in arms.items()
+            keys.arm_channel(keys.ROBOT_STATE, side): Observation(arm.state, Serializers.robot_state)
+            for side, arm in arms.items()
+        },
+        **{keys.arm_channel(keys.GRIP, side): Observation(arm.grip, None) for side, arm in arms.items()},
+        **{
+            keys.arm_channel(keys.ROBOT_SETPOINT, side): Observation(arm.setpoint, Serializers.setpoint)
+            for side, arm in arms.items()
         },
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
     }
     commands = {
-        **{f'{keys.ROBOT_COMMAND}.{s}': Command(arm.commands, Serializers.robot_command) for s, arm in arms.items()},
-        **{f'{keys.TARGET_GRIP}.{s}': Command(arm.target_grip, None) for s, arm in arms.items()},
+        **{
+            keys.arm_channel(keys.ROBOT_COMMAND, side): Command(arm.commands, Serializers.robot_command)
+            for side, arm in arms.items()
+        },
+        **{keys.arm_channel(keys.TARGET_GRIP, side): Command(arm.target_grip, None) for side, arm in arms.items()},
     }
-    joint_signals = {side: f'{keys.ROBOT_STATE}.{side}.q' for side in arms}
-    pose_signals = [f'{keys.ROBOT_STATE}.{s}{keys.EE_POSE_SUFFIX}' for s in arms] + [
-        f'{keys.ROBOT_COMMAND}.{s}{keys.POSE_SUFFIX}' for s in arms
-    ]
+    joint_signals = {side: keys.arm_signal(keys.JOINTS, side) for side in arms}
     static_meta = {
-        eval_keys.JOINT_SIGNALS: list(joint_signals.values()),
-        eval_keys.POSE_SIGNALS: pose_signals,
-        eval_keys.MOUNTS: {sig: mounts[side] for side, sig in joint_signals.items()},
-        **ee_frames_entry({sig: EEFrame(site=GRIPPER_SITE) for sig in pose_signals}),
+        **robot_static_meta(keys.BIMANUAL_ARMS),
+        eval_keys.MOUNTS: {signal: mounts[side] for side, signal in joint_signals.items()},
         **cameras_entry(cameras),
     }
     return Embodiment(
@@ -238,15 +239,15 @@ def yam_bimanual(
         observations=observations,
         commands=commands,
         prepare_handlers={
-            **{f'{eval_keys.ARM}.{s}': arm.sync_move for s, arm in arms.items()},
-            **{f'{eval_keys.GRIPPER}.{s}': arm.sync_grip for s, arm in arms.items()},
+            **{keys.arm_channel(eval_keys.ARM, side): arm.sync_move for side, arm in arms.items()},
+            **{keys.arm_channel(eval_keys.GRIPPER, side): arm.sync_grip for side, arm in arms.items()},
         },
         static_meta=static_meta,
         # Both drivers emit the identical model; record one copy.
         meta_source=arms[keys.LEFT_ARM].robot_meta,
-        arm_meta_sources={sig: arms[side].arm_meta for side, sig in joint_signals.items()},
+        arm_meta_sources={signal: arms[side].arm_meta for side, signal in joint_signals.items()},
         ready_handlers={
-            **{f'{eval_keys.ARM}.{s}': arm.ready for s, arm in arms.items()},
+            **{keys.arm_channel(eval_keys.ARM, side): arm.ready for side, arm in arms.items()},
             **{name: cam.ready for name, cam in cameras.items()},
         },
         control_systems=(*cameras.values(), *arms.values()),
