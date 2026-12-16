@@ -8,7 +8,7 @@ it cannot read.
 import ast
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field
 from pathlib import Path
 
 from utilities.check_code_smells import python_paths
@@ -94,7 +94,7 @@ def _read_member(name: str, value: ast.expr, kind: _Kind, imports: Mapping[str, 
 def _assignments(statement: ast.stmt) -> list[tuple[str, ast.expr]] | None:
     """The names that a statement of a class body binds, with their values; `None` for a statement the check skips."""
     match statement:
-        case ast.Expr() | ast.Pass() | ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+        case ast.Expr(value=ast.Constant()) | ast.Pass() | ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
             return []
         case ast.AnnAssign(target=ast.Name(id=name), value=value):
             return [] if value is None else [(name, value)]
@@ -142,6 +142,7 @@ def _read_members(node: ast.ClassDef, kind: _Kind, imports: Mapping[str, str]) -
         if pairs is None:
             members.unread.append(f'has a statement at line {statement.lineno} that the check does not read')
             continue
+        first_member: dict[int, str] = {}  # of each value; `A = B = auto()` makes one value, so B is an alias of A
         for name, value in pairs:
             if name == '_ignore_':
                 names = _ignored_names(value)
@@ -149,7 +150,8 @@ def _read_members(node: ast.ClassDef, kind: _Kind, imports: Mapping[str, str]) -
                     members.unread.append('has an _ignore_ that the check cannot read')
                 ignored = names or set()
             elif _is_member_name(name) and name not in ignored:
-                _read_member(name, value, kind, imports, members)
+                first = first_member.setdefault(id(value), name)
+                _read_member(name, ast.Name(id=first) if first in members.numbers else value, kind, imports, members)
     return members
 
 
@@ -187,7 +189,7 @@ class _Module:
 
 
 def _enum_bases(modules: Mapping[Path, _Module]) -> dict[str, _Kind]:
-    """The enum classes without members, by name. A subclass of one holds the members and takes its kind."""
+    """The memberless enum classes by name, whose kind a subclass takes; bases of one name merge to the strictest."""
     bases: dict[str, _Kind] = {}
     while True:
         found = {}
@@ -195,7 +197,7 @@ def _enum_bases(modules: Mapping[Path, _Module]) -> dict[str, _Kind]:
             for _, node in module.classes:
                 kind = _kind(node, module.imports, bases)
                 if kind is not None and not _read_members(node, kind, module.imports).names:
-                    found[node.name] = kind
+                    found[node.name] = _Kind(*map(max, astuple(kind), astuple(found.get(node.name, kind))))
         if found == bases:
             return bases
         bases = found
@@ -241,7 +243,7 @@ def _module(path: Path, source: str) -> _Module:
         module.enum_calls = [
             node
             for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and node.args and _name(node.func, module.imports) in _ENUM_CLASSES
+            if isinstance(node, ast.Call) and _name(node.func, module.imports) in _ENUM_CLASSES
         ]
     return module
 
@@ -299,8 +301,8 @@ class Violation:
 def _enum_calls(path: Path, module: _Module) -> Iterator[Violation]:
     """Each enum that the module creates by a call to an enum class, which the check does not read."""
     for call in module.enum_calls:
-        first = call.args[0]
-        name = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else '<call>'
+        given = next(iter([*call.args[:1], *(word.value for word in call.keywords if word.arg == 'value')]), None)
+        name = given.value if isinstance(given, ast.Constant) and isinstance(given.value, str) else '<call>'
         yield Violation(
             path,
             call.lineno,

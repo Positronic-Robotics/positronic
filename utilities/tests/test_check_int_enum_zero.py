@@ -40,6 +40,8 @@ FORMS = {
     'imported under another name': 'from enum import IntEnum as Numbered\nclass State(Numbered):\n    IDLE = 0\n',
     'annotated assignment': 'class State(IntEnum):\n    INVALID = 0\n    IDLE: int = 0\n    RUN: int\n',
     'several targets': 'class State(IntEnum):\n    INVALID = 0\n    A = B = 1\n    C, D = 2, 0\n',
+    'several targets of one auto()': 'class State(IntEnum):\n    INVALID = -1\n    A = B = auto()\n    C = auto()\n',
+    'a docstring and an ellipsis': 'class State(IntEnum):\n    """The state."""\n    ...\n    INVALID = 0\n',
     'auto from 1': 'class State(IntEnum):\n    IDLE = auto()\n    RUN = enum.auto()\n',
     'auto after INVALID': 'class State(IntEnum):\n    INVALID = 0\n    IDLE = auto()\n',
     'auto after the largest value': (
@@ -94,6 +96,18 @@ def test_a_subclass_of_an_enum_base_in_a_module_without_an_enum_class_is_checked
         Path('state.py'): 'from base import Base\nclass State(Base):\n    IDLE = 0\n',
     }
     assert violations(sources) == [Violation(Path('state.py'), 2, 'State', 'gives 0 to IDLE')]
+
+
+@pytest.mark.parametrize('order', [1, -1])
+def test_enum_bases_of_one_name_in_two_modules_give_their_subclasses_the_strictest_kind(order):
+    sources = {
+        Path('numbered.py'): (
+            'from enum import IntEnum, auto\nclass Base(IntEnum):\n    pass\nclass State(Base):\n    IDLE = auto()\n'
+        ),
+        Path('named.py'): 'from enum import Enum\nclass Base(Enum):\n    pass\n',
+    }
+    found = violations(dict(list(sources.items())[::order]))
+    assert found == [Violation(Path('numbered.py'), 4, 'State', 'has no member INVALID = 0')]
 
 
 def test_a_module_that_names_no_enum_class_is_not_parsed():
@@ -177,6 +191,10 @@ def test_a_plain_enum_with_an_integer_literal_is_checked():
             'has an _ignore_ that the check cannot read',
         ),
         (
+            "class State(IntEnum):\n    INVALID = 0\n    locals().update({'IDLE': 0})\n",
+            'has a statement at line 5 that the check does not read',
+        ),
+        (
             "State = IntEnum('State', [('IDLE', 0)])\n",
             'is made by a call to an enum class, which the check does not read; write a class statement',
         ),
@@ -184,6 +202,14 @@ def test_a_plain_enum_with_an_integer_literal_is_checked():
 )
 def test_a_form_the_check_cannot_read_fails(source, problem):
     assert [found for _, found in problems(source)] == [problem]
+
+
+@pytest.mark.parametrize(
+    'source', ["State = IntEnum('State', [('IDLE', 0)])\n", "State = IntEnum(value='State', names={'IDLE': 0})\n"]
+)
+def test_an_enum_made_by_a_call_is_named_by_its_first_argument_or_its_value_keyword(source):
+    problem = 'is made by a call to an enum class, which the check does not read; write a class statement'
+    assert problems(source) == [('State', problem)]
 
 
 def test_check_splits_new_violations_from_stale_entries():
