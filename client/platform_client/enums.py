@@ -74,12 +74,17 @@ class ReasonCode(IntEnum):
     policy_oom = 6
     latency_budget_exceeded = 7
     wall_clock_exceeded = 8
+    # The platform refused the submission, and no machine runs it as it is written. Change the submission.
+    not_runnable = 13
 
     # platform / provider faults (refunded)
     internal_error = 9
     quota_exceeded = 10
     provision_wedged = 11
     runner_unresponsive = 12
+    # The platform refused the submission, because none of its machines serves it now. The same submission can
+    # run when one does.
+    not_served = 14
 
     @property
     def is_platform_fault(self) -> bool:
@@ -92,6 +97,7 @@ _PLATFORM_FAULT_REASONS = frozenset({
     ReasonCode.quota_exceeded,
     ReasonCode.provision_wedged,
     ReasonCode.runner_unresponsive,
+    ReasonCode.not_served,
 })
 
 
