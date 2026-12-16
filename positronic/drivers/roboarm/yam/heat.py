@@ -63,12 +63,6 @@ class HeatLimits:
         if not math.isfinite(self.recheck_s) or self.recheck_s < 0:
             raise ValueError(f'{self} needs a finite recheck_s of zero or more')
 
-    def readings(self, temperatures: MotorTemperatures) -> Iterator[MotorReading]:
-        """Each reading of ``temperatures``: the motors in the order of ``MOTORS``, the rotor before the MOS of each."""
-        for motor, mos, rotor in zip(MOTORS, temperatures.mos, temperatures.rotor, strict=True):
-            yield self._reading(motor, Sensor.ROTOR, float(rotor), self.rotor_stop_c)
-            yield self._reading(motor, Sensor.MOS, float(mos), self.mos_stop_c)
-
     def _reading(self, motor: str, sensor: Sensor, celsius: float, stop_c: float) -> MotorReading:
         if celsius >= stop_c:
             heat = Heat.HOT
@@ -77,6 +71,12 @@ class HeatLimits:
         else:
             heat = Heat.COOL
         return MotorReading(motor, sensor, celsius, stop_c, heat)
+
+    def readings(self, temperatures: MotorTemperatures) -> Iterator[MotorReading]:
+        """Each reading of ``temperatures``: the motors in the order of ``MOTORS``, the rotor before the MOS of each."""
+        for motor, mos, rotor in zip(MOTORS, temperatures.mos, temperatures.rotor, strict=True):
+            yield self._reading(motor, Sensor.ROTOR, float(rotor), self.rotor_stop_c)
+            yield self._reading(motor, Sensor.MOS, float(mos), self.mos_stop_c)
 
     def _first_at(self, mos: np.ndarray, rotor: np.ndarray, heat: Heat) -> str | None:
         readings = self.readings(MotorTemperatures(mos=mos, rotor=rotor))
