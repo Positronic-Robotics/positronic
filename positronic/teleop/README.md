@@ -301,6 +301,8 @@ Conversion for training picks its own keys from the recording.
 - `positronic teleop` sends the headset video at up to 30 frames per second, as one WebRTC video track.
   `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate starts at 2 Mbps and follows the
   estimate of the headset browser between 1 and 3 Mbps, so a slow Wi-Fi lowers the quality.
+  `--webxr.video_start_bitrate`, `--webxr.video_min_bitrate` and `--webxr.video_max_bitrate` change these bit rates,
+  in bits per second.
 - Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
   to the page, and the stalls (`Video over WebRTC: ...`). The same line gives the counts since the connect (lost
   packets, keyframes, freezes) and the RTT and the path (`host`, `srflx` or `relay udp`) of the selected candidate

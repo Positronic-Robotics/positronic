@@ -40,6 +40,7 @@ from aiortc import (
     RTCIceServer,
     RTCPeerConnection,
     RTCRtpCodecParameters,
+    RTCRtpSender,
     RTCSessionDescription,
     rtcrtpsender,
 )
@@ -991,15 +992,19 @@ async def _first_signal(page: ClientConnection) -> dict:
 
 @contextlib.asynccontextmanager
 async def _page_peer(
-    base: str, offer_id: int = 1
+    base: str, offer_id: int = 1, codec: str | None = None
 ) -> AsyncIterator[tuple[MediaStreamTrack, RTCDataChannel, RTCDataChannel]]:
     """A page on ``/ws`` of ``base`` whose peer connection receives the headset video: its video track, its timing
     channel and its controller channel, once the service answers its offer ``offer_id``. The connection takes the ICE
-    servers that the service sends first, as the page does."""
+    servers that the service sends first, as the page does. With ``codec``, such as ``video/H264``, the page offers
+    only that video codec."""
     async with ws_connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as page:
         servers = await _first_signal(page)
         connection = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**s) for s in servers['iceServers']]))
-        connection.addTransceiver('video', direction='recvonly')
+        transceiver = connection.addTransceiver('video', direction='recvonly')
+        if codec is not None:
+            capabilities = RTCRtpSender.getCapabilities('video').codecs
+            transceiver.setCodecPreferences([c for c in capabilities if c.mimeType.lower() == codec.lower()])
         timing = connection.createDataChannel(webrtc.TIMING_CHANNEL)
         controllers = connection.createDataChannel(webxr.CONTROLLER_CHANNEL, ordered=False, maxRetransmits=0)
         tracks: asyncio.Queue[MediaStreamTrack] = asyncio.Queue()
@@ -1215,6 +1220,24 @@ def test_the_h264_encoder_holds_the_target_bitrate_at_1000_kbps_or_more(h264_enc
     ]
 
 
+@pytest.mark.asyncio
+async def test_the_h264_video_of_the_page_starts_at_the_configured_bitrate(world, caplog):
+    caplog.set_level(logging.INFO, logger=webrtc.__name__)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY, video_start_bitrate=1_500_000)
+    emitter, receiver = world.local_pipe()
+    served.frame._bind(receiver)
+    with _served_webxr(webxr=served) as base:
+        async with _page_peer(base, codec='video/H264') as (track, _t, _c), _frames_flowing(emitter):
+            await _received_frame(track)
+    assert _starts(caplog)[0] == 'The video encoder starts with a keyframe at 1500 kbps'
+
+
+@pytest.mark.parametrize(('start', 'low', 'high'), [(900_000, 1_000_000, 3_000_000), (2_000_000, 0, 3_000_000)])
+def test_the_service_refuses_video_bitrates_out_of_order(start, low, high):
+    with pytest.raises(ValueError, match='0 < low <= start <= high'):
+        WebXR(port=0, video_start_bitrate=start, video_min_bitrate=low, video_max_bitrate=high)
+
+
 async def _emitted(recorder: RecordingEmitter, count: int) -> None:
     deadline = time.monotonic() + 10
     while len(recorder.emitted) < count:
@@ -1298,7 +1321,7 @@ async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_t
             answer_tried.set()
             raise ConnectionError('the page is gone')
 
-    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [], {})
+    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [], {}, webrtc.VideoBitrate())
     try:
         peer.signal(webrtc.Offer(id=1, sdp=page.localDescription.sdp).model_dump())
         await asyncio.wait_for(answer_tried.wait(), 10)
