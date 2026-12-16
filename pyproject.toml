@@ -19,7 +19,7 @@ dependencies = [
     "aiortc",
     "av",
     "coloredlogs>=15.0.1",
-    "configuronic>=0.7.0",
+    "configuronic==0.7.2",
     "cvxopt",
     "dearpygui; platform_machine != 'aarch64'",
     "fastapi",
