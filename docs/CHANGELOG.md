@@ -10,6 +10,9 @@
 - `RigShape` has `trossen`, a single-arm Trossen WidowX AI, with the stored number 7. A plan that states its tasks can name `rig_shape: trossen`. A plan with `dagger: true` refuses it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.65
 - A `private_eval` plan that states its tasks can state `resumes`: the id of a failed plan of the same org that stated its tasks, on a rig or on a simulator. It states the tasks, the endpoint names and the episode counts of the first run again, and the run takes the episodes that the failed plan did not record ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.64
 
+### Datasets
+- The dataset viewer shows a signal of bytes, such as `policy.log.call.answer`, in its text log. Bytes that hold a msgpack value show as JSON data, with each large array as its type and shape. Other bytes show their size.
+
 ## [0.4.17] - 2026-12-15
 
 A remote headset wearer can correct a model and return control within one private DAgger episode. The organization needs `rig_teleop` approval and a compatible platform. An operator stays at the rig. The plan does not connect the headset or enable orders. See [#1777](https://github.com/Positronic-Robotics/positronic/pull/1777).

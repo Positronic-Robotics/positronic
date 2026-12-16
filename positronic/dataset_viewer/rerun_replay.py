@@ -2,6 +2,7 @@
 
 import functools
 import io
+import json
 import logging
 import tempfile
 import threading
@@ -24,6 +25,7 @@ import rerun_bindings
 from av.video.stream import VideoStream
 from eval_vocabulary.progress import LADDER, STATE_SIGNAL
 from eval_vocabulary.timeline import RECORDING_TIMELINE_ORDER
+from positronic_model_server.serialization import deserialise
 from rerun.blueprint.datatypes import TextLogColumn, TextLogColumnKind
 from rerun.urdf import UrdfTree
 
@@ -238,6 +240,36 @@ def _last_part(name: str) -> str | None:
     return mark if channel else None
 
 
+# A bytes value shows each array of at most this many values in full, and a larger one as its type and shape.
+_MAX_SHOWN_ARRAY_SIZE = 16
+
+
+def _readable(value: Any) -> Any:
+    """``value`` as JSON data, with each large array as its type and shape and each bytes value as its size."""
+    if isinstance(value, np.ndarray):
+        return value.tolist() if value.size <= _MAX_SHOWN_ARRAY_SIZE else f'{value.dtype}{list(value.shape)}'
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, bytes):
+        return f'{len(value)} bytes'
+    if isinstance(value, dict):
+        return {(key if isinstance(key, str) else repr(key)): _readable(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_readable(item) for item in value]
+    return value
+
+
+def _as_text(value: str | bytes) -> str:
+    """One value of a text signal as text. Bytes show the value of their msgpack, the encoding of each wire."""
+    if not isinstance(value, bytes):
+        return str(value)
+    try:
+        decoded = deserialise(value)
+    except ValueError:  # bytes of another encoding: their size is all the viewer can show
+        return f'{len(value)} bytes'
+    return json.dumps(_readable(decoded), default=repr)
+
+
 def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
     pose_set = set(ep.static.get(eval_keys.POSE_SIGNALS, []))
     joint_set = set(ep.static.get(eval_keys.JOINT_SIGNALS, []))
@@ -259,8 +291,8 @@ def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
             continue
 
         first = sig[0][0]
-        if isinstance(first, str):
-            values = list(dict.fromkeys(str(value) for value in sig.values()))
+        if isinstance(first, str | bytes):
+            values = list(dict.fromkeys(_as_text(value) for value in sig.values()))
             on_ladder = _last_part(name) == _STATE_MARK and set(values) <= set(_STAGE_CODES)
             signals.texts[name] = list(_STAGE_CODES) if on_ladder else values
             continue
@@ -1127,7 +1159,7 @@ def _log_text_signals(
         if not len(sig):
             continue
         timestamps = _timestamp_columns(sig, axes)
-        texts = np.asarray([str(value) for value in sig.values()], dtype=object)
+        texts = np.asarray([_as_text(value) for value in sig.values()], dtype=object)
         changes = _changes(texts)
         time_idx = _rerun_indexes({name: values[changes] for name, values in timestamps.items()})
         text_columns = rr.TextLog.columns(text=texts[changes])
