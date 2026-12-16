@@ -5,37 +5,29 @@ uses these names.
 
 ## The names
 
-A one-arm robot uses the bare names. Its channels are `robot_state`, `grip`, `robot_setpoint`, `robot_command` and
-`target_grip`, and its recorded signals are `robot_state.q`, `robot_state.ee_pose`, `robot_command.pose` and so on.
+A robot with one arm uses the bare name of each channel and signal. A robot with more than one arm puts the name of
+the arm after the channel. For example, the joint signal of the left arm is `robot_state.left.q`.
 
-A robot with more than one arm puts the name of the arm after the channel. Its channels are `robot_state.left`,
-`grip.left`, `robot_command.left`, `target_grip.left`, and its recorded signals are `robot_state.left.q`,
-`robot_command.left.pose` and so on.
-
-Two functions apply this rule. Do not write a per-arm name as a literal or as an f-string.
+Do not write a per-arm name as a literal or as an f-string. `positronic/keys.py` is the source of the names:
 
 - `keys.arm_channel(channel, arm)` gives the name of a channel of `arm`.
-- `keys.arm_signal(signal, arm)` gives the name of a recorded signal of `arm` from its one-arm name:
-  `arm_signal(JOINTS, 'left')` is `robot_state.left.q`.
+- `keys.arm_signal(signal, arm)` gives the name of a recorded signal of `arm` from its one-arm name.
+- `keys.ONE_ARM` and `keys.BIMANUAL_ARMS` give the arms of an embodiment, in order. The arm `None` is the arm of a
+  one-arm robot, and both functions return the bare name for it.
 
-The arm `None` is the arm of a one-arm robot, so both functions return the bare name for it.
+Each list with one entry per arm follows the order of these arms, for example the static meta and the state vector
+of a codec.
 
-The arms of an embodiment are a tuple of names. `keys.ONE_ARM` is `(None,)`. `keys.BIMANUAL_ARMS` is
-`('left', 'right')`. Each list with one entry per arm follows the order of this tuple, for example the static meta
-and the state vector of a codec. So the left arm comes first.
-
-An entry of the statics that has a value for each arm, such as `mounts`, uses the joint signal of the arm as its
-key: `keys.arm_signal(keys.JOINTS, side)`.
-
-The handlers that a trial calls before it starts follow the same rule: `arm` and `gripper` for one arm, `arm.left`
-and `gripper.left` for the left arm of two (`keys.arm_channel(eval_keys.ARM, side)`).
+An entry of the statics that has a value for each arm, such as `eval_keys.MOUNTS`, uses the joint signal of the arm
+as its key: `keys.arm_signal(keys.JOINTS, side)`. The handlers that a trial calls before it starts follow the same
+rule: `keys.arm_channel(eval_keys.ARM, side)`.
 
 ## A new embodiment with more than one arm
 
 - A simulator behind the env wire: its `EnvAdapter` states the names of its arms in `arms` and `grip_arms`.
   `remote_embodiment` then makes the channels and the static meta of each arm.
-- A real rig: `cfg.embodiment.yam_bimanual` makes the channels of each arm with the functions above, and its static
-  meta with `eval.robot_static_meta`. A new two-arm rig does the same.
+- A real rig: the embodiment names the channels and the handlers of each arm with the functions above, and makes its
+  static meta with `eval.robot_static_meta`. For example, `cfg.embodiment.yam_bimanual` does this for two YAM arms.
 - A codec or a policy takes the arms as a parameter, for example `FlipGrip(arms=keys.BIMANUAL_ARMS)` or
   `channel_suffix=side`, and names the fields of each arm with `keys.arm_channel` and `keys.arm_signal`.
 
