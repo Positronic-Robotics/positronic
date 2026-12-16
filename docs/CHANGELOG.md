@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Hardware
+- A YAM arm takes the speed, acceleration and jerk limit of each joint as `motion`, a `JointMotionLimits` of `positronic.drivers.roboarm.joint_motion`. The `yam_motion` config holds its defaults: π rad/s, 12 rad/s² and 1000 rad/s³ on each joint. Each move keeps the speed limit of each joint: a stream, a posture turn, the servo, a blocking move and a park. `yam_motion` `accel` and `jerk` take the place of `StreamTuning.max_joint_accel_rad_s2` and `StreamTuning.max_joint_jerk_rad_s3` ([YAM: the joint motion limits, the stream and the obstacles](../positronic/drivers/roboarm/yam/README.md))
+
 ## [0.4.18] - 2026-12-16
 
 The platform can refuse a submission before it runs. Client 0.47.66 reads the reason: `not_runnable` or `not_served`. A client older than 0.47.66 cannot read the status of a submission that ends with either reason. The release also adds the `trossen` rig shape, the resume of a failed plan that states its tasks, the camera meta of YAM and Trossen rigs, and a faster image encode in the teleop client. See [#1790](https://github.com/Positronic-Robotics/positronic/pull/1790).
@@ -18,7 +21,6 @@ The platform can refuse a submission before it runs. Client 0.47.66 reads the re
 - The teleop client resizes the camera images with OpenCV bilinear interpolation, `Resample.LINEAR`, and JPEG-encodes them with OpenCV, `JpegEncoder.OPENCV`, one thread for each camera, on threads that the image codecs share. On a busy Jetson AGX Orin, three cameras of 960x600 take about 7 ms in place of 13 ms. `image_observation` resizes the cameras of one size with one `TransformImages`, on parallel threads. Each other codec keeps its pixels and its JPEG bytes. A `TransformImages` with `Resample.LINEAR` and an `EncodeImages` with `JpegEncoder.OPENCV` publish version 2, so a client that predates them refuses the stack with the versions it supports. `encode_jpeg` takes the function that writes each frame, and `positronic-model-server` goes to 0.3.23
 
 ### Hardware
-- A YAM arm takes the speed, acceleration and jerk limit of each joint as `motion`, a `JointMotionLimits` of `positronic.drivers.roboarm.joint_motion`. The `yam_motion` config holds its defaults: π rad/s, 12 rad/s² and 1000 rad/s³ on each joint. Each move keeps the speed limit of each joint: a stream, a posture turn, the servo, a blocking move and a park. `yam_motion` `accel` and `jerk` take the place of `StreamTuning.max_joint_accel_rad_s2` and `StreamTuning.max_joint_jerk_rad_s3` ([YAM: the joint motion limits, the stream and the obstacles](../positronic/drivers/roboarm/yam/README.md))
 - Each episode of a YAM rig, a bimanual YAM rig and a Trossen rig records the `meta` of each camera in its statics, under `cameras` and the image signal of the camera, as a DROID rig does. The meta of a `LinuxVideo` camera, such as a RealSense D405 or an Arducam, holds its device node, its width, height, frame rate and pixel format, and the V4L2 controls that each open sets
 
 ### Platform client
