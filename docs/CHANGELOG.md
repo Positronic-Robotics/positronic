@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.4.18] - 2026-12-16
+
+The platform can refuse a submission before it runs. Client 0.47.66 reads the reason: `not_runnable` or `not_served`. A client older than 0.47.66 cannot read the status of a submission that ends with either reason. The release also adds the `trossen` rig shape, the resume of a failed plan that states its tasks, the camera meta of YAM and Trossen rigs, and a faster image encode in the teleop client. See [#1790](https://github.com/Positronic-Robotics/positronic/pull/1790).
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.66 |
+| `positronic-evals` | 0.2.29 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.3.23 |
+| `positronic-wire` | 0.12.13 |
+
+### Inference
+- The teleop client resizes the camera images with OpenCV bilinear interpolation, `Resample.LINEAR`, and JPEG-encodes them with OpenCV, `JpegEncoder.OPENCV`, one thread for each camera, on threads that the image codecs share. On a busy Jetson AGX Orin, three cameras of 960x600 take about 7 ms in place of 13 ms. `image_observation` resizes the cameras of one size with one `TransformImages`, on parallel threads. Each other codec keeps its pixels and its JPEG bytes. A `TransformImages` with `Resample.LINEAR` and an `EncodeImages` with `JpegEncoder.OPENCV` publish version 2, so a client that predates them refuses the stack with the versions it supports. `encode_jpeg` takes the function that writes each frame, and `positronic-model-server` goes to 0.3.23
+
 ### Hardware
 - Each episode of a YAM rig, a bimanual YAM rig and a Trossen rig records the `meta` of each camera in its statics, under `cameras` and the image signal of the camera, as a DROID rig does. The meta of a `LinuxVideo` camera, such as a RealSense D405 or an Arducam, holds its device node, its width, height, frame rate and pixel format, and the V4L2 controls that each open sets
 
@@ -41,7 +56,6 @@ This release requires `positronic-platform-client` 0.47.62 and `positronic-evals
 | `positronic-wire` | 0.12.13 |
 
 ### Inference
-- The teleop client resizes the camera images with OpenCV bilinear interpolation, `Resample.LINEAR`, and JPEG-encodes them with OpenCV, `JpegEncoder.OPENCV`, one thread for each camera, on threads that the image codecs share. On a busy Jetson AGX Orin, three cameras of 960x600 take about 7 ms in place of 13 ms. `image_observation` resizes the cameras of one size with one `TransformImages`, on parallel threads. Each other codec keeps its pixels and its JPEG bytes. A `TransformImages` with `Resample.LINEAR` and an `EncodeImages` with `JpegEncoder.OPENCV` publish version 2, so a client that predates them refuses the stack with the versions it supports. `encode_jpeg` takes the function that writes each frame, and `positronic-model-server` goes to 0.3.23
 - `keepalive` and `probe` of the `websocket` and `websocket_tls` wires, and the `roboarena` probe, go through a proxy that the environment names, as `dial` does. The proxy resolves the server's name, so a client that only its proxy connects to a server reaches it on every call. Before, both calls looked the name up locally, and a name that only the proxy resolves read as `FINAL`. A tunnel that the proxy refuses reads as `SILENT`. `positronic-wire` goes to 0.12.13 and needs `websockets>=16.0`, and `positronic-model-server` goes to 0.3.22.
 - The gRPC client reads a server refusal even when the connection ends during the argument send. ([#1762](https://github.com/Positronic-Robotics/positronic/pull/1762))
 - The episode log records timing, reply bytes and a request digest for successful remote calls. A failed call records its start time and the error. The inference schedule records which answers it used and the commands in each chunk. ([#1731](https://github.com/Positronic-Robotics/positronic/pull/1731), [#1732](https://github.com/Positronic-Robotics/positronic/pull/1732))
