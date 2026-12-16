@@ -368,11 +368,12 @@ A run, or a function that it submitted, appends a value to a series of the episo
 numeric array of one dimension and one length per series, or a flat mapping of those, which makes one series for
 each key. The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
 the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role,
-and records its own values. `RemotePolicy` records each call under `call.`: its timing, the answer as the wire
-carried it, and a digest of the request ([call records](../offboard/README.md#call-records)). `InferenceSchedule`
-records each answer that it reads under `plan.`: the call id, whether the plan uses the chunk, the time of its first
-step, the chunk length, and each numeric command value of the chunk. A chunk value is the table of its steps, made
-flat, with the step count of the first chunk of the run. An output name is not `log` and does not start with `log.`.
+and records its own values. `RemotePolicy` and `RoboarenaPolicy` record each call under `call.`: its timing, the
+answer as the wire carried it, and a digest of the request ([call records](../offboard/README.md#call-records)).
+`InferenceSchedule` records each answer that it reads under `plan.`: the call id, whether the plan uses the chunk, the
+time of its first step, the chunk length, and each numeric command value of the chunk. A chunk value is the table of
+its steps, made flat, with the step count of the first chunk of the run. An output name is not `log` and does not
+start with `log.`.
 
 The log is best effort, and it adds no failure path. The runtime queues a bounded number of bytes, and a full queue
 drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded

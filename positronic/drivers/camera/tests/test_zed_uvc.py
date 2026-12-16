@@ -329,10 +329,39 @@ class BufferFlag(enum.IntFlag):
     ERROR = 0x40
 
 
-CONTROL_NAMES = ('brightness', 'contrast', 'saturation', 'hue', 'sharpness', 'gamma', 'white_balance_automatic')
+CONTROL_NAMES = (
+    'brightness',
+    'contrast',
+    'saturation',
+    'hue_automatic',
+    'hue',
+    'sharpness',
+    'gamma',
+    'white_balance_automatic',
+)
+# The value of each control of a ZED at power-on that a test reads. A ZED powers on with automatic hue.
+POWER_ON_CONTROLS = {'hue_automatic': True}
 # The start of the exposure of the first frame, on the monotonic clock, in microseconds
 EXPOSED_AT_US = 5_000_000
 FRAME_US = 33_333
+
+
+class FakeControl:
+    """A V4L2 control of a ZED. As uvcvideo does on Linux 7, it refuses a write to hue while automatic hue is on."""
+
+    def __init__(self, controls: dict, name: str):
+        self._controls, self._name = controls, name
+        self._value = POWER_ON_CONTROLS.get(name)
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, value) -> None:
+        if self._name == 'hue' and self._controls['hue_automatic'].value:
+            raise PermissionError(errno.EACCES, 'Permission denied')
+        self._value = value
 
 
 class FakeDevice:
@@ -348,7 +377,8 @@ class FakeDevice:
         self.buffers: int | None = None
         self.info = types.SimpleNamespace(buffers=['capture'])
         self.format: tuple | None = None
-        self.controls = {name: types.SimpleNamespace(value=None) for name in CONTROL_NAMES}
+        self.controls: dict[str, FakeControl] = {}
+        self.controls.update({name: FakeControl(self.controls, name) for name in CONTROL_NAMES})
 
     def fileno(self) -> int:
         return 3
@@ -494,6 +524,7 @@ def test_each_open_sets_the_image_settings_of_the_sdk_with_the_sharpening_of_the
         'brightness': 4,
         'contrast': 4,
         'saturation': 4,
+        'hue_automatic': 0,
         'hue': 0,
         'sharpness': 0,
         'gamma': 8,
@@ -503,6 +534,14 @@ def test_each_open_sets_the_image_settings_of_the_sdk_with_the_sharpening_of_the
     assert [extension_unit.registers[0x80181500 + offset] for offset in range(15)] == list(preset_8[:15])
     assert [extension_unit.registers[0x80181D00 + offset] for offset in range(15)] == list(preset_8[:15])
     assert extension_unit.registers[0x80181510] == extension_unit.registers[0x80181D10] == 1
+
+
+def test_a_camera_that_powers_on_with_automatic_hue_opens_and_sets_hue_0_with_automatic_hue_off(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    _first_image(camera)
+
+    (device,) = opened
+    assert (device.controls['hue_automatic'].value, device.controls['hue'].value) == (0, 0)
 
 
 def test_a_camera_with_no_gamma_preset_keeps_its_tone_curve_and_its_gamma_control(monkeypatch, extension_unit):

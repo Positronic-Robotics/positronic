@@ -268,12 +268,24 @@ def _environment(add_uv_lock: bool) -> dict:
 
 # Run metadata blanks the value of a command-line flag, or of a quoted literal in a diff line, when the name holds
 # one of these words: `--policy.headers.Modal-Key=...`, `--policy.api_key ...`, `API_TOKEN = "..."`.
+# `redact_secrets` blanks the value of a dict key in the same way.
 _SECRET_WORDS = frozenset({'headers', 'token', 'key', 'password'})
 REDACTED = '<redacted>'
 
 
 def _names_a_secret(name: str) -> bool:
     return not _SECRET_WORDS.isdisjoint(re.split(r'[._-]', name.lower()))
+
+
+def redact_secrets(data: Any) -> Any:
+    """``data`` with `REDACTED` as the value of each key that names a secret, in each dict and list at any depth."""
+    if isinstance(data, dict):
+        return {
+            k: REDACTED if isinstance(k, str) and _names_a_secret(k) else redact_secrets(v) for k, v in data.items()
+        }
+    if isinstance(data, list):
+        return [redact_secrets(v) for v in data]
+    return data
 
 
 def _redact_command(argv: Sequence[str]) -> list[str]:

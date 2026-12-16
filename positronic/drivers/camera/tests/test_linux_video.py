@@ -423,3 +423,16 @@ def test_the_device_closes_when_the_world_stops(monkeypatch):
     assert inspect.getgeneratorstate(loop) == inspect.GEN_CLOSED
     (device,) = fake.devices
     assert device.closed_at is not None
+
+
+def test_the_meta_of_a_camera_holds_its_device_its_stream_and_the_controls_that_each_open_sets():
+    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG')
+
+    assert camera.meta == {
+        'device': PATH,
+        'width': WIDTH,
+        'height': HEIGHT,
+        'fps': FPS,
+        'pixel_format': 'MJPG',
+        'controls': [],
+    }

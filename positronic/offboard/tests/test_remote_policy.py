@@ -1418,7 +1418,7 @@ def test_a_request_digest_keeps_each_field_and_hashes_the_encoding_of_each_bytes
     image = np.arange(24, dtype=np.uint8).reshape(2, 4, 3).transpose(1, 0, 2)
     obs = {'frames': {'jpeg': jpeg, 'image': image}, 'state': np.array([1.0, 2.0]), 'task': 'pick'}
     sent = prepare_obs(obs, compress_images=True)
-    digest = legacy_protocol.deserialise(request_digest(session, obs, sent))
+    digest = legacy_protocol.deserialise(request_digest(session.serialise, obs, sent))
 
     def sha256(value):
         return hashlib.sha256(legacy_protocol.serialise(value)).hexdigest()
@@ -1435,7 +1435,7 @@ def test_a_request_digest_hashes_an_image_that_the_client_stack_encoded_as_one_v
     session = InferenceSession(_connection(_ready('s', version=protocol.ProtocolVersion.V3)))
     encoded = serialization.encode_jpeg(np.zeros((4, 4, 3), dtype=np.uint8))
     obs = {'image': encoded, 'task': 'pick'}
-    digest = serialization.deserialise(request_digest(session, obs, obs))
+    digest = serialization.deserialise(request_digest(session.serialise, obs, obs))
     encoding = serialization.serialise(encoded)
     assert digest == {
         'image': {CallLog.SHAPE: [len(encoding)], CallLog.SHA256: hashlib.sha256(encoding).hexdigest()},
