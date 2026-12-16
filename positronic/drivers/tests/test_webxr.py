@@ -161,6 +161,21 @@ def test_the_headset_page_is_served_from_any_working_directory(tmp_path, monkeyp
         assert httpx.get(base + route, timeout=1.0).status_code == 200
 
 
+@pytest.mark.parametrize(
+    ('frontend', 'route'),
+    [
+        (Frontend.HEADSET, '/'),
+        (Frontend.HEADSET, '/core.js'),
+        (Frontend.HEADSET, '/webrtc-video.js'),
+        (Frontend.HEADSET, '/session-mode.js'),
+        (Frontend.PHONE, '/'),
+    ],
+)
+def test_the_browser_checks_for_a_new_copy_of_the_page_and_its_scripts_on_each_load(frontend, route):
+    with _served_webxr(frontend) as base:
+        assert httpx.get(base + route, timeout=1.0).headers['cache-control'] == 'no-cache'
+
+
 def test_the_headset_server_logs_through_the_process_handlers():
     root = logging.getLogger()
     handlers = list(root.handlers)
