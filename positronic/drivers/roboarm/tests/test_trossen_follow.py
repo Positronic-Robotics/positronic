@@ -43,11 +43,6 @@ DRAWER = [
 ]
 
 
-def _step_cap() -> np.ndarray:
-    limits = FakeArm().get_joint_limits()
-    return np.array([limits[i].velocity_max for i in range(ARM)]) * trossen_driver._COMMANDED_SHARE / trossen_driver._HZ
-
-
 def _line(start: geom.Transform3D, goal: geom.Transform3D) -> list[geom.Transform3D]:
     count = max(2, int(np.linalg.norm(goal.translation - start.translation) / STEP_M) + 1)
     turn = (start.rotation.inv * goal.rotation).as_rotvec
@@ -74,6 +69,11 @@ def _streamed(path: list[geom.Transform3D]) -> tuple[np.ndarray, np.ndarray]:
             next(loop)
     goals = np.asarray([goal[:ARM] for goal in arm.goals[start:]])
     return goals, goals[-1]
+
+
+def _step_cap() -> np.ndarray:
+    limits = FakeArm().get_joint_limits()
+    return np.array([limits[i].velocity_max for i in range(ARM)]) * trossen_driver._COMMANDED_SHARE / trossen_driver._HZ
 
 
 def _assert_smooth_and_near(path: list[geom.Transform3D]) -> None:
