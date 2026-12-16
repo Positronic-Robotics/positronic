@@ -1490,14 +1490,18 @@ def test_a_plan_that_states_its_tasks_takes_no_sample():
         {'rig_shape': 'molmospaces'},
         {'rig_shape': 'robolab'},
         {'rig_shape': 'abc'},
-        {'rig_shape': 'trossen'},
         {'eval': 'fake.smoke', 'tasks': []},
         {'request_type': {'type': 'nebius_competition'}},
     ],
 )
 def test_dagger_requires_an_attended_rig_with_explicit_tasks(other):
-    with pytest.raises(ValidationError, match='DAgger needs a private Franka or YAM plan'):
+    with pytest.raises(ValidationError, match='DAgger needs a private Franka, YAM or Trossen plan'):
         a_plan(**other, dagger=True)
+
+
+@pytest.mark.parametrize('shape', ['franka', 'yam', 'trossen'])
+def test_dagger_takes_a_private_plan_on_each_attended_rig(shape: str):
+    assert a_plan(rig_shape=shape, dagger=True).dagger is True
 
 
 @pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])

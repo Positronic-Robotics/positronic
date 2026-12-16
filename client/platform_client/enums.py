@@ -232,7 +232,7 @@ class CameraVantage(IntEnum):
 class RigShape(IntEnum):
     """The embodiment a rig plan runs on.
 
-    It is a single-arm Franka, a bimanual YAM, a single-arm Trossen WidowX AI, or one of three simulators.
+    It is a single-arm Franka, a bimanual YAM, a bimanual Trossen WidowX AI, or one of three simulators.
     """
 
     INVALID = 0
