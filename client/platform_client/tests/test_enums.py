@@ -192,3 +192,7 @@ def test_rig_shapes_keep_their_stored_numbers_and_leave_the_retired_number_unrea
     with pytest.raises(ValueError, match='3 is not a valid RigShape'):
         RigShape(3)
     assert set(members_by_slug(RigShape)) == {'franka', 'yam', 'molmospaces', 'robolab', 'abc', 'trossen'}
+
+
+def test_a_real_robot_is_every_rig_shape_but_a_simulator_and_the_unread_shape():
+    assert {shape for shape in RigShape if shape.is_real_robot} == {RigShape.franka, RigShape.yam, RigShape.trossen}

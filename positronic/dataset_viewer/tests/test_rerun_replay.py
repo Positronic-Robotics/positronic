@@ -52,6 +52,7 @@ from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.eval import keys as eval_keys
+from positronic.policy import keys as policy_keys
 
 
 def _episode(ep_dir, widths: dict[str, int], static: dict[str, Any] | None = None) -> DiskEpisode:
@@ -1350,3 +1351,111 @@ def test_the_replay_opens_on_the_preferred_clock_where_it_has_samples():
     })
 
     assert rerun_replay._opening_timeline(episode, None) == RECEIVED_WORLD
+
+
+_PLAN = f'{policy_keys.LOG_PREFIX}{policy_keys.PlanLog.NAME}'
+_PLAN_START = f'{_PLAN}.{policy_keys.PlanLog.START_NS}'
+_JOINTS_CHUNK = f'{_PLAN}.{policy_keys.PlanLog.CHUNK}.{keys.TARGET_JOINTS}'
+_ACTION_FPS = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_FPS}'
+_ACTION_HORIZON = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_HORIZON_SEC}'
+_SECOND = 1_000_000_000
+
+
+def _planned_dataset(root: Path, static: dict[str, Any]) -> LocalDataset:
+    """Joint commands from 1 s, and two chunks of 3 steps of 2 joints: the first one played from 1.1 s and the
+    second one from 1.4 s. A chunk that a replan made old, at 1.2 s, has no start."""
+
+    def at(ns: int) -> Time:
+        return Time(**{HARNESS_WORLD: ns, EMITTED_WORLD: ns, HARNESS_WALL: ns + 7})
+
+    with LocalDatasetWriter(root) as ds, ds.new_episode() as writer:
+        for i in range(8):
+            writer.append(keys.TARGET_JOINTS, np.array([i, -i], dtype=float), at(_SECOND + i * _SECOND // 10))
+        first = np.array([[1, 2], [3, 4], [np.nan, np.nan]])  # a chunk of 2 steps, padded to the first one's 3
+        old = np.full((3, 2), 9.0)
+        second = np.array([[5, 6], [7, 8], [9, 10]], dtype=float)
+        writer.append(_PLAN_START, int(1.1 * _SECOND), at(_SECOND))
+        writer.append(_JOINTS_CHUNK, first.ravel(), at(_SECOND))
+        writer.append(_JOINTS_CHUNK, old.ravel(), at(int(1.2 * _SECOND)))
+        writer.append(_PLAN_START, int(1.4 * _SECOND), at(int(1.3 * _SECOND)))
+        writer.append(_JOINTS_CHUNK, second.ravel(), at(int(1.3 * _SECOND)))
+        for name, value in static.items():
+            writer.set_static(name, value)
+    return LocalDataset(root)
+
+
+def _capture_scalars(monkeypatch) -> dict[str, dict[str, list[Any]]]:
+    """The coordinates and the values that the replay sends to each entity, by timeline and under `values`."""
+    sent: dict[str, dict[str, list[Any]]] = {}
+    send = rerun_replay.rr.send_columns
+
+    def send_columns(path, indexes, columns, recording=None):
+        coordinates = {index.timeline_name(): index.as_arrow_array().cast(pa.int64()).to_pylist() for index in indexes}
+        values = [value for column in columns for value in pa.array(column.as_arrow_array()).flatten().to_pylist()]
+        sent[path] = coordinates | {'values': values}
+        send(path, indexes=indexes, columns=columns, recording=recording)
+
+    monkeypatch.setattr(rerun_replay.rr, 'send_columns', send_columns)
+    return sent
+
+
+def test_each_played_chunk_is_drawn_over_its_command_at_the_time_of_each_step(tmp_path, monkeypatch):
+    sent = _capture_scalars(monkeypatch)
+
+    b''.join(stream_episode_rrd(_planned_dataset(tmp_path / 'ds', {_ACTION_FPS: 10.0}), 0))
+
+    # Each world clock counts from the first command at 1 s; a step is due each 0.1 s from the start of its chunk.
+    due = [int(t * _SECOND) for t in (0.1, 0.2, 0.4, 0.5, 0.6)]
+    on_world_clocks = {HARNESS_WORLD: due, EMITTED_WORLD: due}
+    assert sent[f'/signals/{keys.TARGET_JOINTS}/chunk/0'] == on_world_clocks | {'values': [1, 3, 5, 7, 9]}
+    assert sent[f'/signals/{keys.TARGET_JOINTS}/chunk/1'] == on_world_clocks | {'values': [2, 4, 6, 8, 10]}
+
+
+def test_a_chunk_drawn_over_its_command_is_not_named_as_a_signal_left_out_of_the_plots(tmp_path):
+    ep = _planned_dataset(tmp_path / 'ds', {_ACTION_FPS: 10.0})[0]
+
+    signals = _collect_signal_groups(ep)
+
+    assert _JOINTS_CHUNK not in signals.plotted_lines
+    assert _JOINTS_CHUNK not in signals.unplotted
+
+
+def test_a_chunk_longer_than_the_horizon_of_the_policy_shows_only_the_steps_before_the_horizon(tmp_path, monkeypatch):
+    sent = _capture_scalars(monkeypatch)
+    at = Time(**{HARNESS_WORLD: _SECOND, EMITTED_WORLD: _SECOND, HARNESS_WALL: _SECOND})
+    chunk = np.stack([np.arange(100.0), -np.arange(100.0)], axis=1)
+    with LocalDatasetWriter(tmp_path / 'ds') as ds, ds.new_episode() as writer:
+        writer.append(keys.TARGET_JOINTS, np.zeros(2), at)
+        writer.append(_PLAN_START, _SECOND, at)
+        writer.append(_JOINTS_CHUNK, chunk.ravel(), at)
+        writer.set_static(_ACTION_FPS, 15.0)
+        writer.set_static(_ACTION_HORIZON, 1.0)
+
+    b''.join(stream_episode_rrd(LocalDataset(tmp_path / 'ds'), 0))
+
+    # At 15 fps, the first 15 of the 100 steps are due before the horizon of 1 s.
+    due = [round(i * _SECOND / 15) for i in range(15)]
+    on_world_clocks = {HARNESS_WORLD: due, EMITTED_WORLD: due}
+    assert sent[f'/signals/{keys.TARGET_JOINTS}/chunk/0'] == on_world_clocks | {'values': list(range(15))}
+
+
+def test_a_chunk_is_not_drawn_where_the_episode_states_no_action_rate(tmp_path, monkeypatch):
+    sent = _capture_scalars(monkeypatch)
+
+    b''.join(stream_episode_rrd(_planned_dataset(tmp_path / 'ds', {}), 0))
+
+    assert not [path for path in sent if '/chunk' in path]
+
+
+def test_a_chunk_of_a_command_that_the_episode_does_not_plot_is_plotted_as_a_signal_of_its_own(tmp_path):
+    grip_chunk = f'{_PLAN}.{policy_keys.PlanLog.CHUNK}.{keys.TARGET_GRIP}'
+    at = Time(**{HARNESS_WORLD: _SECOND, EMITTED_WORLD: _SECOND, HARNESS_WALL: _SECOND})
+    with LocalDatasetWriter(tmp_path / 'ds') as ds, ds.new_episode() as writer:
+        writer.append(_PLAN_START, _SECOND, at)
+        writer.append(grip_chunk, np.array([0.0, 0.5, 1.0]), at)
+        writer.set_static(_ACTION_FPS, 10.0)
+
+    signals = _collect_signal_groups(LocalDataset(tmp_path / 'ds')[0])
+
+    assert signals.plotted[grip_chunk] == 3
+    assert not signals.chunks
