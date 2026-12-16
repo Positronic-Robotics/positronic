@@ -73,13 +73,13 @@ class Call(StrEnum):
     REBOOT = 'reboot'
 
 
-class _StatusFromCpp:
-    """A goal status as pybind11 hands one back: equal to the canonical member, and not identical to it.
+class _MemberFromCpp:
+    """An enum member as pybind11 hands one back: equal to the canonical member, and not identical to it.
 
     The type in play is the stub on a default sync, and the real pybind11 enum with the franka extra.
     """
 
-    def __init__(self, member: 'franka.pf.GoalStatus'):
+    def __init__(self, member: 'franka.pf.GoalStatus | franka.pf.RobotMode'):
         self._member = member
 
     def __eq__(self, other: object) -> bool:
@@ -100,8 +100,8 @@ class _Goal:
     reason: str | None
 
     @property
-    def status(self) -> _StatusFromCpp:
-        return _StatusFromCpp(self._status)
+    def status(self) -> _MemberFromCpp:
+        return _MemberFromCpp(self._status)
 
 
 # A goal the arm would not take, and one it did.
@@ -122,6 +122,7 @@ class _ArmState:
     bindings: dict[str, int] = field(default_factory=dict)
     deepest: dict[str, float] = field(default_factory=dict)
     committed_target: np.ndarray | None = None
+    robot_mode: _MemberFromCpp = field(default_factory=lambda: _MemberFromCpp(franka.pf.RobotMode.Idle))
 
 
 class _SideKind(Enum):
@@ -178,16 +179,17 @@ class FakeArm:
     set, is what every call but ``stop`` raises, ``ik_raises`` what only the solver raises,
     ``recover_raises`` what only ``recover_from_errors`` raises, and ``stop_raises`` what only ``stop``
     raises; ``error`` is the vendor fault flag every state carries beside ``error_message``, and
-    ``recover_clears`` whether a recovery puts it back to 0. ``during_recovery``, once set, runs inside each
-    ``recover_from_errors``, as the time that a recovery blocks the caller. ``recover_waits_for``, once set, is an
-    event that ``recover_from_errors`` waits on for up to ``RECOVERY_WAIT_LIMIT_S``, as a control box that does not
-    answer.
+    ``recover_clears`` whether a recovery puts it back to 0. ``robot_mode`` is the mode every state carries; a
+    recovery takes the arm out of ``Reflex``. ``during_recovery``, once set, runs inside each ``recover_from_errors``,
+    as the time that a recovery blocks the caller. ``recover_waits_for``, once set, is an event that
+    ``recover_from_errors`` waits on for up to ``RECOVERY_WAIT_LIMIT_S``, as a control box that does not answer.
     """
 
     def __init__(self, q, *, polls_to_reach: int = 2, goal_status: 'franka.pf.GoalStatus | None' = None):
         self.q = np.asarray(q, dtype=np.float64)
         self.error = 0
         self.error_message = ''
+        self.robot_mode = franka.pf.RobotMode.Idle
         self.calls: list[Call] = []
         self.targets: list[np.ndarray] = []
         self.modes: list[Any] = []
@@ -238,6 +240,7 @@ class FakeArm:
             dict(self.bindings),
             dict(self.deepest),
             self.committed_target,
+            _MemberFromCpp(self.robot_mode),
         )
 
     def goal(self) -> _Goal:
@@ -263,6 +266,8 @@ class FakeArm:
             self.recover_waits_for.wait(RECOVERY_WAIT_LIMIT_S)
         if self.recover_raises is not None:
             raise self.recover_raises
+        if self.robot_mode == franka.pf.RobotMode.Reflex:
+            self.robot_mode = franka.pf.RobotMode.Idle
         if self.recover_clears:
             self.error, self.error_message = 0, ''
         return self.error == 0
@@ -312,6 +317,8 @@ class FakeArm:
 
 # The safe inputs as the lab control box reports them while the arm moves under a policy.
 MOVING = {'guidingEnableButton': 'Inactive', 'x31': 'Active', 'x32': 'Inactive', 'x33': 'Inactive', 'x4': 'Inactive'}
+# The safe inputs as the lab control box reports them in SafetyError, with nobody at the arm.
+IN_SAFETY_ERROR = dict.fromkeys(MOVING, 'Active')
 
 
 class FakeDesk:
@@ -421,6 +428,9 @@ class FakeDesk:
             franka.SAFE_INPUT_STATE: dict(self.safe_inputs),
             franka.BRAKE_STATE: brakes,
             franka.TIME_TO_TD2: self.time_to_td2,
+            franka.SAFETY_CONTROLLER_STATUS: franka.SAFETY_ERROR if self.safety_error else 'Work',
+            # The reason that `prepare` names in its SafetyControllerError.
+            franka.SAFETY_CONTROLLER_STATUS_REASON: {'scripted': self.safety_error},
             franka.RECOVERABLE_ERRORS: {
                 franka.FSOE_CONNECTION_ERROR: self.fsoe_error,
                 franka.ControlBoxFault.GENERIC_JOINT_ERROR: self.generic_joint_error,
@@ -1228,6 +1238,74 @@ def test_a_console_recover_call_that_clears_makes_an_arm_that_stopped_short_read
 
     assert answer.result() is RecoveryOutcome.CLEARED
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def test_an_arm_in_reflex_with_no_error_flag_reads_error_and_the_driver_recovers_it(caplog):
+    """A reflex with an empty reflex list leaves the arm in Reflex with error 0, and the arm refuses every streamed
+    target. The driver reads ERROR and recovers on its own, as for a reflex that sets the error flag."""
+    caplog.set_level(logging.WARNING, logger=franka.__name__)
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(2):  # through the opening move
+        next(loop)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    feed.push(command.JointPosition(positions=PARK))
+    next(loop)
+
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
+
+    feed.push(command.JointPosition(positions=JOGGED))
+    next(loop)
+
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    np.testing.assert_allclose(arm.targets[-1], JOGGED)
+    assert caplog.messages.count(f'Robot error: {franka.EMPTY_REFLEX}') == 1
+
+
+def test_a_ready_call_recovers_an_arm_in_reflex_with_no_error_flag(desk, world):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    ready = _readier(world, driver)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+
+    answer = ready(None)
+    next(loop)
+
+    assert answer.result() is None
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
+
+
+def test_a_sync_move_recovers_an_arm_that_enters_reflex_with_no_error_flag(world):
+    arm = FakeArm(PARK, polls_to_reach=3)
+    driver = _driver(arm, manage_desk=False)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(2):  # through the opening move
+        next(loop)
+    answer = _mover(world, driver)(command.JointPosition(JOGGED))
+    next(loop)  # the move goes out
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    next(loop)
+
+    assert not answer.done()
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
 
 
 def test_a_console_recover_call_that_does_not_clear_leaves_the_arm_reading_error(world, monkeypatch):
@@ -3845,8 +3923,12 @@ def test_a_recovery_no_console_asked_for_runs_no_desk_step_while_desk_holds_an_e
     assert desk.calls[mark:] == []
 
 
-def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_reboots_once(desk, world, monkeypatch):
+@pytest.mark.parametrize('safe_inputs', [MOVING, IN_SAFETY_ERROR], ids=['clear', 'every one Active'])
+def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_reboots_once(
+    desk, world, monkeypatch, safe_inputs
+):
     desk.safety_error = True
+    desk.safe_inputs.update(safe_inputs)
     desk.reboot_clears = False
     monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
     run = _start_run(world, _driver(FakeArm(PARK)))
@@ -3865,11 +3947,13 @@ def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_r
 def test_a_recover_call_that_a_held_safe_input_stops_names_that_input_as_the_reason(desk, world, monkeypatch):
     """The start failure clears meanwhile, so only the safe input stops the reconnect. The boundary is the reboot
     path below, which names the input the same way."""
+    monkeypatch.setattr(franka._SafeInputs, '_POLL_S', 0.01)
     desk.safety_error = True
     desk.safe_inputs['x4'] = 'Active'  # a person holds the enabling device
     monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
     run = _start_run(world, _driver(FakeArm(PARK)))
     desk.safety_error = False
+    _until_the_watch_reads_again(desk)
     mark = len(desk.calls)
 
     answer = run.recover(None)
@@ -3895,6 +3979,40 @@ def test_the_safe_inputs_are_read_again_after_a_reboot_before_the_brakes_open(de
     assert run.step_names[-1] is RecoveryStep.IDLE
     reason = str(run.streamed[-1])
     assert reason.startswith(franka.NO_CONNECTION) and "safe inputs ['x4'] are triggered" in reason, reason
+
+
+def test_a_recover_call_reboots_a_box_in_safety_error_though_desk_reports_the_enabling_device_pressed(
+    desk, world, monkeypatch
+):
+    desk.safety_error = True
+    desk.safe_inputs.update(IN_SAFETY_ERROR)
+    desk.on_reboot = lambda: desk.safe_inputs.update(MOVING)
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    _reconnect_to(monkeypatch, FakeArm(PARK))
+    mark = len(desk.calls)
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert desk.calls[mark:] == [Call.REBOOT, Call.PREPARE]
+    assert run.step_names == [RecoveryStep.IDLE, RecoveryStep.REBOOTING, RecoveryStep.CONNECTING, RecoveryStep.IDLE]
+
+
+def test_a_recover_call_reboots_no_box_in_safety_error_while_the_emergency_stop_reads_pressed(desk, world, monkeypatch):
+    desk.safety_error = True
+    desk.safe_inputs.update(IN_SAFETY_ERROR)
+    desk.safe_inputs[franka.EMERGENCY_STOP_INPUT] = STOPPED
+    monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    mark = len(desk.calls)
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.NOT_CLEARED
+    assert desk.calls[mark:] == []
+    assert str(run.streamed[-1]) == franka.EMERGENCY_STOP_PRESSED
 
 
 @pytest.mark.parametrize('failure', [StartFailure.ANOTHER_LOGIN, StartFailure.JOINT_RECOVERY, StartFailure.BRAKES])
