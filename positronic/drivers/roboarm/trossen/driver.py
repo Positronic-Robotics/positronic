@@ -747,7 +747,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._receipt.applied()
                 self._receipt = None
             self._arm_unsent, self._grip_unsent = False, False
-            self._sent = Setpoint(self._target.copy(), self._grip_target)
+            self._sent = Setpoint(self._target.copy(), self._grip_target, from_servo=False)
             self._command_dead = False
         self._note_link(self.clock.now())
 

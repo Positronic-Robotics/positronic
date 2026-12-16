@@ -738,6 +738,7 @@ def test_the_setpoint_that_goes_out_is_the_joints_and_the_grip_last_written_to_t
     np.testing.assert_allclose(sent.q, _held(arm), atol=1e-9)
     np.testing.assert_allclose(sent.q, JOGGED, atol=1e-6)
     assert sent.grip == pytest.approx(1.0)
+    assert not sent.from_servo
 
 
 def _answered(loop, answer, ticks: int = 400) -> None:
