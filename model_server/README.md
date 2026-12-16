@@ -199,6 +199,7 @@ Plain values, nested mappings/sequences, NumPy arrays and NumPy scalars use the 
 representation. Ordinary arrays are lossless, including arrays whose dimensions resemble images.
 JPEG compression is explicit: call `encode_jpeg` on the values to compress. It accepts RGB arrays
 shaped `(..., H, W, 3)`, casts pixels to uint8 and preserves every leading dimension. It is lossy.
+`encode_frame` is the function that writes the JPEG bytes of each frame; the default is `pillow_jpeg`.
 The receiver recognizes each encoded value without a field schema. The same functions encode
 observations or model results, including returned images.
 

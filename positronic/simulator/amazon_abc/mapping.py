@@ -7,7 +7,8 @@ import enum
 import math
 from collections.abc import Sequence
 
-# The arms ABC drives, in the order its 14-value action concatenates them.
+# The arms ABC drives, in the order its 14-value action concatenates them. They name the per-arm channels of the wire,
+# so they are ``positronic.keys.BIMANUAL_ARMS``; a test keeps them the same.
 ARMS = ('left', 'right')
 ARM_JOINTS = 6
 # The site each arm is measured and driven at: the YAM's ``grasp_site``, ``YAM_GRASP_SITE_FRAME`` from ``GRIPPER_SITE``.

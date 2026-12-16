@@ -657,10 +657,12 @@ fault is not.
 | `latency_budget_exceeded` | caller | inference time per step |
 | `wall_clock_exceeded` | caller | the run passed its ceiling |
 | `invalid_flags` | caller | the plan the platform recorded |
+| `not_runnable` | caller | `reason`: what in the submission no machine runs, and what to change |
 | `quota_exceeded` | platform | the platform's own capacity; resubmit, then report it |
 | `provision_wedged` | platform | resubmit with a new transaction key |
 | `runner_unresponsive` | platform | resubmit |
 | `internal_error` | platform | resubmit, then report it |
+| `not_served` | platform | `reason`: what no machine serves now; resubmit later |
 
 A `policy_setup_crash` whose `policy_log` ends in a readiness timeout of the model process is a
 model that loaded too slowly. Check the offline variables above first.

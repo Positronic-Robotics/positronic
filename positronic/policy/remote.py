@@ -120,14 +120,16 @@ def _digest(value: Any, sent: Any, encode: cabc.Callable[[Any], bytes]) -> Any:
     return {policy_keys.CallLog.SHAPE: shape, policy_keys.CallLog.SHA256: hashlib.sha256(encoding).hexdigest()}
 
 
-def request_digest(session: InferenceSession, obs: cabc.Mapping[str, Any], sent: cabc.Mapping[str, Any]) -> bytes:
-    """``sent``, the observation ``obs`` as the wire carried it, in the encoding of ``session``.
+def request_digest(
+    encode: cabc.Callable[[Any], bytes], obs: cabc.Mapping[str, Any], sent: cabc.Mapping[str, Any]
+) -> bytes:
+    """``sent``, the observation ``obs`` as the wire carried it, in the wire's encoding ``encode``.
 
     Each bytes value, each array of three or more dimensions and each enveloped value of ``obs``, such as an image, is
     in place of its shape and the SHA-256 of its encoding in ``sent``. The shape of bytes is their length, and the shape
     of an enveloped value is the length of its encoding.
     """
-    return session.serialise(_digest(obs, sent, session.serialise))
+    return encode(_digest(obs, sent, encode))
 
 
 def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersion) -> Processor:
@@ -236,7 +238,7 @@ class _RecordedInference:
             policy_keys.CallLog.ANSWERED_NS: self._runtime.time_ns,
             policy_keys.CallLog.ELAPSED_MS: wire_timing[SEND_MS] + wire_timing[RECV_MS],
             policy_keys.CallLog.ANSWER: trip.reply.received,
-            policy_keys.CallLog.REQUEST: request_digest(self._session, obs, trip.sent),
+            policy_keys.CallLog.REQUEST: request_digest(self._session.serialise, obs, trip.sent),
         }
         if (served_ms := server_compute_ms(self._session.served_timing)) is not None:
             record[policy_keys.CallLog.SERVED_MS] = served_ms

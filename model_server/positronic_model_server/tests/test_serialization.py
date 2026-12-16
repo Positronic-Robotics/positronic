@@ -103,6 +103,24 @@ def test_legacy_array_marker_decodes():
     np.testing.assert_array_equal(serialization.deserialise(wire), np.array([1, 2], dtype='<i2'))
 
 
+# rules-allow: hardcoded-keys — the frames of the marker are the bytes that the frame encoder writes.
+def test_a_frame_encoder_writes_each_frame_of_the_marker():
+    image = np.arange(2 * 8 * 12 * 3).reshape(2, 8, 12, 3).astype(np.float32)[:, :, ::-1]
+    calls = []
+
+    def encode_frame(frame: np.ndarray, quality: int) -> bytes:
+        calls.append((frame, quality))
+        return serialization.pillow_jpeg(frame, quality)
+
+    encoded = serialization.encode_jpeg(image, 60, encode_frame)
+    assert [quality for _, quality in calls] == [60, 60]
+    for frame, _ in calls:
+        assert frame.dtype == np.uint8 and frame.flags.c_contiguous
+    wire = msgpack.unpackb(serialization.serialise(encoded))
+    assert wire[b'frames'] == [serialization.pillow_jpeg(frame, 60) for frame, _ in calls]
+    assert wire[b'frames'] == msgpack.unpackb(serialization.serialise(serialization.encode_jpeg(image, 60)))[b'frames']
+
+
 @pytest.mark.parametrize('shape', [(8, 12), (8, 12, 4), (0, 12, 3)])
 def test_invalid_image_shape_is_rejected(shape):
     with pytest.raises(ValueError, match='JPEG images'):
