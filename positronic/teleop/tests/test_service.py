@@ -2839,7 +2839,7 @@ def _video_streams_at_each_close() -> list[str | None]:
       createOffer() { return new Promise(() => {}); }
       close() { heldAtClose.push(video.srcObject?.id ?? null); }
     };
-    const rtc = new WebRTCVideo({ isReady: true, iceServers: [], send() {} }, video);
+    const rtc = new WebRTCVideo({ isReady: true, iceServers: [], send() {} }, video, { open() {} });
     connections[0].ontrack({ track: { id: connections[0].id } });
     rtc.connect();
     rtc.close();
@@ -2855,11 +2855,12 @@ def _ice_servers_of_each_video_connection(video_first: bool) -> list:
     script = (
         _CORE_JS_STAND_INS
         + """
-    const { SocketSignaling } = await import(coreUrl);
+    const { ControllerChannel, SocketSignaling } = await import(coreUrl);
     const { WebRTCVideo } = await import(new URL('webrtc-video.js', coreUrl));
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
     const videoFirst = JSON.parse(input);
+    const controllerChannel = new ControllerChannel();
     const made = [];
     globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send() {} };
     globalThis.RTCRtpReceiver = {};
@@ -2876,10 +2877,10 @@ def _ice_servers_of_each_video_connection(video_first: bool) -> list:
     const socket = new WebSocket();
     signaling.attach(socket);
     const deliver = message => socket.onmessage({ data: JSON.stringify({ webrtc: message }) });
-    let rtc = videoFirst ? new WebRTCVideo(signaling, video) : null;
+    let rtc = videoFirst ? new WebRTCVideo(signaling, video, controllerChannel) : null;
     made.push('before the servers');
     deliver({ type: 'ice_servers', iceServers: [{ urls: ['turn:turn.example.org:3478'], username: 'u' }] });
-    rtc ??= new WebRTCVideo(signaling, video);
+    rtc ??= new WebRTCVideo(signaling, video, controllerChannel);
     deliver({ type: 'answer', id: 1, sdp: '' });
     rtc.close();
     console.log(JSON.stringify(made));
@@ -2893,6 +2894,89 @@ def _ice_servers_of_each_video_connection(video_first: bool) -> list:
 def test_the_headset_page_makes_its_video_connection_only_with_the_ice_servers_that_the_service_sent(video_first):
     servers = [{'urls': ['turn:turn.example.org:3478'], 'username': 'u'}]
     assert _ice_servers_of_each_video_connection(video_first) == ['before the servers', servers]
+
+
+class _ChannelStep(StrEnum):
+    """A step of the controller channel of the newest video connection of the headset page"""
+
+    FRAME = 'frame'  # the page draws a frame, in which it sends a controller message
+    OPEN = 'open'  # the channel opens
+    BUSY = 'busy'  # a message that the page sent waits in the channel to go out
+    FREE = 'free'  # the channel holds no message
+    CONNECT = 'connect'  # the page makes a new video connection, as it does when the video is lost
+
+
+def _controller_channels(steps: list[_ChannelStep]) -> dict:
+    """For each ``FRAME`` of ``steps``, the number of the video connection on whose controller channel the headset page
+    sent a controller message, or ``None``. Also the messages of the page on ``/ws``, the options of the controller
+    channels, and what ``onMessage`` gets for a buzz of the service on the channel of the newest connection.
+
+    ``startXRApp`` in ``core.js`` runs with a fake socket and a fake XR session, and ``WebRTCVideo`` with fake peer
+    connections."""
+    script = (
+        _XR_SESSION_STAND_INS
+        + """
+    const { ControllerChannel, controllerSample, startXRApp } = await import(coreUrl);
+    const { WebRTCVideo } = await import(new URL('webrtc-video.js', coreUrl));
+    const channels = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel(label, options) {
+        const channel = { options, readyState: 'connecting', bufferedAmount: 0, sent: 0, send() { this.sent++; } };
+        if (label === 'controllers') channels.push(channel);
+        return channel;
+      }
+      createOffer() { return new Promise(() => {}); }
+      close() {}
+    };
+    const controllerChannel = new ControllerChannel();
+    const got = [];
+    const right = controllerSample([0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]);
+    startXRApp({
+      controllerChannel, onMessage: (_, message) => got.push(message), onFrame: () => ({ left: null, right }),
+    });
+    await globalThis.xrButton.onRequestSession();
+    await new Promise(resolve => setTimeout(resolve));
+    const video = { srcObject: null, requestVideoFrameCallback() {} };
+    const rtc = new WebRTCVideo({ isReady: true, iceServers: [], send() {} }, video, controllerChannel);
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const view = { transform: { matrix: [] }, projectionMatrix: [] };
+    const sentOn = [];
+    for (const step of JSON.parse(input)) {
+      const newest = channels.at(-1);
+      if (step === 'open') newest.readyState = 'open';
+      if (step === 'busy') newest.bufferedAmount = 100;
+      if (step === 'free') newest.bufferedAmount = 0;
+      if (step === 'connect') rtc.connect();
+      if (step !== 'frame') continue;
+      const before = channels.map(channel => channel.sent);
+      nextFrame(0, { session, getViewerPose: () => ({ views: [view] }) });
+      const index = channels.findIndex((channel, i) => channel.sent > before[i]);
+      sentOn.push(index === -1 ? null : index + 1);
+    }
+    channels.at(-1).onmessage({ data: JSON.stringify({ buzz: ['right'] }) });
+    rtc.close();
+    console.log(JSON.stringify({ sentOn, socket: sent, options: channels.map(channel => channel.options), got }));
+    """
+    )
+    return _run_page_module('core.js', script, steps)
+
+
+@needs_node
+def test_the_headset_page_sends_each_controller_message_only_on_the_open_controller_channel_of_its_newest_video():
+    step = _ChannelStep
+    steps = [step.FRAME, step.OPEN, step.FRAME, step.BUSY, step.FRAME, step.FREE, step.FRAME]
+    steps += [step.CONNECT, step.FRAME, step.OPEN, step.FRAME]
+    unordered = {'ordered': False, 'maxRetransmits': 0}
+    assert _controller_channels(steps) == {
+        'sentOn': [None, 1, None, 1, None, 2],
+        'socket': [],
+        'options': [unordered, unordered],
+        'got': [{webxr.BUZZ_FIELD: [webxr.RIGHT]}],
+    }
 
 
 @needs_node

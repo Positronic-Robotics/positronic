@@ -3,6 +3,7 @@ import collections
 import contextlib
 import functools
 import grp
+import io
 import itertools
 import json
 import logging
@@ -295,9 +296,10 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
 
 
-def _sample(x: float) -> str:
-    """A page message of a right controller at ``x`` along x of the headset."""
-    return json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D([x, 0, 0])}, {webxr.RIGHT: RELEASED}))
+def _sample(x: float, sent_ms: float | None = None) -> str:
+    """A page message of a right controller at ``x`` along x of the headset, sent at ``sent_ms``, or now."""
+    pose = {webxr.RIGHT: Transform3D([x, 0, 0])}
+    return json.dumps(webxr.controller_message(pose, {webxr.RIGHT: RELEASED}, sent_ms))
 
 
 def _assert_closed_as_not_paired(url: str) -> None:
@@ -841,6 +843,23 @@ def test_the_banner_prints_the_page_url_with_the_pairing_key_in_its_fragment(cap
     assert f':{served.port}/#{webxr.PAIRING_FIELD}={_KEY} <<<' in capsys.readouterr().out
 
 
+def test_the_banner_goes_out_at_once_when_the_output_is_a_pipe(monkeypatch):
+    read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)
+    # As Python opens the output when it is a pipe: with a buffer that goes out only when it is full
+    pipe = open(write_end, 'w', buffering=io.DEFAULT_BUFFER_SIZE)
+    monkeypatch.setattr(sys, 'stdout', pipe)
+    out = ''
+    try:
+        with _served_webxr(), contextlib.suppress(BlockingIOError):
+            out = os.read(read_end, io.DEFAULT_BUFFER_SIZE).decode()
+    finally:
+        monkeypatch.undo()
+        pipe.close()
+        os.close(read_end)
+    assert f'#{webxr.PAIRING_FIELD}={_KEY} <<<' in out
+
+
 def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
@@ -952,15 +971,18 @@ async def _first_signal(page: ClientConnection) -> dict:
 
 
 @contextlib.asynccontextmanager
-async def _page_peer(base: str, offer_id: int = 1) -> AsyncIterator[tuple[MediaStreamTrack, RTCDataChannel]]:
-    """A page on ``/ws`` of ``base`` whose peer connection receives the headset video: its video track and its timing
-    channel, once the service answers its offer ``offer_id``. The connection takes the ICE servers that the service
-    sends first, as the page does."""
+async def _page_peer(
+    base: str, offer_id: int = 1
+) -> AsyncIterator[tuple[MediaStreamTrack, RTCDataChannel, RTCDataChannel]]:
+    """A page on ``/ws`` of ``base`` whose peer connection receives the headset video: its video track, its timing
+    channel and its controller channel, once the service answers its offer ``offer_id``. The connection takes the ICE
+    servers that the service sends first, as the page does."""
     async with ws_connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as page:
         servers = await _first_signal(page)
         connection = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**s) for s in servers['iceServers']]))
         connection.addTransceiver('video', direction='recvonly')
         timing = connection.createDataChannel(webrtc.TIMING_CHANNEL)
+        controllers = connection.createDataChannel(webxr.CONTROLLER_CHANNEL, ordered=False, maxRetransmits=0)
         tracks: asyncio.Queue[MediaStreamTrack] = asyncio.Queue()
         connection.on('track', tracks.put_nowait)
         try:
@@ -971,7 +993,7 @@ async def _page_peer(base: str, offer_id: int = 1) -> AsyncIterator[tuple[MediaS
             answer = webrtc.Answer.model_validate(reply[webxr.SIGNAL_FIELD])
             assert answer.id == offer_id
             await connection.setRemoteDescription(RTCSessionDescription(answer.sdp, 'answer'))
-            yield await asyncio.wait_for(tracks.get(), 10), timing
+            yield await asyncio.wait_for(tracks.get(), 10), timing, controllers
         finally:
             await connection.close()
 
@@ -1018,7 +1040,7 @@ async def test_a_webrtc_peer_of_the_page_receives_the_frames_of_the_headset_vide
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
-        async with _page_peer(base) as (track, _timing), _frames_flowing(emitter):
+        async with _page_peer(base) as (track, _timing, _controllers), _frames_flowing(emitter):
             received = [(await _received_frame(track))[0] for _ in range(5)]
     images = [frame.to_ndarray(format='rgb24') for frame in received]
     assert {image.shape for image in images} == {(120, 160, 3)}
@@ -1053,7 +1075,7 @@ async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum
     # Noise gives large frames, which the peer cuts into the largest packets that it sends
     images = (rng.integers(0, 256, (480, 640, 3), np.uint8) for _ in itertools.count())
     with _served_webxr(webxr=served) as base:
-        async with _page_peer(base) as (track, _timing), _frames_flowing(emitter, images):
+        async with _page_peer(base) as (track, _timing, _controllers), _frames_flowing(emitter, images):
             for _ in range(20):
                 await _received_frame(track)
     assert max(datagram_sizes) <= _TUNNEL_DATAGRAM_MAX
@@ -1065,7 +1087,7 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
-        async with _page_peer(base) as (track, timing):
+        async with _page_peer(base) as (track, timing, _controllers):
             messages: asyncio.Queue[str] = asyncio.Queue()
             timing.on('message', messages.put_nowait)
             await _open(timing)
@@ -1108,7 +1130,7 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
         codec='video/H264',
     )
     with _served_webxr(webxr=served) as base:
-        async with _page_peer(base) as (_track, timing):
+        async with _page_peer(base) as (_track, timing, _controllers):
             await _open(timing)
             timing.send(webrtc.PageReport(report=report).model_dump_json())
             deadline = time.monotonic() + 10
@@ -1119,6 +1141,59 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
         'Video over WebRTC: 150 frames in 5.0 s, age 40/49/50 ms (median/95th/max), 1 stalls (300 ms); since '
         'the connect 2 packets lost, 2 NACK, 0 PLI; RTT 4 ms; video/H264'
     ) in caplog.messages
+
+
+async def _emitted(recorder: RecordingEmitter, count: int) -> None:
+    deadline = time.monotonic() + 10
+    while len(recorder.emitted) < count:
+        assert time.monotonic() < deadline, f'the stream emitted {len(recorder.emitted)} samples, not {count}'
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_the_controller_channel_emits_each_message_newer_than_the_ones_before_it_and_logs_a_bad_one(
+    world, caplog
+):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        async with _page_peer(base) as (_track, _timing, controllers):
+            await _open(controllers)
+            # The channel is unordered, so the message of 20 ms can come after the message of 30 ms
+            for x, sent_ms in [(1.0, 10.0), (3.0, 30.0), (2.0, 20.0)]:
+                controllers.send(_sample(x, sent_ms))
+            controllers.send('not a controller message')
+            controllers.send(_sample(4.0, 40.0))
+            await _emitted(positions, 3)
+    assert [sample[webxr.RIGHT].translation[0] for _, sample in positions.emitted] == [1.0, 3.0, 4.0]
+    assert 'The WebXR server cannot use a controller message of the page' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_controller_channel_answers_a_message_with_the_hands_whose_buzz_count_grew_and_no_buzz_from_before(
+    world,
+):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    buzz = ManualCommandReceiver[dict[str, int]]()
+    served.buzz._bind(buzz)
+    buzz.push({webxr.LEFT: 3, webxr.RIGHT: 1})
+    with _served_webxr(webxr=served) as base:
+        async with _page_peer(base) as (_track, _timing, controllers):
+            replies: asyncio.Queue[str] = asyncio.Queue()
+            controllers.on('message', replies.put_nowait)
+            await _open(controllers)
+            controllers.send(_sample(1.0))
+            buzz.push({webxr.LEFT: 4, webxr.RIGHT: 1})
+            controllers.send(_sample(1.0))
+            left = json.loads(await asyncio.wait_for(replies.get(), 10))
+            buzz.push({webxr.LEFT: 4, webxr.RIGHT: 2})
+            controllers.send(_sample(1.0))
+            right = json.loads(await asyncio.wait_for(replies.get(), 10))
+    assert [left, right] == [{webxr.BUZZ_FIELD: [webxr.LEFT]}, {webxr.BUZZ_FIELD: [webxr.RIGHT]}]
 
 
 @pytest.mark.asyncio
@@ -1133,7 +1208,7 @@ async def test_a_bad_setup_message_logs_an_error_and_the_next_offer_still_gets_t
             while not any(record.levelno == logging.ERROR for record in caplog.records):
                 assert time.monotonic() < deadline, 'the service never logged the bad offer'
                 await asyncio.sleep(0.01)
-        async with _page_peer(base, offer_id=2) as (track, _timing), _frames_flowing(emitter):
+        async with _page_peer(base, offer_id=2) as (track, _timing, _controllers), _frames_flowing(emitter):
             frame, _ = await _received_frame(track)
     assert frame.width == 160
     assert 'The video peer cannot use a setup message of the page' in caplog.text
@@ -1152,7 +1227,7 @@ async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_t
             answer_tried.set()
             raise ConnectionError('the page is gone')
 
-    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [])
+    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [], {})
     try:
         peer.signal(webrtc.Offer(id=1, sdp=page.localDescription.sdp).model_dump())
         await asyncio.wait_for(answer_tried.wait(), 10)
@@ -1164,6 +1239,15 @@ async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_t
     assert 'The video connection 1 of the page is closed' in caplog.messages
 
 
+async def _service_closed_the_video_connection(caplog: pytest.LogCaptureFixture) -> None:
+    """Wait until the service closed the video connection 1. The level of ``caplog`` must show the INFO lines of
+    ``webrtc``."""
+    deadline = time.monotonic() + 10
+    while 'The video connection 1 of the page is closed' not in caplog.messages:
+        assert time.monotonic() < deadline, 'the service never closed the video connection'
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
 async def test_the_video_connection_closes_with_the_socket_of_the_page(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
@@ -1171,12 +1255,9 @@ async def test_the_video_connection_closes_with_the_socket_of_the_page(world, ca
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
-        async with _page_peer(base) as (track, _timing), _frames_flowing(emitter):
+        async with _page_peer(base) as (track, _timing, _controllers), _frames_flowing(emitter):
             await _received_frame(track)
-        deadline = time.monotonic() + 10
-        while 'The video connection 1 of the page is closed' not in caplog.messages:
-            assert time.monotonic() < deadline, 'the service never closed the video connection'
-            await asyncio.sleep(0.01)
+        await _service_closed_the_video_connection(caplog)
 
 
 def _ice_servers_file(directory: Path, servers: object) -> Path:
@@ -1346,18 +1427,28 @@ def relay_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_headset_video_goes_through_the_turn_server_of_the_ice_servers_file_when_the_peers_only_relay(
-    world, tmp_path, relay_only
+async def test_the_headset_video_and_the_controller_messages_go_through_the_turn_server_of_the_ice_servers_file(
+    world, tmp_path, relay_only, caplog
 ):
+    caplog.set_level(logging.INFO, logger=webrtc.__name__)
     emitter, receiver = world.local_pipe()
+    positions = RecordingEmitter()
     async with _turn_server('operator', 'placeholder') as (turn, port):
         server = {'urls': [f'turn:127.0.0.1:{port}?transport=udp'], 'username': 'operator', 'credential': 'placeholder'}
         served = WebXR(
             port=0, use_https=False, pairing_key=_KEY, ice_servers_file=str(_ice_servers_file(tmp_path, [server]))
         )
         served.frame._bind(receiver)
+        served.controller_positions._bind(positions, clock=world.clock)
+        served.buttons._bind(RecordingEmitter(), clock=world.clock)
         with _served_webxr(webxr=served) as base:
-            async with _page_peer(base) as (track, _timing), _frames_flowing(emitter):
+            async with _page_peer(base) as (track, _timing, controllers), _frames_flowing(emitter):
                 frames = [(await _received_frame(track))[0] for _ in range(5)]
+                await _open(controllers)
+                controllers.send(_sample(1.0))
+                await _emitted(positions, 1)
+            # The service deletes its TURN allocation as it closes the connection, and the TURN server answers on the
+            # loop of this test. The stop of the server blocks that loop.
+            await _service_closed_the_video_connection(caplog)
     assert {frame.width for frame in frames} == {160}
     assert turn.relayed_bytes > 0

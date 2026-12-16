@@ -1,7 +1,9 @@
 // The headset video over WebRTC: one peer connection to the service, which receives one video track into a <video>
 // element. The setup messages go over `signaling` (`SocketSignaling` of core.js), which also gives the ICE servers of
 // each connection. A data channel carries the timing of the frames, so the page measures the age of each frame and the
-// stalls, and reports them to the service, which logs them (`positronic.drivers.webrtc`)
+// stalls, and reports them to the service, which logs them (`positronic.drivers.webrtc`). Each connection also opens
+// the channel of `controllerChannel` (`ControllerChannel` of core.js), so the controller messages take the path of the
+// video
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
@@ -20,9 +22,10 @@ function preferH264(transceiver) {
 }
 
 export class WebRTCVideo {
-  constructor(signaling, video) {
+  constructor(signaling, video, controllerChannel) {
     this.signaling = signaling;
     this.video = video;
+    this.controllerChannel = controllerChannel;
     this.connection = null;
     this.timing = null;
     this.offerId = 0;
@@ -43,6 +46,7 @@ export class WebRTCVideo {
     const transceiver = connection.addTransceiver('video', { direction: 'recvonly' });
     preferH264(transceiver);
     this.timing = new FrameTiming(connection, connection.createDataChannel(TIMING_CHANNEL), this.video);
+    this.controllerChannel.open(connection);
     connection.ontrack = (event) => {
       this.video.srcObject = new MediaStream([event.track]);
       this.video.play().catch((error) => console.error('Cannot play the video:', error));
