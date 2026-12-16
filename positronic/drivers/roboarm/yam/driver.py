@@ -69,6 +69,8 @@ _PARK_JOINTS = np.zeros(6)
 _START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 _OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
 _CONTROL_HZ = 100
+# The joint motion limits of a YAM arm on each move
+DEFAULT_MOTION = JointMotionLimits(speed=np.full(6, np.pi), accel=np.full(6, 12.0), jerk=np.full(6, 1000.0))
 # The vendor's observation contract
 _JOINT_POS, _JOINT_VEL, _GRIPPER_POS = 'joint_pos', 'joint_vel', 'gripper_pos'
 _TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'  # in C per motor, from a hardware chain with its temp_record_flag
@@ -423,8 +425,6 @@ class _Cap(NamedTuple):
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
-    # A streamed target moves the joint that travels farthest no faster than this
-    _MAX_STREAMED_JOINT_SPEED_RAD_S = np.pi
     # A followed step that brings the tool nearer by less than this per radian of joint turn is not taken
     _MIN_PROGRESS_M_PER_RAD = 0.02
     # A followed pose this far from its target, for `StreamTuning.turn_after_s`, is checked by `YamKinematics.reach`
@@ -478,6 +478,7 @@ class _Arm(DriverRun[command.CommandType]):
         take_gripper_force_cap: Callable[[], float | None],
         grasp_tuning: GraspTuning | None,
         stream: StreamTuning,
+        motion: JointMotionLimits,
         obstacles: Obstacles,
         guard: YamGuard | None,
         arm_to_arm: ArmToArmGuard | None,
@@ -506,6 +507,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
+        self._motion = motion
         self._obstacles = obstacles
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose) if obstacles.boxes else None
         self._follow: _Follow | None = None  # None while no stream of world poses runs
@@ -687,18 +689,6 @@ class _Arm(DriverRun[command.CommandType]):
         self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal)
         if receipt is not None:
             receipt.applied()
-
-    @functools.cached_property
-    def _motion(self) -> JointMotionLimits:
-        """The motion limits of the joints: the speed cap of a stream, and the acceleration and the jerk limit of the
-        stream tuning, on each joint."""
-        each = np.ones(len(YAM_JOINT_NAMES))
-        stream = self._stream
-        return JointMotionLimits(
-            self._MAX_STREAMED_JOINT_SPEED_RAD_S * each,
-            stream.max_joint_accel_rad_s2 * each,
-            stream.max_joint_jerk_rad_s3 * each,
-        )
 
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None = None) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
@@ -1639,6 +1629,7 @@ class Robot(pimm.ControlSystem):
         grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
         stream: StreamTuning = DEFAULT_STREAM,
+        motion: JointMotionLimits = DEFAULT_MOTION,
         obstacles: Obstacles = NO_OBSTACLES,
         box: 'sk.Box | None' = None,
         shared_space: SharedSpace | None = None,
@@ -1667,6 +1658,9 @@ class Robot(pimm.ControlSystem):
             meta names. With a ``grasp_tuning``, the grasp holds with that force limit where it is lower than the cap
             or there is no cap. i2rt's sim chain runs no cap.
         :param stream: How a streamed target moves this arm.
+        :param motion: The speed, acceleration and jerk limit of each joint. Each move keeps the speed limit: a stream,
+            a turn to another posture, the servo, a blocking move and a park. A streamed target keeps the acceleration
+            limit as ``StreamTuning`` says, and the servo keeps the jerk limit too.
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
         :param box: The sides of the work space in the world frame at the start; a ``set_bounds`` call gives another.
             The guard keeps each command inside them, and the links clear of each other. The arm meta carries the box.
@@ -1699,7 +1693,10 @@ class Robot(pimm.ControlSystem):
         self._sim = sim
         self._compensation = compensation
         self._connect = connect
+        if len(motion.speed) != len(YAM_JOINT_NAMES):
+            raise ValueError(f'the joint motion limits need one value per arm joint, not {motion}')
         self._stream = stream
+        self._motion = motion
         self._obstacles = obstacles
         self._shared_space = shared_space
         self._heat_limits = heat_limits
@@ -1860,6 +1857,7 @@ class Robot(pimm.ControlSystem):
                 self._take_gripper_force_cap,
                 self._grasp_tuning,
                 self._stream,
+                self._motion,
                 self._obstacles,
                 guard,
                 self._arm_to_arm(guard, clock),

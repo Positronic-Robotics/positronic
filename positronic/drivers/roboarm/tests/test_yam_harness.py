@@ -115,9 +115,9 @@ def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, ju
     assert set(verdict.nearest) == {side.name for side in harness.RIGHT_ARM_SIDES}
 
 
-# The speed and acceleration caps of a streamed target
-JOINT_SPEED_CAP_RAD_S = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S
-JOINT_ACCEL_CAP_RAD_S2 = DEFAULT_STREAM.max_joint_accel_rad_s2
+# The highest joint speed and acceleration limit of the arm
+JOINT_SPEED_CAP_RAD_S = float(np.max(yam.DEFAULT_MOTION.speed))
+JOINT_ACCEL_CAP_RAD_S2 = float(np.max(yam.DEFAULT_MOTION.accel))
 # A joint takes at least 0.25 s from rest to the speed cap
 JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
 REFUSED_FROM_S = 2.0

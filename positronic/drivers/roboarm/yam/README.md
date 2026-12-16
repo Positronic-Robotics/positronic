@@ -1,19 +1,29 @@
-# YAM: the stream and the obstacles
+# YAM: the joint motion limits, the stream and the obstacles
 
-`StreamTuning` (`stream.py`) sets how a streamed target moves a YAM arm. `Obstacles` (`roboarm/obstacles.py`) sets
-the fixed obstacles that each move of the arm keeps clear of. The driver takes each as a parameter of its own:
-`stream` and `obstacles`. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
+`JointMotionLimits` (`roboarm/joint_motion.py`) sets the speed, acceleration and jerk limit of each joint, on each
+move of a YAM arm. `StreamTuning` (`stream.py`) sets how a streamed target moves the arm within those limits.
+`Obstacles` (`roboarm/obstacles.py`) sets the fixed obstacles that each move of the arm keeps clear of. The driver
+takes each as a parameter of its own: `motion`, `stream` and `obstacles`. The configs are in
+`positronic/cfg/hardware/roboarm/__init__.py`:
 
+- `yam_motion` has the joint motion limits of a YAM arm. Each YAM embodiment uses it.
 - `yam_stream` has the stream defaults. Each YAM embodiment uses it.
 - `yam_obstacles` has no obstacles. Each YAM embodiment except the yambox station uses it. `yambox_obstacles` sets the
   obstacles of `yam_bimanual_yambox`: the plate, the table, the walls, the camera stand, the floor and the stand under
   the plate.
 
+## Joint motion limits
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `speed` | π rad/s on each joint | Caps the speed of each joint on each move: a stream, a posture turn, the servo, a blocking move and a park. A step that one joint would take too fast is scaled down on all joints, so the arm keeps its line in joint space. A blocking move and a park also keep the speed of their settle tuning. |
+| `accel` | 12 rad/s² on each joint | Caps the joint acceleration of a followed Cartesian target, of a posture turn and of the servo. A joint target keeps the speed limit alone, until a target that the driver refuses or the guard cuts, or a step that the guard holds. From there the acceleration limit holds until the arm stops on a target. |
+| `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. |
+
 ## Stream settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `max_joint_accel_rad_s2` | 12 | Caps the joint acceleration of a followed Cartesian target and of a posture turn. A joint target keeps the speed cap of π rad/s alone, until a target that the driver refuses or the guard cuts, or a step that the guard holds. From there the cap holds until the arm stops on a target. |
 | `turn_speed_rad_s` | 1.5 | The joint speed of a turn to another posture. |
 | `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. This long after the last command, a turn holds, and so does a followed target that the check found out of reach. |
 | `travel_cost_m_per_rad` | 0.02 | The cost of joint travel when the arm chooses a posture. A 300° turn costs as much as a miss of 10 cm. A higher value turns less often. |

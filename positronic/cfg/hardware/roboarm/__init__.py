@@ -7,6 +7,7 @@ import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import BoxSide, command
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
+from positronic.drivers.roboarm.joint_motion import JointMotionLimits
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
@@ -212,6 +213,15 @@ def yam_stream(**fields: Any) -> 'StreamTuning':
     return dataclasses.replace(DEFAULT_STREAM, **fields)
 
 
+@cfn.config()
+def yam_motion(**fields: Any) -> JointMotionLimits:
+    """The speed, acceleration and jerk limit of each joint of a YAM arm: the YAM defaults with ``fields`` of
+    ``JointMotionLimits`` replaced, one value per joint."""
+    from positronic.drivers.roboarm.yam.driver import DEFAULT_MOTION
+
+    return dataclasses.replace(DEFAULT_MOTION, **fields)
+
+
 @cfn.config(boxes=[])
 def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
     """The obstacles in the world frame that each move of a YAM arm keeps clear of, and how near the arm comes to them.
@@ -272,6 +282,7 @@ yambox_obstacles = yam_obstacles.override(
     grasp_tuning=None,
     gripper_force_cap_n=None,
     stream=yam_stream,
+    motion=yam_motion,
     obstacles=yam_obstacles,
     box=None,
 )
@@ -286,6 +297,7 @@ def yam(
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
     stream: 'StreamTuning',
+    motion: JointMotionLimits,
     obstacles: 'Obstacles',
     box: 'sk.Box | None',
 ):
@@ -302,6 +314,7 @@ def yam(
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
         stream=stream,
+        motion=motion,
         obstacles=obstacles,
         box=box,
     )

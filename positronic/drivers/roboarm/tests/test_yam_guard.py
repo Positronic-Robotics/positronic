@@ -23,13 +23,14 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
-from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 from positronic.drivers.utils import MoveStatus
 
 pytest.importorskip('shared_kinematics')
 
 BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
 ACROSS = command.JointPosition(np.array([1.2, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns toward the other arm
+# The highest joint acceleration limit of the arm
+MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
 
 
 @pytest.fixture(scope='module')
@@ -340,7 +341,7 @@ def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap
     case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
     motion = harness.commanded_motion(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0)
     assert np.max(motion.speed_rad_s) > 1.0
-    assert np.max(motion.accel_rad_s2) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+    assert np.max(motion.accel_rad_s2) <= MAX_JOINT_ACCEL * (1 + 1e-6)
 
 
 def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_within_the_acceleration_cap(monkeypatch):
@@ -361,7 +362,7 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
     assert len(held) == held_steps
     stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
     hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once
-    assert np.max(motion.accel_rad_s2[hold + 1 :]) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+    assert np.max(motion.accel_rad_s2[hold + 1 :]) <= MAX_JOINT_ACCEL * (1 + 1e-6)
     assert np.max(motion.speed_rad_s[hold:]) > 1.0
 
 
