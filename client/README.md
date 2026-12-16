@@ -482,8 +482,8 @@ eval: molmo.franka_pick_mini_full
 resumes: 4f2a9c01d3e5b678                 # the id of the failed run
 ```
 
-A plan that states its tasks may state `resumes` too: the id of a failed rig plan of the same org. It
-states the plan of the first run again: the same tasks in the same order, and on each task the same
+A plan that states its tasks may state `resumes` too: the id of a failed plan of the same org that
+stated its tasks, on a rig or on a simulator. It states the plan of the first run again: the same tasks in the same order, and on each task the same
 endpoint names and episode counts. An endpoint may change its address, its image or its token. The
 run takes each episode that the failed plan did not record, in the scene that the first run set up for
 its task. The platform refuses a plan that did not fail, a plan that recorded no episode, and a plan
