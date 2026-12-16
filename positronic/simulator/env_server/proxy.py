@@ -17,8 +17,7 @@ from typing import Any
 import pimm
 from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
-from positronic.eval import Command, Embodiment, Observation
+from positronic.eval import Command, Embodiment, Observation, robot_static_meta
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.adapter import EnvAdapter
@@ -199,21 +198,13 @@ def remote_embodiment(
         **{name: Command(proxy.commands[name], Serializers.robot_command) for name in commanded},
         **{name: Command(proxy.commands[name], None) for name in target_grips},
     }
-    pose_signals = [f'{name}{keys.EE_POSE_SUFFIX}' for name in states] + [
-        f'{name}{keys.POSE_SUFFIX}' for name in commanded
-    ]
-    signal_meta = {
-        eval_keys.JOINT_SIGNALS: [f'{name}{keys.JOINTS_SUFFIX}' for name in states],
-        eval_keys.POSE_SIGNALS: pose_signals,
-        **ee_frames_entry({name: EEFrame(site=GRIPPER_SITE) for name in pose_signals}),
-    }
     return Embodiment(
         descriptor=descriptor,
         observations=observations,
         commands=commands,
         # A remote env readies its own robot when it draws the scene; the proxy has no lever of its own
         prepare_handlers={eval_keys.SCENE: proxy.env_reset},
-        static_meta={**signal_meta, **(static_meta or {})},
+        static_meta={**robot_static_meta(arms), **(static_meta or {})},
         meta_source=proxy.robot_meta,
         control_systems=(proxy,),
         simulated=True,
