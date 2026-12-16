@@ -53,6 +53,23 @@ class RecoveryStep(Enum):
     REBOOTING = auto()  # the control box reboots, which takes minutes
 
 
+class ButtonHold:
+    """The beats of a button that a person holds for a move: True on each frame of the hold, and False at its release.
+    The move runs only while ``held``."""
+
+    HOLD_S = 0.3  # s: the hold ends once the last True beat is older (unmeasured)
+
+    def __init__(self, beats: pimm.SignalReceiver[bool]) -> None:
+        self._beats = beats
+        self._held_at = -math.inf
+
+    def held(self, clock: pimm.Clock) -> bool:
+        """Whether the last beat is True and came within ``HOLD_S``."""
+        if (beat := pimm.read_updated(self._beats)) is not None:
+            self._held_at = clock.now() if beat.data is True else -math.inf
+        return clock.now() - self._held_at <= self.HOLD_S
+
+
 class MoveAbandoned(RuntimeError):
     """A move the world came down under."""
 

@@ -47,6 +47,7 @@ from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.drivers.roboarm.tests.yam_harness import RecoverButton
 from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
@@ -297,6 +298,7 @@ class Rig:
         self.power_off = ManualCommandReceiver()
         self.servo_on = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
+        self.recover_button = RecoverButton()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
             'vendor': self.vendor,
@@ -306,6 +308,7 @@ class Rig:
             'power_off': self.power_off,
             'servo_on': self.servo_on,
             'gripper_force_cap_n': self.gripper_force_cap,
+            'recover_held': self.recover_button,
             'state': self.states,
         }
         self.grips = RecordingEmitter()
@@ -338,6 +341,7 @@ class Rig:
         self.driver.power_off._bind(ports['power_off'])
         self.driver.servo_on._bind(ports['servo_on'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
+        self.driver.recover_held._bind(ports['recover_held'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
         self.driver.robot_meta._bind(ports['robot_meta'], clock=self.clock)
@@ -3956,9 +3960,9 @@ def test_a_chain_stop_stays_on_the_state_and_the_grip_until_a_ready_call_opens_t
         opened.result()
     for emitter in (rig.states, rig.grips):
         assert not isinstance(_last(emitter), pimm.SignalError)
-    answer = ready(None)
+    answer = _recoverer(world, rig)(None)
     _until_answered(rig, answer)
-    assert answer.result() is None
+    assert answer.result() is RecoveryOutcome.CLEARED
     np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=0.005)
 
 
@@ -4457,9 +4461,11 @@ def test_a_ready_call_on_an_open_chain_is_answered_at_once(world, rig):
     assert len(rig.vendor.targets) > connected, 'the arm stopped taking commands'
 
 
-def _recoverer(world, rig: Rig) -> pimm.calls.Caller[None, RecoveryOutcome]:
+def _recoverer(world, rig: Rig, *, held: bool = True) -> pimm.calls.Caller[None, RecoveryOutcome]:
+    """A caller of recover, with the recover button held where ``held`` says so."""
     caller = pimm.calls.ControlSystemCaller[None, RecoveryOutcome](rig.driver)
     wire_call(world, caller, rig.driver.recover)
+    rig.recover_button.held = held
     return caller
 
 
@@ -4629,8 +4635,8 @@ def test_a_lift_that_ends_short_of_the_start_pose_holds_the_arm_and_the_shutdown
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], lifted_to, atol=0.02)
 
 
-# The calls that lift an arm that holds where it fell: a person asks for each, and the console guards it with a press
-LIFT_CALLS = {'ready', 'recover'}
+# The call that lifts an arm that holds where it fell, while a person holds its button
+LIFT_CALL = 'recover'
 
 
 def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
@@ -4640,7 +4646,10 @@ def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
     bounds = pimm.calls.ControlSystemCaller[Any, str | None](rig.driver)
     wire_call(world, bounds, rig.driver.set_bounds)
     gripper = _gripper(world, rig)
+    readier = _readier(world, rig)
     return {
+        'recover_held': lambda: setattr(rig.recover_button, 'held', True),  # held for each input after it
+        'ready': lambda: readier(None),
         'commands': lambda: rig.commands.push(command.JointPosition(RAISED)),
         'sync_move': lambda: mover(command.JointPosition(RAISED)),
         'servo_on': lambda: (rig.servo_on.push(True), rig.commands.push(command.JointPosition(RAISED))),
@@ -4654,14 +4663,14 @@ def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
     }
 
 
-def test_no_input_but_a_lift_call_moves_an_arm_that_holds_where_it_fell(world, rig):
+def test_no_input_but_a_held_recover_press_moves_an_arm_that_holds_where_it_fell(world, rig):
     inputs = _hold_inputs(world, rig)
     ports = {
         name
         for name, port in vars(rig.driver).items()
         if isinstance(port, pimm.ControlSystemReceiver | pimm.calls.ControlSystemHandler)
     }
-    assert ports == inputs.keys() | LIFT_CALLS, 'say in _hold_inputs how a new input of the driver respects the hold'
+    assert ports == inputs.keys() | {LIFT_CALL}, 'say in _hold_inputs how a new input of the driver respects the hold'
     rig.vendor._pos[:6] = FALLEN
     rig.ready()
 
@@ -4670,7 +4679,7 @@ def test_no_input_but_a_lift_call_moves_an_arm_that_holds_where_it_fell(world, r
         rig.tick(3)  # past the idle time
         assert _last(rig.states).status == RobotStatus.ERROR, name
         np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005, err_msg=f'{name} moved the held arm')
-        if name == 'sync_move':
+        if name in {'ready', 'sync_move'}:
             with pytest.raises(DeviceFault, match='holds where it fell'):
                 answer.result()
 
@@ -4700,17 +4709,57 @@ def test_an_invalid_parked_within_rad_is_rejected(within_rad):
         yam.Robot(parked_within_rad=within_rad)
 
 
-@pytest.mark.parametrize('call', ['ready', 'recover'])
-def test_a_call_moves_an_arm_that_the_open_holds_where_it_lies_to_the_start_pose(world, rig, call):
+def test_a_held_recover_press_moves_an_arm_that_the_open_holds_where_it_lies_to_the_start_pose(world, rig):
     rig.vendor._pos[:6] = FALLEN
     rig.ready()
 
-    answer = (_readier(world, rig) if call == 'ready' else _recoverer(world, rig))(None)
+    answer = _recoverer(world, rig)(None)
     _until_answered(rig, answer)
 
     answer.result()
     np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
     assert _last(rig.states).status == RobotStatus.AVAILABLE
+
+
+def test_a_recover_call_with_its_button_up_does_not_move_an_arm_that_holds_where_it_fell(world, rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+
+    answer = _recoverer(world, rig, held=False)(None)
+    rig.tick(3)
+
+    with pytest.raises(DeviceFault, match='recover button is not held'):
+        answer.result()
+    np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
+
+
+@pytest.mark.parametrize('release', ['let go', 'beats end'])
+def test_a_lift_stops_once_its_button_is_released_and_the_arm_holds_there_until_the_next_press(world, rig, release):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    recover = _recoverer(world, rig)
+    answer = recover(None)
+    rig.tick(1)
+    if release == 'let go':
+        rig.recover_button.release()
+    else:
+        rig.recover_button.held = False  # a console that stops sends no release
+    rig.tick(1)
+    stopped_at = rig.vendor._pos[:6].copy()
+    rig.tick(3)
+
+    with pytest.raises(DeviceFault, match='recover button is not held'):
+        answer.result()
+    assert np.max(np.abs(stopped_at - FALLEN)) > 0.1 and np.max(np.abs(stopped_at - RAISED)) > 0.1
+    np.testing.assert_allclose(rig.vendor._pos[:6], stopped_at, atol=0.01)
+    assert _last(rig.states).status == RobotStatus.ERROR
+
+    rig.recover_button.held = True
+    lift = recover(None)
+    _until_answered(rig, lift)
+    assert lift.result() is RecoveryOutcome.CLEARED
+    np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
 
 
 @pytest.mark.parametrize('error', [SILENT_MOTOR, None], ids=['motors-silent', 'loop-stopped'])

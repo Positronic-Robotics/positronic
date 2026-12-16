@@ -28,6 +28,7 @@ from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.gripper import aperture
 from positronic.drivers.utils import (
+    ButtonHold,
     CommandReceipt,
     DriverRun,
     MoveAbandoned,
@@ -447,8 +448,8 @@ class _Hold(Enum):
     """How the driver holds a YAM arm after a fall."""
 
     FREE = auto()  # no hold: each command moves the arm, and the shutdown parks it
-    HELD = auto()  # the arm holds where it lies: only a ready or a recover call moves it, and the shutdown releases it
-    LIFTING = auto()  # a ready or a recover call moves the held arm to the start pose
+    HELD = auto()  # the arm holds where it lies: only a held recover press moves it, and the shutdown releases it
+    LIFTING = auto()  # a recover call moves the held arm to the start pose while its button is held
 
 
 class _ArmHold:
@@ -1196,14 +1197,14 @@ class _Arm(DriverRun[command.CommandType]):
         reason ``why`` that the arm did not move to the start pose."""
         self.moves.errored = True
         self._refusal_logged = False
-        reason = f'{why}, so it holds where it lies. A ready or a recover call moves it to the start pose'
+        reason = f'{why}, so it holds where it lies. A recover call moves it to the start pose while its button is held'
         logger.warning(f'Holding the arm where it lies: {reason}')
         return *self.hold_where_it_stopped(), RuntimeError(reason)
 
     def refuse_while_it_holds(self, asked: pimm.calls.Call | command.CommandType) -> None:
         """Answer the call ``asked`` with a fault, or drop the streamed command ``asked``: an arm that holds where it
-        fell moves only on a ready or a recover call. Log the first streamed command that each hold drops."""
-        reason = 'the YAM arm holds where it fell, and moves only on a ready or a recover call'
+        fell moves only on a held recover press. Log the first streamed command that each hold drops."""
+        reason = 'the YAM arm holds where it fell, and moves only on a recover call while its button is held'
         if isinstance(asked, pimm.calls.Call):
             asked.set_exception(_chain_fault(RuntimeError(reason)))
         elif not self._refusal_logged:
@@ -1348,13 +1349,15 @@ class _Arm(DriverRun[command.CommandType]):
         *,
         interrupt_on_stop: bool,
         receipt: CommandReceipt | None,
+        while_held: Callable[[], bool] | None = None,
     ) -> Generator[pimm.Command, None, tuple[dict[str, np.ndarray], MoveStatus] | None]:
         """Ramp to ``reference``, wait until the chain is still, and return the reading and how the pass ended:
         ARRIVED on ``goal``, or GAVE_UP still and short of it. The ramp starts at the joints sent, which a stream
         before it brought to rest, so that no command moves the arm back to where it reads.
 
         The chain is still when each joint's position spans at most ``still_position_rad`` over ``still_time_s``.
-        The velocity readings are not used: a real chain reports speed spikes at rest. Return None on a stop.
+        The velocity readings are not used: a real chain reports speed spikes at rest. Return None on a stop, and once
+        ``while_held`` gives False.
         """
         sent = None if self._setpoint is None else self._setpoint.q
         start = np.asarray(self.observations()[_JOINT_POS] if sent is None else sent, dtype=np.float64)
@@ -1364,7 +1367,7 @@ class _Arm(DriverRun[command.CommandType]):
         window: deque[tuple[float, np.ndarray, bool]] = deque()  # (elapsed, joints, on goal) since the ramp ended
         started = self.clock.now()
         while True:
-            if self.should_stop.value and interrupt_on_stop:
+            if (self.should_stop.value and interrupt_on_stop) or (while_held is not None and not while_held()):
                 return None
             elapsed = self.clock.now() - started
             obs = self.observations()
@@ -1419,9 +1422,11 @@ class _Arm(DriverRun[command.CommandType]):
         interrupt_on_stop: bool,
         within_joint_limits: bool,
         receipt: CommandReceipt | None = None,
+        while_held: Callable[[], bool] | None = None,
     ) -> Generator[pimm.Command, None, np.ndarray | None]:
-        """Settle onto ``goal`` and return the reference that holds the chain there, or None on a stop. The first
-        command that reaches the chain applies ``receipt``, of the call that asked for ``goal``.
+        """Settle onto ``goal`` and return the reference that holds the chain there, or None on a stop and once
+        ``while_held`` gives False. The first command that reaches the chain applies ``receipt``, of the call that asked
+        for ``goal``.
 
         Each pass subtracts the measured gap from the current reference. The chain gives back only part of each
         correction, so the corrections accumulate. Raise ``TimeoutError`` when the passes or the bounds run out, and
@@ -1434,7 +1439,13 @@ class _Arm(DriverRun[command.CommandType]):
             reference = reachable
             for _ in range(tuning.attempts):
                 rest = yield from self._come_to_rest(
-                    reference, goal, grip, tuning, interrupt_on_stop=interrupt_on_stop, receipt=receipt
+                    reference,
+                    goal,
+                    grip,
+                    tuning,
+                    interrupt_on_stop=interrupt_on_stop,
+                    receipt=receipt,
+                    while_held=while_held,
                 )
                 if rest is None:
                     return None
@@ -1489,17 +1500,24 @@ class _Arm(DriverRun[command.CommandType]):
         self._report_parked()
         return reference, grip, None
 
-    def go_to_start(self) -> Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]]:
-        """Settle onto the start pose with the gripper open, and return the joints and grip to hold, with the failure
-        or the stop that ended the settle, or None once the arm arrives. On a failure or a stop, hold where the arm
-        stopped. A ``ChainFault`` is raised."""
+    def go_to_start(
+        self, while_held: Callable[[], bool] | None = None
+    ) -> Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]]:
+        """Settle onto the start pose with the gripper open while ``while_held`` gives True, and return the joints and
+        grip to hold, with the failure or the stop that ended the settle, or None once the arm arrives. On a failure or
+        a stop, hold where the arm stopped. A ``ChainFault`` is raised."""
         logger.info('Moving the arm to the start pose')
         self.hold.lift_starts()
         reference = None
         # rules-allow: swallowed-error — an arm that will not reach its start pose reads ERROR; the run goes on
         try:
             reference = yield from self._settle_onto(
-                _START_JOINTS, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True
+                _START_JOINTS,
+                _OPEN_GRIP,
+                self.move_tuning,
+                interrupt_on_stop=True,
+                within_joint_limits=True,
+                while_held=while_held,
             )
         except ChainFault:
             raise
@@ -1509,9 +1527,12 @@ class _Arm(DriverRun[command.CommandType]):
         finally:
             self.hold.lift_ends(arrived=reference is not None)
         if reference is None:
-            return *self.hold_where_it_stopped(), InterruptedError(
+            reason = (
                 'The driver stopped before the arm reached the start pose'
+                if self.should_stop.value
+                else 'The arm stopped short of the start pose, as its recover button is not held'
             )
+            return *self.hold_where_it_stopped(), InterruptedError(reason)
         return reference, _OPEN_GRIP, None
 
     def _report_parked(self) -> None:
@@ -1769,10 +1790,10 @@ class Robot(pimm.ControlSystem):
         :param park_after_idle_s: Park after this many seconds with no arm or gripper command while ``idle_park_on``
             is on, counted from the end of a blocking move, of the start, or of the moment ``idle_park_on`` turns on.
             None disables idle parking; the driver still parks on shutdown. An arm whose start or park did not arrive,
-            or that the open holds where it lies, gets no idle park until a ready or a recover call moves it.
+            or that the open holds where it lies, gets no idle park until a call moves it.
         :param park_tuning: How the park settles on this arm.
         :param parked_within_rad: An open of the chain moves the arm to the start pose when each joint reads within
-            this of the parking pose. An arm farther off holds where it lies until a ready or a recover call.
+            this of the parking pose. An arm farther off holds where it lies until a held recover press lifts it.
         :param move_tuning: How a blocking ``sync_move`` settles on this arm. Streamed commands are not settled.
         :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With None and no
             force cap, the gripper closes at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
@@ -1851,12 +1872,15 @@ class Robot(pimm.ControlSystem):
         # The claim of this arm to the other arm of ``shared_space``, and the claim of that arm
         self.claim = pimm.ControlSystemEmitter[Claim](self)
         self.other_claim = pimm.ControlSystemReceiver[Claim](self)
-        # Answers once the arm is at the start pose, and opens a lost chain first. An open that holds the arm where it
-        # lies answers why. After a miss or such a hold, each call moves the arm to that pose, and fails until it is
-        # there.
+        # Answers once the arm is at the start pose, and opens a lost chain first. After a miss, each call moves the arm
+        # to that pose again and fails until it arrives. An arm that holds where it fell answers why, and does not move.
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
-        # Answers CLEARED once the arm is at the start pose; an arm with no fault answers at once and does not move.
+        # Answers CLEARED once the arm is at the start pose; an arm with no fault answers at once and does not move. It
+        # moves only while ``recover_held`` beats, and holds where it stopped once the beats end.
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
+        # True on each frame that a person holds the recover button of a panel, and False at its release.
+        self.recover_held = pimm.ControlSystemReceiver[bool](self)
+        self._recover_button = ButtonHold(self.recover_held)
         # On until a message says otherwise; the park on shutdown does not read it.
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
         # While True, the driver parks the arm, then closes the chain and powers off its motors, as for an overheat but
@@ -1942,8 +1966,8 @@ class Robot(pimm.ControlSystem):
 
     @staticmethod
     def _start_or_hold(arm: _Arm, clock: pimm.Clock, held: str | None) -> Generator[pimm.Command, None, _Serving]:
-        """Move a free, parked arm to the start pose. Hold the arm where it lies until a ready or a recover call, for
-        the reason ``held`` that ``_Arm.holds_at_open`` gave."""
+        """Move a free, parked arm to the start pose. Hold the arm where it lies until a held recover press, for the
+        reason ``held`` that ``_Arm.holds_at_open`` gave."""
         if held is not None:
             return _Serving(*arm.hold_where_it_lies(held))
         joints, grip, missed = yield from arm.go_to_start()
@@ -2159,12 +2183,18 @@ class Robot(pimm.ControlSystem):
                         yield from self._park_for_power_off(arm, serving)
                         if serving.failed_move is None:
                             return
-                    if ready := list(self.ready.incoming()):
+                    if (ready := list(self.ready.incoming())) and arm.hold.state is _Hold.HELD:
+                        for call in ready:
+                            arm.refuse_while_it_holds(call)
+                    elif ready:
                         yield from self._serve_start_calls(
                             arm, serving, ready, clock, move=serving.failed_move is not None
                         )
                     if recoveries := self._recoveries():
-                        yield from self._serve_start_calls(arm, serving, recoveries, clock, move=arm.moves.errored)
+                        held = functools.partial(self._recover_button.held, clock)
+                        yield from self._serve_start_calls(
+                            arm, serving, recoveries, clock, move=arm.moves.errored, while_held=held
+                        )
                     for call in self.set_bounds.incoming():
                         self._set_bounds(arm, serving, call)
                     asked, receipt, q = self._take_request(arm, fingers, serving, clock)
@@ -2200,9 +2230,17 @@ class Robot(pimm.ControlSystem):
             raise
 
     def _serve_start_calls(
-        self, arm: _Arm, serving: _Serving, asked: list[pimm.calls.Call[None, None]], clock: pimm.Clock, *, move: bool
+        self,
+        arm: _Arm,
+        serving: _Serving,
+        asked: list[pimm.calls.Call[None, None]],
+        clock: pimm.Clock,
+        *,
+        move: bool,
+        while_held: Callable[[], bool] | None = None,
     ) -> Generator[pimm.Command, None, None]:
-        """Answer ``asked``. Where ``move`` says so, move the arm to the start pose first, and answer with its miss.
+        """Answer ``asked``. Where ``move`` says so, move the arm to the start pose while ``while_held`` gives True
+        first, and answer with its miss.
 
         While a motor reads at or above the resume level, raise ``MotorsHot`` as the open of the chain does, and answer
         ``asked`` with its fault.
@@ -2216,7 +2254,7 @@ class Robot(pimm.ControlSystem):
                 if serving.parking is not None:
                     serving.parking.close()
                     serving.parking = None
-                serving.goal, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
+                serving.goal, serving.grip_target, serving.failed_move = yield from arm.go_to_start(while_held)
                 self._refuse_bounds_calls()
                 serving.idle_since = clock.now()
                 missed = serving.failed_move

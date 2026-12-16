@@ -24,7 +24,7 @@ from positronic.drivers.roboarm.yam.compensation import Compensation
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
-from positronic.drivers.utils import MoveStatus
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 
 pytest.importorskip('shared_kinematics')
 
@@ -294,6 +294,8 @@ def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds
         run = _at_rest(world)
         ready = pimm.calls.ControlSystemCaller[None, None](run.driver)
         wire_call(world, ready, run.driver.ready)
+        recover = pimm.calls.ControlSystemCaller[None, RecoveryOutcome](run.driver)
+        wire_call(world, recover, run.driver.recover)
         applied = run.set_bounds(BOX).result()
         run.chain.stop_at = run.clock.now()
         run.run_for(1.0)
@@ -302,7 +304,8 @@ def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds
         run.run_for(30.0, until=opened.done)
         with pytest.raises(DeviceFault, match='fell when its chain was lost'):
             opened.result()
-        lifted = ready(None)
+        run.recover_button.held = True
+        lifted = recover(None)
         run.run_for(30.0, until=lifted.done)
         lifted.result()
         run.commands.push(ACROSS)

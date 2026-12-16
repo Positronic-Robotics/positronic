@@ -329,6 +329,23 @@ def joint_return_case(
     return _streamed_case(timing, *(command.JointPosition(q) for q in (held, far, back)))
 
 
+class RecoverButton(pimm.SignalReceiver[bool]):
+    """The recover button of a panel: each read while ``held`` is a new True beat, and ``release`` sends one False."""
+
+    def __init__(self) -> None:
+        self.held = False
+        self._released = False
+
+    def release(self) -> None:
+        self.held, self._released = False, True
+
+    def read(self) -> pimm.Message[bool] | None:
+        if self.held:
+            return pimm.Message(True)
+        released, self._released = self._released, False
+        return pimm.Message(False) if released else None
+
+
 class _Run:
     """The driver on its ports, on a mock clock, with ``servo_on`` on its input of that name."""
 
@@ -355,6 +372,8 @@ class _Run:
         servo.push(servo_on)
         self.driver.servo_on._bind(servo)
         self.driver.gripper_force_cap_n._bind(ManualCommandReceiver())
+        self.recover_button = RecoverButton()
+        self.driver.recover_held._bind(self.recover_button)
         self.driver.state._bind(self.states, clock=self.clock)
         self.driver.arm_meta._bind(self.arm_metas, clock=self.clock)
         for port in (self.driver.grip, self.driver.robot_meta):
