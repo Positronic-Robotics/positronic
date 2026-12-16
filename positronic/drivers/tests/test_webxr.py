@@ -39,8 +39,12 @@ from aiortc import (
     RTCDataChannel,
     RTCIceServer,
     RTCPeerConnection,
+    RTCRtpCodecParameters,
     RTCSessionDescription,
+    rtcrtpsender,
 )
+from aiortc.codecs.h264 import H264Encoder
+from aiortc.mediastreams import VIDEO_TIME_BASE
 from pydantic import TypeAdapter
 from websockets import exceptions as ws_exceptions
 from websockets.asyncio.client import ClientConnection
@@ -1126,7 +1130,11 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
         packets_lost=2,
         nacks=2,
         plis=0,
+        keyframes=75,
+        freezes=22,
+        freeze_ms=9700.0,
         rtt_ms=4.0,
+        path='relay udp',
         codec='video/H264',
     )
     with _served_webxr(webxr=served) as base:
@@ -1139,8 +1147,32 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
                 await asyncio.sleep(0.01)
     assert (
         'Video over WebRTC: 150 frames in 5.0 s, age 40/49/50 ms (median/95th/max), 1 stalls (300 ms); since '
-        'the connect 2 packets lost, 2 NACK, 0 PLI; RTT 4 ms; video/H264'
+        'the connect 2 packets lost, 2 NACK, 0 PLI, 75 keyframes, 22 freezes (9700 ms); RTT 4 ms; path relay udp; '
+        'video/H264'
     ) in caplog.messages
+
+
+def _encoded(encoder: H264Encoder, bitrates: list[int]) -> None:
+    """Encode one frame at each target bitrate of ``bitrates``."""
+    for index, bitrate in enumerate(bitrates):
+        encoder.target_bitrate = bitrate
+        frame = av.VideoFrame.from_ndarray(np.zeros((48, 64, 3), np.uint8), format='rgb24')
+        frame.pts = index * 3000
+        frame.time_base = VIDEO_TIME_BASE
+        encoder.encode(frame)
+
+
+def test_the_video_sender_logs_each_start_of_its_h264_encoder_with_the_target_bitrate(caplog):
+    caplog.set_level(logging.INFO, logger=webrtc.__name__)
+    h264 = RTCRtpCodecParameters(mimeType='video/H264', clockRate=90000, payloadType=102)
+    encoder = rtcrtpsender.get_encoder(h264)  # pyright: ignore[reportPrivateImportUsage]
+    assert isinstance(encoder, H264Encoder)
+    _encoded(encoder, [1_000_000, 1_050_000, 1_500_000, 1_400_000])
+    starts = [line for line in caplog.messages if 'video encoder starts' in line]
+    assert starts == [
+        'The video encoder starts with a keyframe at 1000 kbps',
+        'The video encoder starts with a keyframe at 1500 kbps',
+    ]
 
 
 async def _emitted(recorder: RecordingEmitter, count: int) -> None:

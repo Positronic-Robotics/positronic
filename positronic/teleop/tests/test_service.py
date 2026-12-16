@@ -3551,6 +3551,61 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     assert _video_streams_at_each_close() == [None, None]
 
 
+def _video_report(selected: str | None) -> dict:
+    """The report that the headset page sends on its timing channel when ``getStats`` gives the stats of a video
+    that came over a relay, and of two nominated pairs: a direct pair, then a relay pair. ``selected`` names the pair
+    that the transport selected, or ``None`` for no transport."""
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const selected = JSON.parse(input);
+    const stats = new Map([
+      ['in', { type: 'inbound-rtp', kind: 'video', keyFramesDecoded: 75, freezeCount: 22, totalFreezesDuration: 9.7,
+               packetsLost: 168, nackCount: 145, pliCount: 2 }],
+      ['direct', { type: 'candidate-pair', id: 'direct', nominated: true, state: 'succeeded',
+                   currentRoundTripTime: 0.093, localCandidateId: 'srflx' }],
+      ['relay', { type: 'candidate-pair', id: 'relay', nominated: true, state: 'succeeded',
+                  currentRoundTripTime: 0.181, localCandidateId: 'turn' }],
+      ['srflx', { type: 'local-candidate', id: 'srflx', candidateType: 'srflx' }],
+      ['turn', { type: 'local-candidate', id: 'turn', candidateType: 'relay', relayProtocol: 'udp' }],
+    ]);
+    if (selected !== null) stats.set('transport', { type: 'transport', selectedCandidatePairId: selected });
+    const sent = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() { return { readyState: 'open', send: message => sent.push(JSON.parse(message)) }; }
+      createOffer() { return new Promise(() => {}); }
+      getStats() { return Promise.resolve(stats); }
+      close() {}
+    };
+    const video = { srcObject: null, requestVideoFrameCallback() {} };
+    const rtc = new WebRTCVideo({ isReady: true, iceServers: [], send() {} }, video, { open() {} });
+    await rtc.timing.report();
+    rtc.close();
+    console.log(JSON.stringify(sent.at(-1).report));
+    """
+    return _run_page_module('webrtc-video.js', script, selected)
+
+
+@needs_node
+@pytest.mark.parametrize(
+    'selected, rtt_ms, path', [('direct', 93, 'srflx'), ('relay', 181, 'relay udp'), (None, None, None)]
+)
+def test_the_headset_page_reports_the_rtt_and_the_path_of_the_candidate_pair_that_its_transport_selected(
+    selected, rtt_ms, path
+):
+    report = _video_report(selected)
+    assert (report['rtt_ms'], report['path']) == (pytest.approx(rtt_ms), path)
+
+
+@needs_node
+def test_the_headset_page_reports_the_keyframes_and_the_freezes_of_its_video_since_the_connect():
+    report = _video_report('relay')
+    assert (report['keyframes'], report['freezes'], report['freeze_ms']) == (75, 22, 9700)
+
+
 def _panel_after_each(steps: list[dict]) -> list[dict]:
     """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
     <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
