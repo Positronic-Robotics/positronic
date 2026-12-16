@@ -26,8 +26,6 @@ JOGGED = np.array([0.2, 0.4, 0.3, 0.0, 0.1, 0.0])
 # no solution in half the directions, so every Cartesian test starts from here instead.
 HOME = np.array([0.0, 1.571, 1.178, 0.0, 0.0, 0.0])
 ARM = trossen_driver._ARM_JOINTS
-# What the wxai_v0 controller reports as the following error it allows, and what caps a streamed solution
-TOLERANCE = np.array([0.2, 0.2, 0.2, 0.4, 0.4, 0.4])
 
 
 class FakeArm(trossen_driver._FakeTrossen):
@@ -521,8 +519,7 @@ def test_a_grip_that_is_not_a_number_leaves_the_fingers_alone(caplog):
 def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is(monkeypatch):
     """A command stream cannot end the run: the next command supersedes one that could not be applied.
 
-    Every target is brought within a step of where the arm stands before it is solved, so one the solver
-    cannot reach is rare enough that the solver is what stands in for it here.
+    The follow gives every target an answer, so a follow that raises stands in for a command that fails.
     """
     arm = FakeArm()
     driver, _, loop = _driven(arm)
@@ -531,7 +528,10 @@ def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is(monke
     _homed(loop)
     where_it_is = _held(arm)
 
-    monkeypatch.setattr(TrossenKinematics, 'ik', lambda self, target, current_q: None)
+    def refused(*_args, **_kwargs) -> np.ndarray:
+        raise ValueError('out of reach')
+
+    monkeypatch.setattr(TrossenKinematics, 'follow', refused)
     commands.push(command.CartesianPosition(geom.Transform3D(np.array([3.0, 0.0, 0.2]))))
     next(loop)
 
@@ -1300,24 +1300,6 @@ def test_a_sync_move_to_a_pose_is_answered_like_any_other(world):
     np.testing.assert_allclose(_ee(states).translation, target.translation, atol=6e-2)
 
 
-def test_a_pose_far_from_where_the_arm_stands_is_solved_only_when_it_may_change_shape():
-    """The same pose is reachable with the arm in more than one shape, and moving between them swings it."""
-    kin = TrossenKinematics()
-    here = kin.fk(HOME)
-    far = geom.Transform3D(here.translation + np.array([-0.15, 0.15, -0.1]), here.rotation)
-
-    assert kin.ik(far, HOME, max_jump=TOLERANCE) is None
-    assert kin.ik(far, HOME) is not None
-
-
-def test_a_target_the_arm_has_drooped_away_from_is_still_solved():
-    """A teleoperator's target starts at what the arm reads, which stands off from what it was asked for."""
-    kin = TrossenKinematics()
-    drooped = HOME + np.array([0.0, 0.08, -0.06, -0.05, 0.0, 0.0])  # the following error measured on the arm
-
-    assert kin.ik(kin.fk(drooped), HOME, max_jump=TOLERANCE) is not None
-
-
 def test_a_stream_of_poses_the_arm_cannot_follow_says_so_once(caplog, monkeypatch):
     """The pose differs every tick and the fault that refuses it does not, so one complaint stands for all."""
     arm = FakeArm()
@@ -1327,7 +1309,10 @@ def test_a_stream_of_poses_the_arm_cannot_follow_says_so_once(caplog, monkeypatc
     driver.commands._bind(commands)
     _homed(loop)
 
-    monkeypatch.setattr(TrossenKinematics, 'ik', lambda self, target, current_q, max_jump=None: None)
+    def refused(*_args, **_kwargs) -> np.ndarray:
+        raise ValueError('out of reach')
+
+    monkeypatch.setattr(TrossenKinematics, 'follow', refused)
     for tick in range(5):
         commands.push(command.CartesianPosition(geom.Transform3D(np.array([0.4, 0.001 * tick, 0.2]))))
         next(loop)
@@ -1399,8 +1384,8 @@ def _pose(turn_rad: float = 0.0, xyz: tuple[float, float, float] | None = None) 
 
 def _return_joints() -> tuple[np.ndarray, np.ndarray]:
     kin = TrossenKinematics()
-    held = kin.ik(_pose(HOLD_TURN_RAD), HOME)
-    back = None if held is None else kin.ik(_pose(RETURN_TURN_RAD), held)
+    held = kin.ik(_pose(HOLD_TURN_RAD), HOME, kin.lower, kin.upper)
+    back = None if held is None else kin.ik(_pose(RETURN_TURN_RAD), held, kin.lower, kin.upper)
     if held is None or back is None:
         raise ValueError('the arm reaches no joints at the held or the return pose')
     return held, back
