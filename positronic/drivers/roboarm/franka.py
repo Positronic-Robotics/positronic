@@ -7,6 +7,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import Future, wait
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -380,6 +381,10 @@ class _Arm(DriverRun[command.CommandType]):
     _REFUSAL_QUIET_S = 2.0
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
+    # How long a recovery may run before the driver counts the connection as lost. libfranka waits for the answer of
+    # the control box with no deadline, and pf first stops a stuck control loop, which takes up to 10 s. The wait ends
+    # at the deadline only where pf releases the GIL in `recover_from_errors`.
+    _RECOVERY_DEADLINE_S = 15.0
     # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
     _LOOP_HZ = 1000
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
@@ -727,11 +732,30 @@ class _Arm(DriverRun[command.CommandType]):
             self._refusals = 0
 
     def recover(self) -> RecoveryOutcome:
-        """Run the vendor's error recovery. NOT_CLEARED with no connection: only the Desk step reaches the arm then."""
+        """Run the vendor's error recovery. NOT_CLEARED with no connection: only the Desk step reaches the arm then.
+
+        A recovery that does not return within ``_RECOVERY_DEADLINE_S`` ends the connection and raises. The call goes on
+        in a thread of its own, on the handle that the driver drops, and the driver loop goes on.
+        """
         if not self.connected:
             return RecoveryOutcome.NOT_CLEARED
         self._holds_committed_target = False  # the recovery leaves the arm where it stopped
-        return RecoveryOutcome.CLEARED if self.robot.recover_from_errors() else RecoveryOutcome.NOT_CLEARED
+        robot = self.robot
+        cleared: Future[bool] = Future()
+
+        def recover() -> None:
+            try:
+                cleared.set_result(robot.recover_from_errors())
+            except BaseException as failure:
+                cleared.set_exception(failure)
+
+        threading.Thread(target=recover, name='franka-recovery', daemon=True).start()
+        if not wait([cleared], timeout=self._RECOVERY_DEADLINE_S).done:
+            lost = RuntimeError(f'the control box did not answer the recovery in {self._RECOVERY_DEADLINE_S:g} s')
+            logger.error(f'{lost}; the driver drops its connection to the arm')
+            self.disconnect(lost)  # no call may reach the handle that the recovery still holds
+            raise lost
+        return RecoveryOutcome.CLEARED if cleared.result() else RecoveryOutcome.NOT_CLEARED
 
     def forget_missed_target(self) -> None:
         """Read AVAILABLE again after a move that missed: a cleared fault leaves the arm holding where it is."""

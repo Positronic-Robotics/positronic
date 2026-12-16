@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import logging
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -43,6 +44,8 @@ PAST_J4 = _park_with_j4(-0.05)
 IMPEDANCE = command.Impedance(kq=(40.0,) * 7, kqd=(4.0,) * 7, kx=(750.0,) * 6, kxd=(37.0,) * 6)
 QUAT = geom.Rotation.Representation.QUAT
 TURN = geom.Rotation.from_euler([0.1, -0.2, 0.3])
+# The longest that a recovery of `FakeArm` waits for a control box that does not answer, so a test ends.
+RECOVERY_WAIT_LIMIT_S = 1.0
 # The emergency stop (x31), released and pressed.
 CLEAR = 'Active'
 STOPPED = 'Inactive'
@@ -176,7 +179,9 @@ class FakeArm:
     ``recover_raises`` what only ``recover_from_errors`` raises, and ``stop_raises`` what only ``stop``
     raises; ``error`` is the vendor fault flag every state carries beside ``error_message``, and
     ``recover_clears`` whether a recovery puts it back to 0. ``during_recovery``, once set, runs inside each
-    ``recover_from_errors``, as the time that a recovery blocks the caller.
+    ``recover_from_errors``, as the time that a recovery blocks the caller. ``recover_waits_for``, once set, is an
+    event that ``recover_from_errors`` waits on for up to ``RECOVERY_WAIT_LIMIT_S``, as a control box that does not
+    answer.
     """
 
     def __init__(self, q, *, polls_to_reach: int = 2, goal_status: 'franka.pf.GoalStatus | None' = None):
@@ -191,6 +196,7 @@ class FakeArm:
         self.ik_raises: Exception | None = None
         self.recover_raises: Exception | None = None
         self.during_recovery: Callable[[], None] | None = None
+        self.recover_waits_for: threading.Event | None = None
         self.stop_raises: Exception | None = None
         self.recover_clears = False
         self.polls_to_reach = polls_to_reach
@@ -253,6 +259,8 @@ class FakeArm:
         self._record(Call.RECOVER_FROM_ERRORS)
         if self.during_recovery is not None:
             self.during_recovery()
+        if self.recover_waits_for is not None:
+            self.recover_waits_for.wait(RECOVERY_WAIT_LIMIT_S)
         if self.recover_raises is not None:
             raise self.recover_raises
         if self.recover_clears:
@@ -3289,6 +3297,37 @@ def test_a_move_asked_while_the_driver_loop_was_briefly_blocked_is_made(desk, wo
 
     np.testing.assert_allclose(arm.targets[-1], JOGGED)
     assert answer.result() is MoveStatus.ARRIVED
+
+
+def test_a_recovery_the_control_box_does_not_answer_ends_the_connection_at_its_deadline(desk, world, monkeypatch):
+    """libfranka waits for the answer of the recovery with no deadline. The driver stops the wait at its own deadline,
+    drops the handle that the recovery holds, and its loop goes on with no connection."""
+    monkeypatch.setattr(franka._Arm, '_RECOVERY_DEADLINE_S', 0.05)
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    clock = MockClock()
+    states = RecordingEmitter()
+    driver.state._bind(states, clock=clock)
+    _recoverer(world, driver)
+    loop = driver.run(StopFlag(), clock)
+
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.error = 1
+    arm.recover_waits_for = threading.Event()
+    calls_before = len(arm.calls)
+    started = time.monotonic()
+    for _ in range(3):
+        next(loop)
+    waited = time.monotonic() - started
+    arm.recover_waits_for.set()
+
+    assert waited < RECOVERY_WAIT_LIMIT_S, f'the driver loop waited {waited:.2f} s for the recovery'
+    [error] = _errors(states)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
+    assert 'did not answer the recovery in 0.05 s' in str(error)
+    recovery = arm.calls.index(Call.RECOVER_FROM_ERRORS, calls_before)
+    assert arm.calls[recovery:] == [Call.RECOVER_FROM_ERRORS], 'a call reached the handle that the recovery holds'
 
 
 def test_an_arm_with_no_fault_nobody_called_runs_no_recovery(desk, world):
