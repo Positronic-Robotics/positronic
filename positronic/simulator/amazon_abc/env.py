@@ -5,8 +5,12 @@ Runs in ABC's own interpreter, which the launcher builds.
 
 import argparse
 import functools
+import importlib.util
+import json
 import logging
 import math
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import abc_sim  # pyright: ignore[reportMissingImports] -- installed only in ABC's own venv
@@ -46,8 +50,25 @@ class _Arm:
         self.base_body_id = model.body_parentid[model.jnt_bodyid[joints[0]]]
 
 
+def load_scene_hook(hook: str, kwargs: dict[str, Any]) -> Callable[[Any], Any]:
+    """The function ``hook`` names as ``<file>.py:<function>``, bound to ``kwargs``: the server calls it with each ABC
+    env it builds."""
+    path, sep, name = hook.rpartition(':')
+    if not sep or not path.endswith('.py'):
+        raise ValueError(f'A scene hook is <file>.py:<function>, not {hook!r}')
+    spec = importlib.util.spec_from_file_location(Path(path).stem, path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f'The scene hook file {path} cannot be loaded')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return functools.partial(getattr(module, name), **kwargs)
+
+
 class AbcEnv(EnvProtocol):
-    def __init__(self):
+    def __init__(self, scene_hook: Callable[[Any], Any] | None = None):
+        """``scene_hook`` changes each env right after ``abc_sim.make_env`` builds it, such as a layout of its own
+        that the seeded reset then draws."""
+        self._scene_hook = scene_hook
         self._key: tuple[Any, ...] | None = None
         self._env: Any = None
         self._arms: list[_Arm] = []
@@ -88,6 +109,8 @@ class AbcEnv(EnvProtocol):
                 if attempt == _BUILD_ATTEMPTS:
                     raise
                 logger.warning(f'Building the ABC env for {spec.name} failed ({error}); building it again')
+        if self._scene_hook is not None:
+            self._scene_hook(self._env)
         self._key = key
 
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
@@ -287,8 +310,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='Serve ABC over the env-server protocol.')
     parser.add_argument('--host', default='localhost')
     parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--scene-hook', help='<file>.py:<function> to call with each ABC env after it is built')
+    parser.add_argument('--scene-hook-kwargs', default='{}', help="JSON object of the hook's keyword arguments")
     args = parser.parse_args()
-    EnvServer(AbcEnv(), args.host, args.port).serve_forever()
+    hook = None if args.scene_hook is None else load_scene_hook(args.scene_hook, json.loads(args.scene_hook_kwargs))
+    EnvServer(AbcEnv(hook), args.host, args.port).serve_forever()
 
 
 if __name__ == '__main__':

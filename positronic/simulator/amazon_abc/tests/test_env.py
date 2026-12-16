@@ -141,7 +141,9 @@ def env(monkeypatch, scene: _FakeScene) -> Any:
     monkeypatch.setitem(sys.modules, 'mapping', _load('mapping', _ABC_DIR / 'mapping.py'))
     monkeypatch.setitem(sys.modules, 'aperture', _load('aperture', _APERTURE_PATH))
     monkeypatch.setitem(sys.modules, 'camera_fit', _load('camera_fit', _ABC_DIR / 'camera_fit.py'))
-    return _load('abc_env', _ABC_DIR / 'env.py').AbcEnv()
+    module = _load('abc_env', _ABC_DIR / 'env.py')
+    monkeypatch.setitem(sys.modules, 'abc_env', module)
+    return module.AbcEnv()
 
 
 def _zed_x_fit() -> Any:
@@ -339,6 +341,34 @@ def test_a_token_with_other_episode_steps_builds_the_env_again(env, scene):
     env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50})
 
     assert (scene.builds, scene.max_episode_steps) == (2, 50)
+
+
+def test_a_scene_hook_changes_each_built_env_once_before_its_reset(env, scene):
+    hooked = []
+    hooked_env = type(env)(lambda built: hooked.append((built, scene.builds)))
+    scene.failed_layouts = 1
+
+    hooked_env.reset(_TOKEN)
+    hooked_env.reset({**_TOKEN, mapping.TOKEN_SEED: 3})
+    hooked_env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50})
+
+    # The failed build is not hooked; a reset of the built env is not hooked again; a new build is.
+    assert hooked == [(scene, 2), (scene, 3)]
+
+
+def test_a_scene_hook_file_is_loaded_with_its_keyword_arguments(env, tmp_path):
+    hook_file = tmp_path / 'layout.py'
+    hook_file.write_text('def install(env, bin_kind):\n    env.bin_kind = bin_kind\n')
+    built = types.SimpleNamespace()
+
+    sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {'bin_kind': 'rig_bin'})(built)
+
+    assert built.bin_kind == 'rig_bin'
+
+
+def test_a_scene_hook_without_a_python_file_is_refused(env):
+    with pytest.raises(ValueError, match='<file>.py:<function>'):
+        sys.modules['abc_env'].load_scene_hook('standing.install', {})
 
 
 @pytest.mark.parametrize(('truncated', 'done'), [(False, False), (True, True)], ids=['running', 'at_the_horizon'])
