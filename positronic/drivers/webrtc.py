@@ -68,7 +68,7 @@ class VideoBitrate:
             raise ValueError(f'The video bitrates must be 0 < low <= start <= high, got {self}')
 
 
-class _SteadyH264Encoder(h264.H264Encoder):
+class SteadyH264Encoder(h264.H264Encoder):
     """aiortc's H264 encoder, which keeps its codec through small changes of the target bitrate and logs each start
     of its codec."""
 
@@ -100,14 +100,16 @@ class _SteadyH264Encoder(h264.H264Encoder):
 
 # HACK: aiortc's sender calls the encoder factory with the codec only. ``VideoPeer`` sets its bitrates here before its
 # sender starts, and the task of the sender takes a copy of this context.
-# `VideoBitrate` is frozen.
-_VIDEO_BITRATE: ContextVar[VideoBitrate] = ContextVar('video_bitrate', default=VideoBitrate())  # noqa: B039
+_VIDEO_BITRATE: ContextVar[VideoBitrate] = ContextVar('video_bitrate')
 
 
 def _get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
-    if codec.mimeType.lower() == 'video/h264':
-        return _SteadyH264Encoder(_VIDEO_BITRATE.get())
-    return get_encoder(codec)
+    if codec.mimeType.lower() != 'video/h264':
+        return get_encoder(codec)
+    bitrate = _VIDEO_BITRATE.get(None)
+    if bitrate is None:
+        raise RuntimeError('An H264 encoder of a sender needs the bitrates of its VideoPeer, and none is set')
+    return SteadyH264Encoder(bitrate)
 
 
 # HACK: aiortc has no option for its encoder. Its sender calls the encoder factory by this module name.

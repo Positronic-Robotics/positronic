@@ -1190,13 +1190,16 @@ def _starts(caplog: pytest.LogCaptureFixture) -> list[str]:
 @pytest.fixture
 def h264_encoder(caplog) -> H264Encoder:
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
+    return webrtc.SteadyH264Encoder(webrtc.VideoBitrate())
+
+
+def test_a_sender_out_of_a_video_peer_gets_no_h264_encoder():
     h264 = RTCRtpCodecParameters(mimeType='video/H264', clockRate=90000, payloadType=102)
-    encoder = rtcrtpsender.get_encoder(h264)  # pyright: ignore[reportPrivateImportUsage]
-    assert isinstance(encoder, H264Encoder)
-    return encoder
+    with pytest.raises(RuntimeError, match='needs the bitrates of its VideoPeer'):
+        rtcrtpsender.get_encoder(h264)  # pyright: ignore[reportPrivateImportUsage]
 
 
-def test_the_h264_encoder_of_the_video_sender_starts_at_2000_kbps(h264_encoder, caplog):
+def test_the_h264_encoder_starts_at_2000_kbps(h264_encoder, caplog):
     _encoded(h264_encoder, [])
     assert _starts(caplog) == ['The video encoder starts with a keyframe at 2000 kbps']
 
