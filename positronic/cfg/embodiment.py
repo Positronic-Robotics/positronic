@@ -7,7 +7,7 @@ import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAMERAS
+from positronic.drivers.camera import cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_BASE_IN_EARLIER_BASE, EEFrame, ee_frames_entry
 from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation
@@ -45,11 +45,7 @@ def droid(robot_arm, gripper, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: gripper.sync_move},
-        static_meta={
-            **ROBOT_STATIC_META,
-            roboarm_keys.ROBOT: 'droid',
-            CAMERAS: {name: cam.meta for name, cam in cameras.items()},
-        },
+        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid', **cameras_entry(cameras)},
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={
@@ -95,7 +91,7 @@ def yam(robot_arm, cameras):
         static_meta={
             **ROBOT_STATIC_META,
             eval_keys.MOUNTS: {keys.JOINTS: robot_arm.base_pose.translation.tolist()},
-            CAMERAS: {name: cam.meta for name, cam in cameras.items()},
+            **cameras_entry(cameras),
         },
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
@@ -124,7 +120,7 @@ def trossen(robot_arm, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
-        static_meta={**ROBOT_STATIC_META, CAMERAS: {name: cam.meta for name, cam in cameras.items()}},
+        static_meta={**ROBOT_STATIC_META, **cameras_entry(cameras)},
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={name: cam.ready for name, cam in cameras.items()},
@@ -234,7 +230,7 @@ def yam_bimanual(
         eval_keys.POSE_SIGNALS: pose_signals,
         eval_keys.MOUNTS: {sig: mounts[side] for side, sig in joint_signals.items()},
         **ee_frames_entry({sig: EEFrame(site=GRIPPER_SITE) for sig in pose_signals}),
-        CAMERAS: {name: cam.meta for name, cam in cameras.items()},
+        **cameras_entry(cameras),
     }
     return Embodiment(
         descriptor='yam_bimanual',
