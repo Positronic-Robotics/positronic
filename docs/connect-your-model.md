@@ -194,7 +194,8 @@ The prefix that `RTCSchedule` sends to the model holds `end` like any other comm
 
 A rig with more than one arm names every channel after the arm that owns it: observations arrive as
 `robot_state.left.ee_pose` and `grip.left`, and an action carries `robot_command.left` alongside
-`target_grip.left`. An arm your action omits holds its last command.
+`target_grip.left`. An arm your action omits holds its last command. [Signals of a robot with more than one
+arm](../positronic/MULTI_ARM.md) gives the rule for these names.
 
 ### State the end-effector frame
 

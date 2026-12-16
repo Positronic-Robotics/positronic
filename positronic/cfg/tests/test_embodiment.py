@@ -220,6 +220,67 @@ def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_and_the_strea
     }
 
 
+def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records_where_each_arm_stands(monkeypatch):
+    arms = {}
+
+    def robot(channel, *, base_pose, **_):
+        arms[channel] = MagicMock(base_pose=base_pose)
+        return arms[channel]
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    top = SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta=MagicMock())
+    built = embodiment.yam_bimanual.override(cameras={keys.EXTERIOR_IMAGE: top}).instantiate()
+    left, right = arms['can0'], arms['can1']
+
+    assert built.descriptor == 'yam_bimanual' and not built.simulated
+    assert {name: (obs.source, obs.serializer) for name, obs in built.observations.items()} == {
+        'robot_state.left': (left.state, Serializers.robot_state),
+        'robot_state.right': (right.state, Serializers.robot_state),
+        'grip.left': (left.grip, None),
+        'grip.right': (right.grip, None),
+        'robot_setpoint.left': (left.setpoint, Serializers.setpoint),
+        'robot_setpoint.right': (right.setpoint, Serializers.setpoint),
+        keys.EXTERIOR_IMAGE: (top.frame, Serializers.camera_images),
+    }
+    assert {name: (cmd.dest, cmd.serializer) for name, cmd in built.commands.items()} == {
+        'robot_command.left': (left.commands, Serializers.robot_command),
+        'robot_command.right': (right.commands, Serializers.robot_command),
+        'target_grip.left': (left.target_grip, None),
+        'target_grip.right': (right.target_grip, None),
+    }
+    assert built.prepare_handlers == {
+        'arm.left': left.sync_move,
+        'arm.right': right.sync_move,
+        'gripper.left': left.sync_grip,
+        'gripper.right': right.sync_grip,
+    }
+    assert built.ready_handlers == {'arm.left': left.ready, 'arm.right': right.ready, keys.EXTERIOR_IMAGE: top.ready}
+    assert built.static_meta == {
+        'joint_signals': ['robot_state.left.q', 'robot_state.right.q'],
+        'pose_signals': [
+            'robot_state.left.ee_pose',
+            'robot_state.right.ee_pose',
+            'robot_command.left.pose',
+            'robot_command.right.pose',
+        ],
+        'mounts': {'robot_state.left.q': [0.30, 0.305, 0.3015], 'robot_state.right.q': [0.30, -0.305, 0.3015]},
+        roboarm_keys.EE_FRAMES: dict.fromkeys(
+            [
+                'robot_state.left.ee_pose',
+                'robot_state.right.ee_pose',
+                'robot_command.left.pose',
+                'robot_command.right.pose',
+            ],
+            {'site': 'gripper', 'offset': [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]},
+        ),
+        CAMERAS: {keys.EXTERIOR_IMAGE: top.meta},
+    }
+    assert built.meta_source is left.robot_meta
+    assert built.arm_meta_sources == {'robot_state.left.q': left.arm_meta, 'robot_state.right.q': right.arm_meta}
+    assert built.control_systems == (top, left, right)
+    assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
+
+
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
     """A shadow of ``Dagger`` goes through ``Serializers.command``, and the rig's command goes through its channel."""
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())

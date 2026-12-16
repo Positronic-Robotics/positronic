@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import BuiltinFunctionType, FunctionType
@@ -14,16 +14,22 @@ from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import keys as eval_keys
-from positronic.keys import EE_POSE, JOINTS, TARGET_EE_POSE
+from positronic.keys import EE_POSE, JOINTS, ONE_ARM, TARGET_EE_POSE, arm_signal
 from positronic.utils import redact_secrets
 
-# Embodiment-level static meta of one arm: how recorded signals map to the canonical robot fields, and the site
-# each pose signal is reported at.
-ROBOT_STATIC_META = {
-    eval_keys.JOINT_SIGNALS: [JOINTS],
-    eval_keys.POSE_SIGNALS: [EE_POSE, TARGET_EE_POSE],
-    **ee_frames_entry({signal: EEFrame(site=GRIPPER_SITE) for signal in (EE_POSE, TARGET_EE_POSE)}),
-}
+
+def robot_static_meta(arms: Sequence[str | None]) -> dict[str, Any]:
+    """Embodiment-level static meta of ``arms``: how recorded signals map to the canonical robot fields of each arm,
+    and the site each pose signal is reported at. Each signal of an arm is named by ``arm_signal``."""
+    pose_signals = [arm_signal(EE_POSE, arm) for arm in arms] + [arm_signal(TARGET_EE_POSE, arm) for arm in arms]
+    return {
+        eval_keys.JOINT_SIGNALS: [arm_signal(JOINTS, arm) for arm in arms],
+        eval_keys.POSE_SIGNALS: pose_signals,
+        **ee_frames_entry({signal: EEFrame(site=GRIPPER_SITE) for signal in pose_signals}),
+    }
+
+
+ROBOT_STATIC_META = robot_static_meta(ONE_ARM)
 
 
 # The meta of an arm that publishes no model: no pose signal has a frame, so its rig runs joint-only policies only.
