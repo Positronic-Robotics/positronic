@@ -199,6 +199,9 @@ class ButtonMap:
             if answers and button in new_presses:
                 self._used.add(button)
                 events.append(answer)
+        if answers and Button.B in self._down_since:
+            # A hold that spans an approval request must not complete the trial.
+            self._used.add(Button.B)
         if self._is_held(Button.B, now_ns):
             self._used.add(Button.B)
             events.append(Event.COMPLETE)
@@ -243,6 +246,8 @@ class TrialState:
     tracked: bool
     # The count of the heads-ups that started
     heads_ups: int
+    # The start of this single-arm takeover on the service clock. No ordinary or bimanual trial has one.
+    takeover: int | None = None
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -433,6 +438,8 @@ class TeleopService:
         self._ready: ReadyAnswer | None = None
         # Each controller required for a takeover and the arm it drives. Empty for ordinary teleop.
         self._takeover: dict[str, str | None] = {}
+        self._takeover_start: int | None = None
+        self.hold_sec = hold_sec
         # The events since the previous frame, each with the controller that made it
         self._events: list[tuple[str, Event]] = []
         # The controllers with a clutch event in ``_events``, so that a sample does not scan the events under the lock
@@ -655,7 +662,9 @@ class TeleopService:
         tracked = (
             self._tracked_at_ns is not None and time.monotonic_ns() - self._tracked_at_ns < self.silence_limit * 1e9
         )
-        return TrialState(self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups)
+        return TrialState(
+            self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups, self._takeover_start
+        )
 
     def state(self) -> TrialState:
         with self._locked():
@@ -683,6 +692,7 @@ class TeleopService:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
         self._takeover = {}
+        self._takeover_start = None
         self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
@@ -704,6 +714,9 @@ class TeleopService:
             recent = tuple(name for name, seen_at in self._seen.items() if now - seen_at < self.LIVE_SEC)
             # Between trials: the cameras of the station, and the cameras of the last run that are still live
             names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
+            if self._takeover and self._phase is Phase.RUNNING:
+                # Only current images from this trial count during a takeover.
+                recent = tuple(name for name in self._images if now - self._seen[name] < self.FEED_SEC)
             live = tuple(name for name in names if name in recent)
             return CameraState(names, live, self._shown_camera(), self._chosen_camera)
 
@@ -1023,6 +1036,8 @@ class TeleopService:
             self._clear_trial('a new trial starts')
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
             self._takeover = {ARM_CONTROLLERS[arm]: arm for arm in settings.arms.value} if settings.takeover else {}
+            if self._takeover == {RIGHT: None}:
+                self._takeover_start = time.monotonic_ns()
             self._ready = None
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             tracked_at_before = self._tracked_at_ns

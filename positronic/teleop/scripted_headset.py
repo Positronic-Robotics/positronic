@@ -92,6 +92,10 @@ class _Hand:
         )
         self._buttons = ControllerButtons(values, presses)
 
+    def hold_complete(self) -> None:
+        """Hold B without a press. Only a press can answer Yes or ready a later assignment."""
+        self._buttons = ControllerButtons(_buttons(Button.B), self._buttons.presses)
+
     def __enter__(self) -> '_Hand':
         self._thread.start()
         return self
@@ -138,30 +142,36 @@ class _Hand:
 class _Page:
     """The page state of the service, which the scripted headset polls."""
 
-    def __init__(self, client: httpx.Client, hand: _Hand):
+    def __init__(self, client: httpx.Client, hand: _Hand, *, strict: bool):
         self._client = client
         self._hand = hand
+        self._strict = strict
 
-    def state(self) -> PageState:
+    def state(self, within: float = math.inf) -> PageState:
         self._hand.check()
-        fields = self._client.get(STATE_PATH).raise_for_status().json()
+        deadline = time.monotonic() + within
+        timeout = min(within, 5.0)
+        fields = self._client.get(STATE_PATH, timeout=timeout).raise_for_status().json()
+        self._hand.check()
+        if time.monotonic() > deadline:
+            raise TimeoutError('Late headset page state')
         # The page state is empty until the service sends its first one.
         if not fields:
             return PageState(Phase.IDLE, control=False)
         state = PageState(**fields)
         return replace(state, phase=Phase(state.phase))
 
-    def phase(self) -> Phase:
-        return self.state().phase
-
     def until(self, condition: Callable[[PageState], bool], within: float = math.inf) -> PageState | None:
         """The first page state that passes ``condition``, or ``None`` when none does within ``within`` seconds."""
         deadline = time.monotonic() + within
-        while not condition(state := self.state()):
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(_STATE_POLL_SEC)
-        return state
+        while (remaining := deadline - time.monotonic()) > 0:
+            state = self.state(remaining if self._strict else math.inf)
+            if self._strict and time.monotonic() > deadline:
+                raise TimeoutError('Late headset page state')
+            if condition(state):
+                return state
+            time.sleep(min(_STATE_POLL_SEC, max(0.0, deadline - time.monotonic())))
+        return None
 
 
 def _press_until(
@@ -209,56 +219,78 @@ def _trial(page: _Page, hand: _Hand, trial_sec: float, stale_limit: float) -> No
     hand.motion = None
 
 
-def _handoffs(page: _Page, hand: _Hand, count: int, model_sec: float, trial_sec: float, stale_limit: float) -> None:
-    """Send a single press per change of control. A late second press would undo the first."""
-    timeout = max(2 * stale_limit, 2 * hand.hold_sec)
+class _Takeover:
+    """One assigned trial. Send each press once. A late second press would undo the first."""
 
-    def press(button: Button, seen: Callable[[PageState], bool], within: float) -> None:
-        hand.buttons = _buttons(button)
+    def __init__(self, page: _Page, hand: _Hand, stale_limit: float):
+        self._page = page
+        self._hand = hand
+        self._timeout = max(2 * stale_limit, 2 * hand.hold_sec)
+
+    def _press(self, button: Button, seen: Callable[[PageState], bool]) -> None:
+        self._hand.buttons = _buttons(button)
         try:
-            state = page.until(seen, within=within)
+            state = self._page.until(seen, within=self._timeout)
         finally:
-            hand.buttons = _buttons()
+            self._hand.buttons = _buttons()
         if state is None:
             raise TimeoutError(f'The headset page did not acknowledge {button.name}')
-        time.sleep(hand.hold_sec)
+        time.sleep(self._hand.hold_sec)
 
-    def check_running(state: PageState) -> None:
-        if state.phase is not Phase.RUNNING or not state.tracked:
-            raise RuntimeError('The trial stopped or the headset lost tracking')
+    def _finish(self, hold_sec: float, model_selected: Callable[[PageState], bool]) -> None:
+        def ended(state: PageState) -> bool:
+            if state.phase is not Phase.RUNNING:
+                return True
+            if not model_selected(state):
+                raise RuntimeError('Control changed during the completion hold')
+            return False
 
-    def selected(state: PageState, operator: bool) -> bool:
-        check_running(state)
-        if not state.cameras or state.live != state.cameras:
-            raise RuntimeError('The trial lost a camera feed')
-        return state.control == operator
+        self._hand.hold_complete()
+        try:
+            if self._page.until(ended, within=hold_sec + self._timeout) is None:
+                raise TimeoutError('The trial did not end during the completion hold')
+        finally:
+            self._hand.buttons = _buttons()
+        logger.warning('Trial stopped. Completion unconfirmed. Check the recorded policy end, sources and verdict.')
 
-    def hold(operator: bool, seconds: float) -> None:
-        if page.until(lambda state: not selected(state, operator), within=seconds) is not None:
-            raise RuntimeError('Control changed during a scripted interval')
+    def run(self, count: int, model_sec: float, trial_sec: float) -> None:
+        ready = self._page.until(lambda state: state.phase is Phase.READY_WAIT and state.tracked, within=self._timeout)
+        if ready is None:
+            raise TimeoutError('Start the scripted handoffs while the station waits for Ready')
+        if ready.takeover is None or ready.hold_sec is None:
+            raise RuntimeError('The service must show a single-arm takeover before Ready')
+        if not ready.cameras:
+            raise RuntimeError('The trial must declare its cameras before Ready')
 
-    if page.until(lambda state: state.phase is Phase.READY_WAIT and state.tracked, within=timeout) is None:
-        raise TimeoutError('Start the scripted handoffs while the station waits for Ready')
-    press(Button.B, lambda state: state.phase is not Phase.READY_WAIT, timeout)
+        def has_views(state: PageState) -> bool:
+            if state.phase is not Phase.RUNNING or state.takeover != ready.takeover or not state.tracked:
+                raise RuntimeError('The trial stopped, changed or lost tracking')
+            return state.cameras == ready.cameras and state.live == ready.cameras
 
-    # A running trial can still be waiting for its first observation.
-    def has_views(state: PageState) -> bool:
-        check_running(state)
-        return bool(state.cameras) and state.live == state.cameras
+        def selected(state: PageState, operator: bool) -> bool:
+            if not has_views(state):
+                raise RuntimeError('The trial lost a camera feed')
+            return state.control == operator
 
-    if page.until(has_views, within=model_sec) is None:
-        raise TimeoutError('The trial did not show all camera feeds')
-    for _ in range(count):
+        def hold(operator: bool, seconds: float) -> None:
+            changed = self._page.until(lambda state: not selected(state, operator), within=seconds)
+            if changed is not None or not selected(self._page.state(self._timeout), operator):
+                raise RuntimeError('Control changed during a scripted interval')
+
+        self._press(Button.B, lambda state: state.phase is not Phase.READY_WAIT)
+        if self._page.until(has_views, within=model_sec) is None:
+            raise TimeoutError('The trial did not show all camera feeds')
+        for _ in range(count):
+            hold(False, model_sec)
+            self._press(Button.A, lambda state: selected(state, True))
+            if not selected(self._page.state(self._timeout), True):
+                raise RuntimeError('Control returned to the model before the hand moved')
+            self._hand.motion = (time.monotonic(), trial_sec)
+            hold(True, trial_sec)
+            self._press(Button.A, lambda state: selected(state, False))
+            self._hand.motion = None
         hold(False, model_sec)
-        press(Button.A, lambda state: selected(state, True), timeout)
-        if not selected(page.state(), True):
-            raise RuntimeError('Control returned to the model before the hand moved')
-        hand.motion = (time.monotonic(), trial_sec)
-        hold(True, trial_sec)
-        press(Button.A, lambda state: selected(state, False), timeout)
-        hand.motion = None
-    hold(False, model_sec)
-    press(Button.B, lambda state: state.phase is not Phase.RUNNING, max(timeout, 5.0))
+        self._finish(ready.hold_sec, lambda state: selected(state, False))
 
 
 _WEBSOCKET_SCHEMES = {'http': 'ws', 'https': 'wss'}
@@ -300,6 +332,8 @@ def drive(
     check_positive_int(trials, 'trials')
     if type(handoffs) is not int or handoffs != 0:
         check_positive_int(handoffs, 'handoffs')
+    if handoffs and trials != 1:
+        raise ValueError('Run scripted handoffs for one assigned trial at a time')
     for name, value in (
         ('rate_hz', rate_hz),
         ('view_fps', view_fps),
@@ -329,12 +363,12 @@ def drive(
         _Hand(websocket, rate_hz, view_fps, min_hold_sec, radius, circle_sec) as hand,
     ):
         for trial in range(trials):
-            view = _Page(client, hand)
+            view = _Page(client, hand, strict=bool(handoffs))
             if handoffs:
-                _handoffs(view, hand, handoffs, model_sec, trial_sec, stale_limit)
+                _Takeover(view, hand, stale_limit).run(handoffs, model_sec, trial_sec)
             else:
                 _trial(view, hand, trial_sec, stale_limit)
-            logger.info('The scripted headset did trial %d of %d', trial + 1, trials)
+                logger.info('The scripted headset did trial %d of %d', trial + 1, trials)
 
 
 if __name__ == '__main__':
