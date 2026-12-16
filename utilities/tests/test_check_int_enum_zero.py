@@ -116,6 +116,10 @@ def test_a_class_nested_in_an_enum_is_no_member():
         'class Color(Enum):\n    RED = "red"\n    GREEN = 0\n',
         'class Color(Enum):\n    RED = auto()\n    GREEN = auto()\n',
         'class Color(Enum):\n    RED = Rgb(255, 0, 0)\n',
+        (
+            'class Color(Enum):\n    def __new__(cls, value, label):\n        return object.__new__(cls)\n'
+            '    RED = 0, "red"\n'
+        ),
         'class Point:\n    x = 0\n',
     ],
 )
@@ -153,6 +157,11 @@ def test_a_plain_enum_with_an_integer_literal_is_checked():
             '    def _generate_next_value_(name, start, count, last_values):\n        return count\n'
             '    IDLE = auto()\n',
             'numbers IDLE with its own _generate_next_value_, which the check does not read',
+        ),
+        (
+            'class State(Enum):\n    def __new__(cls, value):\n        member = object.__new__(cls)\n'
+            '        member._value_ = value\n        return member\n    IDLE = 0\n',
+            'sets the value of IDLE in __new__, which the check does not read',
         ),
         (
             'class Base(IntEnum):\n    def __new__(cls, value):\n        return int.__new__(cls, value)\n\n'

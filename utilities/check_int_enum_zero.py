@@ -63,6 +63,10 @@ def _read_member(name: str, value: ast.expr, kind: _Kind, imports: Mapping[str, 
     members.names.append(name)
     match value:
         case _ if kind.custom_new:
+            # The literal still tells whether a plain Enum holds integers.
+            literal = _literal(value)
+            members.has_integer_literal |= type(literal) is int
+            members.has_other_literal |= literal is not _NO_LITERAL and type(literal) is not int
             members.unread.append(f'sets the value of {name} in __new__, which the check does not read')
         case ast.Call(func=func, args=[], keywords=[]) if _name(func, imports) == 'auto':
             if kind.custom_auto:
