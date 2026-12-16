@@ -179,8 +179,9 @@ def yam_bimanual(
 
     Per-arm channels are the flat names the whole stack shares: ``robot_state.{side}`` expands into
     ``robot_state.{side}.q/.dq/.ee_pose`` on record and commands are ``robot_command.{side}`` +
-    ``target_grip.{side}``. ``robot_setpoint.{side}.q/.grip`` records the joints and the grip that the driver sent
-    to that arm, after IK. Each arm is mounted at ``mounts[side]``, so real ``ee_pose`` lands in the world
+    ``target_grip.{side}``. ``robot_setpoint.{side}.q/.grip/.from_servo`` records the joints and the grip that the
+    driver sent to that arm, after IK, and whether the servo sent them. Each arm is mounted at ``mounts[side]``, so
+    real ``ee_pose`` lands in the world
     frame the training data uses; static_meta records the mount of every arm built, keyed by the joint
     signal that drives it, and the ``meta`` of each camera under its image signal. ``compensation[side]`` is the
     gravity model and the friction that i2rt adds to the PD of that arm. ``gripper_force_cap_n`` is the force cap
