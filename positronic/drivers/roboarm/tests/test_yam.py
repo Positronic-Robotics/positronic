@@ -129,7 +129,7 @@ I2RT_ARM_META = {
 
 
 CONTACT_RAD = 1e-6
-# What i2rt's control loop raises when a motor does not answer, as after an e-stop press (can_interface.py:71)
+# What i2rt's control loop raises when a motor does not answer, as after a cut of the motor power (can_interface.py:71)
 SILENT_MOTOR = AssertionError('fail to communicate with the motor 1 on can_arm at can channel can0')
 
 
@@ -3911,28 +3911,27 @@ def test_a_ready_call_on_a_lost_arm_opens_the_chain_again_and_moves_it_to_the_st
     np.testing.assert_allclose(reopened._pos[:6], PARK, atol=0.005)
 
 
-def _assert_estop_on_the_state_and_the_grip(rig: Rig) -> None:
+def _assert_chain_stop_on_the_state_and_the_grip(rig: Rig) -> None:
     for emitter in (rig.states, rig.grips):
         error = _last(emitter)
         assert isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP
-        assert 'Release the e-stop' in str(error)
+        assert str(error).startswith('The YAM arm stopped: the motors stopped answering')
+        assert 'e-stop' not in str(error)  # a YAM arm has none
 
 
-def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(
-    world, rig, monkeypatch
-):
+def test_a_chain_stop_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(world, rig, monkeypatch):
     monkeypatch.setattr(yam.chain_log, 'read_link', lambda channel: None)
     rig.raise_arm()
     rig.vendor.stop_loop()
     rig.tick(1)
-    _assert_estop_on_the_state_and_the_grip(rig)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
     emitted = len(rig.states.emitted), len(rig.grips.emitted)
 
     rig.tick(30)
 
-    # The kind of the stop comes once, 3 s after it: a link that does not read gives UNKNOWN
+    # The kind of the stop comes once, 3 s after it: a link that does not read gives UNEXPLAINED
     assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
-    _assert_estop_on_the_state_and_the_grip(rig)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
     assert 'Its CAN link tells no cause' in str(_last(rig.states))
     reopened = FakeYam()
     rig.driver._connect = lambda channel, sim, compensation: reopened
@@ -3945,7 +3944,7 @@ def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens
         assert not isinstance(_last(emitter), pimm.SignalError)
 
 
-def test_a_move_during_an_estop_press_is_answered_with_an_estop_fault(world, rig):
+def test_a_move_after_the_motors_stop_answering_is_answered_with_an_e_stop_fault(world, rig):
     rig.raise_arm()
     move = _sync_caller(world, rig)
     answer = move(command.JointPosition(PARK))
@@ -5250,8 +5249,8 @@ def _i2rt_chain_of_one_motor(answer):
 
 
 @pytest.mark.extra('yam')
-def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
-    """The e-stop report wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
+def test_the_silent_motor_watch_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
+    """The silent motor watch wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
     either fails here."""
     monkeypatch.setattr('time.sleep', lambda seconds: None)
     chain, _ = _i2rt_chain_of_one_motor(lambda: None)
@@ -5263,7 +5262,7 @@ def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch)
 
 
 @pytest.mark.extra('yam')
-def test_the_estop_report_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
+def test_the_silent_motor_watch_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
     import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     error_code = 0x8  # a DM error code other than 0x1, which reads as no error
@@ -5829,10 +5828,13 @@ def test_each_recorded_stop_gets_its_kind_from_its_link(at_stop, before, last, k
             id='no device',
         ),
         pytest.param(_link(CanState.BUS_OFF, 1000, 11), _link(CanState.BUS_OFF, 1000, 11), id='bus-off'),
+        pytest.param(
+            _link(CanState.INVALID, 1040), _link(CanState.INVALID, 1050), id='a state the kernel does not define'
+        ),
     ],
 )
-def test_a_link_that_reads_as_neither_kind_gives_the_stop_the_kind_unknown(before, last):
-    assert chain_log.classify(_link(CanState.ERROR_ACTIVE, 1000), before, last) is ChainStopKind.UNKNOWN
+def test_a_link_that_reads_as_neither_kind_gives_the_stop_the_kind_unexplained(before, last):
+    assert chain_log.classify(_link(CanState.ERROR_ACTIVE, 1000), before, last) is ChainStopKind.UNEXPLAINED
 
 
 class FakeLinkReads:
@@ -5890,7 +5892,7 @@ def test_a_stopped_chain_puts_the_kind_of_the_stop_on_the_state_and_the_grip_3_s
     rig.raise_arm()
     rig.vendor.stop_loop()
     rig.tick(2.9)
-    _assert_estop_on_the_state_and_the_grip(rig)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
     assert _last(rig.states).__cause__.kind is None
     emitted = len(rig.states.emitted), len(rig.grips.emitted)
 
@@ -6010,7 +6012,7 @@ def test_the_open_log_reads_the_enable_answers_of_i2rt(monkeypatch, caplog):
 @pytest.mark.extra('yam')
 def test_the_snapshots_read_the_control_loop_of_i2rt(monkeypatch, reporter, caplog):
     """The snapshots wrap private members of i2rt's chain and its CAN interface, so an i2rt that changes either fails
-    here. The e-stop report still sees the motor that stops answering."""
+    here. The silent motor watch still sees the motor that stops answering."""
     import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     monkeypatch.setattr('time.sleep', lambda seconds: None)

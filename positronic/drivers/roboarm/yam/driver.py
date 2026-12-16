@@ -6,7 +6,7 @@ The chain reads the gripper as 0=closed/1=open, the inverse of positronic's grip
 Check on the rig after bring-up: the CAN interface (``ip link set can0 up type can bitrate 1000000``), motor
 zero calibration, kp/kd gains, the gravity and friction compensation each joint needs (``Compensation``), gripper
 polarity, joint ranges, the mount pose (``base_pose``), teleop latency, the arm going limp on close
-(``zero_torque_mode``), and an e-stop press that makes the motors stop answering (``ChainStopped``).
+(``zero_torque_mode``), and a cut of the motor power that makes the motors stop answering (``ChainStopped``).
 """
 
 import contextlib
@@ -79,7 +79,7 @@ _COULOMB_FRICTION_FADE = 'coulomb_friction_fade'  # the FrictionFade that _fade_
 _LIMIT_GRIPPER_EFFORT = 'limit_gripper_effort'  # the force limit of i2rt's gripper force limiter, in get_robot_info()
 _YAM_EXTRA_HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 _LOOP_STOPPED = 'the control loop of the chain stopped, so its motors take no commands'
-_MOTORS_SILENT = 'the motors stopped answering, as after an e-stop press, so the control loop of the chain stopped'
+_MOTORS_SILENT = 'the motors stopped answering, so the control loop of the chain stopped'
 _SILENT_MOTOR_ERROR = 'fail to communicate with the motor'  # i2rt/motor_drivers/can_interface.py:71
 _RELEASED_UNPARKED = f'Releasing the arm with no park and no hold: {_LOOP_STOPPED}'
 _POWERED_OFF = 'the YAM arm is parked with its motors off while its power_off input is on'
@@ -106,12 +106,14 @@ class MotorsHot(ChainFault):
 
 # What the fault of a ``ChainStopped`` asks for, by its kind
 _STOP_ADVICE = {
-    None: 'Release the e-stop, then start the run again',
-    chain_log.ChainStopKind.UNKNOWN: 'Its CAN link tells no cause. Release the e-stop, then start the run again',
+    None: 'In a few seconds, the driver reads its CAN link and tells the cause',
     chain_log.ChainStopKind.NO_ACK: 'Its CAN bus works again (NO_ACK), so the motors have power. Start the run again',
     chain_log.ChainStopKind.SILENT_BOARD: (
-        'Its CAN board sends nothing and holds frames: the motors have no power, or the board hangs. Release the '
-        'e-stop. If the arm still does not answer, re-plug the USB cable of its CAN board'
+        'Its CAN board sends nothing and holds frames: the motors have no power, or the board hangs. Make sure that '
+        'the power of the arm is on. If it is, re-plug the USB cable of its CAN board. Then start the run again'
+    ),
+    chain_log.ChainStopKind.UNEXPLAINED: (
+        'Its CAN link tells no cause. Make sure that the power of the arm is on. Then start the run again'
     ),
 }
 
@@ -119,6 +121,8 @@ _STOP_ADVICE = {
 def _chain_fault(exc: Exception) -> DeviceFault:
     """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, OVERHEAT for a ``MotorsHot``, else ARM."""
     if isinstance(exc, ChainStopped):
+        # A YAM arm has no e-stop. E_STOP is the kind for an arm that fell: the episode ends at once, no command
+        # follows, and its record stays.
         message = f'The YAM arm stopped: {exc}. {_STOP_ADVICE[exc.kind]}'
         return device_fault(exc, FaultKind.E_STOP, message)
     if isinstance(exc, MotorsHot):
@@ -348,11 +352,13 @@ def _watch_for_silent_motors(loop: _ControlLoop) -> threading.Event:
     """Set the returned event when a cycle of ``loop`` raises because a motor stopped answering.
 
     HACK: the control loop of i2rt drops the error that stopped it, and ``_set_commands`` is private to i2rt.
-    The e-stop of the rig cuts the power of the motors, so a press makes them stop answering. A CAN fault does
-    the same, so the driver reports it as a press too. TODO: read an e-stop input when the rig has one.
+    A CAN fault, a CAN board that hangs and a cut of the motor power each make the motors stop answering. The rig gives
+    the driver no other sign of them.
     """
     if not isinstance(loop, _ControlLoop):
-        raise TypeError(f'{type(loop).__name__} lacks a member of _ControlLoop, which the e-stop report needs')
+        raise TypeError(
+            f'{type(loop).__name__} lacks a member of _ControlLoop, which the report of silent motors needs'
+        )
     silent = threading.Event()
     set_commands = loop._set_commands
 

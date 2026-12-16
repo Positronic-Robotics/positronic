@@ -643,25 +643,39 @@ def record_faults(loop: object) -> None:
     loop.motor_interface._receive_message = snapshots.receive
 
 
+@enum.unique
 class CanState(enum.IntEnum):
     """The state of a CAN controller (``linux/can/netlink.h``, ``enum can_state``)."""
 
-    ERROR_ACTIVE = 0
-    ERROR_WARNING = 1
-    ERROR_PASSIVE = 2
-    BUS_OFF = 3
-    STOPPED = 4
-    SLEEPING = 5
+    INVALID = 0  # a number that the kernel does not define
+    ERROR_ACTIVE = 1
+    ERROR_WARNING = 2
+    ERROR_PASSIVE = 3
+    BUS_OFF = 4
+    STOPPED = 5
+    SLEEPING = 6
 
 
+_CAN_STATE_OF_KERNEL_NUMBER = {
+    0: CanState.ERROR_ACTIVE,
+    1: CanState.ERROR_WARNING,
+    2: CanState.ERROR_PASSIVE,
+    3: CanState.BUS_OFF,
+    4: CanState.STOPPED,
+    5: CanState.SLEEPING,
+}
+
+
+@enum.unique
 class ChainStopKind(enum.IntEnum):
     """Why the motors of a chain stopped answering, from its CAN link ``_CLASSIFY_S`` after the stop."""
 
-    UNKNOWN = 0  # the link reads as neither kind below, or does not read
+    INVALID = 0  # no classification gives it
     NO_ACK = 1  # the link is error-active again and sent frames since the stop: the motors answer on the bus again
     # The link is error-passive, holds frames in its queue and sent none in the last ``_STILL_S``: the board hangs, or
     # the motors have no power. A reset of the board tells the two apart.
     SILENT_BOARD = 2
+    UNEXPLAINED = 3  # the link reads as neither kind above, or does not read
 
 
 _CLASSIFY_S = 3.0  # a stop gets its kind this long after it
@@ -733,7 +747,10 @@ def parse_link(links: list[bytes], queues: list[bytes], channel: str) -> LinkRea
         if link_type != _ARPHRD_CAN or attributes[_IFLA_IFNAME].rstrip(b'\0').decode() != channel:
             continue
         data = _attributes(_attributes(attributes.get(_IFLA_LINKINFO, b'')).get(_IFLA_INFO_DATA, b''))
-        state = CanState(struct.unpack_from('=I', data[_IFLA_CAN_STATE])[0]) if _IFLA_CAN_STATE in data else None
+        state = None
+        if _IFLA_CAN_STATE in data:
+            number = struct.unpack_from('=I', data[_IFLA_CAN_STATE])[0]
+            state = _CAN_STATE_OF_KERNEL_NUMBER.get(number, CanState.INVALID)
         tx_packets = struct.unpack_from('=8Q', attributes[_IFLA_STATS64])[1]
         return LinkReading(state, tx_packets, _queued(queues, ifindex), (_NET_DEVICES / channel / 'device').exists())
     return None
@@ -742,7 +759,7 @@ def parse_link(links: list[bytes], queues: list[bytes], channel: str) -> LinkRea
 def read_link(channel: str) -> LinkReading | None:
     """Read CAN link ``channel`` over rtnetlink, which needs no privilege; None where no CAN link has that name or the
     read fails."""
-    # rules-allow: swallowed-error — a link that does not read gives the stop the kind UNKNOWN
+    # rules-allow: swallowed-error — a link that does not read gives the stop the kind UNEXPLAINED
     try:
         with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, socket.NETLINK_ROUTE) as route:
             links = _dump(route, _RTM_GETLINK, _IFINFOMSG.pack(0, 0, 0, 0, 0))
@@ -756,13 +773,13 @@ def read_link(channel: str) -> LinkReading | None:
 def classify(at_stop: LinkReading | None, before: LinkReading | None, last: LinkReading | None) -> ChainStopKind:
     """The kind of a stop from its link at the stop, ``_STILL_S`` before ``last`` and at ``last``."""
     if at_stop is None or before is None or last is None:
-        return ChainStopKind.UNKNOWN
+        return ChainStopKind.UNEXPLAINED
     if last.state is CanState.ERROR_ACTIVE and last.tx_packets > at_stop.tx_packets:
         return ChainStopKind.NO_ACK
     still = last.tx_packets == before.tx_packets
     if last.state is CanState.ERROR_PASSIVE and last.queued > 0 and still and last.has_device:
         return ChainStopKind.SILENT_BOARD
-    return ChainStopKind.UNKNOWN
+    return ChainStopKind.UNEXPLAINED
 
 
 def _reading_text(reading: LinkReading | None) -> str:
