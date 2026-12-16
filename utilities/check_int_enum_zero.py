@@ -1,8 +1,7 @@
 """Check that each integer enum keeps 0 for an `INVALID` member, without importing the inspected code.
 
-The check reads the tracked production Python, with the scope of the code-smell check. An integer enum is a
-subclass of `IntEnum`, a subclass of `int` and `Enum`, or an `Enum` whose members all have literal integer
-values. A flag enum (`IntFlag`, `Flag`) is exempt: there 0 is the empty set.
+An integer enum is a subclass of `IntEnum`, a subclass of `int` and `Enum`, or an `Enum` whose members all have
+literal integer values. A flag enum (`IntFlag`, `Flag`) is exempt: there 0 is the empty set.
 """
 
 import ast
@@ -18,7 +17,7 @@ RULE = (
     'map the outside numbers to members where the value enters, and map an unknown number to INVALID.'
 )
 
-# The enums that broke the rule when the check landed. Remove an entry when its enum is fixed; add none.
+# Enums that break the rule. A fixed enum leaves this list, and a new enum never joins it.
 GRANDFATHERED = frozenset({
     (Path('model_server/positronic_model_server/protocol.py'), 'ProtocolVersion'),
     (Path('pimm/world.py'), 'TransportMode'),
@@ -63,22 +62,30 @@ def _literal_int(value: ast.expr) -> int | None:
     return literal if isinstance(literal, int) and not isinstance(literal, bool) else None
 
 
+def _ignored(value: ast.expr | None) -> set[str]:
+    """The names that `_ignore_` lists, as a list of names or as one string of them."""
+    try:
+        names = () if value is None else ast.literal_eval(value)
+    except (ValueError, TypeError):
+        return set()
+    return set(names.split() if isinstance(names, str) else names)
+
+
 def _members(node: ast.ClassDef) -> list[tuple[str, ast.expr]]:
-    return [
-        (target.id, statement.value)
+    assigned = [
+        (statement.targets[0].id, statement.value)
         for statement in node.body
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1
-        for target in statement.targets
-        # Enum leaves out the sunder (_x_), dunder (__x__) and private (__x) names.
-        if isinstance(target, ast.Name) and not (target.id.startswith('__') or target.id[0] == target.id[-1] == '_')
+        if isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
     ]
-
-
-def _is_integer_enum(node: ast.ClassDef, members: list[tuple[str, ast.expr]]) -> bool:
-    bases = _base_names(node)
-    if 'IntEnum' in bases or {'int', 'Enum'} <= bases:
-        return True
-    return 'Enum' in bases and all(_literal_int(value) is not None for _, value in members)
+    ignored = _ignored(dict(assigned).get('_ignore_'))
+    # Enum leaves out the sunder (_x_), dunder (__x__) and private (__x) names, and the names in `_ignore_`.
+    return [
+        (name, value)
+        for name, value in assigned
+        if not (name.startswith('__') or name[0] == name[-1] == '_' or name in ignored)
+    ]
 
 
 def _int_values(node: ast.ClassDef) -> dict[str, int | None] | None:
@@ -87,14 +94,21 @@ def _int_values(node: ast.ClassDef) -> dict[str, int | None] | None:
     `None` for a class that is no integer enum, or an enum base with no members.
     """
     members = _members(node)
-    if not members or not _is_integer_enum(node, members):
-        return None
     values: dict[str, int | None] = {}
     last: int | None = 0
     for name, value in members:
-        number = last + 1 if last is not None and _is_auto(value) else _literal_int(value)
+        if _is_auto(value):
+            number = None if last is None else last + 1
+        elif isinstance(value, ast.Name) and value.id in values:
+            number = values[value.id]
+        else:
+            number = _literal_int(value)
         values[name] = last = number
-    return values
+    bases = _base_names(node)
+    is_integer = 'IntEnum' in bases or {'int', 'Enum'} <= bases
+    # A plain Enum counts when its author wrote each number.
+    is_numbered = 'Enum' in bases and None not in values.values() and not any(_is_auto(value) for _, value in members)
+    return values if members and (is_integer or is_numbered) else None
 
 
 def _problem(values: Mapping[str, int | None]) -> str | None:

@@ -41,6 +41,16 @@ def test_an_alias_of_invalid_is_reported():
     assert problems(source) == [('State', 'gives 0 to IDLE')]
 
 
+def test_an_alias_by_name_takes_the_value_of_its_member():
+    source = 'class State(IntEnum):\n    INVALID = 0\n    IDLE = INVALID\n    RUN = 1\n    GO = RUN\n'
+    assert problems(source) == [('State', 'gives 0 to IDLE')]
+
+
+def test_names_in_ignore_are_not_members():
+    assert not problems("class State(IntEnum):\n    _ignore_ = ['IDLE']\n    INVALID = 0\n    IDLE = 0\n")
+    assert not problems("class State(IntEnum):\n    _ignore_ = 'IDLE RUN'\n    INVALID = 0\n    IDLE = 0\n")
+
+
 def test_auto_numbers_from_the_member_before():
     assert not problems('class State(IntEnum):\n    INVALID = 0\n    IDLE = auto()\n    RUN = enum.auto()\n')
     assert problems('class State(IntEnum):\n    IDLE = auto()\n    RUN = auto()\n') == [
@@ -64,7 +74,7 @@ def test_flag_enums_and_other_classes_are_exempt(source):
 
 
 def test_sunder_dunder_and_private_names_are_not_members():
-    assert not problems('class State(IntEnum):\n    _ignore_ = 0\n    __x__ = 0\n    __y = 0\n    INVALID = 0\n')
+    assert not problems('class State(IntEnum):\n    _ignore_ = []\n    __x__ = 0\n    __y = 0\n    INVALID = 0\n')
 
 
 def test_a_name_with_one_leading_underscore_is_a_member():
