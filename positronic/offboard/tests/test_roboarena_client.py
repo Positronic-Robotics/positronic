@@ -10,7 +10,7 @@ from positronic_wire import wire
 from websockets.exceptions import ConnectionClosedError
 
 from positronic.offboard import roboarena
-from positronic.offboard.client import ConnectRetries
+from positronic.offboard.client import ConnectRetries, Reply
 from positronic.offboard.tests.conftest import FakeClock
 
 
@@ -192,6 +192,13 @@ def test_an_inference_with_no_connection_dials_one_and_keeps_it():
 
     assert client._connection is connection
     connection.close.assert_not_called()
+
+
+def test_infer_reply_gives_the_answer_and_the_bytes_that_carried_it():
+    answer = serialize({'actions': [0.0] * 8})
+    connection = MagicMock(**{'recv.return_value': answer})
+
+    assert _client(connection).infer_reply({}) == Reply({'actions': [0.0] * 8}, answer)
 
 
 def test_a_reset_with_no_connection_dials_one_and_sends_the_keyed_reset():
