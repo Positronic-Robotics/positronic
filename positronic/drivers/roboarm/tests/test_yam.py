@@ -4590,6 +4590,16 @@ def test_the_shutdown_releases_an_arm_that_the_open_holds_where_it_lies_with_no_
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], FALLEN, atol=0.005)
 
 
+def test_an_open_that_a_hot_motor_refuses_holds_an_arm_that_lies_away_from_its_parking_pose(rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.vendor.temp_rotor[2] = 60.0
+    rig.tick(10)
+
+    assert rig.vendor.closed
+    assert rig.driver._arm_hold.state is yam._Hold.HELD
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], FALLEN, atol=0.005)
+
+
 def test_the_shutdown_parks_an_arm_that_a_call_moved_from_where_the_open_held_it(world, rig):
     rig.vendor._pos[:6] = FALLEN
     rig.ready()
