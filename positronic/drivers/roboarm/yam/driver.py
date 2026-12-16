@@ -1534,6 +1534,10 @@ class _Arm(DriverRun[command.CommandType]):
         except Exception:
             logger.exception('The arm is parked, but its state could not be published')
 
+    def _let_go_unparked(self) -> None:
+        logger.error(_RELEASED_UNPARKED)
+        self.hold.let_go()
+
     def shutdown(self, *, withhold_readings: bool) -> Generator[pimm.Command, None, None]:
         """Park and release a free arm. Release it with no park where the control loop of the chain stopped, or where a
         hold or a lift runs. ``withhold_readings`` keeps a fault already on the state and the grip there."""
@@ -1574,10 +1578,6 @@ class _Arm(DriverRun[command.CommandType]):
                     return
                 logger.exception('Could not hold the arm; shutdown remains blocked')
             yield self.limiter.wait()
-
-    def _let_go_unparked(self) -> None:
-        logger.error(_RELEASED_UNPARKED)
-        self.hold.let_go()
 
     def _reserved(
         self, q: np.ndarray, asked: np.ndarray, target: np.ndarray
@@ -1952,6 +1952,15 @@ class Robot(pimm.ControlSystem):
         for call in self.set_bounds.incoming():
             call.set_exception(RuntimeError('the arm takes a box only at rest, and a blocking move ran'))
 
+    @staticmethod
+    def _start_or_hold(arm: _Arm, clock: pimm.Clock, held: str | None) -> Generator[pimm.Command, None, _Serving]:
+        """Move a free, parked arm to the start pose. Hold the arm where it lies until a ready or a recover call, for
+        the reason ``held`` that ``_Arm.holds_at_open`` gave."""
+        if held is not None:
+            return _Serving(*arm.hold_where_it_lies(held))
+        joints, grip, missed = yield from arm.go_to_start()
+        return _Serving(joints, grip, missed, idle_since=clock.now())
+
     def _drive_chain(
         self,
         kinematics: YamKinematics,
@@ -2038,15 +2047,6 @@ class Robot(pimm.ControlSystem):
         if fault is not None:
             raise fault
         return lost
-
-    @staticmethod
-    def _start_or_hold(arm: _Arm, clock: pimm.Clock, held: str | None) -> Generator[pimm.Command, None, _Serving]:
-        """Move a free, parked arm to the start pose. Hold the arm where it lies until a ready or a recover call, for
-        the reason ``held`` that ``_Arm.holds_at_open`` gave."""
-        if held is not None:
-            return _Serving(*arm.hold_where_it_lies(held))
-        joints, grip, missed = yield from arm.go_to_start()
-        return _Serving(joints, grip, missed, idle_since=clock.now())
 
     @staticmethod
     def _answer_start_calls(asked: list[pimm.calls.Call[None, None]], missed: Exception | None) -> None:
