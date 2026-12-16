@@ -382,7 +382,8 @@ class _Arm(DriverRun[command.CommandType]):
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
     # How long a recovery may run before the driver counts the connection as lost. libfranka waits for the answer of
-    # the control box with no deadline, and pf first stops a stuck control loop, which takes up to 10 s.
+    # the control box with no deadline, and pf first stops a stuck control loop, which takes up to 10 s. The wait ends
+    # at the deadline only where pf releases the GIL in `recover_from_errors`.
     _RECOVERY_DEADLINE_S = 15.0
     # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
     _LOOP_HZ = 1000
