@@ -20,6 +20,7 @@ itself once either half stops working, and resumes from wherever it finds the ar
 """
 
 import contextlib
+import enum
 import logging
 from collections.abc import Callable, Generator, Iterator, Sequence
 from types import SimpleNamespace
@@ -163,6 +164,16 @@ def _connect(ip: str) -> Any:
             driver.cleanup()
         raise
     return driver
+
+
+class _Travel(enum.Enum):
+    """How a travel of the arm ends."""
+
+    ARRIVED = enum.auto()
+    GUARDED = enum.auto()  # at the edge of the guard, short of the joints asked
+    FAULTED = enum.auto()  # the link dropped or a joint ran too fast
+    TIMED_OUT = enum.auto()
+    STOPPED = enum.auto()  # the run stopped first
 
 
 class _Arm(DriverRun[command.CommandType]):
@@ -623,7 +634,7 @@ class _Arm(DriverRun[command.CommandType]):
             while not self.should_stop.value:
                 if not once:
                     yield from self.taking_control(while_faulted=while_faulted)
-                self.at_home = yield from self.travel_to(joints, 'the pose it opens at')
+                self.at_home = (yield from self.travel_to(joints, 'the pose it opens at')) is _Travel.ARRIVED
                 if once or not (self.link_down or self.overspeed):
                     return
         finally:
@@ -648,8 +659,8 @@ class _Arm(DriverRun[command.CommandType]):
 
     def travel_to(
         self, joints: np.ndarray, what: str, *, at_teardown: bool = False, past_guard: bool = False
-    ) -> Generator[pimm.Command, None, bool]:
-        """Put the arm at ``joints`` and yield until it reads back there; return whether it arrived.
+    ) -> Generator[pimm.Command, None, _Travel]:
+        """Put the arm at ``joints`` and yield until it reads back there, and say how the travel ends.
 
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
@@ -661,6 +672,7 @@ class _Arm(DriverRun[command.CommandType]):
         if past_guard and not np.array_equal(target, wanted):
             logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
             target = wanted
+        arrived = _Travel.ARRIVED if np.array_equal(target, wanted) else _Travel.GUARDED
         self._target = self._wanted = target
         self._anchor = self._travel_to = None
         self._goal_time = max(_MIN_MOVE_TIME_S, float(np.max(np.abs(target - self.q))) / _MOVE_SPEED)
@@ -674,19 +686,19 @@ class _Arm(DriverRun[command.CommandType]):
                 yield self.limiter.wait()
                 self.read()
                 if bool(np.all(np.abs(self.q - target) < self._arrived_tol)):
-                    return True
+                    return arrived
                 if self.link_down:
                     logger.error(f'The arm at {self.ip} stopped answering on its way to {what}')
-                    return False
+                    return _Travel.FAULTED
                 if self.overspeed:  # a joint past its limit faults the controller and drops the arm
                     self.stand_down()
                     logger.error(f'The arm at {self.ip} ran too fast on its way to {what}; it holds where it is')
-                    return False
+                    return _Travel.FAULTED
                 if self.clock.now() >= deadline:  # a goal left there moves the arm once nothing blocks it
                     self.hold()
                     logger.error(f'The arm at {self.ip} stopped at {np.round(self.q, 3)}, short of {what}')
-                    return False
-            return False  # the run stops before the arm arrives
+                    return _Travel.TIMED_OUT
+            return _Travel.STOPPED
         finally:
             self._goal_time = _STREAM_GOAL_TIME_S  # what a streamed setpoint is paced by
 
