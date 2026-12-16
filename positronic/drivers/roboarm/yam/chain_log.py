@@ -668,8 +668,6 @@ class ChainStopKind(enum.IntEnum):
     UNEXPLAINED = 3  # the link reads as neither kind above, or does not read
 
 
-_CLASSIFY_S = 3.0  # a stop gets its kind this long after it
-_STILL_S = 1.0  # a silent board sent no frame in this time
 # The numbers of linux/netlink.h, rtnetlink.h, if_arp.h, if_link.h, can/netlink.h, pkt_sched.h and gen_stats.h
 _NLMSG_HEADER = struct.Struct('=IHHII')
 _IFINFOMSG = struct.Struct('=BxHiII')
@@ -698,24 +696,6 @@ def _attributes(data: bytes) -> dict[int, bytes]:
         found[kind & 0x3FFF] = data[offset + 4 : offset + length]
         offset += max((length + 3) & ~3, 4)
     return found
-
-
-def _dump(route: socket.socket, message_type: int, header: bytes) -> list[bytes]:
-    """The payload of each message of one rtnetlink dump. A dump that a change of the links interrupts runs again."""
-    route.send(_NLMSG_HEADER.pack(_NLMSG_HEADER.size + len(header), message_type, _NLM_F_DUMP_REQUEST, 0, 0) + header)
-    payloads, interrupted = [], False
-    while True:
-        data, offset = route.recv(1 << 16), 0
-        while offset < len(data):
-            length, kind, flags, _, _ = _NLMSG_HEADER.unpack_from(data, offset)
-            interrupted |= bool(flags & _NLM_F_DUMP_INTR)
-            if kind == _NLMSG_DONE:
-                return _dump(route, message_type, header) if interrupted else payloads
-            if kind == _NLMSG_ERROR:
-                error = -struct.unpack_from('=i', data, offset + _NLMSG_HEADER.size)[0]
-                raise OSError(error, os.strerror(error))
-            payloads.append(data[offset + _NLMSG_HEADER.size : offset + length])
-            offset += (length + 3) & ~3
 
 
 def _queued(queues: list[bytes], ifindex: int) -> int:
@@ -756,6 +736,24 @@ def parse_link(links: list[bytes], queues: list[bytes], channel: str) -> LinkRea
     return None
 
 
+def _dump(route: socket.socket, message_type: int, header: bytes) -> list[bytes]:
+    """The payload of each message of one rtnetlink dump. A dump that a change of the links interrupts runs again."""
+    route.send(_NLMSG_HEADER.pack(_NLMSG_HEADER.size + len(header), message_type, _NLM_F_DUMP_REQUEST, 0, 0) + header)
+    payloads, interrupted = [], False
+    while True:
+        data, offset = route.recv(1 << 16), 0
+        while offset < len(data):
+            length, kind, flags, _, _ = _NLMSG_HEADER.unpack_from(data, offset)
+            interrupted |= bool(flags & _NLM_F_DUMP_INTR)
+            if kind == _NLMSG_DONE:
+                return _dump(route, message_type, header) if interrupted else payloads
+            if kind == _NLMSG_ERROR:
+                error = -struct.unpack_from('=i', data, offset + _NLMSG_HEADER.size)[0]
+                raise OSError(error, os.strerror(error))
+            payloads.append(data[offset + _NLMSG_HEADER.size : offset + length])
+            offset += (length + 3) & ~3
+
+
 def read_link(channel: str) -> LinkReading | None:
     """Read CAN link ``channel`` over rtnetlink, which needs no privilege; None where no CAN link has that name or the
     read fails."""
@@ -788,6 +786,10 @@ def _reading_text(reading: LinkReading | None) -> str:
     state = 'no state' if reading.state is None else reading.state.name
     device = '' if reading.has_device else ', no device'
     return f'{state}, tx_packets {reading.tx_packets}, {reading.queued} queued{device}'
+
+
+_CLASSIFY_S = 3.0  # a stop gets its kind this long after it
+_STILL_S = 1.0  # a silent board sent no frame in this time
 
 
 class StopDiagnosis:
