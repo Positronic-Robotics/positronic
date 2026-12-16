@@ -281,6 +281,11 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
 
 
+def test_bimanual_refuses_arms_that_are_not_the_two_sides():
+    with pytest.raises(ValueError, match=r"bimanual wires the arms \['left', 'right'\], got \['left', 'middle'\]"):
+        embodiment.bimanual('bimanual', {keys.LEFT_ARM: MagicMock(), 'middle': MagicMock()}, {})
+
+
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
     """A shadow of ``Dagger`` goes through ``Serializers.command``, and the rig's command goes through its channel."""
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
@@ -303,6 +308,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             obstacles=MagicMock(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
+        embodiment.bimanual: embodiment.bimanual('bimanual', {side: MagicMock() for side in keys.BIMANUAL_ARMS}, {}),
         embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),
     }
     factories = {value.target for value in vars(embodiment).values() if isinstance(value, cfn.Config)}
