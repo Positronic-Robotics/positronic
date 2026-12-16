@@ -170,7 +170,7 @@ class _Travel(enum.Enum):
     """How a travel of the arm ends."""
 
     ARRIVED = enum.auto()
-    GUARDED = enum.auto()  # at the edge of the guard, short of the joints asked
+    CUT = enum.auto()  # where the joint limits or the guard cut the joints asked
     FAULTED = enum.auto()  # the link dropped or a joint ran too fast
     TIMED_OUT = enum.auto()
     STOPPED = enum.auto()  # the run stopped first
@@ -672,7 +672,7 @@ class _Arm(DriverRun[command.CommandType]):
         if past_guard and not np.array_equal(target, wanted):
             logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
             target = wanted
-        arrived = _Travel.ARRIVED if np.array_equal(target, wanted) else _Travel.GUARDED
+        arrived = _Travel.ARRIVED if np.array_equal(target, joints) else _Travel.CUT
         self._target = self._wanted = target
         self._anchor = self._travel_to = None
         self._goal_time = max(_MIN_MOVE_TIME_S, float(np.max(np.abs(target - self.q))) / _MOVE_SPEED)

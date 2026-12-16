@@ -833,6 +833,20 @@ def test_a_ready_call_whose_travel_home_a_joint_runs_too_fast_in_answers_with_th
         fast.result()
 
 
+def test_a_ready_call_fails_while_the_joint_limits_hold_the_arm_short_of_home(world):
+    arm = FakeArm()
+    past_the_limit = [10.0, *HOME[1:]]
+    driver = trossen_driver.Robot('192.168.1.4', past_the_limit, connect=lambda ip: arm)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    loop = driver.run(StopFlag(), MockClock())
+
+    short = caller(None)
+    _answered(loop, short)
+    with pytest.raises(RuntimeError, match='short of'):
+        short.result()
+
+
 def test_a_sync_grip_answers_once_the_fingers_read_back_at_it(world):
     arm = FakeArm()
     driver, _, loop = _driven(arm)
