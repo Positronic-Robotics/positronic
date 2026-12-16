@@ -346,7 +346,7 @@ RULE = (
     'map the outside numbers to members where the value enters, and map an unknown number to INVALID.'
 )
 
-LIST_PATH = 'utilities/int_enum_zero_grandfathered.toml'
+LIST_PATH = Path('utilities/int_enum_zero_grandfathered.toml')
 
 
 def grandfathered(text: str) -> frozenset[tuple[Path, str]]:
@@ -367,7 +367,7 @@ def _base_list(ref: str) -> tuple[str, frozenset[tuple[Path, str]]] | None:
     if not base:
         print(f'base {ref!r} does not resolve; the list is not compared with a base', file=sys.stderr)
         return None
-    raw = _git('show', f'{base}:{LIST_PATH}')
+    raw = _git('show', f'{base}:{LIST_PATH.as_posix()}')
     if raw is None:
         print(f'{base} holds no {LIST_PATH}; the list is not compared with a base', file=sys.stderr)
         return None

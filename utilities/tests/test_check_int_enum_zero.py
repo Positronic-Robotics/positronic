@@ -224,7 +224,7 @@ def test_check_splits_new_violations_from_stale_entries():
     assert stale == [(Path('fixed.py'), 'Fixed'), (Path('gone.py'), 'Gone')]
 
 
-LIST = check_int_enum_zero.LIST_PATH
+LIST = check_int_enum_zero.LIST_PATH.as_posix()
 BROKEN = 'class {}(IntEnum):\n    IDLE = 0\n'
 
 
