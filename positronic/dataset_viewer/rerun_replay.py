@@ -291,10 +291,6 @@ _ACTION_FPS = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_FPS}'
 _ACTION_HORIZON = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_HORIZON_SEC}'
 
 
-# The clocks that the start of a chunk is on.
-_WORLD_CLOCKS = (HARNESS_WORLD, EMITTED_WORLD)
-
-
 def _coordinates(sig: Signal, timelines: Iterable[str]) -> list[tuple[int, ...]]:
     """The coordinates of each sample of ``sig`` on ``timelines``."""
     return list(zip(*(np.asarray(sig.timestamps(name)).tolist() for name in timelines), strict=True))
@@ -340,7 +336,8 @@ class _PlanTiming:
             rows.append(table[steps])
         due_ns = np.concatenate(due)
         order = np.argsort(due_ns, kind='stable')
-        clocks = tuple(clock for clock in _WORLD_CLOCKS if clock in self.timelines)
+        # A due time is on the world clock, so it holds on each world timeline that the chunk has.
+        clocks = tuple(clock for clock in self.timelines if clock in (HARNESS_WORLD, EMITTED_WORLD, RECEIVED_WORLD))
         return PlayedSteps(clocks, due_ns[order], np.concatenate(rows)[order])
 
 
