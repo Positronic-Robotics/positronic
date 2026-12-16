@@ -2,12 +2,18 @@
 
 An integer enum subclasses `IntEnum`, or `int` and `Enum`, or is an `Enum` with an integer literal for a member; a
 flag enum is exempt. The check reads the members as `enum` does in Python 3.11 to 3.13, and reports each form that
-it cannot read.
+it cannot read. The list of the old enums only shrinks against the base: `--base REF`, else `$RATCHET_BASE`, else
+`origin/main`.
 """
 
+import argparse
 import ast
+import os
 import re
-from collections.abc import Iterable, Iterator, Mapping
+import subprocess
+import sys
+import tomllib
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import astuple, dataclass, field
 from pathlib import Path
 
@@ -341,34 +347,54 @@ RULE = (
     'map the outside numbers to members where the value enters, and map an unknown number to INVALID.'
 )
 
-# Enums that break the rule. A fixed enum leaves this list, and a new enum never joins it.
-GRANDFATHERED = frozenset({
-    (Path('model_server/positronic_model_server/protocol.py'), 'ProtocolVersion'),
-    (Path('pimm/world.py'), 'TransportMode'),
-    (Path('positronic/cli/account/gateway.py'), 'Fault'),
-    (Path('positronic/drivers/gripper/robotiq.py'), 'Activation'),
-    (Path('positronic/drivers/gripper/robotiq.py'), 'Fingers'),
-    (Path('positronic/drivers/roboarm/__init__.py'), 'RobotStatus'),
-    (Path('positronic/drivers/roboarm/cron/controller.py'), 'MotionMode'),
-    (Path('positronic/drivers/roboarm/cron/controller.py'), 'PowerState'),
-    (Path('positronic/drivers/roboarm/yam/chain_log.py'), 'MotorStatus'),
-    (Path('positronic/telemetry.py'), 'Level'),
-    (Path('positronic/teleop/service.py'), 'Button'),
-})
+LIST_PATH = 'utilities/int_enum_zero_grandfathered.toml'
 
 
-def main() -> int:
+def grandfathered(text: str) -> frozenset[tuple[Path, str]]:
+    """The entries of a list: the TOML maps each path to the names of its enums that break the rule."""
+    return frozenset((Path(path), enum) for path, enums in tomllib.loads(text).items() for enum in enums)
+
+
+def _git(*args: str) -> str | None:
+    result = subprocess.run(['git', *args], capture_output=True, text=True, timeout=10, check=False)
+    return result.stdout if result.returncode == 0 else None
+
+
+def _base_list(ref: str) -> tuple[str, frozenset[tuple[Path, str]]] | None:
+    """The list at the merge-base with `ref`, or at `ref` itself where they share no history; None names no base."""
+    base = (
+        _git('merge-base', 'HEAD', ref) or _git('rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}') or ''
+    ).strip()
+    if not base:
+        print(f'base {ref!r} does not resolve; the list is not compared with a base', file=sys.stderr)
+        return None
+    raw = _git('show', f'{base}:{LIST_PATH}')
+    if raw is None:
+        print(f'{base} holds no {LIST_PATH}; the list is not compared with a base', file=sys.stderr)
+        return None
+    return base, grandfathered(raw)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Check that each integer enum keeps 0 for INVALID.')
+    parser.add_argument('--base', help='the base ref (else $RATCHET_BASE, else origin/main)')
+    args = parser.parse_args(argv)
     root = Path.cwd()
+    list_file = root / LIST_PATH
+    listed = grandfathered(list_file.read_text()) if list_file.exists() else frozenset()
     sources = {path: (root / path).read_text() for path in python_paths(root)}
-    new, stale = check(sources, GRANDFATHERED)
+    new, stale = check(sources, listed)
+    revision, base_listed = _base_list(args.base or os.environ.get('RATCHET_BASE') or 'origin/main') or (None, listed)
+    added = sorted(listed - base_listed)
     for item in new:
         print(f'{item.path}:{item.line}: {item.enum} {item.problem}')
-    if new:
+    for path, enum in added:
+        print(f'{path}: {enum} is not in {LIST_PATH} at {revision}; fix the enum instead of adding an entry')
+    if new or added:
         print(RULE)
-    this_file = Path(*Path(__file__).parts[-2:])
     for path, enum in stale:
-        print(f'{path}: {enum} no longer breaks the rule; remove its entry from GRANDFATHERED in {this_file}')
-    return int(bool(new or stale))
+        print(f'{path}: {enum} no longer breaks the rule; remove its entry from {LIST_PATH}')
+    return int(bool(new or stale or added))
 
 
 if __name__ == '__main__':

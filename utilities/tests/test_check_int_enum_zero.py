@@ -224,26 +224,64 @@ def test_check_splits_new_violations_from_stale_entries():
     assert stale == [(Path('fixed.py'), 'Fixed'), (Path('gone.py'), 'Gone')]
 
 
-def test_main_fails_with_the_rule_and_each_stale_entry(tmp_path, monkeypatch, capsys):
-    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
-    (tmp_path / 'robot.py').write_text('from enum import IntEnum\n\n\nclass Status(IntEnum):\n    AVAILABLE = 0\n')
-    subprocess.run(['git', '-C', str(tmp_path), 'add', 'robot.py'], check=True)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(check_int_enum_zero, 'GRANDFATHERED', frozenset({(Path('gone.py'), 'Gone')}))
+LIST = check_int_enum_zero.LIST_PATH
+BROKEN = 'class {}(IntEnum):\n    IDLE = 0\n'
 
-    assert check_int_enum_zero.main() == 1
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == 'robot.py:4: Status gives 0 to AVAILABLE'
+
+def _commit(root: Path, files: dict[str, str]) -> str:
+    """Write the files into a repository at `root`, commit them, and return the sha."""
+    git = ['git', '-C', str(root), '-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false']
+    subprocess.run([*git, 'init', '-q'], check=True)
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    subprocess.run([*git, 'add', '-A'], check=True)
+    subprocess.run([*git, 'commit', '-qm', 'change'], check=True)
+    return subprocess.run([*git, 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_main_fails_with_the_rule_and_each_stale_entry(tmp_path, monkeypatch, capsys):
+    _commit(
+        tmp_path, {'robot.py': HEADER + 'class Status(IntEnum):\n    AVAILABLE = 0\n', LIST: '"gone.py" = ["Gone"]\n'}
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('RATCHET_BASE', raising=False)
+
+    assert check_int_enum_zero.main([]) == 1
+    out, err = capsys.readouterr()
+    lines = out.splitlines()
+    assert lines[0] == 'robot.py:3: Status gives 0 to AVAILABLE'
     assert lines[1:3] == check_int_enum_zero.RULE.splitlines()
-    assert lines[3].startswith('gone.py: Gone no longer breaks the rule; remove its entry from GRANDFATHERED')
+    assert lines[3] == f'gone.py: Gone no longer breaks the rule; remove its entry from {LIST}'
+    assert "base 'origin/main' does not resolve; the list is not compared with a base" in err
 
 
 def test_main_passes_on_an_enum_that_keeps_the_rule(tmp_path, monkeypatch, capsys):
-    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
-    (tmp_path / 'robot.py').write_text('from enum import IntEnum\n\n\nclass Status(IntEnum):\n    INVALID = 0\n')
-    subprocess.run(['git', '-C', str(tmp_path), 'add', 'robot.py'], check=True)
+    _commit(tmp_path, {'robot.py': HEADER + 'class Status(IntEnum):\n    INVALID = 0\n'})
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(check_int_enum_zero, 'GRANDFATHERED', frozenset())
 
-    assert check_int_enum_zero.main() == 0
+    assert check_int_enum_zero.main(['--base', 'HEAD']) == 0
+    assert capsys.readouterr().out == ''
+
+
+def test_an_entry_that_the_base_list_does_not_hold_fails(tmp_path, monkeypatch, capsys):
+    base = _commit(tmp_path, {'robot.py': HEADER + BROKEN.format('Old'), LIST: '"robot.py" = ["Old"]\n'})
+    _commit(
+        tmp_path,
+        {'robot.py': HEADER + BROKEN.format('Old') + BROKEN.format('New'), LIST: '"robot.py" = ["New", "Old"]\n'},
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert check_int_enum_zero.main(['--base', base]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f'robot.py: New is not in {LIST} at {base}; fix the enum instead of adding an entry'
+
+
+def test_an_entry_that_leaves_the_list_passes(tmp_path, monkeypatch, capsys):
+    fixed = 'class Fixed(IntEnum):\n    INVALID = 0\n    IDLE = 1\n'
+    base = _commit(tmp_path, {'robot.py': HEADER + BROKEN.format('Old'), LIST: '"robot.py" = ["Fixed", "Old"]\n'})
+    _commit(tmp_path, {'robot.py': HEADER + BROKEN.format('Old') + fixed, LIST: '"robot.py" = ["Old"]\n'})
+    monkeypatch.chdir(tmp_path)
+
+    assert check_int_enum_zero.main(['--base', base]) == 0
     assert capsys.readouterr().out == ''
