@@ -248,6 +248,8 @@ class TrialState:
     heads_ups: int
     # The start of this single-arm takeover on the service clock. No ordinary or bimanual trial has one.
     takeover: int | None = None
+    # When the tracking or camera evidence of this takeover expires on the service's monotonic clock.
+    valid_until: float | None = None
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -662,13 +664,37 @@ class TeleopService:
         tracked = (
             self._tracked_at_ns is not None and time.monotonic_ns() - self._tracked_at_ns < self.silence_limit * 1e9
         )
+        valid_until = None
+        if self._takeover_start is not None:
+            tracked = (
+                tracked
+                and self._sample.taken_ns >= self._takeover_start
+                and RIGHT in self._sample.buttons
+                and not self._connection_lost
+            )
+            valid_until = self._sample.taken_ns / 1e9 + self.silence_limit
+            for name in self._trial_cameras:
+                if name in self._images:
+                    valid_until = min(valid_until, self._seen[name] + self.FEED_SEC)
         return TrialState(
-            self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups, self._takeover_start
+            self._phase,
+            self._task,
+            control,
+            tuple(self._images),
+            tracked,
+            self._heads_ups,
+            self._takeover_start,
+            valid_until,
         )
 
     def state(self) -> TrialState:
         with self._locked():
             return self._state()
+
+    def page_snapshot(self) -> tuple[TrialState, CameraState]:
+        """Take the camera list and its expiry in the same trial, without an image arriving between the reads."""
+        with self._locked():
+            return self._state(), self.cameras()
 
     @staticmethod
     def _arm_name(arm: str | None) -> str:
@@ -713,10 +739,12 @@ class TeleopService:
             now = time.monotonic()
             recent = tuple(name for name, seen_at in self._seen.items() if now - seen_at < self.LIVE_SEC)
             # Between trials: the cameras of the station, and the cameras of the last run that are still live
-            names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
-            if self._takeover and self._phase is Phase.RUNNING:
-                # Only current images from this trial count during a takeover.
+            if self._takeover and self._phase in (Phase.READY_WAIT, Phase.RUNNING):
+                # An empty trial list means no cameras. Never substitute the previous trial's names.
+                names = self._trial_cameras
                 recent = tuple(name for name in self._images if now - self._seen[name] < self.FEED_SEC)
+            else:
+                names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
             live = tuple(name for name in names if name in recent)
             return CameraState(names, live, self._shown_camera(), self._chosen_camera)
 

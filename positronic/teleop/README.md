@@ -270,8 +270,8 @@ Conversion for training picks its own keys from the recording.
   the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
   again. A recenter of the headset does the same.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
-  images came in the last 30 s (also between trials), and the camera that the headset shows. During a running
-  takeover only the last 2 s of this trial count.
+  images came in the last 30 s (also between trials), and the camera that the headset shows. During a takeover only
+  images received in the last 2 s of this trial count, starting with an empty list at Ready.
 - In the headset, Y on the left controller works the video panel. On the PlayStation VR2 it is Triangle (△). A press
   of Y makes the next camera whose images come now the main camera. A hold of 1 s cycles the panel: on black with the
   camera, on black with the camera and no task (the control line and the hints stay), the text alone over the room
@@ -421,7 +421,8 @@ loaded machine. A press of Ready that the page does not show within 1 s is relea
 self-signed certificate of the page.
 
 For a single-arm [takeover](#take-over-from-a-model), start the scripted headset while the assigned trial waits
-for Ready. Use a service and script from the same build. Isolate the assigned trial on the service until
+for Ready. Run both on the same host and build. Use the loopback page URL so the script and service share
+the monotonic clock for tracking and image expiry. Isolate the assigned trial on the service until
 the script exits. Use `--trials=1 --handoffs=2` for two corrections in one trial. The script supplies the controller input.
 Configure DAgger on the run itself. On hardware, use the rig owner's approved motion settings and keep a supervisor
 at the stop through the return motion.

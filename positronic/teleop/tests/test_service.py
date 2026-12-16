@@ -2672,9 +2672,8 @@ class _PagePassingASampleAtEachPoll:
             right = buttons[webxr.RIGHT]
             if self._passes(right):
                 self._service.take_sample(positions, buttons)
-        state = self._service.state()
+        state, cameras = self._service.page_snapshot()
         self._answered(state.phase)
-        cameras = self._service.cameras()
         view = command.PageState(
             state.phase,
             state.control,
@@ -2683,6 +2682,7 @@ class _PagePassingASampleAtEachPoll:
             tracked=state.tracked,
             takeover=state.takeover,
             hold_sec=self._service.hold_sec,
+            valid_until=state.valid_until,
         )
         return connection.respond(200, json.dumps(view.to_json()))
 
@@ -2810,7 +2810,7 @@ class _CompletionPage(_PagePassingASampleAtEachPoll):
 
 @pytest.mark.timeout(60)
 def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_handoff(socket_path, runtime, caplog):
-    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, 5.1, intervention_license='operator-terms')
     policy = Dagger(_Grasp(), _policy(socket_path, takeover=True, cameras=[keys.EXTERIOR_IMAGE]))
     limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
     page = _CompletionPage(service)
@@ -2873,21 +2873,73 @@ def test_takeover_feeds_must_be_recent_and_belong_to_this_trial(service, socket_
     assert service.cameras().live == ()
 
 
-def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(service):
-    def lost_tracking(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=command.PageState(Phase.RUNNING, False, tracked=False).to_json())
+@pytest.mark.timeout(10)
+def test_a_takeover_with_no_cameras_cannot_use_the_last_trials_camera_at_ready(service, socket_path, connect):
+    first = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    first.close()
+    _until_phase(service, Phase.IDLE)
+    connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='declare its cameras'):
+        scripted_headset.drive(page=page.url, trials=1, handoffs=1)
+    assert service.phase is Phase.READY_WAIT
 
+
+@pytest.mark.timeout(10)
+def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(service):
+    class LoseTracking(_PagePassingASampleAtEachPoll):
+        def _passes(self, buttons: ControllerButtons | None) -> bool:
+            if buttons and buttons.presses[Button.A] == 2 and buttons.values[Button.B]:
+                service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: None})
+                return False
+            return True
+
+    settings = protocol.SessionParams(OperatorPosition.BACK, takeover=True, cameras=(keys.EXTERIOR_IMAGE,))
+    with LoseTracking(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
+        trial = pool.submit(
+            scripted_headset.drive, page=page.url, trials=1, handoffs=1, model_sec=0.1, trial_sec=0.1, min_hold_sec=0.05
+        )
+        service.wait_for_ready(settings, threading.Event())
+        while not trial.done():
+            service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+            if service.state().tracked:
+                service.next_frame(FRAME_REQUEST)
+            time.sleep(STATION_FRAME_SEC)
+        with pytest.raises(RuntimeError, match='lost tracking'):
+            trial.result()
+
+
+def test_scripted_headset_rejects_a_cached_live_snapshot_when_the_camera_expires(
+    service, socket_path, connect, monkeypatch
+):
+    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.3)
+    _readied_connection(service, socket_path, connect, session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE]))
+    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    trial, cameras = service.page_snapshot()
+    snapshot = command.PageState(
+        trial.phase,
+        trial.control,
+        cameras.names,
+        cameras.live,
+        tracked=trial.tracked,
+        takeover=trial.takeover,
+        hold_sec=service.hold_sec,
+        valid_until=trial.valid_until,
+    ).to_json()
+    assert cameras.live == cameras.names and trial.tracked
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot))
     with (
         _PagePassingASampleAtEachPoll(service) as server,
         ws_client.connect(server.url.replace('http:', 'ws:').split('#')[0]) as websocket,
-        httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(lost_tracking)) as client,
+        httpx.Client(base_url='http://localhost', transport=transport) as client,
     ):
         hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
         page = scripted_headset._Page(client, hand, strict=True)
-        trial = scripted_headset._Takeover(page, hand, 0.5)
-        with pytest.raises(RuntimeError, match='completion hold'):
-            trial._finish(6.0, lambda state: state.tracked and not state.control)
-        assert not any(hand.buttons)
+        assert page.state().live
+        time.sleep(0.31)
+        with pytest.raises(TimeoutError, match='Expired'):
+            page.state()
 
 
 def test_scripted_headset_refuses_a_late_matching_state(service):
@@ -3591,6 +3643,7 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'tracked': False,
         'takeover': None,
         'hold_sec': HOLD_SEC,
+        'valid_until': None,
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str

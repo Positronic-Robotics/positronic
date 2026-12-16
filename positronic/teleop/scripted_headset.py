@@ -159,19 +159,28 @@ class _Page:
         if not fields:
             return PageState(Phase.IDLE, control=False)
         state = PageState(**fields)
+        if self._strict and state.takeover is not None and state.tracked:
+            # The WebXR process can keep returning its last published state after the service stalls.
+            if state.valid_until is None or not time.monotonic() < state.valid_until:
+                raise TimeoutError('Expired headset tracking or camera state')
         return replace(state, phase=Phase(state.phase))
 
     def until(self, condition: Callable[[PageState], bool], within: float = math.inf) -> PageState | None:
         """The first page state that passes ``condition``, or ``None`` when none does within ``within`` seconds."""
         deadline = time.monotonic() + within
-        while (remaining := deadline - time.monotonic()) > 0:
+        while True:
+            remaining = deadline - time.monotonic()
+            if self._strict and remaining <= 0:
+                return None
             state = self.state(remaining if self._strict else math.inf)
             if self._strict and time.monotonic() > deadline:
                 raise TimeoutError('Late headset page state')
             if condition(state):
                 return state
-            time.sleep(min(_STATE_POLL_SEC, max(0.0, deadline - time.monotonic())))
-        return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(_STATE_POLL_SEC, remaining))
 
 
 def _press_until(
@@ -215,7 +224,12 @@ def _trial(page: _Page, hand: _Hand, trial_sec: float, stale_limit: float) -> No
         return
     hand.motion = (time.monotonic(), trial_sec)
     if page.until(lambda state: state.phase is not Phase.RUNNING, within=trial_sec) is None:
-        _press_until(page, hand, Button.B, lambda state: state.phase is not Phase.RUNNING)
+        hand.hold_complete()
+        try:
+            page.until(lambda state: state.phase is not Phase.RUNNING)
+        finally:
+            hand.buttons = _buttons()
+        time.sleep(hand.hold_sec)
     hand.motion = None
 
 
@@ -273,9 +287,15 @@ class _Takeover:
             return state.control == operator
 
         def hold(operator: bool, seconds: float) -> None:
-            changed = self._page.until(lambda state: not selected(state, operator), within=seconds)
-            if changed is not None or not selected(self._page.state(self._timeout), operator):
-                raise RuntimeError('Control changed during a scripted interval')
+            # Monitor for the full interval. The last read still gets a full response budget.
+            until = time.monotonic() + seconds
+            while True:
+                if not selected(self._page.state(self._timeout), operator):
+                    raise RuntimeError('Control changed during a scripted interval')
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(_STATE_POLL_SEC, remaining))
 
         self._press(Button.B, lambda state: state.phase is not Phase.READY_WAIT)
         if self._page.until(has_views, within=model_sec) is None:
@@ -346,6 +366,8 @@ def drive(
         check_finite_positive(value, name)
     check_finite_nonnegative(radius, 'radius')
     url = urlsplit(page)
+    if handoffs and url.hostname not in ('localhost', '127.0.0.1', '::1'):
+        raise ValueError('Scripted handoffs require the local service and its monotonic clock')
     key = parse_qs(url.fragment).get(PAIRING_FIELD, [''])[-1]
     if not key:
         raise ValueError(f'page must have the pairing key in its fragment, #{PAIRING_FIELD}=<key>, got {page!r}')
