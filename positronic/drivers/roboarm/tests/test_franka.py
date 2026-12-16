@@ -24,7 +24,7 @@ from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
+from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -3274,7 +3274,7 @@ def _blocked_recovery(blocked_s: float, world) -> tuple[FakeArm, MockClock, Any,
 def test_a_move_asked_while_the_driver_loop_was_blocked_is_refused_and_never_made(desk, world):
     """A recovery that blocks the loop past the limit leaves the move asked meanwhile with an asker that may have
     given up on it. The driver refuses it, so the arm does not move late."""
-    arm, _, answer, _ = _blocked_recovery(franka._Arm._LATE_START_S + 1, world)
+    arm, _, answer, _ = _blocked_recovery(Moves.STALL_S + 1, world)
 
     np.testing.assert_allclose(arm.targets[-1], PARK)
     assert answer.done()
@@ -3285,7 +3285,7 @@ def test_a_move_asked_while_the_driver_loop_was_blocked_is_refused_and_never_mad
 
 def test_a_move_asked_while_the_driver_loop_was_briefly_blocked_is_made(desk, world):
     """Under the limit the asker still waits for the move, so the arm makes it."""
-    arm, _, answer, _ = _blocked_recovery(franka._Arm._LATE_START_S - 1, world)
+    arm, _, answer, _ = _blocked_recovery(Moves.STALL_S - 1, world)
 
     np.testing.assert_allclose(arm.targets[-1], JOGGED)
     assert answer.result() is MoveStatus.ARRIVED

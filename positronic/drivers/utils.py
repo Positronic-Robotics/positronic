@@ -103,6 +103,9 @@ class Moves(Generic[T]):
     the whole travel answers a call within the tick it takes it, and so never has one in flight.
     """
 
+    # A loop run with no yield longer than this refuses each move that waited: its asker may have given up on it.
+    STALL_S = 30.0
+
     def __init__(self, sync_move: pimm.calls.ControlSystemHandler[T, MoveStatus], async_move: pimm.SignalReceiver[T]):
         self._sync_move = sync_move
         self._async_move = async_move
@@ -116,6 +119,8 @@ class Moves(Generic[T]):
         # Set by a move that does not arrive, cleared by the next that does: the device is not where it was put
         self.errored = False
         self._receipt: CommandReceipt | None = None  # the request read last, until the driver takes its receipt
+        self._resumed_at: float | None = None  # when the driver loop last ran again; None before it reports one
+        self._stalled = False  # a loop run since the last refusal went past `STALL_S` with no yield
 
     def __enter__(self) -> 'Moves[T]':
         return self
@@ -169,6 +174,33 @@ class Moves(Generic[T]):
             return None, None
         emitted = msg.time.get(EMITTED_WALL)  # every clock stamps this timeline from the host monotonic clock
         return pimm.message_value(msg), None if emitted is None else (time.monotonic_ns() - emitted) / 1e6
+
+    def resumed(self, now: float) -> None:
+        """The driver loop runs again at ``now``, after it gave control back to the world."""
+        self._resumed_at = now
+
+    def yielded(self, now: float) -> None:
+        """The driver loop gives control back to the world at ``now``."""
+        self._stalled |= self._resumed_at is not None and now - self._resumed_at > self.STALL_S
+
+    def refuse_after_stall(self, now: float, stalled: BaseException) -> bool:
+        """After a loop run longer than ``STALL_S`` with no yield, answer each call that waits with ``stalled`` and
+        drop the setpoint that waits. True where it did. A move in flight goes on, and the calls behind it get the
+        refusal when it ends."""
+        if self._resumed_at is None or (not self._stalled and now - self._resumed_at <= self.STALL_S):
+            return False
+        if self.busy:
+            self._stalled = True
+            return False
+        self._stalled, self._resumed_at = False, now
+        refused = 0
+        while (call := next(self._sync_move.incoming(), None)) is not None:
+            call.set_exception(stalled)
+            refused += 1
+        dropped = pimm.read_updated(self._async_move) is not None
+        if refused or dropped:
+            logger.warning(f'Refused {refused} calls and dropped {int(dropped)} setpoints: {stalled}')
+        return True
 
     def drain_async(self) -> None:
         """Discard the streamed setpoint that waits, if there is one."""
