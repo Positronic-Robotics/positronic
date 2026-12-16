@@ -24,7 +24,7 @@ from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
+from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -175,7 +175,8 @@ class FakeArm:
     set, is what every call but ``stop`` raises, ``ik_raises`` what only the solver raises,
     ``recover_raises`` what only ``recover_from_errors`` raises, and ``stop_raises`` what only ``stop``
     raises; ``error`` is the vendor fault flag every state carries beside ``error_message``, and
-    ``recover_clears`` whether a recovery puts it back to 0.
+    ``recover_clears`` whether a recovery puts it back to 0. ``during_recovery``, once set, runs inside each
+    ``recover_from_errors``, as the time that a recovery blocks the caller.
     """
 
     def __init__(self, q, *, polls_to_reach: int = 2, goal_status: 'franka.pf.GoalStatus | None' = None):
@@ -189,6 +190,7 @@ class FakeArm:
         self.raises_once: Exception | None = None
         self.ik_raises: Exception | None = None
         self.recover_raises: Exception | None = None
+        self.during_recovery: Callable[[], None] | None = None
         self.stop_raises: Exception | None = None
         self.recover_clears = False
         self.polls_to_reach = polls_to_reach
@@ -249,6 +251,8 @@ class FakeArm:
 
     def recover_from_errors(self) -> bool:
         self._record(Call.RECOVER_FROM_ERRORS)
+        if self.during_recovery is not None:
+            self.during_recovery()
         if self.recover_raises is not None:
             raise self.recover_raises
         if self.recover_clears:
@@ -3239,6 +3243,52 @@ def test_a_recovery_no_console_asked_for_puts_the_vendor_throw_on_the_state(desk
     [error] = _errors(states)
     assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
     assert 'control command rejected' in str(error)
+
+
+def _blocked_recovery(blocked_s: float, world) -> tuple[FakeArm, MockClock, Any, Any]:
+    """A run whose arm errs, with a sync move asked while one recovery blocks the loop for ``blocked_s`` and then
+    clears the fault. Returns the arm, the clock, the answer of the move and the paced loop."""
+    arm = FakeArm(PARK)
+    arm.recover_clears = True
+    driver = _driver(arm)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    move = _mover(world, driver)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.error = 1
+
+    def block() -> None:
+        clock.advance(blocked_s)
+        answer.append(move(command.JointPosition(JOGGED)))
+        arm.during_recovery = None
+
+    answer: list = []
+    arm.during_recovery = block
+    for _ in range(6):
+        next(loop)
+    return arm, clock, answer[0], loop
+
+
+def test_a_move_asked_while_the_driver_loop_was_blocked_is_refused_and_never_made(desk, world):
+    """A recovery that blocks the loop past the limit leaves the move asked meanwhile with an asker that may have
+    given up on it. The driver refuses it, so the arm does not move late."""
+    arm, _, answer, _ = _blocked_recovery(Moves.STALL_S + 1, world)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK)
+    assert answer.done()
+    with pytest.raises(DeviceFault, match='did not run for over') as refused:
+        answer.result()
+    assert refused.value.kind is FaultKind.ARM
+
+
+def test_a_move_asked_while_the_driver_loop_was_briefly_blocked_is_made(desk, world):
+    """Under the limit the asker still waits for the move, so the arm makes it."""
+    arm, _, answer, _ = _blocked_recovery(Moves.STALL_S - 1, world)
+
+    np.testing.assert_allclose(arm.targets[-1], JOGGED)
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_an_arm_with_no_fault_nobody_called_runs_no_recovery(desk, world):

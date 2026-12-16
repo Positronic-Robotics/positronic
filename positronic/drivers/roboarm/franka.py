@@ -26,6 +26,7 @@ from positronic.drivers.utils import (
     MoveStatus,
     RecoveryOutcome,
     RecoveryStep,
+    StallRefusal,
     log_failure,
 )
 
@@ -545,6 +546,18 @@ class _Arm(DriverRun[command.CommandType]):
         cause = self.disconnect_cause or RuntimeError('the driver has no connection')
         return device_fault(cause, FaultKind.ARM, self.no_connection)
 
+    def _refuse_late_moves(self) -> None:
+        """Refuse each move that waited through a stall of the loop, the move held through an error too."""
+        stalled = DeviceFault(
+            f'the driver loop did not run for over {self.moves.STALL_S:g} s, so the arm makes no move asked before',
+            FaultKind.ARM,
+        )
+        refusal = self.moves.refuse_after_stall(self.clock.now(), stalled)
+        if refusal is StallRefusal.REFUSED and self._held is not None:
+            self._held[0].set_exception(stalled)
+            self._held = None
+            logger.warning(f'Refused the move held through an error: {stalled}')
+
     def hold_through_error(self, st: pf.State, entered: bool, outcome: 'RecoveryOutcome') -> None:
         """Take one tick of an arm error for the sync move that waits on it.
 
@@ -556,6 +569,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._error_started, self._q_at_error, self._moved_in_error = now, st.q, 0.0
         self._moved_in_error = max(self._moved_in_error, float(np.max(np.abs(st.q - self._q_at_error))))
         self.moves.drain_async()
+        self._refuse_late_moves()
         if self._held is None:
             asked = self.moves.next_request()
             self._held = (asked, self.moves.take()) if isinstance(asked, pimm.calls.Call) else None
@@ -575,6 +589,7 @@ class _Arm(DriverRun[command.CommandType]):
         self,
     ) -> tuple[pimm.calls.Call[command.CommandType, MoveStatus] | command.CommandType | None, CommandReceipt | None]:
         """The sync move held through an error, before anything ``moves`` is asked for, with its receipt."""
+        self._refuse_late_moves()
         if self._held is not None:
             held, self._held = self._held, None
             return held
@@ -1673,11 +1688,15 @@ class Robot(pimm.ControlSystem):
             self._start(session, arm, brakes)
             yield from self._park_if_connected(arm, brakes)
             control_calls_due_at = clock.now()
+            arm.moves.resumed(clock.now())
             while not should_stop.value:
                 control_calls_due = clock.now() >= control_calls_due_at
                 if control_calls_due:
                     control_calls_due_at = clock.now() + self._CONTROL_CALL_PERIOD_S
-                yield from self._tick(session, arm, brakes, control_calls_due)
+                for command in self._tick(session, arm, brakes, control_calls_due):
+                    arm.moves.yielded(clock.now())
+                    yield command
+                    arm.moves.resumed(clock.now())
             yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
 
