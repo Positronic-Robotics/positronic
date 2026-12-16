@@ -45,6 +45,7 @@ from ..guard import BOUNDS_AT_REST_S, SetpointRest
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..obstacles import NO_OBSTACLES, Obstacles
 from ..servo import Servo
+from ..stream_cap import capped_turns, capped_turns_in_range, stop_speed
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -710,16 +711,6 @@ class _Arm(DriverRun[command.CommandType]):
         if receipt is not None:
             receipt.applied()
 
-    def _stop_speed(self, distance: np.ndarray | float, dt: float) -> np.ndarray:
-        """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of
-        ``distance`` at the acceleration cap. Zero for a distance that is not positive.
-
-        The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to
-        stop in, and the speed of the next step is then ``accel * dt`` lower at most, for any ``dt``."""
-        accel = self._stream.max_joint_accel_rad_s2
-        brake = accel * dt
-        return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
-
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None = None) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
@@ -735,12 +726,6 @@ class _Arm(DriverRun[command.CommandType]):
         low, high = self._step_range(sent, step, cap)
         return self._obstacle_check.clear_step(sent, self._measured_joints, step, rate, low, high, cap is None)
 
-    def _capped_turns(self, cap: _Cap) -> tuple[np.ndarray, np.ndarray]:
-        """The least and the most turn of each joint in a step of ``cap`` whose mean speed changes from ``cap.speed``
-        within the acceleration cap."""
-        coast, change = cap.speed * cap.elapsed, self._stream.max_joint_accel_rad_s2 * cap.elapsed**2
-        return coast - change, coast + change
-
     def _step_range(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None) -> tuple[np.ndarray, np.ndarray]:
         """The least and the most turn of each joint in the step from ``sent`` that ``_kept_clear`` gives: within the
         joint range, or no farther out of it than ``step``, and within the acceleration ``cap``."""
@@ -753,9 +738,10 @@ class _Arm(DriverRun[command.CommandType]):
             # Each joint changes its speed within the cap, can stop at its limits within it, and turns no farther than
             # the farthest joint of ``step``, as ``step`` does
             farthest, elapsed = float(np.max(np.abs(step))), cap.elapsed
-            least, most = self._capped_turns(cap)
-            least = np.maximum(least, -self._stop_speed(sent - lower, elapsed) * elapsed)
-            most = np.minimum(most, self._stop_speed(upper - sent, elapsed) * elapsed)
+            accel = self._stream.max_joint_accel_rad_s2
+            least, most = capped_turns(cap.speed, elapsed, accel)
+            least = np.maximum(least, -stop_speed(sent - lower, elapsed, accel) * elapsed)
+            most = np.minimum(most, stop_speed(upper - sent, elapsed, accel) * elapsed)
             least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
             low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
         return low, high
@@ -770,14 +756,14 @@ class _Arm(DriverRun[command.CommandType]):
         farthest = float(np.max(np.abs(step)))
         wanted = np.zeros_like(step)
         if farthest > 0:
-            wanted = step * (min(top, float(self._stop_speed(farthest, dt))) / farthest)
+            wanted = step * (min(top, float(stop_speed(farthest, dt, accel))) / farthest)
         # One scale for the change of every joint keeps the direction of the change
         change = wanted - speeds
         largest = float(np.max(np.abs(change)))
         if largest > accel * dt:
             change *= accel * dt / largest
         lower, upper = self._joint_range
-        return np.clip(speeds + change, -self._stop_speed(sent - lower, dt), self._stop_speed(upper - sent, dt))
+        return np.clip(speeds + change, -stop_speed(sent - lower, dt, accel), stop_speed(upper - sent, dt, accel))
 
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
@@ -805,7 +791,7 @@ class _Arm(DriverRun[command.CommandType]):
                 speeds = np.zeros_like(speeds)
             fastest = float(np.max(np.abs(speeds)))
             if not self._ramped and dt > 0 and fastest > 0:
-                stop = float(self._stop_speed(np.max(np.abs(target - sent)), dt))
+                stop = float(stop_speed(np.max(np.abs(target - sent)), dt, self._stream.max_joint_accel_rad_s2))
                 speeds = speeds * min(1.0, stop / fastest)
             top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
             joints = sent if dt <= 0 else sent + self._capped_speeds(sent, speeds, target, dt, top) * dt
@@ -841,16 +827,6 @@ class _Arm(DriverRun[command.CommandType]):
         model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
         return Servo(model, self._stream.servo)
 
-    def _servo_turns(self, sent: np.ndarray, cap: _Cap) -> tuple[np.ndarray, np.ndarray]:
-        """The least and the most turn of each joint in a servo step of ``cap`` from ``sent``: within the acceleration
-        cap, and short enough that the joint can stop inside its range. Where both cannot hold, the joint stops
-        sharper."""
-        lower, upper = self._joint_range
-        down = -self._stop_speed(sent - lower, cap.elapsed) * cap.elapsed
-        up = self._stop_speed(upper - sent, cap.elapsed) * cap.elapsed
-        least, most = self._capped_turns(cap)
-        return np.clip(least, down, up), np.clip(most, down, up)
-
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
         obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
@@ -874,7 +850,9 @@ class _Arm(DriverRun[command.CommandType]):
         cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
         # The plan keeps the acceleration cap at each instant. A mean speed over a short tick after a long one can still
         # change by more than the cap allows in the short tick
-        joints = np.clip(out.q - sent, *self._servo_turns(sent, cap)) + sent
+        accel = self._stream.max_joint_accel_rad_s2
+        turns = capped_turns_in_range(sent, self._joint_range, cap.speed, cap.elapsed, accel)
+        joints = np.clip(out.q - sent, *turns) + sent
         self.command_target(joints, grip, receipt, cap, goal=out.goal, from_servo=True)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
