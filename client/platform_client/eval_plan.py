@@ -727,7 +727,13 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     that `request_type` names.
     """
 
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample', 'dagger', 'resumes')
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (
+        *Cascade._OMITTED_WHEN_NONE,
+        'sample',
+        'dagger',
+        'dagger_operator',
+        'resumes',
+    )
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
@@ -748,19 +754,26 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     transaction_key: TransactionKey | None = Field(default=None, min_length=1)
     # The trials of the named eval this run takes. None runs every trial.
     sample: Sample | None = None
-    # A rig operator may take control of the arm and hand it back to the model in each episode.
+    # The headset wearer may take over and hand control back to the model in each episode.
     dagger: StrictBool | None = None
-    # The failed run of the same eval whose remaining trials this run takes. None runs every trial.
+    dagger_operator: Slugged[TeleopOperator] | None = None
+    # The failed run, of the same eval or tasks, whose remaining trials this run takes. None runs every trial.
     resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
     def _dagger_uses_an_attended_rig(self) -> Self:
+        if self.dagger_operator is not None and not self.dagger:
+            raise ValueError('dagger_operator requires dagger: true')
         if self.dagger and (
-            not isinstance(self.request_type, PrivateEval)
-            or self.names_an_eval
-            or self.rig_shape not in (RigShape.franka, RigShape.yam)
+            not isinstance(self.request_type, PrivateEval) or self.names_an_eval or not self.rig_shape.is_real_robot
         ):
-            raise ValueError('DAgger needs a private Franka or YAM plan with explicit tasks')
+            raise ValueError('DAgger needs a private plan with explicit tasks on a real robot')
+        if self.dagger:
+            entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
+            if any(entry.teleop is not None for entry in entries):
+                raise ValueError(
+                    'DAgger needs model endpoints. Remove endpoint teleop. Use dagger_operator for the wearer.'
+                )
         return self
 
     @property
@@ -834,17 +847,12 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         return self
 
     @model_validator(mode='after')
-    def _only_a_private_run_of_a_whole_named_eval_resumes_a_run(self) -> Self:
+    def _only_a_private_run_of_every_trial_resumes_a_run(self) -> Self:
         if self.resumes is None:
             return self
         if isinstance(self.request_type, NebiusCompetition):
             raise ValueError(
                 f'a nebius_competition plan resumes the run {self.resumes}: only a private_eval plan resumes one'
-            )
-        if not self.names_an_eval:
-            raise ValueError(
-                f'the plan states its tasks and resumes the run {self.resumes}: a resume takes the remaining trials of '
-                'the eval a plan names'
             )
         if self.sample is not None:
             raise ValueError(

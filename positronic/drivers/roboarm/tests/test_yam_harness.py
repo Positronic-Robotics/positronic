@@ -279,9 +279,9 @@ def box(request):
     return harness.guard_box()
 
 
-def _sent(case: harness.Case, box) -> reach_return.Ticks:
+def _sent(case: harness.Case, box, servo_on: bool = False) -> reach_return.Ticks:
     """The joints that the driver sent, from the first far target to the case end."""
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box)
+    trace = harness.run_case(case, servo_on, base_pose=harness.RIGHT_MOUNT, box=box)
     t = trace.times - trace.start_s
     inside = (t >= TIMING.hold_s) & (t <= trace.case.duration_s)
     return reach_return.Ticks(t[inside], trace.sent[inside, :6])
@@ -300,6 +300,17 @@ def pose_return(box) -> reach_return.Ticks:
 @pytest.fixture(scope='module')
 def turn_return(box) -> reach_return.Ticks:
     return _sent(harness.turn_return_case(TIMING), box)
+
+
+@pytest.fixture(scope='module')
+def servo_pose_return(box) -> reach_return.Ticks:
+    case = harness.reach_return_case(TIMING.hold_s, TIMING.far_s, TIMING.back_s, TIMING.rate_hz)
+    return _sent(case, box, servo_on=True)
+
+
+@pytest.fixture(scope='module')
+def servo_turn_return(box) -> reach_return.Ticks:
+    return _sent(harness.turn_return_case(TIMING), box, servo_on=True)
 
 
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
@@ -356,3 +367,20 @@ def test_a_turn_back_into_reach_turns_the_grip_less_than_30_degrees(turn_return)
     that keeps its posture stays near the end of the range of joint 6, and only the long way round reaches the
     target."""
     assert _grip_turn_rad(turn_return) < reach_return.MAX_GRIP_TURN_RAD
+
+
+def test_the_return_into_reach_on_the_servo_ends_at_the_pose_back_in_reach(servo_pose_return):
+    back = YamKinematics().fk(servo_pose_return.sent[-1]).translation
+    np.testing.assert_allclose(back, harness.RETURN_XYZ, atol=REACHED_M)
+
+
+def test_the_return_into_reach_on_the_servo_turns_the_grip_less_than_30_degrees(servo_pose_return):
+    assert _grip_turn_rad(servo_pose_return) < reach_return.MAX_GRIP_TURN_RAD
+
+
+def test_a_turn_back_into_reach_on_the_servo_moves_no_joint_past_the_speed_cap_in_a_tick(servo_turn_return):
+    assert np.max(np.abs(servo_turn_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
+
+
+def test_a_turn_back_into_reach_on_the_servo_turns_the_grip_less_than_30_degrees(servo_turn_return):
+    assert _grip_turn_rad(servo_turn_return) < reach_return.MAX_GRIP_TURN_RAD
