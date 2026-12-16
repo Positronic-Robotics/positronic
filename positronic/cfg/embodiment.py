@@ -158,11 +158,10 @@ def bimanual(
 ) -> Embodiment:
     """Two real arms, keyed by the sides of ``keys.BIMANUAL_ARMS``, and ``cameras``, as one embodiment.
 
-    Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states.
-    ``robot_setpoint.{side}`` records the joints and the grip that the driver sent to that arm, after IK, and whether
-    the servo sent them. Each arm places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the
-    world frame the training data uses. static_meta records the mount of each arm, keyed by its joint signal, and the ``meta`` of each camera under
-    its image signal. ``idle_park_inputs`` are the inputs of the arms that park after a time with no command.
+    Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states. Each arm
+    places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the world frame the training data
+    uses, and static_meta records that mount. ``idle_park_inputs`` are the inputs of the arms that park after a time
+    with no command.
     """
     if set(arms) != set(keys.BIMANUAL_ARMS):
         raise ValueError(f'bimanual wires the arms {list(keys.BIMANUAL_ARMS)}, got {list(arms)}')
