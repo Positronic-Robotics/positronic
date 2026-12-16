@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Hardware
+- Each episode of a YAM rig, a bimanual YAM rig and a Trossen rig records the `meta` of each camera in its statics, under `cameras` and the image signal of the camera, as a DROID rig does. The meta of a `LinuxVideo` camera, such as a RealSense D405 or an Arducam, holds its device node, its width, height, frame rate and pixel format, and the V4L2 controls that each open sets
+
 ### Platform client
 - `ReasonCode` has two reasons for a submission that the platform refuses before it runs. `not_runnable` (13) is a caller fault: no machine runs the submission as it is written, so change it. `not_served` (14) is a platform fault: no machine serves it now, and the same submission can run later. A client older than this version cannot read the status of a submission that ends with either reason ([Failure reasons](submit-a-policy-image.md#failure-reasons)). `positronic-platform-client` goes to 0.47.66
 - `RigShape` has `trossen`, a single-arm Trossen WidowX AI, with the stored number 7. A plan that states its tasks can name `rig_shape: trossen`. A plan with `dagger: true` refuses it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.65
