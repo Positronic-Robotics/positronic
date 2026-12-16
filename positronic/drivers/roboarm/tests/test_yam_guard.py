@@ -300,7 +300,7 @@ def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds
         run.chain.stop_at, run.chain.motor_chain.running = None, True
         opened = ready(None)
         run.run_for(30.0, until=opened.done)
-        with pytest.raises(DeviceFault, match='lies away from its parking pose'):
+        with pytest.raises(DeviceFault, match='fell when its chain was lost'):
             opened.result()
         lifted = ready(None)
         run.run_for(30.0, until=lifted.done)
