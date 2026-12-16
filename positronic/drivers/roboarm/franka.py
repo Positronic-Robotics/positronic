@@ -26,6 +26,7 @@ from positronic.drivers.utils import (
     MoveStatus,
     RecoveryOutcome,
     RecoveryStep,
+    StallRefusal,
     log_failure,
 )
 
@@ -551,7 +552,8 @@ class _Arm(DriverRun[command.CommandType]):
             f'the driver loop did not run for over {self.moves.STALL_S:g} s, so the arm makes no move asked before',
             FaultKind.ARM,
         )
-        if self.moves.refuse_after_stall(self.clock.now(), stalled) and self._held is not None:
+        refusal = self.moves.refuse_after_stall(self.clock.now(), stalled)
+        if refusal is StallRefusal.REFUSED and self._held is not None:
             self._held[0].set_exception(stalled)
             self._held = None
             logger.warning(f'Refused the move held through an error: {stalled}')

@@ -30,6 +30,14 @@ class MoveStatus(Enum):
     BOUNDED = auto()  # the arm settled where a workspace guard shortened the target
 
 
+class StallRefusal(Enum):
+    """What ``Moves.refuse_after_stall`` did."""
+
+    NO_STALL = auto()
+    WAITS_FOR_MOVE = auto()  # the loop stalled, and the refusal waits for the move in flight to end
+    REFUSED = auto()  # the loop stalled, and each request that waited got the refusal
+
+
 class RecoveryOutcome(Enum):
     """Whether the device came out of error."""
 
@@ -183,15 +191,15 @@ class Moves(Generic[T]):
         """The driver loop gives control back to the world at ``now``."""
         self._stalled |= self._resumed_at is not None and now - self._resumed_at > self.STALL_S
 
-    def refuse_after_stall(self, now: float, stalled: BaseException) -> bool:
+    def refuse_after_stall(self, now: float, stalled: BaseException) -> StallRefusal:
         """After a loop run longer than ``STALL_S`` with no yield, answer each call that waits with ``stalled`` and
-        drop the setpoint that waits. True where it did. A move in flight goes on, and the calls behind it get the
-        refusal when it ends."""
+        drop the setpoint that waits. A move in flight goes on, and the calls behind it get the refusal when it
+        ends."""
         if self._resumed_at is None or (not self._stalled and now - self._resumed_at <= self.STALL_S):
-            return False
+            return StallRefusal.NO_STALL
         if self.busy:
             self._stalled = True
-            return False
+            return StallRefusal.WAITS_FOR_MOVE
         self._stalled, self._resumed_at = False, now
         refused = 0
         while (call := next(self._sync_move.incoming(), None)) is not None:
@@ -200,7 +208,7 @@ class Moves(Generic[T]):
         dropped = pimm.read_updated(self._async_move) is not None
         if refused or dropped:
             logger.warning(f'Refused {refused} calls and dropped {int(dropped)} setpoints: {stalled}')
-        return True
+        return StallRefusal.REFUSED
 
     def drain_async(self) -> None:
         """Discard the streamed setpoint that waits, if there is one."""
