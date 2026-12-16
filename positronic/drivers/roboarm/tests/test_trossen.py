@@ -7,7 +7,8 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic import geom
+from positronic import geom, keys
+from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.ik import frame_transform
@@ -1068,6 +1069,17 @@ def test_a_cartesian_delta_composes_onto_the_pose_the_joints_put_the_arm_at():
     _settle(loop)
 
     np.testing.assert_allclose(_ee(states).translation, started + np.array([0.0, 0.01, 0.0]), atol=2e-3)
+
+
+def test_an_arm_records_its_state_with_no_motor_temperatures():
+    _, states, loop = _driven(FakeArm(JOGGED))
+
+    next(loop)
+
+    state = states.emitted[-1][1]
+    recorded = Serializers.robot_state(state)
+    assert keys.MOTOR_TEMP_MOS_SUFFIX not in recorded and keys.MOTOR_TEMP_ROTOR_SUFFIX not in recorded
+    np.testing.assert_allclose(state.q, JOGGED, atol=1e-6)
 
 
 # An arm base in the world frame: off the origin, and a quarter turn about z

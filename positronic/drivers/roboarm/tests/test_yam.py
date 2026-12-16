@@ -34,6 +34,7 @@ from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
+from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
 from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS, IK_POS_TOL
 from positronic.drivers.roboarm.models import (
@@ -4905,7 +4906,7 @@ def test_a_shutdown_with_no_fault_publishes_the_parked_readings(rig):
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
     assert len(rig.states.emitted) > published
     parked = _last(rig.states)
-    assert isinstance(parked, yam.YamState) and parked.status == RobotStatus.AVAILABLE
+    assert isinstance(parked, SixJointState) and parked.status == RobotStatus.AVAILABLE
     np.testing.assert_allclose(parked.q, PARK, atol=0.005)
     assert not any(isinstance(data, pimm.SignalError) for _, data in rig.states.emitted + rig.grips.emitted)
 
