@@ -656,28 +656,6 @@ class CanState(enum.IntEnum):
     SLEEPING = 6
 
 
-@enum.unique
-class ChainStopKind(enum.IntEnum):
-    """Why the motors of a chain stopped answering, from its CAN link ``_CLASSIFY_S`` after the stop."""
-
-    INVALID = 0  # no classification gives it
-    NO_ACK = 1  # the link is error-active again and sent frames since the stop: the motors answer on the bus again
-    # The link is error-passive, holds frames in its queue and sent none in the last ``_STILL_S``: the board hangs, or
-    # the motors have no power. A reset of the board tells the two apart.
-    SILENT_BOARD = 2
-    UNEXPLAINED = 3  # the link reads as neither kind above, or does not read
-
-
-# The numbers of linux/netlink.h, rtnetlink.h, if_arp.h, if_link.h, can/netlink.h, pkt_sched.h and gen_stats.h
-_NLMSG_HEADER = struct.Struct('=IHHII')
-_IFINFOMSG = struct.Struct('=BxHiII')
-_TCMSG = struct.Struct('=BxxxiIII')
-_NLM_F_DUMP_REQUEST, _NLM_F_DUMP_INTR, _NLMSG_ERROR, _NLMSG_DONE = 0x301, 0x10, 2, 3
-_RTM_GETLINK, _RTM_GETQDISC, _ARPHRD_CAN, _TC_H_ROOT = 18, 38, 280, 0xFFFFFFFF
-_IFLA_IFNAME, _IFLA_LINKINFO, _IFLA_STATS64, _IFLA_INFO_DATA, _IFLA_CAN_STATE = 3, 18, 23, 2, 4
-_TCA_STATS2, _TCA_STATS_QUEUE = 7, 3
-
-
 @dataclass(frozen=True)
 class LinkReading:
     """One reading of a CAN link."""
@@ -698,6 +676,11 @@ def _attributes(data: bytes) -> dict[int, bytes]:
     return found
 
 
+# The numbers of linux/rtnetlink.h, pkt_sched.h and gen_stats.h for the root queues
+_TCMSG = struct.Struct('=BxxxiIII')
+_TC_H_ROOT, _TCA_STATS2, _TCA_STATS_QUEUE = 0xFFFFFFFF, 7, 3
+
+
 def _queued(queues: list[bytes], ifindex: int) -> int:
     """The frames in the root queue of link ``ifindex``, from the payloads of an ``RTM_GETQDISC`` dump."""
     for payload in queues:
@@ -708,6 +691,10 @@ def _queued(queues: list[bytes], ifindex: int) -> int:
     return 0
 
 
+# The numbers of linux/rtnetlink.h, if_arp.h, if_link.h and can/netlink.h for the links
+_IFINFOMSG = struct.Struct('=BxHiII')
+_ARPHRD_CAN = 280
+_IFLA_IFNAME, _IFLA_LINKINFO, _IFLA_STATS64, _IFLA_INFO_DATA, _IFLA_CAN_STATE = 3, 18, 23, 2, 4
 _CAN_STATE_OF_KERNEL_NUMBER = {
     0: CanState.ERROR_ACTIVE,
     1: CanState.ERROR_WARNING,
@@ -734,6 +721,12 @@ def parse_link(links: list[bytes], queues: list[bytes], channel: str) -> LinkRea
         tx_packets = struct.unpack_from('=8Q', attributes[_IFLA_STATS64])[1]
         return LinkReading(state, tx_packets, _queued(queues, ifindex), (_NET_DEVICES / channel / 'device').exists())
     return None
+
+
+# The numbers of linux/netlink.h and rtnetlink.h for a dump
+_NLMSG_HEADER = struct.Struct('=IHHII')
+_NLM_F_DUMP_REQUEST, _NLM_F_DUMP_INTR, _NLMSG_ERROR, _NLMSG_DONE = 0x301, 0x10, 2, 3
+_RTM_GETLINK, _RTM_GETQDISC = 18, 38
 
 
 def _dump(route: socket.socket, message_type: int, header: bytes) -> list[bytes]:
@@ -768,8 +761,20 @@ def read_link(channel: str) -> LinkReading | None:
         return None
 
 
+@enum.unique
+class ChainStopKind(enum.IntEnum):
+    """Why the motors of a chain stopped answering, from its CAN link ``StopDiagnosis.CLASSIFY_S`` after the stop."""
+
+    INVALID = 0  # no classification gives it
+    NO_ACK = 1  # the link is error-active again and sent frames since the stop: the motors answer on the bus again
+    # The link is error-passive, holds frames in its queue and sent none in the last ``StopDiagnosis.STILL_S``: the
+    # board hangs, or the motors have no power. A reset of the board tells the two apart.
+    SILENT_BOARD = 2
+    UNEXPLAINED = 3  # the link reads as neither kind above, or does not read
+
+
 def classify(at_stop: LinkReading | None, before: LinkReading | None, last: LinkReading | None) -> ChainStopKind:
-    """The kind of a stop from its link at the stop, ``_STILL_S`` before ``last`` and at ``last``."""
+    """The kind of a stop from its link at the stop, ``StopDiagnosis.STILL_S`` before ``last`` and at ``last``."""
     if at_stop is None or before is None or last is None:
         return ChainStopKind.UNEXPLAINED
     if last.state is CanState.ERROR_ACTIVE and last.tx_packets > at_stop.tx_packets:
@@ -780,21 +785,12 @@ def classify(at_stop: LinkReading | None, before: LinkReading | None, last: Link
     return ChainStopKind.UNEXPLAINED
 
 
-def _reading_text(reading: LinkReading | None) -> str:
-    if reading is None:
-        return 'no reading'
-    state = 'no state' if reading.state is None else reading.state.name
-    device = '' if reading.has_device else ', no device'
-    return f'{state}, tx_packets {reading.tx_packets}, {reading.queued} queued{device}'
-
-
-_CLASSIFY_S = 3.0  # a stop gets its kind this long after it
-_STILL_S = 1.0  # a silent board sent no frame in this time
-
-
 class StopDiagnosis:
-    """The kind of a stop of a chain, from its CAN link: read at the stop, and ``_STILL_S`` before and at
-    ``_CLASSIFY_S`` after it, or later where the first poll comes later. Poll it: it never blocks."""
+    """The kind of a stop of a chain, from its CAN link: read at the stop, and ``STILL_S`` before and at
+    ``CLASSIFY_S`` after it, or later where the first poll comes later. Poll it: it never blocks."""
+
+    CLASSIFY_S = 3.0  # a stop gets its kind this long after it
+    STILL_S = 1.0  # a silent board sent no frame in this time
 
     def __init__(self, channel: str, stopped_at: float, at_stop: LinkReading | None):
         self._channel = channel
@@ -818,16 +814,24 @@ class StopDiagnosis:
 
     def _kind_after_due_reads(self, now: float) -> ChainStopKind | None:
         if self._before_at is None:
-            if now < self._stopped_at + _CLASSIFY_S - _STILL_S:
+            if now < self._stopped_at + self.CLASSIFY_S - self.STILL_S:
                 return None
             self._before, self._before_at = read_link(self._channel), now
-        if now < max(self._stopped_at + _CLASSIFY_S, self._before_at + _STILL_S):
+        if now < max(self._stopped_at + self.CLASSIFY_S, self._before_at + self.STILL_S):
             return None
         last = read_link(self._channel)
         kind = classify(self._at_stop, self._before, last)
         logger.warning(
             f'CAN chain {self._channel} stopped: {kind.name}, {now - self._stopped_at:.1f} s after the stop. The link '
-            f'at the stop: {_reading_text(self._at_stop)}; {now - self._before_at:.1f} s before: '
-            f'{_reading_text(self._before)}; now: {_reading_text(last)}'
+            f'at the stop: {self._reading_text(self._at_stop)}; {now - self._before_at:.1f} s before: '
+            f'{self._reading_text(self._before)}; now: {self._reading_text(last)}'
         )
         return kind
+
+    @staticmethod
+    def _reading_text(reading: LinkReading | None) -> str:
+        if reading is None:
+            return 'no reading'
+        state = 'no state' if reading.state is None else reading.state.name
+        device = '' if reading.has_device else ', no device'
+        return f'{state}, tx_packets {reading.tx_packets}, {reading.queued} queued{device}'
