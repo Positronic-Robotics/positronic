@@ -1072,7 +1072,7 @@ def test_a_cartesian_delta_composes_onto_the_pose_the_joints_put_the_arm_at():
 
 
 def test_an_arm_records_its_state_with_no_motor_temperatures():
-    _, states, loop = _driven(FakeArm(JOGGED))
+    _, states, loop = _driven(FakeArm([*JOGGED, 0.0]))  # the fingers closed
 
     next(loop)
 
