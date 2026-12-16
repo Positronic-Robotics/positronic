@@ -424,7 +424,7 @@ uv run --locked --extra trossen positronic eval run \
   --output_dir=~/datasets/trossen_bimanual_demos
 ```
 
-The headset controls are those of the bimanual YAM. No station has run this embodiment yet.
+The headset controls are those of the bimanual YAM.
 
 ## Time a run with no person
 
