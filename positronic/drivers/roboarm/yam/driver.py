@@ -69,8 +69,6 @@ _PARK_JOINTS = np.zeros(6)
 _START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 _OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
 _CONTROL_HZ = 100
-# The joint motion limits of a YAM arm on each move
-DEFAULT_MOTION = JointMotionLimits(speed=np.full(6, np.pi), accel=np.full(6, 12.0), jerk=np.full(6, 1000.0))
 # The vendor's observation contract
 _JOINT_POS, _JOINT_VEL, _GRIPPER_POS = 'joint_pos', 'joint_vel', 'gripper_pos'
 _TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'  # in C per motor, from a hardware chain with its temp_record_flag
@@ -1603,6 +1601,10 @@ class _Serving:
     failed_move: Exception | None
     idle_since: float | None = None
     parking: Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]] | None = None
+
+
+# The joint motion limits of a YAM arm on each move
+DEFAULT_MOTION = JointMotionLimits(speed=np.full(6, np.pi), accel=np.full(6, 12.0), jerk=np.full(6, 1000.0))
 
 
 class Robot(pimm.ControlSystem):

@@ -29,8 +29,6 @@ pytest.importorskip('shared_kinematics')
 
 BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
 ACROSS = command.JointPosition(np.array([1.2, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns toward the other arm
-# The highest joint acceleration limit of the arm
-MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
 
 
 @pytest.fixture(scope='module')
@@ -335,6 +333,10 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     case = harness.Case(0, (), harness.Faults(sag_rad=PARK_GAP_RAD), duration_s=1.0)
     trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
+
+
+# The highest joint acceleration limit of the arm
+MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
 
 
 def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
