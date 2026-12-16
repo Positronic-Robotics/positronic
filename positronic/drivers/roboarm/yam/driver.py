@@ -1659,7 +1659,8 @@ class _Serving:
     # Joints to step toward, or a world pose to follow
     goal: np.ndarray | geom.Transform3D
     grip_target: float
-    # Why a start or idle park did not arrive; None once the arm reaches the start pose
+    # Why a start or a park did not arrive, or why the open holds the arm where it lies; None once the arm reaches the
+    # start pose. While set, no idle park and no park for ``power_off`` moves the arm.
     failed_move: Exception | None
     idle_since: float | None = None
     parking: Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]] | None = None
@@ -1710,7 +1711,8 @@ class Robot(pimm.ControlSystem):
         :param compensation: The gravity model and the Coulomb friction that i2rt adds to the PD of the chain.
         :param park_after_idle_s: Park after this many seconds with no arm or gripper command while ``idle_park_on``
             is on, counted from the end of a blocking move, of the start, or of the moment ``idle_park_on`` turns on.
-            None disables idle parking; the driver still parks on shutdown.
+            None disables idle parking; the driver still parks on shutdown. An arm whose start or park did not arrive,
+            or that the open holds where it lies, gets no idle park until a ready or a recover call moves it.
         :param park_tuning: How the park settles on this arm.
         :param parked_within_rad: An open of the chain moves the arm to the start pose when each joint reads within
             this of the parking pose. An arm farther off holds where it lies until a ready or a recover call.
@@ -2192,7 +2194,8 @@ class Robot(pimm.ControlSystem):
         q: np.ndarray,
         clock: pimm.Clock,
     ) -> Generator[pimm.Command, None, CommandReceipt | None]:
-        """Run a blocking move, take a streamed target, or start an idle park. ``receipt`` is of ``asked``.
+        """Run a blocking move, take a streamed target, or start an idle park where no move failed. ``receipt`` is of
+        ``asked``.
 
         Return the receipt of the streamed target taken, for the command that steps toward it; None otherwise.
         """
@@ -2206,7 +2209,7 @@ class Robot(pimm.ControlSystem):
                 serving.goal = arm.streamed_goal(asked, q)
                 taken = receipt
             serving.idle_since = clock.now()
-        elif self._should_park(serving.idle_since, clock.now()):
+        elif serving.failed_move is None and self._should_park(serving.idle_since, clock.now()):
             serving.parking = arm.park(arm.read_grip(arm.observations()))
             serving.idle_since = None
         return taken

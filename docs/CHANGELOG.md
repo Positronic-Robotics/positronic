@@ -17,7 +17,7 @@
 ### Hardware
 - The Trossen driver takes `base_pose`, the pose of the arm base in the world frame, as the YAM driver does. The `ee_pose` of its state and each Cartesian command are then in the world frame. The default, None, keeps the arm base frame. A workspace box keeps its own `base_pose`
 - The Trossen driver has a `setpoint` port, as the YAM driver has: the joints and the grip that the controller took last, with each state. It also has a `ready` call. The call answers once the arm is home and takes moves, and with an error while the link is down or a joint runs too fast
-- An open of the chain of a YAM arm moves the arm to its start pose only where each joint is within `parked_within_rad` (0.1 rad by default) of the parking pose. An arm that lies away from it, as after a fall, holds where it lies and reads `ERROR`, with no idle park, until a `ready` or a `recover` call moves it to the start pose. A call that opens the chain over such an arm gets the reason as its error
+- An open of the chain of a YAM arm moves the arm to its start pose only where each joint is within `parked_within_rad` (0.1 rad by default) of the parking pose. An arm that lies away from it, as after a fall, holds where it lies and reads `ERROR` until a `ready` or a `recover` call moves it to the start pose. An arm that holds this way, or whose start or park did not arrive, gets no idle park until such a call. A call that opens the chain over such an arm gets the reason as its error
 
 ## [0.4.18] - 2026-12-16
 
