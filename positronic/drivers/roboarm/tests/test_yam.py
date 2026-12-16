@@ -2,8 +2,11 @@ import contextlib
 import dataclasses
 import functools
 import importlib.util
+import json
 import logging
 import math
+import pickle
+import struct
 import subprocess
 import sys
 import threading
@@ -127,7 +130,7 @@ I2RT_ARM_META = {
 
 
 CONTACT_RAD = 1e-6
-# What i2rt's control loop raises when a motor does not answer, as after an e-stop press (can_interface.py:71)
+# What i2rt's control loop raises when a motor does not answer, as after a cut of the motor power (can_interface.py:71)
 SILENT_MOTOR = AssertionError('fail to communicate with the motor 1 on can_arm at can channel can0')
 
 
@@ -3909,24 +3912,28 @@ def test_a_ready_call_on_a_lost_arm_opens_the_chain_again_and_moves_it_to_the_st
     np.testing.assert_allclose(reopened._pos[:6], PARK, atol=0.005)
 
 
-def _assert_estop_on_the_state_and_the_grip(rig: Rig) -> None:
+def _assert_chain_stop_on_the_state_and_the_grip(rig: Rig) -> None:
     for emitter in (rig.states, rig.grips):
         error = _last(emitter)
         assert isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP
-        assert 'Release the e-stop' in str(error)
+        assert str(error).startswith('The YAM arm stopped: the motors stopped answering')
+        assert 'e-stop' not in str(error)  # a YAM arm has none
 
 
-def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(world, rig):
+def test_a_chain_stop_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(world, rig, monkeypatch):
+    monkeypatch.setattr(yam.chain_log, 'read_link', lambda channel: None)
     rig.raise_arm()
     rig.vendor.stop_loop()
     rig.tick(1)
-    _assert_estop_on_the_state_and_the_grip(rig)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
     emitted = len(rig.states.emitted), len(rig.grips.emitted)
 
     rig.tick(30)
 
-    assert (len(rig.states.emitted), len(rig.grips.emitted)) == emitted
-    _assert_estop_on_the_state_and_the_grip(rig)
+    # The kind of the stop comes once, 3 s after it: a link that does not read gives UNEXPLAINED
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
+    assert 'Its CAN link tells no cause' in str(_last(rig.states))
     reopened = FakeYam()
     rig.driver._connect = lambda channel, sim, compensation: reopened
     answer = _readier(world, rig)(None)
@@ -3938,7 +3945,7 @@ def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens
         assert not isinstance(_last(emitter), pimm.SignalError)
 
 
-def test_a_move_during_an_estop_press_is_answered_with_an_estop_fault(world, rig):
+def test_a_move_after_the_motors_stop_answering_is_answered_with_an_e_stop_fault(world, rig):
     rig.raise_arm()
     move = _sync_caller(world, rig)
     answer = move(command.JointPosition(PARK))
@@ -5243,8 +5250,8 @@ def _i2rt_chain_of_one_motor(answer):
 
 
 @pytest.mark.extra('yam')
-def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
-    """The e-stop report wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
+def test_the_silent_motor_watch_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
+    """The silent motor watch wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
     either fails here."""
     monkeypatch.setattr('time.sleep', lambda seconds: None)
     chain, _ = _i2rt_chain_of_one_motor(lambda: None)
@@ -5256,7 +5263,7 @@ def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch)
 
 
 @pytest.mark.extra('yam')
-def test_the_estop_report_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
+def test_the_silent_motor_watch_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
     import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     error_code = 0x8  # a DM error code other than 0x1, which reads as no error
@@ -5720,6 +5727,212 @@ def test_the_log_thread_writes_the_lines_after_a_line_that_fails(caplog):
     assert _chain_log_lines(caplog) == ['A line of the YAM CAN chain log failed']
 
 
+CanState, ChainStopKind = chain_log.CanState, chain_log.ChainStopKind
+# The rtnetlink dumps of the links and the root queues of a rig with two YAM arms, read beside
+# `ip -d -s -j link show` and `tc -s -j qdisc show`
+CAN_LINK_DUMPS = json.loads((Path(__file__).parent / 'can_link_dumps.json').read_text())
+
+
+def test_each_can_link_of_a_rig_parses_to_what_ip_reads():
+    links = [bytes.fromhex(payload) for payload in CAN_LINK_DUMPS['links']]
+    queues = [bytes.fromhex(payload) for payload in CAN_LINK_DUMPS['qdiscs']]
+    for shown in CAN_LINK_DUMPS['ip']:
+        reading = chain_log.parse_link(links, queues, shown['ifname'])
+        assert reading is not None
+        assert reading.state is CanState[shown['state'].replace('-', '_')]
+        assert 0 <= shown['tx_packets'] - reading.tx_packets < 1000  # ip read the counters some ms after the dump
+        assert reading.queued == shown['qlen']
+    assert chain_log.parse_link(links, queues, 'lo') is None
+
+
+def _netlink_attribute(kind: int, data: bytes) -> bytes:
+    return struct.pack('=HH', 4 + len(data), kind) + data + bytes(-len(data) % 4)
+
+
+@pytest.mark.parametrize(
+    ('number', 'state'), [(0, CanState.ERROR_ACTIVE), (2, CanState.ERROR_PASSIVE), (99, CanState.INVALID)]
+)
+def test_a_state_number_of_the_kernel_parses_to_its_can_state_and_an_unknown_one_to_invalid(number, state):
+    # if_link.h: IFLA_IFNAME 3, IFLA_LINKINFO 18 > IFLA_INFO_DATA 2 > IFLA_CAN_STATE 4, IFLA_STATS64 23; ARPHRD_CAN 280
+    link = (
+        struct.pack('=BxHiII', 0, 280, 7, 0, 0)
+        + _netlink_attribute(3, b'can_arm\0')
+        + _netlink_attribute(18, _netlink_attribute(2, _netlink_attribute(4, struct.pack('=I', number))))
+        + _netlink_attribute(23, struct.pack('=8Q', 0, 1000, 0, 0, 0, 0, 0, 0))
+    )
+    assert chain_log.parse_link([link], [], 'can_arm') == chain_log.LinkReading(state, 1000, 0, has_device=False)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='rtnetlink is a Linux interface')
+def test_a_read_of_a_link_that_is_not_can_gives_no_reading_and_logs_nothing(caplog):
+    assert chain_log.read_link('lo') is None
+    assert _chain_log_lines(caplog) == []
+
+
+def _link(state: CanState, tx_packets: int, queued: int = 0, has_device: bool = True) -> chain_log.LinkReading:
+    return chain_log.LinkReading(state, tx_packets, queued, has_device)
+
+
+# Recorded stops: the link at the stop, and the last line of a 1 Hz link sampler at or before 2 s and 3 s after it
+RECORDED_STOPS = [
+    pytest.param(
+        _link(CanState.ERROR_PASSIVE, 1000442),
+        _link(CanState.ERROR_ACTIVE, 1000543),
+        _link(CanState.ERROR_ACTIVE, 1000543),
+        ChainStopKind.NO_ACK,
+        id='2026-12-05T00:10:35-left',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 7527999),
+        _link(CanState.ERROR_PASSIVE, 7527999, 11),
+        _link(CanState.ERROR_PASSIVE, 7527999, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-08T14:37:15-right',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_PASSIVE, 126256958),
+        _link(CanState.ERROR_PASSIVE, 126256958, 11),
+        _link(CanState.ERROR_PASSIVE, 126256958, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-10T05:51:05-left',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 22413449),
+        _link(CanState.ERROR_ACTIVE, 22413508),
+        _link(CanState.ERROR_ACTIVE, 22413532),
+        ChainStopKind.NO_ACK,
+        id='2026-12-10T12:25:43-left',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 271613988),
+        _link(CanState.ERROR_ACTIVE, 271614082),
+        _link(CanState.ERROR_ACTIVE, 271614086),
+        ChainStopKind.NO_ACK,
+        id='2026-12-14T01:48:30-left',
+    ),
+    # The power of both arms went off: a board with no motor to answer it reads as a board that hangs
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 81556797),
+        _link(CanState.ERROR_PASSIVE, 81556797, 11),
+        _link(CanState.ERROR_PASSIVE, 81556797, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-06T12:10:53-right-power-off',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 81398137),
+        _link(CanState.ERROR_PASSIVE, 81398137, 11),
+        _link(CanState.ERROR_PASSIVE, 81398137, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-06T12:10:54-left-power-off',
+    ),
+]
+
+
+@pytest.mark.parametrize(('at_stop', 'before', 'last', 'kind'), RECORDED_STOPS)
+def test_each_recorded_stop_gets_its_kind_from_its_link(at_stop, before, last, kind):
+    assert chain_log.classify(at_stop, before, last) is kind
+
+
+@pytest.mark.parametrize(
+    ('before', 'last'),
+    [
+        pytest.param(None, None, id='no reading'),
+        pytest.param(_link(CanState.ERROR_ACTIVE, 1000), _link(CanState.ERROR_ACTIVE, 1000), id='no frame sent'),
+        pytest.param(_link(CanState.ERROR_WARNING, 1040), _link(CanState.ERROR_WARNING, 1050), id='error-warning'),
+        pytest.param(_link(CanState.ERROR_PASSIVE, 1000, 11), _link(CanState.ERROR_PASSIVE, 1001, 11), id='tx moves'),
+        pytest.param(_link(CanState.ERROR_PASSIVE, 1000), _link(CanState.ERROR_PASSIVE, 1000), id='empty queue'),
+        pytest.param(
+            _link(CanState.ERROR_PASSIVE, 1000, 11, has_device=False),
+            _link(CanState.ERROR_PASSIVE, 1000, 11, has_device=False),
+            id='no device',
+        ),
+        pytest.param(_link(CanState.BUS_OFF, 1000, 11), _link(CanState.BUS_OFF, 1000, 11), id='bus-off'),
+        pytest.param(
+            _link(CanState.INVALID, 1040), _link(CanState.INVALID, 1050), id='a state the kernel does not define'
+        ),
+    ],
+)
+def test_a_link_that_reads_as_neither_kind_gives_the_stop_the_kind_unexplained(before, last):
+    assert chain_log.classify(_link(CanState.ERROR_ACTIVE, 1000), before, last) is ChainStopKind.UNEXPLAINED
+
+
+class FakeLinkReads:
+    """Stands for ``read_link``: each read gives the next of ``readings``, and keeps the time ``now`` that the test
+    sets."""
+
+    def __init__(self, *readings: chain_log.LinkReading | None):
+        self.readings = list(readings)
+        self.now = 0.0
+        self.read_at: list[float] = []
+
+    def read(self, channel: str) -> chain_log.LinkReading | None:
+        assert channel == 'can_arm'
+        self.read_at.append(self.now)
+        return self.readings.pop(0)
+
+
+SILENT_BOARD_READS = (
+    _link(CanState.ERROR_ACTIVE, 1000),
+    _link(CanState.ERROR_PASSIVE, 1003, 11),
+    _link(CanState.ERROR_PASSIVE, 1003, 11),
+)
+
+
+@pytest.mark.parametrize(
+    ('calls', 'reads'), [([1.0, 2.0, 2.5, 3.0], [0.0, 2.0, 3.0]), ([5.0, 5.5, 6.0], [0.0, 5.0, 6.0])], ids=str
+)
+def test_a_stop_diagnosis_reads_the_link_at_the_stop_and_1_s_before_and_at_3_s_after_it_or_later(
+    monkeypatch, caplog, calls, reads
+):
+    """A first poll later than 3 s after the stop, as after a long power-off, still reads 1 s apart. A poll after the
+    kind reads nothing and gives the same kind."""
+    caplog.set_level(logging.INFO)
+    link = FakeLinkReads(*SILENT_BOARD_READS)
+    monkeypatch.setattr(chain_log, 'read_link', link.read)
+    diagnosis = chain_log.StopDiagnosis.begin('can_arm', 0.0)
+    kinds = []
+    for now in [*calls, 9.0]:
+        link.now = now
+        kinds.append(diagnosis.poll(now))
+
+    assert kinds == [None] * (len(calls) - 1) + [ChainStopKind.SILENT_BOARD] * 2
+    assert link.read_at == reads
+    assert _chain_log_lines(caplog) == [
+        f'CAN chain can_arm stopped: SILENT_BOARD, {reads[-1]:.1f} s after the stop. The link at the stop: '
+        'ERROR_ACTIVE, tx_packets 1000, 0 queued; 1.0 s before: ERROR_PASSIVE, tx_packets 1003, 11 queued; now: '
+        'ERROR_PASSIVE, tx_packets 1003, 11 queued'
+    ]
+
+
+def test_a_stopped_chain_puts_the_kind_of_the_stop_on_the_state_and_the_grip_3_s_after_it(world, rig, monkeypatch):
+    """The console runs the driver in another process, so the kind crosses it in the cause of the fault."""
+    link = FakeLinkReads(*SILENT_BOARD_READS)
+    monkeypatch.setattr(chain_log, 'read_link', link.read)
+    rig.driver._channel = 'can_arm'
+    rig.raise_arm()
+    rig.vendor.stop_loop()
+    rig.tick(2.9)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
+    assert _last(rig.states).__cause__.kind is None
+    emitted = len(rig.states.emitted), len(rig.grips.emitted)
+
+    rig.tick(0.2)
+
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
+    for emitter in (rig.states, rig.grips):
+        error = pickle.loads(pickle.dumps(_last(emitter)))
+        assert isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP
+        assert 'Its CAN board sends nothing and holds frames' in str(error)
+        assert isinstance(error.__cause__, yam.ChainStopped)
+        assert error.__cause__.kind is ChainStopKind.SILENT_BOARD
+    move = _sync_caller(world, rig)(command.JointPosition(PARK))
+    rig.tick()
+    with pytest.raises(DeviceFault, match='Its CAN board sends nothing'):
+        move.result()
+    rig.tick(30)
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
+
+
 class FakeDmBus:
     """A CAN bus under i2rt's own CAN interface. Each DM motor answers a frame to it with ``status`` and fixed readings,
     a clear of its error sets its status to DISABLED, and an enable turns DISABLED to NORMAL. A motor in ``silent``
@@ -5819,7 +6032,7 @@ def test_the_open_log_reads_the_enable_answers_of_i2rt(monkeypatch, caplog):
 @pytest.mark.extra('yam')
 def test_the_snapshots_read_the_control_loop_of_i2rt(monkeypatch, reporter, caplog):
     """The snapshots wrap private members of i2rt's chain and its CAN interface, so an i2rt that changes either fails
-    here. The e-stop report still sees the motor that stops answering."""
+    here. The silent motor watch still sees the motor that stops answering."""
     import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     monkeypatch.setattr('time.sleep', lambda seconds: None)
