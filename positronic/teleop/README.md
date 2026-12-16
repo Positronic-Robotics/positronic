@@ -49,8 +49,7 @@ address.
 
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
 name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
-laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
-from the headset in.
+laptop. The video uses WebRTC on UDP ports that the laptop chooses. Let UDP from the phone or headset in.
 
 The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
 with the key. A page with no key or a wrong key shows "This page is not paired". The page moves the key from its URL to
@@ -158,7 +157,7 @@ no task. From Ready to the first frame request of the run, the video shows "Tria
 no control state. The control state of an arm is on green while control is on, and on yellow while it is off. The window
 on the laptop shows the same state, and the control state.
 
-The page sends controller data only in VR, so outside VR a press of B does nothing. `tracked` in `GET /status` of the
+The headset page sends controller data only in VR, so outside VR a press of B does nothing. `tracked` in `GET /status` of the
 window and in the page state is false when no controller data came in the silence limit (0.5 s). While a trial waits
 for Ready or runs, the window and the headset page show a notice when `tracked` is false. To send controller data again:
 1. On the headset page, press ENTER VR.
@@ -179,6 +178,24 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Touch controls on a phone
+
+Use touch for ordinary single-arm teleoperation with a clutch and a camera. DAgger requires the headset. The browser needs WebRTC and video frame callbacks.
+Open the phone URL with its pairing key. Tap **Use touch controls**, then **Ready** when the trial starts.
+
+1. Wait for video. Tap **Control**.
+2. Drag on the pad to move across the work surface. Release to stop. Hold **Up** or **Down** to change height.
+3. Use **Open grip**, **Close grip** or the slider. You can move and adjust the grip together.
+4. Tap a camera name to change the view. Wait for new frames, then tap **Control** again.
+
+For tilt steering, tap **Enable tilt** if shown. Allow motion access. Your browser can require trusted HTTPS.
+At a comfortable angle, press and hold **Hold to tilt**. Tilt from that angle to move. Release to stop.
+Both steering methods keep the gripper orientation fixed.
+
+Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
+If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
+Wait for live video and tap **Control** to resume. Reload the page to switch back to pose tracking.
 
 ### Contact buzz
 
@@ -224,8 +241,8 @@ the client stack. It carries two fields:
 | `control.waiting_help` | frame request | The JSON of the `WaitingHelp`: the `Help` that waits and its number `n`. It is absent while no request waits. |
 | `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`), `time` and the `n` of the request. The commands keep it as the reserved field `answer`. |
 
-The headset shows the request, and its buttons answer it. The phone page shows no request, but its buttons answer it
-as the table above says. A session in MuJoCo with
+The headset and touch video show the request. The buttons in the controls table answer it.
+Phone pose tracking uses the same buttons, but its page does not show the request. A session in MuJoCo with
 `--policy=.dagger` and a base that asks for help has these steps:
 
 1. Press B: Ready. The trial starts.
@@ -277,7 +294,7 @@ Conversion for training picks its own keys from the recording.
   (the service then sends the view with no camera, and the page shows black as clear), and hidden. A page that loads
   starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera, the
   use of Y and the use of the left stick, with the Quest names as for B and A.
-- The phone page shows no video.
+- The touch page shows one camera at a time. Tap a camera name below the video to select it.
 - Each frame request carries the camera images at 640 x 480, as JPEG. A camera with another aspect gets black bars.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a
@@ -511,7 +528,7 @@ and vary how you come to the object.
 - A Cancel while the trial waits for Ready ends the whole `eval run`. The end of the ready limit does the same. To skip
   a trial, tap Ready, and then hold **Hold: Give up**: the episode records a Give up. When no controller data came in
   the wait, the error of the ready limit says so.
-- The phone page shows no video. Watch the window on the laptop.
+- In phone pose tracking, watch the window on the laptop. Touch controls show the selected camera on the phone.
 - MolmoSpaces runs slowly and with jerks on a Mac, and the person feels it.
 - A sim run must charge inference time, as `eval run` does by default. With `--inference_charge=none` the sim
   stops while each call runs, so a person cannot control the run. The service does not refuse such a run.
