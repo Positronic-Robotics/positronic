@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Generator, Iterator
 from enum import Enum, auto
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import numpy as np
 
@@ -53,6 +53,21 @@ def is_near_black(bgra: np.ndarray) -> bool:
     return bool(bgra[::8, ::8, :3].mean() < NEAR_BLACK_MEAN_LEVEL)
 
 
+# The depth modes of the ZED SDK (`sl.DEPTH_MODE`), by lower-case name.
+DepthModeName = Literal['none', 'performance', 'quality', 'ultra', 'neural_light', 'neural', 'neural_plus']
+MAX_UINT16_DEPTH_M = np.iinfo(np.uint16).max / 1000
+
+
+def depth_millimetres(depth: np.ndarray, max_depth: float) -> np.ndarray:
+    """The SDK's depth in metres as uint16 millimetres.
+
+    NaN (no depth) and -inf (nearer than the range) read 0. +inf (past the range) and a depth past ``max_depth`` read
+    ``max_depth``.
+    """
+    clipped = np.nan_to_num(depth, nan=0, posinf=max_depth, neginf=0).clip(0, max_depth)
+    return np.rint(clipped * 1000).astype(np.uint16)
+
+
 class SLCamera(pimm.ControlSystem):
     def __init__(
         self,
@@ -62,7 +77,7 @@ class SLCamera(pimm.ControlSystem):
         resolution: Literal[
             'hd4k', 'qhdplus', 'hd2k', 'hd1080', 'hd1200', 'hd1536', 'hd720', 'svga', 'vga', 'auto'
         ] = 'auto',
-        depth_mode: Literal['none', 'near', 'far', 'high', 'ultra'] = 'none',
+        depth_mode: DepthModeName = 'none',
         max_depth: float = 10,
         depth_mask: bool = False,
         image_enhancement: bool = False,
@@ -75,15 +90,19 @@ class SLCamera(pimm.ControlSystem):
             fps: (int) Frames per second
             view: (sl.VIEW) View to use
             resolution: (sl.RESOLUTION) Resolution to use
-            depth_mode: (sl.DEPTH_MODE) Depth mode to use
+            depth_mode: (sl.DEPTH_MODE) Depth mode to use, by its lower-case name
             coordinate_units: (sl.UNIT) Coordinate units to use
-            max_depth: (float) Maximum depth to use. Depth NaNs and +Inf will be set to this distance.
-                        -Inf will be set to 0. All values above this will be set to max_depth.
+            max_depth: (float) The farthest depth in metres, at most 65.535. The ``depth`` channel sends uint16
+                        millimetres: a farther depth and +Inf read max_depth, and NaN (no depth) and -Inf read 0.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
         """
         super().__init__()
+        if depth_mode not in get_args(DepthModeName):
+            raise ValueError(f'depth_mode is {depth_mode!r}. Set it to one of {", ".join(get_args(DepthModeName))}.')
+        if not 0 < max_depth <= MAX_UINT16_DEPTH_M:
+            raise ValueError(f'max_depth is {max_depth} m. Set it above 0 and at most {MAX_UINT16_DEPTH_M} m.')
         # IMPORTANT: This control system may be spawned under multiprocessing "spawn".
         # Keep only plain-Python config on self so the instance is picklable; construct
         # pyzed objects inside `run()`.
@@ -423,11 +442,8 @@ class SLCamera(pimm.ControlSystem):
 
         # Process and emit depth if connected
         if self.depth.num_bound > 0:
-            depth_data = np.nan_to_num(depth_data, copy=False, nan=self.max_depth, posinf=self.max_depth, neginf=0)
-            depth_data = depth_data.clip(max=self.max_depth) / self.max_depth * 255
-            depth_uint8 = depth_data.astype(np.uint8)[..., np.newaxis]
-
-            self._depth_adapter = NumpySMAdapter.lazy_init(depth_uint8, self._depth_adapter)
+            millimetres = depth_millimetres(depth_data, self.max_depth)
+            self._depth_adapter = NumpySMAdapter.lazy_init(millimetres, self._depth_adapter)
             self.depth.emit(self._depth_adapter, time=self._frame_time(zed, capture_ns))
 
     @property
@@ -494,9 +510,10 @@ class SLCamera(pimm.ControlSystem):
 
         # Runtime validation: check if depth channels are connected but not enabled
         if self.depth.num_bound > 0 and self._depth_mode == sl.DEPTH_MODE.NONE:
+            modes = ', '.join(mode for mode in get_args(DepthModeName) if mode != 'none')
             raise RuntimeError(
                 'depth channel is connected but depth_mode is "none". '
-                'Set depth_mode to "near", "far", "high", or "ultra" to enable depth.'
+                f'Set depth_mode to one of {modes} to enable depth.'
             )
 
         if self.depth_mask.num_bound > 0 and not depth_mask_enabled:
