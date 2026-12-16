@@ -35,6 +35,7 @@ from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
+from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS
 from positronic.drivers.roboarm.models import (
     GRIPPER_SITE,
     YAM_BASE_IN_EARLIER_BASE,
@@ -57,7 +58,6 @@ from positronic.drivers.roboarm.yam.kinematics import (
     FINGER_JOINT_NAMES,
     FINGER_OPENINGS,
     FINGERTIP_BODIES,
-    FOLLOW_STEPS,
     IK_POS_TOL,
     YamKinematics,
 )
