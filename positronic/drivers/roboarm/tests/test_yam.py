@@ -635,6 +635,19 @@ def test_an_idle_park_that_stops_against_an_object_holds_there_reads_error_and_p
     assert not rig.vendor.released_at
 
 
+def test_an_arm_whose_idle_park_stopped_gets_no_idle_park_again_after_a_grip_command(rig):
+    rig.raise_arm()
+    _block_joints_2_and_3_at(rig, 0.3)
+    rig.tick(20)
+    stopped_at = rig.vendor._pos[:6].copy()
+    _block_joints_2_and_3_at(rig, 0.0)  # the operator takes the object away
+    rig.grip.push(0.7)
+    rig.tick(5)  # past the idle time
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], stopped_at, atol=0.005)
+    assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
+
+
 def test_a_ready_call_takes_an_arm_whose_park_stopped_to_the_start_pose(world, rig):
     rig.raise_arm()
     _block_joints_2_and_3_at(rig, 0.3)
@@ -4562,6 +4575,32 @@ def test_an_arm_that_lies_away_from_its_parking_pose_at_the_open_holds_where_it_
     assert _last(rig.states).status == RobotStatus.ERROR
     np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005)
     np.testing.assert_allclose(_asked(rig), np.tile(FALLEN, (len(rig.vendor.targets), 1)), atol=0.005)
+
+
+@pytest.mark.parametrize('nudge', ['grip', 'idle_park_on'])
+def test_an_arm_that_the_open_holds_where_it_lies_gets_no_idle_park_past_the_idle_time(rig, nudge):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    if nudge == 'grip':
+        rig.grip.push(0.7)
+    else:
+        rig.idle_park_on.push(False)
+        rig.tick(0.1)
+        rig.idle_park_on.push(True)
+    rig.tick(5)  # past the idle time
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
+
+
+def test_power_off_parks_no_arm_that_the_open_holds_where_it_lies(rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    rig.power_off.push(True)
+    rig.tick(5)
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
 
 
 def test_an_arm_that_lies_near_its_parking_pose_at_the_open_moves_to_the_start_pose(rig):
