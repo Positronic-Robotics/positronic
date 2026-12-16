@@ -1425,3 +1425,17 @@ def test_a_chunk_is_not_drawn_where_the_episode_states_no_action_rate(tmp_path, 
     b''.join(stream_episode_rrd(_planned_dataset(tmp_path / 'ds', {}), 0))
 
     assert not [path for path in sent if '/chunk' in path]
+
+
+def test_a_chunk_of_a_command_that_the_episode_does_not_plot_is_plotted_as_a_signal_of_its_own(tmp_path):
+    grip_chunk = f'{_PLAN}.{policy_keys.PlanLog.CHUNK}.{keys.TARGET_GRIP}'
+    at = Time(**{HARNESS_WORLD: _SECOND, EMITTED_WORLD: _SECOND, HARNESS_WALL: _SECOND})
+    with LocalDatasetWriter(tmp_path / 'ds') as ds, ds.new_episode() as writer:
+        writer.append(_PLAN_START, _SECOND, at)
+        writer.append(grip_chunk, np.array([0.0, 0.5, 1.0]), at)
+        writer.set_static(_ACTION_FPS, 10.0)
+
+    signals = _collect_signal_groups(LocalDataset(tmp_path / 'ds')[0])
+
+    assert signals.plotted[grip_chunk] == 3
+    assert not signals.chunks

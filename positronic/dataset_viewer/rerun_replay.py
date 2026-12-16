@@ -77,6 +77,16 @@ def _pose_color(name: str) -> list[int]:
 _MAX_PLOTTED_WIDTH = 32
 
 
+@dataclass(frozen=True)
+class PlayedSteps:
+    """The steps of the played chunks of one command, in the order of their due times: the due time of each step on
+    each of ``clocks``, and the values of each step as a row of ``values``."""
+
+    clocks: tuple[str, ...]
+    due_ns: np.ndarray
+    values: np.ndarray
+
+
 @dataclass
 class EpisodeSignals:
     videos: list[str]
@@ -88,8 +98,8 @@ class EpisodeSignals:
     # channel line up, and otherwise the distinct values in the order they first appear.
     texts: dict[str, list[str]] = field(default_factory=dict)
     neither_numeric_nor_text: list[str] = field(default_factory=list)
-    # Each chunk of the policy log that is drawn over the plot of its command, and that command.
-    chunks: dict[str, str] = field(default_factory=dict)
+    # The steps of the played chunks of the policy log that are drawn over the plot of each command.
+    chunks: dict[str, PlayedSteps] = field(default_factory=dict)
 
     @property
     def plotted(self) -> dict[str, int]:
@@ -279,14 +289,59 @@ _CHUNK_PREFIX = f'{_PLAN}.{policy_keys.PlanLog.CHUNK}.'
 _ACTION_FPS = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_FPS}'
 
 
-def _chunk_commands(signals: EpisodeSignals) -> dict[str, str]:
-    """Each chunk of the policy log whose steps have the width of a plotted command of its name, and that command."""
-    named = {name: name.removeprefix(_CHUNK_PREFIX) for name in signals.numerics if name.startswith(_CHUNK_PREFIX)}
-    return {
-        chunk: command
-        for chunk, command in named.items()
-        if command in signals.plotted and signals.dims[chunk] % signals.dims[command] == 0
-    }
+# The clocks that the start of a chunk is on.
+_WORLD_CLOCKS = (HARNESS_WORLD, EMITTED_WORLD)
+
+
+def _coordinates(sig: Signal, timelines: Iterable[str]) -> list[tuple[int, ...]]:
+    """The coordinates of each sample of ``sig`` on ``timelines``."""
+    return list(zip(*(np.asarray(sig.timestamps(name)).tolist() for name in timelines), strict=True))
+
+
+@dataclass(frozen=True)
+class _PlanTiming:
+    """The start of each played chunk of the policy log, by the coordinates on ``timelines`` that the start and the
+    chunk of one answer share, and the time from one step of a chunk to the next: ``1 / action_fps`` of the policy.
+    A chunk that a replan made old has no start."""
+
+    timelines: tuple[str, ...]
+    start_at: dict[tuple[int, ...], int]
+    period_ns: float
+
+    @classmethod
+    def of(cls, ep: Episode, ep_signals: dict[str, Signal]) -> '_PlanTiming | None':
+        """The timing of the plan of ``ep``, or None for an episode that states no rate of its policy or has no start
+        of a chunk."""
+        starts = ep_signals.get(_PLAN_START)
+        if _ACTION_FPS not in ep.static or starts is None or not len(starts):
+            return None
+        timelines = tuple(starts.timelines)
+        start_at = dict(zip(_coordinates(starts, timelines), starts.values(), strict=True))
+        return cls(timelines, start_at, 1e9 / ep.static[_ACTION_FPS])
+
+    def played_steps(self, chunks: Signal, width: int) -> PlayedSteps:
+        """Each step of each chunk in ``chunks`` that has a start, as ``width`` values. A step of NaN values is left
+        out."""
+        tables = np.asarray(chunks.values(), dtype=np.float64).reshape(len(chunks), -1, width)
+        due, rows = [np.empty(0, dtype=np.int64)], [np.empty((0, width))]
+        for coordinates, table in zip(_coordinates(chunks, self.timelines), tables, strict=True):
+            if (start_ns := self.start_at.get(coordinates)) is None:
+                continue
+            steps = np.flatnonzero(~np.isnan(table).all(axis=1))
+            due.append(start_ns + np.round(steps * self.period_ns).astype(np.int64))
+            rows.append(table[steps])
+        due_ns = np.concatenate(due)
+        order = np.argsort(due_ns, kind='stable')
+        clocks = tuple(clock for clock in _WORLD_CLOCKS if clock in self.timelines)
+        return PlayedSteps(clocks, due_ns[order], np.concatenate(rows)[order])
+
+
+def _step_width(name: str, dim: int, signals: EpisodeSignals) -> int | None:
+    """The width of one step of ``name``, a chunk of the policy log of ``dim`` values: the width of the plotted command
+    of its name, where that width divides ``dim``. None for a signal that is not such a chunk."""
+    command = name.removeprefix(_CHUNK_PREFIX)
+    width = signals.plotted.get(command) if command != name else None
+    return width if width is not None and dim % width == 0 else None
 
 
 def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
@@ -296,8 +351,11 @@ def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
     # singular one baked in, so without this a released episode loses its arm model and joint names.
     if _SINGULAR_JOINT_SIGNAL in ep.static:
         joint_set.add(ep.static[_SINGULAR_JOINT_SIGNAL])
+    ep_signals = ep.signals  # `Episode.signals` builds a new dict on every read
+    plan = _PlanTiming.of(ep, ep_signals)
     signals = EpisodeSignals(videos=[], numerics=[], dims={}, poses=[], joints=[])
-    for name, sig in ep.signals.items():
+    # Each chunk of the policy log comes after every other signal, so that the plot of its command is known.
+    for name, sig in sorted(ep_signals.items(), key=lambda item: item[0].startswith(_CHUNK_PREFIX)):
         if not len(sig):
             continue  # No sample to show, and no kind: the kind is read from the first sample.
         if sig.kind == Kind.IMAGE:
@@ -323,17 +381,15 @@ def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
             dim = _infer_dims(sig)
         except Exception:
             dim = 1
+        if plan is not None and (width := _step_width(name, dim, signals)) is not None:
+            signals.chunks[name.removeprefix(_CHUNK_PREFIX)] = plan.played_steps(sig, width)
+            continue
         signals.numerics.append(name)
         signals.dims[name] = dim
         if name in pose_set:
             signals.poses.append(name)
         if name in joint_set:
             signals.joints.append(name)
-    if _ACTION_FPS in ep.static and _PLAN_START in signals.numerics:
-        signals.chunks = _chunk_commands(signals)
-        signals.numerics = [name for name in signals.numerics if name not in signals.chunks]
-        for chunk in signals.chunks:
-            del signals.dims[chunk]
     return signals
 
 
@@ -1205,29 +1261,6 @@ def _log_text_signals(
         yield from drainer.drain()
 
 
-def _coordinates(sig: Signal, timelines: Iterable[str]) -> list[tuple[int, ...]]:
-    """The coordinates of each sample of ``sig`` on ``timelines``."""
-    return list(zip(*(np.asarray(sig.timestamps(name)).tolist() for name in timelines), strict=True))
-
-
-def _played_steps(
-    chunks: Signal, width: int, timelines: Iterable[str], start_at: dict[tuple[int, ...], int], period_ns: float
-) -> tuple[np.ndarray, np.ndarray]:
-    """The due time and the ``width`` values of each step of each chunk in ``chunks`` whose coordinates on
-    ``timelines`` have a start in ``start_at``, in the order of the due times. A step of NaN values is left out."""
-    tables = np.asarray(chunks.values(), dtype=np.float64).reshape(len(chunks), -1, width)
-    due, rows = [np.empty(0, dtype=np.int64)], [np.empty((0, width))]
-    for coordinates, table in zip(_coordinates(chunks, timelines), tables, strict=True):
-        if (start_ns := start_at.get(coordinates)) is None:
-            continue
-        steps = np.flatnonzero(~np.isnan(table).all(axis=1))
-        due.append(start_ns + np.round(steps * period_ns).astype(np.int64))
-        rows.append(table[steps])
-    due_ns = np.concatenate(due)
-    order = np.argsort(due_ns, kind='stable')
-    return due_ns[order], np.concatenate(rows)[order]
-
-
 def _log_chunk_styles(rec: rr.RecordingStream, command: str, width: int, names: list[str] | None) -> None:
     """Show the chunk of each value of ``command`` as points, named by the value."""
     path = f'/signals/{command}/chunk'
@@ -1237,33 +1270,17 @@ def _log_chunk_styles(rec: rr.RecordingStream, command: str, width: int, names: 
         rr.log(path if width == 1 else f'{path}/{i}', style, static=True, recording=rec)
 
 
-# The clocks that the start of a chunk is on.
-_WORLD_CLOCKS = (HARNESS_WORLD, EMITTED_WORLD)
-
-
 def _log_chunks(
     rec: rr.RecordingStream, ep: Episode, signals: EpisodeSignals, drainer: _BinaryStreamDrainer, axes: ReplayAxes
 ) -> Iterator[bytes]:
-    """Draw each chunk that the policy played over the plot of its command, as a point at the time each step was due.
-
-    A step is due ``1 / action_fps`` of the policy after the step before it, from the start of its chunk. The start
-    and the chunk of one answer have the same coordinates. A chunk that a replan made old has no start.
-    """
-    if not signals.chunks:
-        return
-    period_ns = 1e9 / ep.static[_ACTION_FPS]
-    ep_signals = ep.signals  # `Episode.signals` builds a new dict on every read
-    starts = ep_signals[_PLAN_START]
-    timelines = starts.timelines
-    start_at = dict(zip(_coordinates(starts, timelines), starts.values(), strict=True))
-    for chunk, command in signals.chunks.items():
-        width = signals.dims[command]
-        due_ns, values = _played_steps(ep_signals[chunk], width, timelines, start_at, period_ns)
-        if not len(due_ns):
+    """Draw each chunk that the policy played over the plot of its command, as a point at the time each step was
+    due."""
+    for command, steps in signals.chunks.items():
+        if not len(steps.due_ns):
             continue
-        timestamps = {name: due_ns - axes.starts.get(name, 0) for name in _WORLD_CLOCKS if name in timelines}
-        _log_chunk_styles(rec, command, width, _value_names(command, signals, ep))
-        _send_scalar_columns(rec, f'{command}/chunk', timestamps, values)
+        timestamps = {clock: steps.due_ns - axes.starts.get(clock, 0) for clock in steps.clocks}
+        _log_chunk_styles(rec, command, steps.values.shape[1], _value_names(command, signals, ep))
+        _send_scalar_columns(rec, f'{command}/chunk', timestamps, steps.values)
         yield from drainer.drain()
 
 
