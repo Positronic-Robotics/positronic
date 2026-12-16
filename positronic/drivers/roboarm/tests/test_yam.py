@@ -4315,7 +4315,7 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
 
     assert yam_heat.MOTORS == (*YAM_JOINT_NAMES, 'gripper')
     assert [(one.motor, one.sensor) for one in readings] == [
-        (motor, sensor) for motor in yam_heat.MOTORS for sensor in yam_heat.Sensor
+        (motor, sensor) for motor in yam_heat.MOTORS for sensor in (yam_heat.Sensor.ROTOR, yam_heat.Sensor.MOS)
     ]
     assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 90.0, yam_heat.Heat.COOL)
     assert readings[-1] == yam_heat.MotorReading('gripper', yam_heat.Sensor.MOS, 36.0, 110.0, yam_heat.Heat.COOL)
@@ -4331,7 +4331,7 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
         (yam_heat.Sensor.MOS, 90.0, yam_heat.Heat.WARM),
         (yam_heat.Sensor.MOS, 110.0, yam_heat.Heat.HOT),
     ],
-    ids=str,
+    ids=lambda value: value.name if isinstance(value, Enum) else f'{value:g}',
 )
 def test_a_reading_is_hot_at_the_stop_level_of_its_sensor_and_warm_at_the_resume_level(sensor, celsius, heat):
     rotor, mos = ({'joint4': celsius}, {}) if sensor is yam_heat.Sensor.ROTOR else ({}, {'joint4': celsius})
@@ -4347,6 +4347,12 @@ def test_a_warm_reading_outranks_a_cool_one_nearer_the_stop_level_of_its_sensor(
     hottest = max(readings, key=lambda one: (one.heat, one.celsius - one.stop_c))
 
     assert (hottest.motor, hottest.sensor, hottest.heat) == ('joint6', yam_heat.Sensor.MOS, yam_heat.Heat.WARM)
+
+
+def test_a_sensor_names_itself_in_the_heat_messages():
+    assert (yam_heat.Sensor.ROTOR.label, yam_heat.Sensor.MOS.label) == ('rotor', 'MOS')
+    with pytest.raises(ValueError):
+        _ = yam_heat.Sensor.INVALID.label
 
 
 def test_heat_limits_refuse_the_readings_of_another_count_of_motors():

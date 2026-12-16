@@ -1,7 +1,7 @@
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
-from enum import IntEnum, StrEnum
+from enum import IntEnum
 from typing import NamedTuple
 
 import numpy as np
@@ -13,16 +13,28 @@ from ..models import YAM_JOINT_NAMES
 MOTORS = (*YAM_JOINT_NAMES, 'gripper')
 
 
-class Sensor(StrEnum):
+class Sensor(IntEnum):
     """The temperature sensor of a DM motor that a reading comes from."""
 
-    ROTOR = 'rotor'
-    MOS = 'MOS'
+    INVALID = 0
+    ROTOR = 1
+    MOS = 2
+
+    @property
+    def label(self) -> str:
+        """The name of the sensor in a message."""
+        match self:
+            case Sensor.ROTOR:
+                return 'rotor'
+            case Sensor.MOS:
+                return 'MOS'
+        raise ValueError(f'{self!r} names no sensor')
 
 
 class Heat(IntEnum):
     """How a reading stands against the ``HeatLimits``, from the coolest."""
 
+    INVALID = 0
     COOL = 1  # below resume_c
     WARM = 2  # at or above resume_c: the arm does not open
     HOT = 3  # at or above the stop level of its sensor: the arm stops
@@ -84,9 +96,9 @@ class HeatLimits:
             return None
         limit = f'its stop level {reading.stop_c:g}' if heat is Heat.HOT else f'the resume level {self.resume_c:g}'
         return (
-            f'the {reading.motor} motor reads {reading.sensor} {reading.celsius:.0f} C, at or above {limit} C; a ready '
-            f'call reads the motors again after {self.recheck_s:g} s, and opens the arm once each motor reads below '
-            f'{self.resume_c:g} C'
+            f'the {reading.motor} motor reads {reading.sensor.label} {reading.celsius:.0f} C, at or above {limit} C; '
+            f'a ready call reads the motors again after {self.recheck_s:g} s, and opens the arm once each motor reads '
+            f'below {self.resume_c:g} C'
         )
 
     def stop_reason(self, mos: np.ndarray, rotor: np.ndarray) -> str | None:
