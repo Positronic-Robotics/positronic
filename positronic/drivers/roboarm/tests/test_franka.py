@@ -819,6 +819,7 @@ def test_an_idle_brake_lock_that_desk_refuses_streams_the_fault_and_the_run_goes
     del desk.raises[Call.CLOSE_BRAKES]
     _reconnect_to(monkeypatch, FakeArm(PARK))
     answer = _recoverer(world, driver)(None)
+    clock.advance(franka.Robot._CONTROL_CALL_PERIOD_S)
     next(loop)
     assert answer.result() is RecoveryOutcome.CLEARED
 
