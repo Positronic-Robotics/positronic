@@ -9,12 +9,6 @@ from positronic.drivers.roboarm.joint_motion import (
     stop_speed,
 )
 
-# Joints 2 and 3 have a lower speed limit than the others
-SPEED = np.array([np.pi, 2.0, 2.0, np.pi, np.pi, np.pi])
-ACCEL = np.full(6, 12.0)
-JOINT_RANGE = (np.full(6, -3.0), np.full(6, 3.0))
-TICK_S = 0.01
-
 
 def test_the_limits_keep_a_read_only_copy_of_each_value():
     speed = np.array([1, 2])
@@ -47,6 +41,11 @@ def test_the_limits_refuse_a_value_that_is_not_finite_and_positive_or_a_count_of
         JointMotionLimits(speed=np.array(speed), accel=np.array(accel), jerk=np.array(jerk))
 
 
+# Joints 2 and 3 have a lower speed limit than the others
+SPEED = np.array([np.pi, 2.0, 2.0, np.pi, np.pi, np.pi])
+TICK_S = 0.01
+
+
 def test_a_share_of_a_step_keeps_each_joint_within_its_own_speed_limit_and_keeps_the_line():
     step = np.array([0.03, 0.03, -0.01, 0.0, 0.0, 0.0])
     share = speed_share(step, TICK_S, SPEED)
@@ -74,6 +73,9 @@ def test_a_joint_at_its_stop_speed_stops_within_the_distance_at_its_acceleration
     assert speed**2 / (2 * 12.0) <= left * (1 + 1e-9)
 
 
+ACCEL = np.full(6, 12.0)
+
+
 def test_a_joint_at_its_target_or_past_it_has_no_stop_speed():
     np.testing.assert_array_equal(stop_speed(np.array([0.0, -0.1]), TICK_S, ACCEL[:2]), [0.0, 0.0])
 
@@ -83,6 +85,9 @@ def test_the_turns_of_a_capped_step_change_its_mean_speed_by_the_acceleration_li
     least, most = accel_capped_turns(speed, TICK_S, ACCEL[:2])
     np.testing.assert_allclose((most / TICK_S - speed), ACCEL[:2] * TICK_S)
     np.testing.assert_allclose((speed - least / TICK_S), ACCEL[:2] * TICK_S)
+
+
+JOINT_RANGE = (np.full(6, -3.0), np.full(6, 3.0))
 
 
 def _ramp(sent: np.ndarray, target: np.ndarray, top: np.ndarray, ticks: int) -> np.ndarray:
