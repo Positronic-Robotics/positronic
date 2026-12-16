@@ -72,10 +72,8 @@ class _Hand:
         self._radius = radius
         self._circle_sec = circle_sec
         self._buttons = ControllerButtons(_buttons(), (0,) * len(_buttons()))
-        # The `time.monotonic()` instant at which the hand started its circle, or `None` while it rests.
-        self.moving_since: float | None = None
-        # The instant at which the hand stopped on its circle, or `None` while it moves or rests.
-        self.stopped_at: float | None = None
+        # Start and duration of the current circle. A delayed poll must not prolong the movement.
+        self.motion: tuple[float, float] | None = None
         self._stop = threading.Event()
         self._error: Exception | None = None
         self._thread = threading.Thread(target=self._send, name='scripted-headset', daemon=True)
@@ -103,9 +101,11 @@ class _Hand:
         self._thread.join()
 
     def _pose(self, now: float) -> geom.Transform3D:
-        if self.moving_since is None:
+        motion = self.motion
+        if motion is None:
             return self._REST
-        angle = 2 * math.pi * ((self.stopped_at or now) - self.moving_since) / self._circle_sec
+        start, duration = motion
+        angle = 2 * math.pi * min(duration, max(0.0, now - start)) / self._circle_sec
         offset = self._radius * np.array([math.cos(angle) - 1, 0.0, math.sin(angle)])
         return geom.Transform3D(self._REST.translation + offset, self._REST.rotation)
 
@@ -200,22 +200,81 @@ def _trial(page: _Page, hand: _Hand, trial_sec: float, stale_limit: float) -> No
     clutch = _press_until(
         page, hand, Button.A, lambda state: state.control or state.phase is not Phase.RUNNING, again_after
     )
-    if not clutch.control:
+    if clutch.phase is not Phase.RUNNING or not clutch.control:
         logger.warning('The trial ended before the scripted headset turned control on')
-    hand.moving_since = time.monotonic()
-    while page.phase() is Phase.RUNNING and time.monotonic() - hand.moving_since < trial_sec:
-        time.sleep(_STATE_POLL_SEC)
-    # A trial that ended already, for example at its timeout, must not take this hold as the Ready of the next trial.
-    if page.phase() is Phase.RUNNING:
-        hand.stopped_at = time.monotonic()
+        return
+    hand.motion = (time.monotonic(), trial_sec)
+    if page.until(lambda state: state.phase is not Phase.RUNNING, within=trial_sec) is None:
         _press_until(page, hand, Button.B, lambda state: state.phase is not Phase.RUNNING)
-    hand.moving_since = hand.stopped_at = None
+    hand.motion = None
+
+
+def _handoffs(page: _Page, hand: _Hand, count: int, model_sec: float, trial_sec: float, stale_limit: float) -> None:
+    """Send a single press per change of control. A late second press would undo the first."""
+    timeout = max(2 * stale_limit, 2 * hand.hold_sec)
+
+    def press(button: Button, seen: Callable[[PageState], bool], within: float) -> None:
+        hand.buttons = _buttons(button)
+        try:
+            state = page.until(seen, within=within)
+        finally:
+            hand.buttons = _buttons()
+        if state is None:
+            raise TimeoutError(f'The headset page did not acknowledge {button.name}')
+        time.sleep(hand.hold_sec)
+
+    def check_running(state: PageState) -> None:
+        if state.phase is not Phase.RUNNING or not state.tracked:
+            raise RuntimeError('The trial stopped or the headset lost tracking')
+
+    def selected(state: PageState, operator: bool) -> bool:
+        check_running(state)
+        if not state.cameras or state.live != state.cameras:
+            raise RuntimeError('The trial lost a camera feed')
+        return state.control == operator
+
+    def hold(operator: bool, seconds: float) -> None:
+        if page.until(lambda state: not selected(state, operator), within=seconds) is not None:
+            raise RuntimeError('Control changed during a scripted interval')
+
+    if page.until(lambda state: state.phase is Phase.READY_WAIT and state.tracked, within=timeout) is None:
+        raise TimeoutError('Start the scripted handoffs while the station waits for Ready')
+    press(Button.B, lambda state: state.phase is not Phase.READY_WAIT, timeout)
+
+    # A running trial can still be waiting for its first observation.
+    def has_views(state: PageState) -> bool:
+        check_running(state)
+        return bool(state.cameras) and state.live == state.cameras
+
+    if page.until(has_views, within=model_sec) is None:
+        raise TimeoutError('The trial did not show all camera feeds')
+    for _ in range(count):
+        hold(False, model_sec)
+        press(Button.A, lambda state: selected(state, True), timeout)
+        if not selected(page.state(), True):
+            raise RuntimeError('Control returned to the model before the hand moved')
+        hand.motion = (time.monotonic(), trial_sec)
+        hold(True, trial_sec)
+        press(Button.A, lambda state: selected(state, False), timeout)
+        hand.motion = None
+    hold(False, model_sec)
+    press(Button.B, lambda state: state.phase is not Phase.RUNNING, max(timeout, 5.0))
 
 
 _WEBSOCKET_SCHEMES = {'http': 'ws', 'https': 'wss'}
 
 
-@cfn.config(rate_hz=72.0, view_fps=30.0, stale_limit=0.5, min_hold_sec=0.2, trial_sec=20.0, radius=0.05, circle_sec=4.0)
+@cfn.config(
+    rate_hz=72.0,
+    view_fps=30.0,
+    stale_limit=0.5,
+    min_hold_sec=0.2,
+    trial_sec=20.0,
+    radius=0.05,
+    circle_sec=4.0,
+    handoffs=0,
+    model_sec=5.0,
+)
 def drive(
     page: str,
     trials: int,
@@ -226,15 +285,21 @@ def drive(
     trial_sec: float,
     radius: float,
     circle_sec: float,
+    handoffs: int,
+    model_sec: float,
 ) -> None:
     """Do ``trials`` trials on the page of ``positronic teleop`` at the URL ``page``, which has the pairing key in its
     fragment. Each trial moves the hand for ``trial_sec`` on a circle of ``radius``, once each ``circle_sec``.
     ``view_fps`` is the ``--webxr.video_fps`` of the service, and ``stale_limit`` is its ``--webxr.stale_limit``.
     ``min_hold_sec`` is the shortest release of a button after a press; a loaded machine needs a longer one.
+    With ``handoffs`` above zero, start at Ready. Allow ``model_sec`` for the model before each takeover and
+    after the last handback, and the operator drives for ``trial_sec`` in each takeover.
 
     The page of the service has a self-signed certificate, so the scripted headset does not check it.
     """
     check_positive_int(trials, 'trials')
+    if type(handoffs) is not int or handoffs != 0:
+        check_positive_int(handoffs, 'handoffs')
     for name, value in (
         ('rate_hz', rate_hz),
         ('view_fps', view_fps),
@@ -242,6 +307,7 @@ def drive(
         ('min_hold_sec', min_hold_sec),
         ('trial_sec', trial_sec),
         ('circle_sec', circle_sec),
+        ('model_sec', model_sec),
     ):
         check_finite_positive(value, name)
     check_finite_nonnegative(radius, 'radius')
@@ -263,7 +329,11 @@ def drive(
         _Hand(websocket, rate_hz, view_fps, min_hold_sec, radius, circle_sec) as hand,
     ):
         for trial in range(trials):
-            _trial(_Page(client, hand), hand, trial_sec, stale_limit)
+            view = _Page(client, hand)
+            if handoffs:
+                _handoffs(view, hand, handoffs, model_sec, trial_sec, stale_limit)
+            else:
+                _trial(view, hand, trial_sec, stale_limit)
             logger.info('The scripted headset did trial %d of %d', trial + 1, trials)
 
 

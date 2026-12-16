@@ -419,6 +419,17 @@ the page shows the effect of the press. Then it releases the button for at least
 loaded machine. A press of Ready that the page does not show within 1 s is released and pressed again. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
 self-signed certificate of the page.
 
+For a single-arm [takeover](#take-over-from-a-model), start the scripted headset while the assigned trial waits
+for Ready. Use `--trials=1 --handoffs=2` for two corrections in one trial. The script supplies the controller input.
+Configure DAgger on the run itself. On hardware, use the rig owner's approved motion settings and keep a supervisor
+at the stop through the return motion.
+
+The script presses Ready and waits up to `--model_sec` (5 s) for all camera feeds. It leaves the model selected for
+`--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
+circle for `--trial_sec`, then A selects the model again. The script sends each press once. A missing acknowledgement,
+lost tracking or a missing camera stops the script. After the last interval it holds B for Complete.
+Check the recorded `policy.control.source` to confirm which commands passed the switch limits.
+
 ## Session parameters
 
 The run sets the parameters of its session in the query of its address. The service takes no session parameters, so

@@ -2609,7 +2609,9 @@ def test_a_view_rate_that_is_not_finite_and_positive_is_refused(socket_path, vie
         command._Headset(TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC), view_fps)
 
 
-@pytest.mark.parametrize('name', ['rate_hz', 'view_fps', 'stale_limit', 'min_hold_sec', 'trial_sec', 'circle_sec'])
+@pytest.mark.parametrize(
+    'name', ['rate_hz', 'view_fps', 'stale_limit', 'min_hold_sec', 'trial_sec', 'circle_sec', 'model_sec']
+)
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_scripted_headset_rate_or_time_that_is_not_finite_and_positive_is_refused(name, value):
     with pytest.raises(ValueError, match=f'{name} must be finite and positive'):
@@ -2672,7 +2674,9 @@ class _PagePassingASampleAtEachPoll:
                 self._service.take_sample(positions, buttons)
         state = self._service.state()
         self._answered(state.phase)
-        return connection.respond(200, json.dumps(command.PageState(state.phase, state.control).to_json()))
+        cameras = self._service.cameras()
+        view = command.PageState(state.phase, state.control, cameras.names, cameras.live, tracked=state.tracked)
+        return connection.respond(200, json.dumps(view.to_json()))
 
     def _passes(self, buttons: ControllerButtons | None) -> bool:
         return True
@@ -2783,6 +2787,60 @@ def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of
     moves = [frame[ACTION][:3] for frame in frames[:-1] if ACTION in frame]
     assert frames[-1].get(END) == PolicyEnd.COMPLETE.value
     assert np.ptp(moves, axis=0).max() > 0.01, f'{len(moves)} moves with no motion'
+
+
+@pytest.mark.timeout(60)
+def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_handoff(socket_path, runtime):
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
+    policy = Dagger(_Grasp(), _policy(socket_path, takeover=True, cameras=[keys.EXTERIOR_IMAGE]))
+    limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    with service, _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
+        trials = pool.submit(
+            scripted_headset.drive,
+            page=page.url,
+            trials=1,
+            min_hold_sec=0.05,
+            trial_sec=0.5,
+            circle_sec=1.0,
+            handoffs=2,
+            model_sec=0.3,
+        )
+        run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        steps, end = _drive(run, 30.0)
+        trials.result(timeout=10)
+    sources = (step.outputs[CONTROL_SOURCE] for step in steps)
+    assert end is PolicyEnd.COMPLETE
+    assert [source for source, _ in itertools.groupby(s for s in sources if s != NO_SOURCE)] == [
+        BASE,
+        MANAGER,
+        BASE,
+        MANAGER,
+        BASE,
+    ]
+
+
+@pytest.mark.timeout(10)
+def test_the_scripted_headset_does_not_wait_for_an_unrelated_future_assignment(socket_path):
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC)
+    with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(TimeoutError, match='Ready'):
+        scripted_headset.drive(page=page.url, trials=1, handoffs=1, stale_limit=0.1)
+
+
+@pytest.mark.timeout(10)
+def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(socket_path):
+    service = TeleopService(ServedUnixSocket(socket_path), 5, 60, HOLD_SEC)
+    with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
+        trial = pool.submit(scripted_headset.drive, page=page.url, trials=1, handoffs=1, model_sec=0.2)
+        service.wait_for_ready(protocol.SessionParams(OperatorPosition.BACK, takeover=True), threading.Event())
+        with pytest.raises(TimeoutError, match='camera'):
+            trial.result(timeout=5)
+        assert not service.state().control
+
+
+@pytest.mark.parametrize('handoffs', [-1, 1.5, 0.0, False])
+def test_a_scripted_headset_handoff_count_that_is_not_a_nonnegative_integer_is_refused(handoffs):
+    with pytest.raises(ValueError, match='handoffs must be a positive integer'):
+        scripted_headset.drive(page='http://127.0.0.1:1', trials=1, handoffs=handoffs)
 
 
 def test_the_phone_page_reads_fields_of_the_page_state():
