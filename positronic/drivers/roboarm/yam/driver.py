@@ -1185,15 +1185,28 @@ class _Arm(DriverRun[command.CommandType]):
         self.publish(obs)
         return np.asarray(obs[_JOINT_POS], dtype=np.float64), self.read_grip(obs)
 
-    def lies_parked(self, within_rad: float) -> bool:
-        """Whether each joint reads within ``within_rad`` of the parking pose."""
-        return bool(np.all(np.abs(self.observations()[_JOINT_POS] - _PARK_JOINTS) <= within_rad))
+    def holds_at_open(self, parked_within_rad: float) -> str | None:
+        """Put the hold of an open in force before anything can refuse the open, and return why the arm holds: a lost
+        chain let it go, or it lies away from the parking pose. None for a free arm whose joints each read within
+        ``parked_within_rad`` of the parking pose. The read has no heat guard. A read that fails holds the arm, and its
+        fault is raised."""
+        if self.hold.state is not _Hold.FREE:
+            return 'the YAM arm fell when its chain was lost, and may lie anywhere'
+        try:
+            with _chain_call():
+                joints = self.vendor.get_observations()[_JOINT_POS]
+        except ChainFault:
+            self.hold.holds()
+            raise
+        if np.all(np.abs(joints - _PARK_JOINTS) <= parked_within_rad):
+            return None
+        self.hold.holds()
+        return 'the YAM arm lies away from its parking pose, as after a fall'
 
     def hold_where_it_lies(self, why: str) -> tuple[np.ndarray, float, Exception]:
         """Hold the measured position with ERROR on the state, and return the joints and the grip to hold, with the
         reason ``why`` that the arm did not move to the start pose."""
         self.moves.errored = True
-        self.hold.holds()
         self._refusal_logged = False
         reason = f'{why}, so it holds where it lies. A ready or a recover call moves it to the start pose'
         logger.warning(f'Holding the arm where it lies: {reason}')
@@ -1997,12 +2010,13 @@ class Robot(pimm.ControlSystem):
             )
             # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
             try:
+                held = arm.holds_at_open(self._parked_within_rad)  # first: each refusal below leaves a held arm held
                 _set_coulomb_friction(vendor, self._compensation, self._sim)
                 _limit_gripper(vendor, self._grasp_tuning, lambda: self._gripper_force_cap_n)
                 self.robot_meta.emit(meta)
                 arm.emit_meta()
                 arm.refuse_while_hot()
-                serving = yield from self._start_or_hold(arm, clock)
+                serving = yield from self._start_or_hold(arm, clock, held)
                 self._answer_start_calls(asked, serving.failed_move)
                 asked = []
                 self._refuse_bounds_calls()
@@ -2025,13 +2039,12 @@ class Robot(pimm.ControlSystem):
             raise fault
         return lost
 
-    def _start_or_hold(self, arm: _Arm, clock: pimm.Clock) -> Generator[pimm.Command, None, _Serving]:
-        """Move a parked arm to the start pose. Hold the arm where it lies until a ready or a recover call: after the
-        shutdown let it go with no park whatever its pose, else where it lies away from the parking pose."""
-        if arm.hold.state is not _Hold.FREE:
-            return _Serving(*arm.hold_where_it_lies('the YAM arm fell when its chain was lost, and may lie anywhere'))
-        if not arm.lies_parked(self._parked_within_rad):
-            return _Serving(*arm.hold_where_it_lies('the YAM arm lies away from its parking pose, as after a fall'))
+    @staticmethod
+    def _start_or_hold(arm: _Arm, clock: pimm.Clock, held: str | None) -> Generator[pimm.Command, None, _Serving]:
+        """Move a free, parked arm to the start pose. Hold the arm where it lies until a ready or a recover call, for
+        the reason ``held`` that ``_Arm.holds_at_open`` gave."""
+        if held is not None:
+            return _Serving(*arm.hold_where_it_lies(held))
         joints, grip, missed = yield from arm.go_to_start()
         return _Serving(joints, grip, missed, idle_since=clock.now())
 
