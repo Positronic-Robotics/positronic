@@ -47,6 +47,7 @@ from positronic.policy.codecs import (
     EncodeImages,
     EncodeVideo,
     EndCommand,
+    JpegEncoder,
     StateObservationCodec,
 )
 from positronic.policy.codecs.image import image_observation
@@ -198,6 +199,9 @@ class ButtonMap:
             if answers and button in new_presses:
                 self._used.add(button)
                 events.append(answer)
+        if answers and Button.B in self._down_since:
+            # A hold that spans an approval request must not complete the trial.
+            self._used.add(Button.B)
         if self._is_held(Button.B, now_ns):
             self._used.add(Button.B)
             events.append(Event.COMPLETE)
@@ -242,6 +246,10 @@ class TrialState:
     tracked: bool
     # The count of the heads-ups that started
     heads_ups: int
+    # The start of this single-arm takeover on the service clock. No ordinary or bimanual trial has one.
+    takeover: int | None = None
+    # When the tracking or camera evidence of this takeover expires on the service's monotonic clock.
+    valid_until: float | None = None
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -432,6 +440,8 @@ class TeleopService:
         self._ready: ReadyAnswer | None = None
         # Each controller required for a takeover and the arm it drives. Empty for ordinary teleop.
         self._takeover: dict[str, str | None] = {}
+        self._takeover_start: int | None = None
+        self.hold_sec = hold_sec
         # The events since the previous frame, each with the controller that made it
         self._events: list[tuple[str, Event]] = []
         # The controllers with a clutch event in ``_events``, so that a sample does not scan the events under the lock
@@ -654,11 +664,37 @@ class TeleopService:
         tracked = (
             self._tracked_at_ns is not None and time.monotonic_ns() - self._tracked_at_ns < self.silence_limit * 1e9
         )
-        return TrialState(self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups)
+        valid_until = None
+        if self._takeover_start is not None:
+            tracked = (
+                tracked
+                and self._sample.taken_ns >= self._takeover_start
+                and RIGHT in self._sample.buttons
+                and not self._connection_lost
+            )
+            valid_until = self._sample.taken_ns / 1e9 + self.silence_limit
+            for name in self._trial_cameras:
+                if name in self._images:
+                    valid_until = min(valid_until, self._seen[name] + self.FEED_SEC)
+        return TrialState(
+            self._phase,
+            self._task,
+            control,
+            tuple(self._images),
+            tracked,
+            self._heads_ups,
+            self._takeover_start,
+            valid_until,
+        )
 
     def state(self) -> TrialState:
         with self._locked():
             return self._state()
+
+    def page_snapshot(self) -> tuple[TrialState, CameraState]:
+        """Take the camera list and its expiry in the same trial, without an image arriving between the reads."""
+        with self._locked():
+            return self._state(), self.cameras()
 
     @staticmethod
     def _arm_name(arm: str | None) -> str:
@@ -682,6 +718,7 @@ class TeleopService:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
         self._takeover = {}
+        self._takeover_start = None
         self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
@@ -702,7 +739,12 @@ class TeleopService:
             now = time.monotonic()
             recent = tuple(name for name, seen_at in self._seen.items() if now - seen_at < self.LIVE_SEC)
             # Between trials: the cameras of the station, and the cameras of the last run that are still live
-            names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
+            if self._takeover and self._phase in (Phase.READY_WAIT, Phase.RUNNING):
+                # An empty trial list means no cameras. Never substitute the previous trial's names.
+                names = self._trial_cameras
+                recent = tuple(name for name in self._images if now - self._seen[name] < self.FEED_SEC)
+            else:
+                names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
             live = tuple(name for name in names if name in recent)
             return CameraState(names, live, self._shown_camera(), self._chosen_camera)
 
@@ -1022,6 +1064,8 @@ class TeleopService:
             self._clear_trial('a new trial starts')
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
             self._takeover = {ARM_CONTROLLERS[arm]: arm for arm in settings.arms.value} if settings.takeover else {}
+            if self._takeover == {RIGHT: None}:
+                self._takeover_start = time.monotonic_ns()
             self._ready = None
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             tracked_at_before = self._tracked_at_ns
@@ -1321,7 +1365,7 @@ class TeleopModel(Model):
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
-            images = EncodeImages(quality=settings.jpeg_quality)
+            images = EncodeImages(quality=settings.jpeg_quality, encoder=JpegEncoder.OPENCV)
             fps = cls.FRAME_FPS
         else:
             images = EncodeVideo([[name] for name in settings.cameras], settings.video_bitrate, settings.video_fps)
@@ -1340,7 +1384,7 @@ class TeleopModel(Model):
                 state[keys.arm_channel(field, arm)] = {f'{arm_state}{suffix}': size}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
+            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.LINEAR)
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))

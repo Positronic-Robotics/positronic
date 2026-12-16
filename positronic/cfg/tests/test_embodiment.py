@@ -1,17 +1,20 @@
 import inspect
 import subprocess
 import sys
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import configuronic as cfn
 import numpy as np
+import pytest
 
 from positronic import geom, keys
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.hardware import camera, gripper, roboarm
+from positronic.dataset.episode import _is_valid_static_value
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAMERAS, zed_uvc
@@ -26,7 +29,7 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
-from positronic.eval import ROBOT_STATIC_META, Embodiment
+from positronic.eval import ROBOT_STATIC_META, Embodiment, rig_config_meta
 from positronic.eval import keys as eval_keys
 
 
@@ -85,6 +88,21 @@ def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
     assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
 
 
+@pytest.mark.parametrize('rig', [embodiment.yam.target, embodiment.trossen.target], ids=['yam', 'trossen'])
+def test_a_single_arm_rig_records_the_meta_of_each_camera_under_its_image_signal(rig):
+    cameras = {
+        name: SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={'device': device})
+        for name, device in ((keys.WRIST_IMAGE, '/dev/video0'), (keys.EXTERIOR_IMAGE, '/dev/video2'))
+    }
+
+    built = rig(MagicMock(), cameras)
+
+    assert built.static_meta[CAMERAS] == {
+        keys.WRIST_IMAGE: {'device': '/dev/video0'},
+        keys.EXTERIOR_IMAGE: {'device': '/dev/video2'},
+    }
+
+
 ZED_FIXTURES = Path(zed_uvc.__file__).parent / 'tests' / 'fixtures'
 # The calibration files of a ZED Mini and of a ZED 2i in `ZED_FIXTURES`
 ZED_MINI_SERIAL, ZED_2I_SERIAL = 10000001, 20000001
@@ -130,9 +148,10 @@ def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_finge
     built = embodiment.trossen.target(robot_arm, cameras={})
 
     assert isinstance(built, Embodiment)
-    assert built.static_meta == ROBOT_STATIC_META
+    assert built.static_meta == {**ROBOT_STATIC_META, CAMERAS: {}}
     assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+    assert built.arm_meta_sources == {keys.JOINTS: robot_arm.arm_meta}
 
 
 def test_each_trossen_trial_starts_with_the_gripper_open():
@@ -178,6 +197,29 @@ def test_a_yambox_with_d405_cameras_records_and_readies_a_d405_for_each_camera_o
     assert names <= set(built.ready_handlers)
 
 
+def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_and_the_stream_of_each_camera(monkeypatch, tmp_path):
+    for serial_env, serial in D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+    built = embodiment.yam_bimanual_yambox_d405.instantiate()
+
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        episode.set_static(CAMERAS, built.static_meta[CAMERAS])
+    [recorded] = LocalDataset(tmp_path)
+
+    assert recorded.static[CAMERAS] == {
+        name: {
+            'device': camera.D405_COLOR_DEVICE.format(serial=serial),
+            'width': 640,
+            'height': 480,
+            'fps': 30,
+            'pixel_format': 'YUYV',
+            'controls': [],
+        }
+        for name, (_, serial) in D405_SERIALS.items()
+    }
+
+
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
     """A shadow of ``Dagger`` goes through ``Serializers.command``, and the rig's command goes through its channel."""
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
@@ -220,3 +262,62 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             else:
                 for command in commands:
                     np.testing.assert_equal(Serializers.command(command), channel.serializer(command), err_msg=name)
+
+
+def test_the_rig_config_of_each_rig_holds_its_settings_and_the_defaults_as_a_static_value():
+    for config in (embodiment.droid_3cam, embodiment.yam_bimanual, embodiment.yam_bimanual_yambox):
+        ((name, rendered),) = rig_config_meta(config).items()
+
+        assert name == eval_keys.RIG_CONFIG
+        assert _is_valid_static_value(rendered)
+        assert rendered['@target'] == f'@{config.target.__module__}.{config.target.__name__}'
+    franka = rig_config_meta(embodiment.droid_3cam)[eval_keys.RIG_CONFIG]['robot_arm']
+    assert franka['ip'] == '172.168.0.2'
+    assert franka['relative_dynamics_factor'] == 0.2
+    assert 'brake_after_idle_s' in franka  # a default that the config does not set
+
+
+# It repeats its own start so a secret scanner reads it as a fixture.
+SECRET = 'Zx9QvT7Zx9Qv'
+
+
+def _client(host: str, headers: dict, token: str, api_key: str, password: str, retries: int = 3):
+    return host, headers, token, api_key, password, retries
+
+
+def test_the_rig_config_redacts_each_value_that_a_secret_name_holds():
+    client = cfn.Config(_client, host='10.0.0.7', headers={'Modal-Key': SECRET}, token=SECRET)
+    config = cfn.Config(apply_rig, client=client.override(api_key=SECRET, password=SECRET), name='bench')
+
+    rendered = rig_config_meta(config)[eval_keys.RIG_CONFIG]
+
+    assert rendered['client'] == {
+        '@target': f'@{__name__}._client',
+        'host': '10.0.0.7',
+        'headers': '<redacted>',
+        'token': '<redacted>',
+        'api_key': '<redacted>',
+        'password': '<redacted>',
+        'retries': 3,
+    }
+    assert SECRET not in repr(rendered)
+
+
+class _Mode(Enum):
+    FAST = 'fast'
+
+
+def apply_rig(client, name: str, calibration=None, mode=_Mode.FAST, root=Path('/data'), codec=LinuxVideo):
+    return client, name, calibration, mode, root, codec
+
+
+def test_the_rig_config_writes_each_value_as_json_data():
+    config = cfn.Config(apply_rig, client=None, name='bench', calibration=np.eye(2))
+
+    rendered = rig_config_meta(config)[eval_keys.RIG_CONFIG]
+
+    assert rendered['calibration'] == [[1.0, 0.0], [0.0, 1.0]]
+    assert rendered['mode'] == 'fast'
+    assert rendered['root'] == '/data'
+    assert rendered['codec'] == f'@{LinuxVideo.__module__}.{LinuxVideo.__qualname__}'
+    assert _is_valid_static_value(rendered)

@@ -44,6 +44,10 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
+    # Trial identifier for a single-arm takeover, and how long to hold B for Complete.
+    takeover: int | None = None
+    hold_sec: float | None = None
+    valid_until: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -140,9 +144,18 @@ class _Headset(pimm.ControlSystem):
 
     def _send_view(self) -> None:
         self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
-        state, cameras = self._service.state(), self._service.cameras()
+        state, cameras = self._service.page_snapshot()
         page_state = PageState(
-            state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen, state.tracked
+            state.phase,
+            state.control,
+            cameras.names,
+            cameras.live,
+            cameras.shown,
+            cameras.chosen,
+            state.tracked,
+            state.takeover,
+            self._service.hold_sec,
+            state.valid_until,
         )
         self.page_state.emit(page_state.to_json())
 
