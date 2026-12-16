@@ -103,23 +103,9 @@ def _settle(loop, ticks: int = 400) -> None:
         next(loop)
 
 
-def _held(arm: FakeArm) -> np.ndarray:
-    return np.asarray(arm.goals[-1][:ARM])
-
-
 def _homed(loop, ticks: int = 60) -> None:
     """Run the loop past the travel the driver makes to the pose a run opens at."""
     _settle(loop, ticks)
-
-
-def _drain(loop, ticks: int = 1200) -> None:
-    """Run the loop to its end. A run rests the arm before it gives the handle back."""
-    for _ in range(ticks):
-        try:
-            next(loop)
-        except StopIteration:
-            return
-    raise AssertionError('the run did not end')
 
 
 def test_the_link_is_written_only_once_something_has_asked_for_a_setpoint():
@@ -209,6 +195,10 @@ def test_a_joint_reading_just_outside_its_range_still_comes_back_a_grip():
     next(loop)  # the reading goes out before the arm is moved anywhere
 
     assert grips.emitted[-1][1] == pytest.approx(1.0)
+
+
+def _held(arm: FakeArm) -> np.ndarray:
+    return np.asarray(arm.goals[-1][:ARM])
 
 
 def test_a_run_opens_by_taking_the_arm_off_its_rest_pose():
@@ -411,6 +401,16 @@ def test_home_joints_that_are_not_six_finite_joints_are_refused(home_joints):
         trossen_driver.Robot('192.168.1.4', home_joints, connect=lambda ip: FakeArm())
 
 
+def _drain(loop, ticks: int = 1200) -> None:
+    """Run the loop to its end. A run rests the arm before it gives the handle back."""
+    for _ in range(ticks):
+        try:
+            next(loop)
+        except StopIteration:
+            return
+    raise AssertionError('the run did not end')
+
+
 def test_a_run_ends_by_putting_the_arm_back_on_it():
     """The controller holds the arm only at rest: `_opened` sets it idle, and idle anywhere else falls."""
     arm = FakeArm()
@@ -538,13 +538,6 @@ def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is(monke
     np.testing.assert_allclose(_held(arm), where_it_is, atol=1e-6)
 
 
-def _reject_writes(arm: FakeArm, commands: ManualCommandReceiver, loop) -> None:
-    """Break the command half of the link, and give the driver a setpoint that finds out."""
-    arm.write_raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
-    commands.push(command.JointPosition(JOGGED))
-    next(loop)
-
-
 def test_a_read_that_raises_reads_error_and_the_run_carries_on():
     arm = FakeArm()
     _, states, loop = _driven(arm)
@@ -577,6 +570,13 @@ def test_an_arm_that_stops_streaming_reads_error_though_the_read_still_answers()
     arm.frozen = False
     next(loop)
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def _reject_writes(arm: FakeArm, commands: ManualCommandReceiver, loop) -> None:
+    """Break the command half of the link, and give the driver a setpoint that finds out."""
+    arm.write_raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
+    commands.push(command.JointPosition(JOGGED))
+    next(loop)
 
 
 def test_a_setpoint_the_link_refuses_reads_error_and_stops_the_writes():
@@ -1399,12 +1399,6 @@ def joint_return() -> reach_return.Ticks:
     return _sent(*(command.JointPosition(q) for q in (held, far, back)))
 
 
-@pytest.fixture(scope='module')
-def pose_return() -> reach_return.Ticks:
-    poses = (_pose(HOLD_TURN_RAD), _pose(xyz=FAR_XYZ), _pose(RETURN_TURN_RAD))
-    return _sent(*(command.CartesianPosition(pose) for pose in poses))
-
-
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
     _, back = _return_joints()
     np.testing.assert_allclose(joint_return.sent[-1], back, atol=SAME_JOINT_RAD)
@@ -1425,6 +1419,12 @@ def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
     accelerations = joint_return.accelerations()
     bound = _speed_cap_rad_s() / reach_return.RAMP_S
     assert np.all(np.abs(accelerations) <= bound * (1 + reach_return.CAP_ROUNDING))
+
+
+@pytest.fixture(scope='module')
+def pose_return() -> reach_return.Ticks:
+    poses = (_pose(HOLD_TURN_RAD), _pose(xyz=FAR_XYZ), _pose(RETURN_TURN_RAD))
+    return _sent(*(command.CartesianPosition(pose) for pose in poses))
 
 
 def test_the_return_into_reach_ends_at_the_pose_back_in_reach(pose_return):
