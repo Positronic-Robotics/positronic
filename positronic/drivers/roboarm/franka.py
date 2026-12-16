@@ -438,8 +438,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.last_reading_errored = False
         self._error_started = 0.0
         self._q_at_error = np.zeros(len(_PARK_JOINTS))
-        # When the driver loop last took control back from the world, and whether a run of the loop since the last
-        # refusal of late moves went past `_LATE_START_S` with no yield.
+        # When the loop last ran again, and whether a loop run since the last refusal passed `_LATE_START_S`.
         self._resumed_at = clock.now()
         self._ran_late = False
         self._moved_in_error = 0.0
@@ -551,6 +550,30 @@ class _Arm(DriverRun[command.CommandType]):
         cause = self.disconnect_cause or RuntimeError('the driver has no connection')
         return device_fault(cause, FaultKind.ARM, self.no_connection)
 
+    def _refuse_late_moves(self) -> None:
+        """After a run of the loop longer than ``_LATE_START_S`` with no yield, refuse each sync move that waits and
+        drop the streamed setpoint that waits. The arm does not make a move whose asker may have given up on it."""
+        if not self._ran_late and self.clock.now() - self._resumed_at <= self._LATE_START_S:
+            return
+        if self.moves.busy:
+            self._ran_late = True  # the move in flight goes on; the moves that wait behind it are refused after it
+            return
+        self._ran_late, self._resumed_at = False, self.clock.now()
+        late = DeviceFault(
+            f'the driver loop did not run for over {self._LATE_START_S:g} s, so the arm makes no move asked before',
+            FaultKind.ARM,
+        )
+        refused = 0
+        if self._held is not None:
+            self._held[0].set_exception(late)
+            self._held, refused = None, 1
+        while isinstance(asked := self.moves.next_request(), pimm.calls.Call):
+            asked.set_exception(late)
+            refused += 1
+        self.moves.take()
+        if refused or asked is not None:
+            logger.warning(f'Refused {refused} sync moves and dropped {int(asked is not None)} setpoints: {late}')
+
     def hold_through_error(self, st: pf.State, entered: bool, outcome: 'RecoveryOutcome') -> None:
         """Take one tick of an arm error for the sync move that waits on it.
 
@@ -595,30 +618,6 @@ class _Arm(DriverRun[command.CommandType]):
     def resumed(self) -> None:
         """Note that the driver loop has control again."""
         self._resumed_at = self.clock.now()
-
-    def _refuse_late_moves(self) -> None:
-        """After a run of the loop longer than ``_LATE_START_S`` with no yield, refuse each sync move that waits and
-        drop the streamed setpoint that waits. The arm does not make a move whose asker may have given up on it."""
-        if not self._ran_late and self.clock.now() - self._resumed_at <= self._LATE_START_S:
-            return
-        if self.moves.busy:
-            self._ran_late = True  # the move in flight goes on; the moves that wait behind it are refused after it
-            return
-        self._ran_late, self._resumed_at = False, self.clock.now()
-        late = DeviceFault(
-            f'the driver loop did not run for over {self._LATE_START_S:g} s, so the arm makes no move asked before',
-            FaultKind.ARM,
-        )
-        refused = 0
-        if self._held is not None:
-            self._held[0].set_exception(late)
-            self._held, refused = None, 1
-        while isinstance(asked := self.moves.next_request(), pimm.calls.Call):
-            asked.set_exception(late)
-            refused += 1
-        self.moves.take()
-        if refused or asked is not None:
-            logger.warning(f'Refused {refused} sync moves and dropped {int(asked is not None)} setpoints: {late}')
 
     def read(self) -> tuple[pf.State, pf.Goal] | None:
         """The state and the goal of the arm. None where the read fails, which ends the connection."""
