@@ -581,8 +581,11 @@ class _Arm(DriverRun[command.CommandType]):
             self._travel_to = None
             self.complain(f'The arm at {self.ip} stopped short of {goal}: {exc}', key='travel refused')
 
-    def taking_control(self, until: float | None = None) -> Iterator[pimm.Command]:
-        """Yield until the link is up, the arm is in position mode and no joint runs too fast.
+    def taking_control(
+        self, until: float | None = None, while_faulted: Callable[[], None] = lambda: None
+    ) -> Iterator[pimm.Command]:
+        """Yield until the link is up, the arm is in position mode and no joint runs too fast; call ``while_faulted``
+        on each tick until then.
 
         It gives up when the run stops, or at the clock time ``until`` when one is given: on the way out the
         stop is set already.
@@ -596,6 +599,7 @@ class _Arm(DriverRun[command.CommandType]):
             return not self.should_stop.value if until is None else self.clock.now() < until
 
         while (self.link_down or not self.controlled or self.overspeed) and go_on():
+            while_faulted()
             self.publish()
             yield self.limiter.wait()
             self.read()
@@ -606,15 +610,21 @@ class _Arm(DriverRun[command.CommandType]):
             elif self.overspeed:
                 self.stand_down()
 
-    def going_home(self, joints: np.ndarray) -> Iterator[pimm.Command]:
-        """Take control and travel to ``joints``, and again if the link drops or a joint runs too fast on the way."""
+    def going_home(
+        self, joints: np.ndarray, *, once: bool = False, while_faulted: Callable[[], None] = lambda: None
+    ) -> Iterator[pimm.Command]:
+        """Take control and travel to ``joints``, and again if the link drops or a joint runs too fast on the way.
+
+        ``once`` makes one travel from an arm that takes moves. ``while_faulted`` runs on each tick that waits for
+        control."""
         self.homing = True
         self._opened_at = joints
         try:
             while not self.should_stop.value:
-                yield from self.taking_control()
+                if not once:
+                    yield from self.taking_control(while_faulted=while_faulted)
                 self.at_home = yield from self.travel_to(joints, 'the pose it opens at')
-                if not (self.link_down or self.overspeed):
+                if once or not (self.link_down or self.overspeed):
                     return
         finally:
             self.homing = False
@@ -921,7 +931,8 @@ class Robot(pimm.ControlSystem):
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # Answers once the arm is home and takes moves, and with the error while the link is down or a joint runs
-        # too fast. After a travel home that stops short, each call travels home again and fails until it arrives
+        # too fast, also on the way home. After a travel home that stops short, each call travels home again and fails
+        # until it arrives
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
@@ -936,10 +947,16 @@ class Robot(pimm.ControlSystem):
             if arm.link_down:
                 raise ConnectionError(f'the link to the arm at {self._ip} is down')
             if not arm.controlled or arm.overspeed:
-                raise RuntimeError(f'the arm at {self._ip} does not take moves: it runs too fast')
+                raise RuntimeError(
+                    f'the arm at {self._ip} does not take moves: a joint runs too fast or it is not taken'
+                )
             if not arm.at_home:
                 raise RuntimeError(f'the arm at {self._ip} stopped short of the pose it opens at')
             call.set_result(None)
+
+    def _answer_ready(self, arm: _Arm) -> None:
+        for call in self.ready.incoming():
+            self._ready(arm, call)
 
     def _emit_arm_meta(self, guard: TrossenGuard | None) -> None:
         box = None if guard is None else guard.bounds_meta
@@ -986,7 +1003,7 @@ class Robot(pimm.ControlSystem):
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
                 self._emit_arm_meta(guard)
-                yield from arm.going_home(self._home_joints)
+                yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
                 for call in self.set_bounds.incoming():
                     call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
 
@@ -995,8 +1012,8 @@ class Robot(pimm.ControlSystem):
                     for call in self.set_bounds.incoming():
                         self._set_bounds(arm, guard, call)
                     for call in self.ready.incoming():
-                        if not (arm.at_home or arm.link_down):
-                            yield from arm.going_home(self._home_joints)
+                        if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
+                            yield from arm.going_home(self._home_joints, once=True)
                         self._ready(arm, call)
                     if arm.link_down:
                         arm.recover()  # get the arm back first, so the state that goes out says where it is
