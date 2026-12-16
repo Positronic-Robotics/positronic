@@ -1,5 +1,6 @@
 """When a device counts as arrived, and what a caller waiting on it hears."""
 
+import logging
 import pickle
 import time
 
@@ -8,6 +9,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import FakeCall, MockClock, Passive, wire_call
+from pimm.time import EMITTED_WALL, EMITTED_WORLD
 from positronic import telemetry
 from positronic.drivers.utils import (
     _GRIP_TIMEOUT_S,
@@ -401,3 +403,20 @@ def test_a_true_beat_holds_the_button_only_within_hold_s_of_its_emit(age_s):
     beats.push(True, ts=time.monotonic_ns() - int(age_s * 1e9))
 
     assert ButtonHold(beats).held(MockClock(100.0)) is (age_s <= ButtonHold.HOLD_S)
+
+
+class _OneMessage(pimm.SignalReceiver[bool]):
+    def __init__(self, message: pimm.Message[bool]) -> None:
+        self._message = message
+
+    def read(self) -> pimm.Message[bool]:
+        return self._message
+
+
+def test_a_true_beat_with_no_emit_stamp_is_no_hold_and_logs_an_error(caplog):
+    unstamped = pimm.Message(True, pimm.Time(**{EMITTED_WORLD: time.monotonic_ns()}))
+
+    with caplog.at_level(logging.ERROR, logger='positronic.drivers.utils'):
+        assert ButtonHold(_OneMessage(unstamped)).held(MockClock(100.0)) is False
+
+    assert any(EMITTED_WALL in record.getMessage() for record in caplog.records)

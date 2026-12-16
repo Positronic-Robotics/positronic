@@ -67,8 +67,12 @@ class ButtonHold:
         """Whether the last beat is True and was emitted within ``HOLD_S``. A beat is dated by its emit, not its read:
         a beat that waited behind a stalled sender, or for a read, is that much older."""
         if (beat := pimm.read_updated(self._beats)) is not None:
-            emitted = beat.time.get(EMITTED_WALL)  # every clock stamps this timeline from the host monotonic clock
-            age_s = math.inf if emitted is None else (time.monotonic_ns() - emitted) / 1e9
+            if (emitted := beat.time.get(EMITTED_WALL)) is None:
+                # A raise here ends the driver loop, which drops its control of the arm
+                logger.error('A hold beat has no %s stamp, so it counts as a release', EMITTED_WALL)
+                age_s = math.inf
+            else:  # every clock stamps this timeline from the host monotonic clock
+                age_s = (time.monotonic_ns() - emitted) / 1e9
             self._held_at = clock.now() - age_s if beat.data is True else -math.inf
         return clock.now() - self._held_at <= self.HOLD_S
 
