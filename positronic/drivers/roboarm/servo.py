@@ -22,6 +22,8 @@ import ruckig
 
 from positronic import geom
 
+from .joint_motion import JointMotionLimits
+
 logger = logging.getLogger(__name__)
 
 
@@ -36,15 +38,6 @@ class Reach:
 
 
 @dataclass(frozen=True)
-class Motion:
-    """The speed, acceleration and jerk limit of each joint, in rad/s, rad/s^2 and rad/s^3."""
-
-    speed: np.ndarray
-    accel: np.ndarray
-    jerk: np.ndarray
-
-
-@dataclass(frozen=True)
 class ServoModel:
     """What an arm adapter gives the servo. ``model`` has the arm joints only, in the order of the driver, each with the
     range that the driver sends. A step covers the time since the joints sent, up to ``max_catch_up_s``. A later tick
@@ -52,7 +45,7 @@ class ServoModel:
 
     model: mj.MjModel
     site: str
-    motion: Motion
+    motion: JointMotionLimits
     reach: Reach
     max_catch_up_s: float
 

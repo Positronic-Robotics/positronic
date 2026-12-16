@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from positronic import geom
-from positronic.drivers.roboarm.servo import Limit, Motion, Reach, Servo, ServoModel, ServoOutput, ServoTuning
+from positronic.drivers.roboarm.joint_motion import JointMotionLimits
+from positronic.drivers.roboarm.servo import Limit, Reach, Servo, ServoModel, ServoOutput, ServoTuning
 
 # A 6-joint arm: a pan joint, a planar shoulder and elbow, and a spherical wrist of pitch, yaw and roll
 ARM = """
@@ -54,7 +55,7 @@ def _servo(
     model = mj.MjModel.from_xml_string(arm)
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
-    motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
+    motion = JointMotionLimits(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
     return Servo(ServoModel(model, 'tool', motion, reach, CATCH_UP_S), ServoTuning(**tuning))
 
 
