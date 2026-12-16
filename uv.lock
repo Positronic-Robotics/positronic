@@ -1433,13 +1433,13 @@ wheels = [
 
 [[package]]
 name = "configuronic"
-version = "0.7.0"
+version = "0.7.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fire" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a1/b5/288ab3358065c6c55f5521de832352aa36a4c6bff4d934bf9c08944bb293/configuronic-0.7.0.tar.gz", hash = "sha256:bee32c187a61a7f2b8323dfd24cc1de65087d6e83fd8c0f9cc40b1d45ccf8b21", size = 77456, upload-time = "2026-07-26T12:43:31.384Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/c2/b23ca45507dc9e69760ca96453a84ee623528abebab86b007a464b24f611/configuronic-0.7.2.tar.gz", hash = "sha256:a2c376fcd94d1acf6419f161dad9d637a1050e958075cf4c735c2eac9b57eca8", size = 79534, upload-time = "2026-12-15T13:55:27.092Z" }
 
 [[package]]
 name = "coverage"
@@ -5774,7 +5774,7 @@ requires-dist = [
     { name = "aiortc" },
     { name = "av" },
     { name = "coloredlogs", specifier = ">=15.0.1" },
-    { name = "configuronic", specifier = ">=0.7.0" },
+    { name = "configuronic", specifier = "==0.7.2" },
     { name = "cvxopt" },
     { name = "dearpygui", marker = "platform_machine != 'aarch64'" },
     { name = "dreamlabs-client", marker = "extra == 'dream'", specifier = "==1.0.9" },
