@@ -115,6 +115,7 @@ def test_a_local_name_hides_an_imported_key(repo: Path):
                 'def parameter(msg, K):\n    return msg[K]\n\n\n'
                 "def assigned(msg):\n    K = 'other'\n    return msg[K]\n\n\n"
                 'def comprehension(msg, keys):\n    return [msg[K] for K in keys]\n\n\n'
+                'def installed(msg):\n    from external import K\n\n    return msg[K]\n\n\n'
                 'def channel(msg):\n    return msg[K]\n'
             )
         },
@@ -125,6 +126,12 @@ def test_a_local_name_hides_an_imported_key(repo: Path):
 
 def test_an_augmented_assignment_to_a_key_counts_as_a_read(repo: Path):
     write(repo, {'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    msg[K] += 1\n    del msg[K]\n'})
+
+    assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
+
+
+def test_each_membership_test_of_a_chained_comparison_counts(repo: Path):
+    write(repo, {'app.py': 'from pkg.proto import K\n\n\ndef f(msg, key):\n    return key == K in msg\n'})
 
     assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
 

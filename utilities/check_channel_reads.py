@@ -89,7 +89,7 @@ class Binding(NamedTuple):
 
 
 class Names(NamedTuple):
-    """The names that one scope binds: by an import or as a module constant, and in any other way."""
+    """The names that one scope binds: to a module or a constant of this tree, and in any other way."""
 
     bound: dict[str, Binding]
     other: frozenset[str]
@@ -156,8 +156,8 @@ DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHa
 
 
 def other_names(scope: Scope) -> frozenset[str]:
-    """The names that `scope` binds by a parameter, an assignment, a loop, a `with`, an `except`, a `case` or a
-    definition."""
+    """The names that `scope` binds by a parameter, an assignment, a loop, a `with`, an `except`, a `case`, an
+    import or a definition."""
     names = set()
     if isinstance(scope, FUNCTIONS):
         args = scope.args
@@ -167,6 +167,8 @@ def other_names(scope: Scope) -> frozenset[str]:
             names.add(node.id)
         elif isinstance(node, DEFINITIONS) and node.name:
             names.add(node.name)
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            names |= {alias.asname or alias.name for alias in node.names}
     return frozenset(names)
 
 
@@ -300,18 +302,19 @@ def resolve(channels: list[Channel], tree: Tree) -> tuple[dict[Owner, Key], list
 READ_CALLS = frozenset({'get', 'pop', 'setdefault'})
 
 
-def read_site(node: ast.AST) -> ast.expr | None:
-    """The key expression of a read: a subscript load or augmented assignment, a get, pop or setdefault call, or an
-    `in` test. None where `node` is no read."""
+def read_sites(node: ast.AST) -> list[ast.expr]:
+    """The key expressions of the reads at `node`: a subscript load or augmented assignment, a get, pop or setdefault
+    call, or each `in` test of a comparison."""
     if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-        return node.slice
+        return [node.slice]
     if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Subscript):
-        return node.target.slice
+        return [node.target.slice]
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
-        return node.args[0] if node.func.attr in READ_CALLS else None
-    if isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.In | ast.NotIn):
-        return node.left
-    return None
+        return [node.args[0]] if node.func.attr in READ_CALLS else []
+    if isinstance(node, ast.Compare):
+        operands = [node.left, *node.comparators]
+        return [operands[i] for i, op in enumerate(node.ops) if isinstance(op, ast.In | ast.NotIn)]
+    return []
 
 
 def key_of(node: ast.AST, seen: Visible, tree: Tree, keys: dict[Owner, Key]) -> Key | None:
@@ -338,8 +341,9 @@ def scope_keys(path: PurePosixPath, scope: Scope, outer: Visible, tree: Tree, ke
     for node in scope_nodes(body(scope)):
         if isinstance(node, SCOPES):
             yield from scope_keys(path, node, inner, tree, keys)
-        elif (site := read_site(node)) is not None:
-            yield from (key for part in ast.walk(site) if (key := key_of(part, seen, tree, keys)))
+        else:
+            parts = (part for site in read_sites(node) for part in ast.walk(site))
+            yield from (key for part in parts if (key := key_of(part, seen, tree, keys)))
 
 
 def hand_reads(tree: Tree, keys: dict[Owner, Key]) -> Reads:
