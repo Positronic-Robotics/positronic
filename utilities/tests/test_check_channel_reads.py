@@ -124,6 +124,21 @@ def test_a_local_name_hides_an_imported_key(repo: Path):
     assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
 
 
+def test_a_local_name_hides_the_root_of_a_dotted_import(repo: Path):
+    write(
+        repo,
+        {
+            'app.py': (
+                'import pkg.proto\n\n\n'
+                'def parameter(msg, pkg):\n    return msg[pkg.proto.K]\n\n\n'
+                'def channel(msg):\n    return msg[pkg.proto.K]\n'
+            )
+        },
+    )
+
+    assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
+
+
 def test_a_name_in_a_comprehension_of_a_key_resolves_in_the_comprehension(repo: Path):
     write(
         repo,
@@ -204,6 +219,28 @@ def test_with_base_an_entry_of_a_registered_channel_cannot_grow(repo: Path):
 
     assert done.returncode == 1
     assert 'moved.py: the list grows from 1 to 2 reads of pkg.proto:K. Call the codec.' in done.stdout
+
+
+def test_with_base_a_key_named_by_a_re_export_cannot_grow_its_entry(repo: Path):
+    write(
+        repo,
+        {
+            'pkg/exports.py': 'from pkg.proto import K as K\n',
+            'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    return msg[K]\n',
+        },
+    )
+    listed(repo)
+    git(repo, 'add', '-A')
+    commit(repo)
+
+    channel = CHANNEL.replace('"pkg.proto:*"', '"pkg.exports:K"')
+    two_reads = 'from pkg.proto import K\n\n\ndef f(msg):\n    return msg[K], msg[K]\n'
+    write(repo, {'channels.toml': channel, 'app.py': two_reads})
+    listed(repo)
+    done = run(repo, '--base', 'HEAD')
+
+    assert done.returncode == 1
+    assert 'app.py: the list grows from 1 to 2 reads of pkg.exports:K. Call the codec.' in done.stdout
 
 
 def test_with_base_a_new_channel_lists_its_reads(repo: Path):

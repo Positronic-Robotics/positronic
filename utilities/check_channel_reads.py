@@ -168,7 +168,7 @@ def other_names(scope: Scope) -> frozenset[str]:
         elif isinstance(node, DEFINITIONS) and node.name:
             names.add(node.name)
         elif isinstance(node, ast.Import | ast.ImportFrom):
-            names |= {alias.asname or alias.name for alias in node.names}
+            names |= {alias.asname or alias.name.partition('.')[0] for alias in node.names}
     return frozenset(names)
 
 
@@ -321,7 +321,9 @@ def key_of(node: ast.AST, seen: Visible, tree: Tree, keys: dict[Owner, Key]) -> 
     """The channel key that a name or an attribute refers to, where `seen` binds the names."""
 
     def lookup(name: str) -> Binding | None:
-        scope = next((names for names in seen if name in names.bound or name in names.other), None)
+        """The binding of `name` in the innermost scope that binds it or the root of it."""
+        root = name.partition('.')[0]
+        scope = next((names for names in seen if name in names.bound or root in {*names.bound, *names.other}), None)
         return scope.bound.get(name) if scope is not None else None
 
     ref = None
@@ -392,11 +394,21 @@ def at_base(rev: str, path: PurePosixPath) -> str | None:
     return git('show', f'{rev}:{path}') if git('ls-tree', rev, '--', str(path)).strip() else None
 
 
-def grown(base: str, registry: PurePosixPath, listing: PurePosixPath, listed: Listed) -> list[str]:
-    """Each entry that holds more reads than at the merge base, for a key that the base registry has."""
+def grown(base: str, registry: PurePosixPath, listing: PurePosixPath, listed: Listed, tree: Tree) -> list[str]:
+    """Each entry that holds more reads than at the merge base, for a constant that the base registry names. A key
+    compares by the constant that it resolves to in `tree`, so a registry or a list that names a re-export of it
+    compares as the same key."""
     rev = git('merge-base', base, 'HEAD').strip()
-    base_keys = {k for ch in load_registry(at_base(rev, registry) or '') for k in ch.keys}
-    before = read_list(at_base(rev, listing) or '{}')
+    base_owners, _ = resolve(load_registry(at_base(rev, registry) or ''), tree)
+
+    def owner(ref: KeyRef) -> Owner | KeyRef:
+        path = tree.module(ref.module)
+        return (tree.owner(path, ref.name) if path is not None else None) or ref
+
+    before: defaultdict[PurePosixPath, Counter[Owner | KeyRef]] = defaultdict(Counter)
+    for path, entries in read_list(at_base(rev, listing) or '{}').items():
+        for ref, count in entries.items():
+            before[path][owner(ref)] += count
     renamed = {}
     for line in git('diff', '-M', '--name-status', rev).splitlines():
         status, *paths = line.split('\t')
@@ -405,8 +417,8 @@ def grown(base: str, registry: PurePosixPath, listing: PurePosixPath, listed: Li
     faults = []
     for path, entries in sorted(listed.items()):
         for key, count in sorted(entries.items()):
-            was = before.get(renamed.get(path, path), {}).get(key, 0)
-            if count > was and (key in base_keys or KeyRef(key.module, '*') in base_keys):
+            was = before[renamed.get(path, path)][owner(key)]
+            if count > was and owner(key) in base_owners:
                 faults.append(f'{path}: the list grows from {was} to {count} reads of {key}. Call the codec.')
     return faults
 
@@ -434,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         faults += compare(reads, listed, keys)
         if args.base:
             rel = PurePosixPath(registry.relative_to(root)), PurePosixPath(listing.relative_to(root))
-            faults += grown(args.base, *rel, listed)
+            faults += grown(args.base, *rel, listed, tree)
     for fault in faults:
         print(fault)
     if faults:
