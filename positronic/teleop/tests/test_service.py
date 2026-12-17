@@ -2996,6 +2996,47 @@ def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(s
         assert not service.state().control
 
 
+@pytest.mark.timeout(10)
+def test_the_scripted_headset_waits_a_feed_span_for_the_feeds_and_times_the_model_from_them(service):
+    # The feeds go live after both the model interval and the response budget of the scripted headset.
+    feed_sec, model_sec, stale_limit = 0.4, 0.05, 0.1
+    cameras = (keys.EXTERIOR_IMAGE,)
+    ready_at: float | None = None
+    live_at: float | None = None
+    takeover_at: float | None = None
+
+    def page_state(request: httpx.Request) -> httpx.Response:
+        nonlocal ready_at, live_at, takeover_at
+        now = time.monotonic()
+        state = command.PageState(
+            Phase.READY_WAIT, False, cameras, tracked=True, takeover=1, hold_sec=HOLD_SEC, valid_until=now + 10
+        )
+        if ready_at is None and hand.buttons[Button.B]:
+            ready_at = now
+        if ready_at is not None:
+            live = cameras if now >= ready_at + feed_sec else ()
+            if live and live_at is None:
+                live_at = now
+            state = replace(state, phase=Phase.RUNNING, live=live)
+        if hand.buttons[Button.A]:
+            # The first takeover ends the trial, so the run stops there.
+            takeover_at = now
+            state = replace(state, phase=Phase.IDLE)
+        return httpx.Response(200, json=state.to_json())
+
+    with (
+        _PagePassingASampleAtEachPoll(service) as server,
+        ws_client.connect(server.url.replace('http:', 'ws:').split('#')[0]) as websocket,
+        httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(page_state)) as client,
+    ):
+        hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
+        page = scripted_headset._Page(client, hand, strict=True)
+        with pytest.raises(RuntimeError, match='The trial stopped'):
+            scripted_headset._Takeover(page, hand, stale_limit).run(1, model_sec, 0.1)
+    assert live_at is not None and takeover_at is not None
+    assert takeover_at - live_at >= model_sec
+
+
 @pytest.mark.parametrize('handoffs', [-1, 1.5, 0.0, False])
 def test_a_scripted_headset_handoff_count_that_is_not_a_nonnegative_integer_is_refused(handoffs):
     with pytest.raises(ValueError, match='handoffs must be a positive integer'):
