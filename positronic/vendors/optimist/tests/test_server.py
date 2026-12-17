@@ -392,10 +392,12 @@ def test_a_chunk_that_the_client_cuts_short_runs_its_step_again_with_no_question
         with _session(start_server, model, 'mode=task_graph') as session:
             client = _Client(session)
             client.until_reply()
-            replanned = client.step(**{policy_keys.REPLAN_NOW: True})
+            replanned = [client.step(**{policy_keys.REPLAN_NOW: True}) for _ in range(2)]
 
-    assert len(replanned) == 45
-    assert [sent['prompt'] for sent in _session_requests(stand_in)] == ['Now: lift the cup. Next: place the cup.'] * 2
+    assert [len(reply) for reply in replanned] == [45, 45]
+    # The step `lift` runs at most two loops, then goes to `place`.
+    lift, place = 'Now: lift the cup. Next: place the cup.', 'Now: place the cup.'
+    assert [sent['prompt'] for sent in _session_requests(stand_in)] == [lift, lift, place]
     assert checker.requests == []
 
 
