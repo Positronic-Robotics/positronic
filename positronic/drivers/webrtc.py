@@ -1,7 +1,8 @@
 """The WebRTC peer of a page: it sends a stream of frames to the page as one video track.
 
-The page offers and the peer answers, over a channel that the caller owns (``VideoPeer.signal`` and ``send``). On the
-data channel ``TIMING_CHANNEL`` the page measures the age of each frame and reports it.
+The page offers and the peer answers, over a channel that the caller owns (``VideoPeer.signal`` and ``send``). Before
+that, the peer sends the ICE servers (``IceServers``), and the page makes each peer connection with them. On the data
+channel ``TIMING_CHANNEL`` the page measures the age of each frame and reports it.
 """
 
 import asyncio
@@ -17,6 +18,7 @@ from aiortc import (
     RTCConfiguration,
     RTCDataChannel,
     RTCIceCandidate,
+    RTCIceServer,
     RTCPeerConnection,
     RTCSessionDescription,
 )
@@ -24,7 +26,7 @@ from aiortc.codecs import h264, vpx
 from aiortc.exceptions import InvalidAccessError, InvalidStateError
 from aiortc.mediastreams import VIDEO_TIME_BASE, MediaStreamError
 from aiortc.sdp import candidate_from_sdp
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
 import pimm
 
@@ -39,6 +41,30 @@ TIMING_CHANNEL = 'timing'
 _RTP_PAYLOAD_MAX = 1100
 # HACK: aiortc has no option for the RTP packet size. Each of its packetizers reads this module constant.
 h264.PACKET_MAX = vpx.PACKET_MAX = _RTP_PAYLOAD_MAX
+
+
+class IceServer(BaseModel):
+    """A STUN or TURN server, as an ``RTCIceServer`` of the browser. A TURN server has a ``username`` and a
+    ``credential``."""
+
+    # The credential is a secret, so an error does not show the input.
+    model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
+
+    # A browser takes one URL or a list of URLs.
+    urls: Annotated[list[str], BeforeValidator(lambda urls: [urls] if isinstance(urls, str) else urls)]
+    username: str | None = None
+    credential: str | None = None
+
+
+# A JSON list of ``IceServer``, as ``RTCConfiguration.iceServers`` of the browser.
+ICE_SERVERS: TypeAdapter[list[IceServer]] = TypeAdapter(list[IceServer], config=ConfigDict(hide_input_in_errors=True))
+
+
+class IceServers(BaseModel):
+    """The ICE servers of the peer connections, which the peer sends to the page before all other setup messages."""
+
+    type: Literal['ice_servers'] = 'ice_servers'
+    ice_servers: list[IceServer] = Field(serialization_alias='iceServers')
 
 
 class Offer(BaseModel):
@@ -222,15 +248,18 @@ class VideoPeer:
     """The WebRTC peer of one page. It answers each offer of the page with a new peer connection, which sends the frames
     of ``next_frame`` (as ``FrameTrack`` takes them) as one video track. ``send`` carries a setup message to the page.
 
-    The peer has no ICE servers, so it offers only the addresses of this computer: the page must reach one of them."""
+    The peer and the page use the STUN and TURN servers ``ice_servers``. With none, the peer offers only the addresses
+    of this computer, and the page must reach one of them."""
 
     def __init__(
         self,
         next_frame: Callable[[pimm.Time | None], pimm.Message | None],
         send: Callable[[dict[str, Any]], Awaitable[None]],
+        ice_servers: list[IceServer],
     ):
         self._next_frame = next_frame
         self._send = send
+        self._ice_servers = ice_servers
         self._connection: RTCPeerConnection | None = None
         self._offer_id: int | None = None
         self._signals: asyncio.Queue[Mapping[str, Any]] = asyncio.Queue()
@@ -250,6 +279,7 @@ class VideoPeer:
             await self._close_connection()
 
     async def _take_signals(self) -> None:
+        await self._send(IceServers(ice_servers=self._ice_servers).model_dump(by_alias=True, exclude_none=True))
         while True:
             message = await self._signals.get()
             try:
@@ -273,7 +303,8 @@ class VideoPeer:
 
     async def _answer(self, offer: Offer) -> None:
         await self._close_connection()
-        connection = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        servers = [RTCIceServer(server.urls, server.username, server.credential) for server in self._ice_servers]
+        connection = RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self._connection, self._offer_id = connection, offer.id
         clock = _ConnectionClock()
         timing = _Timing(clock)
