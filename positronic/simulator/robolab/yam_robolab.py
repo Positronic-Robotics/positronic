@@ -54,13 +54,13 @@ def _make_mimic_rigid(stage: Any) -> None:
     stage.GetRootLayer().Save()
 
 
-def convert(out_dir: Path, station: spec.Station = spec.YAMBOX) -> tuple[Path, Path]:
+def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     """The robot USD and the stand USD of ``station``, written into ``out_dir``.
 
     The fixed joints stay, so the ``gripper`` links keep prims of their own. The mesh colliders become convex hulls.
     """
     urdf = out_dir / 'yam_bimanual.urdf'
-    urdf.write_text(spec.bimanual_urdf(station=station))
+    urdf.write_text(spec.bimanual_urdf(station))
     stand = out_dir / 'yam_stand.usda'
     stand.write_text(spec.stand_usda(station))
     converter = UrdfConverter(
@@ -270,7 +270,7 @@ YamJointPositionActionCfg = configclass(
 )
 
 
-def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: spec.Station = spec.YAMBOX) -> Any:
+def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: spec.Station) -> Any:
     """Register the RoboLab task envs of ``task`` with the YAM robot at ``station``, its three cameras and joint
     position actions.
 
