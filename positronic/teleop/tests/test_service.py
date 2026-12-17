@@ -55,6 +55,7 @@ from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
+from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
@@ -64,13 +65,14 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
-from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
+from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
+from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
@@ -501,6 +503,51 @@ def test_a_teleoperator_readies_takes_control_and_completes_a_trial(service, soc
         _until_cleared(service)
 
 
+class _Grasp(Policy):
+    grip = 0.8
+
+    def run(self, runtime):
+        yield
+        while True:
+            yield Step({keys.TARGET_GRIP: self.grip}, runtime.time_ns + 10_000_000)
+
+
+def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
+    model = _Grasp()
+    policy = Dagger(model, _policy(socket_path, takeover=True))
+    limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    with service, _Headset(service) as headset:
+        with _press_in_ready_wait(service, headset, b=1.0):
+            run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        metadata = runtime.metadata_snapshot()[f'{MANAGER}.{policy_keys.SERVER}']
+        assert metadata[policy_keys.LICENSE] == 'operator-terms'
+        assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
+        first = _drive_until(run, lambda _: OBS[keys.TASK] in service.view_text().lines)
+        assert first.outputs[CONTROL_SOURCE] == BASE and first.commands == {keys.TARGET_GRIP: model.grip}
+        assert Badge('Model selected. Press A to take over.', service.CONTROL_OFF_COLOUR) in service.view_text().lines
+        headset.press(a=1.0)
+        taken = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
+        np.testing.assert_allclose(_target(taken).translation, ROBOT_POSE.translation, atol=1e-6)
+        assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.8)
+        assert Badge('Operator selected. Press A to hand back.', service.CONTROL_ON_COLOUR) in service.view_text().lines
+        headset.pose = _raised(HAND)
+        _drive_until(run, lambda step: bool(np.linalg.norm(_target(step).translation - ROBOT_POSE.translation) > 0.04))
+        model.grip = 0.15
+        headset.press(a=1.0)
+        returned = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
+        assert returned.commands == {keys.TARGET_GRIP: model.grip}
+        headset.press(a=1.0)
+        again = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
+        assert again.commands[keys.TARGET_GRIP] == pytest.approx(model.grip)
+        headset.press(a=1.0)
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
+        headset.pose = None
+        with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+            _drive(run, 5.0)
+        _until_cleared(service)
+
+
 class _AsksForHelp(Policy):
     """A base that asks each of ``requests`` on each step until it observes the result of that request."""
 
@@ -875,6 +922,55 @@ def _arm_moved(step: Step, arm: str, start: geom.Transform3D) -> bool:
     )
 
 
+class _TwoGrips(Policy):
+    def __init__(self, left, right):
+        self.commands = {ARM_TARGET_GRIPS[keys.LEFT_ARM]: left, ARM_TARGET_GRIPS[keys.RIGHT_ARM]: right}
+
+    def run(self, runtime):
+        yield
+        while True:
+            yield Step(self.commands, runtime.time_ns + 10_000_000)
+
+
+@pytest.mark.parametrize('lost', [webxr.LEFT, webxr.RIGHT])
+def test_bimanual_takeover_switches_both_arms_and_stops_on_either_loss(service, socket_path, runtime, lost):
+    left, right = keys.LEFT_ARM, keys.RIGHT_ARM
+    model = _TwoGrips(0.8, 0.25)
+    manager = _policy(socket_path, takeover=True, arms='BIMANUAL', hand_cutoff_hz=5.0)
+    limits = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    channels = (*ARM_COMMANDS.values(), *ARM_TARGET_GRIPS.values())
+    policy = SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
+    with _Headset(service) as headset:
+        with _press_in_ready_wait(service, headset, b=1.0):
+            run = runtime.start(policy)
+        assert run.send(BIMANUAL_OBS).commands == model.commands
+        headset.press_left(a=1.0)
+        assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == BASE
+        headset.press(a=1.0)
+        taken = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER, obs=BIMANUAL_OBS)
+        assert set(taken.commands) == set(channels)
+        for arm, pose in ARM_POSES.items():
+            np.testing.assert_allclose(_arm_target(taken, arm).translation, pose.translation, atol=1e-6)
+            assert taken.commands[ARM_TARGET_GRIPS[arm]] == pytest.approx(model.commands[ARM_TARGET_GRIPS[arm]])
+        headset.left_pose = _raised(LEFT_HAND)
+        headset.left_buttons = _buttons(trigger=0.9)
+        moved = _drive_until(run, lambda step: _arm_moved(step, left, ARM_POSES[left]), obs=BIMANUAL_OBS)
+        assert moved.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(0.9)
+        assert moved.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(0.25)
+        np.testing.assert_allclose(_arm_target(moved, right).translation, ARM_POSES[right].translation, atol=1e-6)
+        headset.press(a=1.0)
+        assert run.send(BIMANUAL_OBS).commands == model.commands
+        headset.press(a=1.0)
+        assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == MANAGER
+        if lost == webxr.LEFT:
+            headset.left_pose = None
+        else:
+            headset.pose = None
+        with pytest.raises(RuntimeError, match=f'Lost tracking of the {lost} controller'):
+            _drive(run, 5.0, obs=BIMANUAL_OBS)
+        assert not service.state().control
+
+
 def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_control_came_on(
     service, socket_path, runtime
 ):
@@ -1045,6 +1141,9 @@ class _FakeTime:
     def monotonic(self) -> float:
         return self.now
 
+    def monotonic_ns(self) -> int:
+        return round(self.now * 1e9)
+
     def sleep(self, seconds: float) -> None:
         self.now += seconds
 
@@ -1146,6 +1245,19 @@ def test_a_warm_up_parameter_is_refused_at_connect_as_an_unknown_parameter(servi
     with pytest.raises(RuntimeError, match="Unknown session parameters: \\['warm_up'\\]"):
         _client(socket_path, 'warm_up=true').new_session()
     assert service.phase is Phase.IDLE
+
+
+@pytest.mark.parametrize('parameter', ['license', 'intervention_license'])
+def test_the_client_cannot_state_the_intervention_license(service, socket_path, parameter):
+    with pytest.raises(RuntimeError, match='Unknown session parameters'):
+        _client(socket_path, f'takeover=true&{parameter}="terms"').new_session()
+    assert service.phase is Phase.IDLE
+
+
+@pytest.mark.parametrize('params', [{'operator_position': None}, {'takeover': 'false'}])
+def test_takeover_requires_a_boolean_and_a_clutch(params):
+    with pytest.raises(ValueError, match='takeover'):
+        session_query(**{'takeover': True, **params})
 
 
 def test_a_session_with_a_jpeg_quality_out_of_range_is_refused_at_connect(service, socket_path):
@@ -1261,22 +1373,39 @@ def _contact_logs(caplog) -> list[str]:
     return [record.getMessage() for record in caplog.records if 'contact' in record.getMessage()]
 
 
-def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime, caplog):
+# A frame request of the arm with no contact, and the time between two frames of a session that a test drives
+CONTACT_REQUEST = {**FRAME_REQUEST, protocol.STATUS: RobotStatus.AVAILABLE}
+FRAME_SEC = 0.01
+
+
+def _contact_frames(connection, clock: _FakeTime, requests: Iterator[dict], seconds: float) -> None:
+    """Send each next one of ``requests`` as one frame each ``FRAME_SEC`` of ``clock``, for ``seconds``."""
+    for _ in range(round(seconds / FRAME_SEC)):
+        connection.frame(next(requests))
+        clock.now += FRAME_SEC
+
+
+def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(
+    contact_service, socket_path, connect, monkeypatch, caplog
+):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    closed = {**CONTACT_OBS, keys.GRIP: 0.8}
-    free = _estimates({**closed, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
-    pushed = _estimates({**closed, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
-    with _Headset(contact_service) as headset:
-        run = _readied_run(contact_service, headset, runtime, socket_path)
-        _drive(run, 0.2, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
-        headset.press(a=1.0)
-        first = _drive_until(run, _is_move, obs=free)
-        assert first.commands[keys.TARGET_GRIP] == pytest.approx(closed[keys.GRIP])
-        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
-        _drive(run, 0.2, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
-        run.close()
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
+    closed = {**CONTACT_REQUEST, protocol.GRIP: [0.8]}
+    free = _estimates({**closed, protocol.EE_WRENCH: FREE_WRENCH}, protocol.EE_WRENCH)
+    pushed = _estimates({**closed, protocol.EE_WRENCH: PUSHED_WRENCH}, protocol.EE_WRENCH)
+    connection = _readied_connection(contact_service, socket_path, connect)
+    _contact_frames(connection, clock, pushed, 0.2)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+    _take(contact_service, _buttons(a=1.0))
+    _take(contact_service, _buttons())
+    assert connection.frame(next(free))[ACTION][-1] == pytest.approx(0.8)
+    clock.now += FRAME_SEC
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+    _contact_frames(connection, clock, pushed, 0.2)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
     assert _contact_logs(caplog) == ['Control contact (force): the force changed by 15.0 N and held for 0.1 s']
 
 
@@ -1312,45 +1441,49 @@ def test_a_target_that_stays_below_the_arm_under_control_buzzes_its_controller_o
     assert _contact_logs(caplog) == ['Control contact (lag): the target stayed 30 mm below the arm for 0.3 s']
 
 
-def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(contact_service, socket_path, runtime):
-    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
-    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
-    error = {**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH, STATUSES[None]: RobotStatus.ERROR}
-    with _Headset(contact_service) as headset:
-        run = _readied_run(contact_service, headset, runtime, socket_path)
-        headset.press(a=1.0)
-        _drive_until(run, _is_move, obs=free)
-        _drive(run, 0.05, error)
-        errored_at = time.monotonic()
-        _drive(run, 0.1, free)
-        _drive(run, 0.3, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
-        assert time.monotonic() - errored_at < 1.0
-        _drive(run, 0.7, free)
-        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
-        run.close()
+def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(
+    contact_service, socket_path, connect, monkeypatch
+):
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
+    free = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: FREE_WRENCH}, protocol.EE_WRENCH)
+    pushed = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: PUSHED_WRENCH}, protocol.EE_WRENCH)
+    error = itertools.repeat({**CONTACT_REQUEST, protocol.EE_WRENCH: FREE_WRENCH, protocol.STATUS: RobotStatus.ERROR})
+    connection = _readied_connection(contact_service, socket_path, connect)
+    _take(contact_service, _buttons(a=1.0))
+    _take(contact_service, _buttons())
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, error, 0.05)
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+    _contact_frames(connection, clock, free, 0.7)
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
 
 
 def test_a_wrench_that_is_not_finite_gives_no_buzz_and_one_error_log_and_a_later_contact_buzzes_once(
-    contact_service, socket_path, runtime, caplog
+    contact_service, socket_path, connect, monkeypatch, caplog
 ):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
-    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
+    free = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: FREE_WRENCH}, protocol.EE_WRENCH)
+    pushed = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: PUSHED_WRENCH}, protocol.EE_WRENCH)
     bad_wrench = FREE_WRENCH + np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0])
-    bad = _estimates({**CONTACT_OBS, keys.EE_WRENCH: bad_wrench}, keys.EE_WRENCH)
-    with _Headset(contact_service) as headset:
-        run = _readied_run(contact_service, headset, runtime, socket_path)
-        headset.press(a=1.0)
-        _drive_until(run, _is_move, obs=free)
-        _drive(run, 0.2, bad)
-        _drive(run, 0.5, free)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
-        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
-        _drive(run, 0.2, bad)
-        _drive(run, 0.2, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
-        run.close()
+    bad = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: bad_wrench}, protocol.EE_WRENCH)
+    connection = _readied_connection(contact_service, socket_path, connect)
+    _take(contact_service, _buttons(a=1.0))
+    _take(contact_service, _buttons())
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, bad, 0.2)
+    _contact_frames(connection, clock, free, 0.5)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+    _contact_frames(connection, clock, bad, 0.2)
+    _contact_frames(connection, clock, pushed, 0.2)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
     errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert errors == ['Control contact: a frame with a force that is not finite gives no buzz (one log in each trial)']
 
@@ -1485,7 +1618,7 @@ def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params,
 @pytest.mark.parametrize(
     'params, encoder',
     [
-        ({'jpeg_quality': 70}, {'name': EncodeImages.WIRE_NAME, 'args': {'quality': 70}}),
+        ({'jpeg_quality': 70}, {'name': EncodeImages.WIRE_NAME, 'args': {'quality': 70, 'encoder': 'opencv'}}),
         (
             {'video_bitrate': 1_000_000, 'video_fps': 15},
             {
@@ -1748,6 +1881,119 @@ def _readied_connection(service: TeleopService, socket_path: Path, connect, quer
     return connection
 
 
+def test_each_takeover_waits_for_ready_and_only_takeovers_get_the_installed_license(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='terms') as service:
+        ordinary = _readied_connection(service, socket_path, connect)
+        assert policy_keys.LICENSE not in ordinary.session.metadata
+        assert LIVE_FRAME_TIMEOUT_S not in ordinary.session.metadata
+        ordinary.frame(FRAME_REQUEST)
+        ordinary.close()
+        for _ in range(2):
+            connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+            assert connection.session.metadata[policy_keys.LICENSE] == 'terms'
+            assert connection.session.metadata[LIVE_FRAME_TIMEOUT_S] == service.silence_limit
+            assert connection.frame(FRAME_REQUEST) == {}
+            connection.close()
+            _until_cleared(service)
+
+
+@pytest.mark.parametrize('loss', ['pose', 'silence'])
+def test_takeover_waits_for_ready_with_a_tracked_right_controller(service, socket_path, connect, loss):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    assert 'B: Ready. The model starts.' in service.view_text().lines
+    _take(service, _buttons())
+    if loss == 'silence':
+        _go_silent(service)
+        _take(service, _buttons(b=1))
+        service.silence_limit = 60
+    else:
+        service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: _buttons(b=1)})
+    _take(service, _buttons(presses={Button.B: 1}))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    _take(service, _buttons(b=1, presses={Button.B: 2}))
+    connection.wait_open()
+    assert connection.frame(FRAME_REQUEST) == {}
+
+
+def test_bimanual_takeover_needs_both_controllers_before_and_after_ready(service, socket_path, connect):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(service, Phase.READY_WAIT)
+    assert 'A takes both arms or hands them back' in service.view_text().lines
+    _take(service, _buttons())
+    _take(service, _buttons(b=1))
+    poses = {webxr.RIGHT: HAND, webxr.LEFT: LEFT_HAND}
+    buttons = {webxr.RIGHT: _buttons(presses={Button.B: 1}), webxr.LEFT: _buttons()}
+    service.take_sample(poses, buttons)
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    service.take_sample(poses, {**buttons, webxr.RIGHT: _buttons(b=1, presses={Button.B: 2})})
+    connection.wait_open()
+    # A fresh sample must not hide a brief tracking failure while the model drives.
+    service.take_sample(poses, {webxr.RIGHT: _buttons()})
+    service.take_sample(poses, buttons)
+    with pytest.raises(RuntimeError, match='Lost tracking of the left controller'):
+        connection.frame(FRAME_REQUEST)
+
+
+@pytest.mark.parametrize('intervening', [False, True])
+@pytest.mark.parametrize('loss', ['pose', 'buttons', 'left_only', 'silence', 'gap', 'invalid', 'bad_pose'])
+def test_takeover_latches_a_loss_even_between_frames_and_never_hands_back(
+    service, socket_path, connect, intervening, loss
+):
+    query = session_query(takeover=True, hand_cutoff_hz=5.0)
+    connection = _readied_connection(service, socket_path, connect, query)
+    assert policy_keys.LICENSE not in connection.session.metadata
+    if intervening:
+        _press_a(service, connection)
+    assert service.state().control == intervening
+    match loss:
+        case 'pose':
+            service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: _buttons(a=1)})
+        case 'buttons':
+            service.take_sample({webxr.RIGHT: HAND}, {})
+        case 'left_only':
+            service.take_sample({webxr.LEFT: LEFT_HAND}, {webxr.LEFT: _buttons()})
+        case 'silence' | 'gap':
+            _go_silent(service)
+        case 'invalid':
+            _take(service, _buttons(trigger=float('nan')))
+        case 'bad_pose':
+            invalid = geom.Transform3D(np.array([0.0, 0.0, np.nan]), HAND.rotation)
+            service.take_sample({webxr.RIGHT: invalid}, {webxr.RIGHT: _buttons()})
+    if loss != 'silence':
+        _take(service, _buttons(a=1))
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+    assert service.phase is Phase.ENDED and not service.state().control
+    _take(service, _buttons())
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+
+
+def test_each_takeover_uses_the_grip_in_its_frame(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    assert connection.frame(FRAME_REQUEST) == {}
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert connection.frame({**FRAME_REQUEST, protocol.GRIP: [0.6]})[ACTION][-1] == pytest.approx(0.6)
+    _take(service, _buttons(presses={Button.A: 2}))
+    assert connection.frame(FRAME_REQUEST) == {}
+    _take(service, _buttons(presses={Button.A: 3}))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize(
+    ('buttons', 'end'), [(_buttons(stick=1), PolicyEnd.GIVE_UP), (_buttons(b=1), PolicyEnd.COMPLETE)]
+)
+def test_takeover_keeps_the_operators_deliberate_trial_end(service, socket_path, connect, buttons, end):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, buttons)
+    time.sleep(HOLD_SEC + 0.05)
+    _take(service, buttons)
+    assert connection.frame(FRAME_REQUEST) == {END: end.value}
+
+
 def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect)
     _take(service, _buttons(b=1.0))
@@ -1905,11 +2151,11 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     assert not service.state().control
 
 
-def test_the_service_gets_each_camera_image_at_the_view_size_made_by_area_averaging(service, socket_path, runtime):
+def test_the_service_gets_each_camera_image_at_the_view_size_made_by_opencv_bilinear(service, socket_path, runtime):
     image = np.random.default_rng(0).integers(0, 256, (600, 960, 3), dtype=np.uint8)
     width, height = VIEW_SIZE
-    resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
-    sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality)))
+    resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.LINEAR)
+    sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality, opencv_jpeg)))
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
         obs = {**OBS, keys.EXTERIOR_IMAGE: image}
@@ -2363,7 +2609,9 @@ def test_a_view_rate_that_is_not_finite_and_positive_is_refused(socket_path, vie
         command._Headset(TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC), view_fps)
 
 
-@pytest.mark.parametrize('name', ['rate_hz', 'view_fps', 'stale_limit', 'min_hold_sec', 'trial_sec', 'circle_sec'])
+@pytest.mark.parametrize(
+    'name', ['rate_hz', 'view_fps', 'stale_limit', 'min_hold_sec', 'trial_sec', 'circle_sec', 'model_sec']
+)
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_scripted_headset_rate_or_time_that_is_not_finite_and_positive_is_refused(name, value):
     with pytest.raises(ValueError, match=f'{name} must be finite and positive'):
@@ -2424,9 +2672,19 @@ class _PagePassingASampleAtEachPoll:
             right = buttons[webxr.RIGHT]
             if self._passes(right):
                 self._service.take_sample(positions, buttons)
-        state = self._service.state()
+        state, cameras = self._service.page_snapshot()
         self._answered(state.phase)
-        return connection.respond(200, json.dumps(command.PageState(state.phase, state.control).to_json()))
+        view = command.PageState(
+            state.phase,
+            state.control,
+            cameras.names,
+            cameras.live,
+            tracked=state.tracked,
+            takeover=state.takeover,
+            hold_sec=self._service.hold_sec,
+            valid_until=state.valid_until,
+        )
+        return connection.respond(200, json.dumps(view.to_json()))
 
     def _passes(self, buttons: ControllerButtons | None) -> bool:
         return True
@@ -2537,6 +2795,209 @@ def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of
     moves = [frame[ACTION][:3] for frame in frames[:-1] if ACTION in frame]
     assert frames[-1].get(END) == PolicyEnd.COMPLETE.value
     assert np.ptp(moves, axis=0).max() > 0.01, f'{len(moves)} moves with no motion'
+
+
+class _CompletionPage(_PagePassingASampleAtEachPoll):
+    """Save the sample at the last hold, after two takeovers and handbacks."""
+
+    completion: ControllerButtons | None = None
+
+    def _passes(self, buttons: ControllerButtons | None) -> bool:
+        if buttons is not None and buttons.presses[Button.A] == 4 and buttons.values[Button.B]:
+            self.completion = buttons
+        return True
+
+
+@pytest.mark.timeout(60)
+def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_handoff(socket_path, runtime, caplog):
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, 5.1, intervention_license='operator-terms')
+    policy = Dagger(_Grasp(), _policy(socket_path, takeover=True, cameras=[keys.EXTERIOR_IMAGE]))
+    limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    page = _CompletionPage(service)
+    with service, page, ThreadPoolExecutor(max_workers=1) as pool:
+        trials = pool.submit(
+            scripted_headset.drive,
+            page=page.url,
+            trials=1,
+            min_hold_sec=0.05,
+            trial_sec=0.5,
+            circle_sec=1.0,
+            handoffs=2,
+            model_sec=0.3,
+        )
+        run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        steps, end = _drive(run, 30.0)
+        trials.result(timeout=10)
+    assert 'Completion unconfirmed' in caplog.text
+    # Only the initial Ready counted a B press. A delayed final sample can neither answer Yes nor ready another trial.
+    sample = page.completion
+    assert sample is not None and sample.presses[Button.B] == 1
+    mapping = _map(HOLD_SEC)
+    mapping.observe(replace(sample, values=_buttons().values), 0)
+    assert mapping.events(sample, 0, answers=True) == []
+    assert mapping.events(sample, 300_000_000) == []
+    assert mapping.ready_answer(sample, 400_000_000) is None
+    assert end is PolicyEnd.COMPLETE
+    selected = (step for step in steps if step.outputs[CONTROL_SOURCE] != NO_SOURCE)
+    intervals = [
+        (source, list(group)) for source, group in itertools.groupby(selected, lambda s: s.outputs[CONTROL_SOURCE])
+    ]
+    assert [source for source, _ in intervals] == [BASE, MANAGER, BASE, MANAGER, BASE]
+    for source, interval in intervals:
+        if source == MANAGER:
+            moves = [_target(step).translation for step in _moves(interval)]
+            assert moves and np.ptp(moves, axis=0).max() > 0.01
+
+
+@pytest.mark.timeout(10)
+def test_scripted_handoffs_refuse_an_ordinary_trial_before_ready(service, socket_path, connect):
+    connect(socket_path, session_query())
+    _until_phase(service, Phase.READY_WAIT)
+    with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='single-arm takeover'):
+        scripted_headset.drive(page=page.url, trials=1, handoffs=1)
+    assert service.phase is Phase.READY_WAIT
+
+
+def test_takeover_feeds_must_be_recent_and_belong_to_this_trial(service, socket_path, connect, monkeypatch):
+    query = session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
+    first = _readied_connection(service, socket_path, connect, query)
+    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    assert service.cameras().live == (keys.EXTERIOR_IMAGE,)
+    first.close()
+    _until_phase(service, Phase.IDLE)
+    _readied_connection(service, socket_path, connect, query)
+    assert service.cameras().live == ()
+    service.take_images({keys.WRIST_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    assert service.cameras().live == (keys.WRIST_IMAGE,)
+    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.0)
+    assert service.cameras().live == ()
+
+
+@pytest.mark.timeout(10)
+def test_a_takeover_with_no_cameras_cannot_use_the_last_trials_camera_at_ready(service, socket_path, connect):
+    first = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    first.close()
+    _until_phase(service, Phase.IDLE)
+    connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='declare its cameras'):
+        scripted_headset.drive(page=page.url, trials=1, handoffs=1)
+    assert service.phase is Phase.READY_WAIT
+
+
+@pytest.mark.timeout(10)
+def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(service):
+    class LoseTracking(_PagePassingASampleAtEachPoll):
+        def _passes(self, buttons: ControllerButtons | None) -> bool:
+            if buttons and buttons.presses[Button.A] == 2 and buttons.values[Button.B]:
+                service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: None})
+                return False
+            return True
+
+    settings = protocol.SessionParams(OperatorPosition.BACK, takeover=True, cameras=(keys.EXTERIOR_IMAGE,))
+    with LoseTracking(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
+        trial = pool.submit(
+            scripted_headset.drive, page=page.url, trials=1, handoffs=1, model_sec=0.1, trial_sec=0.1, min_hold_sec=0.05
+        )
+        service.wait_for_ready(settings, threading.Event())
+        while not trial.done():
+            service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+            if service.state().tracked:
+                service.next_frame(FRAME_REQUEST)
+            time.sleep(STATION_FRAME_SEC)
+        with pytest.raises(RuntimeError, match='lost tracking'):
+            trial.result()
+
+
+def test_scripted_headset_rejects_a_cached_live_snapshot_when_the_camera_expires(
+    service, socket_path, connect, monkeypatch
+):
+    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.3)
+    _readied_connection(service, socket_path, connect, session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE]))
+    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    trial, cameras = service.page_snapshot()
+    snapshot = command.PageState(
+        trial.phase,
+        trial.control,
+        cameras.names,
+        cameras.live,
+        tracked=trial.tracked,
+        takeover=trial.takeover,
+        hold_sec=service.hold_sec,
+        valid_until=trial.valid_until,
+    ).to_json()
+    assert cameras.live == cameras.names and trial.tracked
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot))
+    with (
+        _PagePassingASampleAtEachPoll(service) as server,
+        ws_client.connect(server.url.replace('http:', 'ws:').split('#')[0]) as websocket,
+        httpx.Client(base_url='http://localhost', transport=transport) as client,
+    ):
+        hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
+        page = scripted_headset._Page(client, hand, strict=True)
+        assert page.state().live
+        time.sleep(0.31)
+        with pytest.raises(TimeoutError, match='Expired'):
+            page.state()
+
+
+def test_scripted_headset_refuses_a_late_matching_state(service):
+    def delayed(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.03)
+        return httpx.Response(200, json=command.PageState(Phase.RUNNING, True).to_json())
+
+    with (
+        _PagePassingASampleAtEachPoll(service) as server,
+        ws_client.connect(server.url.replace('http:', 'ws:').split('#')[0]) as websocket,
+        httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(delayed)) as client,
+    ):
+        hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
+        page = scripted_headset._Page(client, hand, strict=True)
+        with pytest.raises(TimeoutError, match='Late'):
+            page.until(lambda state: state.control, within=0.01)
+
+
+def test_scripted_headset_ends_the_wait_with_no_state_when_a_late_state_does_not_match(service):
+    def delayed(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.03)
+        return httpx.Response(200, json=command.PageState(Phase.RUNNING, False).to_json())
+
+    with (
+        _PagePassingASampleAtEachPoll(service) as server,
+        ws_client.connect(server.url.replace('http:', 'ws:').split('#')[0]) as websocket,
+        httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(delayed)) as client,
+    ):
+        hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
+        page = scripted_headset._Page(client, hand, strict=True)
+        assert page.until(lambda state: state.control, within=0.01) is None
+
+
+@pytest.mark.timeout(10)
+def test_the_scripted_headset_does_not_wait_for_an_unrelated_future_assignment(socket_path):
+    service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC)
+    with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(TimeoutError, match='Ready'):
+        scripted_headset.drive(page=page.url, trials=1, handoffs=1, stale_limit=0.1)
+
+
+@pytest.mark.timeout(10)
+def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(socket_path):
+    service = TeleopService(ServedUnixSocket(socket_path), 5, 60, HOLD_SEC)
+    with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
+        trial = pool.submit(scripted_headset.drive, page=page.url, trials=1, handoffs=1, model_sec=0.2)
+        service.wait_for_ready(
+            protocol.SessionParams(OperatorPosition.BACK, takeover=True, cameras=(keys.EXTERIOR_IMAGE,)),
+            threading.Event(),
+        )
+        with pytest.raises(TimeoutError, match='camera'):
+            trial.result(timeout=5)
+        assert not service.state().control
+
+
+@pytest.mark.parametrize('handoffs', [-1, 1.5, 0.0, False])
+def test_a_scripted_headset_handoff_count_that_is_not_a_nonnegative_integer_is_refused(handoffs):
+    with pytest.raises(ValueError, match='handoffs must be a positive integer'):
+        scripted_headset.drive(page='http://127.0.0.1:1', trials=1, handoffs=handoffs)
 
 
 def test_the_phone_page_reads_fields_of_the_page_state():
@@ -3104,6 +3565,18 @@ def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video
     assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
 
 
+@pytest.mark.parametrize('terms', [None, 'MIT # research only', '1.3', '@operator'])
+def test_the_teleop_command_preserves_literal_station_terms(monkeypatch, terms):
+    if terms is None:
+        monkeypatch.delenv('POSITRONIC_INTERVENTION_LICENSE', raising=False)
+    else:
+        monkeypatch.setenv('POSITRONIC_INTERVENTION_LICENSE', terms)
+    with patch.object(command, 'TeleopService', side_effect=InterruptedError) as start:
+        with pytest.raises(InterruptedError):
+            command.serve.override(open_window=False, notice=None).instantiate()
+    assert start.call_args.kwargs.get('intervention_license') == terms
+
+
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
     # A message that comes later than the silence limit finds control off, so its presses must do nothing
     command_with = command.serve.override(silence_limit=0.1, open_window=False, notice=None)
@@ -3183,6 +3656,9 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'shown': None,
         'chosen': None,
         'tracked': False,
+        'takeover': None,
+        'hold_sec': HOLD_SEC,
+        'valid_until': None,
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str

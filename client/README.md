@@ -200,8 +200,9 @@ tasks and the endpoint kinds it may use. `nebius_competition` names one eval and
 endpoint, and counts against the daily quota. `--org` states a `private_eval` on the command line.
 
 `rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
-`yam`, a bimanual YAM, `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator,
-or `abc`, the ABC simulator. The client refuses every other name, and the refusal lists these five.
+`yam`, a bimanual YAM, `trossen`, a bimanual Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator,
+`robolab`, the RoboLab simulator, or `abc`, the ABC simulator. The client refuses every other name, and the
+refusal lists these six. `RigShape.is_real_robot` is true for a real robot and false for a simulator.
 A plan that names none runs on a `franka`. The platform picks the rig of that shape. A plan that names an eval runs on the
 embodiment the eval pins, and it is refused when it names a `rig_shape` other than `franka`. The
 platform runs every task of a plan on the rig its `rig_shape` names. Each task in `catalog.tasks` lists the shapes it runs on in
@@ -211,7 +212,7 @@ states `rig_shape: yam`.
 
 ```yaml
 request_type: {type: private_eval, org: acme}   # or {type: nebius_competition}
-rig_shape: franka                        # franka | yam | molmospaces | robolab | abc
+rig_shape: franka                        # franka | yam | molmospaces | robolab | abc | trossen
 tasks:
   - eight-spoons-into-grey-tote          # a bare id takes the plan's endpoints and counts
   - task_id: marker-in-mug               # a mapping overrides for that task alone
@@ -311,6 +312,26 @@ endpoints:
     policy_spec: pi05
 ```
 
+A `remote` endpoint may state `teleop`: the server at its address is a teleop server, and a person
+drives the arm through it in place of a policy. The value tells who wears the headset:
+
+- `rig_operator`: the operator at the rig drives, with the rig's headset.
+- `remote`: a person away from the rig drives, with a headset of their own.
+
+The platform waits for the operator to be ready before each episode. The platform decides which
+organizations may run a teleop endpoint, and refuses a plan that it does not allow. With no value,
+the endpoint serves a policy, and a dump of the plan leaves the field out. Only an entry that names
+its `address` states it: a label on a task takes the value of the plan endpoint it names. A `served`
+or an `image` endpoint states no `teleop`.
+
+```yaml
+endpoints:
+  - name: operator
+    wire: websocket
+    address: {host: teleop.example, port: 5005, path: /api/v1/session}
+    teleop: remote
+```
+
 Each address field holds one grammar. The wire writes each value into what it dials with no change,
 so the grammar admits only a value the wire can write as it is:
 
@@ -340,9 +361,23 @@ hi@phail.ai.
 
 ### Ask for a human correction
 
-Add `dagger: true` at the top of a private Franka plan with explicit tasks.
-The rig operator uses a paired headset to take over and return control in the same episode.
-Keep the model as the endpoint. The rig supplies the headset and the switch limits.
+Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape` to a real robot.
+The client refuses `dagger: true` on a simulator.
+Confirm that the platform accepts attended orders on that rig. A bimanual rig needs a model for both arms.
+The rig operator normally wears the headset. For a remote wearer, add one line to the plan.
+
+```yaml
+dagger: true
+dagger_operator: remote
+```
+
+Keep the model as the endpoint. Leave its `teleop` field unset.
+An endpoint with `teleop: remote` lets a person drive the entire episode.
+For corrections, the remote operator pairs a headset with the rig's service over an approved connection.
+The operator at the rig still checks the scene, starts the episode and stays beside the stop control.
+Use `dagger_operator: rig_operator` or omit the field for local corrections.
+Confirm support and permission for remote operation before filing. Check the returned `resolved.dagger_operator`.
+The rig supplies the switch limits.
 Each episode counts once, even if the operator intervenes several times.
 
 Use a model that shares the gripper frame with the headset. Confirm operator availability
@@ -431,6 +466,29 @@ leaderboard. A plan that states its own tasks takes no sample. On the command li
 eval: molmo.franka_pick_mini_full
 sample: {percent: 10, seed: 7}           # or {count: 50, seed: 7}
 ```
+
+A `private_eval` plan that names an eval may state `resumes`: the id of a failed run of the same eval
+and org. The run takes only the trials that the failed run did not score, in the eval's own order. The
+platform refuses a run that did not fail, a run that scored no episode, a run that failed on a fault of
+the platform, and a run of a sample. A run that failed on a fault of the platform costs no credits, so
+run the whole eval again. A resume may resume a resumed run: it takes the trials that no run of the
+chain scored. A `nebius_competition` plan and a plan with a `sample` refuse `resumes`.
+`submissions.get` of the run shows `resumes`, and its eval shows `combined_scores`: the score over the
+resumed runs and this run, as one run of the whole eval.
+
+```yaml
+request_type: {type: private_eval, org: acme}
+eval: molmo.franka_pick_mini_full
+resumes: 4f2a9c01d3e5b678                 # the id of the failed run
+```
+
+A plan that states its tasks may state `resumes` too: the id of a failed plan of the same org that
+stated its tasks, on a rig or on a simulator. It states the plan of the first run again: the same tasks in the same order, and on each task the same
+endpoint names and episode counts. An endpoint may change its address, its image or its token. The
+run takes each episode that the failed plan did not record, in the scene that the first run set up for
+its task. The platform refuses a plan that did not fail, a plan that recorded no episode, and a plan
+whose tasks, endpoint names or counts differ from those of the first run. A resume of a resumed plan
+takes the episodes that no plan of the chain recorded.
 
 An `image` endpoint whose registry serves no anonymous caller states `image_credential`. A plan
 file names the registry user and the FILE the password is in. `positronic eval run --from-file`

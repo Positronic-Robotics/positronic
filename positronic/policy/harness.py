@@ -33,6 +33,7 @@ from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
 from positronic.policy.codecs import PolicyCommandError
+from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
@@ -42,6 +43,8 @@ from positronic.utils.opening import cancel_opening_if
 POLL_PERIOD_SEC = 0.1
 MIN_POLL_PERIOD_SEC = 0.005
 MAX_POLL_PERIOD_SEC = 1.0
+# The most time that one pass of the episode loop spends to move logged values into the recording.
+LOG_DRAIN_BUDGET_NS = 1_000_000
 
 
 @dataclass
@@ -501,8 +504,10 @@ class Harness(pimm.ControlSystem):
 
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
     them. Each pass resets the sampling deadline. Harness appends commands after emission and waits for writer
-    finalization before answering the rollout. A rollout without a writer records nothing. A ``done`` payload that
-    names an item outside ``eval_keys.NAMESPACE`` fails the episode.
+    finalization before answering the rollout. A rollout without a writer records nothing. Each pass of the episode
+    loop moves the values that the policy records with ``runtime.record`` into the recording for at most
+    ``LOG_DRAIN_BUDGET_NS``, and the episode end moves the rest. A ``done`` payload that names an item outside
+    ``eval_keys.NAMESPACE`` fails the episode.
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an ending fault, or
     the return of the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a
@@ -856,6 +861,10 @@ class Harness(pimm.ControlSystem):
                 refuse_unstated_pose_commands(step.commands, stated_poses)
                 if nested := sorted(name for name, value in step.outputs.items() if isinstance(value, Mapping)):
                     raise ValueError(f'The step gives the outputs {nested} as mappings, and an output must be plain')
+                if logged := sorted(
+                    name for name in step.outputs if name == policy_keys.LOG or name.startswith(f'{policy_keys.LOG}.')
+                ):
+                    raise ValueError(f'The step gives the outputs {logged}, and the policy log owns {policy_keys.LOG}')
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 output_time = self._record_time() if self._writer is not None and step.outputs else None
@@ -942,6 +951,32 @@ class Harness(pimm.ControlSystem):
             self._step_number = 0
             self._record_wait = _RecordWait()
 
+    def _drain_log(self, log: EpisodeLog | None, budget_ns: int | None) -> None:
+        """Move the values of ``log`` into the recording for ``budget_ns`` at most, or all of them for ``None``."""
+        if log is None or self._writer is None or not log:
+            return
+        with self._record_io_span():
+            log.drain(self._append_logged, budget_ns)
+
+    def _append_logged(self, series: str, value: Any, timestamps: pimm.Time) -> None:
+        assert self._writer is not None, 'the log drains only into an open recording'
+        signal = f'{policy_keys.LOG_PREFIX}{series}'
+        self._writer.append(signal, value, timestamps)
+        self._recorded_signals.add(signal)
+
+    def _finish_log(self, log: EpisodeLog | None) -> dict[str, Any]:
+        """Close ``log``, move all its values into the recording, and return its static items."""
+        if log is None:
+            return {}
+        log.close()
+        self._drain_log(log, None)
+        return {
+            # The version of the names and timelines of the policy log in a recording.
+            f'{policy_keys.LOG_META}.{policy_keys.LOG_VERSION}': 1,
+            f'{policy_keys.LOG_META}.{policy_keys.LOG_DROPPED}': log.dropped,
+            f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}': log.rejected,
+        }
+
     def _rollout(
         self,
         should_stop: pimm.SignalReceiver,
@@ -952,6 +987,7 @@ class Harness(pimm.ControlSystem):
         policy_run: PolicyRun,
         deadline_ns: int | None,
         gc_steps: _GcSteps,
+        log: EpisodeLog | None,
     ) -> pimm.Run[dict[str, Any] | None]:
         payload = None
         resume_at_ns = None
@@ -973,6 +1009,7 @@ class Harness(pimm.ControlSystem):
                     timing=self._record_wait.timing if telemetry.enabled(telemetry.Level.STEP) else self._record_io_span
                 )
                 sample_at_ns = sampled_ns + self._recording_period_ns
+            self._drain_log(log, LOG_DRAIN_BUDGET_NS)
             if self._ending_fault is not None:
                 break
             # No complete observation yet: read the sensors again after one poll period.
@@ -1022,11 +1059,13 @@ class Harness(pimm.ControlSystem):
         # end it. A goal that came while the scene was set stays, so the policy gets it from the first observation.
         pimm.read_updated(self.done)
 
+        log = EpisodeLog(self._record_time) if rollout.writer is not None else None
         runtime = Executor(
             clock.now_ns,
             simulated=self._embodiment.simulated,
             charge=task.inference_charge,
             max_real_time_factor=rollout.max_real_time_factor,
+            log=log,
         )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
@@ -1044,12 +1083,22 @@ class Harness(pimm.ControlSystem):
                 try:
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
-                            should_stop, withheld_poses, stated_poses, needs, runtime, policy_run, deadline_ns, gc_steps
+                            should_stop,
+                            withheld_poses,
+                            stated_poses,
+                            needs,
+                            runtime,
+                            policy_run,
+                            deadline_ns,
+                            gc_steps,
+                            log,
                         )
                         ended_by_fault = self._ending_fault is not None
                         if self._writer is not None:
+                            log_meta = self._finish_log(log)
                             static = only_keep_written_signals(
-                                self._build_episode_meta(rollout, runtime) | (payload or {}), self._recorded_signals
+                                self._build_episode_meta(rollout, runtime) | log_meta | (payload or {}),
+                                self._recorded_signals,
                             )
                             for name, value in static.items():
                                 self._writer.set_static(name, value)

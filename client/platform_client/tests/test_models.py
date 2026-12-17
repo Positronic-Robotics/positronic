@@ -38,6 +38,7 @@ from platform_client.enums import (
     RigShape,
     StartPose,
     SubmissionStatus,
+    TeleopOperator,
     Wire,
 )
 from platform_client.errors import QUOTA_DETAIL, REASON_CODE_DETAIL, ApiErrorBody, ErrorEnvelope, PlatformError
@@ -116,7 +117,7 @@ from platform_client.responses import (
 from platform_client.tasks import TaskRef
 from positronic_evals import scoring
 from positronic_evals.evals import EvalRef
-from positronic_evals.slug import slug_of
+from positronic_evals.slug import members_by_slug, slug_of
 from pydantic import BaseModel, Tag, TypeAdapter, ValidationError
 
 AT = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
@@ -318,6 +319,18 @@ MODELS: list[BaseModel] = [
                 artifacts=ArtifactRefs(result=RESULT_URL),
                 scores=SCORES,
                 episodes=EpisodeCounts(total=12, done=6, outstanding=6),
+            )
+        ],
+    ),
+    FinishedSubmissionView(
+        id=SUB,
+        resumes=SubmissionId(0x2A),
+        evals=[
+            EvalView(
+                status=SubmissionStatus.finished,
+                scores=SCORES,
+                combined_scores=Scores(primary=0.5),
+                artifacts=ArtifactRefs(result='s3://b/result.json'),
             )
         ],
     ),
@@ -904,12 +917,14 @@ def test_every_reason_code_is_on_one_side_of_the_fault_split():
         ReasonCode.policy_oom,
         ReasonCode.latency_budget_exceeded,
         ReasonCode.wall_clock_exceeded,
+        ReasonCode.not_runnable,
     }
     platform = {
         ReasonCode.internal_error,
         ReasonCode.quota_exceeded,
         ReasonCode.provision_wedged,
         ReasonCode.runner_unresponsive,
+        ReasonCode.not_served,
     }
     assert caller | platform == set(ReasonCode)
     assert {reason for reason in ReasonCode if reason.is_platform_fault} == platform
@@ -1269,6 +1284,29 @@ def test_a_resolved_plan_carries_its_rig_shape_as_a_slug(shape: RigShape):
     assert plan.rig_shape is shape
     assert plan.model_dump(mode='json')['rig_shape'] == slug_of(shape)
     assert ResolvedPlan.model_validate_json(plan.model_dump_json()) == plan
+
+
+@pytest.mark.parametrize('mode', ['validation', 'serialization'])
+def test_a_resolved_plan_schema_includes_the_optional_operator(mode):
+    schema = ResolvedPlan.model_json_schema(mode=mode)
+    assert 'dagger_operator' in schema['properties']
+    assert 'dagger_operator' not in schema['required']
+
+
+@pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
+def test_a_filed_plan_keeps_an_explicit_headset_wearer_and_omits_an_unstated_one(operator):
+    plan = RESOLVED.model_dump(mode='json') | {'dagger': True}
+    assert 'dagger_operator' not in plan
+    if operator is not None:
+        plan['dagger_operator'] = operator
+    filed = SubmissionCreateResponse.model_validate({'submission_id': '2a', 'status': 'pending', 'resolved': plan})
+    assert filed.model_dump(mode='json')['resolved'] == plan
+    assert SubmissionCreateResponse.model_validate_json(filed.model_dump_json()) == filed
+
+
+def test_a_resolved_plan_without_corrections_refuses_a_correction_operator():
+    with pytest.raises(ValidationError, match='dagger_operator requires'):
+        ResolvedPlan.model_validate(RESOLVED.model_dump(mode='json') | {'dagger_operator': 'remote'})
 
 
 def test_a_resolved_plan_refuses_an_absent_rig_shape():

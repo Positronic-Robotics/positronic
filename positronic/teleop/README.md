@@ -91,10 +91,39 @@ command, it holds at the grip of the arm. The grip follows the trigger or the sl
 or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
 gripper.
 
+### Take over from a model
+
+Use `session_query(takeover=True)` for one arm or `session_query(takeover=True, arms="BIMANUAL")` for two.
+Keep the right controller in view for one arm and both controllers in view for two. This mode requires a clutch.
+With two arms, **A** switches both together. **X** does nothing. Each hand controls its own arm and trigger.
+The rig waits for each headset reply before sending a command. A press uses the grip from that step.
+A dropped reply ends the attempt. The headset service bounds the wait by its controller silence limit.
+For a simulated takeover, set `Task.inference_charge` to `InferenceCharge.NONE`. The simulation clock stops during a headset call.
+A real rig uses wall time.
+
+1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
+2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
+3. Use the trigger to catch the grip. Each takeover starts from the last grip command that `SwitchHold` sent.
+   Before the first command, `SwitchHold` supplies the measured grip. A takeover requires this wrapper.
+4. Press **A** again to hand control back to the model. You can take over again.
+5. Hold **B** for Complete or hold the stick for Give up.
+
+The headset shows the selected source. The rig can hold a command at a switch.
+Loss of a required controller pose or its buttons fails the trial, even while the model drives.
+So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
+Each new takeover session waits for Ready, including a reconnect.
+
+### Record operator terms
+
+If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the
+environment of `positronic teleop`. The episode records the exact value in `inference.policy.manager.server.license`.
+Remove the variable before an operator outside the agreement takes over. Restart the service between runs
+after a change. The service states no license by default. A run cannot supply one in its query.
+
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
-and the right controller drives the right arm. Each arm has its own clutch. The other controls stay on the right
+and the right controller drives the right arm. Outside takeover mode each arm has its own clutch. The other controls stay on the right
 controller, as for one arm.
 
 | Phase | Quest (left controller) | Quest (right controller) | What it does |
@@ -241,7 +270,8 @@ Conversion for training picks its own keys from the recording.
   the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
   again. A recenter of the headset does the same.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
-  images came in the last 30 s (also between trials), and the camera that the headset shows.
+  images came in the last 30 s (also between trials), and the camera that the headset shows. During a takeover only
+  images received in the last 2 s of this trial count, starting with an empty list at Ready.
 - In the headset, Y on the left controller works the video panel. On the PlayStation VR2 it is Triangle (△). A press
   of Y makes the next camera whose images come now the main camera. A hold of 1 s cycles the panel: on black with the
   camera, on black with the camera and no task (the control line and the hints stay), the text alone over the room
@@ -390,6 +420,21 @@ the page shows the effect of the press. Then it releases the button for at least
 loaded machine. A press of Ready that the page does not show within 1 s is released and pressed again. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
 self-signed certificate of the page.
 
+For a single-arm [takeover](#take-over-from-a-model), start the scripted headset while the assigned trial waits
+for Ready. Run both on the same host and build. Use the loopback page URL so the script and service share
+the monotonic clock for tracking and image expiry. Isolate the assigned trial on the service until
+the script exits. Use `--trials=1 --handoffs=2` for two corrections in one trial. The script supplies the controller input.
+Configure DAgger on the run itself. On hardware, use the rig owner's approved motion settings and keep a supervisor
+at the stop through the return motion.
+
+The script presses Ready and waits up to `--model_sec` (5 s) for all camera feeds. It leaves the model selected for
+`--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
+circle for `--trial_sec`, then A selects the model again. The script sends each press once. A missing acknowledgement,
+lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
+a new press that could approve a request or ready another trial. The service sets the hold duration.
+A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.
+Check `policy.control.source` and measured motion to confirm which corrections reached the arm.
+
 ## Session parameters
 
 The run sets the parameters of its session in the query of its address. The service takes no session parameters, so
@@ -400,6 +445,7 @@ one service serves runs with different parameters. A parameter that the run does
 |---|---|---|
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
+| `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
@@ -490,7 +536,7 @@ and vary how you come to the object.
   A Ctrl-C during the wait closes the session, and the service stops the wait.
 - The service serves one session at a time, and refuses a second one. Each trial opens a new session.
 - The scripted headset sends only the right controller, so it does the trials of one-arm sessions only.
-- When the connection drops after the first frame request and before the second one, the client opens the session
+- In ordinary teleop, when the connection drops after the first frame request and before the second one, the client opens the session
   again. The trial goes on with no second Ready. The service keeps such a trial for 45 s. A session that ends before
   its first frame request ends its trial at once, so the next session waits for Ready.
 - Each frame request carries the camera images, so the images go at the rate of the frames, about the rate of the

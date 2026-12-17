@@ -65,8 +65,12 @@ class Serializers:
         return entries
 
     @staticmethod
-    def setpoint(setpoint: Setpoint) -> dict[str, np.ndarray | float]:
-        return {keys.JOINTS_SUFFIX: setpoint.q, keys.GRIP_SUFFIX: setpoint.grip}
+    def setpoint(setpoint: Setpoint) -> dict[str, np.ndarray | float | bool]:
+        return {
+            keys.JOINTS_SUFFIX: setpoint.q,
+            keys.GRIP_SUFFIX: setpoint.grip,
+            keys.FROM_SERVO_SUFFIX: setpoint.from_servo,
+        }
 
     @staticmethod
     def _mode_entries(mode: ControlModeType) -> dict[str, np.ndarray | int]:

@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 import pytest
-from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
+from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, TeleopOperator, Wire
 from platform_client.eval_plan import (
     _ENDPOINT_OVERRIDES,
     _PER_TASK_ONLY,
@@ -40,11 +40,11 @@ from platform_client.eval_plan import (
     plan_with_secrets_read,
     token_from_file,
 )
-from platform_client.ids import OrgSlug
+from platform_client.ids import OrgSlug, SubmissionId
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
-from positronic_evals.slug import slug_of
+from positronic_evals.slug import members_by_slug, slug_of
 from positronic_wire import registry, wire
 from pydantic import TypeAdapter, ValidationError
 
@@ -312,7 +312,9 @@ def test_a_plan_names_each_rig_shape_it_takes(shape: RigShape):
 
 @pytest.mark.parametrize('shape', ['ur5', 'sim'])
 def test_a_rig_shape_outside_the_closed_set_is_refused_with_the_shapes_it_takes(shape: str):
-    with pytest.raises(ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab' or 'abc'"):
+    with pytest.raises(
+        ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab', 'abc' or 'trossen'"
+    ):
         a_plan(rig_shape=shape)
 
 
@@ -552,6 +554,56 @@ def test_a_label_states_no_policy_spec_of_its_own():
 def test_a_policy_spec_is_not_empty():
     with pytest.raises(ValidationError):
         Endpoint.model_validate(remote('baseline', policy_spec=''))
+
+
+@pytest.mark.parametrize('model', [Endpoint, EndpointFile])
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator).values()), ids=slug_of)
+def test_a_remote_endpoint_states_who_drives_its_teleop_server(
+    model: type[Endpoint] | type[EndpointFile], operator: TeleopOperator
+):
+    entry = model.model_validate(remote('operator', teleop=slug_of(operator)))
+    assert entry.teleop is operator
+    assert model.model_validate(entry.model_dump(mode='json')) == entry
+    assert model.model_validate(BASELINE).teleop is None
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_remote_endpoint_without_teleop_omits_it_from_its_dump(mode: str):
+    assert 'teleop' not in Endpoint.model_validate(BASELINE).model_dump(mode=mode)
+    assert Endpoint.model_validate(remote('operator', teleop='remote')).model_dump(mode=mode)['teleop'] == 'remote'
+
+
+def test_a_teleop_endpoint_keeps_its_bearer_token():
+    entry = Endpoint.model_validate(remote('operator', teleop='remote', auth_token='s3cret'))
+    assert entry.teleop is TeleopOperator.remote
+    assert entry.auth_token is not None
+
+
+def test_a_plan_file_carries_teleop_into_the_plan_a_request_carries():
+    plan = EvalPlan[EndpointFile].model_validate({
+        'request_type': PRIVATE,
+        'tasks': [SPOONS],
+        'endpoints': [remote('operator', teleop='rig_operator')],
+        'episodes_per_endpoint': 1,
+    })
+    assert [entry.teleop for entry in plan_with_secrets_read(plan).endpoints] == [TeleopOperator.rig_operator]
+
+
+@pytest.mark.parametrize('entry', [_SERVED_ENTRY, _IMAGE_ENTRY], ids=['served', 'image'])
+def test_a_served_or_an_image_endpoint_is_no_teleop_server(entry: dict):
+    with pytest.raises(ValidationError, match='only a remote endpoint carries'):
+        Endpoint.model_validate({**entry, 'teleop': 'rig_operator'})
+
+
+def test_a_label_states_no_teleop_of_its_own():
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({'name': 'operator', 'teleop': 'remote'})
+
+
+@pytest.mark.parametrize('option', [True, 'true', 1, 'INVALID', 'operator'])
+def test_teleop_takes_only_the_name_of_who_drives(option):
+    with pytest.raises(ValidationError, match="'rig_operator' or 'remote'"):
+        Endpoint.model_validate(remote('operator', teleop=option))
 
 
 def test_an_image_endpoint_names_the_image_and_its_wire_and_nothing_else():
@@ -1432,11 +1484,22 @@ def test_a_plan_that_states_its_tasks_takes_no_sample():
         a_plan(sample={'count': 1})
 
 
-@pytest.mark.parametrize('other', [{'rig_shape': 'yam'}, {'eval': 'fake.smoke', 'tasks': []}])
-def test_dagger_requires_an_attended_franka_with_explicit_tasks(other):
-    plan = {'request_type': PRIVATE, 'endpoints': [remote('base')], 'tasks': [SPOONS], 'episodes_per_endpoint': 1}
-    with pytest.raises(ValidationError, match='DAgger needs a private Franka plan'):
-        EvalPlan.model_validate({**plan, **other, 'dagger': True})
+@pytest.mark.parametrize(
+    'other',
+    [
+        *({'rig_shape': slug} for slug, shape in members_by_slug(RigShape).items() if not shape.is_real_robot),
+        {'eval': 'fake.smoke', 'tasks': []},
+        {'request_type': {'type': 'nebius_competition'}},
+    ],
+)
+def test_dagger_requires_a_private_plan_with_explicit_tasks_on_a_real_robot(other):
+    with pytest.raises(ValidationError, match='DAgger needs a private plan with explicit tasks on a real robot'):
+        a_plan(**other, dagger=True)
+
+
+@pytest.mark.parametrize('shape', [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot])
+def test_dagger_takes_a_private_plan_on_each_real_robot(shape: str):
+    assert a_plan(rig_shape=shape, dagger=True).dagger is True
 
 
 @pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])
@@ -1449,3 +1512,84 @@ def test_a_dagger_request_takes_only_a_boolean(option):
             'episodes_per_endpoint': 1,
             'dagger': option,
         })
+
+
+@pytest.mark.parametrize(
+    'over',
+    [
+        {'endpoints': [remote('person', teleop='remote')]},
+        {'tasks': [{'task_id': SPOONS, 'endpoints': [remote('person', teleop='rig_operator')]}]},
+        {
+            'endpoints': [remote('person', teleop='remote')],
+            'tasks': [{'task_id': SPOONS, 'endpoints': [{'name': 'person'}]}],
+        },
+    ],
+    ids=['plan', 'task', 'reference'],
+)
+def test_a_human_cannot_be_the_endpoint_of_a_model_correction(over):
+    a_plan(**over)
+    with pytest.raises(ValidationError, match='DAgger needs model endpoints'):
+        a_plan(**over, dagger=True, dagger_operator='remote')
+
+
+@pytest.mark.parametrize('operator', list(members_by_slug(TeleopOperator)))
+def test_a_dagger_plan_names_the_headset_wearer_separately_from_its_models(operator):
+    plan = a_plan(dagger=True, dagger_operator=operator)
+    assert plan.model_dump(mode='json')['dagger_operator'] == operator
+    assert 'dagger_operator' not in a_plan(dagger=True).model_dump(mode='json')
+    assert 'dagger_operator' not in a_plan().model_dump(mode='json')
+
+
+@pytest.mark.parametrize('option', [None, False])
+def test_only_an_attended_plan_can_name_a_correction_operator(option):
+    with pytest.raises(ValidationError, match='dagger_operator requires'):
+        a_plan(dagger=option, dagger_operator='remote')
+
+
+@pytest.mark.parametrize('operator', [True, 1, 'partner', ''])
+def test_the_correction_operator_must_name_who_wears_the_headset(operator):
+    with pytest.raises(ValidationError, match='dagger_operator'):
+        a_plan(dagger=True, dagger_operator=operator)
+
+
+def a_resume(**over) -> EvalPlan:
+    fields = {'request_type': PRIVATE, 'eval': 'molmo.x', 'endpoints': [_IMAGE_ENTRY], 'resumes': '2a'}
+    return EvalPlan.model_validate({**fields, **over})
+
+
+def test_a_private_plan_of_a_named_eval_resumes_a_run_by_its_id():
+    plan = a_resume()
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
+    assert plan.model_dump(mode='json')['resumes'] == '2a'
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_plan_that_resumes_no_run_omits_the_field_from_its_dump(mode: str):
+    assert 'resumes' not in plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x')).model_dump(mode=mode)
+
+
+def test_a_resume_states_its_retries_per_episode():
+    plan = a_resume(endpoints=[{**_IMAGE_ENTRY, 'retries_per_episode': 2}])
+    assert plan.resumes is not None and plan.endpoints[0].retries_per_episode == 2
+
+
+def test_a_competition_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='a nebius_competition plan resumes the run 2a'):
+        a_resume(request_type={'type': 'nebius_competition'})
+
+
+def test_a_plan_that_states_its_tasks_resumes_a_failed_rig_plan():
+    plan = a_plan(resumes='2a')
+    assert plan.resumes == SubmissionId(0x2A)
+    assert EvalPlan.model_validate_json(plan.model_dump_json()).resumes == SubmissionId(0x2A)
+
+
+def test_a_sampled_plan_resumes_no_run():
+    with pytest.raises(ValidationError, match='states a sample and resumes the run 2a'):
+        a_resume(sample={'count': 5})
+
+
+def test_a_resume_names_the_run_by_its_hex_id():
+    with pytest.raises(ValidationError, match='resumes'):
+        a_resume(resumes='not-hex')

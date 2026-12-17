@@ -89,7 +89,10 @@ class YamGuard:
         guard, planes, pose = sk.guard(self._model, box), box.planes(), self._pose
         self._guard = guard
         self._tally = GuardTally() if box.sides else None
-        self._bounds_meta = workspace_bounds_meta(planes, pose, bounds_hash(planes, pose)) if planes else None
+        self._bounds_meta = None
+        if planes:
+            speed, cap = box.touch_speed, box.press_cap
+            self._bounds_meta = workspace_bounds_meta(planes, pose, speed, cap, bounds_hash(planes, pose, speed, cap))
 
     @property
     def report(self) -> GuardReport | None:

@@ -14,10 +14,11 @@ from .signals import Elementwise
 
 
 class Resample(Enum):
-    """Pixel interpolation: Pillow bilinear or OpenCV area averaging."""
+    """Pixel interpolation: Pillow bilinear, OpenCV area averaging, or OpenCV bilinear with no antialiasing."""
 
     BILINEAR = 'bilinear'
     AREA = 'area'
+    LINEAR = 'linear'
 
 
 class ResizeMode(Enum):
@@ -45,10 +46,11 @@ def transform_frame(
         raise ValueError(f'Unknown resize mode: {mode!r}')
     if (tw, th) == (w, h) and (mode is not ResizeMode.PAD or (w, h) == (width, height)):
         return img
-    if resample is Resample.AREA:
-        resized = cv2.resize(np.ascontiguousarray(img), (tw, th), interpolation=cv2.INTER_AREA)
-    else:
+    if resample is Resample.BILINEAR:
         resized = np.array(PilImage.fromarray(img).resize((tw, th), resample=PilImage.Resampling.BILINEAR))
+    else:
+        interpolation = cv2.INTER_AREA if resample is Resample.AREA else cv2.INTER_LINEAR
+        resized = cv2.resize(np.ascontiguousarray(img), (tw, th), interpolation=interpolation)
     if mode is not ResizeMode.PAD:
         return resized
     output = np.zeros((height, width, *resized.shape[2:]), dtype=resized.dtype)

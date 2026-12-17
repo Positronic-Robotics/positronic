@@ -24,6 +24,7 @@ from platform_client.enums import (
     RigShape,
     StartPose,
     SubmissionStatus,
+    TeleopOperator,
     Wire,
 )
 from platform_client.eval_plan import Clutter, EndpointAddress, SessionQuery
@@ -31,7 +32,16 @@ from platform_client.ids import ApiKey, OrgSlug, SubmissionId, UserId
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged, slug_of
-from pydantic import AwareDatetime, BaseModel, Discriminator, Field, Tag, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Discriminator,
+    Field,
+    SerializerFunctionWrapHandler,
+    Tag,
+    model_serializer,
+    model_validator,
+)
 
 
 class Scores(BaseModel):
@@ -298,6 +308,20 @@ class ResolvedPlan(BaseModel):
     rig_shape: Slugged[RigShape]
     credit_quote: CreditQuote | None = None
     dagger: bool = False
+    dagger_operator: Slugged[TeleopOperator] | None = None
+
+    @model_validator(mode='after')
+    def _only_corrections_have_an_operator(self) -> Self:
+        if self.dagger_operator is not None and not self.dagger:
+            raise ValueError('dagger_operator requires dagger: true')
+        return self
+
+    @model_serializer(mode='wrap')
+    def _without_unstated_operator(self, handler: SerializerFunctionWrapHandler):
+        serialized: dict[str, object] = handler(self)
+        if self.dagger_operator is None:
+            serialized.pop('dagger_operator', None)
+        return serialized
 
     @model_validator(mode='after')
     def _the_total_is_the_sum(self) -> Self:
@@ -443,6 +467,8 @@ class EvalView(BaseModel):
     eval: EvalRef | None = None
     status: Slugged[SubmissionStatus]
     scores: Scores | None = None
+    # The scores over this run and each run it resumes, as one run of the whole eval. None on a run that resumes none.
+    combined_scores: Scores | None = None
     artifacts: ArtifactRefs | None = None
     episodes: EpisodeCounts = Field(default_factory=EpisodeCounts)
     runs: list[RunSummary] = Field(default_factory=list)
@@ -471,6 +497,8 @@ class _TaggedView(BaseModel):
     evals: list[EvalView] = Field(default_factory=list)
     # A rig plan as it runs; `submissions.create` answered with the same. None on a simulator run.
     resolved: ResolvedPlan | None = None
+    # The failed run whose remaining trials this run takes (`EvalPlan.resumes`).
+    resumes: SubmissionId | None = None
 
     @model_validator(mode='before')
     @classmethod

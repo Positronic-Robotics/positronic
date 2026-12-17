@@ -1,5 +1,6 @@
 """The fit of the CPU rectification to SDK images, on a raw frame made from a known scene with known parameters."""
 
+import sys
 from pathlib import Path
 
 import cv2
@@ -8,7 +9,7 @@ import pytest
 
 from positronic.drivers.camera import zed_uvc_fit
 from positronic.drivers.camera.zed_calibration import (
-    BT601_LIMITED,
+    BT601_FULL,
     DistortionModel,
     OutputCamera,
     Rectification,
@@ -53,7 +54,7 @@ def _raw_frame(scene: np.ndarray, path: Path, rectification: Rectification, turn
     shown = cv2.undistortPoints(raw_points, lens.camera_matrix, lens.distortion, R=turned, P=camera)[:, 0]
     shown = shown.astype(np.float32)
     rgb = cv2.remap(scene, shown[:, 0].reshape(HEIGHT, WIDTH), shown[:, 1].reshape(HEIGHT, WIDTH), cv2.INTER_LINEAR)
-    affine = BT601_LIMITED.affine()
+    affine = BT601_FULL.affine()
     to_yuv = np.linalg.inv(affine[:, :3])
     yuv = np.clip(np.rint((rgb.reshape(-1, 3) - affine[:, 3]) @ to_yuv.T), 0, 255).astype(np.uint8)
     yuv = yuv.reshape(HEIGHT, WIDTH, 3)
@@ -138,20 +139,36 @@ def test_the_raw_image_warped_by_the_best_fit_has_the_colour_of_the_sdk_image(fi
     colour = zed_uvc_fit.fit_colour(zed_uvc_fit.warp_to_sdk(calibration, fits[0], raw_yuv), scene)
 
     assert colour.pixels > 0.8 * WIDTH * HEIGHT
-    assert max(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_LIMITED]) <= 2.0
-    assert min(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_FULL]) >= 4.0
+    assert max(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_FULL]) <= 2.0
+    assert min(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_LIMITED]) >= 4.0
     assert max(colour.fitted_median_abs) <= 2.0
 
 
-def test_a_png_of_the_sdk_unrectified_view_reads_back_as_the_yuv_of_the_raw_frame(fitted, tmp_path):
+def test_a_png_of_the_sdk_unrectified_view_reads_back_by_bt601_in_full_range_as_the_zed_sdk_converts(fitted, tmp_path):
     _, raw_yuv, _ = fitted
-    rgb = cv2.transform(raw_yuv, BT601_LIMITED.affine())
+    rgb = cv2.transform(raw_yuv, BT601_FULL.affine())
     cv2.imwrite(str(tmp_path / 'LEFT_UNRECTIFIED.png'), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
 
     read = zed_uvc_fit.unrectified_left_yuv(tmp_path / 'LEFT_UNRECTIFIED.png')
 
     difference = np.abs(read.astype(int) - raw_yuv.astype(int))
     assert np.median(difference) == 0 and np.percentile(difference, 99) <= 2
+
+
+def test_the_warped_raw_image_that_the_tool_writes_has_the_colour_of_the_sdk_image(tmp_path, monkeypatch):
+    scene = _scene()
+    rectification = Rectification(model=DistortionModel.RATIONAL, stereo=StereoReading.AS_READ)
+    _raw_frame(scene, ZED_2I, rectification, TURN).tofile(tmp_path / 'frame.yuyv')
+    cv2.imwrite(str(tmp_path / 'scene.png'), cv2.cvtColor(scene, cv2.COLOR_RGB2BGR))
+    out = tmp_path / 'out'
+    argv = ['--calibration', ZED_2I, '--raw', tmp_path / 'frame.yuyv', '--sdk', tmp_path / 'scene.png', '--out', out]
+    monkeypatch.setattr(sys, 'argv', ['zed_uvc_fit', *map(str, argv)])
+
+    zed_uvc_fit.main()
+
+    warped, sdk = cv2.imread(str(out / 'raw_warped.png')), cv2.imread(str(out / 'sdk.png'))
+    assert warped is not None and sdk is not None
+    assert np.median(np.abs(warped.astype(int) - sdk.astype(int))) <= 2
 
 
 def _exact_matches(path: Path, model: DistortionModel) -> tuple[np.ndarray, np.ndarray]:
@@ -244,4 +261,4 @@ def test_the_sensor_camera_of_a_file_whose_fy_differs_from_fx_fits_and_warps_its
 
     assert fit.median_px < 0.5
     np.testing.assert_allclose(fit.focal_px, np.diag(calibration.left.camera_matrix)[:2])
-    assert max(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_LIMITED]) <= 2.0
+    assert max(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_FULL]) <= 2.0

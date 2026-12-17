@@ -6,14 +6,20 @@ from positronic.drivers.camera import zed_isp
 
 
 class FakeExtensionUnit:
-    """A register file behind the UVC requests of `zed_isp`. A register in ``stuck`` keeps its value at a write."""
+    """A register file and a flash memory behind the UVC requests of `zed_isp`. A register in ``stuck`` keeps its value
+    at a write. The flash memory holds the serial record of ``serial``, which the first ``blank_reads`` reads miss."""
 
-    def __init__(self, length: int = 384, stuck: dict[int, int] | None = None):
+    def __init__(
+        self, length: int = 384, stuck: dict[int, int] | None = None, serial: int | None = None, blank_reads: int = 0
+    ):
         self.length = length
         self.stuck = stuck or {}
+        self.serial = serial
+        self.blank_reads = blank_reads
         self.registers: dict[int, int] = {}
         self.sizes: list[int] = []
-        self._answer = 0
+        self.flash_reads = 0
+        self._answer = b''
 
     def ioctl(self, fd: int, request: int, query, *_) -> int:
         assert request == zed_isp.UVCIOC_CTRL_QUERY
@@ -25,15 +31,23 @@ class FakeExtensionUnit:
         self.sizes.append(query.size)
         data = bytearray(ctypes.string_at(query.data, query.size))
         if query.query == zed_isp.UVC_SET_CUR:
-            assert data[1:5] == bytes([0xA2, 0x00, 0x04, 0x01])
             address = int.from_bytes(data[5:9], 'big')
-            if data[0] == 0x50:
-                self.registers[address] = self.stuck.get(address, data[16])
+            if data[1] == 0xA1:
+                # A read of 64 bytes of flash memory at the serial record
+                assert (data[0], data[2], address) == (0x51, 0x03, zed_isp.SERIAL_RECORD)
+                assert data[9:13] == bytes.fromhex('90400040')
+                self.flash_reads += 1
+                blank = self.serial is None or self.flash_reads <= self.blank_reads
+                self._answer = b'' if blank else b'OV' + bytes.fromhex(f'{self.serial:08d}')
             else:
-                assert data[0] == 0x51
-                self._answer = self.registers.get(address, 0)
+                assert data[1:5] == bytes([0xA2, 0x00, 0x04, 0x01])
+                if data[0] == 0x50:
+                    self.registers[address] = self.stuck.get(address, data[16])
+                else:
+                    assert data[0] == 0x51
+                    self._answer = bytes([self.registers.get(address, 0)])
         else:
             assert query.query == zed_isp.UVC_GET_CUR
-            data[17] = self._answer
+            data[17 : 17 + len(self._answer)] = self._answer
             ctypes.memmove(query.data, bytes(data), len(data))
         return 0

@@ -359,6 +359,25 @@ closes the connection. The loaded model stays available for other sessions. ACT 
 state, so its `end_session` does nothing. A disconnected client also triggers session cleanup after
 any running inference finishes. Reconnecting creates a new session ID.
 
+#### Call records
+
+`RemotePolicy` and `RoboarenaPolicy` record each call with `runtime.record`, as series under `call.`. The episode
+keeps them as `policy.log.call.*` ([policy design](../policy/DESIGN.md#recording-and-logging)):
+
+| Series | Holds |
+|---|---|
+| `call.id` | the `call_id` of the observation; a call whose observation has no `call_id` records none. `RoboarenaPolicy` records none: its codec keeps only the keys of the server |
+| `call.sent_ns`, `call.answered_ns` | the episode-clock times of the start of the call and of its answer |
+| `call.elapsed_ms` | the time from the send to the answer |
+| `call.served_ms` | the compute time of a server that reports its timing |
+| `call.uplink_ms`, `call.downlink_ms` | the one-way times of a server that stamps them |
+| `call.answer` | the answer as the wire carried it |
+| `call.request` | the observation as sent, in the encoding of the wire; each bytes value, each array of three or more dimensions and each value in a wire envelope, such as an image, is in place of its shape and the SHA-256 of its encoding |
+| `call.error` | the failure of a call that raised |
+
+`call.answer` keeps each field of the answer, so a server puts a value into the episode as a field of its answer.
+`InferenceSession.infer_reply` and `RoboarenaClient.infer_reply` give the result of a call and the bytes of its answer.
+
 ### Key Benefits
 
 **Unified API:** All vendors implement the same protocol, so swapping models is as simple as changing the server:

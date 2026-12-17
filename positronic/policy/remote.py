@@ -1,9 +1,10 @@
 import collections.abc as cabc
+import hashlib
 import logging
 from concurrent.futures import Future, wait
 from functools import partial
 from threading import Thread
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from positronic_model_server import keys as offboard_keys
@@ -23,9 +24,12 @@ from positronic.offboard.client import (
     DEFAULT_OPEN_TIMEOUT,
     DEFAULT_UNRESOLVED_HOST_DEADLINE,
     DOWNLINK_MS,
+    RECV_MS,
+    SEND_MS,
     UPLINK_MS,
     InferenceClient,
     InferenceSession,
+    Reply,
     server_compute_ms,
 )
 from positronic.policy import keys as policy_keys
@@ -67,12 +71,19 @@ def _network_attrs(wire_timing: cabc.Mapping[str, float]) -> dict[str, float]:
     }
 
 
+class RoundTrip(NamedTuple):
+    """One inference over the wire: the observation as sent, and its reply."""
+
+    sent: dict[str, Any]
+    reply: Reply
+
+
 def round_trip(
     session: InferenceSession,
     obs: cabc.Mapping[str, Any],
     compress_images: bool,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
-) -> list[dict[str, Any]] | dict[str, Any]:
+) -> RoundTrip:
     """One inference over the wire, timed as the ``policy.infer`` span.
 
     Image preparation has its own span; the inference span covers only the server round trip. The server's own
@@ -82,14 +93,43 @@ def round_trip(
         prepared = prepare_obs(obs, compress_images, jpeg_quality)
     with telemetry.span(telemetry_keys.SPAN_POLICY_INFER) as span:
         try:
-            answer = session.infer(prepared)
+            reply = session.infer_reply(prepared)
         finally:
             served = {f'{telemetry_keys.ATTR_SERVED_PREFIX}{k}': v for k, v in session.served_timing.items()}
             alone = {} if session.sent_alone is None else {telemetry_keys.ATTR_WIRE_SENT_ALONE: session.sent_alone}
             telemetry.set_attrs(span, **served, **_network_attrs(session.wire_timing), **alone)
     if (compute_ms := server_compute_ms(session.served_timing)) is not None:
         report_server_time(compute_ms / 1e3)
-    return answer
+    return RoundTrip(prepared, reply)
+
+
+def _digest(value: Any, sent: Any, encode: cabc.Callable[[Any], bytes]) -> Any:
+    # A mapping with bytes keys is a value in its wire envelope, such as an image that the client stack encoded.
+    enveloped = isinstance(value, cabc.Mapping) and any(isinstance(key, bytes) for key in value)
+    if isinstance(value, cabc.Mapping) and not enveloped:
+        return {key: _digest(item, sent[key], encode) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_digest(item, sent_item, encode) for item, sent_item in zip(value, sent, strict=True)]
+    if not (enveloped or isinstance(value, bytes) or (isinstance(value, np.ndarray) and value.ndim >= 3)):
+        return sent
+    encoding = encode(sent)
+    if isinstance(value, np.ndarray):
+        shape = list(value.shape)
+    else:
+        shape = [len(value if isinstance(value, bytes) else encoding)]
+    return {policy_keys.CallLog.SHAPE: shape, policy_keys.CallLog.SHA256: hashlib.sha256(encoding).hexdigest()}
+
+
+def request_digest(
+    encode: cabc.Callable[[Any], bytes], obs: cabc.Mapping[str, Any], sent: cabc.Mapping[str, Any]
+) -> bytes:
+    """``sent``, the observation ``obs`` as the wire carried it, in the wire's encoding ``encode``.
+
+    Each bytes value, each array of three or more dimensions and each enveloped value of ``obs``, such as an image, is
+    in place of its shape and the SHA-256 of its encoding in ``sent``. The shape of bytes is their length, and the shape
+    of an enveloped value is the length of its encoding.
+    """
+    return encode(_digest(obs, sent, encode))
 
 
 def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersion) -> Processor:
@@ -164,6 +204,50 @@ def _encodes_in_order(stack: Processor) -> bool:
     return isinstance(stack, Sequential) and stack._encode_depends_on_previous
 
 
+class _RecordedInference:
+    """The inference function of one remote run. It records each call as the series of ``policy_keys.CallLog``.
+
+    A call records an ID only when its observation carries ``CALL_ID``.
+    """
+
+    def __init__(self, runtime: Runtime, session: InferenceSession, compress_images: bool, jpeg_quality: int):
+        self._runtime = runtime
+        self._session = session
+        self._compress_images = compress_images
+        self._jpeg_quality = jpeg_quality
+        # The ID of the session that answered the latest call.
+        self.answered_session_id = session.session_id
+
+    def __call__(self, obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
+        started = {policy_keys.CallLog.SENT_NS: self._runtime.time_ns}
+        if (call_id := obs.get(policy_keys.CALL_ID)) is not None:
+            started[policy_keys.CallLog.ID] = call_id
+        try:
+            trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
+        except Exception as failure:
+            self._runtime.record(policy_keys.CallLog.NAME, {**started, policy_keys.CallLog.ERROR: repr(failure)})
+            raise
+        self.answered_session_id = self._session.session_id
+        self._runtime.record(policy_keys.CallLog.NAME, {**started, **self._answered(obs, trip)})
+        return trip.reply.result
+
+    def _answered(self, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
+        """The record of the answer of a call. The session's timings are of this thread's latest call."""
+        wire_timing = self._session.wire_timing
+        record = {
+            policy_keys.CallLog.ANSWERED_NS: self._runtime.time_ns,
+            policy_keys.CallLog.ELAPSED_MS: wire_timing[SEND_MS] + wire_timing[RECV_MS],
+            policy_keys.CallLog.ANSWER: trip.reply.received,
+            policy_keys.CallLog.REQUEST: request_digest(self._session.serialise, obs, trip.sent),
+        }
+        if (served_ms := server_compute_ms(self._session.served_timing)) is not None:
+            record[policy_keys.CallLog.SERVED_MS] = served_ms
+        if UPLINK_MS in wire_timing:
+            record[policy_keys.CallLog.UPLINK_MS] = wire_timing[UPLINK_MS]
+            record[policy_keys.CallLog.DOWNLINK_MS] = wire_timing[DOWNLINK_MS]
+        return record
+
+
 class RemotePolicy(Policy):
     """Run the server-declared client stack around an ordinary remote inference call.
 
@@ -176,8 +260,8 @@ class RemotePolicy(Policy):
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
     the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. A
-    server that states usage gives the totals of its latest answer as ``USAGE``.
-    ``wait_for_server`` waits for the server without a session.
+    server that states usage gives the totals of its latest answer as ``USAGE``. Each call records the series of
+    ``policy_keys.CallLog`` with ``runtime.record``. ``wait_for_server`` waits for the server without a session.
     """
 
     def __init__(
@@ -230,6 +314,14 @@ class RemotePolicy(Policy):
         if run is not None:
             run.close()
 
+    @staticmethod
+    def _client_metadata(stack: dict[str, Any], version: ProtocolVersion) -> dict[str, Any]:
+        if version is not ProtocolVersion.V3:
+            return {}
+        if any(k == policy_keys.SERVER or k.startswith(f'{policy_keys.SERVER}.') for k in stack):
+            raise ValueError('The client stack cannot supply server metadata')
+        return stack
+
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
@@ -248,7 +340,7 @@ class RemotePolicy(Policy):
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
                 needs = joined_needs_entry(server_meta, stack_meta)
                 stack_meta.pop(policy_keys.NEEDS, None)
-                client_meta = stack_meta if session.protocol_version is ProtocolVersion.V3 else {}
+                client_meta = self._client_metadata(stack_meta, session.protocol_version)
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
                 # keyed by pose signal.
                 frames = _server_frames(server_meta.get(roboarm_keys.EE_FRAMES, {}), stack_frames)
@@ -271,15 +363,8 @@ class RemotePolicy(Policy):
                 runtime.set_metadata(name, value)
             compress_images = session.protocol_version is not ProtocolVersion.V3 and server_compresses_images
 
-            answered_session_id = recorded_session_id
             recorded_usage = None
-
-            def infer(obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
-                nonlocal answered_session_id
-                answer = round_trip(session, obs, compress_images, self._jpeg_quality)
-                answered_session_id = session.session_id
-                return answer
-
+            infer = _RecordedInference(runtime, session, compress_images, self._jpeg_quality)
             run = execution.start(stack, infer)
             obs = yield
             while True:
@@ -299,8 +384,8 @@ class RemotePolicy(Policy):
                 finally:
                     # A connection that drops before its first answer reopens under a new session ID. The episode
                     # names that session once it answered, so the ID it records has a session that served it.
-                    if answered_session_id != recorded_session_id:
-                        recorded_session_id = answered_session_id
+                    if infer.answered_session_id != recorded_session_id:
+                        recorded_session_id = infer.answered_session_id
                         runtime.set_metadata(policy_keys.SESSION_ID, recorded_session_id)
                     # Each answer carries the totals so far, so the latest one holds what the episode spent.
                     if (usage := session.usage) != recorded_usage:

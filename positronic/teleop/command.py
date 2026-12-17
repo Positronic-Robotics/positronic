@@ -44,6 +44,10 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
+    # Trial identifier for a single-arm takeover, and how long to hold B for Complete.
+    takeover: int | None = None
+    hold_sec: float | None = None
+    valid_until: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -140,9 +144,18 @@ class _Headset(pimm.ControlSystem):
 
     def _send_view(self) -> None:
         self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
-        state, cameras = self._service.state(), self._service.cameras()
+        state, cameras = self._service.page_snapshot()
         page_state = PageState(
-            state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen, state.tracked
+            state.phase,
+            state.control,
+            cameras.names,
+            cameras.live,
+            cameras.shown,
+            cameras.chosen,
+            state.tracked,
+            state.takeover,
+            self._service.hold_sec,
+            state.valid_until,
         )
         self.page_state.emit(page_state.to_json())
 
@@ -295,6 +308,7 @@ def serve(
     ``--controller_axes=None`` counts the moves in the axes of the headset.
     When control of an arm comes on, its grip command stays at the held grip until the trigger is within ``grip_catch``
     of it or passes it.
+    ``POSITRONIC_INTERVENTION_LICENSE`` in the environment states the terms for takeovers only.
     ``contact_force`` in newtons and ``contact_lag`` in metres buzz the controller of an arm under control at the start
     of a contact (`ContactSense`). Each one turns on its rule, and None turns it off. By the force rule, a contact
     starts on a change of the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds,
@@ -350,6 +364,7 @@ def serve(
         contact_approach_sec=contact_approach_sec,
         contact_bridge_frames=contact_bridge_frames,
         grip_catch=grip_catch,
+        intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
