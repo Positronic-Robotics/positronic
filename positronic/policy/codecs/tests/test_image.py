@@ -386,16 +386,6 @@ def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
     return inputs, calls
 
 
-class _ReadNamed(Policy):
-    """Command the fields that each input holds, and the values of the fields that it names under ``read``."""
-
-    def run(self, runtime):
-        obs = yield
-        while True:
-            held = [name for name in ('left', 'right', 'state') if name in obs]
-            obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, runtime.time_ns + 1)
-
-
 class TestTransformImages:
     def test_bounds_every_image(self):
         result = TransformImages(64, 48, mode=ResizeMode.BOUND).encode({
@@ -596,6 +586,15 @@ class TestTransformImages:
         assert transformed == [len(_CAMERAS)] * len(calls)
 
     def test_around_a_run_frames_transform_at_the_first_read_and_fail_at_their_step(self, monkeypatch):
+        class ReadNamed(Policy):
+            """Command the fields that each input holds, and the values of the fields that it names under ``read``."""
+
+            def run(self, runtime):
+                obs = yield
+                while True:
+                    held = [name for name in ('left', 'right', 'state') if name in obs]
+                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, runtime.time_ns + 1)
+
         transformed = []
         transform_frames = TransformImages.transform_frames
         monkeypatch.setattr(
@@ -606,7 +605,7 @@ class TestTransformImages:
         codec = TransformImages(4, 4, mode=ResizeMode.BOUND)
         frames = {'left': self._textured(8, 8), 'right': self._textured(16, 8)}
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(Sequential(codec, _ReadNamed()))
+        run = runtime.start(Sequential(codec, ReadNamed()))
         try:
             held = Step({'held': ['left', 'right', 'state'], 'state': 1}, 1)
             assert run.send({**frames, 'state': 1, 'read': ['state']}) == held
