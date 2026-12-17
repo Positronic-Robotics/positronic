@@ -131,6 +131,9 @@ class Embodiment:
     meta_source: pimm.ControlSystemEmitter | None
     # One emitter per arm, keyed by its joint signal; statics carry each key as ``{key: {joint signal: value}}``.
     arm_meta_sources: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
+    # One emitter per camera that gives meta at each open, keyed by its image signal. Statics carry the last value of
+    # each in ``cameras.<image signal>``, beside the camera's ``meta``.
+    camera_meta_sources: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
     # One handler per device that can hold an error, called with no argument before each episode and before
     # ``prepare_handlers``. A handler named like an observation is also called between episodes while that observation
     # carries a ``pimm.SignalError``. A device answers once it gives valid data, or with the error it cannot clear.

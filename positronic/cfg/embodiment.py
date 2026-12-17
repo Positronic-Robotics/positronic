@@ -9,7 +9,7 @@ import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import cameras_entry
+from positronic.drivers.camera import camera_meta_sources, cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
 from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, mount_vector, robot_static_meta
@@ -53,6 +53,7 @@ def droid(robot_arm, gripper, cameras):
         static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid', **cameras_entry(cameras)},
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
+        camera_meta_sources=camera_meta_sources(cameras),
         ready_handlers={
             eval_keys.ARM: robot_arm.ready,
             eval_keys.GRIPPER: gripper.ready,
@@ -100,6 +101,7 @@ def yam(robot_arm, cameras):
         },
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
+        camera_meta_sources=camera_meta_sources(cameras),
         ready_handlers={eval_keys.ARM: robot_arm.ready, **{name: cam.ready for name, cam in cameras.items()}},
         control_systems=(*cameras.values(), robot_arm),
         simulated=False,
@@ -178,6 +180,7 @@ def bimanual(
         # Both drivers emit the identical model; record one copy.
         meta_source=arms[keys.LEFT_ARM].robot_meta,
         arm_meta_sources={signal: arms[side].arm_meta for side, signal in joint_signals.items()},
+        camera_meta_sources=camera_meta_sources(cameras),
         ready_handlers={
             **{keys.arm_channel(eval_keys.ARM, side): arms[side].ready for side in sides},
             **{name: cam.ready for name, cam in cameras.items()},

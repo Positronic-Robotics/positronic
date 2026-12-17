@@ -57,6 +57,7 @@ def test_the_fake_droid_builds_without_the_vendor_packages():
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP, *camera.droid}
     assert set(built.ready_handlers) == {eval_keys.ARM, eval_keys.GRIPPER, *camera.droid}
     assert set(built.arm_meta_sources) == {keys.JOINTS}
+    assert set(built.camera_meta_sources) == set(camera.droid)
 
 
 def test_the_droid_names_its_robot_in_the_statics():
@@ -75,6 +76,7 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
     }
     assert set(fake.ready_handlers) == set(real.ready_handlers)
     assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
+    assert set(fake.camera_meta_sources) == set(real.camera_meta_sources) == set(camera.droid)
     assert set(fake.static_meta[CAMERAS]) == set(real.static_meta[CAMERAS])
 
 
@@ -120,6 +122,7 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_
     monkeypatch.delenv(camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV, raising=False)
     monkeypatch.setattr(zed_uvc, 'calibration_file', lambda serial, directory: ZED_FIXTURES / f'SN{serial}.conf')
     built = embodiment.droid.override(robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake).instantiate()
+    assert built.camera_meta_sources == {}
 
     with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
         for name, value in built.static_meta.items():
