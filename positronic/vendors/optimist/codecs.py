@@ -15,7 +15,7 @@ from PIL import Image
 
 from positronic import geom, keys
 from positronic.cfg import codecs
-from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
+from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_GRASP_SITE_FRAME, EEFrame
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import AbsolutePositionAction, ChangeEEFrame, Codec, EndCommand
 from positronic.policy.codecs.metadata import ACTION
@@ -26,13 +26,25 @@ from positronic.vendors.optimist.wire import FPS
 _QUAT = geom.Rotation.Representation.QUAT
 
 # Optimist's gripper axes (x approach, y jaw, z the cross product of the two) in the frame of `GRIPPER_SITE`, whose z
-# is the approach axis and whose x is the jaw axis. The forward kinematics of Optimist's YAM model and of the bundled
-# YAM model agree on it for any joints. The origin stays at the grip point of the rig.
-OPTIMIST_GRIPPER_FRAME = EEFrame(
-    site=GRIPPER_SITE,
-    offset=geom.Transform3D(rotation=geom.Rotation.from_rotation_matrix([[0, 1, 0], [0, 0, 1], [1, 0, 0]])),
-)
-# The poses that the codec reads and writes, which it moves into `OPTIMIST_GRIPPER_FRAME`.
+# is the approach axis and whose x is the jaw axis.
+_OPTIMIST_AXES = geom.Rotation.from_rotation_matrix([[0, 1, 0], [0, 0, 1], [1, 0, 0]])
+
+
+class Rig(StrEnum):
+    """The rigs that a session can name."""
+
+    ABC_SIM = 'abc_sim'
+    YAM = 'yam'
+
+
+# The frame of each rig's poses: Optimist's gripper axes at the grasp point of the rig's gripper
+# (`yam_kinematics.YAM_GRASP_POINT_IN_FLANGE`). The ABC sim's crank gripper grasps at `GRIPPER_SITE`. The YAM's linear
+# gripper (`GripperType.LINEAR_4310`) closes on the wrist axis, at the origin of `YAM_GRASP_SITE_FRAME`.
+GRIPPER_FRAMES = {
+    Rig.ABC_SIM: EEFrame(site=GRIPPER_SITE, offset=geom.Transform3D(rotation=_OPTIMIST_AXES)),
+    Rig.YAM: EEFrame(site=GRIPPER_SITE, offset=geom.Transform3D(YAM_GRASP_SITE_FRAME.translation, _OPTIMIST_AXES)),
+}
+# The poses that the codec reads and writes, which it moves into the frame of its rig.
 POSE_KEYS = tuple(
     key
     for arm in keys.BIMANUAL_ARMS
@@ -122,7 +134,7 @@ class OnDone(StrEnum):
 
 def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:
     """Per arm, left first: the grasp-point position, the xyzw quaternion of the gripper axes, and the opening (1 =
-    open, where positronic's grip is 1 = closed). The poses are in `OPTIMIST_GRIPPER_FRAME`."""
+    open, where positronic's grip is 1 = closed)."""
     rows = []
     for arm in keys.BIMANUAL_ARMS:
         pose = geom.Transform3D.from_vector(np.asarray(inputs[keys.arm_signal(keys.EE_POSE, arm)]), _QUAT)
@@ -137,8 +149,8 @@ _ACTION_COLUMNS = {keys.LEFT_ARM: (slice(0, 3), slice(6, 12), 18), keys.RIGHT_AR
 
 
 def commands(actions: np.ndarray) -> list[dict[str, np.ndarray]]:
-    """Per row of Optimist's actions, the action of each arm for `AbsolutePositionAction`: the pose in
-    `OPTIMIST_GRIPPER_FRAME` as a translation and a wxyz quaternion, then the grip (1 = closed)."""
+    """Per row of Optimist's actions, the action of each arm for `AbsolutePositionAction`: the pose as a translation
+    and a wxyz quaternion, then the grip (1 = closed)."""
     rows = []
     for row in actions:
         row_commands = {}
@@ -189,11 +201,16 @@ class OptimistObservationCodec(Codec):
         return {optimist.MODE: self._mode.value, optimist.ON_DONE: self._on_done.value}
 
 
-@cfn.config(mode=PromptMode.INSTRUCTION, on_done=OnDone.HOLD)
-def yam_bimanual(mode: PromptMode, on_done: OnDone):
-    """The codec of Optimist on a bimanual YAM, in `mode`, which answers `on_done` after the episode is done. A decoded
-    row that carries `policy_keys.END` ends the run."""
+# What each rig answers after the task graph is done. The ABC sim scores an episode at its own end, so a policy end
+# would lose its verdict.
+ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.END}
+
+
+@cfn.config(mode=PromptMode.INSTRUCTION)
+def yam_bimanual(mode: PromptMode, rig: Rig):
+    """The codec of Optimist on the bimanual YAM of `rig`, in `mode`. A decoded row that carries `policy_keys.END` ends
+    the run."""
     action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in keys.BIMANUAL_ARMS)) & EndCommand()
-    observation = OptimistObservationCodec(mode, on_done)
+    observation = OptimistObservationCodec(mode, ON_DONE[rig])
     data = codecs.compose(obs=observation, action=action, training_fps=FPS)
-    return ChangeEEFrame(OPTIMIST_GRIPPER_FRAME, POSE_KEYS) | data
+    return ChangeEEFrame(GRIPPER_FRAMES[rig], POSE_KEYS) | data

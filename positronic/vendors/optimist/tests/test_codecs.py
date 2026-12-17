@@ -1,12 +1,15 @@
+import mujoco as mj
 import numpy as np
 import pytest
 
 from positronic import geom, keys
 from positronic.drivers.roboarm import command
+from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK
 from positronic.policy import keys as policy_keys
+from positronic.utils import package_assets_path
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
-from positronic.vendors.optimist.codecs import Camera, OnDone, PromptMode
+from positronic.vendors.optimist.codecs import Camera, OnDone, PromptMode, Rig
 from positronic.vendors.optimist.tests.optimist_stand_in import chunk_of
 
 TASK = 'put the plastic bottles in the bin'
@@ -39,8 +42,8 @@ def _obs(**changes) -> dict:
     return {**obs, **changes}
 
 
-def _codec(mode: PromptMode = PromptMode.INSTRUCTION, on_done: OnDone = OnDone.HOLD):
-    return codecs.yam_bimanual.override(mode=mode, on_done=on_done).instantiate()
+def _codec(mode: PromptMode = PromptMode.INSTRUCTION, rig: Rig = Rig.ABC_SIM):
+    return codecs.yam_bimanual.override(mode=mode, rig=rig).instantiate()
 
 
 def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
@@ -71,7 +74,7 @@ def test_the_poses_are_per_arm_the_grasp_point_the_xyzw_quaternion_of_optimists_
     poses = _codec().encode(_obs())[optimist.POSES]
 
     assert poses.shape == (16,) and poses.dtype == np.float32
-    offset = codecs.OPTIMIST_GRIPPER_FRAME.offset
+    offset = codecs.GRIPPER_FRAMES[Rig.ABC_SIM].offset
     for row, pose, opening in ((poses[:8], LEFT_POSE, 0.75), (poses[8:], RIGHT_POSE, 0.0)):
         np.testing.assert_allclose(row[:3], pose.translation, atol=1e-6)
         expected = (pose * offset).rotation
@@ -79,12 +82,31 @@ def test_the_poses_are_per_arm_the_grasp_point_the_xyzw_quaternion_of_optimists_
         assert row[7] == pytest.approx(opening)
 
 
-def test_optimists_axes_put_x_on_the_approach_axis_and_y_on_the_jaw_axis_of_the_gripper_site():
-    # The site's z is the approach axis and its x the jaw axis.
-    matrix = codecs.OPTIMIST_GRIPPER_FRAME.offset.rotation.as_rotation_matrix
-    np.testing.assert_allclose(matrix[:, 0], [0, 0, 1], atol=1e-9)
-    np.testing.assert_allclose(matrix[:, 1], [1, 0, 0], atol=1e-9)
-    np.testing.assert_allclose(matrix[:, 2], [0, 1, 0], atol=1e-9)
+# Optimist's grasp point of each rig's gripper in the YAM flange, and its gripper axes there (columns: approach, jaw,
+# up), as Optimist's `yam_kinematics.YAM_GRASP_POINT_IN_FLANGE` and `_YAM_GRIPPER_AXES_IN_FLANGE` state them.
+OPTIMIST_GRASP_POINTS = {Rig.ABC_SIM: np.array([0.0, -0.0408, 0.1380]), Rig.YAM: np.array([0.0, 0.0, 0.1347])}
+OPTIMIST_AXES_IN_FLANGE = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+# Joints inside the YAM's joint range: home, and two that bend every joint.
+YAM_JOINTS = [np.zeros(6), np.array([0.5, 1.2, 1.0, -0.6, 0.4, 1.5]), np.array([-1.8, 2.5, 2.9, 1.2, -1.1, -0.7])]
+
+
+@pytest.mark.parametrize('rig', list(Rig))
+@pytest.mark.parametrize('joints', YAM_JOINTS)
+def test_each_rig_states_its_poses_at_optimists_grasp_point_of_its_gripper_on_optimists_axes(rig, joints):
+    model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
+    data = mj.MjData(model)
+    data.qpos[[model.joint(name).qposadr.item() for name in YAM_JOINT_NAMES]] = joints
+    mj.mj_kinematics(model, data)
+    site = model.site(GRIPPER_SITE).id
+    quat = np.empty(4)
+    mj.mju_mat2Quat(quat, data.site_xmat[site])
+    pose = geom.Transform3D(data.site_xpos[site], geom.Rotation.from_quat(quat)) * codecs.GRIPPER_FRAMES[rig].offset
+
+    from_flange = pose.rotation.inv(pose.translation - data.xpos[model.body(YAM_WRIST_LINK).id])
+
+    # Optimist's YAM model puts its flange 0.3 mm from the flange of the bundled model.
+    expected = OPTIMIST_AXES_IN_FLANGE.T @ OPTIMIST_GRASP_POINTS[rig]
+    np.testing.assert_allclose(from_flange, expected, atol=0.5e-3)
 
 
 def test_a_chunk_of_the_observed_poses_decodes_to_the_observed_poses_and_grips():
@@ -111,7 +133,7 @@ def test_the_codec_states_the_frame_of_each_pose_at_the_gripper_site():
 
 
 def test_the_sample_carries_the_timing_of_the_client_stack_and_the_settings_of_the_session():
-    encoded = _codec(PromptMode.TASK_GRAPH, OnDone.END).encode(_obs(**{policy_keys.REPLAN_NOW: True}))
+    encoded = _codec(PromptMode.TASK_GRAPH, Rig.YAM).encode(_obs(**{policy_keys.REPLAN_NOW: True}))
 
     assert encoded[optimist.TIME_NS] == 5_000_000_000
     assert encoded[optimist.CALL_ID] == 7

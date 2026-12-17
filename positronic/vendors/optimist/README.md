@@ -34,7 +34,7 @@ The [codec](codecs.py) runs on the server:
 | Views | `image.exterior`, `image.wrist_left`, `image.wrist_right` → top, left wrist, right wrist. Each frame is resized to 640x360, cut to the mean window of Optimist's training crops (65 % of the top view, 95 % of each wrist view, low toward the gripper), and resized to a 192x256 tile. The three tiles make one 192x768 composite |
 | State | Per arm, left first: the grasp-point position, the xyzw quaternion of Optimist's gripper axes, and the opening |
 | Gripper | Optimist reads 1 as open; Positronic's grip is 1 for closed. The codec flips it both ways |
-| Frame | Optimist's gripper axes are x on the approach axis, y on the jaw axis. In the `gripper` site, z is the approach axis and x the jaw axis. The codec states the `gripper` site with that rotation in `ee_frames`. The origin is the grip point of the rig |
+| Frame | Optimist's gripper axes are x on the approach axis, y on the jaw axis. In the `gripper` site, z is the approach axis and x the jaw axis. The codec states the `gripper` site with that rotation in `ee_frames`. The origin is the grasp point of the rig's gripper: the `gripper` site of the crank gripper on `abc_sim`, and the wrist axis of the linear gripper on `yam` |
 | Action | 90 rows of 20 values: per arm the position, the Rot6D (the first two columns) and the opening → per row, one `CartesianPosition` and one grip target per arm |
 
 The poses are in the world frame of the rig. Optimist's experts read only the pose of each arm relative to its own past

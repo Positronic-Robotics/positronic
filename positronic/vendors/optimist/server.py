@@ -13,7 +13,6 @@ Usage
 import logging
 import time
 from collections.abc import Callable
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +41,7 @@ from positronic.policy.processors import (
 )
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
-from positronic.vendors.optimist.codecs import OnDone, PromptMode
+from positronic.vendors.optimist.codecs import OnDone, PromptMode, Rig
 from positronic.vendors.optimist.episode import (
     HISTORY_SECONDS,
     NS,
@@ -240,18 +239,6 @@ def optimist_model(
     return OptimistModel(server, executed_actions, graphs, checker, max_chunks, meta)
 
 
-class Rig(StrEnum):
-    """The rigs that a session can name."""
-
-    ABC_SIM = 'abc_sim'
-    YAM = 'yam'
-
-
-# What each rig answers after the task graph is done. The ABC sim scores an episode at its own end, so a policy end
-# would lose its verdict.
-ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.END}
-
-
 @cfn.config(rig=Rig.ABC_SIM.value, mode=PromptMode.INSTRUCTION.value)
 def pipeline(rig: str, mode: str) -> PolicyDeployment:
     """The Optimist deployment of `rig`, in the prompt `mode`, which a session sets in its URL query.
@@ -278,7 +265,7 @@ def pipeline(rig: str, mode: str) -> PolicyDeployment:
         ),
         TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND),
     )
-    codec = codecs.yam_bimanual.override(mode=prompt_mode, on_done=ON_DONE[rig_name]).instantiate()
+    codec = codecs.yam_bimanual.override(mode=prompt_mode, rig=rig_name).instantiate()
     return PolicyDeployment(local, codec)
 
 
