@@ -6,8 +6,11 @@
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
 const TIMING_CHANNEL = 'timing';
-// With no new decoded frame for this long, the page connects again
+// With no new decoded frame for this long after the connection is up, the page connects again
 const LOST_MS = 5000;
+// A connection that is not up this long after its offer is replaced. Candidate gathering through STUN and TURN servers
+// can take longer than LOST_MS
+const SETUP_MS = 20000;
 
 // Put H.264 first, which the headset decodes in hardware. A browser with no codec choice keeps its own order
 function preferH264(transceiver) {
@@ -50,7 +53,12 @@ export class WebRTCVideo {
     connection.onicecandidate = ({ candidate }) => {
       if (candidate) this.signaling.send({ type: SIGNAL_TYPE.candidate, id, ...candidate.toJSON() });
     };
-    connection.onconnectionstatechange = () => console.log(`Video connection ${id}: ${connection.connectionState}`);
+    connection.onconnectionstatechange = () => {
+      console.log(`Video connection ${id}: ${connection.connectionState}`);
+      if (connection === this.connection && connection.connectionState === 'connected' && this.framesDecoded === 0) {
+        this.lastDecodedAt = performance.now();
+      }
+    };
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
     connection.createOffer()
@@ -69,7 +77,8 @@ export class WebRTCVideo {
       .catch((error) => console.error('Cannot take the video answer:', error));
   }
 
-  // Connect again when the connection failed or decodes no frame. The decoder count does not need the frame callbacks
+  // Connect again when the connection failed, is not up in time, or decodes no frame. The decoder count does not need the
+  // frame callbacks
   async replaceLost() {
     const connection = this.connection;
     if (connection === null || !this.signaling.isReady) return;
@@ -82,7 +91,9 @@ export class WebRTCVideo {
       }
     });
     const silentMs = performance.now() - this.lastDecodedAt;
-    if (connection !== this.connection || (silentMs < LOST_MS && connection.connectionState !== 'failed')) return;
+    const up = this.framesDecoded > 0 || connection.connectionState === 'connected';
+    const limitMs = up ? LOST_MS : SETUP_MS;
+    if (connection !== this.connection || (silentMs < limitMs && connection.connectionState !== 'failed')) return;
     console.log(`Video lost (no frame for ${Math.round(silentMs)} ms, ${connection.connectionState}), connecting again`);
     this.connect();
   }
