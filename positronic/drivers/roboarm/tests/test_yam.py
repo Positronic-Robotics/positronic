@@ -2,8 +2,11 @@ import contextlib
 import dataclasses
 import functools
 import importlib.util
+import json
 import logging
 import math
+import pickle
+import struct
 import subprocess
 import sys
 import threading
@@ -28,7 +31,7 @@ from positronic.cfg.eval.real import yam as yam_eval
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.roboarm import RobotStatus, command
+from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
@@ -75,6 +78,8 @@ DEFAULT_TUNING = yam.PARK_SETTLE
 MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
 # The largest change of the joint speed of a streamed step in one tick after a refused command
 MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL_HZ
+# A world pose streams on the follow, or on the servo
+STREAMS = pytest.mark.parametrize('servo_on', [False, True], ids=['follow', 'servo'])
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
 # The yambox station keeps its arms clear of its obstacles with shared_kinematics, which installs on Linux only.
@@ -125,7 +130,7 @@ I2RT_ARM_META = {
 
 
 CONTACT_RAD = 1e-6
-# What i2rt's control loop raises when a motor does not answer, as after an e-stop press (can_interface.py:71)
+# What i2rt's control loop raises when a motor does not answer, as after a cut of the motor power (can_interface.py:71)
 SILENT_MOTOR = AssertionError('fail to communicate with the motor 1 on can_arm at can channel can0')
 
 
@@ -225,6 +230,8 @@ class Site(Enum):
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
+    POWER_OFF_READ = ('power_off', 'read')
+    SERVO_ON_READ = ('servo_on', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
 
 
@@ -287,6 +294,8 @@ class Rig:
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.idle_park_on = ManualCommandReceiver()
+        self.power_off = ManualCommandReceiver()
+        self.servo_on = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
@@ -294,6 +303,8 @@ class Rig:
             'commands': self.commands,
             'target_grip': self.grip,
             'idle_park_on': self.idle_park_on,
+            'power_off': self.power_off,
+            'servo_on': self.servo_on,
             'gripper_force_cap_n': self.gripper_force_cap,
             'state': self.states,
         }
@@ -324,6 +335,8 @@ class Rig:
         self.driver.commands._bind(ports['commands'])
         self.driver.target_grip._bind(ports['target_grip'])
         self.driver.idle_park_on._bind(ports['idle_park_on'])
+        self.driver.power_off._bind(ports['power_off'])
+        self.driver.servo_on._bind(ports['servo_on'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
@@ -1544,9 +1557,11 @@ _THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 
 
 
 @pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
-def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster_than_the_cap(ticks):
+@STREAMS
+def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo_on):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1560,9 +1575,11 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster
 
 
 @pytest.mark.parametrize('late_s', [0.025, 0.035])
-def test_a_capped_followed_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s):
+@STREAMS
+def test_a_capped_cartesian_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s, servo_on):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1579,9 +1596,12 @@ def test_a_capped_followed_move_keeps_its_speed_over_a_late_tick_within_its_catc
         rig.loop.close()
 
 
-def test_a_capped_followed_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up():
+@pytest.mark.parametrize('stall_s', [0.05, 0.1])
+@STREAMS
+def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up(servo_on, stall_s):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1598,7 +1618,7 @@ def test_a_capped_followed_move_starts_again_from_rest_after_a_stall_longer_than
             rig.commands.push(command.CartesianPosition(there))
             wait = next(rig.loop)
             if isinstance(wait, pimm.Sleep):
-                rig.clock.advance(wait.seconds + (0.1 if i == 40 else 0.0))  # the loop stalls 100 ms at speed
+                rig.clock.advance(wait.seconds + (stall_s if i == 40 else 0.0))  # the loop stalls at speed
         times = np.array([t for t, _ in sent])
         joints = np.array([q for _, q in sent])
         moves = np.diff(times) > 0  # a loop that wakes late can run a tick again at once, with no time to move in
@@ -1710,6 +1730,30 @@ def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_
         rig.loop.close()
 
 
+@pytest.mark.parametrize('ticks', [np.full(120, 0.01), _uneven_ticks(120)], ids=['even', 'uneven'])
+def test_a_servo_stream_after_a_joint_stream_into_a_joint_limit_keeps_the_joint_in_its_range(ticks):
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig.servo_on.push(True)
+    try:
+        rig.ready()
+        limit = I2RT_YAM_RANGES[5, 1]
+        at_limit = RAISED + np.array([0.0, 0.0, 0.0, 0.0, 0.0, limit])
+        start = len(rig.vendor.targets)
+        # The wrist rolls into its limit at the streamed speed cap, and a pose stream starts in the next tick
+        pose, arrived = YamKinematics().fk(at_limit), False
+        for gap in ticks:
+            arrived = arrived or rig.vendor.targets[-1][5] == limit
+            rig.commands.push(command.CartesianPosition(pose) if arrived else command.JointPosition(at_limit))
+            wait = next(rig.loop)
+            if isinstance(wait, pimm.Sleep):
+                rig.clock.advance(max(wait.seconds, gap))
+        joints = _asked(rig)[start:]
+        assert np.all(joints[:, 5] <= limit + 1e-9), 'the wrist passed its limit'
+        assert joints[:, 5].max() == pytest.approx(limit), 'the wrist did not reach its limit'
+    finally:
+        rig.loop.close()
+
+
 def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration_cap():
     rig = Rig(stream=StreamTuning(max_joint_accel_rad_s2=1.0))
     rig.rest()
@@ -1743,15 +1787,18 @@ RIGHT_WALL = Box((-0.23, -0.33, -0.0635), (1.22, -0.28, 1.49))
 
 
 @pytest.mark.parametrize('kept_clear', [False, True])
+@STREAMS
 def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_cap_and_ramps_from_the_joints_sent(
-    world, monkeypatch, kept_clear
+    world, monkeypatch, kept_clear, servo_on
 ):
     """A stream at speed brakes to rest within the acceleration cap before the move, and the ramp starts at the joints
     sent, also under the obstacle bounds. A ramp from the joints read would send the arm back to where it reads, far
     faster than any cap allows."""
     accel = 12.0
     obstacles = (TABLE, RIGHT_WALL) if kept_clear else ()
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel), obstacles=Obstacles(obstacles))
+    stream = StreamTuning(max_joint_accel_rad_s2=accel)
+    rig = Rig(park_after_idle_s=60.0, stream=stream, obstacles=Obstacles(obstacles))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         rig.vendor.speed = 0.3  # the chain lags its commands, as a real one does
@@ -1781,12 +1828,14 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
         rest = streamed - 2 + int(np.argmax(np.all(speeds[streamed - 2 :] == 0.0, axis=1)))
         changes = np.abs(np.diff(speeds[streamed - 2 : rest + 1], axis=0))
         assert np.all(changes <= accel * np.diff(times)[streamed - 1 : rest + 1, None] * (1 + 1e-6)), 'no brake'
-        # The tool stops within 25 mm of the line it moved along when the move came
+        # The tool stops off the line it moved along when the move came by less than a quarter of its travel: the
+        # brake keeps the joints on one line, and the tool path bends more the farther it brakes
         tool = np.array([YamKinematics().fk(q).translation for q in joints[streamed - 2 : rest + 2]])
         line = (tool[1] - tool[0]) / np.linalg.norm(tool[1] - tool[0])
         off = tool - tool[0]
         bend = float(np.max(np.linalg.norm(off - np.outer(off @ line, line), axis=1)))
-        assert bend < 0.025, f'the brake bent the tool path by {1000 * bend:.1f} mm'
+        travel = float(np.linalg.norm(off[-1]))
+        assert bend < 0.25 * travel, f'the brake bent the tool path by {1000 * bend:.1f} mm in {1000 * travel:.0f} mm'
     finally:
         rig.loop.close()
 
@@ -1864,6 +1913,7 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'max_joint_accel_rad_s2': 0.0},
         {'max_joint_accel_rad_s2': np.inf},
         {'max_joint_accel_rad_s2': True},
+        {'max_joint_jerk_rad_s3': 0.0},
         {'turn_speed_rad_s': True},
         {'turn_speed_rad_s': 0.0},
         {'turn_speed_rad_s': np.nan},
@@ -1955,8 +2005,10 @@ def _pointing_down() -> geom.Rotation:
     return geom.Rotation.from_rotvec(np.array([0.0, np.pi / 2, 0.0])) * YamKinematics().fk(RAISED).rotation
 
 
-def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it():
+@STREAMS
+def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it(servo_on):
     rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
+    rig.servo_on.push(servo_on)
     rig.ready()
     start, below = YamKinematics().fk(RAISED).translation, np.array([0.35, -0.10, TABLE.upper[2] - 0.04])
     asked = _stream_poses(
@@ -2027,9 +2079,12 @@ def test_a_joint_target_into_the_table_stops_the_arm_at_it():
     rig.loop.close()
 
 
-def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back():
+@STREAMS
+def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back(servo_on):
     accel = 12.0
-    rig = Rig(park_after_idle_s=600.0, stream=StreamTuning(max_joint_accel_rad_s2=accel), obstacles=CLEAR)
+    stream = StreamTuning(max_joint_accel_rad_s2=accel)
+    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=CLEAR)
+    rig.servo_on.push(servo_on)
     rig.ready()
     start = YamKinematics().fk(RAISED)
     below = np.array([0.35, 0.0, -0.10])  # 77 mm under the table top
@@ -2822,6 +2877,78 @@ def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_a
         asked = _stream_poses(rig, [moved] * 300)
         assert np.min(np.diff(asked[:, 0])) >= -1e-9, 'joint 1 turned back toward the posture that the turn left'
         assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
+    finally:
+        rig.loop.close()
+
+
+def test_a_servo_stream_that_stops_brings_the_arm_to_rest_on_its_last_target_within_the_caps(monkeypatch):
+    rig = Rig(park_after_idle_s=60.0)
+    rig.servo_on.push(True)
+    try:
+        rig.ready()
+        sent, send = [], rig.vendor.command_joint_pos
+
+        def record(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            send(joint_pos)
+
+        monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
+        start = YamKinematics().fk(RAISED)
+        there = start.translation + np.array([0.0, 0.25, -0.10])
+        _stream_poses(rig, _line(start.translation, there, start.rotation, 0.3))
+        rig.tick(2.0)
+        times, joints = np.array([t for t, _ in sent]), np.array([q for _, q in sent])
+        assert np.max(np.abs(_speeds(times, joints))) <= yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S * (1 + 1e-6)
+        assert np.max(np.abs(_accelerations(times, joints))) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+        still = joints[times >= times[-1] - 0.5]
+        assert np.ptp(still, axis=0).max() < 1e-9, 'the arm moved on with no command'
+        assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there) < 0.002
+    finally:
+        rig.loop.close()
+
+
+def _jerks(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    """The change of the joint acceleration from one step to the next, per second of the later step."""
+    return np.diff(_accelerations(times, joints), axis=0) / np.diff(times)[2:, None]
+
+
+def test_servo_on_acts_from_the_next_stream_of_world_poses_and_a_stream_keeps_the_path_it_started_on():
+    jerk = 100.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_jerk_rad_s3=jerk))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.25, -0.10]), start.rotation)
+
+        def stream(ticks: int) -> tuple[np.ndarray, np.ndarray, list[bool]]:
+            """Stream ``there`` for ``ticks`` ticks, and return the time and the joints of each command sent, and
+            ``from_servo`` of each setpoint sent meanwhile."""
+            sent = len(rig.setpoints.emitted)
+            times, joints = _timed_stream(rig, [there] * ticks)
+            flags = [setpoint.from_servo for _, setpoint in rig.setpoints.emitted[sent + 1 :]]
+            assert len(flags) >= ticks - 1
+            return times, joints, flags
+
+        def stop() -> None:
+            rig.commands.push(command.JointPosition(RAISED))
+            rig.tick(1.0)
+            assert not _last(rig.setpoints).from_servo
+
+        *_, before = stream(20)
+        rig.servo_on.push(True)
+        *_, after = stream(180)
+        assert not any(before + after), 'the stream keeps the follow it started on'
+        stop()
+        started_t, started_q, started = stream(20)
+        rig.servo_on.push(False)
+        ended_t, ended_q, ended = stream(180)
+        assert all(started + ended), 'the next stream runs on the servo, and keeps it after servo_on goes off'
+        times, joints = np.concatenate([started_t, ended_t]), np.concatenate([started_q, ended_q])
+        assert np.max(np.abs(_jerks(times, joints))) <= jerk * (1 + 1e-6), 'the servo stream broke the jerk cap'
+        assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
+        stop()
+        *_, last = stream(20)
+        assert not any(last), 'the next stream runs on the follow again'
     finally:
         rig.loop.close()
 
@@ -3785,24 +3912,28 @@ def test_a_ready_call_on_a_lost_arm_opens_the_chain_again_and_moves_it_to_the_st
     np.testing.assert_allclose(reopened._pos[:6], PARK, atol=0.005)
 
 
-def _assert_estop_on_the_state_and_the_grip(rig: Rig) -> None:
+def _assert_chain_stop_on_the_state_and_the_grip(rig: Rig) -> None:
     for emitter in (rig.states, rig.grips):
         error = _last(emitter)
         assert isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP
-        assert 'Release the e-stop' in str(error)
+        assert str(error).startswith('The YAM arm stopped: the motors stopped answering')
+        assert 'e-stop' not in str(error)  # a YAM arm has none
 
 
-def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(world, rig):
+def test_a_chain_stop_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(world, rig, monkeypatch):
+    monkeypatch.setattr(yam.chain_log, 'read_link', lambda channel: None)
     rig.raise_arm()
     rig.vendor.stop_loop()
     rig.tick(1)
-    _assert_estop_on_the_state_and_the_grip(rig)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
     emitted = len(rig.states.emitted), len(rig.grips.emitted)
 
     rig.tick(30)
 
-    assert (len(rig.states.emitted), len(rig.grips.emitted)) == emitted
-    _assert_estop_on_the_state_and_the_grip(rig)
+    # The kind of the stop comes once, 3 s after it: a link that does not read gives UNEXPLAINED
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
+    assert 'Its CAN link tells no cause' in str(_last(rig.states))
     reopened = FakeYam()
     rig.driver._connect = lambda channel, sim, compensation: reopened
     answer = _readier(world, rig)(None)
@@ -3814,7 +3945,7 @@ def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens
         assert not isinstance(_last(emitter), pimm.SignalError)
 
 
-def test_a_move_during_an_estop_press_is_answered_with_an_estop_fault(world, rig):
+def test_a_move_after_the_motors_stop_answering_is_answered_with_an_e_stop_fault(world, rig):
     rig.raise_arm()
     move = _sync_caller(world, rig)
     answer = move(command.JointPosition(PARK))
@@ -4039,6 +4170,129 @@ def test_a_ready_call_on_an_open_arm_whose_motors_read_below_the_resume_level_is
     assert not rig.vendor.closed
 
 
+def _power_off_a_raised_arm(rig: Rig) -> tuple[FakeYam, list[float]]:
+    """Raise the arm with its idle park off, turn its power_off on and run past the park. Return the chain that the
+    next open gets, and the times at which the driver opens it."""
+    rig.idle_park_on.push(False)
+    rig.raise_arm()
+    rig.power_off.push(True)
+    rig.tick(10)
+    reopened, opens = FakeYam(), []
+
+    def connect(channel, sim, compensation):
+        opens.append(rig.clock.now())
+        return reopened
+
+    rig.driver._connect = connect
+    return reopened, opens
+
+
+def test_power_off_parks_the_arm_releases_its_torque_and_powers_off_its_motors(rig, motors):
+    opened, _ = motors
+    _power_off_a_raised_arm(rig)
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    assert [interface.off for interface in opened] == [[1, 2, 3, 4, 5, 6, 7]]
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
+@pytest.mark.parametrize('call', ['ready', 'recover'])
+def test_a_powered_off_arm_refuses_a_move_and_keeps_a_call_with_the_chain_closed_and_no_state(world, rig, call):
+    _, opens = _power_off_a_raised_arm(rig)
+    states = len(rig.states.emitted)
+    move = _sync_caller(world, rig)(command.JointPosition(_REACH))
+    answer = (_readier(world, rig) if call == 'ready' else _recoverer(world, rig))(None)
+    _until_answered(rig, move)
+    rig.tick(120)
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        move.result()
+    assert not answer.done()
+    assert opens == []
+    assert len(rig.states.emitted) == states
+
+
+def test_a_powered_off_arm_refuses_a_set_bounds_call(world, rig):
+    _power_off_a_raised_arm(rig)
+    caller = pimm.calls.ControlSystemCaller[Any, str | None](rig.driver)
+    wire_call(world, caller, rig.driver.set_bounds)
+    answer = caller(None)
+    _until_answered(rig, answer)
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        answer.result()
+
+
+@pytest.mark.parametrize('kept', [None, 'ready', 'recover'])
+def test_a_powered_off_arm_opens_at_the_start_pose_once_its_power_off_turns_off(world, rig, kept):
+    reopened, opens = _power_off_a_raised_arm(rig)
+    answer = None if kept is None else (_readier(world, rig) if kept == 'ready' else _recoverer(world, rig))(None)
+    rig.tick(5)
+    rig.power_off.push(False)
+    rig.tick(10)
+
+    assert len(opens) == 1
+    np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    if answer is not None:
+        assert answer.result() is (None if kept == 'ready' else RecoveryOutcome.CLEARED)
+
+
+def test_a_power_off_that_stays_off_leaves_the_arm_powered_and_taking_commands(rig):
+    rig.idle_park_on.push(False)
+    rig.power_off.push(False)
+    rig.raise_arm()
+    rig.tick(30)
+    rig.commands.push(command.JointPosition(_REACH))
+    rig.tick(1)
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], _REACH, atol=0.005)
+    assert not rig.vendor.released_at
+    assert not rig.vendor.closed
+
+
+def test_a_power_off_park_that_stops_against_an_object_keeps_the_arm_powered_there_and_reads_error(rig, caplog):
+    caplog.set_level(logging.INFO, logger=yam.__name__)
+    rig.idle_park_on.push(False)
+    rig.raise_arm()
+    _block_joints_2_and_3_at(rig, 0.3)
+    rig.power_off.push(True)
+    rig.tick(30)
+
+    np.testing.assert_allclose(rig.vendor._pos[1:3], [0.3, 0.3], atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
+    assert caplog.text.count('Moving the arm to the parking pose') == 1
+    assert not rig.vendor.released_at
+    assert not rig.vendor.closed
+
+
+def test_a_call_kept_while_the_arm_is_powered_off_gets_the_refusal_when_the_world_stops(world, rig):
+    _, opens = _power_off_a_raised_arm(rig)
+    answer = _readier(world, rig)(None)
+    rig.tick(5)
+    rig.finish()
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        answer.result()
+    assert opens == []
+
+
+def test_an_arm_whose_motors_cooled_stays_closed_while_its_power_off_is_on(world, rig):
+    opens = _refuse_hot(rig)
+    rig.power_off.push(True)
+    answer = _readier(world, rig)(None)
+    rig.tick(120)
+
+    assert not answer.done()
+    assert opens == []
+    rig.power_off.push(False)
+    _until_answered(rig, answer)
+    assert answer.result() is None
+    assert len(opens) == 1
+
+
 @pytest.mark.parametrize('limits', [{'resume_c': 95.0}, {'rotor_stop_c': 50.0}, {'mos_stop_c': float('nan')}], ids=str)
 def test_heat_limits_out_of_order_are_refused(limits):
     with pytest.raises(ValueError, match='needs finite levels, with resume_c at or below each stop level'):
@@ -4049,6 +4303,68 @@ def test_heat_limits_out_of_order_are_refused(limits):
 def test_a_heat_recheck_wait_that_is_negative_or_not_finite_is_refused(recheck_s):
     with pytest.raises(ValueError, match='needs a finite recheck_s of zero or more'):
         yam_heat.HeatLimits(recheck_s=recheck_s)
+
+
+_LIMITS = yam_heat.HeatLimits(rotor_stop_c=90.0, mos_stop_c=110.0, resume_c=60.0)
+
+
+def _readings(rotor: dict[str, float], mos: dict[str, float]) -> list[yam_heat.MotorReading]:
+    """The readings of ``_LIMITS`` where each motor reads 20 C, except the readings that ``rotor`` and ``mos`` give."""
+    temperatures = MotorTemperatures(
+        mos=np.array([mos.get(motor, 20.0) for motor in yam_heat.MOTORS]),
+        rotor=np.array([rotor.get(motor, 20.0) for motor in yam_heat.MOTORS]),
+    )
+    return list(_LIMITS.readings(temperatures))
+
+
+def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
+    readings = _readings({'joint1': 40.0}, {'gripper': 36.0})
+
+    assert yam_heat.MOTORS == (*YAM_JOINT_NAMES, 'gripper')
+    assert [(one.motor, one.sensor) for one in readings] == [
+        (motor, sensor) for motor in yam_heat.MOTORS for sensor in (yam_heat.Sensor.ROTOR, yam_heat.Sensor.MOS)
+    ]
+    assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 90.0, yam_heat.Heat.COOL)
+    assert readings[-1] == yam_heat.MotorReading('gripper', yam_heat.Sensor.MOS, 36.0, 110.0, yam_heat.Heat.COOL)
+
+
+@pytest.mark.parametrize(
+    ('sensor', 'celsius', 'heat'),
+    [
+        (yam_heat.Sensor.ROTOR, 59.0, yam_heat.Heat.COOL),
+        (yam_heat.Sensor.ROTOR, 60.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 89.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 90.0, yam_heat.Heat.HOT),
+        (yam_heat.Sensor.MOS, 90.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.MOS, 110.0, yam_heat.Heat.HOT),
+    ],
+    ids=lambda value: value.name if isinstance(value, Enum) else f'{value:g}',
+)
+def test_a_reading_is_hot_at_the_stop_level_of_its_sensor_and_warm_at_the_resume_level(sensor, celsius, heat):
+    rotor, mos = ({'joint4': celsius}, {}) if sensor is yam_heat.Sensor.ROTOR else ({}, {'joint4': celsius})
+    readings = _readings(rotor, mos)
+
+    (reading,) = (one for one in readings if one.motor == 'joint4' and one.sensor is sensor)
+    assert (reading.celsius, reading.heat) == (celsius, heat)
+
+
+def test_a_warm_reading_outranks_a_cool_one_nearer_the_stop_level_of_its_sensor():
+    readings = _readings({'joint3': 59.0}, {'joint6': 61.0})
+
+    hottest = max(readings, key=lambda one: (one.heat, one.celsius - one.stop_c))
+
+    assert (hottest.motor, hottest.sensor, hottest.heat) == ('joint6', yam_heat.Sensor.MOS, yam_heat.Heat.WARM)
+
+
+def test_a_sensor_names_itself_in_the_heat_messages():
+    assert (yam_heat.Sensor.ROTOR.label, yam_heat.Sensor.MOS.label) == ('rotor', 'MOS')
+    with pytest.raises(ValueError):
+        _ = yam_heat.Sensor.INVALID.label
+
+
+def test_heat_limits_refuse_the_readings_of_another_count_of_motors():
+    with pytest.raises(ValueError):
+        list(_LIMITS.readings(MotorTemperatures(mos=np.zeros(6), rotor=np.zeros(6))))
 
 
 def test_a_ready_call_whose_chain_does_not_open_answers_its_error_and_the_next_one_opens_it(world, rig):
@@ -4619,10 +4935,12 @@ def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(ch
     for side in sides:
         joints = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.JOINTS_SUFFIX]
         grip = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.GRIP_SUFFIX]
+        from_servo = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.FROM_SERVO_SUFFIX]
         measured = episode[keys.arm_channel(keys.ROBOT_STATE, side) + keys.JOINTS_SUFFIX]
-        assert len(joints) == len(grip) == len(measured) > 1
+        assert len(joints) == len(grip) == len(from_servo) == len(measured) > 1
         np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
         assert grip[-1][0] == OPEN
+        assert not from_servo[-1][0]  # an idle episode streams no world pose
 
 
 def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
@@ -4932,8 +5250,8 @@ def _i2rt_chain_of_one_motor(answer):
 
 
 @pytest.mark.extra('yam')
-def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
-    """The e-stop report wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
+def test_the_silent_motor_watch_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
+    """The silent motor watch wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
     either fails here."""
     monkeypatch.setattr('time.sleep', lambda seconds: None)
     chain, _ = _i2rt_chain_of_one_motor(lambda: None)
@@ -4945,7 +5263,7 @@ def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch)
 
 
 @pytest.mark.extra('yam')
-def test_the_estop_report_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
+def test_the_silent_motor_watch_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
     import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     error_code = 0x8  # a DM error code other than 0x1, which reads as no error
@@ -5409,6 +5727,212 @@ def test_the_log_thread_writes_the_lines_after_a_line_that_fails(caplog):
     assert _chain_log_lines(caplog) == ['A line of the YAM CAN chain log failed']
 
 
+CanState, ChainStopKind = chain_log.CanState, chain_log.ChainStopKind
+# The rtnetlink dumps of the links and the root queues of a rig with two YAM arms, read beside
+# `ip -d -s -j link show` and `tc -s -j qdisc show`
+CAN_LINK_DUMPS = json.loads((Path(__file__).parent / 'can_link_dumps.json').read_text())
+
+
+def test_each_can_link_of_a_rig_parses_to_what_ip_reads():
+    links = [bytes.fromhex(payload) for payload in CAN_LINK_DUMPS['links']]
+    queues = [bytes.fromhex(payload) for payload in CAN_LINK_DUMPS['qdiscs']]
+    for shown in CAN_LINK_DUMPS['ip']:
+        reading = chain_log.parse_link(links, queues, shown['ifname'])
+        assert reading is not None
+        assert reading.state is CanState[shown['state'].replace('-', '_')]
+        assert 0 <= shown['tx_packets'] - reading.tx_packets < 1000  # ip read the counters some ms after the dump
+        assert reading.queued == shown['qlen']
+    assert chain_log.parse_link(links, queues, 'lo') is None
+
+
+def _netlink_attribute(kind: int, data: bytes) -> bytes:
+    return struct.pack('=HH', 4 + len(data), kind) + data + bytes(-len(data) % 4)
+
+
+@pytest.mark.parametrize(
+    ('number', 'state'), [(0, CanState.ERROR_ACTIVE), (2, CanState.ERROR_PASSIVE), (99, CanState.INVALID)]
+)
+def test_a_state_number_of_the_kernel_parses_to_its_can_state_and_an_unknown_one_to_invalid(number, state):
+    # if_link.h: IFLA_IFNAME 3, IFLA_LINKINFO 18 > IFLA_INFO_DATA 2 > IFLA_CAN_STATE 4, IFLA_STATS64 23; ARPHRD_CAN 280
+    link = (
+        struct.pack('=BxHiII', 0, 280, 7, 0, 0)
+        + _netlink_attribute(3, b'can_arm\0')
+        + _netlink_attribute(18, _netlink_attribute(2, _netlink_attribute(4, struct.pack('=I', number))))
+        + _netlink_attribute(23, struct.pack('=8Q', 0, 1000, 0, 0, 0, 0, 0, 0))
+    )
+    assert chain_log.parse_link([link], [], 'can_arm') == chain_log.LinkReading(state, 1000, 0, has_device=False)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='rtnetlink is a Linux interface')
+def test_a_read_of_a_link_that_is_not_can_gives_no_reading_and_logs_nothing(caplog):
+    assert chain_log.read_link('lo') is None
+    assert _chain_log_lines(caplog) == []
+
+
+def _link(state: CanState, tx_packets: int, queued: int = 0, has_device: bool = True) -> chain_log.LinkReading:
+    return chain_log.LinkReading(state, tx_packets, queued, has_device)
+
+
+# Recorded stops: the link at the stop, and the last line of a 1 Hz link sampler at or before 2 s and 3 s after it
+RECORDED_STOPS = [
+    pytest.param(
+        _link(CanState.ERROR_PASSIVE, 1000442),
+        _link(CanState.ERROR_ACTIVE, 1000543),
+        _link(CanState.ERROR_ACTIVE, 1000543),
+        ChainStopKind.NO_ACK,
+        id='2026-12-05T00:10:35-left',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 7527999),
+        _link(CanState.ERROR_PASSIVE, 7527999, 11),
+        _link(CanState.ERROR_PASSIVE, 7527999, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-08T14:37:15-right',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_PASSIVE, 126256958),
+        _link(CanState.ERROR_PASSIVE, 126256958, 11),
+        _link(CanState.ERROR_PASSIVE, 126256958, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-10T05:51:05-left',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 22413449),
+        _link(CanState.ERROR_ACTIVE, 22413508),
+        _link(CanState.ERROR_ACTIVE, 22413532),
+        ChainStopKind.NO_ACK,
+        id='2026-12-10T12:25:43-left',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 271613988),
+        _link(CanState.ERROR_ACTIVE, 271614082),
+        _link(CanState.ERROR_ACTIVE, 271614086),
+        ChainStopKind.NO_ACK,
+        id='2026-12-14T01:48:30-left',
+    ),
+    # The power of both arms went off: a board with no motor to answer it reads as a board that hangs
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 81556797),
+        _link(CanState.ERROR_PASSIVE, 81556797, 11),
+        _link(CanState.ERROR_PASSIVE, 81556797, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-06T12:10:53-right-power-off',
+    ),
+    pytest.param(
+        _link(CanState.ERROR_ACTIVE, 81398137),
+        _link(CanState.ERROR_PASSIVE, 81398137, 11),
+        _link(CanState.ERROR_PASSIVE, 81398137, 11),
+        ChainStopKind.SILENT_BOARD,
+        id='2026-12-06T12:10:54-left-power-off',
+    ),
+]
+
+
+@pytest.mark.parametrize(('at_stop', 'before', 'last', 'kind'), RECORDED_STOPS)
+def test_each_recorded_stop_gets_its_kind_from_its_link(at_stop, before, last, kind):
+    assert chain_log.classify(at_stop, before, last) is kind
+
+
+@pytest.mark.parametrize(
+    ('before', 'last'),
+    [
+        pytest.param(None, None, id='no reading'),
+        pytest.param(_link(CanState.ERROR_ACTIVE, 1000), _link(CanState.ERROR_ACTIVE, 1000), id='no frame sent'),
+        pytest.param(_link(CanState.ERROR_WARNING, 1040), _link(CanState.ERROR_WARNING, 1050), id='error-warning'),
+        pytest.param(_link(CanState.ERROR_PASSIVE, 1000, 11), _link(CanState.ERROR_PASSIVE, 1001, 11), id='tx moves'),
+        pytest.param(_link(CanState.ERROR_PASSIVE, 1000), _link(CanState.ERROR_PASSIVE, 1000), id='empty queue'),
+        pytest.param(
+            _link(CanState.ERROR_PASSIVE, 1000, 11, has_device=False),
+            _link(CanState.ERROR_PASSIVE, 1000, 11, has_device=False),
+            id='no device',
+        ),
+        pytest.param(_link(CanState.BUS_OFF, 1000, 11), _link(CanState.BUS_OFF, 1000, 11), id='bus-off'),
+        pytest.param(
+            _link(CanState.INVALID, 1040), _link(CanState.INVALID, 1050), id='a state the kernel does not define'
+        ),
+    ],
+)
+def test_a_link_that_reads_as_neither_kind_gives_the_stop_the_kind_unexplained(before, last):
+    assert chain_log.classify(_link(CanState.ERROR_ACTIVE, 1000), before, last) is ChainStopKind.UNEXPLAINED
+
+
+class FakeLinkReads:
+    """Stands for ``read_link``: each read gives the next of ``readings``, and keeps the time ``now`` that the test
+    sets."""
+
+    def __init__(self, *readings: chain_log.LinkReading | None):
+        self.readings = list(readings)
+        self.now = 0.0
+        self.read_at: list[float] = []
+
+    def read(self, channel: str) -> chain_log.LinkReading | None:
+        assert channel == 'can_arm'
+        self.read_at.append(self.now)
+        return self.readings.pop(0)
+
+
+SILENT_BOARD_READS = (
+    _link(CanState.ERROR_ACTIVE, 1000),
+    _link(CanState.ERROR_PASSIVE, 1003, 11),
+    _link(CanState.ERROR_PASSIVE, 1003, 11),
+)
+
+
+@pytest.mark.parametrize(
+    ('calls', 'reads'), [([1.0, 2.0, 2.5, 3.0], [0.0, 2.0, 3.0]), ([5.0, 5.5, 6.0], [0.0, 5.0, 6.0])], ids=str
+)
+def test_a_stop_diagnosis_reads_the_link_at_the_stop_and_1_s_before_and_at_3_s_after_it_or_later(
+    monkeypatch, caplog, calls, reads
+):
+    """A first poll later than 3 s after the stop, as after a long power-off, still reads 1 s apart. A poll after the
+    kind reads nothing and gives the same kind."""
+    caplog.set_level(logging.INFO)
+    link = FakeLinkReads(*SILENT_BOARD_READS)
+    monkeypatch.setattr(chain_log, 'read_link', link.read)
+    diagnosis = chain_log.StopDiagnosis.begin('can_arm', 0.0)
+    kinds = []
+    for now in [*calls, 9.0]:
+        link.now = now
+        kinds.append(diagnosis.poll(now))
+
+    assert kinds == [None] * (len(calls) - 1) + [ChainStopKind.SILENT_BOARD] * 2
+    assert link.read_at == reads
+    assert _chain_log_lines(caplog) == [
+        f'CAN chain can_arm stopped: SILENT_BOARD, {reads[-1]:.1f} s after the stop. The link at the stop: '
+        'ERROR_ACTIVE, tx_packets 1000, 0 queued; 1.0 s before: ERROR_PASSIVE, tx_packets 1003, 11 queued; now: '
+        'ERROR_PASSIVE, tx_packets 1003, 11 queued'
+    ]
+
+
+def test_a_stopped_chain_puts_the_kind_of_the_stop_on_the_state_and_the_grip_3_s_after_it(world, rig, monkeypatch):
+    """The console runs the driver in another process, so the kind crosses it in the cause of the fault."""
+    link = FakeLinkReads(*SILENT_BOARD_READS)
+    monkeypatch.setattr(chain_log, 'read_link', link.read)
+    rig.driver._channel = 'can_arm'
+    rig.raise_arm()
+    rig.vendor.stop_loop()
+    rig.tick(2.9)
+    _assert_chain_stop_on_the_state_and_the_grip(rig)
+    assert _last(rig.states).__cause__.kind is None
+    emitted = len(rig.states.emitted), len(rig.grips.emitted)
+
+    rig.tick(0.2)
+
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
+    for emitter in (rig.states, rig.grips):
+        error = pickle.loads(pickle.dumps(_last(emitter)))
+        assert isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP
+        assert 'Its CAN board sends nothing and holds frames' in str(error)
+        assert isinstance(error.__cause__, yam.ChainStopped)
+        assert error.__cause__.kind is ChainStopKind.SILENT_BOARD
+    move = _sync_caller(world, rig)(command.JointPosition(PARK))
+    rig.tick()
+    with pytest.raises(DeviceFault, match='Its CAN board sends nothing'):
+        move.result()
+    rig.tick(30)
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
+
+
 class FakeDmBus:
     """A CAN bus under i2rt's own CAN interface. Each DM motor answers a frame to it with ``status`` and fixed readings,
     a clear of its error sets its status to DISABLED, and an enable turns DISABLED to NORMAL. A motor in ``silent``
@@ -5508,7 +6032,7 @@ def test_the_open_log_reads_the_enable_answers_of_i2rt(monkeypatch, caplog):
 @pytest.mark.extra('yam')
 def test_the_snapshots_read_the_control_loop_of_i2rt(monkeypatch, reporter, caplog):
     """The snapshots wrap private members of i2rt's chain and its CAN interface, so an i2rt that changes either fails
-    here. The e-stop report still sees the motor that stops answering."""
+    here. The silent motor watch still sees the motor that stops answering."""
     import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     monkeypatch.setattr('time.sleep', lambda seconds: None)

@@ -46,12 +46,14 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ),
     ('convert_pose', 1): _args(required=('output_rotation',), optional=('keys', 'input_rotation', 'rotation_offset')),
     ('encode_images', 1): _args(optional=('paths', 'quality')),
+    ('encode_images', 2): _args(optional=('paths', 'quality', 'encoder')),
     ('encode_video', 1): _args(required=('paths', 'bitrate', 'fps')),
     ('end_command', 1): _args(optional=('field',)),
     ('end_on_field', 1): _args(),
     ('flip_grip', 1): _args(),
     ('flip_grip', 2): _args(optional=('arms', 'commands_path')),
     ('hold_latest_commands', 1): _args(required=('fps',)),
+    ('hold_latest_commands', 2): _args(required=('fps',), optional=('synchronous',)),
     ('inference_schedule', 1): _args(
         required=('fps', 'request_timing', 'merge', 'latency_estimate'), optional=('obs_time_key',)
     ),
@@ -74,6 +76,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('stop_on_fault', 2): _args(),
     ('trajectory_player', 1): _args(optional=('plan_key', 'record_stats', 'replan_on_error')),
     ('transform_images', 1): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths')),
+    ('transform_images', 2): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths')),
     ('unpack_action_chunk', 1): _args(required=('fields',), optional=('squeeze_dims',)),
 }
 

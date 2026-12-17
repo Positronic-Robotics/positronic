@@ -6,7 +6,7 @@ The chain reads the gripper as 0=closed/1=open, the inverse of positronic's grip
 Check on the rig after bring-up: the CAN interface (``ip link set can0 up type can bitrate 1000000``), motor
 zero calibration, kp/kd gains, the gravity and friction compensation each joint needs (``Compensation``), gripper
 polarity, joint ranges, the mount pose (``base_pose``), teleop latency, the arm going limp on close
-(``zero_torque_mode``), and an e-stop press that makes the motors stop answering (``ChainStopped``).
+(``zero_torque_mode``), and a cut of the motor power that makes the motors stop answering (``ChainStopped``).
 """
 
 import contextlib
@@ -41,8 +41,11 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
+from ..guard import BOUNDS_AT_REST_S, SetpointRest
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..obstacles import NO_OBSTACLES, Obstacles
+from ..servo import Servo
+from ..stream_cap import capped_turns, capped_turns_in_range, stop_speed
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -50,6 +53,7 @@ from .grasp import Grasp, GraspTuning, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
+from .servo_model import yam_servo_model
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 from .state import YamState
 from .stream import DEFAULT_STREAM, StreamTuning
@@ -76,9 +80,10 @@ _COULOMB_FRICTION_FADE = 'coulomb_friction_fade'  # the FrictionFade that _fade_
 _LIMIT_GRIPPER_EFFORT = 'limit_gripper_effort'  # the force limit of i2rt's gripper force limiter, in get_robot_info()
 _YAM_EXTRA_HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 _LOOP_STOPPED = 'the control loop of the chain stopped, so its motors take no commands'
-_MOTORS_SILENT = 'the motors stopped answering, as after an e-stop press, so the control loop of the chain stopped'
+_MOTORS_SILENT = 'the motors stopped answering, so the control loop of the chain stopped'
 _SILENT_MOTOR_ERROR = 'fail to communicate with the motor'  # i2rt/motor_drivers/can_interface.py:71
 _RELEASED_UNPARKED = f'Releasing the arm with no park and no hold: {_LOOP_STOPPED}'
+_POWERED_OFF = 'the YAM arm is parked with its motors off while its power_off input is on'
 
 
 class ChainFault(RuntimeError):
@@ -87,7 +92,12 @@ class ChainFault(RuntimeError):
 
 
 class ChainStopped(ChainFault):
-    """A reading from a chain whose control loop stopped because its motors stopped answering."""
+    """A reading from a chain whose control loop stopped because its motors stopped answering. ``kind`` tells why, once
+    the driver read the CAN link after the stop; None before."""
+
+    def __init__(self, message: str, kind: chain_log.ChainStopKind | None = None):
+        super().__init__(message)
+        self.kind = kind
 
 
 class MotorsHot(ChainFault):
@@ -95,10 +105,26 @@ class MotorsHot(ChainFault):
     at a ready or a recover call."""
 
 
+# What the fault of a ``ChainStopped`` asks for, by its kind
+_STOP_ADVICE = {
+    None: 'In a few seconds, the driver reads its CAN link and tells the cause',
+    chain_log.ChainStopKind.NO_ACK: 'Its CAN bus works again (NO_ACK), so the motors have power. Start the run again',
+    chain_log.ChainStopKind.SILENT_BOARD: (
+        'Its CAN board sends nothing and holds frames: the motors have no power, or the board hangs. Make sure that '
+        'the power of the arm is on. If it is, re-plug the USB cable of its CAN board. Then start the run again'
+    ),
+    chain_log.ChainStopKind.UNEXPLAINED: (
+        'Its CAN link tells no cause. Make sure that the power of the arm is on. Then start the run again'
+    ),
+}
+
+
 def _chain_fault(exc: Exception) -> DeviceFault:
     """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, OVERHEAT for a ``MotorsHot``, else ARM."""
     if isinstance(exc, ChainStopped):
-        message = f'The YAM arm stopped: {exc}. Release the e-stop, then start the run again'
+        # A YAM arm has no e-stop. E_STOP is the kind for an arm that fell: the episode ends at once, no command
+        # follows, and its record stays.
+        message = f'The YAM arm stopped: {exc}. {_STOP_ADVICE[exc.kind]}'
         return device_fault(exc, FaultKind.E_STOP, message)
     if isinstance(exc, MotorsHot):
         return device_fault(exc, FaultKind.OVERHEAT, f'The YAM arm parks and powers off to cool: {exc}')
@@ -327,11 +353,13 @@ def _watch_for_silent_motors(loop: _ControlLoop) -> threading.Event:
     """Set the returned event when a cycle of ``loop`` raises because a motor stopped answering.
 
     HACK: the control loop of i2rt drops the error that stopped it, and ``_set_commands`` is private to i2rt.
-    The e-stop of the rig cuts the power of the motors, so a press makes them stop answering. A CAN fault does
-    the same, so the driver reports it as a press too. TODO: read an e-stop input when the rig has one.
+    A CAN fault, a CAN board that hangs and a cut of the motor power each make the motors stop answering. The rig gives
+    the driver no other sign of them.
     """
     if not isinstance(loop, _ControlLoop):
-        raise TypeError(f'{type(loop).__name__} lacks a member of _ControlLoop, which the e-stop report needs')
+        raise TypeError(
+            f'{type(loop).__name__} lacks a member of _ControlLoop, which the report of silent motors needs'
+        )
     silent = threading.Event()
     set_commands = loop._set_commands
 
@@ -497,12 +525,15 @@ class _Arm(DriverRun[command.CommandType]):
         self._readings_withheld = False
         self._publish_failure_logged = False
         self._setpoint: Setpoint | None = None  # None until the chain receives its first command
+        self._rest = SetpointRest()
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
         self._obstacles = obstacles
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose) if obstacles.boxes else None
         self._follow: _Follow | None = None  # None while no stream of world poses runs
+        self.servo_on = False  # whether a stream of world poses that starts runs on the servo
+        self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
         self._warned_at = -np.inf  # when a target out of reach was last logged
         # Whether the stream keeps the acceleration cap, from a refused or cut target or a held step until it settles
         self._ramping = False
@@ -618,7 +649,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._publish_failure_logged = True
                 logger.exception('Publishing the arm state failed during shutdown; the park goes on without it')
 
-    def _send(self, joints: np.ndarray, open_width: float, goal: np.ndarray) -> None:
+    def _send(self, joints: np.ndarray, open_width: float, goal: np.ndarray, from_servo: bool = False) -> None:
         # The control thread of the chain can take a command at once, so the newest cap goes in force first. The park on
         # shutdown keeps the cap in force.
         if not self._shutting_down:
@@ -637,11 +668,21 @@ class _Arm(DriverRun[command.CommandType]):
         sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
-        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
+        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo)
+        self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
         self._follow = None
         # A move, a hold and a park end at rest
         self._ramping, self._ramped, self._stream_speeds = False, False, np.zeros(len(YAM_JOINT_NAMES))
+
+    def rest_s(self) -> float:
+        """How long the joints sent rest; 0 before the first send."""
+        return self._rest.seconds(self.clock.now())
+
+    def take_guard(self, guard: YamGuard | None) -> None:
+        """Guard each command with ``guard`` from now on, and emit the arm meta with its box."""
+        self._guard = guard
+        self.emit_meta()
 
     def _since_sent(self) -> float:
         """The time since the joints sent, within one tick and ``_MAX_CATCH_UP_S``: the time the next step covers."""
@@ -654,30 +695,21 @@ class _Arm(DriverRun[command.CommandType]):
         receipt: CommandReceipt | None = None,
         cap: _Cap | None = None,
         goal: np.ndarray | None = None,
+        from_servo: bool = False,
     ) -> None:
         """Command the joints and the grip; the vendor takes the grip as open width.
 
         ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
         the joints sent keeps the arm clear of the obstacles, at the joints sent and at the joints read, and within the
         acceleration ``cap`` of a capped step. ``goal`` is where the arm moves on to after ``joints``, or ``joints``
-        where it is None.
+        where it is None. ``from_servo`` says whether the servo sent ``joints``, as ``Setpoint.from_servo``.
         """
         sent = None if self._setpoint is None else self._setpoint.q
         if self._obstacle_check is not None and sent is not None:
             joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent, cap)
-        self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal)
+        self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal, from_servo)
         if receipt is not None:
             receipt.applied()
-
-    def _stop_speed(self, distance: np.ndarray | float, dt: float) -> np.ndarray:
-        """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of
-        ``distance`` at the acceleration cap. Zero for a distance that is not positive.
-
-        The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to
-        stop in, and the speed of the next step is then ``accel * dt`` lower at most, for any ``dt``."""
-        accel = self._stream.max_joint_accel_rad_s2
-        brake = accel * dt
-        return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
 
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None = None) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
@@ -706,9 +738,10 @@ class _Arm(DriverRun[command.CommandType]):
             # Each joint changes its speed within the cap, can stop at its limits within it, and turns no farther than
             # the farthest joint of ``step``, as ``step`` does
             farthest, elapsed = float(np.max(np.abs(step))), cap.elapsed
-            coast, change = cap.speed * elapsed, self._stream.max_joint_accel_rad_s2 * elapsed**2
-            least = np.maximum(coast - change, -self._stop_speed(sent - lower, elapsed) * elapsed)
-            most = np.minimum(coast + change, self._stop_speed(upper - sent, elapsed) * elapsed)
+            accel = self._stream.max_joint_accel_rad_s2
+            least, most = capped_turns(cap.speed, elapsed, accel)
+            least = np.maximum(least, -stop_speed(sent - lower, elapsed, accel) * elapsed)
+            most = np.minimum(most, stop_speed(upper - sent, elapsed, accel) * elapsed)
             least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
             low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
         return low, high
@@ -723,14 +756,14 @@ class _Arm(DriverRun[command.CommandType]):
         farthest = float(np.max(np.abs(step)))
         wanted = np.zeros_like(step)
         if farthest > 0:
-            wanted = step * (min(top, float(self._stop_speed(farthest, dt))) / farthest)
+            wanted = step * (min(top, float(stop_speed(farthest, dt, accel))) / farthest)
         # One scale for the change of every joint keeps the direction of the change
         change = wanted - speeds
         largest = float(np.max(np.abs(change)))
         if largest > accel * dt:
             change *= accel * dt / largest
         lower, upper = self._joint_range
-        return np.clip(speeds + change, -self._stop_speed(sent - lower, dt), self._stop_speed(upper - sent, dt))
+        return np.clip(speeds + change, -stop_speed(sent - lower, dt, accel), stop_speed(upper - sent, dt, accel))
 
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
@@ -758,7 +791,7 @@ class _Arm(DriverRun[command.CommandType]):
                 speeds = np.zeros_like(speeds)
             fastest = float(np.max(np.abs(speeds)))
             if not self._ramped and dt > 0 and fastest > 0:
-                stop = float(self._stop_speed(np.max(np.abs(target - sent)), dt))
+                stop = float(stop_speed(np.max(np.abs(target - sent)), dt, self._stream.max_joint_accel_rad_s2))
                 speeds = speeds * min(1.0, stop / fastest)
             top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
             joints = sent if dt <= 0 else sent + self._capped_speeds(sent, speeds, target, dt, top) * dt
@@ -782,18 +815,66 @@ class _Arm(DriverRun[command.CommandType]):
         held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
         self._ramping, self._ramped = held or (ramping and not settled), ramping
 
+    @property
+    def _servo_streaming(self) -> bool:
+        """Whether the servo sent the last joints."""
+        return self._setpoint is not None and self._setpoint.from_servo
+
+    @functools.cached_property
+    def _servo(self) -> Servo:
+        accel, jerk = self._stream.max_joint_accel_rad_s2, self._stream.max_joint_jerk_rad_s3
+        speed, catch_up = self._MAX_STREAMED_JOINT_SPEED_RAD_S, self._MAX_CATCH_UP_S
+        model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
+        return Servo(model, self._stream.servo)
+
+    def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
+        """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
+        obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
+        servo, now = self._servo, self.clock.now()
+        sent = cast(Setpoint, self._setpoint).q
+        if not self._servo_streaming:
+            servo.start(sent, self._sent_at, self._stream_speeds)
+        if receipt is not None:
+            servo.aim(self._base_pose.inv * goal, now)
+            self._servo_cut_counted = False
+
+        def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
+            asked = np.clip(joints, *self._joint_range)
+            guarded = self._guarded(start, asked, count=not self._servo_cut_counted)
+            self._servo_cut_counted |= not np.array_equal(guarded, asked)
+            return guarded
+
+        out = servo.step(now, guard)
+        # A step that covers less than the time since the joints sent follows a stall, and starts from rest
+        stalled = now - self._sent_at > out.elapsed
+        cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
+        # The plan keeps the acceleration cap at each instant. A mean speed over a short tick after a long one can still
+        # change by more than the cap allows in the short tick
+        accel = self._stream.max_joint_accel_rad_s2
+        turns = capped_turns_in_range(sent, self._joint_range, cap.speed, cap.elapsed, accel)
+        joints = np.clip(out.q - sent, *turns) + sent
+        self.command_target(joints, grip, receipt, cap, goal=out.goal, from_servo=True)
+        taken = cast(Setpoint, self._setpoint).q
+        servo.record_sent(taken, out, now)
+        self._stream_speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else cap.speed
+        self._ramping, self._ramped, self._sent_at = True, True, now
+
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
     ) -> None:
-        """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent.
-        ``receipt`` is of the command that asked for ``goal``, or None in a tick with no new command. A turn to another
-        posture, and a followed pose whose target the search of the postures found out of reach, move only while
-        commands come: they hold after ``StreamTuning.turn_after_s`` with no command."""
+        """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent, or
+        moved toward by the servo where ``servo_on`` was on as the stream of world poses started. ``receipt`` is of the
+        command that asked for ``goal``, or None in a tick with no new command. A turn to another posture, and a
+        followed pose whose target the search of the postures found out of reach, move only while commands come: they
+        hold after ``StreamTuning.turn_after_s`` with no command."""
         sent = None if self._setpoint is None else self._setpoint.q
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
         if not isinstance(goal, geom.Transform3D):
             self.command_step_toward(goal, grip, receipt)
+            return
+        if self._servo_streaming or (self._follow is None and self.servo_on):
+            self._servo_step(goal, grip, receipt)
             return
         follow = self._follow or _Follow()
         target = self._base_pose.inv * goal
@@ -1557,6 +1638,13 @@ class _Serving:
     parking: Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]] | None = None
 
 
+class _Lost(NamedTuple):
+    """How a run of the chain ended with a fault."""
+
+    error: DeviceFault
+    diagnosis: chain_log.StopDiagnosis | None  # for a chain whose motors stopped answering
+
+
 class Robot(pimm.ControlSystem):
     """Drives one YAM chain: FK/IK in the driver, joint-space position-PD on the arm.
 
@@ -1610,9 +1698,9 @@ class Robot(pimm.ControlSystem):
             or there is no cap. i2rt's sim chain runs no cap.
         :param stream: How a streamed target moves this arm.
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
-        :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
-            links clear of each other. The arm meta carries the box. None runs no guard. A box needs
-            ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances.
+        :param box: The sides of the work space in the world frame at the start; a ``set_bounds`` call gives another.
+            The guard keeps each command inside them, and the links clear of each other. The arm meta carries the box.
+            None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1650,6 +1738,7 @@ class Robot(pimm.ControlSystem):
         self._guard_box = (box or yam_box([])) if guarded else None
         if self._guard_box is not None:
             YamGuard(self._guard_box, self._base_pose)  # refuses a bad box here, not in the background process
+        self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -1662,6 +1751,11 @@ class Robot(pimm.ControlSystem):
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        # Gives the guard a box in the world frame at rest, and answers the hash that the arm meta carries.
+        # Not subscripted: a background process cannot pickle the forward reference to `sk` in a subscript.
+        self.set_bounds: pimm.calls.ControlSystemHandler[sk.Box | None, str | None] = pimm.calls.ControlSystemHandler(
+            self
+        )
         # The claim of this arm to the other arm of ``shared_space``, and the claim of that arm
         self.claim = pimm.ControlSystemEmitter[Claim](self)
         self.other_claim = pimm.ControlSystemReceiver[Claim](self)
@@ -1672,6 +1766,14 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # On until a message says otherwise; the park on shutdown does not read it.
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
+        # While True, the driver parks the arm, then closes the chain and powers off its motors, as for an overheat but
+        # with no error on the state. It sends no state, refuses each move and keeps each ready or recover call. Once
+        # False, it opens the chain, moves the arm to the start pose and answers those calls. An arm that does not reach
+        # the parking pose stays powered where it stopped and reads ERROR.
+        self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
+        # Off until a message says otherwise; a stream of world poses runs on the servo where it was on as the stream
+        # started (``yam/README.md``).
+        self.servo_on = pimm.DefaultingReceiver[bool](self, default=False)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
         self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](self, default=self._gripper_force_cap_n)
@@ -1718,22 +1820,32 @@ class Robot(pimm.ControlSystem):
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
         # Built before the chain opens, so nothing can raise between enabling the motors and the protected region.
         kinematics, state = YamKinematics(), YamState()
-        guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose)
+        self._guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose)
         meta = bundled_yam_model()
         asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
-            error = yield from self._drive_chain(kinematics, state, guard, meta, asked, should_stop, clock)
-            if error is None:
-                return
-            hot = error.kind is FaultKind.OVERHEAT
-            cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
-            asked = yield from self._hold(error, should_stop, clock, cool_until=cool_until)
+            if self.power_off.value:
+                asked = yield from self._hold(None, asked, should_stop, clock)
+                continue
+            lost = yield from self._drive_chain(kinematics, state, self._guard, meta, asked, should_stop, clock)
+            asked = []
+            if lost is not None:
+                hot = lost.error.kind is FaultKind.OVERHEAT
+                cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
+                asked = yield from self._hold(
+                    lost.error, asked, should_stop, clock, cool_until=cool_until, diagnosis=lost.diagnosis
+                )
 
     def _arm_to_arm(self, guard: YamGuard | None, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain; each run counts from a later time."""
         if self._shared_space is None or guard is None:
             return None
         return ArmToArmGuard(guard, self._shared_space, clock.now_ns(), self.claim, self.other_claim, clock)
+
+    def _refuse_bounds_calls(self) -> None:
+        """Answer each waiting set_bounds call with an error: it came while a blocking move ran."""
+        for call in self.set_bounds.incoming():
+            call.set_exception(RuntimeError('the arm takes a box only at rest, and a blocking move ran'))
 
     def _drive_chain(
         self,
@@ -1744,22 +1856,24 @@ class Robot(pimm.ControlSystem):
         asked: list[pimm.calls.Call[None, None]],
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
-    ) -> Generator[pimm.Command, None, DeviceFault | None]:
+    ) -> Generator[pimm.Command, None, _Lost | None]:
         """Open the chain, set its friction, refuse it while a motor is hot, move the arm to the start pose, answer
-        ``asked``, and serve the arm until ``should_stop``. Park and release it after.
+        ``asked``, and serve the arm until ``should_stop``, or until it parks for ``power_off``. Park and release it
+        after.
 
         A ``ChainFault`` goes on the state and the grip once, before a park that publishes no readings. It answers
-        ``asked`` if the start move has not ended, and comes back as the return value once the arm is parked, or
-        released where the control loop of the chain stopped. Any other fault is raised again.
+        ``asked`` if the start move has not ended, and comes back in the return value once the arm is parked, or
+        released where the control loop of the chain stopped. For a ``ChainStopped``, the return value also carries
+        the diagnosis of the stop, begun with a read of its CAN link. Any other fault is raised again.
         """
         try:
             with _chain_call():
                 vendor = self._connect(self._channel, self._sim, self._compensation)
         except ChainFault as exc:
-            lost = self._report_lost(exc)
+            error = self._report_lost(exc)
             for call in asked:
-                call.set_exception(lost)
-            return lost
+                call.set_exception(error)
+            return _Lost(error, None)
         fault, lost = None, None
         with _opened(vendor):
             arm = _Arm(
@@ -1798,13 +1912,16 @@ class Robot(pimm.ControlSystem):
                 self._answer_start_calls(asked, missed)
                 asked = []
                 serving = _Serving(joints, grip, missed, idle_since=clock.now())
+                self._refuse_bounds_calls()
                 yield from self._serve(arm, serving, should_stop, clock)
             except ChainFault as exc:
                 if not isinstance(exc, MotorsHot):  # its reason names the hot motor and its reading
                     logger.exception('The chain failed during the run; parking the arm before it lets go')
-                lost = self._report_lost(exc)
+                error = self._report_lost(exc)
+                stopped = isinstance(exc, ChainStopped)
+                lost = _Lost(error, chain_log.StopDiagnosis.begin(self._channel, clock.now()) if stopped else None)
                 for call in asked:
-                    call.set_exception(lost)
+                    call.set_exception(error)
             except Exception as exc:
                 fault = exc
                 logger.exception('The arm driver failed during the run; parking the arm before it lets go')
@@ -1856,50 +1973,97 @@ class Robot(pimm.ControlSystem):
         return [self._Recovery(call) for call in self.recover.incoming()]
 
     def _hold(
-        self, error: DeviceFault, should_stop: pimm.SignalReceiver, clock: pimm.Clock, *, cool_until: float | None
+        self,
+        error: DeviceFault | None,
+        asked: list[pimm.calls.Call[None, None]],
+        should_stop: pimm.SignalReceiver,
+        clock: pimm.Clock,
+        *,
+        cool_until: float | None = None,
+        diagnosis: chain_log.StopDiagnosis | None = None,
     ) -> Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]]:
-        """Answer every move with ``error``, which is on the state and the grip already, until a ready or a recover
-        call. Keep such a call until ``cool_until``, with the chain closed, so that hot motors stay off while they cool.
+        """Keep the chain closed. Answer every move with ``error``, which is on the state and the grip already, or with
+        ``_POWERED_OFF`` where there is no error. Keep ``asked`` and each ready or recover call. Once the ``diagnosis``
+        of a stop of the motors gives its kind, put an error with that kind in place of ``error``.
 
-        Return those calls. Where the world stops first, answer them with ``error`` and return none.
+        Return those calls once ``power_off`` is off and ``cool_until`` has passed, so that hot motors stay off while
+        they cool. After an error, wait for a call too. Where the world stops first, answer them with the refusal and
+        return none.
         """
+        refusal = error if error is not None else RuntimeError(_POWERED_OFF)
         limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
         refused = (
             Moves[command.CommandType](self.sync_move, self.commands),
             Moves[float](self.sync_grip, self.target_grip),
         )
-        asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
+            if diagnosis is not None and (kind := diagnosis.poll(clock.now())) is not None:
+                diagnosis = None
+                refusal = error = _chain_fault(ChainStopped(_MOTORS_SILENT, kind))
+                self._emit_error(error)
             for moves in refused:
                 while isinstance(move := moves.next_request(), pimm.calls.Call):
-                    move.set_exception(error)
+                    move.set_exception(refusal)
+            for call in self.set_bounds.incoming():
+                call.set_exception(refusal)
             if taken := [*self.ready.incoming(), *self._recoveries()]:
-                asked += taken
+                asked = [*asked, *taken]
                 if cool_until is not None and clock.now() < cool_until:
                     logger.warning(
                         f'A ready call waits {cool_until - clock.now():.0f} s with the motors off, then the driver '
                         'reads their temperatures'
                     )
-            if asked and (cool_until is None or clock.now() >= cool_until):
+            cooled = cool_until is None or clock.now() >= cool_until
+            if not self.power_off.value and cooled and (error is None or asked):
                 return asked
             yield limiter.wait()
         for call in asked:
-            call.set_exception(error)
+            call.set_exception(refusal)
         return []
+
+    def _take_box(self, box: 'sk.Box | None') -> None:
+        """Guard the run with ``box``. None runs no guard, or a guard with no side where the arm shares its space."""
+        if box is None and self._shared_space is None:
+            self._guard = None
+            return
+        box = yam_box([]) if box is None else box
+        if self._guard is None:
+            self._guard = YamGuard(box, self._base_pose)
+        else:
+            self._guard.set_box(box)
+
+    def _set_bounds(self, arm: _Arm, serving: _Serving, call: pimm.calls.Call['sk.Box | None', str | None]) -> None:
+        """Give the guard the box of ``call``, emit it on ``arm_meta``, and answer its hash, or None for no side. A call
+        before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
+        error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
+        with pimm.calls.raise_to(call):
+            if serving.parking is not None or arm.rest_s() < BOUNDS_AT_REST_S:
+                raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
+            self._take_box(call.request)
+            arm.take_guard(self._guard)
+            meta = None if self._guard is None else self._guard.bounds_meta
+            call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
 
     def _serve(
         self, arm: _Arm, serving: _Serving, should_stop: pimm.SignalReceiver, clock: pimm.Clock
     ) -> Generator[pimm.Command, None, None]:
-        """Hold the targets of ``serving``, then answer calls and commands and park when idle until ``should_stop``."""
+        """Hold the targets of ``serving``, then answer calls and commands and park when idle until ``should_stop``, or
+        until the arm parks for ``power_off``."""
         try:
             with Moves[float](self.sync_grip, self.target_grip) as fingers, self._answer_failed_grip_move(fingers):
                 while not should_stop.value:
+                    if self.power_off.value and serving.failed_move is None:
+                        yield from self._park_for_power_off(arm, serving)
+                        if serving.failed_move is None:
+                            return
                     if ready := list(self.ready.incoming()):
                         yield from self._serve_start_calls(
                             arm, serving, ready, clock, move=serving.failed_move is not None
                         )
                     if recoveries := self._recoveries():
                         yield from self._serve_start_calls(arm, serving, recoveries, clock, move=arm.moves.errored)
+                    for call in self.set_bounds.incoming():
+                        self._set_bounds(arm, serving, call)
                     asked, receipt, q = self._take_request(arm, fingers, serving, clock)
                     taken = yield from self._dispatch(arm, serving, asked, receipt, q, clock)
                     if (step := self._advance_parking(serving)) is None:
@@ -1912,6 +2076,16 @@ class Robot(pimm.ControlSystem):
         finally:
             if serving.parking is not None:
                 serving.parking.close()
+
+    @staticmethod
+    def _park_for_power_off(arm: _Arm, serving: _Serving) -> Generator[pimm.Command, None, None]:
+        """Stop an idle park and park the arm. A park that does not arrive sets ``failed_move``, and the arm holds where
+        it stopped and reads ERROR."""
+        if serving.parking is not None:
+            serving.parking.close()
+            serving.parking = None
+        serving.goal, serving.grip_target, serving.failed_move = yield from arm.park(arm.read_grip(arm.observations()))
+        serving.idle_since = None
 
     @staticmethod
     @contextlib.contextmanager
@@ -1940,6 +2114,7 @@ class Robot(pimm.ControlSystem):
                     serving.parking.close()
                     serving.parking = None
                 serving.goal, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
+                self._refuse_bounds_calls()
                 serving.idle_since = clock.now()
                 missed = serving.failed_move
         self._answer_start_calls(asked, missed)
@@ -1947,13 +2122,14 @@ class Robot(pimm.ControlSystem):
     def _take_request(
         self, arm: _Arm, fingers: Moves[float], serving: _Serving, clock: pimm.Clock
     ) -> tuple[pimm.calls.Call | command.CommandType | None, CommandReceipt | None, np.ndarray]:
-        """Read the grip, the next request and ``idle_park_on``, and return the request with its receipt and the
-        joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
+        """Read the grip, the next request, ``idle_park_on`` and ``servo_on``, and return the request with its receipt
+        and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
         asked = arm.moves.next_request()
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             idle_park_off = not self.idle_park_on.value
+            arm.servo_on = self.servo_on.value
             if serving.parking is not None and (grip is not None or asked is not None or idle_park_off):
                 serving.parking.close()
                 serving.parking = None
@@ -1983,6 +2159,7 @@ class Robot(pimm.ControlSystem):
         taken = None
         if isinstance(asked, pimm.calls.Call):
             serving.goal, serving.grip_target = yield from arm.sync_move(asked, q, receipt)
+            self._refuse_bounds_calls()
             serving.idle_since = clock.now()
         elif asked is not None:
             with log_failure(asked):
