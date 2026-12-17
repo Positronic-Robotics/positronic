@@ -79,14 +79,6 @@ def _rubiks_cube_right_of_bowl(logical: str = 'all') -> _Subtask:
     )
 
 
-# The conditions that each reset scene satisfies: the gripper touches no object, and orange_02 starts on the plate.
-_AT_RESET = {
-    'BananasOutOfBinTask': (_bananas_out_of_bin, {('object_dropped', 'banana_02'), ('object_dropped', 'banana_04')}),
-    'FruitsOrangesOnPlateTask': (_fruits_oranges_on_plate, {('object_on_top', 'orange_02')}),
-    'RubiksCubeRightOfBowlTask': (_rubiks_cube_right_of_bowl, {('object_dropped', 'rubiks_cube')}),
-}
-
-
 class _Chains:
     """RoboLab's chain machine for one clone of a ``logical='all'`` subtask (``ConditionalsStateMachine``, v0.3.3).
 
@@ -132,6 +124,14 @@ def _scores(subtask: _Subtask, steps: list[set[tuple[str, str]]]) -> list[float]
         chains.step(world)
         scores.append(chains.score)
     return scores
+
+
+# The conditions that each reset scene satisfies: the gripper touches no object, and orange_02 starts on the plate.
+_AT_RESET = {
+    'BananasOutOfBinTask': (_bananas_out_of_bin, {('object_dropped', 'banana_02'), ('object_dropped', 'banana_04')}),
+    'FruitsOrangesOnPlateTask': (_fruits_oranges_on_plate, {('object_on_top', 'orange_02')}),
+    'RubiksCubeRightOfBowlTask': (_rubiks_cube_right_of_bowl, {('object_dropped', 'rubiks_cube')}),
+}
 
 
 @pytest.mark.parametrize(
