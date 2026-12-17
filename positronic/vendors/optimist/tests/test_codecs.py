@@ -4,7 +4,8 @@ import pytest
 
 from positronic import geom, keys
 from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK, EEFrame
 from positronic.policy import keys as policy_keys
 from positronic.utils import package_assets_path
 from positronic.vendors import optimist
@@ -155,10 +156,10 @@ def test_a_chunk_of_the_observed_poses_decodes_to_the_observed_poses_and_grips()
 
 
 def test_the_codec_states_the_frame_of_each_pose_at_the_gripper_site():
-    frames = _codec().meta['ee_frames']
+    frames = _codec().meta[roboarm_keys.EE_FRAMES]
 
     assert set(frames) == set(codecs.POSE_KEYS)
-    assert {frame['site'] for frame in frames.values()} == {'gripper'}
+    assert {EEFrame.model_validate(frame).site for frame in frames.values()} == {GRIPPER_SITE}
 
 
 def test_the_sample_carries_the_timing_of_the_client_stack_and_the_settings_of_the_session():

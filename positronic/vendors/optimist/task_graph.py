@@ -143,10 +143,6 @@ class Answer(StrEnum):
     UNCERTAIN = 'uncertain'
 
 
-class _Reply(BaseModel):
-    answer: str
-
-
 class CheckerError(RuntimeError):
     """The checker server failed, or gave a reply that is not a chat completion."""
 
@@ -227,6 +223,10 @@ class Checker:
 
     def close(self) -> None:
         self._client.close()
+
+
+class _Reply(BaseModel):
+    answer: str
 
 
 def _answer(question: str, text: str | None) -> Answer:

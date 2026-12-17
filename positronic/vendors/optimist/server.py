@@ -72,7 +72,7 @@ END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
 # The client sends a sample at this rate, and the server keeps the history of the samples. Each lag of the state
 # history is a whole number of sample periods, so it reads a sample, not one of two at the same distance.
 SAMPLE_FPS = 20.0
-# The largest frame (width, height) that the client sends. The codec resizes each frame to 640x360.
+# The largest frame (width, height) that the client sends.
 UPLOAD_SIZE = (640, 480)
 
 
