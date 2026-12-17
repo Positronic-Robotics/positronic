@@ -326,6 +326,12 @@ def _camera_problems(spec: DataSpec) -> Iterator[str]:
     for name, camera in spec.cameras.items():
         if not camera.wire.startswith(protocol.IMAGE_PREFIX):
             yield f'{place("cameras", name, "wire")}: {camera.wire!r} does not start with {protocol.IMAGE_PREFIX!r}'
+        for suffix in protocol.CAMERA_EXTRA_SUFFIXES:
+            if camera.wire.endswith(suffix):
+                yield (
+                    f'{place("cameras", name, "wire")}: {camera.wire!r} ends with {suffix!r}, the suffix of a key that '
+                    'a camera sends beside its image'
+                )
         if wires[camera.wire] > 1:
             yield f'{place("cameras", name, "wire")}: another camera has the same wire {camera.wire!r}'
     for name, members in spec.camera_sets.items():

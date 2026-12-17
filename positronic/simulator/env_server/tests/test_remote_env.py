@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import pos3
@@ -25,7 +26,9 @@ from positronic.cfg.eval.sim import positronic as native_cfg
 from positronic.cfg.eval.sim import robolab as robolab_cfg
 from positronic.cli.eval.run import main
 from positronic.dataset import Episode
-from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.dataset.image16 import Image16Signal
+from positronic.dataset.local_dataset import DiskEpisode, LocalDataset, LocalDatasetWriter
+from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE
@@ -55,6 +58,7 @@ from positronic.simulator.mujoco.sim import SCENE_XML, SIM_STATE, SIM_STATE_INTE
 from positronic.simulator.mujoco_env import env as spec_env
 from positronic.simulator.mujoco_env import mujoco_spec, scene
 from positronic.simulator.mujoco_env.adapter import MujocoAdapter
+from positronic.simulator.mujoco_env.tests import fakes
 from positronic.simulator.mujoco_env.tests.fakes import FAKE, ONE_ARM, fake_env
 from positronic.simulator.robolab.adapter import RobolabDroidAdapter
 from positronic.simulator.robot_spec import engine_value, load
@@ -534,6 +538,10 @@ class TestSingleArm:
         assert protocol.ROBOT_STATE == keys.ROBOT_STATE
         assert protocol.JOINTS_SUFFIX == keys.JOINTS_SUFFIX
         assert protocol.MOUNTS == eval_keys.MOUNTS
+        assert protocol.DEPTH_SUFFIX == keys.DEPTH_SUFFIX
+        assert protocol.INTRINSICS_SUFFIX == keys.INTRINSICS_SUFFIX
+        assert protocol.POSE_SUFFIX == keys.POSE_SUFFIX
+        assert protocol.CAMERA_EXTRA_SUFFIXES == keys.CAMERA_EXTRA_SUFFIXES
 
     def test_it_returns_the_two_channels(self):
         action = protocol.single_arm(protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.5))
@@ -549,6 +557,18 @@ class TestSingleArm:
         )
         with pytest.raises(ValueError, match='cannot act on channels'):
             protocol.single_arm(two_armed)
+
+
+class _CameraExtrasAdapter(_CommandOnlyAdapter):
+    """A ``_CommandOnlyAdapter`` that states ``camera_extras``."""
+
+    def __init__(self, camera_extras):
+        super().__init__()
+        self._camera_extras = tuple(camera_extras)
+
+    @property
+    def camera_extras(self):
+        return self._camera_extras
 
 
 class TestRemoteEmbodimentChannels:
@@ -604,6 +624,29 @@ class TestRemoteEmbodimentChannels:
             'grip.left',
             keys.EXTERIOR_IMAGE,
         }
+
+    def test_the_embodiment_observes_the_depth_of_a_camera_as_an_image_and_its_pose_as_it_is(self):
+        depth, pose = keys.EXTERIOR_IMAGE + keys.DEPTH_SUFFIX, keys.WRIST_IMAGE + keys.POSE_SUFFIX
+        proxy = RemoteEnvControlSystem(_CameraExtrasAdapter((depth, pose)), nullcontext(('localhost', 0)))
+
+        observations = remote_embodiment(proxy, {keys.EXTERIOR_IMAGE: 'cam'}, descriptor='remote.test').observations
+
+        assert observations[depth].serializer is Serializers.camera_images
+        assert observations[pose].serializer is None
+        assert observations[depth].source is proxy.observations[depth]
+
+    def test_an_adapter_with_no_extras_gives_the_embodiment_no_extra_observation(self):
+        observations = self._embodiment((None,)).observations
+
+        assert [key for key in observations if key.startswith(keys.IMAGE_PREFIX)] == [keys.EXTERIOR_IMAGE]
+
+    @pytest.mark.parametrize('suffix', [keys.INTRINSICS_SUFFIX, '.normals'])
+    def test_an_adapter_extra_that_a_camera_does_not_send_each_step_is_refused(self, suffix):
+        adapter = _CameraExtrasAdapter((keys.EXTERIOR_IMAGE + suffix,))
+        proxy = RemoteEnvControlSystem(adapter, nullcontext(('localhost', 0)))
+
+        with pytest.raises(ValueError, match=f"'image.exterior{suffix}' is not a key that a camera sends beside its"):
+            remote_embodiment(proxy, {keys.EXTERIOR_IMAGE: 'cam'}, descriptor='remote.test')
 
     def test_an_adapter_with_a_grip_arm_that_is_not_an_arm_is_refused(self):
         with pytest.raises(
@@ -807,12 +850,14 @@ class _ObservesThreeSteps(Policy):
         return PolicyEnd.COMPLETE
 
 
-@pytest.mark.timeout(60.0)
-def test_a_run_on_an_arm_with_no_grip_command_completes_with_no_grip_in_the_observations_or_the_record(tmp_path):
-    spec, policy = load(ONE_ARM), _ObservesThreeSteps()
-    with serve_env(fake_env(ONE_ARM)) as address, pimm.World(virtual_time=True) as world:
-        proxy = RemoteEnvControlSystem(MujocoAdapter(spec), nullcontext(address))
-        embodiment = remote_embodiment(proxy, {}, descriptor=engine_value(spec.descriptor, mujoco_spec.ENGINE))
+def _record_on_the_spec_env(name: Path, policy: Policy, tmp_path, camera_extras: tuple[str, ...] = ()):
+    """The answer of one episode of ``policy`` on the MuJoCo env server of the spec ``name``, with the camera extras
+    ``camera_extras``, recorded in ``tmp_path``."""
+    spec = load(name)
+    with serve_env(fake_env(name)) as address, pimm.World(virtual_time=True) as world:
+        proxy = RemoteEnvControlSystem(MujocoAdapter(spec, camera_extras), nullcontext(address))
+        cameras = {camera.wire: camera.wire for camera in spec.cameras.values()}
+        embodiment = remote_embodiment(proxy, cameras, descriptor=engine_value(spec.descriptor, mujoco_spec.ENGINE))
         harness = Harness(embodiment)
         wire_embodiment(world, harness, embodiment)
         perform = world.pair(harness.perform_task)
@@ -828,6 +873,13 @@ def test_a_run_on_an_arm_with_no_grip_command_completes_with_no_grip_in_the_obse
         finally:
             world.request_stop()
             list(loop)
+    return answer
+
+
+@pytest.mark.timeout(60.0)
+def test_a_run_on_an_arm_with_no_grip_command_completes_with_no_grip_in_the_observations_or_the_record(tmp_path):
+    policy = _ObservesThreeSteps()
+    answer = _record_on_the_spec_env(ONE_ARM, policy, tmp_path)
 
     def grip_keys(names):
         return [name for name in names if name.split('.')[0] == keys.GRIP]
@@ -840,6 +892,42 @@ def test_a_run_on_an_arm_with_no_grip_command_completes_with_no_grip_in_the_obse
     episode = LocalDataset(tmp_path)[0]
     assert keys.JOINTS in episode.keys()
     assert grip_keys(episode.keys()) == []
+
+
+@pytest.mark.timeout(60.0)
+def test_the_record_keeps_the_depth_and_a_moving_pose_as_signals_and_the_intrinsics_and_a_fixed_pose_as_static_items(
+    fake_renderer, tmp_path
+):
+    spec, policy = load(FAKE), _ObservesThreeSteps()
+    exterior, wrist = spec.cameras['top_cam'], spec.cameras['left_wrist_cam']
+    depth, pose = exterior.wire + keys.DEPTH_SUFFIX, wrist.wire + keys.POSE_SUFFIX
+    expected_mm = np.full(tuple(reversed(exterior.size)), round(fakes.FakeRenderer.DEPTH_M * 1000), np.uint16)
+
+    assert _record_on_the_spec_env(FAKE, policy, tmp_path, (depth, pose)).result()[eval_keys.TERMINATED] is True
+
+    for obs in policy.observations:
+        np.testing.assert_array_equal(obs[depth], expected_mm)
+        assert obs[pose].shape == (7,)
+    episode = LocalDataset(tmp_path)[0]
+    assert isinstance(episode, DiskEpisode)
+    assert isinstance(episode[depth], Image16Signal)
+    assert len(episode[depth]) >= len(policy.observations)
+    for image in episode[depth].values():
+        np.testing.assert_array_equal(image, expected_mm)
+    recorded = list(episode[pose].values())
+    assert len(recorded) >= len(policy.observations)
+    assert all(isinstance(value, np.ndarray) and value.shape == (7,) for value in recorded)
+    np.testing.assert_array_equal(recorded[0], policy.observations[0][pose])
+    for camera in (exterior, wrist):
+        assert episode.static[camera.wire + keys.INTRINSICS_SUFFIX] == camera.intrinsics.model_dump()
+    # top_cam is fixed, 1 m above root, with the axes of the world on the wire.
+    fixed_pose = exterior.wire + keys.POSE_SUFFIX
+    recorded_fixed = geom.Transform3D.from_vector(
+        np.array(episode.static[fixed_pose]), geom.Rotation.Representation.QUAT
+    )
+    assert recorded_fixed == geom.Transform3D(np.array([0.3, 0.0, 1.2]), geom.Rotation.identity)
+    assert fixed_pose not in episode.signals
+    assert wrist.wire + keys.INTRINSICS_SUFFIX not in episode.signals
 
 
 @pytest.mark.timeout(60.0)

@@ -9,7 +9,7 @@ is the base of the adapter of each env server that a robot spec drives.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, final
 
 import numpy as np
@@ -26,7 +26,7 @@ class EnvAdapter(ABC):
     """The mappings between the canonical embodiment contract and an env's raw wire payloads.
 
     ``arms`` and ``grip_arms`` state the arms of the robot and the arms with a grip; the embodiment names its channels
-    from them.
+    from them. ``camera_extras`` states the depth and pose keys that ``observations`` gives beside the camera images.
     """
 
     @abstractmethod
@@ -49,6 +49,11 @@ class EnvAdapter(ABC):
     @abstractmethod
     def grip_arms(self) -> Sequence[str | None]:
         """The arms in ``arms`` that have a grip channel."""
+
+    @property
+    def camera_extras(self) -> Sequence[str]:
+        """The depth and pose keys that ``observations`` gives beside the camera images. None here."""
+        return ()
 
     def check_reset(self, params: dict[str, Any], frame: dict[str, Any]) -> None:
         """Raise when the env's reset answer ``frame`` does not serve the trial ``params``. Any answer serves here."""
@@ -266,18 +271,38 @@ class WireCommandAdapter(EnvAdapter):
 class SpecAdapter(WireCommandAdapter):
     """The mappings between the canonical embodiment and an env server that runs the robot of ``spec`` on ``engine``.
 
-    ``camera_set`` names the entry of ``camera_sets`` that the server renders; None names every camera. Each subclass
-    gives the task records, the reset token, the privileged signals beside ``gt_state`` and the terminal of its server.
+    ``camera_set`` names the entry of ``camera_sets`` that the server renders; None names every camera.
+    ``camera_extras`` names the depth and pose keys that the run asks the cameras for each step. A camera whose
+    ``parent`` for ``engine`` is in ``fixed_links`` is fixed, and sends no pose each step. Each subclass gives the task
+    records, the reset token, the privileged signals beside ``gt_state`` and the terminal of its server.
     """
 
-    def __init__(self, spec: DataSpec, engine: Engine, camera_set: str | None):
+    def __init__(
+        self,
+        spec: DataSpec,
+        engine: Engine,
+        camera_set: str | None,
+        camera_extras: Iterable[str],
+        fixed_links: Collection[str],
+    ):
         super().__init__(control_frames(spec, engine), grip_arms(spec))
-        self._images = [camera.wire for camera in wire_values.cameras(spec, camera_set).values()]
+        self._camera_extras = tuple(camera_extras)
+        wire_values.check_extras(spec, engine, camera_set, fixed_links, self._camera_extras)
+        images = [camera.wire for camera in wire_values.cameras(spec, camera_set).values()]
+        depths = [key for key in self._camera_extras if key.endswith(protocol.DEPTH_SUFFIX)]
+        self._frames = [*images, *depths]
+        self._poses = [key for key in self._camera_extras if key.endswith(protocol.POSE_SUFFIX)]
+
+    @property
+    def camera_extras(self) -> Sequence[str]:
+        return self._camera_extras
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         obs = arm_observations(raw_obs, self._arms, self._grip_arms, self._measure)
-        for wire in self._images:
+        for wire in self._frames:
             obs[wire] = pimm.shared_memory.NumpySMAdapter.lazy_init(np.ascontiguousarray(raw_obs[wire]), None)
+        for wire in self._poses:
+            obs[wire] = np.asarray(raw_obs[wire], dtype=np.float64)
         return obs
 
     def privileged(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
