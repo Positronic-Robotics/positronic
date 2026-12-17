@@ -122,11 +122,13 @@ const CONTROLLER_CHANNEL = 'controllers';
 
 // The controller messages on a data channel of the video connection. The channel is unordered and does not send a lost
 // message again: the next message replaces it. While the channel is not open, or holds a message that did not go out,
-// the page sends no message. `onmessage` gets each message of the service on the channel
+// the page sends no message. `onmessage` gets each message of the service on the channel, and `onopen` runs for each new
+// channel
 export class ControllerChannel {
   constructor() {
     this.channel = null;
     this.onmessage = null;
+    this.onopen = null;
   }
 
   // Send on a new channel of `connection`, in place of the channel before it
@@ -134,6 +136,7 @@ export class ControllerChannel {
     const channel = connection.createDataChannel(CONTROLLER_CHANNEL, { ordered: false, maxRetransmits: 0 });
     channel.onmessage = (event) => this.onmessage?.(JSON.parse(event.data));
     this.channel = channel;
+    this.onopen?.();
   }
 
   send(message) {

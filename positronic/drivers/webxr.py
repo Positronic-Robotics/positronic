@@ -382,6 +382,11 @@ class _ControllerStream:
     """The controller messages of the page of one connection on ``/ws``, from the socket or from ``CONTROLLER_CHANNEL``
     of its video peer. ``webxr`` emits the poses and the buttons of each message, and gives the buzz counts."""
 
+    def _buzz_counts(self) -> dict[str, int]:
+        """The last count of the buzzes of each hand, or no hand before the first count."""
+        message = self._webxr.buzz.read()
+        return {} if message is None else dict(message.data)
+
     def __init__(self, webxr: 'WebXR') -> None:
         self._webxr = webxr
         self._presses = _ConnectionPresses(webxr.stale_limit)
@@ -390,11 +395,6 @@ class _ControllerStream:
         # The channel can reorder the messages, so a message from it that is not newer than this does nothing
         self._newest_channel_ms = -math.inf
         self._rate = pimm.utils.RateCounter('Controller messages')
-
-    def _buzz_counts(self) -> dict[str, int]:
-        """The last count of the buzzes of each hand, or no hand before the first count."""
-        message = self._webxr.buzz.read()
-        return {} if message is None else dict(message.data)
 
     def buzzed_hands(self) -> list[str]:
         """The hands whose buzz count grew since the last call."""

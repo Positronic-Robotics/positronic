@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 import types
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -3155,9 +3155,9 @@ def test_the_headset_page_buzzes_only_the_controllers_that_a_buzz_names_with_the
     assert _buzzes({webxr.SIGNAL_FIELD: {}}) == []
 
 
-def _buzzes_of_counts(messages: list[dict]) -> list[list]:
+def _buzzes_of_counts(messages: Sequence[dict | str]) -> list[list]:
     """The buzzes that ``BuzzCounts`` of the headset page asks for, for each of ``messages`` of the server in turn, with
-    a left and a right controller that each have a haptic actuator."""
+    a left and a right controller that each have a haptic actuator. A message ``'new channel'`` resets it."""
     script = """
     const { BuzzCounts } = await import(process.argv[1]);
     let input = '';
@@ -3170,7 +3170,8 @@ def _buzzes_of_counts(messages: list[dict]) -> list[list]:
     const asked = [];
     for (const message of JSON.parse(input)) {
       asked.push([]);
-      buzzes.take(session, message);
+      if (message === 'new channel') buzzes.reset();
+      else buzzes.take(session, message);
     }
     console.log(JSON.stringify(asked));
     """
@@ -3187,6 +3188,16 @@ def test_the_headset_page_buzzes_a_hand_whose_channel_count_is_above_each_count_
     messages = [counts(1, 1), counts(1, 1), counts(3, 1), counts(2, 1), counts(3, 1), counts(3, 2)]
     messages.append({webxr.BUZZ_FIELD: [webxr.LEFT]})
     assert _buzzes_of_counts(messages) == [[], [], [webxr.LEFT], [], [], [webxr.RIGHT], [webxr.LEFT]]
+
+
+@needs_node
+def test_the_headset_page_takes_the_first_counts_of_a_new_channel_as_its_start():
+    def counts(left: int, right: int) -> dict:
+        return {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: left, webxr.RIGHT: right}}
+
+    # The service started again with the new channel, and counts from zero
+    messages = [counts(5, 5), counts(6, 5), 'new channel', counts(1, 0), counts(2, 0)]
+    assert _buzzes_of_counts(messages) == [[], [webxr.LEFT], [], [], [webxr.LEFT]]
 
 
 def _messages_of_core(messages: list[dict]) -> list:

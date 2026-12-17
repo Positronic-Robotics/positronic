@@ -327,6 +327,7 @@
         sendPanelMode(PANEL_MODE.ON_BLACK);
 
         const buzzes = new BuzzCounts();
+        controllerChannel.onopen = () => buzzes.reset();
         // Start the XR application and WebSocket connection using shared core
         startXRApp({
           onInit,

@@ -32,6 +32,11 @@ export class BuzzCounts {
     this.counts = null;
   }
 
+  // Start again from the next counts: the service of a new channel can have started again and count from zero
+  reset() {
+    this.counts = null;
+  }
+
   take(session, message) {
     const counts = message[BUZZ_COUNTS];
     if (counts === undefined) {
