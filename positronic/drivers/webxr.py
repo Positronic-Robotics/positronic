@@ -49,6 +49,9 @@ NOT_PAIRED_CODE = 1008
 # milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
 _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
+# The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
+# do not track a hand that the message before tracked. A page that counts no losses sends no field.
+LOSSES_FIELD = 'losses'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
 # The field of a message on ``/ws`` to the page that names the hands whose controllers buzz, as a list.
@@ -67,11 +70,11 @@ _HOST = '0.0.0.0'
 
 @dataclass(frozen=True)
 class ControllerButtons:
-    """The value of each button of a controller, and the number of presses of each button that the page counted since
-    it loaded."""
+    """The value and the press count of each button of a controller, and its count of losses of tracking."""
 
     values: tuple[float, ...]
     presses: tuple[int, ...]
+    losses: int = 0
 
     def __post_init__(self) -> None:
         if len(self.presses) != len(self.values):
@@ -81,6 +84,8 @@ class ControllerButtons:
             )
         if not all(isinstance(count, int) and count >= 0 for count in self.presses):
             raise ValueError(f'a press count is an integer of at least 0, got {list(self.presses)}')
+        if not isinstance(self.losses, int) or self.losses < 0:
+            raise ValueError(f'a loss count is an integer of at least 0, got {self.losses!r}')
 
 
 def parse_controller_message(
@@ -91,6 +96,7 @@ def parse_controller_message(
     controller has at least ``_CONTROLLER_BUTTONS`` button values."""
     controller_positions: dict[str, geom.Transform3D | None] = {LEFT: None, RIGHT: None}
     buttons_dict: dict[str, ControllerButtons | None] = {LEFT: None, RIGHT: None}
+    losses = data.get(LOSSES_FIELD, {})
     for side in [RIGHT, LEFT]:
         controller = data[_CONTROLLERS][side]
         # A hand that the headset tracks with no controller in it has fewer values than a controller, or none. The pose
@@ -100,7 +106,7 @@ def parse_controller_message(
             rotation = np.array(controller[_ORIENTATION], dtype=np.float64)
             controller_positions[side] = geom.Transform3D(translation, geom.Rotation.from_quat(rotation))
             values = tuple(float(value) for value in controller[_BUTTONS])
-            buttons_dict[side] = ControllerButtons(values, tuple(controller[_PRESSES]))
+            buttons_dict[side] = ControllerButtons(values, tuple(controller[_PRESSES]), losses.get(side, 0))
 
     return controller_positions, buttons_dict
 
@@ -126,7 +132,8 @@ def controller_message(
         for side, pose in positions.items()
     }
     sent = time.monotonic() * 1000 if sent_ms is None else sent_ms
-    return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, _TIMESTAMP: sent}
+    losses = {side: state.losses for side, state in buttons.items()}
+    return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, LOSSES_FIELD: losses, _TIMESTAMP: sent}
 
 
 def _is_private_group(gid: int) -> bool:
@@ -397,6 +404,8 @@ class _ControllerStream:
         # messages, so a message of the socket that is not newer than each message of the channel does nothing.
         self._newest_ms = -math.inf
         self._newest_channel_ms = -math.inf
+        # The last loss count of each controller on this connection
+        self._losses: dict[str, int] = {}
         self._rate = pimm.utils.RateCounter('Controller messages')
 
     def buzzed_hands(self) -> list[str]:
@@ -415,6 +424,9 @@ class _ControllerStream:
         self._newest_ms = max(self._newest_ms, sent_ms)
         controller_positions, buttons = parse_controller_message(data)
         buttons = self._presses.counted(buttons, sent_ms, received_ms)
+        buttons = {
+            side: None if state is None else self._with_total_losses(side, state) for side, state in buttons.items()
+        }
         for transform in controller_positions.values():
             if transform is not None:
                 transform.translation *= self._webxr.sensitivity
@@ -422,6 +434,15 @@ class _ControllerStream:
         self._webxr.controller_positions.emit(controller_positions)
         self._webxr.buttons.emit(buttons)
         self._rate.tick()
+
+    def _with_total_losses(self, side: str, buttons: ControllerButtons) -> ControllerButtons:
+        """``buttons`` with the losses of ``side`` that the pages counted on all connections. The first message of a
+        controller on this connection sets its base, so a loss from before the connection does nothing. A stale message
+        keeps its losses."""
+        last = self._losses.get(side, buttons.losses)
+        self._losses[side] = buttons.losses
+        self._webxr.tracking_losses[side] += max(buttons.losses - last, 0)
+        return replace(buttons, losses=self._webxr.tracking_losses[side])
 
     def take_from_channel(self, message: str | bytes) -> str | None:
         """Take a message of ``CONTROLLER_CHANNEL``, and give the reply with the buzz counts, or None before the first
@@ -545,7 +566,10 @@ class WebXR(pimm.ControlSystem):
         # The count of the buzzes of each hand since the start, as a dict. ``/ws`` sends the hands whose count grew.
         self.buzz = pimm.ControlSystemReceiver(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
+        # The buttons of each controller. Their loss count is the count of ``tracking_losses``.
         self.buttons = pimm.ControlSystemEmitter(self)
+        # The losses of tracking of each controller that the pages counted on all connections. It never goes down.
+        self.tracking_losses = {LEFT: 0, RIGHT: 0}
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
         self.video_fps = video_fps
