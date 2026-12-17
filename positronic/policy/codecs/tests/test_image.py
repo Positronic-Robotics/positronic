@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image as PilImage
 from positronic_model_server import serialization
-from positronic_model_server.spec import ARGS, LATEST, NAME, VERSION, component
+from positronic_model_server.spec import ARGS, LATEST, NAME, VERSION, component, sequence
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
 from positronic import keys
@@ -18,8 +18,10 @@ from positronic.cfg.codecs import image_observation
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.transforms.image import transform_frame
+from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy import spec, training
+from positronic.policy.base import Policy, Processor, Step
 from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
@@ -32,7 +34,9 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs import image as image_codecs
 from positronic.policy.codecs.image import image_observation as image_inference
+from positronic.policy.executor import Executor
 from positronic.policy.keys import RTC
+from positronic.policy.sequential import Sequential
 
 
 @pytest.mark.parametrize(
@@ -319,6 +323,79 @@ def _image(h, w):
     return np.zeros((h, w, 3), dtype=np.uint8)
 
 
+_CAMERAS = ('image.wrist', 'image.exterior', 'image.exterior_2')
+_SHRINK = component('restrict_image_size', version=1, width=320, height=180)
+_PLAYER = component('trajectory_player', version=1, replan_on_error=True)
+_EVERY_SAMPLE = component(
+    'inference_schedule',
+    version=1,
+    fps=15.0,
+    request_timing={'reference': 'every', 'seconds': 1 / 15},
+    merge={'start': 'after_previous', 'horizon_sec': 1.0},
+    latency_estimate=0.0,
+)
+_BEFORE_END = component(
+    'inference_schedule',
+    version=1,
+    fps=15.0,
+    request_timing={'reference': 'before_end'},
+    merge={'start': 'observation'},
+    latency_estimate=0.0,
+)
+_STACKS = {
+    'shrink_above_a_sampler': sequence(
+        component('stop_on_fault', version=2),
+        _SHRINK,
+        _PLAYER,
+        component('periodic', version=1, fps=15.0),
+        _EVERY_SAMPLE,
+    ),
+    'shrink_above_a_schedule': sequence(_SHRINK, _PLAYER, _BEFORE_END),
+    'shrink_in_the_call': sequence(_PLAYER, _BEFORE_END, _SHRINK),
+}
+
+
+def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
+    """The input of each of ``steps`` steps at 50 Hz, each with new frames, and the input of each call.
+
+    Each call answers a chunk of half a second.
+    """
+    rng = np.random.default_rng(3)
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    calls = []
+
+    def infer(obs):
+        calls.append(dict(obs))
+        return [{'value': 1}] * 8
+
+    inputs = []
+    stack = spec.from_spec(declared)
+    assert isinstance(stack, Processor)
+    run = runtime.start(stack, infer)
+    try:
+        for step in range(steps):
+            now[0] = step * 20_000_000
+            frames = {camera: rng.integers(0, 256, (360, 640, 3), dtype=np.uint8) for camera in _CAMERAS}
+            inputs.append({**frames, 'step': step})
+            run.send(inputs[-1])
+            runtime.wait(timeout_sec=2)
+    finally:
+        runtime.close()
+        run.close()
+    return inputs, calls
+
+
+class _ReadNamed(Policy):
+    """Command the fields that each input holds, and the values of the fields that it names under ``read``."""
+
+    def run(self, runtime):
+        obs = yield
+        while True:
+            held = [name for name in ('left', 'right', 'state') if name in obs]
+            obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, runtime.time_ns + 1)
+
+
 class TestTransformImages:
     def test_bounds_every_image(self):
         result = TransformImages(64, 48, mode=ResizeMode.BOUND).encode({
@@ -494,6 +571,55 @@ class TestTransformImages:
         codec = TransformImages(64, 48, resample=Resample.AREA, mode=ResizeMode.BOUND)
         expected = codec.encode({'cam': np.ascontiguousarray(image)})['cam']
         np.testing.assert_array_equal(codec.encode({'cam': image})['cam'], expected)
+
+    @pytest.mark.parametrize('declared', _STACKS.values(), ids=_STACKS.keys())
+    def test_each_call_gets_the_frames_that_encode_gives_for_its_input(self, declared):
+        inputs, calls = _drive(declared, steps=30)
+        codec = TransformImages(320, 180, mode=ResizeMode.BOUND)
+        assert calls
+        for call in calls:
+            expected = codec.encode({camera: inputs[call['step']][camera] for camera in _CAMERAS})
+            for camera in _CAMERAS:
+                np.testing.assert_array_equal(call[camera], expected[camera], strict=True)
+
+    @pytest.mark.parametrize('stack', ['shrink_above_a_sampler', 'shrink_above_a_schedule'])
+    def test_a_shrink_above_the_schedule_transforms_the_frames_once_for_each_call(self, stack, monkeypatch):
+        transformed = []
+        transform_frames = TransformImages.transform_frames
+        monkeypatch.setattr(
+            TransformImages,
+            'transform_frames',
+            lambda self, frames: transformed.append(len(frames)) or transform_frames(self, frames),
+        )
+        inputs, calls = _drive(_STACKS[stack], steps=30)
+        assert 0 < len(calls) < len(inputs)
+        assert transformed == [len(_CAMERAS)] * len(calls)
+
+    def test_around_a_run_frames_transform_at_the_first_read_and_fail_at_their_step(self, monkeypatch):
+        transformed = []
+        transform_frames = TransformImages.transform_frames
+        monkeypatch.setattr(
+            TransformImages,
+            'transform_frames',
+            lambda self, frames: transformed.append(len(frames)) or transform_frames(self, frames),
+        )
+        codec = TransformImages(4, 4, mode=ResizeMode.BOUND)
+        frames = {'left': self._textured(8, 8), 'right': self._textured(16, 8)}
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        run = runtime.start(Sequential(codec, _ReadNamed()))
+        try:
+            held = Step({'held': ['left', 'right', 'state'], 'state': 1}, 1)
+            assert run.send({**frames, 'state': 1, 'read': ['state']}) == held
+            assert transformed == []
+            step = run.send({**frames, 'read': ['left', 'right', 'left']})
+            assert step is not None and transformed == [2]
+            for name, frame in frames.items():
+                np.testing.assert_array_equal(step.commands[name], codec.encode({name: frame})[name], strict=True)
+            with pytest.raises(ValueError, match='Expected HWC'):
+                run.send({'left': np.zeros((0, 8, 3), np.uint8), 'read': []})
+        finally:
+            runtime.close()
+            run.close()
 
 
 class TestEncodeImages:

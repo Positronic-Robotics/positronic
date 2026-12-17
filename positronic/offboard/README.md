@@ -210,8 +210,10 @@ This metadata tells the client:
   `InferenceSchedule` submits that callable and places the returned trajectories in time.
   `TrajectoryPlayer` emits their commands as they become due; the harness delivers them immediately.
   A codec outside the scheduler runs on every policy call and decodes each emitted command set,
-  preserving the step's wake-up time. A codec inside the scheduler runs with submitted inference
-  and decodes whole chunks. Codec specs also support `"par"` composition.
+  preserving the step's wake-up time. `transform_images` outside the scheduler checks the images on every policy
+  call. It transforms them only when a component reads them, for example a call that sends them. A codec inside
+  the scheduler runs with submitted inference and decodes whole chunks. Codec specs also support `"par"`
+  composition.
   Processor and codec names and versions resolve only through `COMPONENTS` in
   `positronic.policy.spec`, or through a Processor or Codec class that an installed package declares
   under its `WIRE_NAME` in the `positronic.policy.components` entry-point group. The client imports such a
