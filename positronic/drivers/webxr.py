@@ -27,10 +27,11 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import ValidationError
 
 import pimm
 from positronic import geom, utils
-from positronic.drivers.webrtc import VideoPeer
+from positronic.drivers.webrtc import ICE_SERVERS, IceServer, VideoPeer
 
 logger = logging.getLogger(__name__)
 
@@ -392,10 +393,10 @@ class WebXR(pimm.ControlSystem):
     - `/ws`              -> JSON controller stream from client to server. The query has the pairing key, and the
                             server closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``. A message
                             with a ``webrtc`` field carries a WebRTC setup message of the video
-                            (``positronic.drivers.webrtc``), in both directions. After a message of the page, a
-                            message with a ``buzz`` field names the controllers whose ``buzz`` count grew since the
-                            last message of the socket. It names a controller once, also when its count grew by more
-                            than one
+                            (``positronic.drivers.webrtc``), in both directions. The first one to a paired client
+                            gives the ICE servers of the video. After a message of the page, a message with a
+                            ``buzz`` field names the controllers whose ``buzz`` count grew since the last message of
+                            the socket. It names a controller once, also when its count grew by more than one
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 
@@ -417,6 +418,11 @@ class WebXR(pimm.ControlSystem):
       missing. So each server on this host and port has the same key until the temporary directory is cleared, such as
       at a reboot. The banner prints the key in the fragment of the page URL. Over HTTP (`use_https=False`), the key
       goes in clear text in each request, so it keeps out only a client that cannot see the traffic.
+    - ice_servers_file: a JSON file with the STUN and TURN servers of the video, as ``iceServers`` of an
+      ``RTCConfiguration`` in the browser, or None for no servers. The server reads it when it starts, and sends the
+      servers to each paired page. It refuses a file that all users can read, or that a user other than this user and
+      root can change. The server uses only the first STUN URL and the first TURN URL, and a ``turns:`` URL only over
+      TCP.
     """
 
     def __init__(
@@ -431,6 +437,7 @@ class WebXR(pimm.ControlSystem):
         stale_limit: float = 0.5,
         video_fps: int = 30,
         pairing_key: str | None = None,
+        ice_servers_file: str | None = None,
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
@@ -466,6 +473,9 @@ class WebXR(pimm.ControlSystem):
         if pairing_key == '':
             raise ValueError('pairing_key must not be empty. Give a key, or None for the key file')
         self.pairing_key = pairing_key
+        if ice_servers_file == '':
+            raise ValueError('ice_servers_file must not be empty. Give a path, or None for no ICE servers')
+        self.ice_servers_file = None if ice_servers_file is None else Path(ice_servers_file).expanduser()
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
         """The frame the video track sends next. ``None`` while no new frame arrived or the camera is lost."""
@@ -528,9 +538,11 @@ class WebXR(pimm.ControlSystem):
                 f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n', media_type='text/javascript'
             )
 
-    def _add_controller_route(self, app: FastAPI, should_stop: pimm.SignalReceiver, key: str) -> None:
-        """``/ws``: the controller stream from the page, and the setup messages of its video. The video peer of a socket
-        closes with the socket."""
+    def _add_controller_route(
+        self, app: FastAPI, should_stop: pimm.SignalReceiver, key: str, ice_servers: list[IceServer]
+    ) -> None:
+        """``/ws``: the controller stream from the page, and the setup messages of its video with ``ice_servers``. The
+        video peer of a socket closes with the socket."""
 
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):
@@ -543,7 +555,6 @@ class WebXR(pimm.ControlSystem):
                 return
             logger.info('WebSocket connection accepted')
             presses = _ConnectionPresses(self.stale_limit)
-            peer: VideoPeer | None = None
 
             def buzz_counts() -> dict[str, int]:
                 """The last count of the buzzes of each hand, or no hand before the first count."""
@@ -555,6 +566,8 @@ class WebXR(pimm.ControlSystem):
 
             async def send_signal(message: dict[str, Any]) -> None:
                 await websocket.send_json({SIGNAL_FIELD: message})
+
+            peer = VideoPeer(self._next_frame, send_signal, ice_servers)
 
             try:
                 fps = pimm.utils.RateCounter('Websocket')
@@ -568,7 +581,6 @@ class WebXR(pimm.ControlSystem):
                         if hands:
                             await websocket.send_json({BUZZ_FIELD: hands})
                         if SIGNAL_FIELD in data:
-                            peer = peer or VideoPeer(self._next_frame, send_signal)
                             peer.signal(data[SIGNAL_FIELD])
                             continue
                         received_ms = time.monotonic() * 1000
@@ -593,8 +605,7 @@ class WebXR(pimm.ControlSystem):
             except Exception as e:
                 logger.error(f'WebSocket error: {e}')
             finally:
-                if peer is not None:
-                    await peer.close()
+                await peer.close()
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
         files = None
@@ -616,6 +627,16 @@ class WebXR(pimm.ControlSystem):
             ssl_certfile=None if files is None else files.certfile,
         )
         return uvicorn.Server(config)
+
+    def _read_ice_servers(self) -> list[IceServer]:
+        if self.ice_servers_file is None:
+            return []
+        instead = 'Give an ICE servers file that only this user and root can change'
+        path = _trusted_real_path(self.ice_servers_file, instead, secret=True)
+        try:
+            return ICE_SERVERS.validate_json(path.read_bytes())
+        except ValidationError as error:
+            raise ValueError(f'{self.ice_servers_file} is not a JSON list of ICE servers: {error}') from None
 
     @staticmethod
     def _read_pairing_key(path: Path) -> str:
@@ -645,9 +666,10 @@ class WebXR(pimm.ControlSystem):
         self.port = listener.getsockname()[1]
         try:
             key = self._get_or_create_pairing_key(self.port) if self.pairing_key is None else self.pairing_key
+            ice_servers = self._read_ice_servers()
             app = FastAPI()
             self._add_page_routes(app, key)
-            self._add_controller_route(app, should_stop, key)
+            self._add_controller_route(app, should_stop, key, ice_servers)
             server = self._server(app)
         except BaseException:
             listener.close()

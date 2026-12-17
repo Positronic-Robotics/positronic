@@ -28,12 +28,12 @@ _STUBS = {
         from types import SimpleNamespace
 
         sys.excepthook = lambda *exc: os._exit(0)
-        args = SimpleNamespace(max_envs=1)
+        args = SimpleNamespace(max_envs=1, robot=None)
         simulation_app = SimpleNamespace(close=lambda: None)
         RobolabEnv = object
         """,
     'droid_env.py': _FAILING_ENV.format(name='DroidEnv'),
-    'yam_env.py': _FAILING_ENV.format(name='YamEnv'),
+    'yam_env.py': _FAILING_ENV.format(name='YamEnv') + _FAILING_ENV.format(name='YamAbcEnv'),
     'torch.py': 'def __getattr__(name):\n    return lambda *args, **kwargs: None\n',
     'pxr.py': 'Usd = UsdPhysics = None\n',
     'isaaclab/__init__.py': '',

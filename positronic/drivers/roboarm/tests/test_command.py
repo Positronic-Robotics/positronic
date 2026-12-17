@@ -1,0 +1,38 @@
+import numpy as np
+import pytest
+
+from positronic import geom
+from positronic.drivers.roboarm import command
+
+# An arm base in the world frame: off the origin, and a quarter turn about z
+BASE = geom.Transform3D(np.array([0.3, 0.305, 0.3]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.pi / 2])))
+# A pose of the end effector in the frame of that base
+AT = geom.Transform3D(np.array([0.4, -0.1, 0.2]), geom.Rotation.from_rotvec(np.array([0.3, -0.2, 0.1])))
+
+
+def _assert_same_pose(actual: geom.Transform3D, expected: geom.Transform3D) -> None:
+    np.testing.assert_allclose(actual.translation, expected.translation, atol=1e-9)
+    np.testing.assert_allclose(actual.rotation.as_rotation_matrix, expected.rotation.as_rotation_matrix, atol=1e-9)
+
+
+def test_a_world_pose_in_the_base_frame_is_where_the_base_sees_it():
+    pose = BASE * AT
+    moved = command.in_base_frame(command.CartesianPosition(pose), BASE)
+
+    assert isinstance(moved, command.CartesianPosition)
+    _assert_same_pose(moved.pose, AT)
+
+
+@pytest.mark.parametrize('frame', [geom.Transform3D.identity, geom.Transform3D(np.array([0.0, 0.0, 0.1]))])
+def test_a_world_delta_in_the_base_frame_moves_the_arm_to_the_same_world_pose(frame):
+    delta = geom.Transform3D(np.array([0.01, 0.02, -0.03]), geom.Rotation.from_rotvec(np.array([0.0, 0.1, 0.2])))
+    world = command.CartesianDelta(delta, frame=frame)
+    moved = command.in_base_frame(world, BASE)
+
+    assert isinstance(moved, command.CartesianDelta)
+    _assert_same_pose(BASE * moved.apply(AT), world.apply(BASE * AT))
+
+
+def test_a_joint_command_is_the_same_in_every_frame():
+    joints = command.JointPosition(np.zeros(6))
+    assert command.in_base_frame(joints, BASE) is joints

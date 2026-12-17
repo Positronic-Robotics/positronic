@@ -1593,6 +1593,7 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
             pose = webxr.controller_message({webxr.RIGHT: geom.Transform3D()}, {webxr.RIGHT: _buttons()})
             paired = f'?{webxr.PAIRING_FIELD}={PAIRING_KEY}'
             with ws_client.connect(page.replace('http', 'ws') + webxr.CONTROLLER_PATH + paired) as ws:
+                assert webxr.SIGNAL_FIELD in json.loads(ws.recv(timeout=5)), 'the first message gives the ICE servers'
                 ws.send(json.dumps(pose))
                 with pytest.raises(TimeoutError):
                     ws.recv(timeout=0.3)
@@ -3358,13 +3359,60 @@ def _video_streams_at_each_close() -> list[str | None]:
       createOffer() { return new Promise(() => {}); }
       close() { heldAtClose.push(video.srcObject?.id ?? null); }
     };
-    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    const rtc = new WebRTCVideo({ isReady: true, iceServers: [], send() {} }, video);
     connections[0].ontrack({ track: { id: connections[0].id } });
     rtc.connect();
     rtc.close();
     console.log(JSON.stringify(heldAtClose));
     """
     return _run_page_module('webrtc-video.js', script, [])
+
+
+def _ice_servers_of_each_video_connection(video_first: bool) -> list:
+    """The ICE servers of each peer connection that the headset page makes for its video on a socket whose service
+    sends ICE servers, then an answer. ``video_first`` makes the video before the socket opens, else after the servers
+    come."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    const { SocketSignaling } = await import(coreUrl);
+    const { WebRTCVideo } = await import(new URL('webrtc-video.js', coreUrl));
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const videoFirst = JSON.parse(input);
+    const made = [];
+    globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send() {} };
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      constructor(configuration) { made.push(configuration?.iceServers); }
+      addTransceiver() { return {}; }
+      createDataChannel() { return {}; }
+      createOffer() { return new Promise(() => {}); }
+      setRemoteDescription() { return new Promise(() => {}); }
+      close() {}
+    };
+    const video = { srcObject: null, requestVideoFrameCallback() {} };
+    const signaling = new SocketSignaling();
+    const socket = new WebSocket();
+    signaling.attach(socket);
+    const deliver = message => socket.onmessage({ data: JSON.stringify({ webrtc: message }) });
+    let rtc = videoFirst ? new WebRTCVideo(signaling, video) : null;
+    made.push('before the servers');
+    deliver({ type: 'ice_servers', iceServers: [{ urls: ['turn:turn.example.org:3478'], username: 'u' }] });
+    rtc ??= new WebRTCVideo(signaling, video);
+    deliver({ type: 'answer', id: 1, sdp: '' });
+    rtc.close();
+    console.log(JSON.stringify(made));
+    """
+    )
+    return _run_page_module('core.js', script, video_first)
+
+
+@needs_node
+@pytest.mark.parametrize('video_first', [True, False])
+def test_the_headset_page_makes_its_video_connection_only_with_the_ice_servers_that_the_service_sent(video_first):
+    servers = [{'urls': ['turn:turn.example.org:3478'], 'username': 'u'}]
+    assert _ice_servers_of_each_video_connection(video_first) == ['before the servers', servers]
 
 
 @needs_node
@@ -3406,7 +3454,7 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     globalThis.RTCRtpReceiver = {};
     const scene = new Object3D();
     const player = new WebXRVideoPlayer();
-    await player.init(scene, { isOpen: false, send() {} });
+    await player.init(scene, { isReady: false, iceServers: null, send() {} });
 
     // The pose and the size in the scene of the one mesh that the scene holds
     const multiply = (a, b) => ({
