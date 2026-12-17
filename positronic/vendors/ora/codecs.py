@@ -76,15 +76,25 @@ class View:
         return np.ascontiguousarray(frame, dtype=np.uint8)
 
 
+class OnDone(StrEnum):
+    """What a session answers after Ora ends its episode as done."""
+
+    # The row that ends the run.
+    END = 'end'
+    # The last joint targets, until the episode ends by its own rule: a sim scores the episode at its own end.
+    HOLD = 'hold'
+
+
 @dataclass(frozen=True)
 class Rig:
     """An Ora rig: the views of the top, left wrist and right wrist cameras, the largest frame (width, height) that the
-    client sends, the kinematics, and the decode settings."""
+    client sends, the kinematics, the decode settings, and the answer after Ora's done."""
 
     views: tuple[View, View, View]
     upload_size: tuple[int, int]
     kinematics: RigKinematics
     sampling: Sampling
+    on_done: OnDone
 
 
 class RigName(StrEnum):
@@ -110,12 +120,14 @@ RIGS = {
         upload_size=(600, 450),
         kinematics=YAM_KINEMATICS,
         sampling=SIM_SAMPLING,
+        on_done=OnDone.HOLD,
     ),
     RigName.YAM: Rig(
         views=(View((320, 512), Alignment.TOP), View((200, 320)), View((200, 320))),
         upload_size=(640, 480),
         kinematics=YAM_KINEMATICS,
         sampling=REAL_SAMPLING,
+        on_done=OnDone.END,
     ),
     RigName.YAM_BOX: Rig(
         views=(View((720, 1280), crop=(160, 180, 960, 540)), View((720, 1280), zoom=0.5), View((720, 1280), zoom=0.5)),
@@ -124,6 +136,7 @@ RIGS = {
             PurePosixPath('data/mujoco/yam/yam_box_visual.xml'), mount_height_m=0.78, continuity=0.2
         ),
         sampling=REAL_SAMPLING,
+        on_done=OnDone.END,
     ),
 }
 

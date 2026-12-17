@@ -43,12 +43,19 @@ RIGHT_ACTION = keys.arm_channel(ACTION, keys.RIGHT_ARM)
 END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
 
 
-class _Episode:
-    """One session: its Ora episode, its kinematics, and the joint targets that its next chunk starts from."""
+def _commands(rows: np.ndarray) -> list[dict[str, Any]]:
+    """One joint command and one grip target for each arm, from each row of 14 joint targets."""
+    return [{LEFT_ACTION: row[:7], RIGHT_ACTION: row[7:]} for row in rows]
 
-    def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics):
+
+class _Episode:
+    """One session: its Ora episode, its kinematics, the joint targets that its next chunk starts from, and the answer
+    of its rig after Ora's done."""
+
+    def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, on_done: codecs.OnDone):
         self.ora = ora_episode
         self.kinematics = kinematics
+        self._on_done = on_done
         # The last two joint targets that the last chunk sent; `None` before the first chunk and after a replan.
         self._tail: np.ndarray | None = None
         self._previous: np.ndarray | None = None
@@ -78,6 +85,12 @@ class _Episode:
         self._tail, self._previous = rows[-1], rows[-2]
         return rows
 
+    def after_done(self, joints: np.ndarray) -> list[dict[str, Any]]:
+        """The row that ends the run, or one chunk of the last joint targets, or of `joints` before the first chunk."""
+        if self._on_done is codecs.OnDone.END:
+            return [END_ROW]
+        return _commands(np.tile(joints if self._tail is None else self._tail, (ACTION_SHAPE[0], 1)))
+
     def close(self) -> None:
         try:
             self.ora.close()
@@ -90,8 +103,8 @@ class OraModel(Model):
 
     Each session opens one Ora episode with the rig of its first request, and one kinematics session. Each request
     sends the frames and Ora's 20-D state of the joints, and answers the chunk as joint targets, one row per action.
-    A new prompt goes to Ora as a chat about the frames. After Ora ends the episode as done, each request answers
-    the row that ends the run.
+    A new prompt goes to Ora as a chat about the frames. After Ora ends the episode as done, each request answers as
+    the `on_done` of the rig says.
     """
 
     def __init__(self, url: str, backend: subprocess.Popen, backend_port: int, meta: dict[str, Any]):
@@ -105,7 +118,7 @@ class OraModel(Model):
         kinematics = Kinematics(self._backend_port, rig.kinematics)
         try:
             shapes = tuple(view.shape for view in rig.views)
-            return _Episode(OraEpisode(self._url, session_id, prompt, shapes, rig.sampling), kinematics)
+            return _Episode(OraEpisode(self._url, session_id, prompt, shapes, rig.sampling), kinematics, rig.on_done)
         except BaseException:
             kinematics.close()
             raise
@@ -117,7 +130,7 @@ class OraModel(Model):
         if episode is None:
             episode = self._episodes[session_id] = self._open(session_id, prompt, obs[ora.RIG])
         if episode.ora.ended:
-            return [END_ROW]
+            return episode.after_done(joints)
         if obs[ora.REPLAN]:
             episode.restart()
         state = episode.kinematics.encode(joints)
@@ -125,9 +138,8 @@ class OraModel(Model):
             episode.ora.update_prompt(prompt, images, state)
         actions = episode.ora.act(images, state)
         if actions is None:
-            return [END_ROW]
-        rows = episode.joint_targets(actions, state, joints)
-        return [{LEFT_ACTION: row[:7], RIGHT_ACTION: row[7:]} for row in rows]
+            return episode.after_done(joints)
+        return _commands(episode.joint_targets(actions, state, joints))
 
     def end_session(self, session_id: str) -> None:
         if (episode := self._episodes.pop(session_id, None)) is not None:
@@ -225,7 +237,7 @@ CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
 def pipeline(rig: str) -> PolicyDeployment:
     """The views, the kinematics and the decode settings of the Ora rig `rig` of `codecs.RIGS`, which a session sets in
     its URL query. The client sends each frame at most at the upload size of the rig, plays each chunk at 30 Hz, and
-    ends the run when Ora ends the episode as done. The codec runs on this server."""
+    ends the run on the row that ends it (`codecs.OnDone.END`). The codec runs on this server."""
     # The session query gives a string, which becomes its enum here.
     try:
         name = codecs.RigName(rig)

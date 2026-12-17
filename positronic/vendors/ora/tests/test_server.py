@@ -183,16 +183,50 @@ def test_a_session_query_with_an_unknown_rig_is_refused(start_server, checkout):
         _session(start_server, model, [_obs()], query='rig=mars')
 
 
-def test_after_ora_ends_the_episode_as_done_each_reply_ends_the_run(start_server, checkout):
+def test_on_a_real_rig_after_ora_ends_the_episode_as_done_each_reply_ends_the_run(start_server, checkout):
     stand_in = OraStandIn(chunks_before_done=1)
+    frames = _obs(640, 480)
     with _model(stand_in, checkout) as model:
-        _, (played, ended, again) = _session(start_server, model, [_obs(), _obs(), _obs()])
+        _, (played, ended, again) = _session(start_server, model, [frames] * 3, query='rig=yam')
 
     assert len(played) == len(ora_stand_in.CHUNK)
     assert ended == again == [{policy_keys.END: 'complete'}]
     messages = _session_episode(stand_in).messages
     # Ora closed the episode, so the end of the session sends no close and no more observations.
     assert [m[Field.TYPE] for m in messages] == [MessageType.START_EPISODE, *[MessageType.OBSERVATION] * 3]
+
+
+def test_on_the_abc_sim_rig_after_ora_ends_the_episode_as_done_each_reply_holds_the_last_targets(
+    start_server, checkout
+):
+    # The sim scores the episode at its own end, so a policy end would lose its verdict.
+    stand_in = OraStandIn(chunks_before_done=1)
+    with _model(stand_in, checkout) as model:
+        _, (played, held, again) = _session(start_server, model, [_obs(), _obs(), _obs()])
+
+    last = played[-1]
+    for reply in (held, again):
+        assert len(reply) == len(ora_stand_in.CHUNK)
+        for row in reply:
+            assert policy_keys.END not in row
+            for arm in keys.BIMANUAL_ARMS:
+                positions, grip = _arm(row, arm)
+                np.testing.assert_array_equal(positions, _arm(last, arm)[0])
+                assert grip == _arm(last, arm)[1]
+    messages = _session_episode(stand_in).messages
+    assert [m[Field.TYPE] for m in messages] == [MessageType.START_EPISODE, *[MessageType.OBSERVATION] * 3]
+
+
+def test_on_the_abc_sim_rig_a_done_before_the_first_chunk_holds_the_measured_joints(start_server, checkout):
+    stand_in = OraStandIn(chunks_before_done=0)
+    with _model(stand_in, checkout) as model:
+        _, (held,) = _session(start_server, model, [_obs()])
+
+    assert len(held) == len(ora_stand_in.CHUNK)
+    for row in held:
+        np.testing.assert_allclose(_arm(row, keys.LEFT_ARM)[0], LEFT_JOINTS)
+        np.testing.assert_allclose(_arm(row, keys.RIGHT_ARM)[0], RIGHT_JOINTS)
+        assert (_arm(row, keys.LEFT_ARM)[1], _arm(row, keys.RIGHT_ARM)[1]) == pytest.approx((0.0, 0.5))
 
 
 def test_a_new_instruction_goes_to_ora_as_a_chat_about_the_frames(start_server, checkout):

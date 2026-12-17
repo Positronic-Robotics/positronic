@@ -50,11 +50,11 @@ kinematics. An arm that Ora's kinematics finds still in a chunk keeps the joints
 A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`.
 Each command sets a default.
 
-| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings |
-| --- | --- | --- | --- | --- | --- |
-| `abc_sim` | 450x600, 450x600, 450x600 | 600x450 | 0.75 m | 0.3 | Ora's sim preset: text 0.0, actions 0.05 |
-| `yam` | 320x512 (top rows), 200x320, 200x320 | 640x480 | 0.75 m | 0.3 | Ora's real preset: text 0.1, actions 0.6 |
-| `yam_box` | 540x960 (a box of 1280x720), 360x640, 360x640 (half size) | 1280x720 | 0.78 m | 0.2 | Ora's real preset |
+| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done |
+| --- | --- | --- | --- | --- | --- | --- |
+| `abc_sim` | 450x600, 450x600, 450x600 | 600x450 | 0.75 m | 0.3 | Ora's sim preset: text 0.0, actions 0.05 | hold |
+| `yam` | 320x512 (top rows), 200x320, 200x320 | 640x480 | 0.75 m | 0.3 | Ora's real preset: text 0.1, actions 0.6 | end |
+| `yam_box` | 540x960 (a box of 1280x720), 360x640, 360x640 (half size) | 1280x720 | 0.78 m | 0.2 | Ora's real preset | end |
 
 Each view first cuts the frame to the aspect ratio of its render size and resizes it, as Ora's camera pipeline does.
 A frame of another aspect ratio loses its sides or its top and bottom. For the 960x600 (16:10) ZED frames of
@@ -80,8 +80,12 @@ cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X fit at 416x260 by
 - A new task instruction goes to Ora as a chat about the current frames, as Ora's suite sends the new prompt of a
   task.
 - When the client drops its plan (`replan_now`), the next chunk starts from the measured joints.
-- When Ora ends the episode as done, the reply is a row with `end` set to `complete`. The client stack ends the run on
-  it (`EndOnField`), so the episode can end. Each later request gets the same row.
+- When Ora ends the episode as done, the rig sets the reply (`on_done`):
+  - `end` (`yam`, `yam_box`): a row with `end` set to `complete`. The client stack ends the run on it (`EndOnField`),
+    so the episode can end. Each later request gets the same row.
+  - `hold` (`abc_sim`): one chunk of the last joint targets, and the same chunk for each later request. The adapter
+    does not call Ora again. The sim ends the episode by its own rule and scores it there. An episode that the policy
+    ends records no success, so a count task, which the sim decides at its time limit, would always fail.
 - The end of the session closes the Ora episode, if Ora has not closed it, and the kinematics session.
 
 ## Timing
