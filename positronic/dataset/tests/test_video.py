@@ -379,7 +379,6 @@ class TestLibavEncoder:
             LibavEncoder(options=(('preset', 'no-such-preset'),)).ensure_available()
 
     def test_nvenc_runs_at_the_point_that_matched_libx264_quality(self):
-        # cq 29.25 with no adaptive quantization met libx264's PSNR and SSIM on recorded camera streams at 1.08x size
         options = dict(video_encoder.nvenc_h264.instantiate().options)
         assert {name: options[name] for name in ('preset', 'cq', 'spatial_aq', 'temporal_aq')} == {
             'preset': 'p4',
