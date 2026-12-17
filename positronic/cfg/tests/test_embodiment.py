@@ -31,7 +31,7 @@ from positronic.drivers.roboarm.command import (
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
-from positronic.eval import Embodiment, rig_config_meta
+from positronic.eval import Embodiment, mount_vector, rig_config_meta
 from positronic.eval import keys as eval_keys
 
 
@@ -302,9 +302,10 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
 
     arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
     assert [arm.base_pose.translation.tolist() for arm in arms] == [[0.30, 0.305, 0.30], [0.30, -0.305, 0.30]]
+    left, right = arms
     assert built.static_meta[eval_keys.MOUNTS] == {
-        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): [0.30, 0.305, 0.30],
-        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): [0.30, -0.305, 0.30],
+        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): mount_vector(left.base_pose),
+        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): mount_vector(right.base_pose),
     }
     for name, (_, serial) in TROSSEN_D405_SERIALS.items():
         source = built.observations[name].source.owner
