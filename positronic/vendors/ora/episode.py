@@ -56,10 +56,6 @@ class MessageType(StrEnum):
     ERROR = 'error'
 
 
-# The statuses of an observation that the server does not act on.
-REFUSED_STATUSES = ('rejected', 'stale')
-
-
 @dataclass(frozen=True)
 class Sampling:
     """The decode settings that go with each observation, in the fields of Ora's wire."""
@@ -105,6 +101,9 @@ class OraEpisode:
     differ. Each observation is manual, as Ora's suite sends it, so a chat about a new prompt does not pause it.
     `ended` is true once Ora ends the episode as done, or once `close` closes it.
     """
+
+    # The statuses of an observation that the server does not act on.
+    _REFUSED_STATUSES = ('rejected', 'stale')
 
     def __init__(
         self, url: str, session_id: str, prompt: str, camera_shapes: tuple[tuple[int, int], ...], sampling: Sampling
@@ -163,7 +162,7 @@ class OraEpisode:
             messages.append(message)
             if message['type'] == MessageType.ERROR:
                 raise OraError(f'{message.get("code")}: {message.get("message")}')
-            if message['type'] == MessageType.OBSERVATION_STATUS and message['status'] in REFUSED_STATUSES:
+            if message['type'] == MessageType.OBSERVATION_STATUS and message['status'] in self._REFUSED_STATUSES:
                 raise OraError(f'The server refused observation {message["observation_seq"]}: {message["status"]}')
             if message['type'] in kinds:
                 return messages

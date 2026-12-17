@@ -14,6 +14,7 @@ import argparse
 import logging
 import os
 import traceback
+from enum import StrEnum
 
 import msgpack
 import numpy as np
@@ -23,10 +24,6 @@ from ora.robot.yamctl import EefStateEncoder, FastIK
 from websockets.sync.server import ServerConnection, serve
 
 HOST = '127.0.0.1'
-OPEN = 'open'
-ENCODE = 'encode'
-PLAN = 'plan'
-RESET = 'reset'
 OK = 'ok'
 ERROR = 'err'
 # The control period of Ora's stations.
@@ -56,31 +53,42 @@ def kinematics(station_mjcf: str, mount_height_m: float, continuity: float) -> Y
     return kin
 
 
-def _apply(kin: YamKinematics, operation: str, arguments: list) -> object:
-    if operation == ENCODE:
-        (joints,) = arguments
-        return np.asarray(kin.encode(np.asarray(joints, dtype=np.float64)), dtype=np.float64).tolist()
-    if operation == PLAN:
-        actions, anchor, seed, previous = (None if value is None else np.asarray(value) for value in arguments)
-        rows, stationary = kin.plan(actions, anchor, seed, previous)
-        return [np.asarray(rows, dtype=np.float64).tolist(), [bool(still) for still in stationary]]
-    if operation == RESET:
-        kin.reset()
-        return None
-    raise ValueError(f'Unknown operation {operation!r}')
+class Operation(StrEnum):
+    """The operations of a session."""
+
+    OPEN = 'open'
+    ENCODE = 'encode'
+    PLAN = 'plan'
+    RESET = 'reset'
+
+
+def _apply(kin: YamKinematics, operation: Operation, arguments: list) -> object:
+    match operation:
+        case Operation.ENCODE:
+            (joints,) = arguments
+            return np.asarray(kin.encode(np.asarray(joints, dtype=np.float64)), dtype=np.float64).tolist()
+        case Operation.PLAN:
+            actions, anchor, seed, previous = (None if value is None else np.asarray(value) for value in arguments)
+            rows, stationary = kin.plan(actions, anchor, seed, previous)
+            return [np.asarray(rows, dtype=np.float64).tolist(), [bool(still) for still in stationary]]
+        case Operation.RESET:
+            kin.reset()
+            return None
+    raise ValueError(f'An open session takes no {operation.value!r}')
 
 
 def handle(connection: ServerConnection) -> None:
     kin = None
     for frame in connection:
-        operation, *arguments = msgpack.unpackb(frame)
-        # A failure goes back to the session that asked, which raises it; then this session ends.
+        name, *arguments = msgpack.unpackb(frame)
+        # A failure goes back to the session that asked; then this session ends.
         try:
-            if operation == OPEN:
+            operation = Operation(name)
+            if operation is Operation.OPEN:
                 kin = kinematics(*arguments)
                 result = None
             elif kin is None:
-                raise ValueError(f'The first operation of a session opens it, not {operation!r}')
+                raise ValueError(f'The first operation of a session opens it, not {operation.value!r}')
             else:
                 result = _apply(kin, operation, arguments)
         except Exception as error:

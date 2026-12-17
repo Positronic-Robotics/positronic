@@ -5,7 +5,8 @@ and the error. `backend.py` spells the same names; a test keeps the two sides th
 """
 
 from dataclasses import dataclass
-from pathlib import Path
+from enum import StrEnum
+from pathlib import Path, PurePosixPath
 
 import msgpack
 import numpy as np
@@ -13,10 +14,16 @@ from websockets.sync.client import ClientConnection, connect
 
 BACKEND_SCRIPT = Path(__file__).with_name('backend.py')
 
-OPEN = 'open'
-ENCODE = 'encode'
-PLAN = 'plan'
-RESET = 'reset'
+
+class Operation(StrEnum):
+    """The operations of `backend.py`."""
+
+    OPEN = 'open'
+    ENCODE = 'encode'
+    PLAN = 'plan'
+    RESET = 'reset'
+
+
 OK = 'ok'
 
 # The joints of one arm in the 14 joints of both arms: 6 joints, then the gripper.
@@ -33,7 +40,7 @@ class RigKinematics:
     `station_mjcf` is a path in Ora's `serving/sglang/omni_yam` package. The cost is per 30 Hz step.
     """
 
-    station_mjcf: str
+    station_mjcf: PurePosixPath
     mount_height_m: float
     continuity: float
 
@@ -55,21 +62,21 @@ class Kinematics:
     def __init__(self, port: int, rig: RigKinematics):
         self._socket: ClientConnection = connect(f'ws://127.0.0.1:{port}', max_size=None, compression=None)
         try:
-            self._call(OPEN, rig.station_mjcf, rig.mount_height_m, rig.continuity)
+            self._call(Operation.OPEN, str(rig.station_mjcf), rig.mount_height_m, rig.continuity)
         except BaseException:
             self._socket.close()
             raise
 
-    def _call(self, operation: str, *arguments):
-        self._socket.send(msgpack.packb([operation, *arguments]))
+    def _call(self, operation: Operation, *arguments):
+        self._socket.send(msgpack.packb([operation.value, *arguments]))
         status, result = msgpack.unpackb(self._socket.recv(timeout=REPLY_TIMEOUT_S))
         if status != OK:
-            raise RuntimeError(f'Ora kinematics failed to {operation}: {result}')
+            raise RuntimeError(f'Ora kinematics failed to {operation.value}: {result}')
         return result
 
     def encode(self, joints: np.ndarray) -> np.ndarray:
         """Ora's 20-D state of the joints, in float32 as Ora sends it."""
-        return np.asarray(self._call(ENCODE, np.asarray(joints, dtype=np.float64).tolist()), dtype=np.float32)
+        return np.asarray(self._call(Operation.ENCODE, np.asarray(joints, dtype=np.float64).tolist()), dtype=np.float32)
 
     def plan(self, actions: np.ndarray, anchor: np.ndarray, seed: np.ndarray, previous: np.ndarray | None) -> Plan:
         """The joint targets of `actions`, relative to the state `anchor`, from the joints `seed`.
@@ -77,7 +84,7 @@ class Kinematics:
         `previous` is the joint target before `seed`, or `None` when the plan starts from rest.
         """
         rows, stationary = self._call(
-            PLAN,
+            Operation.PLAN,
             np.asarray(actions, dtype=np.float64).tolist(),
             np.asarray(anchor, dtype=np.float64).tolist(),
             np.asarray(seed, dtype=np.float64).tolist(),
@@ -88,7 +95,7 @@ class Kinematics:
 
     def reset(self) -> None:
         """Clear the motion history of the inverse kinematics."""
-        self._call(RESET)
+        self._call(Operation.RESET)
 
     def close(self) -> None:
         self._socket.close()

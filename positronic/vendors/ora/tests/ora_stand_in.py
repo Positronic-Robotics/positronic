@@ -55,6 +55,8 @@ class Episode:
     """The messages that one connection sent to the server, in order."""
 
     messages: list[dict[str, Any]] = field(default_factory=list)
+    # The action chunks that the server sent back.
+    chunks: int = 0
 
     def of_type(self, kind: str) -> list[dict[str, Any]]:
         return [message for message in self.messages if message['type'] == kind]
@@ -100,19 +102,19 @@ class OraStandIn:
             **tokens,
         )
 
-    def _observe(self, connection: ServerConnection, message: dict[str, Any], chunks: int) -> bool:
-        """Answer one observation. Return whether the answer is an action chunk."""
+    def _observe(self, connection: ServerConnection, message: dict[str, Any], episode: Episode) -> None:
+        """Answer one observation of `episode`."""
         session, seq = message['session_id'], message['observation_seq']
         self._send(connection, 'observation_status', session, observation_seq=seq, status='accepted')
-        if chunks == 0 and len(self.episodes[-1].of_type('observation')) == 1:
+        if episode.chunks == 0 and len(episode.of_type('observation')) == 1:
             self._send(connection, 'route', session, turn_id=0, observation_seq=seq, route='text')
             self._send(connection, 'text_delta', session, turn_id=0, observation_seq=seq, token_ids=[1], text=REASONING)
             self._send(connection, 'text_done', session, turn_id=0, observation_seq=seq)
-            return False
-        if chunks == self._chunks_before_done:
+            return
+        if episode.chunks == self._chunks_before_done:
             self._send(connection, 'episode_closed', session, reason='task_done', turn_id=1, observation_seq=seq)
             connection.close(1000, 'task complete')
-            return False
+            return
         self._send(connection, 'route', session, turn_id=1, observation_seq=seq, route='action')
         timing = {'prepare_ms': 1.0, 'generate_ms': 2.0, 'decode_ms': 1.0, 'total_ms': 4.0}
         self._send(
@@ -127,13 +129,12 @@ class OraStandIn:
             token_ids=[2],
             timing=timing,
         )
-        return True
+        episode.chunks += 1
 
     def _handle(self, connection: ServerConnection) -> None:
         episode = Episode()
         self.episodes.append(episode)
         self._hello(connection)
-        chunks = 0
         for frame in connection:
             message = msgpack.unpackb(frame, object_hook=_unpack, raw=False)
             episode.messages.append(message)
@@ -144,7 +145,7 @@ class OraStandIn:
                     return
                 self._send(connection, 'episode_started', session)
             elif kind == 'observation':
-                chunks += self._observe(connection, message, chunks)
+                self._observe(connection, message, episode)
             elif kind == 'user_chat':
                 self._send(connection, 'text_delta', session, turn_id=2, observation_seq=None, token_ids=[3], text='ok')
                 self._send(connection, 'text_done', session, turn_id=2, observation_seq=None)

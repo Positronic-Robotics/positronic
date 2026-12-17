@@ -4,6 +4,7 @@ and the joints of an Ora rig, and decodes each row of joint targets as one joint
 import math
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import PurePosixPath
 from typing import Any
 
 import configuronic as cfn
@@ -95,7 +96,9 @@ class RigName(StrEnum):
 
 
 # The station model and the arm-base height of Ora's `yam` rig and of its ABC sim station.
-YAM_KINEMATICS = RigKinematics('data/mujoco/yam/yam_station_visual.xml', mount_height_m=0.75, continuity=0.3)
+YAM_KINEMATICS = RigKinematics(
+    PurePosixPath('data/mujoco/yam/yam_station_visual.xml'), mount_height_m=0.75, continuity=0.3
+)
 # The decode settings of Ora's presets, `SIM` and `REAL` of `ora/playground/presets.py`.
 SIM_SAMPLING = Sampling(text_temperature=0.0, text_top_k=10, action_temperature=0.05, action_top_k=25)
 REAL_SAMPLING = Sampling(text_temperature=0.1, text_top_k=10, action_temperature=0.6, action_top_k=25)
@@ -120,7 +123,9 @@ RIGS = {
     RigName.YAM_BOX: Rig(
         views=(View((720, 1280), crop=(160, 180, 960, 540)), View((720, 1280), zoom=0.5), View((720, 1280), zoom=0.5)),
         upload_size=(1280, 720),
-        kinematics=RigKinematics('data/mujoco/yam/yam_box_visual.xml', mount_height_m=0.78, continuity=0.2),
+        kinematics=RigKinematics(
+            PurePosixPath('data/mujoco/yam/yam_box_visual.xml'), mount_height_m=0.78, continuity=0.2
+        ),
         sampling=REAL_SAMPLING,
     ),
 }

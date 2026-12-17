@@ -44,8 +44,6 @@ LEFT_ACTION = keys.arm_channel(ACTION, keys.LEFT_ARM)
 RIGHT_ACTION = keys.arm_channel(ACTION, keys.RIGHT_ARM)
 # The row that ends the run, after Ora ends its episode as done.
 END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
-# The prompt of each warm-up episode.
-WARM_PROMPT = 'pick up the cup'
 
 
 class _Episode:
@@ -177,6 +175,10 @@ def _exit_status(process: subprocess.Popen) -> tuple[bool, int | None]:
     return code is not None, code
 
 
+# The prompt of each warm-up episode.
+WARM_PROMPT = 'pick up the cup'
+
+
 def _warm_request(rig: codecs.Rig) -> dict[str, Any]:
     """Black frames and zero joints in the views of `rig`."""
     return {
@@ -226,8 +228,7 @@ def ora_model(url: str, ora_python: str, ora_root: str, backend_port: int) -> Mo
     return model
 
 
-# Each chunk plays at Ora's 30 Hz. The client asks for the next chunk as a chunk starts, so Ora plans it while this one
-# plays, as Ora's stations pipeline their chunks.
+# Each chunk plays at Ora's 30 Hz.
 CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
 
 
