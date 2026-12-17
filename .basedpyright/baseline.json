@@ -21502,16 +21502,16 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 19,
-                    "endColumn": 31,
+                    "startColumn": 28,
+                    "endColumn": 37,
                     "lineCount": 1
                 }
             },
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 28,
-                    "endColumn": 37,
+                    "startColumn": 51,
+                    "endColumn": 59,
                     "lineCount": 1
                 }
             },
@@ -21528,6 +21528,14 @@
                 "range": {
                     "startColumn": 12,
                     "endColumn": 18,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 66,
+                    "endColumn": 74,
                     "lineCount": 1
                 }
             },
@@ -21968,6 +21976,38 @@
                 "range": {
                     "startColumn": 90,
                     "endColumn": 95,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 74,
+                    "endColumn": 84,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 80,
+                    "endColumn": 90,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 91,
+                    "endColumn": 101,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 89,
+                    "endColumn": 99,
                     "lineCount": 1
                 }
             }
@@ -40286,6 +40326,22 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
+                    "startColumn": 84,
+                    "endColumn": 92,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 94,
+                    "endColumn": 99,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
                     "startColumn": 64,
                     "endColumn": 70,
                     "lineCount": 1
@@ -41400,6 +41456,14 @@
                 "range": {
                     "startColumn": 85,
                     "endColumn": 91,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 86,
+                    "endColumn": 92,
                     "lineCount": 1
                 }
             },
@@ -55538,6 +55602,22 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
+                    "startColumn": 61,
+                    "endColumn": 64,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 66,
+                    "endColumn": 71,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
                     "startColumn": 88,
                     "endColumn": 91,
                     "lineCount": 1
@@ -64010,6 +64090,14 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
+                    "startColumn": 92,
+                    "endColumn": 99,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
                     "startColumn": 87,
                     "endColumn": 95,
                     "lineCount": 1
@@ -64028,6 +64116,30 @@
                 "range": {
                     "startColumn": 101,
                     "endColumn": 112,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 4,
+                    "endColumn": 12,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 14,
+                    "endColumn": 20,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 22,
+                    "endColumn": 26,
                     "lineCount": 1
                 }
             },
