@@ -32,9 +32,10 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
-from .. import GuardReport, RobotStatus, Setpoint, State, command
+from .. import RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
-from ..guard import BOUNDS_AT_REST_S, Guard, GuardSlots, SetpointRest, WorkspaceBox
+from ..arm_state import SixJointState
+from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
 from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
@@ -96,52 +97,6 @@ _MAX_STANDOFF_M = 0.08
 _MAX_STANDOFF_RAD = 0.4
 
 
-class TrossenState(State, pimm.shared_memory.NumpySMAdapter):
-    Q_OFFSET = 0
-    DQ_OFFSET = Q_OFFSET + _ARM_JOINTS
-    EE_POSE_OFFSET = DQ_OFFSET + _ARM_JOINTS
-    STATUS_OFFSET = EE_POSE_OFFSET + 7
-    GUARD = GuardSlots(STATUS_OFFSET + 1, _ARM_JOINTS)
-    TOTAL = GUARD.end
-
-    def __init__(self):
-        super().__init__(shape=(TrossenState.TOTAL,), dtype=np.dtype(np.float32))
-
-    def instantiation_params(self) -> tuple[Any, ...]:
-        return ()
-
-    @property
-    def q(self) -> np.ndarray:
-        return self.array[TrossenState.Q_OFFSET : TrossenState.Q_OFFSET + _ARM_JOINTS].copy()
-
-    @property
-    def dq(self) -> np.ndarray:
-        return self.array[TrossenState.DQ_OFFSET : TrossenState.DQ_OFFSET + _ARM_JOINTS].copy()
-
-    @property
-    def ee_pose(self) -> geom.Transform3D:
-        pose = self.array[TrossenState.EE_POSE_OFFSET : TrossenState.EE_POSE_OFFSET + 7].copy()
-        return geom.Transform3D(pose[:3], geom.Rotation.from_quat(pose[3:7]))
-
-    @property
-    def status(self) -> RobotStatus:
-        return RobotStatus(int(self.array[TrossenState.STATUS_OFFSET]))
-
-    @property
-    def guard(self) -> GuardReport | None:
-        return TrossenState.GUARD.read(self.array)
-
-    def encode(
-        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, guard: GuardReport | None
-    ) -> None:
-        self.array[TrossenState.Q_OFFSET : TrossenState.Q_OFFSET + _ARM_JOINTS] = q
-        self.array[TrossenState.DQ_OFFSET : TrossenState.DQ_OFFSET + _ARM_JOINTS] = dq
-        self.array[TrossenState.EE_POSE_OFFSET : TrossenState.EE_POSE_OFFSET + 3] = ee_pose.translation
-        self.array[TrossenState.EE_POSE_OFFSET + 3 : TrossenState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
-        self.array[TrossenState.STATUS_OFFSET] = status.value
-        TrossenState.GUARD.write(self.array, guard)
-
-
 def _configure(driver: Any, ip: str, timeout_s: float) -> None:
     """Open a session with the controller, clearing an error a previous one left behind."""
     end_effector = trossen_arm.StandardEndEffector.wxai_v0_follower
@@ -182,7 +137,7 @@ class _Arm(DriverRun[command.CommandType]):
         sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         fingers: Moves[float],
-        out: pimm.SignalEmitter[TrossenState],
+        out: pimm.SignalEmitter[SixJointState],
         grip_out: pimm.SignalEmitter[float],
         setpoint_out: pimm.SignalEmitter[Setpoint],
         should_stop: pimm.SignalReceiver,
@@ -200,7 +155,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.setpoint_out = setpoint_out
         self._base_pose = base_pose
         self._sent: Setpoint | None = None  # None until the controller takes the first setpoint
-        self.state = TrossenState()
+        self.state = SixJointState()
         limits = driver.get_joint_limits()
         self._q_lower = np.array([limits[i].position_min for i in range(_ARM_JOINTS)])
         self._q_upper = np.array([limits[i].position_max for i in range(_ARM_JOINTS)])
@@ -920,7 +875,7 @@ class Robot(pimm.ControlSystem):
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
         self.sync_grip = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
-        self.state = pimm.ControlSystemEmitter[TrossenState](self)
+        self.state = pimm.ControlSystemEmitter[SixJointState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
         # The joints and the grip that the controller took last, with each state the run publishes
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)

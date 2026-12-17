@@ -15,6 +15,7 @@ from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, SetpointRest, Side, bounds_hash
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
@@ -197,7 +198,7 @@ def _at_rest(world: pimm.World, **robot_kwargs) -> harness._Run:
     return run
 
 
-def _last_state(run: harness._Run) -> yam.YamState:
+def _last_state(run: harness._Run) -> SixJointState:
     return run.states.emitted[-1][1]
 
 
@@ -376,7 +377,7 @@ class _Operator(pimm.ControlSystem):
     HOLD_S = 5.0
 
     def __init__(self):
-        self.state = pimm.ControlSystemReceiver[yam.YamState](self)
+        self.state = pimm.ControlSystemReceiver[SixJointState](self)
         self.grip = pimm.ControlSystemReceiver[float](self)
         self.commands = pimm.ControlSystemEmitter[command.CommandType](self)
         self.came_up = False
