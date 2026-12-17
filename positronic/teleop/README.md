@@ -443,7 +443,8 @@ Ready, turns control on, and moves the hand on a circle of 5 cm for 20 s. Then i
 `--rate_hz`, `--trial_sec`, `--radius` and `--circle_sec` change the samples and the motion. When the service runs
 with `--webxr.video_fps`, give the scripted headset the same `--view_fps`. The scripted headset holds each button until
 the page shows the effect of the press. Then it releases the button for at least `--min_hold_sec` (0.2 s): raise it on a
-loaded machine. A press of Ready that the page does not show within 1 s is released and pressed again. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
+loaded machine. A press that the page does not show within `--response_sec` (1 s) is released and pressed again. Raise
+`--response_sec` on a loaded machine too. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
 self-signed certificate of the page.
 
 For a single-arm [takeover](#take-over-from-a-model), start the scripted headset while the assigned trial waits
@@ -453,10 +454,11 @@ the script exits. Use `--trials=1 --handoffs=2` for two corrections in one trial
 Configure DAgger on the run itself. On hardware, use the rig owner's approved motion settings and keep a supervisor
 at the stop through the return motion.
 
-The script presses Ready and waits up to `--model_sec` (5 s) for all camera feeds. It leaves the model selected for
+The script presses Ready and waits for all camera feeds: 2 s for the first image of each camera, and `--response_sec`
+for the page to show it. It leaves the model selected for
 `--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
-circle for `--trial_sec`, then A selects the model again. The script sends each press once. A missing acknowledgement,
-lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
+circle for `--trial_sec`, then A selects the model again. The script sends each press once. A press that the page
+does not show within `--response_sec`, lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
 a new press that could approve a request or ready another trial. The service sets the hold duration.
 A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.
 Check `policy.control.source` and measured motion to confirm which corrections reached the arm.

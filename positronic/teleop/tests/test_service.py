@@ -2612,7 +2612,7 @@ def test_a_view_rate_that_is_not_finite_and_positive_is_refused(socket_path, vie
 
 
 @pytest.mark.parametrize(
-    'name', ['rate_hz', 'view_fps', 'stale_limit', 'min_hold_sec', 'trial_sec', 'circle_sec', 'model_sec']
+    'name', ['rate_hz', 'view_fps', 'response_sec', 'min_hold_sec', 'trial_sec', 'circle_sec', 'model_sec']
 )
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_scripted_headset_rate_or_time_that_is_not_finite_and_positive_is_refused(name, value):
@@ -2641,6 +2641,9 @@ def test_a_scripted_headset_page_with_no_pairing_key_in_its_fragment_is_refused(
 # The pairing key of each WebXR page that the scripted headset drives.
 PAIRING_KEY = 'pairkey2'
 PAIRED_FRAGMENT = f'#{webxr.PAIRING_FIELD}={PAIRING_KEY}'
+# A scripted takeover stops on a press that the page does not show in time. A loaded CI runner can show a press more
+# than 1 s late, so a takeover test gives the page 5 s.
+SCRIPTED_HEADSET = scripted_headset.drive.override(response_sec=5.0)
 
 
 class _PagePassingASampleAtEachPoll:
@@ -2749,8 +2752,7 @@ def _frames_until_end(service: TeleopService) -> list[dict]:
 
 
 @pytest.mark.timeout(30)
-def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(socket_path):
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC)
+def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(service: TeleopService):
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trials = pool.submit(
             scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=2.0
@@ -2765,7 +2767,7 @@ def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(soc
 
 @pytest.mark.timeout(30)
 def test_the_scripted_headset_readies_the_next_trial_when_the_service_missed_the_release_of_complete(socket_path):
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=1.0, hold_sec=HOLD_SEC)
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=1.0, hold_sec=HOLD_SEC)
     with _PageMissingTheReleaseAfterComplete(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trials = pool.submit(
             scripted_headset.drive, page=page.url, trials=2, min_hold_sec=0.05, trial_sec=0.5, circle_sec=1.0
@@ -2779,8 +2781,7 @@ def test_the_scripted_headset_readies_the_next_trial_when_the_service_missed_the
 
 
 @pytest.mark.timeout(30)
-def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of_a(socket_path):
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC)
+def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of_a(service: TeleopService):
     with _PageLosingTheFirstPressOfA(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trials = pool.submit(
             scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=2.0
@@ -2817,13 +2818,14 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
     limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
     page = _CompletionPage(service)
     with service, page, ThreadPoolExecutor(max_workers=1) as pool:
+        # The hand moves for 2 s, so a loaded machine still plays a move in each takeover. It moves on half a circle.
         trials = pool.submit(
-            scripted_headset.drive,
+            SCRIPTED_HEADSET,
             page=page.url,
             trials=1,
             min_hold_sec=0.05,
-            trial_sec=0.5,
-            circle_sec=1.0,
+            trial_sec=2.0,
+            circle_sec=4.0,
             handoffs=2,
             model_sec=0.3,
         )
@@ -2856,7 +2858,7 @@ def test_scripted_handoffs_refuse_an_ordinary_trial_before_ready(service, socket
     connect(socket_path, session_query())
     _until_phase(service, Phase.READY_WAIT)
     with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='single-arm takeover'):
-        scripted_headset.drive(page=page.url, trials=1, handoffs=1)
+        SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=1)
     assert service.phase is Phase.READY_WAIT
 
 
@@ -2884,7 +2886,7 @@ def test_a_takeover_with_no_cameras_cannot_use_the_last_trials_camera_at_ready(s
     connect(socket_path, session_query(takeover=True))
     _until_phase(service, Phase.READY_WAIT)
     with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='declare its cameras'):
-        scripted_headset.drive(page=page.url, trials=1, handoffs=1)
+        SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=1)
     assert service.phase is Phase.READY_WAIT
 
 
@@ -2900,7 +2902,7 @@ def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(servi
     settings = protocol.SessionParams(OperatorPosition.BACK, takeover=True, cameras=(keys.EXTERIOR_IMAGE,))
     with LoseTracking(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trial = pool.submit(
-            scripted_headset.drive, page=page.url, trials=1, handoffs=1, model_sec=0.1, trial_sec=0.1, min_hold_sec=0.05
+            SCRIPTED_HEADSET, page=page.url, trials=1, handoffs=1, model_sec=0.1, trial_sec=0.1, min_hold_sec=0.05
         )
         service.wait_for_ready(settings, threading.Event())
         while not trial.done():
@@ -2979,27 +2981,26 @@ def test_scripted_headset_ends_the_wait_with_no_state_when_a_late_state_does_not
 def test_the_scripted_headset_does_not_wait_for_an_unrelated_future_assignment(socket_path):
     service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC)
     with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(TimeoutError, match='Ready'):
-        scripted_headset.drive(page=page.url, trials=1, handoffs=1, stale_limit=0.1)
+        scripted_headset.drive(page=page.url, trials=1, handoffs=1, response_sec=0.2)
 
 
-@pytest.mark.timeout(10)
-def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(socket_path):
-    service = TeleopService(ServedUnixSocket(socket_path), 5, 60, HOLD_SEC)
+@pytest.mark.timeout(30)
+def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(service: TeleopService):
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
-        trial = pool.submit(scripted_headset.drive, page=page.url, trials=1, handoffs=1, model_sec=0.2)
+        trial = pool.submit(SCRIPTED_HEADSET, page=page.url, trials=1, handoffs=1, model_sec=0.2)
         service.wait_for_ready(
             protocol.SessionParams(OperatorPosition.BACK, takeover=True, cameras=(keys.EXTERIOR_IMAGE,)),
             threading.Event(),
         )
         with pytest.raises(TimeoutError, match='camera'):
-            trial.result(timeout=5)
+            trial.result(timeout=20)
         assert not service.state().control
 
 
 @pytest.mark.timeout(10)
 def test_the_scripted_headset_waits_a_feed_span_for_the_feeds_and_times_the_model_from_them(service):
-    # The feeds go live after both the model interval and the response budget of the scripted headset.
-    feed_sec, model_sec, stale_limit = 0.4, 0.05, 0.1
+    # The feeds go live after both the model interval and the response time of the scripted headset.
+    feed_sec, model_sec, response_sec = 0.4, 0.05, 0.2
     cameras = (keys.EXTERIOR_IMAGE,)
     ready_at: float | None = None
     live_at: float | None = None
@@ -3032,7 +3033,7 @@ def test_the_scripted_headset_waits_a_feed_span_for_the_feeds_and_times_the_mode
         hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
         page = scripted_headset._Page(client, hand, strict=True)
         with pytest.raises(RuntimeError, match='The trial stopped'):
-            scripted_headset._Takeover(page, hand, stale_limit).run(1, model_sec, 0.1)
+            scripted_headset._Takeover(page, hand, response_sec).run(1, model_sec, 0.1)
     assert live_at is not None and takeover_at is not None
     assert takeover_at - live_at >= model_sec
 
