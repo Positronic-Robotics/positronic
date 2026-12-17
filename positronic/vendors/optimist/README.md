@@ -14,8 +14,10 @@ sim station runs it like any other bimanual YAM policy. See [NOTICE](NOTICE) for
   ([`wire.py`](wire.py)) to the policy server.
 
 Optimist reads the recent past: 16 composites over the last 1.5 s, and the gripper poses at 15 lags, 0.1 s apart. Each
-lag and each composite reads the nearest sample. The client asks for a sample every 1/20 s, but the samples are not
-always 50 ms apart:
+composite is the one of the nearest sample. Each lag reads the poses at its own time, between the two samples around
+it: linear for the position and the opening, and on the shorter arc for the rotation. Optimist's training reads the
+poses at each lag, and Optimist's own client reads the nearest of its ticks, which come much faster than the samples
+here. The client asks for a sample every 1/20 s, but the samples are not always 50 ms apart:
 
 - The client takes a sample only on a step of the rig. The ABC sim steps every 34 ms, so its samples are 34 or 68 ms
   apart.
@@ -23,8 +25,8 @@ always 50 ms apart:
   chunk call runs. On the ABC sim, a sample also drops when the last call did not answer before the step, and then
   two samples are 102 ms apart.
 
-So on the ABC sim a lag can be 50 ms or more from its sample. On a real rig the samples are 50 ms apart, except while a
-chunk call runs.
+So on the ABC sim a composite can be 50 ms or more from its time. On a real rig the samples are 50 ms apart, except
+while a chunk call runs.
 
 Most calls only add a sample to the history of the session and answer no chunk. A call asks Optimist for a chunk when
 the next chunk is due, as Optimist's own client asks:

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from positronic.vendors.optimist.wire import HISTORY_CONTRACT_VERSION, Field, grasp_points
+from positronic.vendors.optimist.wire import HISTORY_CONTRACT_VERSION, Field, grasp_points, state_between
 
 HISTORY_FRAMES = 16
 HISTORY_SECONDS = 1.5
@@ -46,8 +46,9 @@ class History:
     """The samples of the last `horizon_s` and `HISTORY_SLACK_S` of one episode. `horizon_s` is at least
     `HISTORY_SECONDS`, the reach of the composites.
 
-    A query time takes the nearest sample, and the earlier one of two at the same distance
-    (`past_samples.nearest_sample_indices`). A time before the first sample of the episode takes the first sample.
+    A composite at a query time is the one of the nearest sample, and of the earlier one of two at the same distance
+    (`past_samples.nearest_sample_indices`). A pose at a query time is between the poses of the two samples around it
+    (`wire.state_between`). A time before the first sample of the episode takes the first sample.
     """
 
     def __init__(self, horizon_s: float):
@@ -73,8 +74,11 @@ class History:
         """Whether the episode has a sample at least `HISTORY_SECONDS` before `time_ns`."""
         return self._start_ns is not None and self._start_ns <= time_ns - round(HISTORY_SECONDS * NS)
 
+    def _times(self) -> np.ndarray:
+        return np.array([sample.time_ns for sample in self._samples], dtype=np.int64)
+
     def _nearest(self, query_ns: np.ndarray) -> list[Sample]:
-        times = np.array([sample.time_ns for sample in self._samples], dtype=np.int64)
+        times = self._times()
         after = np.clip(np.searchsorted(times, query_ns), 0, len(times) - 1)
         before = np.clip(after - 1, 0, len(times) - 1)
         nearest = np.where(np.abs(times[before] - query_ns) <= np.abs(times[after] - query_ns), before, after)
@@ -84,10 +88,23 @@ class History:
         """The composites at `frame_offsets_s` from `time_ns`, oldest first."""
         return np.stack([sample.composite for sample in self._nearest(time_ns + to_ns(frame_offsets_s()))])
 
+    def _poses_at(self, query_ns: int) -> np.ndarray:
+        after = int(np.searchsorted(self._times(), query_ns))
+        if after == 0:
+            return self._samples[0].poses
+        if after == len(self._samples):
+            return self._samples[-1].poses
+        earlier, later = self._samples[after - 1], self._samples[after]
+        if later.time_ns == query_ns:
+            return later.poses
+        return state_between(
+            earlier.poses, later.poses, (query_ns - earlier.time_ns) / (later.time_ns - earlier.time_ns)
+        )
+
     def poses(self, time_ns: int, lags_s: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
         """The gripper poses `lags_s` before `time_ns`, and which lags reach before the first sample."""
         query_ns = time_ns - to_ns(lags_s)
-        rows = np.stack([sample.poses for sample in self._nearest(query_ns)]).astype(np.float32)
+        rows = np.stack([self._poses_at(int(query)) for query in query_ns]).astype(np.float32)
         assert self._start_ns is not None, 'An empty history has no poses'
         return rows, query_ns < self._start_ns - START_TOLERANCE_NS
 

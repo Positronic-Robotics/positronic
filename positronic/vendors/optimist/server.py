@@ -69,9 +69,8 @@ logger = logging.getLogger(__name__)
 
 # The row that ends the run, after the task graph is done.
 END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
-# The client asks for a sample at this rate, and the server keeps the history of the samples. Each lag of the state
-# history is a whole number of sample periods, so on a grid of this rate it reads a sample, not one of two at the same
-# distance. The rig's step and the one call at a time move the samples off this grid (README).
+# The client asks for a sample at this rate, and the server keeps the history of the samples. The rig's step and the
+# one call at a time move the samples off this grid (README).
 SAMPLE_FPS = 20.0
 # The largest frame (width, height) that the client sends.
 UPLOAD_SIZE = (640, 480)
@@ -240,9 +239,6 @@ def optimist_model(
     server = OptimistServer(url)
     task_graphs = None
     try:
-        periods = np.asarray(server.metadata.state_lags) * SAMPLE_FPS
-        if not np.allclose(periods, np.round(periods), rtol=0, atol=1e-6):
-            raise ValueError(f'The state lags {server.metadata.state_lags} are not whole periods at {SAMPLE_FPS} Hz')
         if graphs is not None:
             checker = Checker(checker_url, checker_model)
             task_graphs = TaskGraphs(graphs, checker, max_chunks)

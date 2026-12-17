@@ -57,6 +57,22 @@ def bimanual_state(arms: Sequence[tuple[geom.Transform3D, float]]) -> np.ndarray
     return np.concatenate(rows).astype(np.float32)
 
 
+def arm_states(state: np.ndarray) -> list[tuple[geom.Transform3D, float]]:
+    """The gripper pose and the opening of each arm in `state`, left first."""
+    rows = np.asarray(state, dtype=np.float64).reshape(-1, ARM_STATE_WIDTH)
+    return [(geom.Transform3D(row[:3], geom.Rotation.from_quat_xyzw(row[3:7])), float(row[7])) for row in rows]
+
+
+def state_between(earlier: np.ndarray, later: np.ndarray, fraction: float) -> np.ndarray:
+    """The state at `fraction` of the way from `earlier` to `later`: linear for the position and the opening, and on
+    the shorter arc for the rotation."""
+    arms = [
+        (pose.interpolate(later_pose, fraction), opening + fraction * (later_opening - opening))
+        for (pose, opening), (later_pose, later_opening) in zip(arm_states(earlier), arm_states(later), strict=True)
+    ]
+    return bimanual_state(arms)
+
+
 def grasp_points(state: np.ndarray) -> np.ndarray:
     """The grasp-point position of each arm in `state`, one row per arm."""
     return state.reshape(-1, ARM_STATE_WIDTH)[:, :3]
@@ -90,8 +106,8 @@ class Field(StrEnum):
 
 
 class StateHistory(BaseModel):
-    """The state history segment of the history contract: the lags of its rows, oldest first, read at the nearest
-    sample."""
+    """The state history segment of the history contract: the lags of its rows, oldest first. The `nearest` sampler
+    reads the nearest tick of a client that ticks much faster than the lags."""
 
     model_config = ConfigDict(extra='ignore', frozen=True)
 

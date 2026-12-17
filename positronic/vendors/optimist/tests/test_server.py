@@ -53,13 +53,14 @@ def _model(stand_in: OptimistStandIn, **settings) -> Iterator[server.OptimistMod
 
 
 class _Client:
-    """A client stack in short: one sample each `PERIOD_NS`, and the time that each answered call took in the next
+    """A client stack in short: one sample each `period_ns`, and the time that each answered call took in the next
     call. `lift_m` moves `arm` up by that much at each call, so the arms never settle."""
 
-    def __init__(self, session, lift_m: float = 0.0, arm: str = keys.LEFT_ARM):
+    def __init__(self, session, lift_m: float = 0.0, arm: str = keys.LEFT_ARM, period_ns: int = PERIOD_NS):
         self._session = session
         self._lift_m = lift_m
         self._arm = arm
+        self._period_ns = period_ns
         self.call = 0
         self._finished: list[dict[str, Any]] = []
 
@@ -75,7 +76,7 @@ class _Client:
             keys.WRIST_LEFT_IMAGE: _frame(0),
             keys.WRIST_RIGHT_IMAGE: _frame(0),
             keys.TASK: TASK,
-            policy_keys.OBS_TIME_NS: self.call * PERIOD_NS,
+            policy_keys.OBS_TIME_NS: self.call * self._period_ns,
             policy_keys.CALL_ID: self.call,
             policy_keys.CALL_TIMINGS: self._finished,
         }
@@ -171,12 +172,20 @@ def test_each_state_history_row_holds_the_sample_at_its_lag_oldest_first(start_s
     np.testing.assert_allclose(lifts, 0.003 * calls, atol=1e-6)
 
 
-def test_a_server_whose_state_lags_fall_between_two_samples_fails_the_load():
-    contract = METADATA['expert_history_contract']
-    segment = {**contract['segments'][0], 'row_seconds_before_now': [0.125, 0.075]}
-    stand_in = OptimistStandIn(metadata={**METADATA, 'expert_history_contract': {**contract, 'segments': [segment]}})
-    with pytest.raises(ValueError, match='whole periods'), _model(stand_in):
-        pass
+def test_a_state_history_row_between_two_samples_reads_the_pose_at_its_lag(start_server):
+    # The ABC sim steps every 34 ms, so most lags fall between two samples. The arm rises at a steady speed.
+    period_ns = 34_000_000
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        client = _Client(session, lift_m=0.002, period_ns=period_ns)
+        client.until_reply()
+        asked = client.call - 1
+
+    (sent,) = _session_requests(stand_in)
+    lifts = sent['observation/state_history'][:, 2] - LEFT_POSE.translation[2]
+    calls = asked - np.asarray(LAGS) * 1e9 / period_ns
+    assert not np.allclose(calls, np.round(calls))
+    np.testing.assert_allclose(lifts, 0.002 * calls, atol=1e-6)
 
 
 def test_a_state_lag_longer_than_the_composite_history_reads_the_sample_at_its_lag(start_server):
