@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -181,11 +181,17 @@ def scope_nodes(top: Iterable[ast.AST]) -> Iterator[ast.AST]:
         todo.extend(outer_parts(node) if isinstance(node, SCOPES) else ast.iter_child_nodes(node))
 
 
-class Tree:
-    """The Python files of the checkout, and the module that each import names."""
+def read_file(path: PurePosixPath) -> bytes:
+    return Path(path).read_bytes()
 
-    def __init__(self, paths: list[PurePosixPath]) -> None:
+
+class Tree:
+    """The Python files of a revision, and the module that each import names. `read` gives the text of a file: the
+    working tree's by default."""
+
+    def __init__(self, paths: list[PurePosixPath], read: Callable[[PurePosixPath], str | bytes] = read_file) -> None:
         self.paths = set(paths)
+        self.read = read
         self.by_module: dict[str, list[PurePosixPath]] = defaultdict(list)
         for path in paths:
             parts = path.parent.parts if path.stem == '__init__' else path.with_suffix('').parts
@@ -197,7 +203,7 @@ class Tree:
 
     def parsed(self, path: PurePosixPath) -> ast.Module:
         if path not in self._parsed:
-            self._parsed[path] = ast.parse(Path(path).read_bytes(), str(path))
+            self._parsed[path] = ast.parse(self.read(path), str(path))
         return self._parsed[path]
 
     def constants(self, path: PurePosixPath) -> set[str]:
@@ -394,31 +400,40 @@ def at_base(rev: str, path: PurePosixPath) -> str | None:
     return git('show', f'{rev}:{path}') if git('ls-tree', rev, '--', str(path)).strip() else None
 
 
+def constant_of(ref: KeyRef, tree: Tree) -> Owner | KeyRef:
+    """The constant that `ref` resolves to in `tree`, else `ref` itself."""
+    path = tree.module(ref.module)
+    found = tree.owner(path, ref.name) if path is not None else None
+    return ref if found is None else found
+
+
 def grown(base: str, registry: PurePosixPath, listing: PurePosixPath, listed: Listed, tree: Tree) -> list[str]:
     """Each entry that holds more reads than at the merge base, for a constant that the base registry names. A key
-    compares by the constant that it resolves to in `tree`, so a registry or a list that names a re-export of it
-    compares as the same key."""
+    compares by the constant that it resolves to, in the base tree for the base and in `tree` for the head, with each
+    file that git sees renamed at its new path. So a re-export or a moved module names the same key."""
     rev = git('merge-base', base, 'HEAD').strip()
-    base_owners, _ = resolve(load_registry(at_base(rev, registry) or ''), tree)
-
-    def owner(ref: KeyRef) -> Owner | KeyRef:
-        path = tree.module(ref.module)
-        return (tree.owner(path, ref.name) if path is not None else None) or ref
-
-    before: defaultdict[PurePosixPath, Counter[Owner | KeyRef]] = defaultdict(Counter)
-    for path, entries in read_list(at_base(rev, listing) or '{}').items():
-        for ref, count in entries.items():
-            before[path][owner(ref)] += count
     renamed = {}
     for line in git('diff', '-M', '--name-status', rev).splitlines():
         status, *paths = line.split('\t')
         if status.startswith('R'):
             renamed[PurePosixPath(paths[1])] = PurePosixPath(paths[0])
+    moved = {old: new for new, old in renamed.items()}
+    files = [PurePosixPath(p) for p in git('ls-tree', '-r', '-z', '--name-only', rev).split('\0') if p.endswith('.py')]
+    base_tree = Tree(files, lambda path: git('show', f'{rev}:{path}'))
+
+    def at_head(found: Owner | KeyRef) -> Owner | KeyRef:
+        return Owner(moved.get(found.path, found.path), found.name) if isinstance(found, Owner) else found
+
+    registered = {at_head(o) for o in resolve(load_registry(at_base(rev, registry) or ''), base_tree)[0]}
+    before: defaultdict[PurePosixPath, Counter[Owner | KeyRef]] = defaultdict(Counter)
+    for path, entries in read_list(at_base(rev, listing) or '{}').items():
+        for ref, count in entries.items():
+            before[path][at_head(constant_of(ref, base_tree))] += count
     faults = []
     for path, entries in sorted(listed.items()):
         for key, count in sorted(entries.items()):
-            was = before[renamed.get(path, path)][owner(key)]
-            if count > was and owner(key) in base_owners:
+            was = before[renamed.get(path, path)][constant_of(key, tree)]
+            if count > was and constant_of(key, tree) in registered:
                 faults.append(f'{path}: the list grows from {was} to {count} reads of {key}. Call the codec.')
     return faults
 

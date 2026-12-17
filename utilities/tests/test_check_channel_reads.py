@@ -243,6 +243,23 @@ def test_with_base_a_key_named_by_a_re_export_cannot_grow_its_entry(repo: Path):
     assert 'app.py: the list grows from 1 to 2 reads of pkg.exports:K. Call the codec.' in done.stdout
 
 
+def test_with_base_a_key_whose_module_moves_cannot_grow_its_entry(repo: Path):
+    write(repo, {'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    return msg[K]\n'})
+    listed(repo)
+    git(repo, 'add', '-A')
+    commit(repo)
+
+    git(repo, 'mv', 'pkg/proto.py', 'pkg/wire.py')
+    channel = CHANNEL.replace('pkg.proto:*', 'pkg.wire:*').replace('pkg/proto.py', 'pkg/wire.py')
+    two_reads = 'from pkg.wire import K\n\n\ndef f(msg):\n    return msg[K], msg[K]\n'
+    write(repo, {'channels.toml': channel, 'app.py': two_reads})
+    listed(repo)
+    done = run(repo, '--base', 'HEAD')
+
+    assert done.returncode == 1
+    assert 'app.py: the list grows from 1 to 2 reads of pkg.wire:K. Call the codec.' in done.stdout
+
+
 def test_with_base_a_new_channel_lists_its_reads(repo: Path):
     write(repo, {'channels.toml': '', 'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    return msg[K]\n'})
     commit(repo)
