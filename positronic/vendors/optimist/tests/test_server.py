@@ -19,7 +19,7 @@ from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.vendors.optimist import TASK_GRAPHS, codecs, server, wire
 from positronic.vendors.optimist.codecs import Camera
-from positronic.vendors.optimist.episode import HISTORY_SECONDS, frame_offsets_s
+from positronic.vendors.optimist.episode import HISTORY_SECONDS, Settle, frame_offsets_s
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, server_metadata
 
@@ -541,3 +541,16 @@ def test_on_the_abc_sim_rig_a_replan_after_the_graph_is_done_keeps_the_hold(star
     assert held == [None] * 80
     assert replanned is None
     assert len(_session_requests(stand_in)) == 2
+
+
+def test_the_settle_timeout_is_a_setting_of_the_model(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in, settle=Settle(timeout_s=0.5)) as model, _session(start_server, model) as session:
+        client = _Client(session, lift_m=0.003)
+        client.until_reply()
+        asked = client.call - 1
+        client.until_reply()
+        again = client.call - 1
+
+    end_ns = asked * PERIOD_NS + round((CALL_SEC + 45 / 30 + 0.5) * 1e9)
+    assert again == int(np.ceil(end_ns / PERIOD_NS))

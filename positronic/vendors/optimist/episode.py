@@ -17,11 +17,6 @@ HISTORY_FRAMES = 16
 HISTORY_SECONDS = 1.5
 # The history keeps this much more than it reads, so the oldest offset has a sample on each side.
 HISTORY_SLACK_S = 0.25
-# A request goes after the grasp points of both arms move slower than this, over this window, or this long after the
-# client plays the last chunk.
-SETTLE_SPEED_M_S = 0.02
-SETTLE_WINDOW_S = 0.12
-SETTLE_TIMEOUT_S = 2.0
 # A time this much before the first sample is still on it (`past_samples.START_TIME_TOLERANCE_S`).
 START_TOLERANCE_NS = 1
 NS = 1e9
@@ -94,10 +89,10 @@ class History:
         assert self._start_ns is not None, 'An empty history has no poses'
         return rows, query_ns < self._start_ns - START_TOLERANCE_NS
 
-    def speed(self, time_ns: int) -> float:
-        """The higher grasp-point speed of the two arms, in m/s, over the last `SETTLE_WINDOW_S` before `time_ns`; an
-        infinite speed with no earlier sample."""
-        (then,) = self._nearest(time_ns - to_ns([SETTLE_WINDOW_S]))
+    def speed(self, time_ns: int, window_s: float) -> float:
+        """The higher grasp-point speed of the two arms, in m/s, over the last `window_s` before `time_ns`; an infinite
+        speed with no earlier sample."""
+        (then,) = self._nearest(time_ns - to_ns([window_s]))
         now = self.latest
         if then.time_ns >= now.time_ns:
             return np.inf
@@ -105,16 +100,27 @@ class History:
         return float(np.linalg.norm(grasp_points(now.poses) - grasp_points(then.poses), axis=1).max()) / seconds
 
 
+@dataclass(frozen=True)
+class Settle:
+    """When the arms count as settled after a chunk: both grasp points move slower than `speed_m_s` over the last
+    `window_s`, or `timeout_s` passed after the chunk played. The defaults are those of Optimist's own client."""
+
+    speed_m_s: float = 0.02
+    window_s: float = 0.12
+    timeout_s: float = 2.0
+
+
 class ChunkClock:
     """When the next chunk is due, on the client's clock.
 
     A chunk starts when the client reads its answer, which the client reports as the time of the call. The next chunk
-    is due after the chunk plays and the arms settle, or `SETTLE_TIMEOUT_S` after it plays. Before the first chunk and
-    after the client drops its plan, a chunk is due at once.
+    is due after the chunk plays and the arms settle. Before the first chunk and after the client drops its plan, a
+    chunk is due at once.
     """
 
-    def __init__(self, chunk_s: float):
+    def __init__(self, chunk_s: float, settle: Settle):
         self._chunk_ns = round(chunk_s * NS)
+        self._settle = settle
         # The call that asked for the last chunk and its time, until the client reports how long that call took.
         self._asked: tuple[int, int] | None = None
         self._end_ns: int | None = None
@@ -133,13 +139,15 @@ class ChunkClock:
         """Forget the last chunk: the client dropped its plan."""
         self._asked = self._end_ns = None
 
-    def due(self, time_ns: int, speed_m_s: float) -> bool:
+    def due(self, time_ns: int, history: History) -> bool:
         if self._asked is not None:
             return False
         if self._end_ns is None:
             return True
-        settled = speed_m_s < SETTLE_SPEED_M_S or time_ns >= self._end_ns + round(SETTLE_TIMEOUT_S * NS)
-        return time_ns >= self._end_ns and settled
+        if time_ns < self._end_ns:
+            return False
+        timed_out = time_ns >= self._end_ns + round(self._settle.timeout_s * NS)
+        return timed_out or history.speed(time_ns, self._settle.window_s) < self._settle.speed_m_s
 
 
 def request(history: History, lags_s: Sequence[float], prompt: str) -> dict:

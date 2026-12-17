@@ -43,7 +43,7 @@ from positronic.policy.processors import (
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
 from positronic.vendors.optimist.codecs import OnDone, PromptMode, Rig
-from positronic.vendors.optimist.episode import HISTORY_SECONDS, NS, ChunkClock, History, Sample, request
+from positronic.vendors.optimist.episode import HISTORY_SECONDS, NS, ChunkClock, History, Sample, Settle, request
 from positronic.vendors.optimist.task_graph import (
     CHECKER_MODEL,
     Checker,
@@ -79,9 +79,9 @@ UPLOAD_SIZE = (640, 480)
 class _Episode:
     """One session: its history, when its next chunk is due, and the walk of its task graph in that mode."""
 
-    def __init__(self, walk: GraphWalk | None, on_done: OnDone, chunk_s: float):
+    def __init__(self, walk: GraphWalk | None, on_done: OnDone, chunk_s: float, settle: Settle):
         self.history = History()
-        self.clock = ChunkClock(chunk_s)
+        self.clock = ChunkClock(chunk_s, settle)
         self.walk = walk
         self.on_done = on_done
         # Whether the walk's step played a chunk that the checker has not seen.
@@ -111,11 +111,12 @@ class OptimistModel(Model):
     each call answers as the `on_done` of the session says.
     """
 
-    def __init__(self, server: OptimistServer, executed_actions: int, task_graphs: TaskGraphs | None):
+    def __init__(self, server: OptimistServer, executed_actions: int, task_graphs: TaskGraphs | None, settle: Settle):
         if not 0 < executed_actions <= ACTION_SHAPE[0]:
             raise ValueError(f'executed_actions must be from 1 to {ACTION_SHAPE[0]}, got {executed_actions}')
         self._server = server
         self._executed = executed_actions
+        self._settle = settle
         self._task_graphs = task_graphs
         self._episodes: dict[str, _Episode] = {}
 
@@ -130,7 +131,8 @@ class OptimistModel(Model):
         episode = self._episodes.get(session_id)
         if episode is None:
             walk = self._walk(obs[optimist.MODE], obs[optimist.TASK])
-            episode = self._episodes[session_id] = _Episode(walk, obs[optimist.ON_DONE], self._executed / FPS)
+            chunk_s = self._executed / FPS
+            episode = self._episodes[session_id] = _Episode(walk, obs[optimist.ON_DONE], chunk_s, self._settle)
         time_ns = obs[optimist.TIME_NS]
         episode.history.push(Sample(time_ns, obs[optimist.COMPOSITE], obs[optimist.POSES]))
         if obs[optimist.REPLAN]:
@@ -141,7 +143,7 @@ class OptimistModel(Model):
         episode.clock.finished(obs[optimist.FINISHED_CALLS])
         if episode.done:
             return episode.after_done()
-        if not (episode.history.covers(time_ns) and episode.clock.due(time_ns, episode.history.speed(time_ns))):
+        if not (episode.history.covers(time_ns) and episode.clock.due(time_ns, episode.history)):
             return None
         if episode.walk is not None and episode.unchecked:
             episode.walk.after_chunk(obs[optimist.FRAMES])
@@ -206,16 +208,28 @@ def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
 
 
 @cfn.config(
-    executed_actions=45, graphs_dir=None, checker_url='http://127.0.0.1:8856', checker_model=CHECKER_MODEL, max_chunks=5
+    executed_actions=45,
+    graphs_dir=None,
+    checker_url='http://127.0.0.1:8856',
+    checker_model=CHECKER_MODEL,
+    max_chunks=5,
+    settle=cfn.Config(Settle),
 )
 def optimist_model(
-    url: str, executed_actions: int, graphs_dir: str | None, checker_url: str, checker_model: str, max_chunks: int
+    url: str,
+    executed_actions: int,
+    graphs_dir: str | None,
+    checker_url: str,
+    checker_model: str,
+    max_chunks: int,
+    settle: Settle,
 ) -> OptimistModel:
     """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
 
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir` and asks the
     checker model `checker_model` at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop.
-    The load reads the graphs, waits for each server, then sends Optimist one request, which compiles its model.
+    `settle` says when the arms count as settled after a chunk. The load reads the graphs, waits for each server,
+    then sends Optimist one request, which compiles its model.
     """
     graphs = None if graphs_dir is None else load_task_graphs(Path(graphs_dir))
     optimist_down = (OSError, TimeoutError, WebSocketException, OptimistError)
@@ -232,7 +246,7 @@ def optimist_model(
             _wait_for(checker.probe, (CheckerError,), f'The checker at {checker_url}')
         warm = warm_request(server.metadata)
         run_with_progress(lambda: server.infer(warm, COMPILE_TIMEOUT_S), 'Warming up Optimist')
-        return OptimistModel(server, executed_actions, task_graphs)
+        return OptimistModel(server, executed_actions, task_graphs, settle)
     except BaseException:
         server.close()
         if task_graphs is not None:
