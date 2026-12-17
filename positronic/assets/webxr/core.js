@@ -77,32 +77,43 @@ export function controllerSample(position, orientation, buttons, presses) {
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
 // (`positronic.drivers.webxr`)
 const SIGNAL = 'webrtc';
+// The type of the setup message that gives the ICE servers, which the service sends first on each socket
+const ICE_SERVERS = 'ice_servers';
 
-// The WebRTC setup messages on the controller socket. Another channel of setup messages gives the same surface:
-// `isOpen`, `send(message)`, and the handlers `onopen` and `onmessage`
+// The WebRTC setup messages on the controller socket. The channel is ready when the service gave the ICE servers of
+// the socket. Another channel of setup messages gives the same surface: `isReady`, `iceServers`, `send(message)`, and
+// the handlers `onready` and `onmessage`
 export class SocketSignaling {
   constructor() {
     this.socket = null;
-    this.onopen = null;
+    this.iceServers = null;
+    this.onready = null;
     this.onmessage = null;
   }
 
   // Carry the setup messages on `socket`, in place of the socket before it
   attach(socket) {
     this.socket = socket;
-    socket.onopen = () => this.onopen?.();
+    this.iceServers = null;
     socket.onmessage = (event) => {
       const data = JSON.parse(event.data);
-      if (SIGNAL in data) this.onmessage?.(data[SIGNAL]);
+      if (!(SIGNAL in data)) return;
+      const message = data[SIGNAL];
+      if (message.type !== ICE_SERVERS) {
+        this.onmessage?.(message);
+        return;
+      }
+      this.iceServers = message.iceServers;
+      this.onready?.();
     };
   }
 
-  get isOpen() {
-    return this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+  get isReady() {
+    return this.iceServers !== null && this.socket.readyState === WebSocket.OPEN;
   }
 
   send(message) {
-    if (this.isOpen) this.socket.send(JSON.stringify({ [SIGNAL]: message }));
+    if (this.isReady) this.socket.send(JSON.stringify({ [SIGNAL]: message }));
   }
 }
 

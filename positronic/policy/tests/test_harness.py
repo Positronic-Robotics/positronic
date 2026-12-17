@@ -1,13 +1,14 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import json
 import re
 import threading
 import time
 import traceback
 from contextlib import contextmanager
 from contextvars import copy_context
-from dataclasses import replace
+from dataclasses import asdict, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -24,6 +25,7 @@ from pimm.tests.testing import Passive, wire_call
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
 from pimm.world import VirtualClock
 from positronic import keys, telemetry, telemetry_keys, wire
+from positronic.cli.eval.timing_report import WaypointReport, timing_report
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import Episode, EpisodeWriter
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -2152,27 +2154,63 @@ def test_the_harness_stops_counting_collections_when_it_stops(episode_harness, t
     assert gc.callbacks == callbacks
 
 
-def test_the_episode_span_carries_the_holds_of_the_schedule(episode_harness, tmp_path):
-    h = episode_harness
-
-    class Held(Policy):
+def test_the_timing_report_reads_the_account_of_the_schedule_from_the_episode_span(tmp_path):
+    class Move(Policy):
         def run(self, runtime):
-            runtime.set_metadata(f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}', 250.0)
-            runtime.set_metadata(f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}', 150.0)
-            yield
-            while True:
-                yield Step({}, runtime.time_ns + 10_000_000)
+            return Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)).run(
+                runtime, lambda obs: [{MOTOR: 1}, {MOTOR: 2}]
+            )
 
-    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-holds'):
-        h.observation.emit(1)
-        h.caller(Rollout(Task('move', None), Held(), None))
-        next(h.loop)
-        h.world.request_stop()
-        list(h.loop)
-    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
-    episode = next(s for s in spans if s.name == telemetry_keys.SPAN_EPISODE)
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS] == 250.0
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == 150.0
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-schedule'):
+        with pimm.World(virtual_time=True) as world:
+            motion = Motion()
+            embodiment = Embodiment(
+                descriptor='schedule-test',
+                observations={POSITION: Observation(motion.position, None)},
+                commands={MOTOR: Command(motion.command, None)},
+                prepare_handlers={},
+                static_meta={},
+                meta_source=None,
+                simulated=True,
+            )
+            harness = Harness(embodiment)
+            wire.wire_embodiment(world, harness, embodiment)
+            caller = world.pair(harness.perform_task)
+            loop = world.start([harness, motion])
+            answer = caller(Rollout(Task('move', 0.21), Move(), LocalDatasetWriter(tmp_path / 'dataset')))
+            try:
+                for _ in range(1000):
+                    next(loop)
+                    if answer.done():
+                        break
+                answer.result()
+            finally:
+                world.request_stop()
+                list(loop)
+    static = LocalDataset(tmp_path / 'dataset')[0].static
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    episode = next(span for span in spans if span.name == telemetry_keys.SPAN_EPISODE)
+
+    def recorded(name: str):
+        return static[f'{policy_keys.POLICY_META}.{eval_keys.SCHEDULE}.{name}']
+
+    emitted, dropped = recorded(eval_keys.EMITTED), recorded(eval_keys.DROPPED)
+    assert emitted > 0
+    timing_report(run_dir=str(tmp_path), gpu_policy_log=None)
+    summary = json.loads((tmp_path / 'timing_summary.json').read_text())
+    assert summary['waypoints'] == asdict(
+        WaypointReport(
+            episodes=1,
+            scheduled=recorded(eval_keys.SCHEDULED),
+            emitted=emitted,
+            dropped=dropped,
+            dropped_share=dropped / (emitted + dropped),
+            mean_late_ms=recorded(eval_keys.LATE_SUM_MS) / emitted,
+            max_late_ms=recorded(eval_keys.LATE_MAX_MS),
+        )
+    )
+    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS] == recorded(eval_keys.HOLD_SUM_MS)
+    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == recorded(eval_keys.HOLD_MAX_MS)
 
 
 def test_a_submitted_call_carries_the_age_of_the_oldest_camera_frame(tmp_path):

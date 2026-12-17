@@ -308,6 +308,12 @@ def test_an_eval_that_names_only_the_yam_renders_the_three_yam_cameras(listing):
     assert cameras <= set(ev.embodiment.observations)
 
 
+def test_a_yam_abc_eval_has_a_descriptor_of_its_own(listing):
+    ev = robolab_cfg.banana_in_bowl.override(robot=robolab_keys.YAM_ABC).instantiate()
+
+    assert ev.embodiment.descriptor == 'remote.robolab.abc.yam_bimanual'
+
+
 def test_a_yam_eval_with_a_droid_camera_set_fails():
     with pytest.raises(ValueError, match='camera sets'):
         robolab_cfg.yam_banana_in_bowl.override(cameras=robolab_keys.WRIST_LEFT).instantiate()

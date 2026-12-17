@@ -351,6 +351,7 @@ class TrajectoryPlayer(Policy):
             self._runtime = runtime
             self._scheduled = 0
             self._sorted_late_ns: list[int] = []
+            self._late_sum_ns = 0
             self._gap_max_ns = 0
             self._last_emit_ns: int | None = None
             self._round_due_ns: int | None = None
@@ -381,7 +382,9 @@ class TrajectoryPlayer(Policy):
             if planned is not None:
                 self._scheduled += planned
             if self._round_due_ns is not None:
-                insort(self._sorted_late_ns, now_ns - self._round_due_ns)
+                late_ns = now_ns - self._round_due_ns
+                insort(self._sorted_late_ns, late_ns)
+                self._late_sum_ns += late_ns
                 if sent:
                     if self._last_emit_ns is None:
                         self._end_hold(now_ns)
@@ -406,6 +409,7 @@ class TrajectoryPlayer(Policy):
                 eval_keys.SCHEDULED: self._scheduled,
                 eval_keys.EMITTED: len(self._sorted_late_ns),
                 eval_keys.DROPPED: self._scheduled - len(self._sorted_late_ns) - queued,
+                eval_keys.LATE_SUM_MS: self._late_sum_ns / 1e6,
                 eval_keys.HOLD_SUM_MS: self._hold_sum_ns / 1e6,
                 eval_keys.HOLD_MAX_MS: self._hold_max_ns / 1e6,
             }

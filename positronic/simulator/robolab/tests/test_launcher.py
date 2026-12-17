@@ -230,6 +230,7 @@ def test_a_robot_reaches_the_server_as_a_name_a_config_or_an_instance(spawned, s
     [
         (robolab_cfg.benchmark, robolab_keys.DROID, 'droid_env:DroidEnv'),
         (robolab_cfg.yam_benchmark, robolab_keys.YAM, 'yam_env:YamEnv'),
+        (robolab_cfg.yam_abc_bottles_in_bin, robolab_keys.YAM_ABC, 'yam_env:YamAbcEnv'),
     ],
 )
 def test_the_robot_a_platform_reads_from_a_named_config_is_a_name_that_the_launcher_serves(spawned, config, name, env):
@@ -242,14 +243,14 @@ def test_the_robot_a_platform_reads_from_a_named_config_is_a_name_that_the_launc
 
 
 def test_an_unknown_robot_name_fails_before_any_spawn(spawned):
-    with pytest.raises(ValueError, match=r"one of \('droid', 'yam'\), not 'franka'"):
+    with pytest.raises(ValueError, match=r"one of \('droid', 'yam', 'yam_abc'\), not 'franka'"):
         launcher.serve_robolab(robot='franka')
 
     assert spawned == []
 
 
 def test_an_eval_of_an_unknown_robot_name_fails(served):
-    with pytest.raises(ValueError, match=r"one of \('droid', 'yam'\), not 'franka'"):
+    with pytest.raises(ValueError, match=r"one of \('droid', 'yam', 'yam_abc'\), not 'franka'"):
         robolab_cfg.banana_in_bowl.override(robot='franka').instantiate()
 
     assert served == []

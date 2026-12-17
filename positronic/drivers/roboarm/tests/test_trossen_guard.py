@@ -10,6 +10,7 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
+from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.roboarm import BoxSide, GuardReport, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import (
@@ -22,7 +23,7 @@ from positronic.drivers.roboarm.guard import (
     shared_box,
 )
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _drain, _held, _homed, _settle
+from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _answered, _drain, _held, _homed, _settle
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen.guard import TrossenGuard
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
@@ -157,6 +158,26 @@ def test_a_box_that_the_arm_at_rest_breaks_is_refused():
     raised = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.05)})
     with pytest.raises(ValueError, match='rest'):
         trossen_driver.Robot('192.168.1.4', HOME.tolist(), guard=Guard(raised), connect=lambda ip: FakeArm())
+
+
+def test_the_trossen_config_takes_its_guard_as_the_third_argument():
+    raised = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.05)})
+    with pytest.raises(ValueError, match='rest'):
+        roboarm_cfg.trossen.target('192.168.1.4', HOME.tolist(), Guard(raised))
+
+
+def test_a_ready_call_fails_while_the_guard_holds_the_arm_short_of_home(world):
+    arm = FakeArm()
+    driver = trossen_driver.Robot('192.168.1.4', BELOW.tolist(), guard=Guard(DESK), connect=lambda ip: arm)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    loop = driver.run(StopFlag(), MockClock())
+
+    short = caller(None)
+    _answered(loop, short)
+    with pytest.raises(RuntimeError, match='short of'):
+        short.result()
+    assert _gripper_height(arm.get_robot_output().joint.arm.positions) >= -1e-3
 
 
 def _moved(world, guard: Guard | None, target: np.ndarray) -> tuple[MoveStatus, np.ndarray]:

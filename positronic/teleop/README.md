@@ -52,6 +52,18 @@ name. Use the address of the network that the phone or the headset is on. Open p
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
 from the headset in.
 
+With no STUN or TURN server, the headset must reach an address of the laptop, as on a LAN or a VPN.
+`--webxr.ice_servers_file=<file>` gives the servers. The file is a JSON list in the form of `iceServers` in the browser:
+
+```json
+[{"urls": "stun:stun.example.org:3478"},
+ {"urls": "turn:turn.example.org:3478?transport=udp", "username": "<user>", "credential": "<credential>"}]
+```
+
+The service reads the file when it starts, and sends the list to the page, so the page and the service use the same
+servers. The file holds a credential, so the service refuses a file that all users can read, or that another user can
+change. The service uses only the first STUN URL and the first TURN URL. It uses a `turns:` URL only over TCP.
+
 The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
 with the key. A page with no key or a wrong key shows "This page is not paired". The page moves the key from its URL to
 the browser storage, so a reload and later visits to `/` use the stored key. The service keeps the key in a file in the
@@ -377,24 +389,26 @@ A rig run uses the same policy, with the eval of the rig in place of `amazon_abc
 
 ## Collect demonstrations on the Trossen WidowX AI
 
-`teleop_trossen` drives one Trossen WidowX AI arm from the right controller. It sets `operator_position` to `BACK`:
-stand behind the arm and look the way it reaches. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out
-of the target and lags the hand by 32 ms. The station has no camera, so the person sees no video.
+`teleop_trossen` drives the two arms of `cfg.embodiment.trossen`, as `teleop_yam` drives the YAM: stand behind the
+arms. It shows the same three cameras. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out of the
+target and lags the hand by 32 ms. The embodiment also records `image.exterior_2`. The station's environment names the
+USB serial of each D405 camera in `TROSSEN_TOP_D405_SERIAL`, `TROSSEN_BOTTOM_D405_SERIAL`,
+`TROSSEN_WRIST_LEFT_D405_SERIAL` and `TROSSEN_WRIST_RIGHT_D405_SERIAL`.
 
 1. Start `positronic teleop` with the Quest config, as in MuJoCo.
-2. Start a run on the station, with the address of the arm controller:
+2. Start a run on the station, with the address of each arm controller:
 
    ```bash
-   uv run --locked --extra trossen positronic eval run \
-     --eval=@positronic.cfg.eval.real.trossen.single --eval.trial_count=10 \
-     --eval.embodiment.robot_arm.ip=192.168.1.4 \
+   uv run --locked --extra hardware --extra trossen positronic eval run \
+     --eval=@positronic.cfg.eval.real.trossen.bimanual --eval.trial_count=10 \
+     --eval.embodiment.left_ip=192.168.1.4 --eval.embodiment.right_ip=192.168.1.5 \
      --policy=@positronic.cfg.policy.teleop_trossen \
      --output_dir=~/datasets/trossen_demos
    ```
 
-   Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` and opens the gripper before Ready. At the end of the run
-   the arm goes back to its rest pose, because the controller holds the arm only there.
-3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
+   Each trial moves both arms to `TROSSEN_NOMINAL_JOINTS` and opens the grippers before Ready. At the end of the run
+   the arms go back to their rest pose, because the controller holds an arm only there.
+3. In the headset, use the controls of the bimanual YAM.
 
 ## Time a run with no person
 

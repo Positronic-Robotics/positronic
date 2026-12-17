@@ -40,6 +40,8 @@ FORMS = {
     'imported under another name': 'from enum import IntEnum as Numbered\nclass State(Numbered):\n    IDLE = 0\n',
     'annotated assignment': 'class State(IntEnum):\n    INVALID = 0\n    IDLE: int = 0\n    RUN: int\n',
     'several targets': 'class State(IntEnum):\n    INVALID = 0\n    A = B = 1\n    C, D = 2, 0\n',
+    'several targets of one auto()': 'class State(IntEnum):\n    INVALID = -1\n    A = B = auto()\n    C = auto()\n',
+    'a docstring and an ellipsis': 'class State(IntEnum):\n    """The state."""\n    ...\n    INVALID = 0\n',
     'auto from 1': 'class State(IntEnum):\n    IDLE = auto()\n    RUN = enum.auto()\n',
     'auto after INVALID': 'class State(IntEnum):\n    INVALID = 0\n    IDLE = auto()\n',
     'auto after the largest value': (
@@ -94,6 +96,18 @@ def test_a_subclass_of_an_enum_base_in_a_module_without_an_enum_class_is_checked
         Path('state.py'): 'from base import Base\nclass State(Base):\n    IDLE = 0\n',
     }
     assert violations(sources) == [Violation(Path('state.py'), 2, 'State', 'gives 0 to IDLE')]
+
+
+@pytest.mark.parametrize('order', [1, -1])
+def test_enum_bases_of_one_name_in_two_modules_give_their_subclasses_the_strictest_kind(order):
+    sources = {
+        Path('numbered.py'): (
+            'from enum import IntEnum, auto\nclass Base(IntEnum):\n    pass\nclass State(Base):\n    IDLE = auto()\n'
+        ),
+        Path('named.py'): 'from enum import Enum\nclass Base(Enum):\n    pass\n',
+    }
+    found = violations(dict(list(sources.items())[::order]))
+    assert found == [Violation(Path('numbered.py'), 4, 'State', 'has no member INVALID = 0')]
 
 
 def test_a_module_that_names_no_enum_class_is_not_parsed():
@@ -177,6 +191,10 @@ def test_a_plain_enum_with_an_integer_literal_is_checked():
             'has an _ignore_ that the check cannot read',
         ),
         (
+            "class State(IntEnum):\n    INVALID = 0\n    locals().update({'IDLE': 0})\n",
+            'has a statement at line 5 that the check does not read',
+        ),
+        (
             "State = IntEnum('State', [('IDLE', 0)])\n",
             'is made by a call to an enum class, which the check does not read; write a class statement',
         ),
@@ -184,6 +202,14 @@ def test_a_plain_enum_with_an_integer_literal_is_checked():
 )
 def test_a_form_the_check_cannot_read_fails(source, problem):
     assert [found for _, found in problems(source)] == [problem]
+
+
+@pytest.mark.parametrize(
+    'source', ["State = IntEnum('State', [('IDLE', 0)])\n", "State = IntEnum(value='State', names={'IDLE': 0})\n"]
+)
+def test_an_enum_made_by_a_call_is_named_by_its_first_argument_or_its_value_keyword(source):
+    problem = 'is made by a call to an enum class, which the check does not read; write a class statement'
+    assert problems(source) == [('State', problem)]
 
 
 def test_check_splits_new_violations_from_stale_entries():
@@ -198,26 +224,64 @@ def test_check_splits_new_violations_from_stale_entries():
     assert stale == [(Path('fixed.py'), 'Fixed'), (Path('gone.py'), 'Gone')]
 
 
-def test_main_fails_with_the_rule_and_each_stale_entry(tmp_path, monkeypatch, capsys):
-    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
-    (tmp_path / 'robot.py').write_text('from enum import IntEnum\n\n\nclass Status(IntEnum):\n    AVAILABLE = 0\n')
-    subprocess.run(['git', '-C', str(tmp_path), 'add', 'robot.py'], check=True)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(check_int_enum_zero, 'GRANDFATHERED', frozenset({(Path('gone.py'), 'Gone')}))
+LIST = check_int_enum_zero.LIST_PATH.as_posix()
+BROKEN = 'class {}(IntEnum):\n    IDLE = 0\n'
 
-    assert check_int_enum_zero.main() == 1
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == 'robot.py:4: Status gives 0 to AVAILABLE'
+
+def _commit(root: Path, files: dict[str, str]) -> str:
+    """Write the files into a repository at `root`, commit them, and return the sha."""
+    git = ['git', '-C', str(root), '-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false']
+    subprocess.run([*git, 'init', '-q'], check=True)
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    subprocess.run([*git, 'add', '-A'], check=True)
+    subprocess.run([*git, 'commit', '-qm', 'change'], check=True)
+    return subprocess.run([*git, 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_main_fails_with_the_rule_and_each_stale_entry(tmp_path, monkeypatch, capsys):
+    _commit(
+        tmp_path, {'robot.py': HEADER + 'class Status(IntEnum):\n    AVAILABLE = 0\n', LIST: '"gone.py" = ["Gone"]\n'}
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('RATCHET_BASE', raising=False)
+
+    assert check_int_enum_zero.main([]) == 1
+    out, err = capsys.readouterr()
+    lines = out.splitlines()
+    assert lines[0] == 'robot.py:3: Status gives 0 to AVAILABLE'
     assert lines[1:3] == check_int_enum_zero.RULE.splitlines()
-    assert lines[3].startswith('gone.py: Gone no longer breaks the rule; remove its entry from GRANDFATHERED')
+    assert lines[3] == f'gone.py: Gone no longer breaks the rule; remove its entry from {LIST}'
+    assert "base 'origin/main' does not resolve; the list is not compared with a base" in err
 
 
 def test_main_passes_on_an_enum_that_keeps_the_rule(tmp_path, monkeypatch, capsys):
-    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
-    (tmp_path / 'robot.py').write_text('from enum import IntEnum\n\n\nclass Status(IntEnum):\n    INVALID = 0\n')
-    subprocess.run(['git', '-C', str(tmp_path), 'add', 'robot.py'], check=True)
+    _commit(tmp_path, {'robot.py': HEADER + 'class Status(IntEnum):\n    INVALID = 0\n'})
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(check_int_enum_zero, 'GRANDFATHERED', frozenset())
 
-    assert check_int_enum_zero.main() == 0
+    assert check_int_enum_zero.main(['--base', 'HEAD']) == 0
+    assert capsys.readouterr().out == ''
+
+
+def test_an_entry_that_the_base_list_does_not_hold_fails(tmp_path, monkeypatch, capsys):
+    base = _commit(tmp_path, {'robot.py': HEADER + BROKEN.format('Old'), LIST: '"robot.py" = ["Old"]\n'})
+    _commit(
+        tmp_path,
+        {'robot.py': HEADER + BROKEN.format('Old') + BROKEN.format('New'), LIST: '"robot.py" = ["New", "Old"]\n'},
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert check_int_enum_zero.main(['--base', base]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f'robot.py: New is not in {LIST} at {base}; fix the enum instead of adding an entry'
+
+
+def test_an_entry_that_leaves_the_list_passes(tmp_path, monkeypatch, capsys):
+    fixed = 'class Fixed(IntEnum):\n    INVALID = 0\n    IDLE = 1\n'
+    base = _commit(tmp_path, {'robot.py': HEADER + BROKEN.format('Old'), LIST: '"robot.py" = ["Fixed", "Old"]\n'})
+    _commit(tmp_path, {'robot.py': HEADER + BROKEN.format('Old') + fixed, LIST: '"robot.py" = ["Old"]\n'})
+    monkeypatch.chdir(tmp_path)
+
+    assert check_int_enum_zero.main(['--base', base]) == 0
     assert capsys.readouterr().out == ''
