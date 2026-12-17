@@ -1,5 +1,5 @@
 import struct
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -214,6 +214,87 @@ class GuardTally:
     @property
     def report(self) -> GuardReport:
         return GuardReport(dict(self._bindings), self._self_bindings, dict(self._deepest), self._committed_target)
+
+
+class ArmGuard:
+    """The checks of one arm on the ``shared_kinematics`` guard that ``take`` sets: the clip of each move, the step of
+    each tick, the report since the guard took a box with a side, and the box as the arm meta holds it."""
+
+    _guard: 'sk.Guard'  # set by `take`, which each subclass calls as it is made
+
+    def __init__(self) -> None:
+        self._tally: GuardTally | None = None
+        self._bounds_meta: dict[str, Any] | None = None
+        # The capsule sets of other bodies last given, and the same as `shared_kinematics` bodies
+        self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
+
+    def take(self, guard: 'sk.Guard', box: 'sk.Box | None', base_pose: np.ndarray) -> None:
+        """Check with ``guard`` from now on, and start a new report where ``box`` has a side. ``base_pose`` places the
+        arm base in the frame of ``box``."""
+        planes = [] if box is None else box.planes()
+        self._guard = guard
+        self._tally = GuardTally() if box is not None and box.sides else None
+        self._bounds_meta = None
+        if box is not None and planes:
+            speed, cap = box.touch_speed, box.press_cap
+            self._bounds_meta = workspace_bounds_meta(
+                planes, base_pose, speed, cap, bounds_hash(planes, base_pose, speed, cap)
+            )
+
+    @property
+    def report(self) -> GuardReport | None:
+        """The report since the guard took its box; None with no side."""
+        return None if self._tally is None else self._tally.report
+
+    @property
+    def bounds_meta(self) -> dict[str, Any] | None:
+        """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no side."""
+        return self._bounds_meta
+
+    def record_depth(self, q: np.ndarray) -> None:
+        """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q``."""
+        if self._tally is not None:
+            self._tally.record_depth(self._guard.distances(q))
+
+    def _bodies(self, others: Sequence[np.ndarray]) -> list[list['sk.WorldCapsule']]:
+        """``others`` as the other bodies of ``shared_kinematics``; the last ones are kept, as they seldom change."""
+        held, bodies = self._others
+        if len(held) != len(others) or any(a is not b for a, b in zip(held, others, strict=True)):
+            import shared_kinematics as sk  # noqa: PLC0415
+
+            bodies = [[sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in other] for other in others]
+            self._others = (list(others), bodies)
+        return bodies
+
+    def clip(self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = ()) -> np.ndarray:
+        """The joints on the straight move from ``q_from`` toward ``q_to`` where the first check stops it.
+
+        ``others`` are capsule sets of other bodies, as ``yam.arm_to_arm`` gives them.
+        """
+        return np.asarray(self._guard.clip(q_from, q_to, self._bodies(others)).q, dtype=np.float64)
+
+    def commit(
+        self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = (), *, count: bool = True
+    ) -> np.ndarray:
+        """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
+        counts the cut."""
+        clip = self._guard.clip(q_from, q_to, self._bodies(others))
+        if self._tally is None:
+            return np.asarray(clip.q, dtype=np.float64)
+        return self._tally.commit(q_to, clip, count=count)
+
+    def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
+        """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last.
+
+        The step slows near a side at the joints sent and at the joints read, so a joint that sags past a floor does
+        not step farther out.
+        """
+        clipped = self.clip(sent, target)
+        step = clipped - sent
+        if not np.any(step):
+            return clipped
+        scale = min(self._guard.speed_scale(sent, step, dt).s, self._guard.speed_scale(read, step, dt).s)
+        return sent + scale * step
 
 
 @dataclass(frozen=True)
