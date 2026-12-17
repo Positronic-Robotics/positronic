@@ -9,6 +9,7 @@ import importlib.util
 import json
 import logging
 import math
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -59,8 +60,16 @@ def load_scene_hook(hook: str, kwargs: dict[str, Any]) -> Callable[[Any], Any]:
     spec = importlib.util.spec_from_file_location(Path(path).stem, path)
     if spec is None or spec.loader is None:
         raise ValueError(f'The scene hook file {path} cannot be loaded')
+    if spec.name in sys.modules:
+        raise ValueError(f'The scene hook file {path} has the name of the loaded module {spec.name}; rename it')
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # A dataclass finds the globals of its module in sys.modules.
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[spec.name]
+        raise
     return functools.partial(getattr(module, name), **kwargs)
 
 

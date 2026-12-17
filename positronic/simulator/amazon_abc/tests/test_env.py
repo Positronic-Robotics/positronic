@@ -361,9 +361,55 @@ def test_a_scene_hook_file_is_loaded_with_its_keyword_arguments(env, tmp_path):
     hook_file.write_text('def install(env, bin_kind):\n    env.bin_kind = bin_kind\n')
     built = types.SimpleNamespace()
 
-    sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {'bin_kind': 'rig_bin'})(built)
+    try:
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {'bin_kind': 'rig_bin'})(built)
+    finally:
+        sys.modules.pop('layout', None)
 
     assert built.bin_kind == 'rig_bin'
+
+
+def test_a_scene_hook_file_with_a_dataclass_of_postponed_annotations_loads(env, tmp_path):
+    hook_file = tmp_path / 'layout_dataclass.py'
+    hook_file.write_text(
+        'from __future__ import annotations\n'
+        'import dataclasses\n\n'
+        '@dataclasses.dataclass\n'
+        'class Bin:\n    kind: str\n\n'
+        'def install(env, bin_kind):\n    env.bin = Bin(bin_kind)\n'
+    )
+    built = types.SimpleNamespace()
+
+    try:
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {'bin_kind': 'rig_bin'})(built)
+    finally:
+        sys.modules.pop('layout_dataclass', None)
+
+    assert built.bin.kind == 'rig_bin'
+
+
+def test_a_scene_hook_file_that_fails_to_load_can_load_after_a_fix(env, tmp_path):
+    hook_file = tmp_path / 'layout_broken.py'
+    hook_file.write_text('raise RuntimeError("broken")\n')
+    with pytest.raises(RuntimeError, match='broken'):
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {})
+    hook_file.write_text('def install(env):\n    env.fixed = True\n')
+    built = types.SimpleNamespace()
+
+    try:
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {})(built)
+    finally:
+        sys.modules.pop('layout_broken', None)
+
+    assert built.fixed
+
+
+def test_a_scene_hook_file_with_the_name_of_a_loaded_module_is_refused(env, tmp_path):
+    hook_file = tmp_path / 'json.py'
+    hook_file.write_text('def install(env):\n    pass\n')
+
+    with pytest.raises(ValueError, match='rename it'):
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {})
 
 
 def test_a_scene_hook_without_a_python_file_is_refused(env):
