@@ -280,10 +280,6 @@ def case_link(side: str) -> str:
     return f'{side}_d405'
 
 
-# The case mass and inertia, which PhysX cannot take as zero. ABC gives the mesh and the sphere 0.001 kg each.
-_CASE_MASS = 0.002
-_CASE_INERTIA = 1e-7
-
 # ABC's wrist D405, the body ``<side>_camera_d405`` of ABC's YAM model: pos (-0.0107, 0.095, 0.062) and quat (0.906,
 # 0.423, 0, 0) in ABC's ``link_6``, a mesh of rgba (0.22, 0.22, 0.24) and a 0.02 m sphere that collides. ABC's
 # ``link_6`` is at (0, 0, 0.0003) in ``WRIST_LINK``, turned by rows (0, -1, 0), (-1, 0, 0), (0, 0, -1).
@@ -547,6 +543,11 @@ def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str, fingers: Finger
     ET.SubElement(site_joint, 'parent', link=f'{side}_{WRIST_LINK}')
     ET.SubElement(site_joint, 'child', link=f'{side}_{GRIPPER_SITE}')
     return [*out, site, site_joint]
+
+
+# The case mass and inertia, which PhysX cannot take as zero. ABC gives the mesh and the sphere 0.001 kg each.
+_CASE_MASS = 0.002
+_CASE_INERTIA = 1e-7
 
 
 def _wrist_case(side: str, case: WristCase) -> list[ET.Element]:
