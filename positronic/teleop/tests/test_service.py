@@ -3239,8 +3239,8 @@ def test_the_headset_page_counts_each_press_of_a_button_once():
 
 def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
     """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+    frame that sends no controller. Each frame gives the button states and a tracked or emulated grip position,
+    a missing grip pose, or a missing viewer pose (the headset draws no frame).
 
     The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
     page hooks are those of the headset page."""
@@ -3278,7 +3278,7 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
       nextFrame(0, {
         session,
         getViewerPose: () => (pose === 'no_viewer_pose' ? null : { views: [view] }),
-        getPose: () => (pose === 'pose' ? { transform: identity } : null),
+        getPose: () => pose === 'no_grip_pose' ? null : { transform: identity, emulatedPosition: pose === 'emulated' },
       });
       const right = sent.length > before ? sent.at(-1).controllers.right : null;
       return right === null ? null : right.presses;
@@ -3759,6 +3759,12 @@ def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silen
     command_with = command.serve.override(silence_limit=0.1, open_window=False, notice=None)
     with pytest.raises(ValueError, match='stale_limit of the headset must not exceed silence_limit'):
         command_with.instantiate()
+
+
+@needs_node
+def test_the_headset_page_sends_no_controller_while_webxr_emulates_its_position():
+    frames = [([False], 'pose'), ([False], 'emulated'), ([False], 'pose')]
+    assert _presses_in_frames(frames) == [[0], None, [0]]
 
 
 @needs_node

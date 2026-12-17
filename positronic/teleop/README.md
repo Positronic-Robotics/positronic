@@ -124,6 +124,7 @@ A real rig uses wall time.
 5. Hold **B** for Complete or hold the stick for Give up.
 
 The headset shows the selected source. The rig can hold a command at a switch.
+The headset page treats a grip position that WebXR marks as emulated as a missing controller pose.
 Loss of a required controller pose or its buttons fails the trial, even while the model drives.
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
 Each new takeover session waits for Ready, including a reconnect.

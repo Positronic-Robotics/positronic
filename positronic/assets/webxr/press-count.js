@@ -25,10 +25,10 @@ export function countPresses(session, counters) {
   return Object.fromEntries(Object.entries(counters).map(([hand, counter]) => [hand, counter.counts]));
 }
 
-// The grip pose and the button values of the controller of `inputSource` in `frame`, or null when it has no pose there
+// Return null when WebXR has no tracked grip position for this controller.
 export function controllerInFrame(inputSource, frame, refSpace) {
   const gripPose = frame.getPose(inputSource.gripSpace, refSpace);
-  if (!gripPose) return null;
+  if (!gripPose || gripPose.emulatedPosition) return null;
   const { position, orientation } = gripPose.transform;
   const values = inputSource.gamepad ? inputSource.gamepad.buttons.map(b => b.value) : [];
   return { position, orientation, values };
