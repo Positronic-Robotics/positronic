@@ -230,7 +230,6 @@ class RobolabEnv(EnvProtocol):
             scene, device=args.device, num_envs=self._num_envs, instruction_type=instruction_type
         )
         self._disable_colliders()
-        self._dress()
         self._control_dt = self._env_cfg.sim.dt * self._env_cfg.decimation
         # The sim context's physics ``step`` and ``render`` are the two native phases inside ``env.step``;
         # re-wrapped per build (a fresh env brings a fresh SimulationContext) so their spans nest under the
@@ -283,9 +282,6 @@ class RobolabEnv(EnvProtocol):
         for prim in Usd.PrimRange(self._env.sim.stage.GetPrimAtPath(self._env.scene.env_ns)):
             if str(prim.GetPath()).endswith(self._DISABLED_COLLIDERS) and prim.HasAPI(UsdPhysics.CollisionAPI):
                 UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Set(False)
-
-    def _dress(self) -> None:
-        """Set the robot's render settings on the built env. The default keeps RTX's settings."""
 
     @abstractmethod
     def _register(self, task: str, cameras: str) -> None:

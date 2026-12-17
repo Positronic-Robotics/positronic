@@ -47,7 +47,10 @@ class YamEnv(RobolabEnv):
         # A library task registers by its file path, and keeps the YAM stand fixture.
         self._register_envs([self._catalog.register_target(task)])
 
-    def _dress(self) -> None:
+    def _build(
+        self, task: str, instruction_type: str, episode_length_s: float | None, cameras: str, num_envs: int
+    ) -> None:
+        super()._build(task, instruction_type, episode_length_s, cameras, num_envs)
         apply_look(self.STATION)
 
     def _bind_robot(self) -> None:

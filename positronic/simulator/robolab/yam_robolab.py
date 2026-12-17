@@ -113,21 +113,6 @@ def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     return Path(converter.usd_path), stand
 
 
-def _look_light_cfg(look: spec.Look) -> type:
-    """The light cfg of ``look``: one distant light pointing straight down. The ambient light is a render setting."""
-    sun = AssetBaseCfg(
-        prim_path='/World/look_sun',
-        spawn=sim_utils.DistantLightCfg(intensity=look.sun, color=(1.0, 1.0, 1.0), angle=0.53),
-        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, 5.0), rot=(1.0, 0.0, 0.0, 0.0)),
-    )
-    return configclass(type('_LookLightCfg', (), {'look_sun': sun}))
-
-
-@configclass
-class _NoBackgroundCfg:
-    """No background: the scene's own walls bound the views of a station with a look."""
-
-
 def apply_look(station: spec.Station) -> None:
     """Set the render settings of ``station``'s look, if it has one. A new env sets RTX's defaults again, so this runs
     after each build."""
@@ -321,6 +306,21 @@ YamJointPositionActionCfg = configclass(
 def _camera_names_cfg(station: spec.Station) -> type:
     """Names the three robot cameras for ``generate_image_obs_from_cameras``. The robot cfg spawns them."""
     return configclass(type('_YamCameraCfg', (), _cameras(station)))
+
+
+def _look_light_cfg(look: spec.Look) -> type:
+    """The light cfg of ``look``: one distant light pointing straight down. The ambient light is a render setting."""
+    sun = AssetBaseCfg(
+        prim_path='/World/look_sun',
+        spawn=sim_utils.DistantLightCfg(intensity=look.sun, color=(1.0, 1.0, 1.0), angle=0.53),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, 5.0), rot=(1.0, 0.0, 0.0, 0.0)),
+    )
+    return configclass(type('_LookLightCfg', (), {'look_sun': sun}))
+
+
+@configclass
+class _NoBackgroundCfg:
+    """No background: the scene's own walls bound the views of a station with a look."""
 
 
 def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: spec.Station) -> Any:
