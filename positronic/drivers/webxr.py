@@ -548,12 +548,16 @@ class WebXR(pimm.ControlSystem):
             return None
         return msg
 
+    # A page from an older service sends messages that a newer service refuses, so the browser must not run a
+    # cached copy of the page or its scripts without a check.
+    _NO_CACHE = {'Cache-Control': 'no-cache'}
+
     @staticmethod
     def _file_route(path):
         """A route handler that serves the file at ``path``."""
 
         async def serve():
-            return FileResponse(path)
+            return FileResponse(path, headers=WebXR._NO_CACHE)
 
         return serve
 
@@ -569,8 +573,8 @@ class WebXR(pimm.ControlSystem):
             if request.url.query:
                 return RedirectResponse('/')
             if self.frontend is Frontend.HEADSET:
-                return FileResponse(utils.package_assets_path('assets/webxr/index.html'))
-            return FileResponse(utils.package_assets_path('assets/webxr_phone/index.html'))
+                return FileResponse(utils.package_assets_path('assets/webxr/index.html'), headers=self._NO_CACHE)
+            return FileResponse(utils.package_assets_path('assets/webxr_phone/index.html'), headers=self._NO_CACHE)
 
         @app.get(STATE_PATH)
         async def page_state():
@@ -599,7 +603,9 @@ class WebXR(pimm.ControlSystem):
         @app.get('/session-mode.js')
         async def session_mode():
             return Response(
-                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n', media_type='text/javascript'
+                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n',
+                media_type='text/javascript',
+                headers=self._NO_CACHE,
             )
 
     def _add_controller_route(
