@@ -309,12 +309,6 @@ class RemotePolicy(Policy):
                 )
 
     @staticmethod
-    def _without_unasked(obs: Obs, asked: Needs) -> Obs:
-        """``obs`` without each observation of ``keys.ON_ASK_PREFIXES`` that ``asked`` does not name."""
-        unasked = [name for name in obs if name.startswith(keys.ON_ASK_PREFIXES) and name not in asked.observations]
-        return OverlayMapping(obs, remove=unasked) if unasked else obs
-
-    @staticmethod
     def _close_stack(execution: ExecutionRuntime | None, run: PolicyRun | None) -> None:
         """Drain calls before closing the run that owns their resources."""
         if execution is not None:
@@ -329,6 +323,12 @@ class RemotePolicy(Policy):
         if any(k == policy_keys.SERVER or k.startswith(f'{policy_keys.SERVER}.') for k in stack):
             raise ValueError('The client stack cannot supply server metadata')
         return stack
+
+    @staticmethod
+    def _without_unasked(obs: Obs, asked: Needs) -> Obs:
+        """``obs`` without each observation of ``keys.ON_ASK_PREFIXES`` that ``asked`` does not name."""
+        unasked = [name for name in obs if name.startswith(keys.ON_ASK_PREFIXES) and name not in asked.observations]
+        return OverlayMapping(obs, remove=unasked) if unasked else obs
 
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
