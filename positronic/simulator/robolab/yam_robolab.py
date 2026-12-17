@@ -109,7 +109,7 @@ def _bind_finger_friction(stage: Any, fingers: spec.Fingers) -> None:
         for part in Usd.PrimRange(prim)
         if part.HasAPI(UsdPhysics.CollisionAPI)
     }
-    for box, friction in (('pad', fingers.pad_friction), ('carriage', fingers.carriage_friction)):
+    for box, friction in ((spec.PAD_BOX, fingers.pad_friction), (spec.CARRIAGE_BOX, fingers.carriage_friction)):
         if friction is None:
             continue
         material = UsdShade.Material.Define(stage, root.GetPath().AppendPath(f'PhysicsMaterials/finger_{box}'))
