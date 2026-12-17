@@ -152,10 +152,10 @@ class OptimistStandIn:
 
 @dataclass
 class CheckerStandIn:
-    """A checker server on a free port of loopback. It answers each question with the next of `replies`, the text of
-    the model's message, and records each request body."""
+    """A checker server on a free port of loopback. It answers each question with the next of `replies`, and records
+    each request body. A reply is the text of the model's message, or an HTTP error status."""
 
-    replies: list[str]
+    replies: list[str | None | int]
     model: str = 'inkling-2-mini'
     requests: list[dict[str, Any]] = field(default_factory=list)
 
@@ -177,7 +177,11 @@ class CheckerStandIn:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 stand_in.requests.append(body)
-                self._send({'choices': [{'message': {'content': stand_in.replies.pop(0)}}]})
+                reply = stand_in.replies.pop(0)
+                if isinstance(reply, int):
+                    self.send_error(reply)
+                    return
+                self._send({'choices': [{'message': {'content': reply}}]})
 
             def log_message(self, format, *args):
                 pass

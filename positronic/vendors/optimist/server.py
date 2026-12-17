@@ -154,6 +154,9 @@ class OptimistModel(Model):
         episode.history.push(Sample(time_ns, obs[optimist.COMPOSITE], obs[optimist.POSES]))
         if obs[optimist.REPLAN]:
             episode.clock.drop()
+            if episode.walk is not None and episode.unchecked:
+                episode.walk.cut_short()
+                episode.unchecked = False
         episode.clock.finished(obs[optimist.FINISHED_CALLS])
         if episode.done:
             return episode.after_done()

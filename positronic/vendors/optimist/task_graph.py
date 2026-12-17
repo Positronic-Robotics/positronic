@@ -2,14 +2,15 @@
 
 A task graph is the JSON file that Optimist's `apps/planner_harness/planner/bake.py` writes, one file per task. Each
 step gives the Now/Next prompt, the camera and the yes/no question of the checker, and the step that follows each
-end of its loop. A loop plays one chunk after the other, and asks the checker after each chunk:
+end of its loop. A loop plays one chunk after the other, and asks the checker after each chunk. The loop ends:
 
-- `on_yes`: the checker answered yes;
-- `on_limit`: the loop played `max_chunks` chunks with no yes.
+- on a yes: the walk goes to `on_yes`;
+- after `max_chunks` chunks with no yes: the walk goes to `on_limit`;
+- on another answer, a checker failure, or a chunk that the client cuts short: the step runs again.
 
 A target is a step id, or `done`, which ends the episode. A step runs at most `max_visits` loops; after that the walk
-goes to its `on_exhausted` target. The rules are those of Optimist's `task_graph.GraphRunner`, without the planner
-model and the failure question.
+goes to its `on_exhausted` target. These are the rules of Optimist's `task_graph.GraphRunner`, with no planner model
+and no failure question.
 """
 
 import base64
@@ -18,7 +19,6 @@ import logging
 from collections import Counter
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
 
 import httpx
 import numpy as np
@@ -140,8 +140,12 @@ class Answer(StrEnum):
     UNCERTAIN = 'uncertain'
 
 
-class _YesNo(BaseModel):
-    answer: Literal['yes', 'no']
+class _Reply(BaseModel):
+    answer: str
+
+
+class CheckerError(RuntimeError):
+    """The checker server failed, or gave a reply that is not a chat completion."""
 
 
 # The JSON schema of the checker's reply, which the server holds the reply to.
@@ -207,17 +211,28 @@ class Checker:
                 'json_schema': {'name': 'reply', 'strict': True, 'schema': YES_NO_SCHEMA},
             },
         }
-        response = self._client.post('/v1/chat/completions', json=body)
-        response.raise_for_status()
-        text = response.json()['choices'][0]['message']['content']
         try:
-            return Answer(_YesNo.model_validate_json(text).answer)
-        except ValidationError:
-            logger.info('The checker gave no yes or no to %r: %r', question, text)
-            return Answer.UNCERTAIN
+            response = self._client.post('/v1/chat/completions', json=body)
+            response.raise_for_status()
+            text = response.json()['choices'][0]['message']['content']
+        except (httpx.HTTPError, ValueError, LookupError, TypeError) as error:
+            raise CheckerError(f'The checker failed on {question!r}: {error!r}') from error
+        return _answer(question, text)
 
     def close(self) -> None:
         self._client.close()
+
+
+def _answer(question: str, text: str | None) -> Answer:
+    """The answer in the text of the checker's reply, as Optimist's `providers.yes_no` reads it."""
+    try:
+        word = _Reply.model_validate_json(text or '').answer.strip().lower().rstrip('.!')
+    except ValidationError:
+        word = None
+    if word in (Answer.YES, Answer.NO):
+        return Answer(word)
+    logger.warning('The checker gave no yes or no to %r: %r', question, text)
+    return Answer.UNCERTAIN
 
 
 def _jpeg_base64(frame: np.ndarray) -> str:
@@ -255,10 +270,24 @@ class GraphWalk:
         """Ask the checker about `frames`, which the cameras took after a chunk of the step, and follow its answer."""
         assert self.step is not None, 'A done walk plays no chunk'
         step = self.step
-        answer = self._checker.ask(step.until, step.view, frames)
         self._chunks += 1
+        try:
+            answer = self._checker.ask(step.until, step.view, frames)
+        except CheckerError as error:
+            # A checker failure ends the loop with no answer, and the episode goes on with the step again.
+            logger.error('Task graph step %s runs again: %s', step.id, error)
+            self._go(step.id)
+            return
         logger.info('Checker: %s -> %s (chunk %d of step %s)', step.until, answer, self._chunks, step.id)
         if answer is Answer.YES:
             self._go(step.on_yes)
+        elif answer is Answer.UNCERTAIN:
+            self._go(step.id)
         elif self._chunks >= self._max_chunks:
             self._go(step.on_limit)
+
+    def cut_short(self) -> None:
+        """End the loop of the step with no answer, because the client cut its chunk short, and run the step again."""
+        assert self.step is not None, 'A done walk plays no chunk'
+        logger.info('Task graph step %s runs again: the client cut its chunk short', self.step.id)
+        self._go(self.step.id)

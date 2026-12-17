@@ -371,7 +371,7 @@ def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes
 
     prompts = [sent['prompt'] for sent in _session_requests(stand_in)]
     lift, place = 'Now: lift the cup. Next: place the cup.', 'Now: place the cup.'
-    # The checker answers no, then gives no answer, which counts as no, then yes twice.
+    # The checker answers no, then gives no answer, which runs the step again, then yes twice.
     assert prompts == [lift, lift, lift, place]
     assert [len(reply) for reply in replies[:4]] == [45] * 4
     assert replies[4] == [{policy_keys.END: 'complete'}]
@@ -383,6 +383,20 @@ def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes
     assert '(left wrist camera), [attached frame 2] (right wrist camera)' in questions[3][0]['text']
     assert questions[0][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
     assert checker.requests[0]['response_format']['json_schema']['strict'] is True
+
+
+def test_a_chunk_that_the_client_cuts_short_runs_its_step_again_with_no_question(start_server, graphs_dir):
+    stand_in = OptimistStandIn()
+    checker = CheckerStandIn([])
+    with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        with _session(start_server, model, 'mode=task_graph') as session:
+            client = _Client(session)
+            client.until_reply()
+            replanned = client.step(**{policy_keys.REPLAN_NOW: True})
+
+    assert len(replanned) == 45
+    assert [sent['prompt'] for sent in _session_requests(stand_in)] == ['Now: lift the cup. Next: place the cup.'] * 2
+    assert checker.requests == []
 
 
 def test_on_the_abc_sim_rig_after_the_graph_is_done_the_arms_hold_their_targets(start_server, graphs_dir):
