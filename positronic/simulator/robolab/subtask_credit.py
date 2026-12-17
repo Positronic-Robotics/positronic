@@ -1,22 +1,8 @@
-"""The two rules on top of RoboLab's subtask credit: a chain earns its conditions in order, and a condition that holds
-at the reset of an episode counts only after it fails once.
+"""Gates on RoboLab's subtask conditions: a chain earns its conditions in order, one new condition per step, and a
+condition that holds at the reset of an episode counts only after it fails once.
 
-RoboLab's chain machine (``robolab.core.task.conditionals_state_machine``) advances a chain of conditions to the last
-one that holds, and credits every condition up to it. So a chain earns a condition that did not happen: a banana
-grabbed and let go above its bin satisfies ``object_dropped`` at the end of ``grabbed → outside_of → dropped``, and
-the chain credits ``outside_of`` too. And a condition that the reset scene satisfies scores with no action:
-``object_dropped`` holds while the gripper touches no object, and some scenes start an object in its goal
-(``orange_02`` on the plate of ``fruits_out_of_basket.usda``).
-
-``SubtaskCredit`` gates the conditions of a task's subtasks. A condition counts only when its chain has earned the
-condition before it in this episode, so a chain earns at most one new condition per step. When RoboLab moves a chain
-back, the chain can earn its conditions again up to the furthest one it has earned. RoboLab expands a list of
-conditions into one chain per condition. Under ``logical='all'`` the order rule reads such a subtask as one chain in
-list order; under ``'any'`` and ``'choose'`` each condition stays a chain of its own. A condition that holds at the
-first step of an episode counts only after it has failed once in that episode. Its ``observe`` runs once per step,
-before the chain machine. The success terms of a task are other conditions, which it does not gate.
-
-This module must work in RoboLab's isolated interpreter without Positronic installed.
+``SubtaskCredit.observe`` must run once per step, before RoboLab's chain machine steps. Success terms are not gated.
+This module runs in RoboLab's isolated interpreter, so it imports nothing from Positronic.
 """
 
 from collections.abc import Callable, Iterable
