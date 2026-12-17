@@ -2752,7 +2752,7 @@ def _frames_until_end(service: TeleopService) -> list[dict]:
 
 
 @pytest.mark.timeout(30)
-def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(service):
+def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(service: TeleopService):
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trials = pool.submit(
             scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=2.0
@@ -2781,7 +2781,7 @@ def test_the_scripted_headset_readies_the_next_trial_when_the_service_missed_the
 
 
 @pytest.mark.timeout(30)
-def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of_a(service):
+def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of_a(service: TeleopService):
     with _PageLosingTheFirstPressOfA(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trials = pool.submit(
             scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=2.0
@@ -2985,7 +2985,7 @@ def test_the_scripted_headset_does_not_wait_for_an_unrelated_future_assignment(s
 
 
 @pytest.mark.timeout(30)
-def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(service):
+def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(service: TeleopService):
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trial = pool.submit(SCRIPTED_HEADSET, page=page.url, trials=1, handoffs=1, model_sec=0.2)
         service.wait_for_ready(
