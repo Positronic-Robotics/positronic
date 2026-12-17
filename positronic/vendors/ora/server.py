@@ -162,6 +162,15 @@ class _Episode:
             self.kinematics.close()
 
 
+def _stop(process: subprocess.Popen) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 class OraModel(Model):
     """Ora's model server at `url`, and Ora's kinematics in a child process on `backend_port`, which this model owns.
 
@@ -219,15 +228,6 @@ class OraModel(Model):
             stack.callback(_stop, self._backend)
             for session_id in list(self._episodes):
                 stack.callback(self.end_session, session_id)
-
-
-def _stop(process: subprocess.Popen) -> None:
-    process.terminate()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
 
 
 # The prompt of each warm-up episode.
