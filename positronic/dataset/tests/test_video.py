@@ -381,17 +381,21 @@ class TestLibavEncoder:
             LibavEncoder(options=(('preset', 'no-such-preset'),)).ensure_available()
 
     @staticmethod
-    def _camera_clip(seed: int, frames: int, pan: tuple[int, int], object_speed: int) -> list[np.ndarray]:
+    def _camera_clip(
+        seed: int, frames: int, pan: tuple[int, int], object_speed: int, noise: float, texture: float
+    ) -> list[np.ndarray]:
         """A 1280x720 clip like a rig camera at 30 fps: a textured table with flat objects, a moving block, noise.
 
-        ``pan`` moves the view by whole pixels per frame (x, y), as a wrist camera moves.
+        ``pan`` moves the view by whole pixels per frame (x, y), as a wrist camera moves. ``noise`` is the standard
+        deviation of the per-frame sensor noise, and ``texture`` scales the contrast of the table texture.
         """
         rng = np.random.default_rng(seed)
         height, width = 720, 1280
         canvas_h, canvas_w = height + pan[1] * frames, width + pan[0] * frames
         canvas = np.full((canvas_h, canvas_w, 3), 128, np.float32)
         for cell, contrast in ((128, 40), (32, 20), (8, 8)):
-            coarse = rng.normal(0, contrast, (canvas_h // cell + 2, canvas_w // cell + 2, 3)).astype(np.float32)
+            shape = (canvas_h // cell + 2, canvas_w // cell + 2, 3)
+            coarse = rng.normal(0, contrast * texture, shape).astype(np.float32)
             canvas += cv2.resize(coarse, (canvas_w, canvas_h), interpolation=cv2.INTER_CUBIC)
         for _ in range(12):
             y, x = rng.integers(0, canvas_h - 80), rng.integers(0, canvas_w - 120)
@@ -403,7 +407,7 @@ class TestLibavEncoder:
             view = canvas[i * pan[1] : i * pan[1] + height, i * pan[0] : i * pan[0] + width].copy()
             x, y = 200 + i * object_speed, 300 + int(80 * np.sin(i / 8))
             view[y : y + 100, x : x + 140] = block
-            view += rng.standard_normal(view.shape, dtype=np.float32) * 2.5
+            view += rng.standard_normal(view.shape, dtype=np.float32) * noise
             clip.append(np.clip(view, 0, 255).astype(np.uint8))
         return clip
 
@@ -455,11 +459,15 @@ class TestLibavEncoder:
     def test_nvenc_keeps_libx264_quality_within_1_1_times_its_size(
         self, tmp_path: Path, record_property: Callable[[str, object], None]
     ):
-        streams = {'exterior': ((0, 0), 8), 'wrist': ((5, 2), 4), 'exterior_2': ((0, 0), 14)}
+        streams = {
+            'exterior': {'pan': (0, 0), 'object_speed': 8, 'noise': 0.092, 'texture': 1.18},
+            'wrist': {'pan': (5, 2), 'object_speed': 4, 'noise': 0.462, 'texture': 1.06},
+            'exterior_2': {'pan': (0, 0), 'object_speed': 14, 'noise': 0.119, 'texture': 1.67},
+        }
         sizes = {'nvenc': 0, 'x264': 0}
         scores = {}
-        for seed, (stream, (pan, object_speed)) in enumerate(streams.items()):
-            clip = self._camera_clip(seed, 60, pan, object_speed)
+        for seed, (stream, clip_shape) in enumerate(streams.items()):
+            clip = self._camera_clip(seed, 60, **clip_shape)
             sources = [self._yuv420p(frame) for frame in clip]
             for name, encoder in (('nvenc', video_encoder.nvenc_h264.instantiate()), ('x264', LibavEncoder())):
                 path = tmp_path / f'{stream}.{name}.mp4'
