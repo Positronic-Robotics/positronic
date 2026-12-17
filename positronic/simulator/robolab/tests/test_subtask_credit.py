@@ -46,6 +46,7 @@ class _Subtask:
     """The fields of RoboLab's ``Subtask`` that ``SubtaskCredit`` and the chain machine read."""
 
     conditions: dict[str, list[tuple[Any, float]]]
+    logical: str = 'all'
 
 
 def _bananas_out_of_bin() -> _Subtask:
@@ -67,12 +68,15 @@ def _fruits_oranges_on_plate() -> _Subtask:
     })
 
 
-def _rubiks_cube_right_of_bowl() -> _Subtask:
+def _rubiks_cube_right_of_bowl(logical: str = 'all') -> _Subtask:
     # A list of conditions expands to one chain per condition, and each chain's scores add up to 1.
-    return _Subtask({
-        f'group{i}': [(partial(condition, object='rubiks_cube'), 1.0)]
-        for i, condition in enumerate((object_grabbed, object_right_of, object_dropped), start=1)
-    })
+    return _Subtask(
+        {
+            f'group{i}': [(partial(condition, object='rubiks_cube'), 1.0)]
+            for i, condition in enumerate((object_grabbed, object_right_of, object_dropped), start=1)
+        },
+        logical,
+    )
 
 
 # The conditions that each reset scene satisfies: the gripper touches no object, and orange_02 starts on the plate.
@@ -146,7 +150,7 @@ def test_a_reset_with_no_action_scores_no_subtask_credit(task, ungated):
 
 
 def test_a_condition_that_held_at_reset_counts_after_it_fails_once():
-    subtask = _rubiks_cube_right_of_bowl()
+    subtask = _rubiks_cube_right_of_bowl('any')
     credit = subtask_credit.SubtaskCredit(1, [subtask])
     dropped = subtask.conditions['group3'][0][0]
     world = _World()
@@ -162,7 +166,7 @@ def test_a_condition_that_held_at_reset_counts_after_it_fails_once():
 
 
 def test_a_condition_that_fails_at_reset_counts_as_soon_as_it_holds():
-    subtask = _rubiks_cube_right_of_bowl()
+    subtask = _rubiks_cube_right_of_bowl('any')
     credit = subtask_credit.SubtaskCredit(1, [subtask])
     right_of = subtask.conditions['group2'][0][0]
     world = _World()
@@ -177,7 +181,7 @@ def test_a_condition_that_fails_at_reset_counts_as_soon_as_it_holds():
 
 
 def test_the_first_step_of_an_episode_reads_every_condition_of_every_subtask():
-    first, second = _fruits_oranges_on_plate(), _rubiks_cube_right_of_bowl()
+    first, second = _fruits_oranges_on_plate(), _rubiks_cube_right_of_bowl('any')
     credit = subtask_credit.SubtaskCredit(1, [first, second])
     world = _World({('object_dropped', 'rubiks_cube')})
 
@@ -189,7 +193,7 @@ def test_the_first_step_of_an_episode_reads_every_condition_of_every_subtask():
 
 
 def test_a_later_subtask_condition_that_fails_while_an_earlier_subtask_runs_counts_when_it_holds_again():
-    first, second = _fruits_oranges_on_plate(), _rubiks_cube_right_of_bowl()
+    first, second = _fruits_oranges_on_plate(), _rubiks_cube_right_of_bowl('any')
     credit = subtask_credit.SubtaskCredit(1, [first, second])
     grabbed = first.conditions['orange_01'][0][0]
     dropped = second.conditions['group3'][0][0]
@@ -238,11 +242,40 @@ def test_an_object_let_go_above_its_goal_earns_the_goal_when_it_lands():
     assert _scores(_fruits_oranges_on_plate(), steps) == [0.0, 0.0, 0.0, 0.5]
 
 
-def test_each_chain_of_a_condition_list_earns_its_condition_alone():
+def test_a_condition_list_earns_its_conditions_in_order():
     dropped, grabbed = {('object_dropped', 'rubiks_cube')}, {('object_grabbed', 'rubiks_cube')}
     steps = [dropped, grabbed, dropped]  # touch the cube and let it go where it is
 
-    assert _scores(_rubiks_cube_right_of_bowl(), steps) == pytest.approx([0.0, 1 / 3, 2 / 3])
+    assert _scores(_rubiks_cube_right_of_bowl(), steps) == pytest.approx([0.0, 1 / 3, 1 / 3])
+
+
+def test_a_condition_list_earns_nothing_for_a_push_with_no_grab():
+    dropped, right_of = ('object_dropped', 'rubiks_cube'), ('object_right_of', 'rubiks_cube')
+    steps = [{dropped}, {dropped, right_of}, {dropped, right_of}]
+
+    assert _scores(_rubiks_cube_right_of_bowl(), steps) == [0.0, 0.0, 0.0]
+
+
+def test_a_condition_list_done_in_order_earns_all_of_it():
+    grabbed, right_of = ('object_grabbed', 'rubiks_cube'), ('object_right_of', 'rubiks_cube')
+    dropped = ('object_dropped', 'rubiks_cube')
+    steps = [{dropped}, {grabbed}, {grabbed, right_of}, {right_of, dropped}]
+
+    assert _scores(_rubiks_cube_right_of_bowl(), steps) == pytest.approx([0.0, 1 / 3, 2 / 3, 1.0])
+
+
+def test_each_chain_of_an_any_condition_list_earns_its_condition_alone():
+    bagels = ('bagel_02', 'bagel_01')
+    subtask = _Subtask(
+        {f'group{i}': [(partial(object_grabbed, object=b), 1.0)] for i, b in enumerate(bagels, start=1)}, 'any'
+    )
+    credit = subtask_credit.SubtaskCredit(1, [subtask])
+    world = _World()
+    credit.observe(world)
+    world.holds.add(('object_grabbed', 'bagel_01'))
+    credit.observe(world)
+
+    assert subtask.conditions['group2'][0][0](env=world, env_id=0)
 
 
 def test_a_reset_starts_the_progress_of_each_chain_again():
@@ -263,7 +296,7 @@ def test_a_reset_starts_the_progress_of_each_chain_again():
 
 
 def test_a_reset_starts_the_credit_of_its_clones_again():
-    subtask = _rubiks_cube_right_of_bowl()
+    subtask = _rubiks_cube_right_of_bowl('any')
     credit = subtask_credit.SubtaskCredit(2, [subtask])
     dropped = subtask.conditions['group3'][0][0]
     world = _World()

@@ -10,7 +10,9 @@ the chain credits ``outside_of`` too. And a condition that the reset scene satis
 
 ``SubtaskCredit`` gates the conditions of a task's subtasks. A condition counts only when its chain has earned the
 condition before it in this episode, so a chain earns at most one new condition per step. When RoboLab moves a chain
-back, the chain can earn its conditions again up to the furthest one it has earned. A condition that holds at the
+back, the chain can earn its conditions again up to the furthest one it has earned. RoboLab expands a list of
+conditions into one chain per condition. Under ``logical='all'`` the order rule reads such a subtask as one chain in
+list order; under ``'any'`` and ``'choose'`` each condition stays a chain of its own. A condition that holds at the
 first step of an episode counts only after it has failed once in that episode. Its ``observe`` runs once per step,
 before the chain machine. The success terms of a task are other conditions, which it does not gate.
 
@@ -60,16 +62,24 @@ class SubtaskCredit:
         self._conditions: list[GatedCondition] = []
         chains = 0
         for subtask in subtasks:
-            for group, chain in subtask.conditions.items():
-                subtask.conditions[group] = [
-                    (self._gate(condition, chains, index), score) for index, (condition, score) in enumerate(chain)
-                ]
-                chains += 1
+            chains += self._gate_subtask(subtask, chains)
         self._started = [False] * num_envs
         self._held: list[set[GatedCondition]] = [set() for _ in range(num_envs)]
         # Per clone and chain, the number of conditions at the front of the chain that it has earned in the episode.
         self._earned = [[0] * chains for _ in range(num_envs)]
         self._earning = [[0] * chains for _ in range(num_envs)]
+
+    def _gate_subtask(self, subtask: Any, first_chain: int) -> int:
+        """Gate the conditions of ``subtask`` as the chains from ``first_chain`` on, and return how many it takes."""
+        groups = subtask.conditions
+        # A list expands to one-condition chains: under ``all`` it is one chain, at the place of each in the list.
+        as_list = subtask.logical == 'all' and all(len(chain) == 1 for chain in groups.values())
+        for position, (group, chain) in enumerate(list(groups.items())):
+            number, start = (first_chain, position) if as_list else (first_chain + position, 0)
+            groups[group] = [
+                (self._gate(condition, number, start + index), score) for index, (condition, score) in enumerate(chain)
+            ]
+        return 1 if as_list else len(groups)
 
     def _gate(self, condition: Callable[..., Any], chain: int, index: int) -> GatedCondition:
         # A condition that an earlier ``SubtaskCredit`` gated is a partial of the original condition.

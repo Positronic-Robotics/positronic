@@ -17,8 +17,9 @@ The wire contract:
   success stays.
 - A clone that terminates freezes, with a zero action, on its verdict until the slowest clone of the batch ends, or
   until its slot resets alone into the batch (``reset_slot``), with the batch's task.
-- A chain of subtask conditions earns them in order, at most one new condition per step, and a subtask condition that
-  holds at the first step of an episode counts toward the subtask score only after it fails once (``subtask_credit``).
+- A chain of subtask conditions earns them in order, at most one new condition per step; a ``logical='all'`` list of
+  conditions is one chain. A subtask condition that holds at the first step of an episode counts toward the subtask
+  score only after it fails once (``subtask_credit``).
 - ``gt_state`` (``keys.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
   frame of ``_ENV_IN_WORLD``; rotation in the world frame) and whether the contact sensor of the robot's gripper label
   (``_gripper``) touches it; and RoboLab's progress through each condition chain of the current subtask.
