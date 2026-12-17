@@ -1,0 +1,282 @@
+"""Serve Optimist over positronic's session protocol.
+
+This server reaches Optimist's own policy server at a URL. In the task-graph mode it reads the task graphs from a
+directory and asks a checker model at a URL. Each session is one episode. A session can name a rig other than the
+default of its command, and a prompt mode, for example `?rig=yam&mode=task_graph`.
+
+Usage
+  python -m positronic.vendors.optimist.server abc_sim --model.url=ws://127.0.0.1:8000
+  python -m positronic.vendors.optimist.server yam --model.url=ws://127.0.0.1:8000 \
+      --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856
+"""
+
+import logging
+import time
+from collections.abc import Callable
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+import configuronic as cfn
+import numpy as np
+from eval_vocabulary.episode import PolicyEnd
+from platform_client.policy_container import WARMUP_DEADLINE_S
+from websockets.exceptions import WebSocketException
+
+from pimm.logging import init_logging
+from positronic.offboard.server import serve
+from positronic.offboard.server_utils import run_with_progress
+from positronic.offboard.spec import Model, PolicyDeployment
+from positronic.policy import Sequential
+from positronic.policy import keys as policy_keys
+from positronic.policy.base import Obs
+from positronic.policy.codecs import ResizeMode, TransformImages
+from positronic.policy.processors import (
+    ConstantDuration,
+    EndOnField,
+    InferenceSchedule,
+    Periodic,
+    RequestTiming,
+    TrajectoryMerge,
+    TrajectoryPlayer,
+)
+from positronic.vendors import optimist
+from positronic.vendors.optimist import codecs
+from positronic.vendors.optimist.codecs import OnDone, PromptMode
+from positronic.vendors.optimist.episode import (
+    HISTORY_SECONDS,
+    NS,
+    ChunkClock,
+    History,
+    Sample,
+    now_next_prompt,
+    request,
+)
+from positronic.vendors.optimist.task_graph import Checker, GraphWalk, TaskGraph, load_task_graphs, task_key
+from positronic.vendors.optimist.wire import ACTION_SHAPE, FPS, OptimistServer, ServerMetadata, server_metadata
+
+logger = logging.getLogger(__name__)
+
+# The row that ends the run, after the task graph is done.
+END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
+# The client sends a sample at this rate, and the server keeps the history of the samples.
+SAMPLE_FPS = 15.0
+# The largest frame (width, height) that the client sends. The codec resizes each frame to 640x360.
+UPLOAD_SIZE = (640, 480)
+# How often the load asks whether a server answers.
+READY_POLL_S = 2.0
+
+
+class _Episode:
+    """One session: its history, when its next chunk is due, and the walk of its task graph in that mode."""
+
+    def __init__(self, walk: GraphWalk | None, on_done: OnDone, chunk_s: float):
+        self.history = History()
+        self.clock = ChunkClock(chunk_s)
+        self.walk = walk
+        self.on_done = on_done
+        # Whether the walk's step played a chunk that the checker has not seen.
+        self.unchecked = False
+
+    @property
+    def done(self) -> bool:
+        return self.walk is not None and self.walk.step is None
+
+    def prompt(self, task: str) -> str:
+        if self.walk is None:
+            return now_next_prompt(task, None)
+        assert self.walk.step is not None, 'A done walk has no prompt'
+        return self.walk.step.prompt
+
+    def after_done(self) -> list[dict[str, Any]] | None:
+        """The row that ends the run, or no new chunk, so the arms hold their last targets."""
+        return [END_ROW] if self.on_done is OnDone.END else None
+
+
+class OptimistModel(Model):
+    """Optimist's policy server, and in the task-graph mode the task graphs and the checker.
+
+    Each call adds its sample to the history of its session. When the next chunk is due, the call asks Optimist for a
+    chunk and answers its first `executed_actions` rows. Every other call answers `None`, so the client plays on.
+    In the task-graph mode, the call first asks the checker about the step of the last chunk. After the graph is done,
+    each call answers as the `on_done` of the session says.
+    """
+
+    def __init__(
+        self,
+        server: OptimistServer,
+        executed_actions: int,
+        graphs: dict[str, TaskGraph],
+        checker: Checker | None,
+        max_chunks: int,
+        meta: dict[str, Any],
+    ):
+        if not 0 < executed_actions <= ACTION_SHAPE[0]:
+            raise ValueError(f'executed_actions must be from 1 to {ACTION_SHAPE[0]}, got {executed_actions}')
+        self._server = server
+        self._executed = executed_actions
+        self._graphs = graphs
+        self._checker = checker
+        self._max_chunks = max_chunks
+        self._meta = meta
+        self._episodes: dict[str, _Episode] = {}
+
+    def _walk(self, mode: PromptMode, task: str) -> GraphWalk | None:
+        if mode is PromptMode.INSTRUCTION:
+            return None
+        if self._checker is None:
+            raise ValueError('This server has no task graphs: start it with --model.graphs_dir')
+        graph = self._graphs.get(task_key(task))
+        if graph is None:
+            raise ValueError(f'No task graph for {task!r}; the graphs are for {sorted(self._graphs)}')
+        return GraphWalk(graph, self._checker, self._max_chunks)
+
+    def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]] | None:
+        episode = self._episodes.get(session_id)
+        if episode is None:
+            walk = self._walk(obs[optimist.MODE], obs[optimist.TASK])
+            episode = self._episodes[session_id] = _Episode(walk, obs[optimist.ON_DONE], self._executed / FPS)
+        time_ns = obs[optimist.TIME_NS]
+        episode.history.push(Sample(time_ns, obs[optimist.COMPOSITE], obs[optimist.POSES]))
+        if obs[optimist.REPLAN]:
+            episode.clock.drop()
+        episode.clock.finished(obs[optimist.FINISHED_CALLS])
+        if episode.done:
+            return episode.after_done()
+        if not (episode.history.covers(time_ns) and episode.clock.due(time_ns, episode.history.speed(time_ns))):
+            return None
+        if episode.walk is not None and episode.unchecked:
+            episode.walk.after_chunk(obs[optimist.FRAMES])
+            if episode.done:
+                return episode.after_done()
+        prompt = episode.prompt(obs[optimist.TASK])
+        actions = self._server.infer(request(episode.history, self._server.metadata.state_lags, prompt))
+        episode.clock.asked(obs[optimist.CALL_ID], time_ns)
+        episode.unchecked = True
+        return codecs.commands(actions[: self._executed])
+
+    def end_session(self, session_id: str) -> None:
+        self._episodes.pop(session_id, None)
+
+    def meta(self) -> dict[str, Any]:
+        return self._meta
+
+    def close(self) -> None:
+        try:
+            self._server.close()
+        finally:
+            if self._checker is not None:
+                self._checker.close()
+
+
+def _wait_until(ready: Callable[[], bool], what: str) -> None:
+    """Wait until `ready`, for at most the warm-up deadline of a policy server."""
+    deadline = time.monotonic() + WARMUP_DEADLINE_S
+    while not ready():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f'{what} is not ready after {WARMUP_DEADLINE_S:.0f} s')
+        time.sleep(READY_POLL_S)
+
+
+# The prompt of the warm-up request.
+WARM_PROMPT = 'Now: pick up the cup.'
+# A valid pose for a request with no robot: both grasp points at the origin, the identity rotation, closed grippers
+# (`yam_policy.PLACEHOLDER_BIMANUAL_EEF_POSE`).
+PLACEHOLDER_POSES = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] * 2, dtype=np.float32)
+
+
+def _warm_request(metadata: ServerMetadata) -> dict[str, Any]:
+    """A request of black frames and placeholder poses, with the full history that `metadata` asks for."""
+    history = History()
+    composite = np.zeros((codecs.TILE_SHAPE[0], len(codecs.Camera) * codecs.TILE_SHAPE[1], 3), dtype=np.uint8)
+    # Two samples, so the history reaches back far enough.
+    for time_s in (0.0, 2 * HISTORY_SECONDS):
+        history.push(Sample(round(time_s * NS), composite, PLACEHOLDER_POSES))
+    return request(history, metadata.state_lags, WARM_PROMPT)
+
+
+@cfn.config(executed_actions=45, graphs_dir=None, checker_url='http://127.0.0.1:8856', max_chunks=5)
+def optimist_model(
+    url: str, executed_actions: int, graphs_dir: str | None, checker_url: str, max_chunks: int
+) -> OptimistModel:
+    """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
+
+    With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir` and asks the
+    checker model at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop. The load waits for
+    each server, then sends Optimist one request, which compiles its model.
+    """
+
+    def optimist_ready() -> bool:
+        try:
+            server_metadata(url, timeout_s=5.0)
+        except (OSError, TimeoutError, WebSocketException):
+            return False
+        return True
+
+    _wait_until(optimist_ready, f'The Optimist server at {url}')
+    server = OptimistServer(url)
+    checker, graphs = None, {}
+    try:
+        if graphs_dir is not None:
+            graphs = load_task_graphs(Path(graphs_dir))
+            checker = Checker(checker_url)
+            _wait_until(checker.ready, f'The checker at {checker_url}')
+        run_with_progress(lambda: server.infer(_warm_request(server.metadata)), 'Warming up Optimist')
+    except BaseException:
+        server.close()
+        if checker is not None:
+            checker.close()
+        raise
+    meta = {policy_keys.TYPE: 'optimist', 'optimist.task_graphs': sorted(graphs)}
+    return OptimistModel(server, executed_actions, graphs, checker, max_chunks, meta)
+
+
+class Rig(StrEnum):
+    """The rigs that a session can name."""
+
+    ABC_SIM = 'abc_sim'
+    YAM = 'yam'
+
+
+# What each rig answers after the task graph is done. The ABC sim scores an episode at its own end, so a policy end
+# would lose its verdict.
+ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.END}
+
+
+@cfn.config(rig=Rig.ABC_SIM.value, mode=PromptMode.INSTRUCTION.value)
+def pipeline(rig: str, mode: str) -> PolicyDeployment:
+    """The Optimist deployment of `rig`, in the prompt `mode`, which a session sets in its URL query.
+
+    The client sends a sample every 1/15 s, each frame at most at `UPLOAD_SIZE`, and plays each chunk at 30 Hz after
+    the last one. It ends the run on the row that ends it. The codec runs on this server.
+    """
+    # The session query gives strings, which become their enums here.
+    try:
+        rig_name, prompt_mode = Rig(rig), PromptMode(mode)
+    except ValueError as error:
+        rigs, modes = [r.value for r in Rig], [m.value for m in PromptMode]
+        raise ValueError(f'{error}; the rigs are {rigs}, the modes are {modes}') from None
+    period_s = 1 / SAMPLE_FPS
+    local = Sequential(
+        EndOnField(),
+        TrajectoryPlayer(replan_on_error=True),
+        Periodic(SAMPLE_FPS),
+        InferenceSchedule(
+            FPS,
+            request_timing=RequestTiming.every(period_s),
+            merge=TrajectoryMerge.after_previous(),
+            latency_estimate=ConstantDuration(),
+        ),
+        TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND),
+    )
+    codec = codecs.yam_bimanual.override(mode=prompt_mode, on_done=ON_DONE[rig_name]).instantiate()
+    return PolicyDeployment(local, codec)
+
+
+# One command for each rig that a station runs, which sets the default rig.
+COMMANDS = {rig.value: serve.override(model=optimist_model, pipeline=pipeline.override(rig=rig.value)) for rig in Rig}
+
+
+if __name__ == '__main__':
+    init_logging()
+    cfn.cli(COMMANDS)

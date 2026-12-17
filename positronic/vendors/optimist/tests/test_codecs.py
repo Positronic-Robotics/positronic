@@ -1,0 +1,123 @@
+import numpy as np
+import pytest
+
+from positronic import geom, keys
+from positronic.drivers.roboarm import command
+from positronic.policy import keys as policy_keys
+from positronic.vendors import optimist
+from positronic.vendors.optimist import codecs
+from positronic.vendors.optimist.codecs import Camera, OnDone, PromptMode
+from positronic.vendors.optimist.tests.optimist_stand_in import chunk_of
+
+TASK = 'put the plastic bottles in the bin'
+_QUAT = geom.Rotation.Representation.QUAT
+LEFT_POSE = geom.Transform3D(np.array([0.3, 0.2, 0.1]), geom.Rotation.from_euler([0.1, -0.4, 0.7]))
+RIGHT_POSE = geom.Transform3D(np.array([0.35, -0.25, 0.15]), geom.Rotation.from_euler([-0.6, 0.2, 1.9]))
+
+
+def _view(red: int, height: int = 600, width: int = 960) -> np.ndarray:
+    """A view of one colour, with green and blue fixed, so a swap of channels or of cameras shows."""
+    view = np.empty((height, width, 3), dtype=np.uint8)
+    view[...] = (red, 100, 200)
+    return view
+
+
+def _obs(**changes) -> dict:
+    obs = {
+        keys.arm_signal(keys.EE_POSE, keys.LEFT_ARM): LEFT_POSE.as_vector(_QUAT),
+        keys.arm_signal(keys.EE_POSE, keys.RIGHT_ARM): RIGHT_POSE.as_vector(_QUAT),
+        keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.25,
+        keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 1.0,
+        keys.EXTERIOR_IMAGE: _view(10),
+        keys.WRIST_LEFT_IMAGE: _view(20),
+        keys.WRIST_RIGHT_IMAGE: _view(30),
+        keys.TASK: TASK,
+        policy_keys.OBS_TIME_NS: 5_000_000_000,
+        policy_keys.CALL_ID: 7,
+        policy_keys.CALL_TIMINGS: [{policy_keys.CALL_ID: 5, policy_keys.ELAPSED_SEC: 0.5}],
+    }
+    return {**obs, **changes}
+
+
+def _codec(mode: PromptMode = PromptMode.INSTRUCTION, on_done: OnDone = OnDone.HOLD):
+    return codecs.yam_bimanual.override(mode=mode, on_done=on_done).instantiate()
+
+
+def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
+    # The windows that Optimist's `crop_window_pixels` gives in a 640x360 frame for 192x256 tiles.
+    assert codecs.VIEWS[Camera.TOP].window == (63, 164, 234, 312)
+    assert codecs.VIEWS[Camera.LEFT_WRIST].window == (14, 92, 342, 456)
+    assert codecs.VIEWS[Camera.RIGHT_WRIST].window == (14, 92, 342, 456)
+
+
+def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():
+    composite = _codec().encode(_obs())[optimist.COMPOSITE]
+
+    assert composite.shape == (192, 768, 3) and composite.dtype == np.uint8
+    for index, red in enumerate((10, 20, 30)):
+        np.testing.assert_array_equal(composite[:, 256 * index : 256 * (index + 1)], _view(red, 192, 256))
+
+
+def test_a_tile_holds_only_the_window_of_its_view():
+    # A frame of the source size, bright inside the window of the top view and dark outside it.
+    top, left, height, width = codecs.VIEWS[Camera.TOP].window
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[top : top + height, left : left + width] = 255
+
+    np.testing.assert_array_equal(codecs.VIEWS[Camera.TOP].tile(frame), np.full((192, 256, 3), 255, dtype=np.uint8))
+
+
+def test_the_poses_are_per_arm_the_grasp_point_the_xyzw_quaternion_of_optimists_axes_and_the_opening():
+    poses = _codec().encode(_obs())[optimist.POSES]
+
+    assert poses.shape == (16,) and poses.dtype == np.float32
+    offset = codecs.OPTIMIST_GRIPPER_FRAME.offset
+    for row, pose, opening in ((poses[:8], LEFT_POSE, 0.75), (poses[8:], RIGHT_POSE, 0.0)):
+        np.testing.assert_allclose(row[:3], pose.translation, atol=1e-6)
+        expected = (pose * offset).rotation
+        assert abs(np.dot(row[3:7], expected.as_quat_xyzw)) == pytest.approx(1.0, abs=1e-6)
+        assert row[7] == pytest.approx(opening)
+
+
+def test_optimists_axes_put_x_on_the_approach_axis_and_y_on_the_jaw_axis_of_the_gripper_site():
+    # The site's z is the approach axis and its x the jaw axis.
+    matrix = codecs.OPTIMIST_GRIPPER_FRAME.offset.rotation.as_rotation_matrix
+    np.testing.assert_allclose(matrix[:, 0], [0, 0, 1], atol=1e-9)
+    np.testing.assert_allclose(matrix[:, 1], [1, 0, 0], atol=1e-9)
+    np.testing.assert_allclose(matrix[:, 2], [0, 1, 0], atol=1e-9)
+
+
+def test_a_chunk_of_the_observed_poses_decodes_to_the_observed_poses_and_grips():
+    codec = _codec()
+    poses = codec.encode(_obs())[optimist.POSES]
+
+    first, *_ = codec.decode(codecs.commands(chunk_of(poses)[:1]))
+
+    left, right = (first[keys.arm_channel(keys.ROBOT_COMMAND, arm)] for arm in keys.BIMANUAL_ARMS)
+    assert isinstance(left, command.CartesianPosition) and isinstance(right, command.CartesianPosition)
+    np.testing.assert_allclose(left.pose.translation, LEFT_POSE.translation + [0, 0, 0.001], atol=1e-6)
+    np.testing.assert_allclose(right.pose.translation, RIGHT_POSE.translation, atol=1e-6)
+    for decoded, pose in ((left.pose, LEFT_POSE), (right.pose, RIGHT_POSE)):
+        np.testing.assert_allclose(decoded.rotation.as_rotation_matrix, pose.rotation.as_rotation_matrix, atol=1e-6)
+    assert first[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(0.25)
+    assert first[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(1.0)
+
+
+def test_the_codec_states_the_frame_of_each_pose_at_the_gripper_site():
+    frames = _codec().meta['ee_frames']
+
+    assert set(frames) == set(codecs.POSE_KEYS)
+    assert {frame['site'] for frame in frames.values()} == {'gripper'}
+
+
+def test_the_sample_carries_the_timing_of_the_client_stack_and_the_settings_of_the_session():
+    encoded = _codec(PromptMode.TASK_GRAPH, OnDone.END).encode(_obs(**{policy_keys.REPLAN_NOW: True}))
+
+    assert encoded[optimist.TIME_NS] == 5_000_000_000
+    assert encoded[optimist.CALL_ID] == 7
+    assert encoded[optimist.FINISHED_CALLS] == {5: 0.5}
+    assert encoded[optimist.REPLAN] is True
+    assert encoded[optimist.MODE] is PromptMode.TASK_GRAPH
+    assert encoded[optimist.ON_DONE] is OnDone.END
+    assert encoded[optimist.TASK] == TASK
+    assert list(encoded[optimist.FRAMES]) == list(Camera)

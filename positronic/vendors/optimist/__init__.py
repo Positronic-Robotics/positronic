@@ -1,0 +1,19 @@
+"""Optimist, a bimanual policy that predicts video and then actions, served over positronic's session protocol.
+NOTICE states its licence."""
+
+# The fields of the request that the codec builds for `server.py`.
+# The three model views of one sample, tiled in a row: top, left wrist, right wrist.
+COMPOSITE = 'optimist.composite'
+# The camera frames of one sample, by `task_graph.Camera`, for the checker.
+FRAMES = 'optimist.frames'
+# Per arm, left first: the grasp-point position, the xyzw quaternion of the gripper axes, and the opening (1 = open).
+POSES = 'optimist.poses'
+TASK = 'optimist.task'
+# The client's clock at the sample, in nanoseconds.
+TIME_NS = 'optimist.time_ns'
+# The id of this call, and the seconds that each finished call took, by call id.
+CALL_ID = 'optimist.call_id'
+FINISHED_CALLS = 'optimist.finished_calls'
+REPLAN = 'optimist.replan'
+MODE = 'optimist.mode'
+ON_DONE = 'optimist.on_done'

@@ -1,0 +1,353 @@
+"""The Optimist server, run against a stand-in for Optimist's policy server and a stand-in checker."""
+
+import base64
+import io
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+from pydantic import ValidationError
+
+from positronic import geom, keys
+from positronic.offboard.client import InferenceClient
+from positronic.policy import keys as policy_keys
+from positronic.vendors.optimist import server
+from positronic.vendors.optimist.episode import HISTORY_SECONDS, frame_offsets_s
+from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
+from positronic.vendors.optimist.wire import OptimistError, OptimistServer
+
+TASK = 'put the cup on the plate'
+_QUAT = geom.Rotation.Representation.QUAT
+LEFT_POSE = geom.Transform3D(np.array([0.3, 0.2, 0.1]), geom.Rotation.from_euler([0.1, -0.4, 0.7]))
+RIGHT_POSE = geom.Transform3D(np.array([0.35, -0.25, 0.15]), geom.Rotation.from_euler([-0.6, 0.2, 1.9]))
+PERIOD_NS = round(1e9 / server.SAMPLE_FPS)
+# The calls that sample the first 1.5 s; the next one asks for the first chunk.
+FIRST_CHUNK_CALL = int(np.ceil(HISTORY_SECONDS * server.SAMPLE_FPS))
+# How long the client reports that each chunk call took.
+CALL_SEC = 0.1
+
+
+def _frame(red: int) -> np.ndarray:
+    frame = np.empty((480, 640, 3), dtype=np.uint8)
+    frame[...] = (red, 100, 200)
+    return frame
+
+
+@contextmanager
+def _model(stand_in: OptimistStandIn, **settings) -> Iterator[server.OptimistModel]:
+    with stand_in.serve() as url:
+        model = server.optimist_model(url=url, **settings)
+        try:
+            yield model
+        finally:
+            model.close()
+
+
+class _Client:
+    """A client stack in short: one sample each `PERIOD_NS`, and the time that each answered call took in the next
+    call. `lift_m` moves the left arm up by that much at each call, so the arms never settle."""
+
+    def __init__(self, session, lift_m: float = 0.0):
+        self._session = session
+        self._lift_m = lift_m
+        self.call = 0
+        self._finished: list[dict[str, Any]] = []
+
+    def obs(self, **changes) -> dict[str, Any]:
+        lift = np.array([0.0, 0.0, self._lift_m * self.call])
+        obs = {
+            keys.arm_signal(keys.EE_POSE, keys.LEFT_ARM): (LEFT_POSE * geom.Transform3D(lift)).as_vector(_QUAT),
+            keys.arm_signal(keys.EE_POSE, keys.RIGHT_ARM): RIGHT_POSE.as_vector(_QUAT),
+            keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.0,
+            keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 1.0,
+            # The red channel of the top view numbers the call.
+            keys.EXTERIOR_IMAGE: _frame(self.call),
+            keys.WRIST_LEFT_IMAGE: _frame(0),
+            keys.WRIST_RIGHT_IMAGE: _frame(0),
+            keys.TASK: TASK,
+            policy_keys.OBS_TIME_NS: self.call * PERIOD_NS,
+            policy_keys.CALL_ID: self.call,
+            policy_keys.CALL_TIMINGS: self._finished,
+        }
+        return {**obs, **changes}
+
+    def step(self, **changes) -> Any:
+        reply = self._session.infer(self.obs(**changes))
+        self._finished = [] if reply is None else [{policy_keys.CALL_ID: self.call, policy_keys.ELAPSED_SEC: CALL_SEC}]
+        self.call += 1
+        return reply
+
+    def until_reply(self, limit: int = 200) -> Any:
+        """Step until a call answers, and give its answer."""
+        for _ in range(limit):
+            if (reply := self.step()) is not None:
+                return reply
+        raise AssertionError(f'No answer in {limit} calls')
+
+
+@contextmanager
+def _session(start_server, model, query: str = '') -> Iterator[Any]:
+    served = start_server(model, server.pipeline)
+    session = InferenceClient(*served.ws(query)).new_session()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def _session_requests(stand_in: OptimistStandIn) -> list[dict[str, Any]]:
+    """The requests of the sessions: the load sends the first one."""
+    return stand_in.requests[1:]
+
+
+def test_the_first_chunk_waits_for_one_and_a_half_seconds_of_history(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        client = _Client(session)
+        replies = [client.step() for _ in range(FIRST_CHUNK_CALL + 1)]
+
+    assert replies[:FIRST_CHUNK_CALL] == [None] * FIRST_CHUNK_CALL
+    assert len(replies[-1]) == 45
+    (sent,) = _session_requests(stand_in)
+    assert sent['prompt'] == f'Now: {TASK}.'
+    assert sent['observation/composite_rgb'].shape == (192, 768, 3)
+    assert sent['observation/history/composite_rgb'].shape == (16, 192, 768, 3)
+    assert sent['observation/state'].shape == (16,) and sent['observation/state'].dtype == np.float32
+    np.testing.assert_array_equal(sent['observation/state_history_lag_seconds'], LAGS)
+    assert sent['observation/state_history'].shape == (15, 16)
+    assert not sent['observation/state_history_is_pad'].any()
+    assert sent['observation/expert_history_contract_version'] == 2
+
+
+def test_the_history_holds_the_sample_nearest_each_offset_and_ties_go_to_the_earlier_one(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        _Client(session).until_reply()
+
+    (sent,) = _session_requests(stand_in)
+    now_ns = FIRST_CHUNK_CALL * PERIOD_NS
+    sample_ns = np.arange(FIRST_CHUNK_CALL + 1) * PERIOD_NS
+    expected = []
+    for query in now_ns + frame_offsets_s() * 1e9:
+        distances = np.abs(sample_ns - query)
+        expected.append(int(np.flatnonzero(distances == distances.min())[0]))
+    history = sent['observation/history/composite_rgb']
+    assert [int(composite[0, 0, 0]) for composite in history] == expected
+    assert sent['observation/composite_rgb'][0, 0, 0] == FIRST_CHUNK_CALL
+
+
+def test_a_chunk_plays_its_first_45_actions_as_pose_commands(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        chunk = _Client(session).until_reply()
+
+    for index, row in enumerate(chunk):
+        left = row[keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM)].pose
+        right = row[keys.arm_channel(keys.ROBOT_COMMAND, keys.RIGHT_ARM)].pose
+        np.testing.assert_allclose(left.translation, LEFT_POSE.translation + [0, 0, 0.001 * (index + 1)], atol=1e-6)
+        np.testing.assert_allclose(left.rotation.as_rotation_matrix, LEFT_POSE.rotation.as_rotation_matrix, atol=1e-6)
+        np.testing.assert_allclose(right.translation, RIGHT_POSE.translation, atol=1e-6)
+        assert row[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(0.0)
+        assert row[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(1.0)
+
+
+def test_the_next_chunk_waits_until_the_last_one_plays_and_the_arms_settle(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        client = _Client(session)
+        client.until_reply()
+        asked = client.call - 1
+        client.until_reply()
+        again = client.call - 1
+
+    # The chunk starts when the client reads it and plays 1.5 s; the arms stand still, so they are settled.
+    end_ns = asked * PERIOD_NS + round((CALL_SEC + 45 / 30) * 1e9)
+    assert again == int(np.ceil(end_ns / PERIOD_NS))
+    assert len(_session_requests(stand_in)) == 2
+
+
+def test_arms_that_do_not_settle_wait_for_the_settle_timeout(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        # 3 mm per sample at 15 Hz is 45 mm/s, faster than a settled arm.
+        client = _Client(session, lift_m=0.003)
+        client.until_reply()
+        asked = client.call - 1
+        client.until_reply()
+        again = client.call - 1
+
+    end_ns = asked * PERIOD_NS + round((CALL_SEC + 45 / 30 + 2.0) * 1e9)
+    assert again == int(np.ceil(end_ns / PERIOD_NS))
+
+
+def test_a_dropped_plan_asks_for_a_chunk_at_once(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        client = _Client(session)
+        client.until_reply()
+        client.step()
+        replanned = client.step(**{policy_keys.REPLAN_NOW: True})
+
+    assert len(replanned) == 45
+    assert len(_session_requests(stand_in)) == 2
+
+
+def test_the_load_compiles_optimist_with_one_request_of_the_full_history():
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model:
+        meta = model.meta()
+
+    (warm,) = stand_in.requests
+    assert warm['prompt'] == server.WARM_PROMPT
+    assert warm['observation/history/composite_rgb'].shape == (16, 192, 768, 3)
+    np.testing.assert_array_equal(warm['observation/state_history_lag_seconds'], LAGS)
+    assert meta[policy_keys.TYPE] == 'optimist'
+
+
+def test_a_server_of_another_prompt_style_fails_the_load():
+    stand_in = OptimistStandIn(metadata={**METADATA, 'prompt_style': {'episode_prompt': 'task'}})
+    with pytest.raises(ValidationError, match='Now/Next'), _model(stand_in):
+        pass
+
+
+def test_a_refused_request_fails_and_the_next_one_opens_a_new_connection():
+    stand_in = OptimistStandIn()
+    with stand_in.serve() as url:
+        optimist = OptimistServer(url)
+        request = server._warm_request(optimist.metadata)
+        stand_in.refusals = 1
+        with pytest.raises(OptimistError, match='refused'):
+            optimist.infer(request)
+        actions = optimist.infer(request)
+        optimist.close()
+
+    assert actions.shape == (90, 20)
+    # The metadata probe, the refused connection and the new one.
+    assert stand_in.connections == 3
+
+
+# A graph of two steps, as Optimist's `bake.py` writes it, with fields that this package does not read.
+GRAPH = {
+    'task': TASK,
+    'step_style': 'flora',
+    'start': 'lift',
+    'steps': [
+        {
+            'id': 'lift',
+            'now': 'lift the cup',
+            'next': 'place the cup',
+            'view': 'top',
+            'until': 'Is the cup in the air?',
+            'fail_if': None,
+            'on_yes': 'place',
+            'on_limit': 'place',
+            'on_failure': None,
+            'max_visits': 2,
+            'on_exhausted': 'place',
+            'why': 'The cup must leave the table first.',
+        },
+        {
+            'id': 'place',
+            'now': 'place the cup',
+            'next': None,
+            'view': 'both_wrists',
+            'until': 'Is the cup on the plate?',
+            'on_yes': 'done',
+            'on_limit': 'done',
+            'max_visits': 1,
+            'on_exhausted': 'done',
+        },
+    ],
+    'notes': '',
+    'source': {'kind': 'task_only'},
+}
+YES, NO = json.dumps({'answer': 'yes'}), json.dumps({'answer': 'no'})
+
+
+@pytest.fixture
+def graphs_dir(tmp_path) -> Path:
+    (tmp_path / 'put_the_cup_on_the_plate-0a1b2c3d.json').write_text(json.dumps(GRAPH))
+    (tmp_path / 'lessons.json').write_text(json.dumps({'lessons': []}))
+    return tmp_path
+
+
+def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes(start_server, graphs_dir):
+    stand_in = OptimistStandIn()
+    checker = CheckerStandIn([NO, 'the cup is hidden', YES, YES])
+    with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        with _session(start_server, model, 'rig=yam&mode=task_graph') as session:
+            client = _Client(session)
+            replies = [client.until_reply() for _ in range(5)]
+
+    prompts = [sent['prompt'] for sent in _session_requests(stand_in)]
+    lift, place = 'Now: lift the cup. Next: place the cup.', 'Now: place the cup.'
+    # The checker answers no, then gives no answer, which counts as no, then yes twice.
+    assert prompts == [lift, lift, lift, place]
+    assert [len(reply) for reply in replies[:4]] == [45] * 4
+    assert replies[4] == [{policy_keys.END: 'complete'}]
+    questions = [body['messages'][0]['content'] for body in checker.requests]
+    assert [len(content) for content in questions] == [3, 3, 3, 4]
+    assert questions[0][0]['text'].endswith(
+        'The picture is [attached frame 1] (top camera).\nQuestion: Is the cup in the air?\nAnswer yes or no.'
+    )
+    assert '(left wrist camera), [attached frame 2] (right wrist camera)' in questions[3][0]['text']
+    assert questions[0][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
+    assert checker.requests[0]['response_format']['json_schema']['strict'] is True
+
+
+def test_on_the_abc_sim_rig_after_the_graph_is_done_the_arms_hold_their_targets(start_server, graphs_dir):
+    stand_in = OptimistStandIn()
+    checker = CheckerStandIn([YES, YES])
+    with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        with _session(start_server, model, 'mode=task_graph') as session:
+            client = _Client(session)
+            client.until_reply()
+            client.until_reply()
+            held = [client.step() for _ in range(80)]
+
+    assert held == [None] * 80
+    assert len(_session_requests(stand_in)) == 2
+    assert len(checker.requests) == 2
+
+
+def test_the_task_graph_mode_refuses_a_task_with_no_graph(start_server, graphs_dir):
+    checker = CheckerStandIn([])
+    stand_in = OptimistStandIn()
+    with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        with _session(start_server, model, 'mode=task_graph') as session, pytest.raises(RuntimeError, match='graph'):
+            _Client(session).step(**{keys.TASK: 'fold the towel'})
+
+
+def test_a_server_with_no_graphs_refuses_the_task_graph_mode(start_server):
+    with _model(OptimistStandIn()) as model, _session(start_server, model, 'mode=task_graph') as session:
+        with pytest.raises(RuntimeError, match='graphs_dir'):
+            _Client(session).step()
+
+
+def test_a_session_query_with_an_unknown_mode_is_refused(start_server):
+    with _model(OptimistStandIn()) as model, pytest.raises(RuntimeError, match='Server error'):
+        with _session(start_server, model, 'mode=planner') as session:
+            _Client(session).step()
+
+
+def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_dir):
+    stand_in = OptimistStandIn()
+    checker = CheckerStandIn([YES, YES])
+    with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        with _session(start_server, model, 'mode=task_graph') as session:
+            client = _Client(session)
+            client.until_reply()
+            client.until_reply()
+            checked = client.call - 1
+
+    (question,) = checker.requests
+    data = question['messages'][0]['content'][1]['image_url']['url'].removeprefix('data:image/jpeg;base64,')
+    picture = np.asarray(Image.open(io.BytesIO(base64.b64decode(data))))
+    assert picture.shape == (480, 640, 3)
+    # The red channel of the top view numbers the call, through JPEG.
+    assert abs(int(picture[240, 320, 0]) - checked) <= 3

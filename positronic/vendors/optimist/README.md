@@ -1,0 +1,85 @@
+# Optimist in Positronic
+
+[Optimist](https://github.com/MaxSobolMark/Optimist) is a bimanual policy that predicts a short video and then the
+actions of both grippers. This adapter serves it through Positronic's session protocol, so that a YAM rig or the ABC
+sim station runs it like any other bimanual YAM policy. See [NOTICE](NOTICE) for the licences.
+
+## How it runs
+
+- Optimist's own policy server (`scripts/release/serve.sh` of Optimist's repository) holds the model on loopback. The
+  adapter does not change it, and reaches it at `--model.url`.
+- In the task-graph mode, a checker model (Inkling 2 Mini on vLLM, which Optimist's launcher starts beside the
+  policy) answers yes/no questions at `--model.checker_url`.
+- The [server](server.py) speaks Positronic's session protocol to the client, and Optimist's wire
+  ([`wire.py`](wire.py)) to the policy server.
+
+Optimist reads the recent past: 16 composites over the last 1.5 s, and the gripper poses at 15 lags. So the client
+sends a sample every 1/15 s. Most calls only add a sample to the history of the session and answer no chunk. A call
+asks Optimist for a chunk when the next chunk is due, as Optimist's own client asks:
+
+- the first chunk, when the history holds 1.5 s;
+- each later chunk, after the client plays the last one and the grasp points of both arms move slower than 2 cm/s,
+  or 2 s after the chunk;
+- at once, when the client drops its plan (`replan_now`).
+
+Each chunk holds 90 actions at 30 Hz. The client plays the first 45 (`--model.executed_actions`), 1.5 s, as Optimist's
+client does. The arms hold the last target while Optimist plans the next chunk.
+
+## Conversion
+
+The [codec](codecs.py) runs on the server:
+
+| Direction | Conversion |
+| --- | --- |
+| Views | `image.exterior`, `image.wrist_left`, `image.wrist_right` → top, left wrist, right wrist. Each frame is resized to 640x360, cut to the mean window of Optimist's training crops (65 % of the top view, 95 % of each wrist view, low toward the gripper), and resized to a 192x256 tile. The three tiles make one 192x768 composite |
+| State | Per arm, left first: the grasp-point position, the xyzw quaternion of Optimist's gripper axes, and the opening |
+| Gripper | Optimist reads 1 as open; Positronic's grip is 1 for closed. The codec flips it both ways |
+| Frame | Optimist's gripper axes are x on the approach axis, y on the jaw axis. In the `gripper` site, z is the approach axis and x the jaw axis. The codec states the `gripper` site with that rotation in `ee_frames`. The origin is the grip point of the rig |
+| Action | 90 rows of 20 values: per arm the position, the Rot6D (the first two columns) and the opening → per row, one `CartesianPosition` and one grip target per arm |
+
+The poses are in the world frame of the rig. Optimist's experts read only the pose of each arm relative to its own past
+and to the other arm, so the origin of the frame does not change what they read.
+
+## Prompt modes
+
+A session picks the mode with the `mode` query parameter. Each command defaults to `instruction`.
+
+- `instruction`: the prompt is `Now: <task>.` for the whole episode.
+- `task_graph`: the prompt follows the steps of the task's graph, `Now: <step>. Next: <step>.`. The server reads the
+  graphs from `--model.graphs_dir`: the JSON files that Optimist's `apps/planner_harness/planner/bake.py` writes, one
+  per task. After each chunk, the checker gets the question of the step and the camera frames of its view. A yes goes
+  to the `on_yes` step. A step that plays `--model.max_chunks` chunks (5) with no yes goes to its `on_limit` step. A
+  step that runs `max_visits` loops goes to its `on_exhausted` step. A reply that is not yes or no counts as no.
+  The `done` target ends the episode.
+
+The adapter does not ask a step's `fail_if` question and does not follow `on_failure`. It refuses a graph whose step
+targets the `planner`, because it runs no planner model.
+
+## Rigs
+
+A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`. Each
+command sets a default. The rig sets the answer after the task graph is done:
+
+| `rig` | After the graph is done |
+| --- | --- |
+| `abc_sim` | no new chunk: the arms hold their last targets. The sim scores the episode at its own end, so a policy end would lose its verdict |
+| `yam` | a row with `end` set to `complete`. The client ends the run on it (`EndOnField`) |
+
+## Setup
+
+Set up Optimist's repository and download its weights as Optimist's `README.md` says. Start its policy server, with the
+checker for the task-graph mode:
+
+```bash
+scripts/release/serve.sh
+```
+
+Then serve it over Positronic's session protocol:
+
+```bash
+uv run --locked python -m positronic.vendors.optimist.server abc_sim --model.url=ws://127.0.0.1:8000 \
+    --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856
+```
+
+`abc_sim` and `yam` set the default rig. The load waits for the policy server and the checker, then sends Optimist one
+request, which compiles its model. Optimist runs one request at a time, so one adapter serves one Optimist server.

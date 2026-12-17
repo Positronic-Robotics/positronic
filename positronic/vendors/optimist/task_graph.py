@@ -1,0 +1,264 @@
+"""The task-graph mode of Optimist: the steps of a task, baked once, and a checker model that tells when a step is done.
+
+A task graph is the JSON file that Optimist's `apps/planner_harness/planner/bake.py` writes, one file per task. Each
+step gives the Now/Next prompt, the camera and the yes/no question of the checker, and the step that follows each
+end of its loop. A loop plays one chunk after the other, and asks the checker after each chunk:
+
+- `on_yes`: the checker answered yes;
+- `on_limit`: the loop played `max_chunks` chunks with no yes.
+
+A target is a step id, or `done`, which ends the episode. A step runs at most `max_visits` loops; after that the walk
+goes to its `on_exhausted` target. The rules are those of Optimist's `task_graph.GraphRunner`, without the planner
+model and the failure question.
+"""
+
+import base64
+import json
+import logging
+from collections import Counter
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal
+
+import httpx
+import numpy as np
+from positronic_model_server.serialization import pillow_jpeg
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+
+from positronic.vendors.optimist.codecs import Camera
+from positronic.vendors.optimist.episode import now_next_prompt
+
+logger = logging.getLogger(__name__)
+
+DONE = 'done'
+# The file of general lessons beside the graphs of Optimist's console, which holds no graph.
+LESSONS_FILE = 'lessons.json'
+
+
+class View(StrEnum):
+    """The pictures that the checker gets for a step: one camera, or both wrist cameras."""
+
+    TOP = 'top'
+    LEFT_WRIST = 'left_wrist'
+    RIGHT_WRIST = 'right_wrist'
+    BOTH_WRISTS = 'both_wrists'
+
+    @property
+    def cameras(self) -> tuple[Camera, ...]:
+        if self is View.BOTH_WRISTS:
+            return Camera.LEFT_WRIST, Camera.RIGHT_WRIST
+        return (Camera(self.value),)
+
+
+# What the checker reads about the pictures of each view (`config.DEFAULT_CAMERA_DESCRIPTIONS` of Optimist).
+VIEW_DESCRIPTIONS = {
+    View.TOP: (
+        "The picture is from a camera above a two-armed robot, looking down at its table. The robot's left arm is on "
+        "the picture's left."
+    ),
+    View.LEFT_WRIST: (
+        "The picture is from a camera on a two-armed robot's left wrist, looking past its gripper's fingers."
+    ),
+    View.RIGHT_WRIST: (
+        "The picture is from a camera on a two-armed robot's right wrist, looking past its gripper's fingers."
+    ),
+    View.BOTH_WRISTS: (
+        "The pictures are from cameras on a two-armed robot's left and right wrists, each looking past its own "
+        "gripper's fingers."
+    ),
+}
+
+
+def task_key(task: str) -> str:
+    """The text of a task as the graphs file it: its words with single spaces."""
+    return ' '.join(task.split())
+
+
+class Step(BaseModel):
+    """One step of a task graph: its prompt, its checker question, and the target of each end of its loop."""
+
+    model_config = ConfigDict(extra='ignore', frozen=True)
+
+    id: str
+    now: str
+    next: str | None = None
+    view: View
+    until: str
+    on_yes: str
+    on_limit: str
+    max_visits: int
+    on_exhausted: str
+
+    @property
+    def prompt(self) -> str:
+        return now_next_prompt(self.now, self.next)
+
+
+class TaskGraph(BaseModel):
+    """The steps of one task, from the step `start`."""
+
+    model_config = ConfigDict(extra='ignore', frozen=True)
+
+    task: str
+    start: str
+    steps: tuple[Step, ...]
+
+    @model_validator(mode='after')
+    def _targets_are_steps(self) -> 'TaskGraph':
+        ids = [step.id for step in self.steps]
+        if len(set(ids)) != len(ids) or DONE in ids:
+            raise ValueError(f'The step ids must be distinct and not {DONE!r}: {ids}')
+        targets = {self.start} | {
+            target for step in self.steps for target in (step.on_yes, step.on_limit, step.on_exhausted)
+        }
+        if unknown := targets - {*ids, DONE}:
+            raise ValueError(f'The graph of {self.task!r} names targets that are no step: {sorted(unknown)}')
+        return self
+
+    def step(self, step_id: str) -> Step:
+        return next(step for step in self.steps if step.id == step_id)
+
+
+def load_task_graphs(directory: Path) -> dict[str, TaskGraph]:
+    """The task graphs of the JSON files in `directory`, by `task_key` of their task."""
+    graphs = {}
+    for path in sorted(directory.glob('*.json')):
+        if path.name == LESSONS_FILE:
+            continue
+        graph = TaskGraph.model_validate_json(path.read_text())
+        key = task_key(graph.task)
+        if key in graphs:
+            raise ValueError(f'Two files in {directory} hold a graph of {key!r}')
+        graphs[key] = graph
+    return graphs
+
+
+class Answer(StrEnum):
+    YES = 'yes'
+    NO = 'no'
+    # Any reply that is not yes or no.
+    UNCERTAIN = 'uncertain'
+
+
+class _YesNo(BaseModel):
+    answer: Literal['yes', 'no']
+
+
+# The JSON schema of the checker's reply, which the server holds the reply to.
+YES_NO_SCHEMA = {
+    'type': 'object',
+    'properties': {'answer': {'type': 'string', 'enum': ['yes', 'no']}},
+    'required': ['answer'],
+    'additionalProperties': False,
+}
+# The checker settings of Optimist's catalogue entry `inkling-2-mini` (`apps/planner_harness/models.json`).
+CHECKER_MODEL = 'inkling-2-mini'
+CHECKER_MAX_TOKENS = 1024
+CHECKER_TEMPERATURE = 1.0
+CHECKER_REASONING_EFFORT = 'low'
+CHECKER_TIMEOUT_S = 60.0
+# Optimist's client sends each picture to the checker as a JPEG of this quality.
+JPEG_QUALITY = 92
+
+
+class Checker:
+    """A checker model on an OpenAI-compatible server at `url`, which answers a yes/no question about pictures, as
+    Optimist's `providers.yes_no` asks it."""
+
+    def __init__(self, url: str, model: str = CHECKER_MODEL):
+        self._model = model
+        self._client = httpx.Client(base_url=url, timeout=CHECKER_TIMEOUT_S)
+
+    def ready(self) -> bool:
+        """Whether the server answers and serves the model."""
+        try:
+            response = self._client.get('/v1/models')
+        except httpx.TransportError:
+            return False
+        return response.is_success and any(entry.get('id') == self._model for entry in response.json()['data'])
+
+    def ask(self, question: str, view: View, frames: dict[Camera, np.ndarray]) -> Answer:
+        """The answer to `question` about the frames of the cameras of `view`."""
+        cameras = view.cameras
+        labels = ', '.join(
+            f'[attached frame {number}] ({camera.value.replace("_", " ")} camera)'
+            for number, camera in enumerate(cameras, start=1)
+        )
+        where = f'The picture is {labels}.' if len(cameras) == 1 else f'The pictures are {labels}.'
+        prompt = f'{VIEW_DESCRIPTIONS[view]} {where}\nQuestion: {question}\nAnswer yes or no.'
+        pictures = [
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + _jpeg_base64(frames[camera])}}
+            for camera in cameras
+        ]
+        schema_text = 'Reply with only the JSON object, matching this JSON schema: ' + json.dumps(YES_NO_SCHEMA)
+        body = {
+            'model': self._model,
+            'messages': [
+                {
+                    'role': 'user',
+                    'content': [{'type': 'text', 'text': prompt}, *pictures, {'type': 'text', 'text': schema_text}],
+                }
+            ],
+            'max_tokens': CHECKER_MAX_TOKENS,
+            'temperature': CHECKER_TEMPERATURE,
+            'chat_template_kwargs': {'reasoning_effort': CHECKER_REASONING_EFFORT},
+            'response_format': {
+                'type': 'json_schema',
+                'json_schema': {'name': 'reply', 'strict': True, 'schema': YES_NO_SCHEMA},
+            },
+        }
+        response = self._client.post('/v1/chat/completions', json=body)
+        response.raise_for_status()
+        text = response.json()['choices'][0]['message']['content']
+        try:
+            return Answer(_YesNo.model_validate_json(text).answer)
+        except ValidationError:
+            logger.info('The checker gave no yes or no to %r: %r', question, text)
+            return Answer.UNCERTAIN
+
+    def close(self) -> None:
+        self._client.close()
+
+
+def _jpeg_base64(frame: np.ndarray) -> str:
+    return base64.b64encode(pillow_jpeg(np.ascontiguousarray(frame, dtype=np.uint8), JPEG_QUALITY)).decode()
+
+
+class GraphWalk:
+    """One episode's walk through a task graph. `step` is the step that plays, or `None` once the walk is done."""
+
+    def __init__(self, graph: TaskGraph, checker: Checker, max_chunks: int):
+        self._graph = graph
+        self._checker = checker
+        self._max_chunks = max_chunks
+        self._visits: Counter[str] = Counter()
+        self._chunks = 0
+        self.step: Step | None = None
+        self._go(graph.start)
+
+    def _go(self, target: str) -> None:
+        """Start a loop of `target`, or of the first step that its `on_exhausted` chain reaches with visits left."""
+        passed = set()
+        while target != DONE and target not in passed:
+            step = self._graph.step(target)
+            if self._visits[target] < step.max_visits:
+                self._visits[target] += 1
+                self.step, self._chunks = step, 0
+                logger.info('Task graph step %s: %s', step.id, step.prompt)
+                return
+            passed.add(target)
+            target = step.on_exhausted
+        self.step = None
+        logger.info('The task graph is done')
+
+    def after_chunk(self, frames: dict[Camera, np.ndarray]) -> None:
+        """Ask the checker about `frames`, which the cameras took after a chunk of the step, and follow its answer."""
+        assert self.step is not None, 'A done walk plays no chunk'
+        step = self.step
+        answer = self._checker.ask(step.until, step.view, frames)
+        self._chunks += 1
+        logger.info('Checker: %s -> %s (chunk %d of step %s)', step.until, answer, self._chunks, step.id)
+        if answer is Answer.YES:
+            self._go(step.on_yes)
+        elif self._chunks >= self._max_chunks:
+            self._go(step.on_limit)
