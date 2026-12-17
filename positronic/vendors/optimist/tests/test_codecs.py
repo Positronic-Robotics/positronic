@@ -49,13 +49,19 @@ def _codec(mode: PromptMode = PromptMode.INSTRUCTION, rig: Rig = Rig.ABC_SIM):
 
 def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
     # The windows that Optimist's `crop_window_pixels` gives in a 640x360 frame for 192x256 tiles.
-    assert codecs.TOP_CROPS[Rig.YAM].instantiate().window((360, 640)) == (63, 164, 234, 312)
+    # The top window of Optimist's own client: 65 %, at the centre.
+    assert codecs.CameraCrop(scale=0.65).window((360, 640)) == (63, 164, 234, 312)
     assert codecs.WRIST_CROP.window((360, 640)) == (14, 92, 342, 456)
 
 
 def test_on_the_abc_sim_the_top_window_keeps_95_percent_at_the_bottom_right():
     # The top camera of the ABC sim (416x260) shows the table and both arms low and right of its centre.
     assert codecs.TOP_CROPS[Rig.ABC_SIM].instantiate().window((360, 576)) == (18, 96, 342, 456)
+
+
+def test_on_the_yam_the_top_window_keeps_95_percent_at_the_bottom_a_little_right():
+    # The top camera of the YAM rig (960x600) shows the table and both arms low and a little right of its centre.
+    assert codecs.TOP_CROPS[Rig.YAM].instantiate().window((360, 576)) == (18, 84, 342, 456)
 
 
 def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():

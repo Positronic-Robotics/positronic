@@ -91,7 +91,7 @@ Optimist trains the top window at 90-95 %.
 | `rig` | Top window | Why |
 | --- | --- | --- |
 | `abc_sim` | 95 %, at 0.8 across and at the bottom | The top camera of the sim (zed_x, 416x260) shows the table and both arms low and right of its centre |
-| `yam` | 65 %, at the centre | The crop of Optimist's own client |
+| `yam` | 95 %, at 0.7 across and at the bottom | The top camera of the YAM rig (960x600) shows the table and both arms low and a little right of its centre. Optimist's own client cuts 65 % at the centre, which cuts off the grippers at the sides and the bottom |
 
 A rig with other framing sets its window on the command line, for example `--pipeline.top_crops.yam.scale=0.9`.
 

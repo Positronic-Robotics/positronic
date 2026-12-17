@@ -150,8 +150,8 @@ WRIST_CROP = CameraCrop(scale=0.95, vertical_position=0.75)
 TOP_CROPS = {
     # The top camera of the ABC sim (zed_x, 416x260) shows the table and both arms low and right of its centre.
     Rig.ABC_SIM: cfn.Config(CameraCrop, scale=0.95, vertical_position=1.0, horizontal_position=0.8),
-    # The crop of Optimist's own client: 65 %, at the centre.
-    Rig.YAM: cfn.Config(CameraCrop, scale=0.65),
+    # The top camera of the YAM rig (960x600) shows the table and both arms low and a little right of its centre.
+    Rig.YAM: cfn.Config(CameraCrop, scale=0.95, vertical_position=1.0, horizontal_position=0.7),
 }
 
 
