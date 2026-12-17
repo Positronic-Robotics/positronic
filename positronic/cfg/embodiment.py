@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic import geom
+    from positronic.drivers.roboarm.guard import Guard
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
@@ -105,33 +106,6 @@ def yam(robot_arm, cameras):
     )
 
 
-@cfn.config(robot_arm=positronic.cfg.hardware.roboarm.trossen, cameras={})
-def trossen(robot_arm, cameras):
-    """Real single-arm Trossen WidowX AI: the arm driver carries the gripper (one controller drives both).
-    static_meta records the ``meta`` of each camera under its image signal."""
-    observations = {
-        keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
-        keys.GRIP: Observation(robot_arm.grip, None),
-        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
-    }
-    commands = {
-        keys.ROBOT_COMMAND: Command(robot_arm.commands, Serializers.robot_command),
-        keys.TARGET_GRIP: Command(robot_arm.target_grip, None),
-    }
-    return Embodiment(
-        descriptor='trossen',
-        observations=observations,
-        commands=commands,
-        prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
-        static_meta={**ROBOT_STATIC_META, **cameras_entry(cameras)},
-        meta_source=robot_arm.robot_meta,
-        arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
-        ready_handlers={name: cam.ready for name, cam in cameras.items()},
-        control_systems=(*cameras.values(), robot_arm),
-        simulated=False,
-    )
-
-
 class BimanualArm(Protocol):
     """The ports of an arm driver that ``bimanual`` wires. The driver is also a ``pimm.ControlSystem``."""
 
@@ -212,6 +186,40 @@ def bimanual(
         simulated=False,
         idle_park_inputs=idle_park_inputs,
     )
+
+
+# TODO: measure the mounts on the station. These are the YAM mounts on a table top at 0.30, so that the end-effector
+# poses of both rigs share one world frame.
+@cfn.config(
+    left_ip='192.168.1.4',
+    right_ip='192.168.1.5',
+    mounts={keys.LEFT_ARM: [0.30, 0.305, 0.30], keys.RIGHT_ARM: [0.30, -0.305, 0.30]},
+    guard={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
+    cameras={
+        keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
+        keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
+        keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.trossen_d405_wrist_left,
+        keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.trossen_d405_wrist_right,
+    },
+)
+def trossen(left_ip: str, right_ip: str, mounts: dict[str, list[float]], guard: dict[str, 'Guard | None'], cameras):
+    """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
+
+    Each arm is mounted at ``mounts[side]``, and ``guard[side]`` is its workspace guard (see ``trossen.Robot``).
+    """
+    from positronic import geom
+    from positronic.drivers.roboarm.trossen import driver as trossen_driver
+
+    arms = {
+        side: trossen_driver.Robot(
+            ip,
+            positronic.cfg.hardware.roboarm.TROSSEN_NOMINAL_JOINTS,
+            base_pose=geom.Transform3D(mounts[side]),
+            guard=guard[side],
+        )
+        for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
+    }
+    return bimanual('trossen', arms, cameras)
 
 
 @cfn.config(
