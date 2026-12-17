@@ -22,7 +22,7 @@ from isaaclab.sensors import TiledCameraCfg  # pyright: ignore[reportMissingImpo
 from isaaclab.sim.converters import UrdfConverter, UrdfConverterCfg  # pyright: ignore[reportMissingImports]
 from isaaclab.utils import configclass  # pyright: ignore[reportMissingImports]
 from isaaclab.utils.math import subtract_frame_transforms  # pyright: ignore[reportMissingImports]
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade  # pyright: ignore[reportMissingImports]
+from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade  # pyright: ignore[reportMissingImports]
 
 from robolab.constants import DEFAULT_TASK_SUBFOLDERS, TASK_DIR  # pyright: ignore[reportMissingImports]
 from robolab.core.environments.factory import auto_discover_and_create_cfgs  # pyright: ignore[reportMissingImports]
@@ -79,11 +79,65 @@ def _paint_arms(stage: Any, rgb: tuple[float, float, float]) -> None:
     stage.GetRootLayer().Save()
 
 
+def _collider_edges(prim: Any, cache: Any) -> tuple[float, ...]:
+    """The edge lengths of the box of a collider prim, with its own transform and without its parents'."""
+    bound = cache.ComputeLocalBound(prim)
+    size, matrix = bound.GetRange().GetSize(), bound.GetMatrix()
+    return tuple(float(size[i] * matrix.GetRow3(i).GetLength()) for i in range(3))
+
+
+def _bind_finger_friction(stage: Any, fingers: spec.Fingers) -> None:
+    """Bind a material of ``fingers.pad_friction`` to each pad collider and of ``fingers.carriage_friction`` to each
+    carriage collider, the boxes of ``spec.FINGER_BOXES``. A friction of None binds nothing to its boxes.
+
+    The importer can write the colliders of a link as an instance, which takes no binding, so each finger instance
+    becomes a plain prim first. The importer drops the collision names, so ``spec.finger_box`` tells the boxes apart by
+    their size.
+    """
+    if fingers.pad_friction is None and fingers.carriage_friction is None:
+        return
+    root = stage.GetDefaultPrim()
+    links = {spec.finger_label(side, finger) for side in spec.SIDES for finger in spec.FINGER_LINKS}
+    finger_prims = [prim for prim in Usd.PrimRange(root) if prim.GetName() in links]
+    for instance in [part for prim in finger_prims for part in Usd.PrimRange(prim) if part.IsInstance()]:
+        instance.SetInstanceable(False)
+    purposes = [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide]
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), purposes)
+    colliders = {
+        part: _collider_edges(part, cache)
+        for prim in finger_prims
+        for part in Usd.PrimRange(prim)
+        if part.HasAPI(UsdPhysics.CollisionAPI)
+    }
+    for box, friction in ((spec.PAD_BOX, fingers.pad_friction), (spec.CARRIAGE_BOX, fingers.carriage_friction)):
+        if friction is None:
+            continue
+        material = UsdShade.Material.Define(stage, root.GetPath().AppendPath(f'PhysicsMaterials/finger_{box}'))
+        physics = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
+        physics.CreateStaticFrictionAttr(friction)
+        physics.CreateDynamicFrictionAttr(friction)
+        PhysxSchema.PhysxMaterialAPI.Apply(material.GetPrim()).CreateFrictionCombineModeAttr(
+            spec.FINGER_FRICTION_COMBINE
+        )
+        bound = set()
+        for prim in finger_prims:
+            for part in Usd.PrimRange(prim):
+                if part in colliders and spec.finger_box(colliders[part]) == box:
+                    binding = UsdShade.MaterialBindingAPI.Apply(part)
+                    binding.Bind(material, UsdShade.Tokens.strongerThanDescendants, 'physics')
+                    bound.add(prim.GetName())
+        if bound != links:
+            found = {str(part.GetPath()): tuple(round(e, 4) for e in edges) for part, edges in colliders.items()}
+            raise RuntimeError(f'no {box} collider found under the finger links {sorted(links - bound)}; {found}')
+    stage.GetRootLayer().Save()
+
+
 def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     """The robot USD and the stand USD of ``station``, written into ``out_dir``.
 
     The fixed joints stay, so the ``gripper`` links keep prims of their own. The mesh colliders become convex hulls.
-    A station with a look paints every robot visual its ``arm_rgb``.
+    A station with a look paints every robot visual its ``arm_rgb``. The finger colliders get the friction of
+    ``station.fingers``.
     """
     urdf = out_dir / 'yam_bimanual.urdf'
     urdf.write_text(spec.bimanual_urdf(station))
@@ -110,6 +164,7 @@ def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     _make_mimic_rigid(Usd.Stage.Open(converter.usd_path))
     if station.look is not None:
         _paint_arms(Usd.Stage.Open(converter.usd_path), station.look.arm_rgb)
+    _bind_finger_friction(Usd.Stage.Open(converter.usd_path), station.fingers)
     return Path(converter.usd_path), stand
 
 
@@ -197,14 +252,18 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path, station: spec.Station) -> type:
                 ),
                 'fingers': ImplicitActuatorCfg(
                     joint_names_expr=[f'.*_{spec.FINGER_JOINT}'],
-                    stiffness=spec.FINGER_STIFFNESS,
-                    damping=spec.FINGER_DAMPING,
-                    effort_limit_sim=spec.FINGER_EFFORT,
-                    velocity_limit_sim=spec.FINGER_VELOCITY,
+                    stiffness=station.fingers.stiffness,
+                    damping=station.fingers.damping,
+                    effort_limit_sim=station.fingers.effort,
+                    velocity_limit_sim=station.fingers.velocity,
+                    armature=station.fingers.armature,
                 ),
                 # The mimic joint follows joint7, so it gets no drive of its own.
                 'finger_mimic': ImplicitActuatorCfg(
-                    joint_names_expr=[f'.*_{spec.FINGER_MIMIC_JOINT}'], stiffness=0.0, damping=0.0
+                    joint_names_expr=[f'.*_{spec.FINGER_MIMIC_JOINT}'],
+                    stiffness=0.0,
+                    damping=0.0,
+                    armature=station.fingers.armature,
                 ),
             },
         )

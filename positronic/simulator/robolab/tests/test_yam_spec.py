@@ -69,6 +69,7 @@ def test_each_joint_has_the_spec_limits_and_joint8_mimics_joint7(urdf):
                 spec.FINGER_CLOSED,
                 spec.FINGER_OPEN,
             )
+            assert float(limit.attrib['effort']) == spec.YAMBOX_FINGERS.effort
         mimic = urdf.find(f"joint[@name='{side}_{spec.FINGER_MIMIC_JOINT}']/mimic")
         assert mimic.attrib == {'joint': f'{side}_{spec.FINGER_JOINT}', 'multiplier': '1', 'offset': '0'}
 
@@ -435,6 +436,38 @@ def test_the_abc_stand_is_under_the_plate_footprint_reaches_the_table_top_and_is
     assert z1 == 0.0
     assert 'token visibility = "invisible"' in spec.stand_usda(spec.ABC)
     assert 'visibility' not in spec.stand_usda(spec.YAMBOX)
+
+
+def test_the_abc_fingers_take_the_finger_drive_and_pad_friction_of_abc():
+    # ABC's YAM model: the ``finger`` class (kp 400, kv 14, armature 0.1), the pad boxes (friction 4.0, priority 2)
+    # and the finger capsules (friction 2.0). ABC scales the policy's opening to its 0.0475 m travel.
+    fingers = spec.ABC.fingers
+    assert (fingers.stiffness, fingers.damping, fingers.armature) == (400.0, 14.0, 0.1)
+    assert (fingers.pad_friction, fingers.carriage_friction) == (4.0, 2.0)
+    assert spec.FINGER_FRICTION_COMBINE == 'max'
+    assert spec.FINGER_OPEN == 0.0475
+    # ABC caps neither the finger force nor the speed, so the caps must lie above what the drive can reach.
+    assert fingers.effort > fingers.stiffness * spec.FINGER_OPEN
+    urdf = ET.fromstring(spec.bimanual_urdf(station=spec.ABC))
+    for side in spec.SIDES:
+        for name in (spec.FINGER_JOINT, spec.FINGER_MIMIC_JOINT):
+            limit = urdf.find(f"joint[@name='{side}_{name}']/limit")
+            assert limit is not None
+            caps = (float(limit.attrib['effort']), float(limit.attrib['velocity']))
+            assert caps == (fingers.effort, fingers.velocity)
+    # The YAM rig keeps its assumed finger drive and the scene's default friction.
+    rig = spec.YAMBOX.fingers
+    assert (rig.stiffness, rig.damping, rig.effort, rig.velocity) == (10000.0, 50.0, 40.0, 0.2)
+    assert (rig.armature, rig.pad_friction, rig.carriage_friction) == (None, None, None)
+
+
+def test_finger_box_tells_the_pad_from_the_carriage_by_size_in_any_order():
+    pad, carriage = (spec.FINGER_BOXES[name]['size'] for name in (spec.PAD_BOX, spec.CARRIAGE_BOX))
+    assert spec.finger_box(pad) == spec.PAD_BOX
+    assert spec.finger_box(tuple(reversed(pad))) == spec.PAD_BOX
+    assert spec.finger_box(tuple(e + 0.001 for e in carriage)) == spec.CARRIAGE_BOX
+    assert spec.finger_box((0.1, 0.1, 0.1)) is None
+    assert spec.finger_box(tuple(e + 0.003 for e in pad)) is None
 
 
 def test_the_abc_home_joints_are_inside_the_limits():
