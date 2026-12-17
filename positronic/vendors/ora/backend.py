@@ -1,10 +1,8 @@
 """Ora's YAM kinematics for `server.py` on this machine: the 20-D state of the joints, and the joint targets of an
 action chunk, as Ora's real station computes them.
 
-It runs in Ora's interpreter, with Ora's checkout and its `serving/sglang` on `PYTHONPATH`, so it imports nothing
-from positronic. It serves on loopback only, and asks for no token. Each connection is one session with kinematics of
-its own. Each frame is a MsgPack array of an operation and its arguments, and the first one opens the kinematics of a
-rig. The reply is `ok` and the result, or `err` and the error, after which the connection closes.
+It runs in Ora's interpreter and imports nothing from positronic. Each loopback connection is one kinematics session,
+opened by its first frame. A frame is a MsgPack array of an operation and its arguments.
 
 Usage
   PYTHONPATH=<ora>:<ora>/serving/sglang python -P backend.py --port=<port>

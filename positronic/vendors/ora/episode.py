@@ -111,18 +111,6 @@ class Sampling:
     action_top_k: int
 
 
-def _pack(value: Any) -> Any:
-    if isinstance(value, np.ndarray):
-        array = np.ascontiguousarray(value)
-        return {
-            NDARRAY_MARKER: True,
-            Field.DATA: array.tobytes(),
-            Field.DTYPE: array.dtype.str,
-            Field.SHAPE: list(array.shape),
-        }
-    raise TypeError(f"Ora's wire carries no {type(value).__name__}")
-
-
 def _unpack(mapping: dict[str, Any]) -> Any:
     if mapping.get(NDARRAY_MARKER) is True:
         return np.frombuffer(mapping[Field.DATA], dtype=mapping[Field.DTYPE]).reshape(mapping[Field.SHAPE]).copy()
@@ -199,8 +187,20 @@ class OraEpisode:
             **fields,
         }
 
+    @staticmethod
+    def _pack(value: Any) -> Any:
+        if isinstance(value, np.ndarray):
+            array = np.ascontiguousarray(value)
+            return {
+                NDARRAY_MARKER: True,
+                Field.DATA: array.tobytes(),
+                Field.DTYPE: array.dtype.str,
+                Field.SHAPE: list(array.shape),
+            }
+        raise TypeError(f"Ora's wire carries no {type(value).__name__}")
+
     def _send(self, kind: MessageType, fields: dict[str, Any]) -> None:
-        self._socket.send(msgpack.packb(self._message(kind, fields), default=_pack, use_bin_type=True))
+        self._socket.send(msgpack.packb(self._message(kind, fields), default=self._pack, use_bin_type=True))
 
     def _receive(self) -> dict[str, Any]:
         return _decode(self._socket.recv(timeout=REPLY_TIMEOUT_S))

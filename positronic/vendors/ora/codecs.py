@@ -104,9 +104,6 @@ SIM_SAMPLING = Sampling(text_temperature=0.0, text_top_k=10, action_temperature=
 REAL_SAMPLING = Sampling(text_temperature=0.1, text_top_k=10, action_temperature=0.6, action_top_k=25)
 
 # Ora's rigs, from `ora/robot/yam_hardware.py`, `ora/playground/presets.py` and `ora/playground/stations/abc_da.py`.
-# `abc_sim` is the ABC sim station of Ora's own suite: three 600x450 views. `yam` takes 640x480 frames; its top view
-# keeps the top rows. `yam_box` takes 1280x720 frames; its top view is a 960x540 box, and each wrist view is scaled
-# by half.
 RIGS = {
     RigName.ABC_SIM: Rig(
         views=(View((450, 600)), View((450, 600)), View((450, 600))),

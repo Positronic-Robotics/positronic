@@ -1,9 +1,7 @@
 """Serve Ora of Amazon FAR over positronic's session protocol.
 
-The model runs in Ora's own model server, which this server reaches at a URL. Ora's YAM kinematics run in Ora's
-interpreter, as `backend.py` in a child process that this server starts. Each session is one Ora episode. Each
-command sets the default rig of `pipeline`; a session names another one in the query of its URL, for example
-`?rig=yam`.
+This server reaches Ora's own model server at a URL, and runs Ora's kinematics as `backend.py` in a child process.
+Each session is one Ora episode. A session can name a rig other than the default of its command, for example `?rig=yam`.
 
 Usage
   python -m positronic.vendors.ora.server abc_sim --model.url=ws://127.0.0.1:18060 \

@@ -1,7 +1,6 @@
 """The client of `backend.py`: Ora's YAM kinematics, in Ora's interpreter on this machine.
 
-Each frame is a MsgPack array of an operation and its arguments. The reply is `OK` and the result, or another status
-and the error. `backend.py` spells the same names; the server tests run both sides.
+`backend.py` spells the same operation names, and the server tests run both sides.
 """
 
 from dataclasses import dataclass
