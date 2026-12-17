@@ -9,7 +9,7 @@ other data channel that it names.
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Annotated, Any, Literal
 
 import av
@@ -21,9 +21,12 @@ from aiortc import (
     RTCIceCandidate,
     RTCIceServer,
     RTCPeerConnection,
+    RTCRtpCodecParameters,
     RTCSessionDescription,
+    rtcrtpsender,
 )
-from aiortc.codecs import h264, vpx
+from aiortc.codecs import get_encoder, h264, vpx
+from aiortc.codecs.base import Encoder
 from aiortc.exceptions import InvalidAccessError, InvalidStateError
 from aiortc.mediastreams import VIDEO_TIME_BASE, MediaStreamError
 from aiortc.sdp import candidate_from_sdp
@@ -42,6 +45,25 @@ TIMING_CHANNEL = 'timing'
 _RTP_PAYLOAD_MAX = 1100
 # HACK: aiortc has no option for the RTP packet size. Each of its packetizers reads this module constant.
 h264.PACKET_MAX = vpx.PACKET_MAX = _RTP_PAYLOAD_MAX
+
+
+class _H264Encoder(h264.H264Encoder):
+    """aiortc's H264 encoder, which logs each start of its codec. The encoder starts its codec again, with a keyframe,
+    each time the target bitrate moves by more than 10% or the frame size changes."""
+
+    def _encode_frame(self, frame: av.VideoFrame, force_keyframe: bool) -> Iterator[bytes]:
+        codec = self.codec
+        yield from super()._encode_frame(frame, force_keyframe)
+        if self.codec is not codec:
+            logger.info('The video encoder starts with a keyframe at %d kbps', self.target_bitrate // 1000)
+
+
+def _get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
+    return _H264Encoder() if codec.mimeType.lower() == 'video/h264' else get_encoder(codec)
+
+
+# HACK: aiortc has no option for its encoder. Its sender calls the encoder factory by this module name.
+rtcrtpsender.get_encoder = _get_encoder  # pyright: ignore[reportPrivateImportUsage]
 
 
 class IceServer(BaseModel):
@@ -121,7 +143,9 @@ class FrameSent(BaseModel):
 class VideoReport(BaseModel):
     """What the page measured on the video track in ``seconds``: the number of frames that it showed, the age of each
     frame whose age it knows, and the gap of each stall. An age goes from the time the track gave the frame to the
-    encoder to the time the page showed it. ``packets_lost``, ``nacks`` and ``plis`` count from the connection start.
+    encoder to the time the page showed it. ``packets_lost``, ``nacks``, ``plis``, ``keyframes``, ``freezes`` and
+    ``freeze_ms`` count from the connection start. ``rtt_ms`` and ``path`` are of the candidate pair that the transport
+    selected, and ``path`` is the type of its local candidate, with the protocol to the TURN server for a relay.
     """
 
     seconds: float
@@ -131,7 +155,11 @@ class VideoReport(BaseModel):
     packets_lost: int
     nacks: int
     plis: int
+    keyframes: int
+    freezes: int
+    freeze_ms: float
     rtt_ms: float | None
+    path: str | None
     codec: str | None
 
     def summary(self) -> str:
@@ -144,7 +172,8 @@ class VideoReport(BaseModel):
         rtt = 'RTT unknown' if self.rtt_ms is None else f'RTT {self.rtt_ms:.0f} ms'
         return (
             f'{self.frames} frames in {self.seconds:.1f} s, {age}, {stalls}; since the connect {self.packets_lost} '
-            f'packets lost, {self.nacks} NACK, {self.plis} PLI; {rtt}; {self.codec or "codec unknown"}'
+            f'packets lost, {self.nacks} NACK, {self.plis} PLI, {self.keyframes} keyframes, {self.freezes} freezes '
+            f'({self.freeze_ms:.0f} ms); {rtt}; path {self.path or "unknown"}; {self.codec or "codec unknown"}'
         )
 
 

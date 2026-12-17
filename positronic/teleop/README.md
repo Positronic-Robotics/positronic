@@ -302,7 +302,11 @@ Conversion for training picks its own keys from the recording.
   `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate follows the estimate of the headset
   browser, so a slow Wi-Fi lowers the quality.
 - Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
-  to the page, and the stalls (`Video over WebRTC: ...`).
+  to the page, and the stalls (`Video over WebRTC: ...`). The same line gives the counts since the connect (lost
+  packets, keyframes, freezes) and the RTT and the path (`host`, `srflx` or `relay udp`) of the selected candidate
+  pair.
+- The service logs each start of the H264 encoder with its target bit rate (`The video encoder starts with a
+  keyframe at ...`). The encoder starts again when the bit rate moves by more than 10%.
 
 ## Collect demonstrations in MuJoCo
 
