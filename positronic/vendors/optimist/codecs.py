@@ -103,6 +103,20 @@ class CameraCrop:
         tile = cv2.resize(window, TILE_SHAPE[::-1], interpolation=cv2.INTER_LINEAR)
         return np.clip(tile, 0, 255).astype(np.uint8)
 
+    def window_of(self, frame: np.ndarray) -> np.ndarray:
+        """The window of `frame` at the frame's own resolution, which Optimist's client shows the checker
+        (`client.planner_views`, `video_observation.crop_frame_to_window`)."""
+        source_height, source_width = SOURCE_SHAPE
+        top, left, height, width = self.window
+        # The client states the window in fractions of the source frame, to 5 places.
+        top_f, left_f = round(top / source_height, 5), round(left / source_width, 5)
+        height_f, width_f = round(height / source_height, 5), round(width / source_width, 5)
+        frame_height, frame_width = frame.shape[:2]
+        row, column = round(top_f * frame_height), round(left_f * frame_width)
+        rows = max(1, min(frame_height - row, round(height_f * frame_height)))
+        columns = max(1, min(frame_width - column, round(width_f * frame_width)))
+        return frame[row : row + rows, column : column + columns]
+
 
 # The crops of Optimist's client: it keeps 65 % of the top camera and 95 % of each wrist camera, whose windows sit low,
 # toward the gripper (`TRAINING_CROP_SCALES`, `video_observation.mean_camera_crop_window`).
@@ -165,9 +179,9 @@ def commands(actions: np.ndarray) -> list[dict[str, np.ndarray]]:
 class OptimistObservationCodec(Codec):
     """Encodes a bimanual YAM observation as one sample for `server.py`.
 
-    The sample holds the composite of the three views, the camera frames for the checker, the gripper poses, the task,
-    and the timing that the client stack adds to each call: the sample time, the call id and the finished calls.
-    `mode` and `on_done` go with each sample.
+    The sample holds the composite of the three views, the window of each camera for the checker, the gripper poses,
+    the task, and the timing that the client stack adds to each call: the sample time, the call id and the finished
+    calls. `mode` and `on_done` go with each sample.
     """
 
     def __init__(self, mode: PromptMode, on_done: OnDone):
@@ -184,7 +198,7 @@ class OptimistObservationCodec(Codec):
         }
         return {
             optimist.COMPOSITE: np.concatenate([CROPS[camera].tile(frame) for camera, frame in frames.items()], axis=1),
-            optimist.FRAMES: frames,
+            optimist.FRAMES: {camera: CROPS[camera].window_of(frame) for camera, frame in frames.items()},
             optimist.POSES: gripper_poses(inputs),
             optimist.TASK: inputs[keys.TASK],
             optimist.TIME_NS: int(inputs[policy_keys.OBS_TIME_NS]),

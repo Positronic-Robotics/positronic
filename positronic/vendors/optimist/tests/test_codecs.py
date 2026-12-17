@@ -61,13 +61,42 @@ def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():
         np.testing.assert_array_equal(composite[:, 256 * index : 256 * (index + 1)], _view(red, 192, 256))
 
 
-def test_a_tile_holds_only_the_window_of_its_view():
-    # A frame of the source size, bright inside the window of the top view and dark outside it.
-    top, left, height, width = codecs.CROPS[Camera.TOP].window
-    frame = np.zeros((360, 640, 3), dtype=np.uint8)
-    frame[top : top + height, left : left + width] = 255
+def _gradient(height: int, width: int) -> np.ndarray:
+    """A frame whose red level grows from 0 to 255 over its columns, and whose green level grows over its rows."""
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    frame[..., 0] = np.round(np.linspace(0, 255, width))[None, :]
+    frame[..., 1] = np.round(np.linspace(0, 255, height))[:, None]
+    return frame
 
-    np.testing.assert_array_equal(codecs.CROPS[Camera.TOP].tile(frame), np.full((192, 256, 3), 255, dtype=np.uint8))
+
+def _edges(picture: np.ndarray, height: int, width: int) -> np.ndarray:
+    """The column of the first and the last column of `picture`, and the row of its first and last row, that the
+    levels of `_gradient(height, width)` give."""
+    columns = np.array([picture[:, 0, 0].mean(), picture[:, -1, 0].mean()]) * (width - 1) / 255
+    rows = np.array([picture[0, :, 1].mean(), picture[-1, :, 1].mean()]) * (height - 1) / 255
+    return np.concatenate([columns, rows])
+
+
+@pytest.mark.parametrize('camera', list(Camera))
+def test_a_tile_spans_the_window_of_its_crop(camera):
+    top, left, height, width = codecs.CROPS[camera].window
+
+    tile = codecs.CROPS[camera].tile(_gradient(360, 640))
+
+    np.testing.assert_allclose(_edges(tile, 360, 640), [left, left + width - 1, top, top + height - 1], atol=2.5)
+
+
+@pytest.mark.parametrize('camera', list(Camera))
+def test_the_checker_sees_the_window_of_the_tile_at_the_frames_own_resolution(camera):
+    frames = {crop.key: _gradient(480, 640) for crop in codecs.CROPS.values()}
+
+    picture = _codec().encode(_obs(**frames))[optimist.FRAMES][camera]
+
+    # The window of a 640x360 frame, in a 640x480 frame.
+    top, left, height, width = codecs.CROPS[camera].window
+    top, height = top * 480 / 360, height * 480 / 360
+    np.testing.assert_allclose(picture.shape[:2], [height, width], atol=1)
+    np.testing.assert_allclose(_edges(picture, 480, 640), [left, left + width - 1, top, top + height - 1], atol=1.5)
 
 
 def test_the_poses_are_per_arm_the_grasp_point_the_xyzw_quaternion_of_optimists_axes_and_the_opening():

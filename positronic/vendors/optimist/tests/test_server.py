@@ -17,7 +17,8 @@ from pydantic import ValidationError
 from positronic import geom, keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.vendors.optimist import TASK_GRAPHS, server, wire
+from positronic.vendors.optimist import TASK_GRAPHS, codecs, server, wire
+from positronic.vendors.optimist.codecs import Camera
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, frame_offsets_s
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, server_metadata
@@ -498,6 +499,8 @@ def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_
     (question,) = checker.requests
     data = question['messages'][0]['content'][1]['image_url']['url'].removeprefix('data:image/jpeg;base64,')
     picture = np.asarray(Image.open(io.BytesIO(base64.b64decode(data))))
-    assert picture.shape == (480, 640, 3)
+    # The window of the top camera's tile, in a frame of 640x480.
+    _, _, height, width = codecs.CROPS[Camera.TOP].window
+    assert picture.shape == (round(height * 480 / 360), width, 3)
     # The red channel of the top view numbers the call, through JPEG.
-    assert abs(int(picture[240, 320, 0]) - checked) <= 3
+    assert abs(int(picture[height // 2, width // 2, 0]) - checked) <= 3

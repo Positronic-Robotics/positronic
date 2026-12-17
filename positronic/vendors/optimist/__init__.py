@@ -4,7 +4,8 @@ NOTICE states its licence."""
 # The fields of the request that the codec builds for `server.py`.
 # The three model views of one sample, tiled in a row: top, left wrist, right wrist.
 COMPOSITE = 'optimist.composite'
-# The camera frames of one sample, by `codecs.Camera`, for the checker.
+# The checker's picture of each camera in one sample, by `codecs.Camera`: the window of its tile, at the frame's own
+# resolution.
 FRAMES = 'optimist.frames'
 # Optimist's state of the gripper poses (`wire.bimanual_state`).
 POSES = 'optimist.poses'
