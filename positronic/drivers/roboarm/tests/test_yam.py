@@ -2148,20 +2148,25 @@ SAME_STEP_RAD = 1e-9
 
 
 def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_numpy_reference(monkeypatch):
-    compiled, gaps, cut = yam._Arm._kept_clear, [], []
-
-    def both(arm, sent, step, cap=None):
-        out = compiled(arm, sent, step, cap)
-        gaps.append(float(np.max(np.abs(out - ref.kept_clear(arm, sent, step, cap)))))
-        cut.append(bool(np.any(out != step)))
-        return out
-
-    monkeypatch.setattr(yam._Arm, '_kept_clear', both)
+    sk = pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
     _, asked = _fast_moves_near_the_yambox_table()
+    compiled, gaps, cut = YamKinematics.obstacle_check, [], []
+
+    def reference_check(kinematics, obstacles, base):
+        scene = ref.Scene(kinematics, obstacles, base)
+        return ref.ReferenceCheck(compiled(kinematics, obstacles, base), scene, gaps, cut)
+
+    def reference_stream(arm):
+        stream = sk.JointStream(arm._straight_limits(), rest_after=arm._MAX_CATCH_UP_S)
+        return ref.ReferenceStream(stream, arm._obstacle_check, arm._obstacles.approach_rate_per_s)
+
+    stream = functools.cached_property(reference_stream)
+    stream.__set_name__(yam._Arm, '_guarded_stream')
+    monkeypatch.setattr(YamKinematics, 'obstacle_check', reference_check)
+    monkeypatch.setattr(yam._Arm, '_guarded_stream', stream)
+    _, by_reference = _fast_moves_near_the_yambox_table()
     assert max(gaps) <= SAME_STEP_RAD
     assert sum(cut) >= 20 and len(cut) - sum(cut) >= 20  # the check cuts some steps and keeps others
-    monkeypatch.setattr(yam._Arm, '_kept_clear', ref.kept_clear)
-    _, by_reference = _fast_moves_near_the_yambox_table()
     assert by_reference.shape == asked.shape
     assert np.max(np.abs(by_reference - asked)) <= SAME_STEP_RAD
 
