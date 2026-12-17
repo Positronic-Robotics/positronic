@@ -31,7 +31,7 @@ from positronic.drivers.roboarm.command import (
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
-from positronic.eval import ROBOT_STATIC_META, Embodiment, rig_config_meta
+from positronic.eval import Embodiment, rig_config_meta
 from positronic.eval import keys as eval_keys
 
 
@@ -90,15 +90,15 @@ def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
     assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
 
 
-@pytest.mark.parametrize('rig', [embodiment.yam.target, embodiment.trossen.target], ids=['yam', 'trossen'])
-def test_a_single_arm_rig_records_the_meta_of_each_camera_under_its_image_signal(rig):
+def test_a_single_arm_yam_records_the_meta_of_each_camera_under_its_image_signal():
     cameras = {
         name: SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={'device': device})
         for name, device in ((keys.WRIST_IMAGE, '/dev/video0'), (keys.EXTERIOR_IMAGE, '/dev/video2'))
     }
 
-    built = rig(MagicMock(), cameras)
+    built = embodiment.yam.target(MagicMock(), cameras)
 
+    assert isinstance(built, Embodiment)
     assert built.static_meta[CAMERAS] == {
         keys.WRIST_IMAGE: {'device': '/dev/video0'},
         keys.EXTERIOR_IMAGE: {'device': '/dev/video2'},
@@ -143,23 +143,6 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_
     }
     assert wrist['camera_matrix'] == [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
     assert exterior['rectification']['camera'] == 'rectified'
-
-
-def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_fingers_for_a_trial():
-    robot_arm = MagicMock()
-    built = embodiment.trossen.target(robot_arm, cameras={})
-
-    assert isinstance(built, Embodiment)
-    assert built.static_meta == {**ROBOT_STATIC_META, CAMERAS: {}}
-    assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
-    assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
-    assert built.arm_meta_sources == {keys.JOINTS: robot_arm.arm_meta}
-
-
-def test_each_trossen_trial_starts_with_the_gripper_open():
-    tasks = trossen_eval._trials('pick up the roll of tape', 60.0, 3)
-
-    assert [task.prepare_args[eval_keys.GRIPPER] for task in tasks] == [0.0, 0.0, 0.0]
 
 
 def test_loading_the_configs_imports_no_yam_code():
@@ -296,11 +279,11 @@ TROSSEN_D405_SERIALS = {
 }
 
 
-def test_the_bimanual_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch):
+def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch):
     for serial_env, serial in TROSSEN_D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
 
-    built = embodiment.trossen_bimanual.instantiate()
+    built = embodiment.trossen.instantiate()
 
     arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
     assert [arm.base_pose.translation.tolist() for arm in arms] == [[0.30, 0.305, 0.30], [0.30, -0.305, 0.30]]
@@ -318,7 +301,7 @@ def test_the_bimanual_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
 
 
-def test_each_bimanual_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_grippers_open():
+def test_each_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_grippers_open():
     tasks = bimanual_trials(roboarm.TROSSEN_NOMINAL_JOINTS, 'fold the towel', 60.0, 2)
 
     for task in tasks:
@@ -349,8 +332,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             stream=MagicMock(),
             obstacles=MagicMock(),
         ),
-        embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
-        embodiment.trossen_bimanual.target: embodiment.trossen_bimanual.target(
+        embodiment.trossen.target: embodiment.trossen.target(
             '192.168.1.4',
             '192.168.1.5',
             mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),

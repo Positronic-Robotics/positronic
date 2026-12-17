@@ -106,33 +106,6 @@ def yam(robot_arm, cameras):
     )
 
 
-@cfn.config(robot_arm=positronic.cfg.hardware.roboarm.trossen, cameras={})
-def trossen(robot_arm, cameras):
-    """Real single-arm Trossen WidowX AI: the arm driver carries the gripper (one controller drives both).
-    static_meta records the ``meta`` of each camera under its image signal."""
-    observations = {
-        keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
-        keys.GRIP: Observation(robot_arm.grip, None),
-        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
-    }
-    commands = {
-        keys.ROBOT_COMMAND: Command(robot_arm.commands, Serializers.robot_command),
-        keys.TARGET_GRIP: Command(robot_arm.target_grip, None),
-    }
-    return Embodiment(
-        descriptor='trossen',
-        observations=observations,
-        commands=commands,
-        prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
-        static_meta={**ROBOT_STATIC_META, **cameras_entry(cameras)},
-        meta_source=robot_arm.robot_meta,
-        arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
-        ready_handlers={name: cam.ready for name, cam in cameras.items()},
-        control_systems=(*cameras.values(), robot_arm),
-        simulated=False,
-    )
-
-
 class BimanualArm(Protocol):
     """The ports of an arm driver that ``bimanual`` wires. The driver is also a ``pimm.ControlSystem``."""
 
@@ -229,10 +202,8 @@ def bimanual(
         keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.trossen_d405_wrist_right,
     },
 )
-def trossen_bimanual(
-    left_ip: str, right_ip: str, mounts: dict[str, list[float]], guard: dict[str, 'Guard | None'], cameras
-):
-    """Real bimanual Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
+def trossen(left_ip: str, right_ip: str, mounts: dict[str, list[float]], guard: dict[str, 'Guard | None'], cameras):
+    """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
 
     Each arm is mounted at ``mounts[side]``, and ``guard[side]`` is its workspace guard (see ``trossen.Robot``).
     """
@@ -248,7 +219,7 @@ def trossen_bimanual(
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }
-    return bimanual('trossen_bimanual', arms, cameras)
+    return bimanual('trossen', arms, cameras)
 
 
 @cfn.config(
