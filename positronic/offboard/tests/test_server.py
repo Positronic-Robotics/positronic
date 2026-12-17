@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import pathlib
+import pickle
 import socket
 import stat
 import threading
@@ -34,7 +35,14 @@ from websockets.protocol import State
 from websockets.sync.client import connect, unix_connect
 from websockets.uri import parse_uri
 
-from positronic.offboard.client import DOWNLINK_MS, UPLINK_MS, ConnectRetries, InferenceClient, InferenceSession
+from positronic.offboard.client import (
+    DOWNLINK_MS,
+    UPLINK_MS,
+    ConnectRetries,
+    InferenceClient,
+    InferenceSession,
+    PolicyServerError,
+)
 from positronic.offboard.protocol import deserialise, serialise
 from positronic.offboard.server import AUTH_HEADER, PolicyServer, bearer
 from positronic.offboard.server_utils import warmup
@@ -500,6 +508,28 @@ def test_a_failed_inference_names_the_type_of_its_error(stub_server):
             session.infer({'image': 'test'})
     finally:
         session.close()
+
+
+def test_a_server_s_error_answer_holds_the_answer_of_the_server(stub_server):
+    host, port, _server, policy = stub_server
+    policy.side_effect = [RuntimeError('shape mismatch')]
+    session = InferenceClient(
+        client_websocket.WebsocketClientWire(), wire.HostPortAddress(host, port, wire.SESSION_PATH, '')
+    ).new_session()
+    try:
+        with pytest.raises(PolicyServerError) as answered:
+            session.infer({'image': 'test'})
+    finally:
+        session.close()
+    assert answered.value.answer == 'RuntimeError: shape mismatch'
+    assert str(answered.value) == 'Server error: RuntimeError: shape mismatch'
+
+
+def test_a_server_s_error_answer_survives_a_pickle_round_trip():
+    copied = pickle.loads(pickle.dumps(PolicyServerError('RuntimeError: shape mismatch')))
+    assert type(copied) is PolicyServerError
+    assert copied.answer == 'RuntimeError: shape mismatch'
+    assert str(copied) == 'Server error: RuntimeError: shape mismatch'
 
 
 def test_warmup_calls_the_model_without_closing_it(make_mock_model):
