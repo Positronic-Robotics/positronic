@@ -117,10 +117,6 @@ def _unpack(mapping: dict[str, Any]) -> Any:
     return mapping
 
 
-class OraError(RuntimeError):
-    """The Ora server refused a message or failed."""
-
-
 def _decode(frame: bytes) -> dict[str, Any]:
     return msgpack.unpackb(frame, object_hook=_unpack, raw=False)
 
@@ -129,6 +125,10 @@ def server_hello(url: str, timeout_s: float) -> dict[str, Any]:
     """The hello of the Ora server at `url`. It opens no episode."""
     with connect(url, max_size=None, compression=None, open_timeout=timeout_s) as probe:
         return _decode(probe.recv(timeout=timeout_s))
+
+
+class OraError(RuntimeError):
+    """The Ora server refused a message or failed."""
 
 
 class OraEpisode:
