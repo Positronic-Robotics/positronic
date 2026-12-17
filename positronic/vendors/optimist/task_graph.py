@@ -25,7 +25,7 @@ import numpy as np
 from positronic_model_server.serialization import pillow_jpeg
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
-from positronic.vendors.optimist.codecs import CROPS, Camera
+from positronic.vendors.optimist.codecs import TILE_SHAPE, Camera
 from positronic.vendors.optimist.wire import now_next_prompt, task_text
 
 logger = logging.getLogger(__name__)
@@ -191,9 +191,8 @@ class Checker:
             raise CheckerError(f'The checker serves {served}, not {self._model!r}')
 
     def warm(self) -> None:
-        """Ask `WARM_QUESTION` about a black picture of the top camera's window."""
-        _, _, height, width = CROPS[Camera.TOP].window
-        self.ask(WARM_QUESTION, View.TOP, {Camera.TOP: np.zeros((height, width, 3), dtype=np.uint8)})
+        """Ask `WARM_QUESTION` about a black top picture of the size of a tile."""
+        self.ask(WARM_QUESTION, View.TOP, {Camera.TOP: np.zeros((*TILE_SHAPE, 3), dtype=np.uint8)})
 
     def ask(self, question: str, view: View, frames: dict[Camera, np.ndarray]) -> Answer:
         """The answer to `question` about the frames of the cameras of `view`."""

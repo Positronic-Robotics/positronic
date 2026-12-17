@@ -44,14 +44,18 @@ def _obs(**changes) -> dict:
 
 
 def _codec(mode: PromptMode = PromptMode.INSTRUCTION, rig: Rig = Rig.ABC_SIM):
-    return codecs.yam_bimanual.override(mode=mode, rig=rig).instantiate()
+    return codecs.yam_bimanual.override(mode=mode, rig=rig, top_crop=codecs.TOP_CROPS[rig]).instantiate()
 
 
 def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
     # The windows that Optimist's `crop_window_pixels` gives in a 640x360 frame for 192x256 tiles.
-    assert codecs.CROPS[Camera.TOP].window == (63, 164, 234, 312)
-    assert codecs.CROPS[Camera.LEFT_WRIST].window == (14, 92, 342, 456)
-    assert codecs.CROPS[Camera.RIGHT_WRIST].window == (14, 92, 342, 456)
+    assert codecs.TOP_CROPS[Rig.YAM].instantiate().window((360, 640)) == (63, 164, 234, 312)
+    assert codecs.WRIST_CROP.window((360, 640)) == (14, 92, 342, 456)
+
+
+def test_on_the_abc_sim_the_top_window_keeps_95_percent_at_the_bottom_right():
+    # The top camera of the ABC sim (416x260) shows the table and both arms low and right of its centre.
+    assert codecs.TOP_CROPS[Rig.ABC_SIM].instantiate().window((360, 576)) == (18, 96, 342, 456)
 
 
 def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():
@@ -78,26 +82,62 @@ def _edges(picture: np.ndarray, height: int, width: int) -> np.ndarray:
     return np.concatenate([columns, rows])
 
 
-@pytest.mark.parametrize('camera', list(Camera))
-def test_a_tile_spans_the_window_of_its_crop(camera):
-    top, left, height, width = codecs.CROPS[camera].window
+def _windows(rig: Rig, height: int, width: int) -> dict[Camera, tuple[float, float, float, float]]:
+    """The window (top, left, height, width) of each camera of `rig` in a frame of `height` and `width`, which the codec
+    cuts in a frame of 360 rows with the same aspect."""
+    source = (360, round(360 * width / height))
+    crops = {Camera.TOP: codecs.TOP_CROPS[rig].instantiate()} | dict.fromkeys(
+        (Camera.LEFT_WRIST, Camera.RIGHT_WRIST), codecs.WRIST_CROP
+    )
+    windows = {}
+    for camera, crop in crops.items():
+        top, left, rows, columns = crop.window(source)
+        windows[camera] = (
+            top * height / 360,
+            left * width / source[1],
+            rows * height / 360,
+            columns * width / source[1],
+        )
+    return windows
 
-    tile = codecs.CROPS[camera].tile(_gradient(360, 640))
 
-    np.testing.assert_allclose(_edges(tile, 360, 640), [left, left + width - 1, top, top + height - 1], atol=2.5)
+FRAME_SHAPES = [(360, 640), (260, 416), (480, 640)]
 
 
-@pytest.mark.parametrize('camera', list(Camera))
-def test_the_checker_sees_the_window_of_the_tile_at_the_frames_own_resolution(camera):
-    frames = {crop.key: _gradient(480, 640) for crop in codecs.CROPS.values()}
+@pytest.mark.parametrize('rig', list(Rig))
+@pytest.mark.parametrize(('height', 'width'), FRAME_SHAPES)
+def test_a_tile_spans_a_window_of_the_tiles_aspect_in_a_frame_of_any_aspect(rig, height, width):
+    frames = dict.fromkeys(
+        (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), _gradient(height, width)
+    )
 
-    picture = _codec().encode(_obs(**frames))[optimist.FRAMES][camera]
+    composite = _codec(rig=rig).encode(_obs(**frames))[optimist.COMPOSITE]
 
-    # The window of a 640x360 frame, in a 640x480 frame.
-    top, left, height, width = codecs.CROPS[camera].window
-    top, height = top * 480 / 360, height * 480 / 360
-    np.testing.assert_allclose(picture.shape[:2], [height, width], atol=1)
-    np.testing.assert_allclose(_edges(picture, 480, 640), [left, left + width - 1, top, top + height - 1], atol=1.5)
+    for index, camera in enumerate(Camera):
+        left, right, top, bottom = _edges(composite[:, 256 * index : 256 * (index + 1)], height, width)
+        assert (right - left + 1) / (bottom - top + 1) == pytest.approx(256 / 192, abs=0.02)
+        top_w, left_w, rows, columns = _windows(rig, height, width)[camera]
+        np.testing.assert_allclose(
+            [left, right, top, bottom], [left_w, left_w + columns - 1, top_w, top_w + rows - 1], atol=2.5
+        )
+
+
+@pytest.mark.parametrize('rig', list(Rig))
+@pytest.mark.parametrize(('height', 'width'), FRAME_SHAPES)
+def test_the_checker_sees_the_window_of_the_tile_at_the_frames_own_resolution(rig, height, width):
+    frames = dict.fromkeys(
+        (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), _gradient(height, width)
+    )
+
+    pictures = _codec(rig=rig).encode(_obs(**frames))[optimist.FRAMES]
+
+    for camera, picture in pictures.items():
+        top, left, rows, columns = _windows(rig, height, width)[camera]
+        np.testing.assert_allclose(picture.shape[:2], [rows, columns], atol=1)
+        assert picture.shape[1] / picture.shape[0] == pytest.approx(256 / 192, abs=0.02)
+        np.testing.assert_allclose(
+            _edges(picture, height, width), [left, left + columns - 1, top, top + rows - 1], atol=1.5
+        )
 
 
 def test_the_poses_are_per_arm_the_grasp_point_the_xyzw_quaternion_of_optimists_axes_and_the_opening():

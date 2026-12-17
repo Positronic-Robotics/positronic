@@ -258,9 +258,10 @@ def optimist_model(
         raise
 
 
-@cfn.config(rig=Rig.ABC_SIM.value, mode=PromptMode.INSTRUCTION.value)
-def pipeline(rig: str, mode: str) -> PolicyDeployment:
-    """The Optimist deployment of `rig`, in the prompt `mode`, which a session sets in its URL query.
+@cfn.config(rig=Rig.ABC_SIM.value, mode=PromptMode.INSTRUCTION.value, top_crops=codecs.TOP_CROPS)
+def pipeline(rig: str, mode: str, top_crops: dict[Rig, codecs.CameraCrop]) -> PolicyDeployment:
+    """The Optimist deployment of `rig`, in the prompt `mode`, which a session sets in its URL query. `top_crops` holds
+    the crop of the top camera of each rig, for example `--pipeline.top_crops.yam.scale=0.9`.
 
     The client sends a sample at `SAMPLE_FPS`, each frame at most at `UPLOAD_SIZE`, and plays each chunk at 30 Hz
     after the last one. It ends the run on the row that ends it. The codec runs on this server.
@@ -284,7 +285,7 @@ def pipeline(rig: str, mode: str) -> PolicyDeployment:
         ),
         TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND),
     )
-    codec = codecs.yam_bimanual.override(mode=prompt_mode, rig=rig_name).instantiate()
+    codec = codecs.yam_bimanual.override(mode=prompt_mode, rig=rig_name, top_crop=top_crops[rig_name]).instantiate()
     return PolicyDeployment(local, codec)
 
 

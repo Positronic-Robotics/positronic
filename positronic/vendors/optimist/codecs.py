@@ -55,10 +55,18 @@ POSE_KEYS = tuple(
     )
 )
 
-# Optimist's client resizes each frame to the frame size of its YAM data, (height, width), before it crops it.
-SOURCE_SHAPE = (360, 640)
+# Optimist's client resizes each frame to 360 rows before it crops it (`yam_inputs.MOLMO_YAM_SOURCE_FRAME_SIZE`,
+# 640x360 for its 16:9 cameras). The codec keeps the aspect of each camera: Optimist's training decodes each camera at
+# its own aspect, and cuts windows of the tile's aspect (`camera_crop_geometry` `tile_aspect`).
+SOURCE_HEIGHT = 360
 # The composite holds three tiles in a row: top, left wrist, right wrist.
 TILE_SHAPE = (192, 256)
+
+
+def source_shape(frame_shape: tuple[int, int]) -> tuple[int, int]:
+    """The (height, width) of `SOURCE_HEIGHT` rows with the aspect of a frame of `frame_shape`."""
+    height, width = frame_shape
+    return SOURCE_HEIGHT, round(SOURCE_HEIGHT * width / height)
 
 
 class Camera(StrEnum):
@@ -69,36 +77,53 @@ class Camera(StrEnum):
     RIGHT_WRIST = 'right_wrist'
 
 
+CAMERA_KEYS = {
+    Camera.TOP: keys.EXTERIOR_IMAGE,
+    Camera.LEFT_WRIST: keys.WRIST_LEFT_IMAGE,
+    Camera.RIGHT_WRIST: keys.WRIST_RIGHT_IMAGE,
+}
+
+
 @dataclass(frozen=True)
 class CameraCrop:
-    """How Optimist's client makes the tile of one camera (`yam_policy.build_composited_observation`).
+    """How the codec makes the tile of one camera, as Optimist's client makes it
+    (`yam_policy.build_composited_observation`).
 
-    The client cuts the window that its training crops hold on average: the aspect ratio of the tile, `scale` of the
-    largest such box in the frame, centred across, at `vertical_position` of the free rows (0 at the top). Then it
-    resizes the window to the tile.
+    The window has the aspect of the tile and holds `scale` of the largest such box in the frame. It sits at
+    `horizontal_position` of the free columns and at `vertical_position` of the free rows, with 0 at the left and the
+    top. The tile is the window, resized.
     """
 
-    key: str
     scale: float
-    vertical_position: float
+    vertical_position: float = 0.5
+    horizontal_position: float = 0.5
 
-    @property
-    def window(self) -> tuple[int, int, int, int]:
-        """The window (top, left, height, width) in a frame of `SOURCE_SHAPE`, as Optimist's
+    def __post_init__(self):
+        if not 0 < self.scale <= 1:
+            raise ValueError(f'The crop scale must be in (0, 1], got {self.scale}')
+        if not (0 <= self.vertical_position <= 1 and 0 <= self.horizontal_position <= 1):
+            raise ValueError(
+                f'The crop positions must be in [0, 1], got {self.vertical_position} and {self.horizontal_position}'
+            )
+
+    def window(self, frame_shape: tuple[int, int]) -> tuple[int, int, int, int]:
+        """The window (top, left, height, width) in a frame of `frame_shape`, as Optimist's
         `image_view_config.crop_window_pixels` places it."""
-        frame_height, frame_width = SOURCE_SHAPE
+        frame_height, frame_width = frame_shape
         tile_height, tile_width = TILE_SHAPE
         box_height = min(frame_height, frame_width * tile_height / tile_width)
         height = min(frame_height, max(1, round(self.scale * box_height)))
         width = min(frame_width, max(1, round(self.scale * box_height * tile_width / tile_height)))
-        return round(self.vertical_position * (frame_height - height)), round((frame_width - width) / 2), height, width
+        top = round(self.vertical_position * (frame_height - height))
+        return top, round(self.horizontal_position * (frame_width - width)), height, width
 
     def tile(self, frame: np.ndarray) -> np.ndarray:
-        """The tile of `frame`, as Optimist's client makes it: a bilinear resize to `SOURCE_SHAPE` (Pillow), the
+        """The tile of `frame`, as Optimist's client makes it: a bilinear resize to `source_shape` (Pillow), the
         window, and a bilinear resize to `TILE_SHAPE` with no antialias, which truncates to bytes."""
+        shape = source_shape(frame.shape[:2])
         source = Image.fromarray(np.ascontiguousarray(frame, dtype=np.uint8))
-        source = np.asarray(source.resize(SOURCE_SHAPE[::-1], Image.Resampling.BILINEAR))
-        top, left, height, width = self.window
+        source = np.asarray(source.resize(shape[::-1], Image.Resampling.BILINEAR))
+        top, left, height, width = self.window(shape)
         window = source[top : top + height, left : left + width].astype(np.float32)
         tile = cv2.resize(window, TILE_SHAPE[::-1], interpolation=cv2.INTER_LINEAR)
         return np.clip(tile, 0, 255).astype(np.uint8)
@@ -106,24 +131,27 @@ class CameraCrop:
     def window_of(self, frame: np.ndarray) -> np.ndarray:
         """The window of `frame` at the frame's own resolution, which Optimist's client shows the checker
         (`client.planner_views`, `video_observation.crop_frame_to_window`)."""
-        source_height, source_width = SOURCE_SHAPE
-        top, left, height, width = self.window
+        frame_height, frame_width = frame.shape[:2]
+        source_height, source_width = source_shape((frame_height, frame_width))
+        top, left, height, width = self.window((source_height, source_width))
         # The client states the window in fractions of the source frame, to 5 places.
         top_f, left_f = round(top / source_height, 5), round(left / source_width, 5)
         height_f, width_f = round(height / source_height, 5), round(width / source_width, 5)
-        frame_height, frame_width = frame.shape[:2]
         row, column = round(top_f * frame_height), round(left_f * frame_width)
         rows = max(1, min(frame_height - row, round(height_f * frame_height)))
         columns = max(1, min(frame_width - column, round(width_f * frame_width)))
         return frame[row : row + rows, column : column + columns]
 
 
-# The crops of Optimist's client: it keeps 65 % of the top camera and 95 % of each wrist camera, whose windows sit low,
-# toward the gripper (`TRAINING_CROP_SCALES`, `video_observation.mean_camera_crop_window`).
-CROPS = {
-    Camera.TOP: CameraCrop(keys.EXTERIOR_IMAGE, scale=0.65, vertical_position=0.5),
-    Camera.LEFT_WRIST: CameraCrop(keys.WRIST_LEFT_IMAGE, scale=0.95, vertical_position=0.75),
-    Camera.RIGHT_WRIST: CameraCrop(keys.WRIST_RIGHT_IMAGE, scale=0.95, vertical_position=0.75),
+# The crop of each wrist camera, as Optimist's client cuts it: 95 %, low toward the gripper (`TRAINING_CROP_SCALES`,
+# `video_observation.mean_camera_crop_window`).
+WRIST_CROP = CameraCrop(scale=0.95, vertical_position=0.75)
+# The default crop of the top camera of each rig. Optimist trains the top window at 90-95 % (`ltx._now_next_inputs`).
+TOP_CROPS = {
+    # The top camera of the ABC sim (zed_x, 416x260) shows the table and both arms low and right of its centre.
+    Rig.ABC_SIM: cfn.Config(CameraCrop, scale=0.95, vertical_position=1.0, horizontal_position=0.8),
+    # The crop of Optimist's own client: 65 %, at the centre.
+    Rig.YAM: cfn.Config(CameraCrop, scale=0.65),
 }
 
 
@@ -184,21 +212,24 @@ class OptimistObservationCodec(Codec):
     calls. `mode` and `on_done` go with each sample.
     """
 
-    def __init__(self, mode: PromptMode, on_done: OnDone):
+    def __init__(self, mode: PromptMode, on_done: OnDone, top_crop: CameraCrop):
         self._mode = mode
         self._on_done = on_done
+        self._crops = {Camera.TOP: top_crop, Camera.LEFT_WRIST: WRIST_CROP, Camera.RIGHT_WRIST: WRIST_CROP}
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         frames = {}
-        for camera, crop in CROPS.items():
-            frames[camera] = np.asarray(inputs[crop.key])
-            check_rgb_frame(frames[camera], f"image '{crop.key}'")
+        for camera, key in CAMERA_KEYS.items():
+            frames[camera] = np.asarray(inputs[key])
+            check_rgb_frame(frames[camera], f"image '{key}'")
         finished = {
             timing[policy_keys.CALL_ID]: timing[policy_keys.ELAPSED_SEC] for timing in inputs[policy_keys.CALL_TIMINGS]
         }
         return {
-            optimist.COMPOSITE: np.concatenate([CROPS[camera].tile(frame) for camera, frame in frames.items()], axis=1),
-            optimist.FRAMES: {camera: CROPS[camera].window_of(frame) for camera, frame in frames.items()},
+            optimist.COMPOSITE: np.concatenate(
+                [self._crops[camera].tile(frame) for camera, frame in frames.items()], axis=1
+            ),
+            optimist.FRAMES: {camera: self._crops[camera].window_of(frame) for camera, frame in frames.items()},
             optimist.POSES: gripper_poses(inputs),
             optimist.TASK: inputs[keys.TASK],
             optimist.TIME_NS: int(inputs[policy_keys.OBS_TIME_NS]),
@@ -220,10 +251,10 @@ ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.END}
 
 
 @cfn.config(mode=PromptMode.INSTRUCTION)
-def yam_bimanual(mode: PromptMode, rig: Rig):
-    """The codec of Optimist on the bimanual YAM of `rig`, in `mode`. A decoded row that carries `policy_keys.END` ends
-    the run."""
+def yam_bimanual(mode: PromptMode, rig: Rig, top_crop: CameraCrop):
+    """The codec of Optimist on the bimanual YAM of `rig`, in `mode`, which cuts `top_crop` of the top camera. A decoded
+    row that carries `policy_keys.END` ends the run."""
     action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in keys.BIMANUAL_ARMS)) & EndCommand()
-    observation = OptimistObservationCodec(mode, ON_DONE[rig])
+    observation = OptimistObservationCodec(mode, ON_DONE[rig], top_crop)
     data = codecs.compose(obs=observation, action=action, training_fps=FPS)
     return ChangeEEFrame(GRIPPER_FRAMES[rig], POSE_KEYS) | data

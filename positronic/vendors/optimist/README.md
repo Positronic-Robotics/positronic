@@ -43,7 +43,7 @@ The [codec](codecs.py) runs on the server:
 
 | Direction | Conversion |
 | --- | --- |
-| Views | `image.exterior`, `image.wrist_left`, `image.wrist_right` → top, left wrist, right wrist. Each frame is resized to 640x360, cut to the mean window of Optimist's training crops (65 % of the top view, 95 % of each wrist view, low toward the gripper), and resized to a 192x256 tile. The three tiles make one 192x768 composite |
+| Views | `image.exterior`, `image.wrist_left`, `image.wrist_right` → top, left wrist, right wrist. Each frame is resized to 360 rows at its own aspect, cut to a window of the tile's aspect, and resized to a 192x256 tile. Each wrist window holds 95 % of the view, low toward the gripper, as Optimist's client cuts it. The top window is a setting of each rig (below). The three tiles make one 192x768 composite |
 | State | Per arm, left first: the grasp-point position, the xyzw quaternion of Optimist's gripper axes, and the opening |
 | Gripper | Optimist reads 1 as open; Positronic's grip is 1 for closed. The codec flips it both ways |
 | Frame | Optimist's gripper axes are x on the approach axis, y on the jaw axis. In the `gripper` site, z is the approach axis and x the jaw axis. The codec states the `gripper` site with that rotation in `ee_frames`. The origin is the grasp point of the rig's gripper: the `gripper` site of the crank gripper on `abc_sim`, and the wrist axis of the linear gripper on `yam` |
@@ -81,6 +81,17 @@ command sets a default. The rig sets the answer after the task graph is done:
 | --- | --- |
 | `abc_sim` | no new chunk: the arms hold their last targets. The sim scores the episode at its own end, so a policy end would lose its verdict |
 | `yam` | a row with `end` set to `complete`. The client ends the run on it (`EndOnField`) |
+
+The rig also sets the window of the top camera: the share of the largest box of the tile's aspect (`scale`), and where
+the window sits in the free columns and rows (`horizontal_position`, `vertical_position`, 0 at the left and the top).
+Optimist trains the top window at 90-95 %.
+
+| `rig` | Top window | Why |
+| --- | --- | --- |
+| `abc_sim` | 95 %, at 0.8 across and at the bottom | The top camera of the sim (zed_x, 416x260) shows the table and both arms low and right of its centre |
+| `yam` | 65 %, at the centre | The crop of Optimist's own client |
+
+A rig with other framing sets its window on the command line, for example `--pipeline.top_crops.yam.scale=0.9`.
 
 ## Setup
 

@@ -17,8 +17,9 @@ from pydantic import ValidationError
 from positronic import geom, keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
+from positronic.vendors import optimist
 from positronic.vendors.optimist import TASK_GRAPHS, codecs, server, wire
-from positronic.vendors.optimist.codecs import Camera
+from positronic.vendors.optimist.codecs import Camera, Rig
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, Settle, frame_offsets_s
 from positronic.vendors.optimist.task_graph import CheckerError
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
@@ -567,11 +568,24 @@ def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_
     (question,) = _session_questions(checker)
     data = question['messages'][0]['content'][1]['image_url']['url'].removeprefix('data:image/jpeg;base64,')
     picture = np.asarray(Image.open(io.BytesIO(base64.b64decode(data))))
-    # The window of the top camera's tile, in a frame of 640x480.
-    _, _, height, width = codecs.CROPS[Camera.TOP].window
-    assert picture.shape == (round(height * 480 / 360), width, 3)
+    # The window of the top camera's tile on the ABC sim, in a frame of 640x480: 360x480 rows and columns at 1.33.
+    _, _, height, width = codecs.TOP_CROPS[Rig.ABC_SIM].instantiate().window((360, 480))
+    assert picture.shape == (round(height * 4 / 3), round(width * 4 / 3), 3)
     # The red channel of the top view numbers the call, through JPEG.
     assert abs(int(picture[height // 2, width // 2, 0]) - checked) <= 3
+
+
+@pytest.mark.parametrize('rig', list(Rig))
+def test_the_top_crop_is_a_setting_of_each_rig(rig):
+    frame = {keys.EXTERIOR_IMAGE: np.zeros((260, 416, 3), dtype=np.uint8)}
+    obs = {**_Client(None).obs(), **frame}
+    default = server.pipeline.override(rig=rig.value).instantiate()
+    narrow = server.pipeline.override(**{'rig': rig.value, f'top_crops.{rig.value}.scale': 0.5}).instantiate()
+
+    for deployment, crop in ((default, codecs.TOP_CROPS[rig].instantiate()), (narrow, codecs.CameraCrop(scale=0.5))):
+        assert deployment.codec is not None
+        picture = deployment.codec.encode(obs)[optimist.FRAMES][Camera.TOP]
+        assert picture.shape == crop.window_of(frame[keys.EXTERIOR_IMAGE]).shape
 
 
 def test_on_the_abc_sim_rig_a_replan_after_the_graph_is_done_keeps_the_hold(start_server, graphs_dir):
