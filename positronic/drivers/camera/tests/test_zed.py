@@ -5,6 +5,7 @@ import importlib.util
 import inspect
 import sys
 import types
+import typing
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -201,7 +202,7 @@ class DroppingSdk:
     before ``images_stop_at`` grabs with no error from then on, and gives no image. Every image shows ``scene``, a lit
     room by default, and the grabs that ``torn_grabs`` counts from 0 give a torn image. Each image's capture time is
     ``image_age_ns`` before its grab. From ``clock_back_at`` the host clock reads ``clock_back_ns`` earlier, as after a
-    clock correction, while the image clock keeps its course.
+    clock correction, while the image clock keeps its course. Each depth measure gives ``depth``, in metres.
     """
 
     def __init__(
@@ -218,8 +219,10 @@ class DroppingSdk:
         clock_back_at: float = float('inf'),
         clock_back_ns: int = 0,
         model: FakeModel = FakeModel.ZED2i,
+        depth: np.ndarray | None = None,
     ):
         self.model = model
+        self.depth = depth
         self.clock = clock
         self.image_age_ns = image_age_ns
         self.clock_back_at = clock_back_at
@@ -256,8 +259,10 @@ class FakeCamera:
         self._sdk = sdk
         self.opened_at: float | None = None
         self.closed_at: float | None = None
+        self.init_params: FakeInitParameters | None = None
 
-    def open(self, _init_params) -> ErrorCode:
+    def open(self, init_params: 'FakeInitParameters') -> ErrorCode:
+        self.init_params = init_params
         if not self._sdk.is_listed():
             return ErrorCode.CAMERA_NOT_DETECTED
         if self._sdk.clock.now() >= self._sdk.lost_at and self._sdk.failed_reopens > 0:
@@ -293,6 +298,11 @@ class FakeCamera:
             stamp = now_ns
         return types.SimpleNamespace(get_nanoseconds=lambda: stamp)
 
+    def retrieve_measure(self, measure: 'FakeMat', _measure) -> ErrorCode:
+        assert self.opened_at is not None and self._sdk.depth is not None
+        measure.data = self._sdk.depth.copy()
+        return ErrorCode.SUCCESS
+
     def retrieve_image(self, image: 'FakeMat', _view) -> ErrorCode:
         assert self.opened_at is not None
         if self.opened_at < self._sdk.images_stop_at <= self._sdk.clock.now():
@@ -303,6 +313,8 @@ class FakeCamera:
 
 
 class FakeInitParameters:
+    depth_mode: 'FakeDepthMode'
+
     def set_from_serial_number(self, serial: int) -> None:
         self.serial = serial
 
@@ -312,6 +324,18 @@ class FakeMat:
 
     def get_data(self) -> np.ndarray:
         return self.data
+
+
+class FakeDepthMode(enum.Enum):
+    """The depth modes of the ZED SDK 5.0."""
+
+    NONE = 'NONE'
+    PERFORMANCE = 'PERFORMANCE'
+    QUALITY = 'QUALITY'
+    ULTRA = 'ULTRA'
+    NEURAL_LIGHT = 'NEURAL_LIGHT'
+    NEURAL = 'NEURAL'
+    NEURAL_PLUS = 'NEURAL_PLUS'
 
 
 # The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
@@ -336,8 +360,8 @@ def world():
         yield w
 
 
-def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter):
-    """The driver for the camera `SERIAL`, bound to ``sdk``, sending its frames to ``frames``."""
+def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter, **settings):
+    """The driver for the camera `SERIAL` with ``settings``, bound to ``sdk``, sending its frames to ``frames``."""
     module.sl.__dict__.update(
         ERROR_CODE=ErrorCode,
         Camera=sdk,
@@ -345,11 +369,12 @@ def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter):
         Mat=FakeMat,
         RESOLUTION=types.SimpleNamespace(AUTO='auto'),
         VIEW=types.SimpleNamespace(LEFT='left', LEFT_UNRECTIFIED='left_unrectified'),
-        DEPTH_MODE=types.SimpleNamespace(NONE='none'),
+        DEPTH_MODE=FakeDepthMode,
+        MEASURE=types.SimpleNamespace(DEPTH='depth'),
         UNIT=types.SimpleNamespace(METER='meter'),
         TIME_REFERENCE=types.SimpleNamespace(IMAGE='image', CURRENT='current'),
     )
-    camera = module.SLCamera(serial_number=SERIAL)
+    camera = module.SLCamera(serial_number=SERIAL, **settings)
     camera.frame._bind(frames, clock=sdk.clock)
     return camera
 
@@ -901,3 +926,43 @@ def test_a_camera_reopened_after_a_near_black_fault_gets_the_full_limit_again(ze
 
     assert len(_errors(frames)) == 2
     assert max(_frame_times(frames)) == pytest.approx(reopened_at + zed_module.SLCamera.NEAR_BLACK_FAULT_SEC, abs=0.05)
+
+
+def test_each_depth_mode_that_the_driver_takes_opens_that_mode_of_the_sdk(zed_module):
+    modes = typing.get_args(inspect.signature(zed_module.SLCamera).parameters['depth_mode'].annotation)
+    opened = set()
+    for mode in modes:
+        clock = MockClock()
+        sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+        _drive(_camera(zed_module, sdk, RecordingEmitter(), depth_mode=mode).run(StopFlag(), clock), clock, until=0.1)
+        (camera,) = sdk.cameras
+        assert camera.init_params is not None
+        opened.add(camera.init_params.depth_mode)
+
+    assert opened == set(FakeDepthMode)
+
+
+def test_a_depth_mode_that_the_sdk_does_not_have_raises_when_the_camera_is_made(zed_module):
+    with pytest.raises(ValueError, match="'near'.*neural_light"):
+        zed_module.SLCamera(depth_mode='near')
+
+
+def test_a_max_depth_past_the_millimetres_that_uint16_holds_raises_when_the_camera_is_made(zed_module):
+    with pytest.raises(ValueError, match='65.535'):
+        zed_module.SLCamera(depth_mode='neural', max_depth=70.0)
+
+
+def test_a_camera_with_depth_on_sends_millimetres_with_0_where_the_sdk_measured_no_depth(zed_module):
+    clock, stop, depths = MockClock(), StopFlag(), RecordingEmitter()
+    # Metres as the SDK gives them: NaN where it measured no depth, +inf past its range, -inf nearer than its range
+    measured = np.array([[0.5, 1.2346, np.nan], [np.inf, -np.inf, 12.0]], dtype=np.float32)
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, depth=measured)
+    camera = _camera(zed_module, sdk, RecordingEmitter(), depth_mode='neural', max_depth=10.0)
+    camera.depth._bind(depths, clock=clock)
+
+    _drive(camera.run(stop, clock), clock, until=0.1)
+
+    assert depths.emitted
+    sent = depths.emitted[-1][1].array
+    assert sent.dtype == np.uint16
+    np.testing.assert_array_equal(sent, [[500, 1235, 0], [10000, 0, 10000]])
