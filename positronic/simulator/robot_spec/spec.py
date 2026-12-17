@@ -32,6 +32,22 @@ class CommandKind(StrEnum):
     GRIP = 'grip'
 
 
+# The wire command types that a channel of each arm command kind takes, beside ``hold``.
+_COMMAND_TYPES = {
+    CommandKind.JOINTS: (protocol.JOINT_POS, protocol.JOINT_DELTA, protocol.CARTESIAN, protocol.CARTESIAN_DELTA),
+    CommandKind.POSE: (protocol.CARTESIAN, protocol.CARTESIAN_DELTA, protocol.JOINT_POS),
+}
+
+
+def command_type_refusal(kind: CommandKind, command_type: str) -> str | None:
+    """Why a channel of the arm command kind ``kind`` refuses a command of the type ``command_type``; None when the
+    channel takes it."""
+    if command_type == protocol.HOLD or command_type in _COMMAND_TYPES[kind]:
+        return None
+    *types, last = _COMMAND_TYPES[kind]
+    return f'the spec gives the kind {kind}, which takes {", ".join(types)} or {last} commands, not {command_type}'
+
+
 class Part(BaseModel):
     """A part of a robot spec. Each field that the part does not have is an error."""
 

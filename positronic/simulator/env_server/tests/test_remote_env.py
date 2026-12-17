@@ -10,6 +10,7 @@ from functools import partial
 import numpy as np
 import pos3
 import pytest
+from eval_vocabulary.episode import PolicyEnd
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import OP_PING
 from websockets.sync.client import connect as websocket_connect
@@ -24,13 +25,14 @@ from positronic.cfg.eval.sim import positronic as native_cfg
 from positronic.cfg.eval.sim import robolab as robolab_cfg
 from positronic.cli.eval.run import main
 from positronic.dataset import Episode
-from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE
-from positronic.eval import InferenceCharge
+from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
-from positronic.policy import Policy
+from positronic.policy import Policy, Step
+from positronic.policy.harness import Harness, Rollout
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.policy.tests.test_harness import StubPolicy
@@ -50,8 +52,14 @@ from positronic.simulator.env_server.tests.mujoco_env import (
     remote_stack_cubes_eval,
 )
 from positronic.simulator.mujoco.sim import SCENE_XML, SIM_STATE, SIM_STATE_INTEGRATION
+from positronic.simulator.mujoco_env import env as spec_env
+from positronic.simulator.mujoco_env import mujoco_spec, scene
+from positronic.simulator.mujoco_env.adapter import MujocoAdapter
+from positronic.simulator.mujoco_env.tests.fakes import FAKE, ONE_ARM, fake_env
 from positronic.simulator.robolab.adapter import RobolabDroidAdapter
+from positronic.simulator.robot_spec import engine_value, load
 from positronic.tests.testing_coutils import drive_scheduler
+from positronic.wire import wire_embodiment
 
 
 class FakeRenderer:
@@ -215,6 +223,60 @@ def test_the_env_answers_its_own_task_list(env_server):
     assert conn.tasks({'task': SCENE_NAME}) == listed
     with pytest.raises(RuntimeError, match='nosuchscene'):
         conn.tasks({'task': 'nosuchscene'})
+    conn.close()
+
+
+def _assert_spec_obs_equal(a: dict, b: dict) -> None:
+    assert a.keys() == b.keys()
+    for key in a:
+        if isinstance(a[key], dict):
+            _assert_spec_obs_equal(a[key], b[key])
+        else:
+            np.testing.assert_array_equal(a[key], b[key], err_msg=key)
+
+
+@pytest.mark.timeout(60.0)
+def test_the_spec_env_gives_the_same_frames_in_process_and_over_the_socket(spec_env_server):
+    host, port = spec_env_server
+    token = {protocol.TOKEN_TASK: 'stack_cubes', spec_env.TOKEN_SEED: 7}
+    command, grip = (keys.arm_channel(channel, keys.LEFT_ARM) for channel in (keys.ROBOT_COMMAND, keys.TARGET_GRIP))
+
+    direct = fake_env()
+    direct_reset = protocol.slot_frame(direct.reset(token), 0)
+    base = np.asarray(direct_reset[protocol.FRAME_OBS][protocol.arm_channel(protocol.OBS_JOINT_POS, keys.LEFT_ARM)])
+    actions = [
+        {
+            command: {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: base + 0.03 * i},
+            grip: 0.2 * i,
+        }
+        for i in range(1, 6)
+    ]
+    direct_steps = [protocol.slot_frame(direct.step({0: action}), 0) for action in actions]
+    direct.close()
+
+    conn = EnvConnection(host, port)
+    socket_reset = conn.reset(token)
+    socket_steps = [conn.step(action) for action in actions]
+    conn.close()
+
+    assert direct_reset[protocol.FRAME_CONTROL_DT] == socket_reset[protocol.FRAME_CONTROL_DT]
+    _assert_spec_obs_equal(direct_reset[protocol.FRAME_OBS], socket_reset[protocol.FRAME_OBS])
+    for direct_step, socket_step in zip(direct_steps, socket_steps, strict=True):
+        _assert_spec_obs_equal(direct_step[protocol.FRAME_OBS], socket_step[protocol.FRAME_OBS])
+        assert direct_step[protocol.FRAME_DONE] == socket_step[protocol.FRAME_DONE]
+
+
+@pytest.mark.timeout(60.0)
+def test_the_spec_env_answers_its_own_task_list(spec_env_server):
+    host, port = spec_env_server
+    conn = EnvConnection(host, port)
+    listed = [
+        {spec_env.TASK_NAME: name, protocol.TASK_INSTRUCTION: task.instruction} for name, task in scene.TASKS.items()
+    ]
+    assert conn.tasks({}) == listed
+    assert conn.tasks({spec_env.SELECT_TASKS: 'lift_cube'}) == listed[:1]
+    with pytest.raises(RuntimeError, match='nosuchscene'):
+        conn.tasks({spec_env.SELECT_TASKS: 'nosuchscene'})
     conn.close()
 
 
@@ -696,6 +758,88 @@ class TestEnvControlFrame:
             ValueError, match=r"command channel 'robot_command.left'; the arms are None \(the arm of a one-arm robot\)"
         ):
             _CommandOnlyAdapter().control_frame(keys.LEFT_ARM)
+
+    def _spec_raw_obs(self, eef: geom.Transform3D) -> dict:
+        """A raw observation of the fake two-arm spec with ``eef`` as the pose of each arm."""
+        cameras = {
+            camera.wire: np.zeros((*reversed(camera.size), 3), np.uint8) for camera in load(FAKE).cameras.values()
+        }
+        return {**self._raw_arms(dict.fromkeys(keys.BIMANUAL_ARMS, eef)), **cameras}
+
+    def test_a_spec_adapter_composes_a_delta_at_the_pose_its_observation_measured(self):
+        adapter = MujocoAdapter(load(FAKE))
+        eef = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
+        adapter.observations(self._spec_raw_obs(eef))
+        delta = geom.Transform3D(np.array([0.01, -0.02, 0.03]), geom.Rotation.from_euler([0.0, 0.0, 0.2]))
+        cmd = roboarm_command.CartesianDelta(delta)
+        channel = keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM)
+
+        wired = adapter.action({channel: pimm.Message(cmd)})[channel]
+
+        frame = adapter.control_frame(keys.LEFT_ARM)
+        assert not np.allclose(frame.as_matrix, np.eye(4)), 'the left arm of the fake spec has a control frame'
+        expected = cmd.apply(eef * frame.inv) * frame
+        assert wired[protocol.COMMAND_TYPE] == protocol.CARTESIAN
+        np.testing.assert_allclose(wired[protocol.COMMAND_POSE], expected.as_vector(self.rotmat), atol=1e-12)
+
+    def test_the_spec_adapter_reports_and_drives_the_same_frame(self):
+        adapter = MujocoAdapter(load(FAKE))
+        eef = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
+        obs = adapter.observations(self._spec_raw_obs(eef))
+        for arm in keys.BIMANUAL_ARMS:
+            reported = obs[keys.arm_channel(keys.ROBOT_STATE, arm)].ee_pose
+            commanded = _in_env_control_frame(
+                roboarm_command.CartesianPosition(reported), adapter.control_frame(arm), None
+            ).pose
+            np.testing.assert_allclose(commanded.as_vector(self.rotmat), eef.as_vector(self.rotmat), atol=1e-6)
+
+
+class _ObservesThreeSteps(Policy):
+    """Command nothing, and end after three observations."""
+
+    def __init__(self):
+        self.observations = []
+
+    def run(self, runtime):
+        self.observations.append((yield))
+        while len(self.observations) < 3:
+            self.observations.append((yield Step({}, runtime.time_ns + 20_000_000)))
+        return PolicyEnd.COMPLETE
+
+
+@pytest.mark.timeout(60.0)
+def test_a_run_on_an_arm_with_no_grip_command_completes_with_no_grip_in_the_observations_or_the_record(tmp_path):
+    spec, policy = load(ONE_ARM), _ObservesThreeSteps()
+    with serve_env(fake_env(ONE_ARM)) as address, pimm.World(virtual_time=True) as world:
+        proxy = RemoteEnvControlSystem(MujocoAdapter(spec), nullcontext(address))
+        embodiment = remote_embodiment(proxy, {}, descriptor=engine_value(spec.descriptor, mujoco_spec.ENGINE))
+        harness = Harness(embodiment)
+        wire_embodiment(world, harness, embodiment)
+        perform = world.pair(harness.perform_task)
+        loop = world.start([harness, proxy])
+        scene_args = {eval_keys.SCENE: {eval_keys.TASK: 'lift_cube', eval_keys.SEED: 3}}
+        task = Task(scene.TASKS['lift_cube'].instruction, None, prepare_args=scene_args)
+        answer = perform(Rollout(task, policy, LocalDatasetWriter(tmp_path)))
+        try:
+            for _ in range(1000):
+                next(loop)
+                if answer.done():
+                    break
+        finally:
+            world.request_stop()
+            list(loop)
+
+    def grip_keys(names):
+        return [name for name in names if name.split('.')[0] == keys.GRIP]
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    assert len(policy.observations) == 3
+    for obs in policy.observations:
+        assert keys.JOINTS in obs
+        assert grip_keys(obs) == []
+    episode = LocalDataset(tmp_path)[0]
+    assert keys.JOINTS in episode.keys()
+    assert grip_keys(episode.keys()) == []
 
 
 @pytest.mark.timeout(60.0)

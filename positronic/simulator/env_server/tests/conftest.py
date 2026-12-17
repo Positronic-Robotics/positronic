@@ -9,6 +9,7 @@ import pytest
 from positronic.simulator.env_server.launcher import free_port
 from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE, EnvProtocol, EnvServer
 from positronic.simulator.env_server.tests.mujoco_env import CAMERAS, make_mujoco_env
+from positronic.simulator.mujoco_env.tests.fakes import fake_env
 
 
 @contextmanager
@@ -44,4 +45,11 @@ def serve_env(env: EnvProtocol, join_deadline: float = DEFAULT_JOIN_DEADLINE) ->
 def env_server() -> Iterator[tuple[str, int]]:
     """A ``MujocoSim``-backed ``stack_cubes`` env server."""
     with serve_env(make_mujoco_env(list(CAMERAS.values()))) as addr:
+        yield addr
+
+
+@pytest.fixture
+def spec_env_server(fake_renderer) -> Iterator[tuple[str, int]]:
+    """A MuJoCo spec env server that runs the fake two-arm spec."""
+    with serve_env(fake_env()) as addr:
         yield addr

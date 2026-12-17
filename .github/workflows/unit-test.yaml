@@ -109,7 +109,16 @@ jobs:
           restore-keys: menagerie-${{ runner.os }}-
 
       - name: Download the Menagerie models
-        run: uv run --locked python -m mujoco_menagerie prefetch i2rt_yam franka_fr3 robotiq_2f85
+        run: uv run --locked python -m mujoco_menagerie prefetch i2rt_yam franka_fr3 robotiq_2f85 universal_robots_ur5e
+
+      # The MuJoCo env server renders its cameras with EGL, which Mesa gives on a machine with no GPU.
+      - name: Install EGL
+        if: runner.os == 'Linux'
+        run: |
+          # The job needs nothing from the Microsoft source, and its fetch can fail the update.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 libegl1 libegl-mesa0 libgl1-mesa-dri
 
       - name: Run tests
         env:

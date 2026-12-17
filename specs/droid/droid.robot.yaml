@@ -1,0 +1,15 @@
+# DROID on the MuJoCo env server: Menagerie's FR3 with the Robotiq 2F-85 at its flange.
+descriptor: remote.mujoco.droid
+models:
+  mujoco:
+    arm: menagerie/franka_fr3/fr3.xml
+    # The 2F-85 turns +90 degrees about z at the flange, as on bundled_franka_model, so its pads close along y.
+    gripper: {model: menagerie/robotiq_2f85/2f85.xml, attach_to: attachment_site,
+              rot_wxyz: [0.707107, 0.0, 0.0, 0.707107]}
+    commands: {target_grip: {actuator: fingers_actuator, closed: 255}}
+arms:
+  # pinch has the axes of GRIPPER_SITE, and is 0.8 mm farther along its z axis.
+  main: {mount: [0.0, 0.0, 0.0], site: pinch, control_frame: {pos: [0.0, 0.0, 0.0008], rot_wxyz: [1.0, 0.0, 0.0, 0.0]}}
+commands:
+  robot_command: {kind: pose}
+  target_grip: {kind: grip}

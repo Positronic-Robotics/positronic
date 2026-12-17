@@ -65,9 +65,9 @@ def _gt_state_events(state: dict) -> set[str]:
     """The kinds of event that one ``gt_state`` shows: a gripper contact, a done ``object_grabbed``."""
     events = set()
     for key, value in state.items():
-        if value is True and key.endswith(f'.{robolab_keys.GT_STATE_GRIPPER_CONTACT}'):
-            events.add(robolab_keys.GT_STATE_GRIPPER_CONTACT)
-        if value is True and key.startswith(f'.{robolab_keys.GT_STATE_PROGRESS}.') and key.endswith(f'.{_GRABBED}'):
+        if value is True and key.endswith(f'.{protocol.GT_STATE_GRIPPER_CONTACT}'):
+            events.add(protocol.GT_STATE_GRIPPER_CONTACT)
+        if value is True and key.startswith(f'.{protocol.GT_STATE_PROGRESS}.') and key.endswith(f'.{_GRABBED}'):
             events.add(_GRABBED)
     return events
 
@@ -85,7 +85,7 @@ def _replay_episode(
     })
     resolved = out[protocol.FRAME_META][robolab_keys.META_INSTRUCTION]
     assert resolved == instruction, f'the task list states {instruction!r}, and the reset resolved {resolved!r}'
-    stale = _gt_state_events(out[protocol.FRAME_OBS][robolab_keys.GT_STATE])
+    stale = _gt_state_events(out[protocol.FRAME_OBS][protocol.GT_STATE])
     assert not stale, f'the reset frame shows {sorted(stale)}, so it holds the prior demo'
     seen: set[str] = set()
     drift = float(np.abs(out[protocol.FRAME_OBS][protocol.OBS_JOINT_POS] - actions[0][:7]).max())
@@ -94,7 +94,7 @@ def _replay_episode(
     for action in [*actions, *([actions[-1]] * _HOLD_TAIL_STEPS)]:
         joints = {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: action[:7]}
         out = conn.step(protocol.single_arm_action(joints, float(action[7])))
-        seen |= _gt_state_events(out[protocol.FRAME_OBS][robolab_keys.GT_STATE])
+        seen |= _gt_state_events(out[protocol.FRAME_OBS][protocol.GT_STATE])
         if out['done']:
             return bool(out['success']), seen
     print(
@@ -131,7 +131,7 @@ def run_replay(fixture_path: str, *, task: str) -> float:
                 print(f'  episode {i}: {"success" if ok else "FAIL"} ({len(actions)} steps)')
         finally:
             conn.close()
-    missing = {robolab_keys.GT_STATE_GRIPPER_CONTACT, _GRABBED} - seen
+    missing = {protocol.GT_STATE_GRIPPER_CONTACT, _GRABBED} - seen
     assert not missing, f'the demos grasp, but gt_state never showed {sorted(missing)}'
     return successes / len(episodes)
 
