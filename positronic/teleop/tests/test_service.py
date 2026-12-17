@@ -98,6 +98,7 @@ from positronic.teleop.service import (
     TeleopService,
     TrialState,
 )
+from positronic.teleop.tests.conftest import TeleopConnection
 from positronic.tests.testing_coutils import ManualCommandReceiver, MutableShouldStop, RecordingEmitter
 from positronic.tests.testing_inference import free_port
 from positronic.utils import package_assets_path
@@ -136,16 +137,24 @@ APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cube in the gripper?')
 TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cube slipped')
 
 
-def _buttons(trigger=0.0, stick=0.0, a=0.0, b=0.0, presses: dict[Button, int] | None = None) -> ControllerButtons:
-    """The buttons that the headset page sends for a controller. With no ``presses``, each button that is down has a
-    press count of 1 and the others of 0. So a sample with a button down after a sample with it up is one press."""
+def _buttons(
+    trigger: float = 0.0,
+    stick: float = 0.0,
+    a: float = 0.0,
+    b: float = 0.0,
+    presses: dict[Button, int] | None = None,
+    losses: int = 0,
+) -> ControllerButtons:
+    """The buttons that the headset page sends for a controller, with ``losses`` of tracking. With no ``presses``, each
+    button that is down has a press count of 1 and the others of 0. So a sample with a button down after a sample with
+    it up is one press."""
     values = [0.0] * (max(Button) + 1)
     for button, value in ((Button.TRIGGER, trigger), (Button.STICK, stick), (Button.A, a), (Button.B, b)):
         values[button] = value
     counts = [int(value >= 0.5) for value in values] if presses is None else [0] * len(values)
     for button, count in (presses or {}).items():
         counts[button] = count
-    return ControllerButtons(tuple(values), tuple(counts))
+    return ControllerButtons(tuple(values), tuple(counts), losses)
 
 
 def _map(*args, **kwargs) -> ButtonMap:
@@ -1974,6 +1983,140 @@ def test_takeover_latches_a_loss_even_between_frames_and_never_hands_back(
         connection.frame(FRAME_REQUEST)
 
 
+def _both(right: ControllerButtons, left: ControllerButtons) -> dict[str, ControllerButtons]:
+    return {webxr.RIGHT: right, webxr.LEFT: left}
+
+
+@pytest.mark.parametrize(('arms', 'lost'), [('ONE', webxr.RIGHT), ('BIMANUAL', webxr.LEFT), ('BIMANUAL', webxr.RIGHT)])
+def test_takeover_fails_on_a_loss_that_the_headset_counted_for_a_required_controller_and_does_not_resume(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], arms: str, lost: str
+):
+    connection = connect(socket_path, session_query(takeover=True, arms=arms))
+    _until_phase(service, Phase.READY_WAIT)
+    poses = {webxr.RIGHT: HAND, webxr.LEFT: LEFT_HAND}
+    # The counts before the trial are the base, and do not read as a loss
+    service.take_sample(poses, _both(_buttons(losses=3), _buttons(losses=5)))
+    service.take_sample(poses, _both(_buttons(b=1, losses=3), _buttons(losses=5)))
+    connection.wait_open()
+    counted = {webxr.RIGHT: 3, webxr.LEFT: 5, lost: {webxr.RIGHT: 3, webxr.LEFT: 5}[lost] + 1}
+    after_loss = _both(_buttons(losses=counted[webxr.RIGHT]), _buttons(losses=counted[webxr.LEFT]))
+    service.take_sample(poses, after_loss)
+    with pytest.raises(RuntimeError, match=f'Lost tracking of the {lost} controller'):
+        connection.frame(FRAME_REQUEST)
+    # Samples that track both controllers, and a press of B, do not start the trial again
+    service.take_sample(poses, after_loss)
+    service.take_sample(
+        poses, {**after_loss, webxr.RIGHT: _buttons(b=1, presses={Button.B: 2}, losses=counted[webxr.RIGHT])}
+    )
+    assert service.phase is Phase.ENDED and not service.state().control
+    with pytest.raises(RuntimeError, match=f'Lost tracking of the {lost} controller'):
+        connection.frame(FRAME_REQUEST)
+
+
+@pytest.mark.parametrize('intervening', [False, True])
+def test_a_loss_count_of_a_controller_that_drives_no_arm_does_not_stop_a_takeover(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], intervening: bool
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    if intervening:
+        _press_a(service, connection)
+    poses = {webxr.RIGHT: HAND, webxr.LEFT: LEFT_HAND}
+    service.take_sample(poses, _both(_buttons(), _buttons()))
+    service.take_sample(poses, _both(_buttons(), _buttons(losses=1)))
+    element = connection.frame(FRAME_REQUEST)
+    assert (ACTION in element) == intervening and service.state().control == intervening
+
+
+def test_a_loss_count_does_not_turn_off_the_control_of_an_ordinary_trial(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect)
+    _press_a(service, connection)
+    _take(service, _buttons(losses=1))
+    assert ACTION in connection.frame(FRAME_REQUEST) and service.state().control
+
+
+def test_takeover_hands_back_to_the_model_while_the_loss_counts_hold(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    for buttons in (_buttons(losses=2), _buttons(b=1, losses=2), _buttons(losses=2)):
+        _take(service, buttons)
+    connection.wait_open()
+    # A takes over, and A again hands back
+    _take(service, _buttons(a=1, losses=2))
+    _take(service, _buttons(losses=2))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    _take(service, _buttons(a=1, losses=2))
+    _take(service, _buttons(losses=2))
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert service.phase is Phase.RUNNING and not service.state().control
+
+
+def test_a_ready_press_in_the_sample_of_a_new_loss_does_not_start_a_takeover_and_a_fresh_press_does(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    _take(service, _buttons())
+    # The page counted B, and a loss of the right controller in a sample that did not reach the service
+    _take(service, _buttons(presses={Button.B: 1}, losses=1))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    _take(service, _buttons(b=1, presses={Button.B: 2}, losses=1))
+    connection.wait_open()
+    # The loss before Ready does not fail the trial
+    assert connection.frame(FRAME_REQUEST) == {}
+
+
+def test_a_new_takeover_after_a_counted_loss_waits_for_a_fresh_ready(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.B: 1}, losses=1))
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+    connection.close()
+    _until_cleared(service)
+    again = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    # The B press of the last trial is not a Ready
+    _take(service, _buttons(presses={Button.B: 1}, losses=1))
+    with pytest.raises(TimeoutError):
+        again.opening.result(timeout=0.05)
+    # A new page counts from 0, and that does not read as a loss
+    _take(service, _buttons())
+    _take(service, _buttons(b=1))
+    again.wait_open()
+    assert again.frame(FRAME_REQUEST) == {}
+    _take(service, _buttons(losses=1))
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        again.frame(FRAME_REQUEST)
+
+
+@pytest.mark.parametrize('loss', ['counted', 'silence'])
+def test_the_log_tells_a_loss_that_the_headset_counted_from_a_silence(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    caplog: pytest.LogCaptureFixture,
+    loss: str,
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    if loss == 'counted':
+        _take(service, _buttons(losses=1))
+    else:
+        _go_silent(service)
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+    counted = (
+        'The headset counted a loss of tracking of the right controller in a sample that did not reach the service'
+    )
+    assert (counted in caplog.text) == (loss == 'counted')
+
+
 def test_each_takeover_uses_the_grip_in_its_frame(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     assert connection.frame(FRAME_REQUEST) == {}
@@ -3280,14 +3423,23 @@ def test_the_headset_page_counts_each_press_of_a_button_once():
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
 
 
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | str | None]:
-    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    missing right controller and ``'skipped'`` for no packet.
-    Each frame gives the button states and a tracked or emulated grip position,
-    a missing grip pose, or a missing viewer pose (the headset draws no frame).
+class _Channel(StrEnum):
+    """The state of the controller channel of the headset page in a frame."""
 
-    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with an idle data channel. The
-    page hooks are those of the headset page."""
+    OPEN = 'open'
+    # The channel holds a message that did not go out
+    BUSY = 'busy'
+    CLOSED = 'closed'
+
+
+def _page_packets(frames: list[dict[str, Any]]) -> list[tuple[str, dict] | None]:
+    """The path (``'channel'`` or ``'socket'``) and the message that the headset page sends in each of ``frames``, or
+    ``None`` for no message. A frame gives the button states and the pose of each hand that has a controller, by hand:
+    ``'pose'``, ``'emulated'`` (a grip position that WebXR emulates) or ``'no_grip_pose'``. It gives ``viewer``, false
+    when the headset has no pose and the page draws no frame, and the state of the controller channel, a ``_Channel``.
+
+    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake socket and a fake
+    data channel. The page hooks are those of the headset page."""
     script = (
         _XR_SESSION_STAND_INS
         + """
@@ -3295,13 +3447,10 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     const { ControllerChannel, controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
     const counters = { left: new PressCounter(), right: new PressCounter() };
-    const packets = [];
+    const onChannel = [];
+    const dataChannel = { readyState: 'open', bufferedAmount: 0, send(text) { onChannel.push(JSON.parse(text)); } };
     const controllerChannel = new ControllerChannel();
-    controllerChannel.open({
-      createDataChannel: () => ({
-        readyState: 'open', bufferedAmount: 0, send(text) { packets.push(JSON.parse(text)); },
-      }),
-    });
+    controllerChannel.open({ createDataChannel: () => dataChannel });
     startXRApp({
       controllerChannel,
       onEveryFrame: ({ session }) => countPresses(session, counters),
@@ -3323,24 +3472,63 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     for await (const chunk of process.stdin) input += chunk;
     const identity = { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } };
     const view = { transform: { matrix: [] }, projectionMatrix: [] };
-    const read = JSON.parse(input).map(([pressed, pose]) => {
-      const gamepad = { buttons: pressed.map(down => ({ pressed: down, value: down ? 1 : 0 })) };
-      session.inputSources = [{ gamepad, gripSpace: {}, handedness: 'right', profiles: [] }];
-      const before = packets.length;
+    const read = JSON.parse(input).map(({ hands, viewer, channel }) => {
+      dataChannel.readyState = channel === 'closed' ? 'closed' : 'open';
+      dataChannel.bufferedAmount = channel === 'busy' ? 1 : 0;
+      session.inputSources = Object.entries(hands).map(([handedness, [pressed]]) => ({
+        gamepad: { buttons: pressed.map(down => ({ pressed: down, value: down ? 1 : 0 })) },
+        gripSpace: { handedness },
+        handedness,
+        profiles: [],
+      }));
+      const before = [onChannel.length, sent.length];
       nextFrame(0, {
         session,
-        getViewerPose: () => (pose === 'no_viewer_pose' ? null : { views: [view] }),
-        getPose: () => pose === 'no_grip_pose' ? null : { transform: identity, emulatedPosition: pose === 'emulated' },
+        getViewerPose: () => (viewer ? { views: [view] } : null),
+        getPose: space => {
+          const pose = hands[space.handedness][1];
+          return pose === 'no_grip_pose' ? null : { transform: identity, emulatedPosition: pose === 'emulated' };
+        },
       });
-      if (packets.length === before) return 'skipped';
-      if (packets.length !== before + 1) throw new Error('multiple packets per frame');
-      const right = packets.at(-1).controllers.right;
-      return right === null ? null : right.presses;
+      const packets = [
+        ...onChannel.slice(before[0]).map(packet => ['channel', packet]),
+        ...sent.slice(before[1]).map(packet => ['socket', packet]),
+      ];
+      if (packets.length > 1) throw new Error('multiple packets per frame');
+      return packets[0] ?? null;
     });
     console.log(JSON.stringify(read));
     """
     )
-    return _run_page_module('core.js', script, frames)
+    return [None if sent is None else tuple(sent) for sent in _run_page_module('core.js', script, frames)]
+
+
+def _frame(
+    right: str | None = 'pose',
+    left: str | None = None,
+    channel: _Channel = _Channel.OPEN,
+    pressed: Sequence[bool] = (False,) * 6,
+    viewer: bool = True,
+) -> dict[str, Any]:
+    """A frame of ``_page_packets`` with the pose of each hand that has a controller, and ``pressed`` on the right."""
+    hands = {}
+    if right is not None:
+        hands[webxr.RIGHT] = [list(pressed), right]
+    if left is not None:
+        hands[webxr.LEFT] = [[False] * 6, left]
+    return {'hands': hands, 'viewer': viewer, 'channel': channel}
+
+
+def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | str | None]:
+    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
+    missing right controller and ``'skipped'`` for no packet. Each frame gives the button states and a pose of
+    ``_page_packets``, or ``'no_viewer_pose'``."""
+    sent = _page_packets([_frame(pose, pressed=pressed, viewer=pose != 'no_viewer_pose') for pressed, pose in frames])
+    rights = [None if packet is None else packet[1]['controllers'][webxr.RIGHT] for packet in sent]
+    return [
+        'skipped' if packet is None else None if right is None else right['presses']
+        for packet, right in zip(sent, rights, strict=True)
+    ]
 
 
 class _PageEvent(StrEnum):
@@ -3911,6 +4099,79 @@ def test_the_headset_page_sends_a_press_from_a_frame_with_no_pose_with_the_next_
         ([False], 'pose'),
     ]
     assert _presses_in_frames(frames) == [[0], None, [1], 'skipped', [2]]
+
+
+@needs_node
+def test_the_headset_page_counts_each_loss_of_a_controller_before_it_chooses_a_path_and_sends_it_in_each_message():
+    frames = [
+        _frame(left='pose'),
+        _frame('no_grip_pose', left='pose', channel=_Channel.BUSY),
+        _frame(left='no_grip_pose', channel=_Channel.CLOSED),
+        _frame('emulated', left='no_grip_pose'),
+        _frame(left='pose'),
+        # The headset has no pose, so the page draws no frame and counts no loss
+        _frame('no_grip_pose', left='pose', viewer=False),
+        _frame(left='pose'),
+    ]
+    sent = [None if packet is None else (packet[0], packet[1][webxr.LOSSES_FIELD]) for packet in _page_packets(frames)]
+    assert sent == [
+        ('channel', {webxr.LEFT: 0, webxr.RIGHT: 0}),
+        None,
+        ('socket', {webxr.LEFT: 1, webxr.RIGHT: 1}),
+        ('channel', {webxr.LEFT: 1, webxr.RIGHT: 2}),
+        ('channel', {webxr.LEFT: 1, webxr.RIGHT: 2}),
+        None,
+        ('channel', {webxr.LEFT: 1, webxr.RIGHT: 2}),
+    ]
+
+
+def _poll_through_the_stream(service: TeleopService, polls: list[list[dict]]) -> None:
+    """Give each group of messages in ``polls`` to the controller channel of one connection of a ``WebXR``, and let the
+    headset bridge of ``service`` read the signals of the ``WebXR`` once after each group. Each signal keeps only its
+    last value."""
+    served = WebXR(port=0, use_https=False, pairing_key=PAIRING_KEY)
+    bridge = command._Headset(service)
+    bridge.page_input._bind(ManualCommandReceiver())
+    for emitter in (bridge.buzz, bridge.page_state, bridge.view):
+        emitter._bind(RecordingEmitter(), clock=SystemClock())
+    with pimm.World() as world:
+        signals = ((served.controller_positions, bridge.controller_positions), (served.buttons, bridge.buttons))
+        for emitter, receiver in signals:
+            sender, reader = world.local_pipe()
+            emitter._bind(sender, clock=SystemClock())
+            receiver._bind(reader)
+        stream = webxr._ControllerStream(served)
+        loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+        for group in polls:
+            for message in group:
+                stream.take_from_channel(json.dumps(message))
+            next(loop)
+
+
+@needs_node
+@pytest.mark.parametrize('control', ['model', 'operator'])
+@pytest.mark.parametrize('miss', ['late', 'dropped', 'busy', 'overwritten'])
+def test_takeover_fails_on_a_loss_of_tracking_that_no_sample_of_the_service_shows(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], control: str, miss: str
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    if control == 'operator':
+        _press_a(service, connection)
+    # The headset loses the right controller for one frame, between two frames that track it
+    frames = [_frame(), _frame('no_grip_pose', channel=_Channel.BUSY if miss == 'busy' else _Channel.OPEN), _frame()]
+    tracked, lost, recovered = (None if packet is None else packet[1] for packet in _page_packets(frames))
+    assert (lost is None) == (miss == 'busy')
+    assert recovered is not None and recovered[webxr.LOSSES_FIELD] == {webxr.LEFT: 0, webxr.RIGHT: 1}
+    polls = {
+        # The channel is unordered, so the lost frame can come after the next one
+        'late': [[tracked], [recovered], [lost]],
+        'dropped': [[tracked], [recovered]],
+        'busy': [[tracked], [recovered]],
+        'overwritten': [[tracked], [lost, recovered]],
+    }[miss]
+    _poll_through_the_stream(service, polls)
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
 
 
 def _quest_grip(raw_values: list[float]) -> list[float]:
