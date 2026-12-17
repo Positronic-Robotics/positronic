@@ -181,18 +181,10 @@ def _arm_grip(arm: str, sample: int) -> float:
     return 1.0 - sample / 8 if arm == keys.RIGHT_ARM else sample / 8
 
 
-def _pose_key(arm: str) -> str:
-    return f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
-
-
-def _command_pose_key(arm: str) -> str:
-    return f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}'
-
-
 def _write_two_arm_record(root: Path) -> LocalDataset:
     """A record of the pose, the grip and the command of each arm, and the images of ``TWO_ARM_CAMERAS``. The
     command of an arm at a sample is the pose and the grip of the next sample. The poses are at ``GRIPPER_SITE``."""
-    poses = [_pose_key(arm) for arm in keys.BIMANUAL_ARMS] + [_command_pose_key(arm) for arm in keys.BIMANUAL_ARMS]
+    poses = [keys.arm_signal(name, arm) for name in (keys.EE_POSE, keys.TARGET_EE_POSE) for arm in keys.BIMANUAL_ARMS]
     frames = ee_frames_entry(dict.fromkeys(poses, EEFrame(site=GRIPPER_SITE)))
     with LocalDatasetWriter(root) as dataset, dataset.new_episode() as writer:
         writer.set_static(keys.TASK, TASK)
@@ -200,9 +192,9 @@ def _write_two_arm_record(root: Path) -> LocalDataset:
         for sample in range(SAMPLES):
             ts = Time(**{HARNESS_WORLD: sample * 100_000_000})
             for arm in keys.BIMANUAL_ARMS:
-                writer.append(_pose_key(arm), _arm_pose(arm, sample), ts)
+                writer.append(keys.arm_signal(keys.EE_POSE, arm), _arm_pose(arm, sample), ts)
                 writer.append(keys.arm_channel(keys.GRIP, arm), np.float32(_arm_grip(arm, sample)), ts)
-                writer.append(_command_pose_key(arm), _arm_pose(arm, sample + 1), ts)
+                writer.append(keys.arm_signal(keys.TARGET_EE_POSE, arm), _arm_pose(arm, sample + 1), ts)
                 writer.append(keys.arm_channel(keys.TARGET_GRIP, arm), np.float32(_arm_grip(arm, sample + 1)), ts)
             for camera in TWO_ARM_CAMERAS:
                 writer.append(camera, IMAGE, ts)
@@ -212,7 +204,7 @@ def _write_two_arm_record(root: Path) -> LocalDataset:
 def _two_arm_observation(sample: int, grips: dict[str, float] | None = None) -> dict:
     grips = grips or {arm: _arm_grip(arm, sample) for arm in keys.BIMANUAL_ARMS}
     return {
-        **{_pose_key(arm): _arm_pose(arm, sample) for arm in keys.BIMANUAL_ARMS},
+        **{keys.arm_signal(keys.EE_POSE, arm): _arm_pose(arm, sample) for arm in keys.BIMANUAL_ARMS},
         **{keys.arm_channel(keys.GRIP, arm): grip for arm, grip in grips.items()},
         **dict.fromkeys(TWO_ARM_CAMERAS, IMAGE),
         keys.TASK: TASK,
@@ -257,7 +249,7 @@ def test_the_two_arm_codec_and_its_server_pipeline_give_one_state_and_one_comman
 def test_the_two_arm_action_trains_on_the_commanded_pose_and_the_target_grip_of_each_arm():
     samples = {}
     for arm in keys.BIMANUAL_ARMS:
-        samples[_command_pose_key(arm)] = _arm_pose(arm, 0)
+        samples[keys.arm_signal(keys.TARGET_EE_POSE, arm)] = _arm_pose(arm, 0)
         samples[keys.arm_channel(keys.TARGET_GRIP, arm)] = _arm_grip(arm, 0)
     episode = EpisodeContainer({
         name: DummySignal([[100], [200]], [value, value], timelines=(HARNESS_WORLD,)) for name, value in samples.items()
@@ -275,8 +267,8 @@ def test_the_two_arm_pipeline_states_the_frame_of_the_poses_of_each_arm():
     meta = _pipeline('ee_bimanual').override(ee_frame=codecs.gripper_frame).instantiate().meta()
     frames = parse_ee_frames(meta[roboarm_keys.EE_FRAMES])
     for arm in keys.BIMANUAL_ARMS:
-        assert frames[_pose_key(arm)].site == GRIPPER_SITE
-        assert frames[_command_pose_key(arm)].site == GRIPPER_SITE
+        assert frames[keys.arm_signal(keys.EE_POSE, arm)].site == GRIPPER_SITE
+        assert frames[keys.arm_signal(keys.TARGET_EE_POSE, arm)].site == GRIPPER_SITE
 
 
 def test_the_two_arm_pipeline_flips_the_grip_of_each_arm():

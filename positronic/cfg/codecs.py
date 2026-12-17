@@ -117,8 +117,8 @@ def compose_data(
             name
             for arm in names
             for name in (
-                f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}',
-                f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}',
+                keys.arm_signal(keys.EE_POSE, arm),
+                keys.arm_signal(keys.TARGET_EE_POSE, arm),
                 keys.arm_channel(keys.ROBOT_COMMAND, arm),
             )
         )

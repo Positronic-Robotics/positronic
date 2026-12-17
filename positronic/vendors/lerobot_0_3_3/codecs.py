@@ -53,10 +53,7 @@ bimanual_eepose_obs = codecs.eepose_grip_obs.override(
     state_features={
         name: width
         for arm in keys.BIMANUAL_ARMS
-        for name, width in (
-            (f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}', 7),
-            (keys.arm_channel(keys.GRIP, arm), 1),
-        )
+        for name, width in ((keys.arm_signal(keys.EE_POSE, arm), 7), (keys.arm_channel(keys.GRIP, arm), 1))
     },
     image_mappings={
         'observation.images.exterior': keys.EXTERIOR_IMAGE,
