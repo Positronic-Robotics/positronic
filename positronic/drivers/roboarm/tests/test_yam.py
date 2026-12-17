@@ -4030,7 +4030,7 @@ def test_the_state_of_a_chain_that_reads_no_temperatures_gives_none():
     rig.loop.close()
 
 
-def test_the_state_gives_the_torque_of_the_gripper_motor_and_the_record_carries_it(rig):
+def test_the_state_gives_the_torque_of_the_gripper_motor_and_the_record_carries_it(rig: Rig):
     rig.ready()
     rig.vendor.gripper_eff = -0.86
     rig.tick(0.05)
