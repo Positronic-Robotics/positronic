@@ -1139,18 +1139,6 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
     assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
 
 
-def _record_commands(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, np.ndarray]]:
-    """From now on, the time on the rig clock and the joints of each command sent."""
-    sent, send = [], rig.vendor.command_joint_pos
-
-    def record(joint_pos: np.ndarray) -> None:
-        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
-        send(joint_pos)
-
-    monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
-    return sent
-
-
 # Joints 2 and 3, the shoulder and the elbow
 SHOULDER_AND_ELBOW = [1, 2]
 # The limits of a user who sets joints 2 and 3 to 2.0 rad/s, and keeps the default on the other joints
@@ -1168,6 +1156,18 @@ def _shoulder_and_elbow_speeds(sent: list[tuple[float, np.ndarray]]) -> np.ndarr
 
 # Far from RAISED on joints 1, 2 and 3: each path asks joints 2 and 3 for more than 2.0 rad/s
 FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
+
+
+def _record_commands(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, np.ndarray]]:
+    """From now on, the time on the rig clock and the joints of each command sent."""
+    sent, send = [], rig.vendor.command_joint_pos
+
+    def record(joint_pos: np.ndarray) -> None:
+        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+        send(joint_pos)
+
+    monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
+    return sent
 
 
 @pytest.mark.parametrize('ramped', [False, True], ids=['stream', 'ramp'])
