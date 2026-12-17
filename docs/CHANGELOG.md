@@ -4,6 +4,7 @@
 
 ### Teleop
 - Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
+- The WebXR banner prints the pairing key only to a terminal. When the output is a pipe or a log, the URL ends in `#key=<key>`, and the banner names the key file or `pairing_key`.
 - `--response_sec` of the scripted headset is the longest time that the page takes to show a press, 1 s by default. It replaces `--stale_limit`. Raise it on a loaded machine.
 
 ### Platform client
