@@ -44,11 +44,6 @@ LOCK_PACKAGES = 'package'
 LOCK_NAME = 'name'
 LOCK_VERSION = 'version'
 
-_REVISION_NAME = re.compile(r'(?:[A-Z][A-Z0-9_]*_)?REVISION')
-_REVISION_VALUE = re.compile(r'[0-9a-f]{40}')
-_DEPENDENCY_PIN = re.compile(r'([\w.-]+)(\[[\w,.-]*\])?==(\d[\w.+!-]*)')
-# Stands in for a moved value, so that the rest of a parsed file can be compared.
-_MASK = '<moved>'
 # The git modes of a regular file. A symlink (`120000`) or a submodule (`160000`) is never a pin file.
 REGULAR_MODES = frozenset({'100644', '100755'})
 
@@ -100,23 +95,37 @@ class _Parsed(NamedTuple):
     values: dict[_Place, str]
 
 
-def _parse_python(text: str) -> _Parsed:
-    tree = ast.parse(text)
-    values: dict[_Place, str] = {}
-    for index, node in enumerate(tree.body):
-        target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None
-        target = node.target if isinstance(node, ast.AnnAssign) else target
-        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
-        if (
-            isinstance(target, ast.Name)
-            and _REVISION_NAME.fullmatch(target.id)
-            and isinstance(value, ast.Constant)
-            and isinstance(value.value, str)
-            and _REVISION_VALUE.fullmatch(value.value)
-        ):
-            values[_Place(_Value.REVISION, (index, target.id), '')] = value.value
-            value.value = _MASK
-    return _Parsed(ast.dump(tree), values)
+def _lines_differ_only_by(base: str, head: str, moved: set[tuple[str, str]]) -> bool:
+    """Whether each changed line becomes its head line when one moved value is replaced."""
+    base_lines, head_lines = base.splitlines(), head.splitlines()
+    if len(base_lines) != len(head_lines):
+        return False
+    return all(
+        old == new or any(old.replace(was, now) == new for was, now in moved)
+        for old, new in zip(base_lines, head_lines, strict=True)
+    )
+
+
+def _file_moves(path: str, base: str, head: str, parse: Callable[[str], _Parsed]) -> dict[_Place, str] | None:
+    """The new value at each place that one file moves, or None when it changes more than values.
+
+    Raises `UnparsableFileError` when either text does not parse, nests past the recursion limit, or lacks a
+    field that the parse needs.
+    """
+    try:
+        before, after = parse(base), parse(head)
+    except (SyntaxError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+        raise UnparsableFileError(f'the pin check cannot read `{path}`: {e!r}'[:300]) from None
+    if before.masked != after.masked or before.values.keys() != after.values.keys():
+        return None
+    moved = {place: value for place, value in after.values.items() if before.values[place] != value}
+    pairs = {(before.values[place], value) for place, value in moved.items()}
+    return moved if _lines_differ_only_by(base, head, pairs) else None
+
+
+# Stands in for a moved value, so that the rest of a parsed file can be compared.
+_MASK = '<moved>'
+_DEPENDENCY_PIN = re.compile(r'([\w.-]+)(\[[\w,.-]*\])?==(\d[\w.+!-]*)')
 
 
 def _mask_pins(requirements: list, where: tuple[str, ...], values: dict[_Place, str]) -> list:
@@ -154,6 +163,29 @@ def _parse_project(text: str) -> _Parsed:
     return _Parsed(json.dumps(masked, sort_keys=True, default=str), values)
 
 
+_REVISION_NAME = re.compile(r'(?:[A-Z][A-Z0-9_]*_)?REVISION')
+_REVISION_VALUE = re.compile(r'[0-9a-f]{40}')
+
+
+def _parse_python(text: str) -> _Parsed:
+    tree = ast.parse(text)
+    values: dict[_Place, str] = {}
+    for index, node in enumerate(tree.body):
+        target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None
+        target = node.target if isinstance(node, ast.AnnAssign) else target
+        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+        if (
+            isinstance(target, ast.Name)
+            and _REVISION_NAME.fullmatch(target.id)
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and _REVISION_VALUE.fullmatch(value.value)
+        ):
+            values[_Place(_Value.REVISION, (index, target.id), '')] = value.value
+            value.value = _MASK
+    return _Parsed(ast.dump(tree), values)
+
+
 def _parse_lock(text: str) -> _Parsed:
     document = tomllib.loads(text)
     values: dict[_Place, str] = {}
@@ -175,34 +207,6 @@ def _parser(path: str) -> Callable[[str], _Parsed] | None:
     if name == LOCK_FILE:
         return _parse_lock
     return _parse_python if name.endswith(PYTHON_SUFFIX) else None
-
-
-def _lines_differ_only_by(base: str, head: str, moved: set[tuple[str, str]]) -> bool:
-    """Whether each changed line becomes its head line when one moved value is replaced."""
-    base_lines, head_lines = base.splitlines(), head.splitlines()
-    if len(base_lines) != len(head_lines):
-        return False
-    return all(
-        old == new or any(old.replace(was, now) == new for was, now in moved)
-        for old, new in zip(base_lines, head_lines, strict=True)
-    )
-
-
-def _file_moves(path: str, base: str, head: str, parse: Callable[[str], _Parsed]) -> dict[_Place, str] | None:
-    """The new value at each place that one file moves, or None when it changes more than values.
-
-    Raises `UnparsableFileError` when either text does not parse, nests past the recursion limit, or lacks a
-    field that the parse needs.
-    """
-    try:
-        before, after = parse(base), parse(head)
-    except (SyntaxError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
-        raise UnparsableFileError(f'the pin check cannot read `{path}`: {e!r}'[:300]) from None
-    if before.masked != after.masked or before.values.keys() != after.values.keys():
-        return None
-    moved = {place: value for place, value in after.values.items() if before.values[place] != value}
-    pairs = {(before.values[place], value) for place, value in moved.items()}
-    return moved if _lines_differ_only_by(base, head, pairs) else None
 
 
 def _record(place: _Place, value: str, moves: Moves) -> None:
