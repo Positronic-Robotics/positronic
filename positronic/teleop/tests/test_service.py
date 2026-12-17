@@ -3503,11 +3503,16 @@ def test_the_headset_page_makes_its_video_connection_only_with_the_ice_servers_t
     assert _ice_servers_of_each_video_connection(video_first) == ['before the servers', servers]
 
 
+# The mark of a controller message that the headset page sent on ``/ws``
+SOCKET = 'socket'
+
+
 class _ChannelStep(StrEnum):
     """A step of the controller channel of the newest video connection of the headset page"""
 
     FRAME = 'frame'  # the page draws a frame, in which it sends a controller message
     OPEN = 'open'  # the channel opens
+    CLOSE = 'close'  # the channel closes, as it does when the video connection fails
     BUSY = 'busy'  # a message that the page sent waits in the channel to go out
     FREE = 'free'  # the channel holds no message
     CONNECT = 'connect'  # the page makes a new video connection, as it does when the video is lost
@@ -3515,7 +3520,7 @@ class _ChannelStep(StrEnum):
 
 def _controller_channels(steps: list[_ChannelStep]) -> dict:
     """For each ``FRAME`` of ``steps``, the number of the video connection on whose controller channel the headset page
-    sent a controller message, or ``None``. Also the messages of the page on ``/ws``, the options of the controller
+    sent a controller message, ``SOCKET`` for a message on ``/ws``, or ``None``. Also the options of the controller
     channels, and what ``onMessage`` gets for a buzz of the service on the channel of the newest connection.
 
     ``startXRApp`` in ``core.js`` runs with a fake socket and a fake XR session, and ``WebRTCVideo`` with fake peer
@@ -3555,32 +3560,34 @@ def _controller_channels(steps: list[_ChannelStep]) -> dict:
     for (const step of JSON.parse(input)) {
       const newest = channels.at(-1);
       if (step === 'open') newest.readyState = 'open';
+      if (step === 'close') newest.readyState = 'closed';
       if (step === 'busy') newest.bufferedAmount = 100;
       if (step === 'free') newest.bufferedAmount = 0;
       if (step === 'connect') rtc.connect();
       if (step !== 'frame') continue;
       const before = channels.map(channel => channel.sent);
+      const socketBefore = sent.length;
       nextFrame(0, { session, getViewerPose: () => ({ views: [view] }) });
       const index = channels.findIndex((channel, i) => channel.sent > before[i]);
-      sentOn.push(index === -1 ? null : index + 1);
+      sentOn.push(sent.length > socketBefore ? 'socket' : index === -1 ? null : index + 1);
     }
     channels.at(-1).onmessage({ data: JSON.stringify({ buzz: ['right'] }) });
     rtc.close();
-    console.log(JSON.stringify({ sentOn, socket: sent, options: channels.map(channel => channel.options), got }));
+    console.log(JSON.stringify({ sentOn, options: channels.map(channel => channel.options), got }));
     """
     )
     return _run_page_module('core.js', script, steps)
 
 
 @needs_node
-def test_the_headset_page_sends_each_controller_message_only_on_the_open_controller_channel_of_its_newest_video():
+def test_the_headset_page_sends_each_controller_message_on_the_open_controller_channel_of_its_newest_video_else_on_ws():
     step = _ChannelStep
     steps = [step.FRAME, step.OPEN, step.FRAME, step.BUSY, step.FRAME, step.FREE, step.FRAME]
-    steps += [step.CONNECT, step.FRAME, step.OPEN, step.FRAME]
+    steps += [step.CLOSE, step.FRAME, step.CONNECT, step.FRAME, step.OPEN, step.FRAME]
     unordered = {'ordered': False, 'maxRetransmits': 0}
+    # A busy channel drops the message, so the controller messages do not wait behind it on `/ws`
     assert _controller_channels(steps) == {
-        'sentOn': [None, 1, None, 1, None, 2],
-        'socket': [],
+        'sentOn': [SOCKET, 1, None, 1, SOCKET, SOCKET, 2],
         'options': [unordered, unordered],
         'got': [{webxr.BUZZ_FIELD: [webxr.RIGHT]}],
     }

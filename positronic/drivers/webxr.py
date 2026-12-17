@@ -392,7 +392,10 @@ class _ControllerStream:
         self._presses = _ConnectionPresses(webxr.stale_limit)
         # A buzz from before the connection does not reach the page
         self._buzzed = self._buzz_counts()
-        # The channel can reorder the messages, so a message from it that is not newer than this does nothing
+        # The page sends on the socket until the channel opens. The channel can reorder its messages, so a message of
+        # the channel that is not newer than each message before it does nothing. The socket keeps the order of its
+        # messages, so a message of the socket that is not newer than each message of the channel does nothing.
+        self._newest_ms = -math.inf
         self._newest_channel_ms = -math.inf
         self._rate = pimm.utils.RateCounter('Controller messages')
 
@@ -403,10 +406,15 @@ class _ControllerStream:
         self._buzzed = counts
         return hands
 
-    def take(self, data: Mapping[str, Any]) -> None:
+    def take_from_socket(self, data: Mapping[str, Any]) -> None:
+        if (sent_ms := float(data[_TIMESTAMP])) > self._newest_channel_ms:
+            self._take(data, sent_ms)
+
+    def _take(self, data: Mapping[str, Any], sent_ms: float) -> None:
         received_ms = time.monotonic() * 1000
+        self._newest_ms = max(self._newest_ms, sent_ms)
         controller_positions, buttons = parse_controller_message(data)
-        buttons = self._presses.counted(buttons, float(data[_TIMESTAMP]), received_ms)
+        buttons = self._presses.counted(buttons, sent_ms, received_ms)
         for transform in controller_positions.values():
             if transform is not None:
                 transform.translation *= self._webxr.sensitivity
@@ -420,13 +428,14 @@ class _ControllerStream:
         count."""
         try:
             data = json.loads(message)
-            if (sent_ms := float(data[_TIMESTAMP])) > self._newest_channel_ms:
+            if (sent_ms := float(data[_TIMESTAMP])) > self._newest_ms:
                 self._newest_channel_ms = sent_ms
-                self.take(data)
+                self._take(data, sent_ms)
         except (ValueError, KeyError, TypeError) as error:
             # The next message replaces a bad message, as it replaces a lost message
             logger.error('The WebXR server cannot use a controller message of the page: %s', error)
-        counts = self._buzz_counts()
+        # The reply gives each buzz, so a message of the socket after it gives only a later buzz
+        counts = self._buzzed = self._buzz_counts()
         return json.dumps({BUZZ_COUNTS_FIELD: counts}) if counts else None
 
 
@@ -435,7 +444,8 @@ class WebXR(pimm.ControlSystem):
 
     Serves a single frontend at a time and streams controller/pose data back to the application. The headset page gets
     the frames of ``frame`` as a WebRTC video track, and sends its controller messages on the data channel
-    ``CONTROLLER_CHANNEL`` of the same connection. The phone page has no video, and sends them on ``/ws``.
+    ``CONTROLLER_CHANNEL`` of the same connection while the channel is open, else on ``/ws``. The phone page has no
+    video, and sends them on ``/ws``.
 
     Important for iPhone
     - Use a WebXR-capable browser (XR Browser recommended).
@@ -651,7 +661,7 @@ class WebXR(pimm.ControlSystem):
                         if SIGNAL_FIELD in data:
                             peer.signal(data[SIGNAL_FIELD])
                             continue
-                        controllers.take(data)
+                        controllers.take_from_socket(data)
                         if hands := controllers.buzzed_hands():
                             await websocket.send_json({BUZZ_FIELD: hands})
                     except TimeoutError:

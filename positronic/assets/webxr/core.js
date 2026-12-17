@@ -121,9 +121,8 @@ export class SocketSignaling {
 const CONTROLLER_CHANNEL = 'controllers';
 
 // The controller messages on a data channel of the video connection. The channel is unordered and does not send a lost
-// message again: the next message replaces it. While the channel is not open, or holds a message that did not go out,
-// the page sends no message. `onmessage` gets each message of the service on the channel, and `onopen` runs for each new
-// channel
+// message again: the next message replaces it. While the channel holds a message that did not go out, the page sends no
+// message. `onmessage` gets each message of the service on the channel, and `onopen` runs for each new channel
 export class ControllerChannel {
   constructor() {
     this.channel = null;
@@ -139,14 +138,19 @@ export class ControllerChannel {
     this.onopen?.();
   }
 
+  get isOpen() {
+    return this.channel?.readyState === 'open';
+  }
+
   send(message) {
-    if (this.channel?.readyState !== 'open' || this.channel.bufferedAmount > 0) return;
+    if (!this.isOpen || this.channel.bufferedAmount > 0) return;
     this.channel.send(JSON.stringify(message));
   }
 }
 
-// `onMessage(session, message)` gets each message of the service while the immersive session runs. With a
-// `controllerChannel` (a `ControllerChannel`), the page sends its controller messages on it, else on `/ws`
+// `onMessage(session, message)` gets each message of the service while the immersive session runs. The page sends its
+// controller messages on `controllerChannel` (a `ControllerChannel`) while it is open, else on `/ws`, so the control
+// works with no video
 export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   let xrSession = null;
@@ -213,7 +217,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
   function sendControllers(controllers) {
     // The timestamp is on the monotonic clock of the page, so that the service can find a message that comes late
     const payload = { controllers, timestamp: performance.now() };
-    if (controllerChannel !== null) {
+    if (controllerChannel?.isOpen) {
       controllerChannel.send(payload);
     } else if (websocket.readyState === WebSocket.OPEN) {
       websocket.send(JSON.stringify(payload));

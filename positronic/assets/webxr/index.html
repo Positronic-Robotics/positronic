@@ -113,7 +113,7 @@
         let videoPlayer = null;
         let controllerAxes = { left: null, right: null };
         const pressCounters = { left: new PressCounter(), right: new PressCounter() };
-        // The controller messages take the path of the video, and not `/ws`
+        // The controller messages take the path of the video while its channel is open, else `/ws`
         const controllerChannel = new ControllerChannel();
         // The `performance.now()` instant of the Y press that is down, and whether its hold cycled the panel
         let cameraDownAt = null;
