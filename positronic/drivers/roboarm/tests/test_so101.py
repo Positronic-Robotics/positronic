@@ -211,6 +211,27 @@ def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is():
     np.testing.assert_allclose(bus.targets[-1][:-1], JOGGED)
 
 
+@pytest.mark.parametrize(
+    'refused',
+    [
+        command.JointPosition(np.full(5, np.nan)),
+        command.JointPosition(np.zeros(4)),
+        command.JointDelta(np.zeros(5)),
+        command.CartesianPosition(geom.Transform3D(translation=np.array([0.1, np.nan, 0.1]))),
+    ],
+)
+def test_a_streamed_command_that_names_no_joint_target_is_not_a_setpoint(refused):
+    bus = FakeBus()
+    driver, _, loop = _driven(bus)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+
+    commands.push(refused)
+    next(loop)
+
+    assert bus.targets == []
+
+
 def test_a_sync_move_answers_once_the_bus_reads_back_at_its_target(world):
     bus = FakeBus()
     driver, _, loop = _driven(bus)
