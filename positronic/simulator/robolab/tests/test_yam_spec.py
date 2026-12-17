@@ -455,14 +455,17 @@ def test_the_abc_fingers_take_the_finger_drive_and_pad_friction_of_abc():
             assert limit is not None
             caps = (float(limit.attrib['effort']), float(limit.attrib['velocity']))
             assert caps == (fingers.effort, fingers.velocity)
-    assert spec.YAMBOX.fingers is spec.YAMBOX_FINGERS
+    # The YAM rig keeps its assumed finger drive and the scene's default friction.
+    rig = spec.YAMBOX.fingers
+    assert (rig.stiffness, rig.damping, rig.effort, rig.velocity) == (10000.0, 50.0, 40.0, 0.2)
+    assert (rig.armature, rig.pad_friction, rig.carriage_friction) == (None, None, None)
 
 
 def test_finger_box_tells_the_pad_from_the_carriage_by_size_in_any_order():
-    pad, carriage = (spec.FINGER_BOXES[name]['size'] for name in ('pad', 'carriage'))
-    assert spec.finger_box(pad) == 'pad'
-    assert spec.finger_box(tuple(reversed(pad))) == 'pad'
-    assert spec.finger_box(tuple(e + 0.001 for e in carriage)) == 'carriage'
+    pad, carriage = (spec.FINGER_BOXES[name]['size'] for name in (spec.PAD_BOX, spec.CARRIAGE_BOX))
+    assert spec.finger_box(pad) == spec.PAD_BOX
+    assert spec.finger_box(tuple(reversed(pad))) == spec.PAD_BOX
+    assert spec.finger_box(tuple(e + 0.001 for e in carriage)) == spec.CARRIAGE_BOX
     assert spec.finger_box((0.1, 0.1, 0.1)) is None
     assert spec.finger_box(tuple(e + 0.003 for e in pad)) is None
 
