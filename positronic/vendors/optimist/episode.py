@@ -29,6 +29,11 @@ NS = 1e9
 _POSITIONS = (slice(0, 3), slice(8, 11))
 
 
+def to_ns(seconds: Sequence[float] | np.ndarray) -> np.ndarray:
+    """`seconds` as whole nanoseconds."""
+    return np.round(np.asarray(seconds, dtype=np.float64) * NS).astype(np.int64)
+
+
 def frame_offsets_s() -> np.ndarray:
     """The offsets of the history composites from now, oldest first: 16 frames spread over the 1.5 s before now."""
     spacing = HISTORY_SECONDS / HISTORY_FRAMES
@@ -69,7 +74,7 @@ class History:
         if self._start_ns is None:
             self._start_ns = sample.time_ns
         self._samples.append(sample)
-        oldest_ns = sample.time_ns - (HISTORY_SECONDS + HISTORY_SLACK_S) * NS
+        oldest_ns = sample.time_ns - round((HISTORY_SECONDS + HISTORY_SLACK_S) * NS)
         while self._samples[0].time_ns < oldest_ns:
             self._samples.popleft()
 
@@ -79,10 +84,10 @@ class History:
 
     def covers(self, time_ns: int) -> bool:
         """Whether the episode has a sample at least `HISTORY_SECONDS` before `time_ns`."""
-        return self._start_ns is not None and self._start_ns <= time_ns - HISTORY_SECONDS * NS
+        return self._start_ns is not None and self._start_ns <= time_ns - round(HISTORY_SECONDS * NS)
 
     def _nearest(self, query_ns: np.ndarray) -> list[Sample]:
-        times = np.array([sample.time_ns for sample in self._samples], dtype=np.float64)
+        times = np.array([sample.time_ns for sample in self._samples], dtype=np.int64)
         after = np.clip(np.searchsorted(times, query_ns), 0, len(times) - 1)
         before = np.clip(after - 1, 0, len(times) - 1)
         nearest = np.where(np.abs(times[before] - query_ns) <= np.abs(times[after] - query_ns), before, after)
@@ -90,11 +95,11 @@ class History:
 
     def composites(self, time_ns: int) -> np.ndarray:
         """The composites at `frame_offsets_s` from `time_ns`, oldest first."""
-        return np.stack([sample.composite for sample in self._nearest(time_ns + frame_offsets_s() * NS)])
+        return np.stack([sample.composite for sample in self._nearest(time_ns + to_ns(frame_offsets_s()))])
 
     def poses(self, time_ns: int, lags_s: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
         """The gripper poses `lags_s` before `time_ns`, and which lags reach before the first sample."""
-        query_ns = time_ns - np.asarray(lags_s, dtype=np.float64) * NS
+        query_ns = time_ns - to_ns(lags_s)
         rows = np.stack([sample.poses for sample in self._nearest(query_ns)]).astype(np.float32)
         assert self._start_ns is not None, 'An empty history has no poses'
         return rows, query_ns < self._start_ns - START_TOLERANCE_NS
@@ -102,7 +107,7 @@ class History:
     def speed(self, time_ns: int) -> float:
         """The higher grasp-point speed of the two arms, in m/s, over the last `SETTLE_WINDOW_S` before `time_ns`; an
         infinite speed with no earlier sample."""
-        (then,) = self._nearest(np.array([time_ns - SETTLE_WINDOW_S * NS]))
+        (then,) = self._nearest(time_ns - to_ns([SETTLE_WINDOW_S]))
         now = self.latest
         if then.time_ns >= now.time_ns:
             return np.inf
@@ -143,7 +148,7 @@ class ChunkClock:
             return False
         if self._end_ns is None:
             return True
-        settled = speed_m_s < SETTLE_SPEED_M_S or time_ns >= self._end_ns + SETTLE_TIMEOUT_S * NS
+        settled = speed_m_s < SETTLE_SPEED_M_S or time_ns >= self._end_ns + round(SETTLE_TIMEOUT_S * NS)
         return time_ns >= self._end_ns and settled
 
 

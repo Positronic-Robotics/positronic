@@ -65,8 +65,9 @@ logger = logging.getLogger(__name__)
 
 # The row that ends the run, after the task graph is done.
 END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
-# The client sends a sample at this rate, and the server keeps the history of the samples.
-SAMPLE_FPS = 15.0
+# The client sends a sample at this rate, and the server keeps the history of the samples. Each lag of the state
+# history is a whole number of sample periods, so it reads a sample, not one of two at the same distance.
+SAMPLE_FPS = 20.0
 # The largest frame (width, height) that the client sends. The codec resizes each frame to 640x360.
 UPLOAD_SIZE = (640, 480)
 # How often the load asks whether a server answers.
@@ -225,6 +226,9 @@ def optimist_model(
     server = OptimistServer(url)
     checker, graphs = None, {}
     try:
+        periods = np.asarray(server.metadata.state_lags) * SAMPLE_FPS
+        if not np.allclose(periods, np.round(periods), rtol=0, atol=1e-6):
+            raise ValueError(f'The state lags {server.metadata.state_lags} are not whole periods at {SAMPLE_FPS} Hz')
         if graphs_dir is not None:
             graphs = load_task_graphs(Path(graphs_dir))
             checker = Checker(checker_url, checker_model)
@@ -243,8 +247,8 @@ def optimist_model(
 def pipeline(rig: str, mode: str) -> PolicyDeployment:
     """The Optimist deployment of `rig`, in the prompt `mode`, which a session sets in its URL query.
 
-    The client sends a sample every 1/15 s, each frame at most at `UPLOAD_SIZE`, and plays each chunk at 30 Hz after
-    the last one. It ends the run on the row that ends it. The codec runs on this server.
+    The client sends a sample at `SAMPLE_FPS`, each frame at most at `UPLOAD_SIZE`, and plays each chunk at 30 Hz
+    after the last one. It ends the run on the row that ends it. The codec runs on this server.
     """
     # The session query gives strings, which become their enums here.
     try:

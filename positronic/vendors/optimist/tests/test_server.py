@@ -50,19 +50,20 @@ def _model(stand_in: OptimistStandIn, **settings) -> Iterator[server.OptimistMod
 
 class _Client:
     """A client stack in short: one sample each `PERIOD_NS`, and the time that each answered call took in the next
-    call. `lift_m` moves the left arm up by that much at each call, so the arms never settle."""
+    call. `lift_m` moves `arm` up by that much at each call, so the arms never settle."""
 
-    def __init__(self, session, lift_m: float = 0.0):
+    def __init__(self, session, lift_m: float = 0.0, arm: str = keys.LEFT_ARM):
         self._session = session
         self._lift_m = lift_m
+        self._arm = arm
         self.call = 0
         self._finished: list[dict[str, Any]] = []
 
     def obs(self, **changes) -> dict[str, Any]:
-        lift = np.array([0.0, 0.0, self._lift_m * self.call])
+        poses = {keys.LEFT_ARM: LEFT_POSE, keys.RIGHT_ARM: RIGHT_POSE}
+        poses[self._arm] = geom.Transform3D(np.array([0.0, 0.0, self._lift_m * self.call])) * poses[self._arm]
         obs = {
-            keys.arm_signal(keys.EE_POSE, keys.LEFT_ARM): (LEFT_POSE * geom.Transform3D(lift)).as_vector(_QUAT),
-            keys.arm_signal(keys.EE_POSE, keys.RIGHT_ARM): RIGHT_POSE.as_vector(_QUAT),
+            **{keys.arm_signal(keys.EE_POSE, arm): pose.as_vector(_QUAT) for arm, pose in poses.items()},
             keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.0,
             keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 1.0,
             # The red channel of the top view numbers the call.
@@ -132,13 +133,35 @@ def test_the_history_holds_the_sample_nearest_each_offset_and_ties_go_to_the_ear
     (sent,) = _session_requests(stand_in)
     now_ns = FIRST_CHUNK_CALL * PERIOD_NS
     sample_ns = np.arange(FIRST_CHUNK_CALL + 1) * PERIOD_NS
-    expected = []
+    expected, ties = [], 0
     for query in now_ns + frame_offsets_s() * 1e9:
         distances = np.abs(sample_ns - query)
-        expected.append(int(np.flatnonzero(distances == distances.min())[0]))
+        nearest = np.flatnonzero(distances == distances.min())
+        ties += len(nearest) > 1
+        expected.append(int(nearest[0]))
+    assert ties > 0
     history = sent['observation/history/composite_rgb']
     assert [int(composite[0, 0, 0]) for composite in history] == expected
     assert sent['observation/composite_rgb'][0, 0, 0] == FIRST_CHUNK_CALL
+
+
+def test_each_state_history_row_holds_the_sample_at_its_lag_oldest_first(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        _Client(session, lift_m=0.003).until_reply()
+
+    (sent,) = _session_requests(stand_in)
+    lifts = sent['observation/state_history'][:, 2] - LEFT_POSE.translation[2]
+    calls = FIRST_CHUNK_CALL - np.asarray(LAGS) * server.SAMPLE_FPS
+    np.testing.assert_allclose(lifts, 0.003 * calls, atol=1e-6)
+
+
+def test_a_server_whose_state_lags_fall_between_two_samples_fails_the_load():
+    contract = METADATA['expert_history_contract']
+    segment = {**contract['segments'][0], 'row_seconds_before_now': [0.125, 0.075]}
+    stand_in = OptimistStandIn(metadata={**METADATA, 'expert_history_contract': {**contract, 'segments': [segment]}})
+    with pytest.raises(ValueError, match='whole periods'), _model(stand_in):
+        pass
 
 
 def test_a_chunk_plays_its_first_45_actions_as_pose_commands(start_server):
@@ -171,11 +194,12 @@ def test_the_next_chunk_waits_until_the_last_one_plays_and_the_arms_settle(start
     assert len(_session_requests(stand_in)) == 2
 
 
-def test_arms_that_do_not_settle_wait_for_the_settle_timeout(start_server):
+@pytest.mark.parametrize('arm', keys.BIMANUAL_ARMS)
+def test_an_arm_that_does_not_settle_waits_for_the_settle_timeout(start_server, arm):
     stand_in = OptimistStandIn()
     with _model(stand_in) as model, _session(start_server, model) as session:
-        # 3 mm per sample at 15 Hz is 45 mm/s, faster than a settled arm.
-        client = _Client(session, lift_m=0.003)
+        # 3 mm per sample at 20 Hz is 60 mm/s, faster than a settled arm.
+        client = _Client(session, lift_m=0.003, arm=arm)
         client.until_reply()
         asked = client.call - 1
         client.until_reply()
