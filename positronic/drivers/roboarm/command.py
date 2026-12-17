@@ -285,20 +285,24 @@ def require_native_mode(cmd: CommandType, embodiment: str) -> None:
 def joint_target(
     cmd: CommandType,
     joints: int,
-    start_q: Callable[[], np.ndarray],
+    start_q: Callable[[], np.ndarray] | None,
     start_pose: Callable[[], geom.Transform3D],
     ik: Callable[[geom.Transform3D], np.ndarray],
 ) -> np.ndarray:
     """The joints that ``cmd`` asks an arm of ``joints`` joints for, not applied yet.
 
     A joint delta adds to ``start_q()``, a pose delta composes on ``start_pose()``, and a pose solves through ``ik``.
-    A target that is not ``joints`` finite joints raises ValueError, and another command NotImplementedError.
+    ``start_q`` None marks an arm that takes no joint delta. A delta that does not name every joint, or a target that
+    is not ``joints`` finite joints, raises ValueError, and another command NotImplementedError.
     """
     match cmd:
         case JointPosition(positions):
             target = np.asarray(positions, dtype=np.float64)
-        case JointDelta(velocities=delta):
-            target = start_q() + np.asarray(delta, dtype=np.float64)
+        case JointDelta(velocities=delta) if start_q is not None:
+            step = np.asarray(delta, dtype=np.float64)
+            if step.shape != (joints,):  # one number would broadcast across every joint
+                raise ValueError(f'{cmd} does not name every joint: it moves {step.size} joints, not {joints}')
+            target = start_q() + step
         case CartesianPosition(pose):
             target = ik(pose)
         case CartesianDelta() as delta_cmd:

@@ -70,6 +70,18 @@ def test_a_joint_target_that_is_not_finite_joints_of_the_arm_is_refused(position
         _joint_target(command.JointPosition(positions))
 
 
+@pytest.mark.parametrize('delta', [np.array(0.1), np.array([0.1]), np.zeros(4)])
+def test_a_joint_delta_that_does_not_name_every_joint_is_refused(delta):
+    with pytest.raises(ValueError, match='does not name every joint'):
+        _joint_target(command.JointDelta(delta))
+
+
+def test_an_arm_with_no_joint_start_refuses_a_joint_delta():
+    delta = command.JointDelta(np.array([0.1, 0.1, 0.1]))
+    with pytest.raises(NotImplementedError):
+        command.joint_target(delta, 3, start_q=None, start_pose=lambda: AT, ik=_solve)
+
+
 def test_a_joint_target_reads_the_start_only_for_a_delta():
     def unread() -> NoReturn:
         raise AssertionError('the start was read')
