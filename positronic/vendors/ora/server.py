@@ -43,17 +43,6 @@ from positronic.vendors.ora.kinematics import ARM_JOINTS, BACKEND_SCRIPT, Kinema
 
 logger = logging.getLogger(__name__)
 
-LEFT_ACTION = keys.arm_channel(ACTION, keys.LEFT_ARM)
-RIGHT_ACTION = keys.arm_channel(ACTION, keys.RIGHT_ARM)
-# The row that ends the run, after Ora ends its episode as done.
-END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
-
-
-def _commands(rows: np.ndarray) -> list[dict[str, Any]]:
-    """One joint command and one grip target for each arm, from each row of 14 joint targets."""
-    return [{LEFT_ACTION: row[:7], RIGHT_ACTION: row[7:]} for row in rows]
-
-
 # Each chunk plays at Ora's 30 Hz, at the full speed.
 CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
 # Ora's station slows its playback after this many late chunks in a row, to the speed that their round trip keeps up
@@ -106,6 +95,19 @@ class _Pace:
         times = np.arange(1, count + 1) * len(rows) / count
         steps = np.arange(len(path))
         return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
+
+
+LEFT_ACTION = keys.arm_channel(ACTION, keys.LEFT_ARM)
+RIGHT_ACTION = keys.arm_channel(ACTION, keys.RIGHT_ARM)
+
+
+def _commands(rows: np.ndarray) -> list[dict[str, Any]]:
+    """One joint command and one grip target for each arm, from each row of 14 joint targets."""
+    return [{LEFT_ACTION: row[:7], RIGHT_ACTION: row[7:]} for row in rows]
+
+
+# The row that ends the run, after Ora ends its episode as done.
+END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
 
 
 class _Episode:
