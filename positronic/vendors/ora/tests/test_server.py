@@ -1,0 +1,231 @@
+"""The Ora server, run against a stand-in for Ora's model server and a stand-in checkout of Ora's kinematics."""
+
+import socket
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from positronic import keys
+from positronic.offboard.client import InferenceClient
+from positronic.policy import keys as policy_keys
+from positronic.vendors.ora import codecs, server
+from positronic.vendors.ora.episode import OraError
+from positronic.vendors.ora.tests import ora_stand_in
+from positronic.vendors.ora.tests.ora_stand_in import OraStandIn
+
+TASK = 'put the plastic bottles in the bin'
+LEFT_JOINTS = np.arange(6) / 10
+RIGHT_JOINTS = np.arange(6, 12) / 10
+# The joints of both arms as Ora reads them: per arm 6 joints, then the grip.
+JOINTS = np.concatenate([LEFT_JOINTS, [0.0], RIGHT_JOINTS, [0.5]])
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch) -> Path:
+    """A stand-in checkout of Ora, whose kinematics log to `kinematics.jsonl` beside it."""
+    root = tmp_path / 'ora'
+    ora_stand_in.write_checkout(root)
+    monkeypatch.setenv('ORA_STAND_IN_LOG', str(tmp_path / 'kinematics.jsonl'))
+    return root
+
+
+def _kinematics_log(checkout: Path) -> list[dict[str, Any]]:
+    return ora_stand_in.read_log(checkout.parent / 'kinematics.jsonl')
+
+
+@contextmanager
+def _model(stand_in: OraStandIn, checkout: Path) -> Iterator[server.OraModel]:
+    with stand_in.serve() as url:
+        model = server.ora_model(url=url, ora_python=sys.executable, ora_root=str(checkout), backend_port=_free_port())
+        try:
+            yield model
+        finally:
+            model.close()
+
+
+def _obs(width: int = 600, height: int = 450, **changes) -> dict[str, Any]:
+    frame = np.full((height, width, 3), 90, dtype=np.uint8)
+    obs = {
+        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): LEFT_JOINTS,
+        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): RIGHT_JOINTS,
+        keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.0,
+        keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 0.5,
+        keys.EXTERIOR_IMAGE: frame,
+        keys.WRIST_LEFT_IMAGE: frame,
+        keys.WRIST_RIGHT_IMAGE: frame,
+        keys.TASK: TASK,
+    }
+    return {**obs, **changes}
+
+
+def _session(start_server, model, observations: list[dict[str, Any]], query: str = ''):
+    """The metadata and the replies of one session that sends `observations`, and then ends."""
+    served = start_server(model, server.pipeline)
+    session = InferenceClient(*served.ws(query)).new_session()
+    try:
+        return session.metadata, [session.infer(obs) for obs in observations]
+    finally:
+        session.close()
+
+
+def _session_episode(stand_in: OraStandIn) -> ora_stand_in.Episode:
+    """The last episode that the server opened: the probes before the load send nothing."""
+    return [episode for episode in stand_in.episodes if episode.messages][-1]
+
+
+def _arm(row: dict[str, Any], arm: str) -> tuple[np.ndarray, float]:
+    return row[keys.arm_channel(keys.ROBOT_COMMAND, arm)].positions, row[keys.arm_channel(keys.TARGET_GRIP, arm)]
+
+
+def test_a_session_follows_the_reasoning_turn_and_plays_oras_chunk_as_joint_targets(start_server, checkout):
+    stand_in = OraStandIn()
+    with _model(stand_in, checkout) as model:
+        meta, (first, second) = _session(start_server, model, [_obs(), _obs()])
+
+    assert meta[codecs.RIG_META] == 'abc_sim'
+    assert len(first) == len(ora_stand_in.CHUNK)
+    for index, row in enumerate(first):
+        left, left_grip = _arm(row, keys.LEFT_ARM)
+        right, right_grip = _arm(row, keys.RIGHT_ARM)
+        np.testing.assert_allclose(left, LEFT_JOINTS + 0.01 * (index + 1))
+        # The chunk leaves the right arm still, so it keeps the joints it had.
+        np.testing.assert_allclose(right, RIGHT_JOINTS)
+        assert (left_grip, right_grip) == pytest.approx((1.0, 0.0))
+
+    messages = _session_episode(stand_in).messages
+    start, reasoned, acted, *later, close = messages
+    assert start['type'] == 'start_episode' and start['prompt'] == TASK
+    assert start['camera_shapes'] == [[450, 600, 3]] * 3
+    assert start['action_space_id'] == ora_stand_in.ACTION_SPACE
+    # The first observation turns to reasoning, and the same frames and state go again.
+    assert [m['type'] for m in (reasoned, acted, *later)] == ['observation'] * 3
+    assert [m['observation_seq'] for m in (reasoned, acted, *later)] == [1, 2, 3]
+    assert reasoned['images'] == acted['images']
+    np.testing.assert_array_equal(acted['state'], ora_stand_in.fake_forward_kinematics(JOINTS))
+    assert acted['state'].dtype == np.float32
+    assert [ora_stand_in.jpeg_shape(image) for image in acted['images']] == [(450, 600)] * 3
+    assert acted['image_encoding'] == 'jpeg' and acted['manual'] is True
+    assert (acted['text_temperature'], acted['action_temperature']) == (0.0, 0.05)
+    assert (acted['text_top_k'], acted['action_top_k']) == (10, 25)
+    assert close['type'] == 'close_episode'
+
+    plans = [entry['plan'] for entry in _kinematics_log(checkout) if 'plan' in entry]
+    # The second chunk starts from the last two targets of the first: the right arm's are the held joints.
+    np.testing.assert_allclose(plans[-2]['seed'], JOINTS)
+    assert plans[-2]['previous'] is None
+    np.testing.assert_allclose(plans[-1]['seed'][:6], LEFT_JOINTS + 0.05)
+    np.testing.assert_allclose(plans[-1]['seed'][7:13], RIGHT_JOINTS)
+    np.testing.assert_allclose(plans[-1]['previous'][:6], LEFT_JOINTS + 0.04)
+    np.testing.assert_allclose(plans[-1]['anchor'], ora_stand_in.fake_forward_kinematics(JOINTS))
+
+
+def test_the_load_warms_an_episode_of_each_rig_and_names_oras_checkpoint(start_server, checkout):
+    stand_in = OraStandIn()
+    with _model(stand_in, checkout) as model:
+        meta = model.meta()
+
+    assert meta[policy_keys.CHECKPOINT_ID] == ora_stand_in.CHECKPOINT
+    starts = [episode.messages[0] for episode in stand_in.episodes if episode.messages]
+    assert [start['camera_shapes'] for start in starts] == [
+        [[*view.shape, 3] for view in rig.views] for rig in codecs.RIGS.values()
+    ]
+
+
+@pytest.mark.parametrize(
+    ('rig', 'station', 'height', 'continuity', 'action_temperature'),
+    [('yam', 'yam_station_visual.xml', 0.75, 0.3, 0.6), ('yam_box', 'yam_box_visual.xml', 0.78, 0.2, 0.6)],
+)
+def test_a_session_query_names_the_rig_of_the_views_and_the_kinematics(
+    start_server, checkout, rig, station, height, continuity, action_temperature
+):
+    stand_in = OraStandIn()
+    with _model(stand_in, checkout) as model:
+        meta, _ = _session(start_server, model, [_obs(1280, 720)], query=f'rig={rig}')
+
+    assert meta[codecs.RIG_META] == rig
+    start, _, acted, *_ = _session_episode(stand_in).messages
+    assert start['camera_shapes'] == [[*view.shape, 3] for view in codecs.RIGS[codecs.RigName(rig)].views]
+    assert acted['action_temperature'] == action_temperature
+    *_, opened, controller = (
+        entry for entry in _kinematics_log(checkout) if 'station' in entry or 'controller' in entry
+    )
+    assert opened['station'].endswith(f'/data/mujoco/yam/{station}')
+    settings = controller['controller']
+    assert [origin[2] for origin in settings['ik_frame_origins']] == [height, height]
+    assert settings['continuity_cost'] == pytest.approx(continuity)
+
+
+def test_a_session_query_with_an_unknown_rig_is_refused(start_server, checkout):
+    with _model(OraStandIn(), checkout) as model, pytest.raises(RuntimeError, match='Server error'):
+        _session(start_server, model, [_obs()], query='rig=mars')
+
+
+def test_after_ora_ends_the_episode_as_done_each_reply_ends_the_run(start_server, checkout):
+    stand_in = OraStandIn(chunks_before_done=1)
+    with _model(stand_in, checkout) as model:
+        _, (played, ended, again) = _session(start_server, model, [_obs(), _obs(), _obs()])
+
+    assert len(played) == len(ora_stand_in.CHUNK)
+    assert ended == again == [{policy_keys.END: 'complete'}]
+    messages = _session_episode(stand_in).messages
+    # Ora closed the episode, so the end of the session sends no close and no more observations.
+    assert [m['type'] for m in messages] == ['start_episode', 'observation', 'observation', 'observation']
+
+
+def test_a_new_instruction_goes_to_ora_as_a_chat_about_the_frames(start_server, checkout):
+    stand_in = OraStandIn()
+    with _model(stand_in, checkout) as model:
+        _session(start_server, model, [_obs(), _obs(**{keys.TASK: 'turn mug right side up'})])
+
+    chat, *_ = _session_episode(stand_in).of_type('user_chat')
+    assert chat['text'] == 'turn the mug right side up'
+    assert chat['observation']['type'] == 'observation'
+    np.testing.assert_array_equal(chat['observation']['state'], ora_stand_in.fake_forward_kinematics(JOINTS))
+
+
+def test_a_dropped_plan_starts_the_next_chunk_from_the_measured_joints(start_server, checkout):
+    stand_in = OraStandIn()
+    with _model(stand_in, checkout) as model:
+        _session(start_server, model, [_obs(), _obs(**{policy_keys.REPLAN_NOW: True})])
+
+    log = _kinematics_log(checkout)
+    *_, reset, last = (entry for entry in log if 'plan' in entry or 'reset' in entry)
+    assert reset == {'reset': True}
+    np.testing.assert_allclose(last['plan']['seed'], JOINTS)
+    assert last['plan']['previous'] is None
+
+
+def test_a_server_with_fixed_camera_shapes_fails_the_load_on_a_rig_of_other_shapes(checkout):
+    with (
+        pytest.raises(OraError, match='takes only the camera shapes'),
+        _model(OraStandIn(flexible_shapes=False), checkout),
+    ):
+        pass
+
+
+def test_a_backend_that_exits_fails_the_load(tmp_path):
+    exits = tmp_path / 'python'
+    exits.write_text('#!/bin/sh\nexit 3\n')
+    exits.chmod(0o755)
+    with OraStandIn().serve() as url, pytest.raises(RuntimeError, match='exited with code 3'):
+        server.ora_model(url=url, ora_python=str(exits), ora_root=str(tmp_path), backend_port=_free_port())
+
+
+def test_a_backend_port_another_server_listens_on_fails_the_load_before_the_backend_starts(checkout):
+    with OraStandIn().serve() as url, socket.create_server(('127.0.0.1', 0)) as occupant:
+        with pytest.raises(OSError, match='Address already in use'):
+            server.ora_model(
+                url=url, ora_python=sys.executable, ora_root=str(checkout), backend_port=occupant.getsockname()[1]
+            )
+    assert not (checkout.parent / 'kinematics.jsonl').exists()
