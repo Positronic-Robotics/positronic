@@ -40,8 +40,7 @@ ARM_STATE_WIDTH = 8
 ACTION_SHAPE = (90, 20)
 FPS = 30.0
 OPEN_TIMEOUT_S = 30.0
-# Optimist answers a request in about a second. The first request after a start compiles the model, which takes
-# minutes.
+# How long a request waits for its reply. The first request after a start compiles the model, which takes minutes.
 REPLY_TIMEOUT_S = 60.0
 COMPILE_TIMEOUT_S = 1800.0
 # The start of the text frame of a server that runs a request of another client. The server computed nothing for this
@@ -179,7 +178,8 @@ def server_metadata(url: str, timeout_s: float) -> ServerMetadata:
 class OptimistServer:
     """Optimist's policy server at `url`, over one WebSocket that this object opens again after the server closes it.
 
-    The server closes the WebSocket after a failed request. The next request opens a new one.
+    The server closes the WebSocket after a failed request. The next request opens a new one. A busy server keeps the
+    WebSocket open, and gets the request again.
     """
 
     def __init__(self, url: str):

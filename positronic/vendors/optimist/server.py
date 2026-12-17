@@ -4,10 +4,11 @@ This server reaches Optimist's own policy server at a URL. In the task-graph mod
 directory and asks a checker model at a URL. Each session is one episode. A session can name a rig other than the
 default of its command, and a prompt mode, for example `?rig=yam&mode=task_graph`.
 
-Usage
-  python -m positronic.vendors.optimist.server abc_sim --model.url=ws://127.0.0.1:8000
+Usage, with Optimist's policy server on port 8000
+  python -m positronic.vendors.optimist.server abc_sim --model.url=ws://127.0.0.1:8000 \
+      --websocket.served_address.port=8100
   python -m positronic.vendors.optimist.server yam --model.url=ws://127.0.0.1:8000 \
-      --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856
+      --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856 --websocket.served_address.port=8100
 """
 
 import logging

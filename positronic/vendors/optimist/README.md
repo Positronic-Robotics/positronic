@@ -13,9 +13,9 @@ sim station runs it like any other bimanual YAM policy. See [NOTICE](NOTICE) for
 - The [server](server.py) speaks Positronic's session protocol to the client, and Optimist's wire
   ([`wire.py`](wire.py)) to the policy server.
 
-Optimist reads the recent past: 16 composites over the last 1.5 s, and the gripper poses at 15 lags. So the client
-sends a sample every 1/15 s. Most calls only add a sample to the history of the session and answer no chunk. A call
-asks Optimist for a chunk when the next chunk is due, as Optimist's own client asks:
+Optimist reads the recent past: 16 composites over the last 1.5 s, and the gripper poses at 15 lags, 0.1 s apart. So
+the client sends a sample every 1/20 s, and each lag reads a sample. Most calls only add a sample to the history of the
+session and answer no chunk. A call asks Optimist for a chunk when the next chunk is due, as Optimist's own client asks:
 
 - the first chunk, when the history holds 1.5 s;
 - each later chunk, after the client plays the last one and the grasp points of both arms move slower than 2 cm/s,
@@ -47,13 +47,18 @@ A session picks the mode with the `mode` query parameter. Each command defaults 
 - `instruction`: the prompt is `Now: <task>.` for the whole episode.
 - `task_graph`: the prompt follows the steps of the task's graph, `Now: <step>. Next: <step>.`. The server reads the
   graphs from `--model.graphs_dir`: the JSON files that Optimist's `apps/planner_harness/planner/bake.py` writes, one
-  per task. After each chunk, the checker gets the question of the step and the camera frames of its view. A yes goes
-  to the `on_yes` step. A step that plays `--model.max_chunks` chunks (5) with no yes goes to its `on_limit` step. A
-  step that runs `max_visits` loops goes to its `on_exhausted` step. A reply that is not yes or no counts as no.
-  The `done` target ends the episode.
+  per task. After each chunk, the checker gets the question of the step and a picture of each camera of its view: the
+  window of the camera's tile, at the camera's own resolution, as Optimist's client shows it. A yes goes to the
+  `on_yes` step. A step that plays `--model.max_chunks` chunks (5) with no yes goes to its `on_limit` step. A reply
+  that is not yes or no, a checker failure, or a chunk that the client cuts short (`replan_now`) runs the step again,
+  as a new loop. A step that runs `max_visits` loops goes to its `on_exhausted` step. The `done` target ends the
+  episode.
 
 The adapter does not ask a step's `fail_if` question and does not follow `on_failure`. It refuses a graph whose step
 targets the `planner`, because it runs no planner model.
+
+The load reads the graphs before it waits for the servers. A missing directory, a directory with no graph, or a file
+that is not a valid graph stops the load with an error that names the directory or the file.
 
 ## Rigs
 
@@ -78,8 +83,13 @@ Then serve it over Positronic's session protocol:
 
 ```bash
 uv run --locked python -m positronic.vendors.optimist.server abc_sim --model.url=ws://127.0.0.1:8000 \
-    --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856
+    --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856 --websocket.served_address.port=8100
 ```
 
-`abc_sim` and `yam` set the default rig. The load waits for the policy server and the checker, then sends Optimist one
-request, which compiles its model. Optimist runs one request at a time, so one adapter serves one Optimist server.
+Optimist's policy server takes port 8000, so the adapter takes another port. `abc_sim` and `yam` set the default rig.
+The load waits for the policy server and the checker, then sends Optimist one request, which compiles its model.
+
+One adapter serves one Optimist server, and one session at a time. The adapter runs one model call at a time for all
+of its sessions, and a chunk call holds the checker question and the Optimist request. So a second session waits
+behind each chunk of the first. A plan that runs this adapter states `max_concurrent_sessions: 1` on its endpoint
+([client README](../../../client/README.md)).
