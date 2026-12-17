@@ -40,6 +40,7 @@ from aiortc import (
     RTCIceServer,
     RTCPeerConnection,
     RTCRtpCodecParameters,
+    RTCRtpSender,
     RTCSessionDescription,
     rtcrtpsender,
 )
@@ -991,15 +992,19 @@ async def _first_signal(page: ClientConnection) -> dict:
 
 @contextlib.asynccontextmanager
 async def _page_peer(
-    base: str, offer_id: int = 1
+    base: str, offer_id: int = 1, codec: str | None = None
 ) -> AsyncIterator[tuple[MediaStreamTrack, RTCDataChannel, RTCDataChannel]]:
     """A page on ``/ws`` of ``base`` whose peer connection receives the headset video: its video track, its timing
     channel and its controller channel, once the service answers its offer ``offer_id``. The connection takes the ICE
-    servers that the service sends first, as the page does."""
+    servers that the service sends first, as the page does. With ``codec``, such as ``video/H264``, the page offers
+    only that video codec."""
     async with ws_connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as page:
         servers = await _first_signal(page)
         connection = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**s) for s in servers['iceServers']]))
-        connection.addTransceiver('video', direction='recvonly')
+        transceiver = connection.addTransceiver('video', direction='recvonly')
+        if codec is not None:
+            capabilities = RTCRtpSender.getCapabilities('video').codecs
+            transceiver.setCodecPreferences([c for c in capabilities if c.mimeType.lower() == codec.lower()])
         timing = connection.createDataChannel(webrtc.TIMING_CHANNEL)
         controllers = connection.createDataChannel(webxr.CONTROLLER_CHANNEL, ordered=False, maxRetransmits=0)
         tracks: asyncio.Queue[MediaStreamTrack] = asyncio.Queue()
@@ -1168,26 +1173,72 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
 
 
 def _encoded(encoder: H264Encoder, bitrates: list[int]) -> None:
-    """Encode one frame at each target bitrate of ``bitrates``."""
-    for index, bitrate in enumerate(bitrates):
-        encoder.target_bitrate = bitrate
+    """Encode one frame at the start bitrate, then one frame at each target bitrate of ``bitrates``."""
+    for index, bitrate in enumerate([None, *bitrates]):
+        if bitrate is not None:
+            encoder.target_bitrate = bitrate
         frame = av.VideoFrame.from_ndarray(np.zeros((48, 64, 3), np.uint8), format='rgb24')
         frame.pts = index * 3000
         frame.time_base = VIDEO_TIME_BASE
         encoder.encode(frame)
 
 
-def test_the_video_sender_logs_each_start_of_its_h264_encoder_with_the_target_bitrate(caplog):
+def _starts(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [line for line in caplog.messages if 'video encoder starts' in line]
+
+
+@pytest.fixture
+def h264_encoder(caplog) -> H264Encoder:
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
+    return webrtc.SteadyH264Encoder(webrtc.VideoBitrate())
+
+
+def test_a_sender_out_of_a_video_peer_gets_no_h264_encoder():
     h264 = RTCRtpCodecParameters(mimeType='video/H264', clockRate=90000, payloadType=102)
-    encoder = rtcrtpsender.get_encoder(h264)  # pyright: ignore[reportPrivateImportUsage]
-    assert isinstance(encoder, H264Encoder)
-    _encoded(encoder, [1_000_000, 1_050_000, 1_500_000, 1_400_000])
-    starts = [line for line in caplog.messages if 'video encoder starts' in line]
-    assert starts == [
-        'The video encoder starts with a keyframe at 1000 kbps',
+    with pytest.raises(RuntimeError, match='needs the bitrates of its VideoPeer'):
+        rtcrtpsender.get_encoder(h264)  # pyright: ignore[reportPrivateImportUsage]
+
+
+def test_the_h264_encoder_starts_at_2000_kbps(h264_encoder, caplog):
+    _encoded(h264_encoder, [])
+    assert _starts(caplog) == ['The video encoder starts with a keyframe at 2000 kbps']
+
+
+def test_the_h264_encoder_keeps_its_codec_until_the_target_bitrate_moves_by_half_of_the_codec_bitrate(
+    h264_encoder, caplog
+):
+    _encoded(h264_encoder, [1_100_000, 2_900_000, 3_000_000, 1_600_000, 1_500_000])
+    assert _starts(caplog) == [
+        'The video encoder starts with a keyframe at 2000 kbps',
+        'The video encoder starts with a keyframe at 3000 kbps',
         'The video encoder starts with a keyframe at 1500 kbps',
     ]
+
+
+def test_the_h264_encoder_holds_the_target_bitrate_at_1000_kbps_or_more(h264_encoder, caplog):
+    _encoded(h264_encoder, [500_000, 300_000])
+    assert _starts(caplog) == [
+        'The video encoder starts with a keyframe at 2000 kbps',
+        'The video encoder starts with a keyframe at 1000 kbps',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_h264_video_of_the_page_starts_at_the_configured_bitrate(world, caplog):
+    caplog.set_level(logging.INFO, logger=webrtc.__name__)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY, video_start_bitrate=1_500_000)
+    emitter, receiver = world.local_pipe()
+    served.frame._bind(receiver)
+    with _served_webxr(webxr=served) as base:
+        async with _page_peer(base, codec='video/H264') as (track, _t, _c), _frames_flowing(emitter):
+            await _received_frame(track)
+    assert _starts(caplog)[0] == 'The video encoder starts with a keyframe at 1500 kbps'
+
+
+@pytest.mark.parametrize(('start', 'low', 'high'), [(900_000, 1_000_000, 3_000_000), (2_000_000, 0, 3_000_000)])
+def test_the_service_refuses_video_bitrates_out_of_order(start, low, high):
+    with pytest.raises(ValueError, match='0 < low <= start <= high'):
+        WebXR(port=0, video_start_bitrate=start, video_min_bitrate=low, video_max_bitrate=high)
 
 
 async def _emitted(recorder: RecordingEmitter, count: int) -> None:
@@ -1273,7 +1324,7 @@ async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_t
             answer_tried.set()
             raise ConnectionError('the page is gone')
 
-    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [], {})
+    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [], {}, webrtc.VideoBitrate())
     try:
         peer.signal(webrtc.Offer(id=1, sdp=page.localDescription.sdp).model_dump())
         await asyncio.wait_for(answer_tried.wait(), 10)

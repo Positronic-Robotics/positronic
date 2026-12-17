@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 import pimm
 from positronic import geom, utils
-from positronic.drivers.webrtc import ICE_SERVERS, IceServer, VideoPeer
+from positronic.drivers.webrtc import ICE_SERVERS, IceServer, VideoBitrate, VideoPeer
 
 logger = logging.getLogger(__name__)
 
@@ -487,6 +487,8 @@ class WebXR(pimm.ControlSystem):
       servers to each paired page. It refuses a file that all users can read, or that a user other than this user and
       root can change. The server uses only the first STUN URL and the first TURN URL, and a ``turns:`` URL only over
       TCP.
+    - video_start_bitrate, video_min_bitrate, video_max_bitrate: the H264 video starts at the first bitrate, in bits per
+      second. Then it follows the bandwidth estimate of the page, between the other two.
     """
 
     def __init__(
@@ -502,6 +504,9 @@ class WebXR(pimm.ControlSystem):
         video_fps: int = 30,
         pairing_key: str | None = None,
         ice_servers_file: str | None = None,
+        video_start_bitrate: int = VideoBitrate.start,
+        video_min_bitrate: int = VideoBitrate.low,
+        video_max_bitrate: int = VideoBitrate.high,
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
@@ -540,6 +545,7 @@ class WebXR(pimm.ControlSystem):
         if ice_servers_file == '':
             raise ValueError('ice_servers_file must not be empty. Give a path, or None for no ICE servers')
         self.ice_servers_file = None if ice_servers_file is None else Path(ice_servers_file).expanduser()
+        self.video_bitrate = VideoBitrate(video_start_bitrate, video_min_bitrate, video_max_bitrate)
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
         """The frame the video track sends next. ``None`` while no new frame arrived or the camera is lost."""
@@ -630,7 +636,11 @@ class WebXR(pimm.ControlSystem):
                 await websocket.send_json({SIGNAL_FIELD: message})
 
             peer = VideoPeer(
-                self._next_frame, send_signal, ice_servers, {CONTROLLER_CHANNEL: controllers.take_from_channel}
+                self._next_frame,
+                send_signal,
+                ice_servers,
+                {CONTROLLER_CHANNEL: controllers.take_from_channel},
+                self.video_bitrate,
             )
 
             try:
