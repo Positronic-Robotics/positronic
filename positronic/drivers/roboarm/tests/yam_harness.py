@@ -28,6 +28,8 @@ from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, State, command
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S
+from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
 from positronic.drivers.roboarm.yam import driver as yam
@@ -69,9 +71,10 @@ class Faults:
     encoder_offset_rad: tuple[float, ...] = (0.0,) * 6  # each joint sits this far from where it reads
     noise_rad: float = 0.0  # the standard deviation of the noise on each joint reading
     drop_rate: float = 0.0  # the part of the commands that the chain does not take
-    stop_at_s: float | None = None  # the control loop stops this long after the start move, as after an e-stop press
+    stop_at_s: float | None = None  # the control loop stops this long after the start move, as at a power cut
     late_tick_rate: float = 0.0  # the part of the ticks of the driver that come late
     late_tick_s: float = 0.05  # how late a late tick comes
+    late_tick_max_s: float | None = None  # a late tick comes ``late_tick_s`` to this late; None: ``late_tick_s``
 
 
 class _ControlLoop:
@@ -259,6 +262,29 @@ def random_case(
 HOLD_XYZ = (0.35, -0.15, 0.12)
 FAR_XYZ = (0.95, 0.0, 0.15)
 RETURN_XYZ = (0.35, 0.15, 0.12)
+# The return into reach by a turn: targets at ``HOLD_XYZ`` with the grip down, turned about the vertical by each angle.
+# Joint 6 holds the first turn near the end of its range. No posture reaches the second. Joint 6 reaches the third
+# only the long way round.
+HOLD_TURN_RAD, FAR_TURN_RAD, RETURN_TURN_RAD = -0.75, -2.0, -3.0
+# How far past its range a joint target of a policy takes joint 1
+PAST_RANGE_RAD = 0.3
+
+
+def grip_down(xyz: tuple[float, float, float], turn_rad: float = 0.0) -> geom.Transform3D:
+    """The pose at ``xyz`` in the base frame of the right arm, with the grip down and turned by ``turn_rad`` about the
+    vertical."""
+    down = geom.Rotation.from_euler([0.0, 0.0, turn_rad]) * geom.Rotation.from_euler([np.pi, 0.0, 0.0])
+    return geom.Transform3D(np.array(xyz), down)
+
+
+def _streamed_case(
+    timing: reach_return.Timing, held: command.CommandType, far: command.CommandType, back: command.CommandType
+) -> Case:
+    steps = tuple(
+        Step(t, Kind.JOINTS if isinstance(cmd, command.JointPosition) else Kind.POSE, cmd)
+        for t, cmd in timing.stream(held, far, back)
+    )
+    return Case(0, steps, Faults(), timing.duration_s)
 
 
 def reach_return_case(
@@ -266,20 +292,54 @@ def reach_return_case(
 ) -> Case:
     """Pose targets at ``rate_hz``: ``HOLD_XYZ`` for ``hold_s``, ``FAR_XYZ`` for ``refused_s``, then ``RETURN_XYZ``
     for ``return_s``."""
-    down = geom.Rotation.from_euler([np.pi, 0.0, 0.0])
-    steps, t = [], 0.0
-    for xyz, end in ((HOLD_XYZ, hold_s), (FAR_XYZ, hold_s + refused_s), (RETURN_XYZ, hold_s + refused_s + return_s)):
-        pose = command.CartesianPosition(RIGHT_MOUNT * geom.Transform3D(np.array(xyz), down))
-        while t < end:
-            steps.append(Step(t, Kind.POSE, pose))
-            t += 1.0 / rate_hz
-    return Case(0, tuple(steps), Faults(), hold_s + refused_s + return_s)
+    held, far, back = (
+        command.CartesianPosition(RIGHT_MOUNT * grip_down(xyz)) for xyz in (HOLD_XYZ, FAR_XYZ, RETURN_XYZ)
+    )
+    return _streamed_case(reach_return.Timing(hold_s, refused_s, return_s, rate_hz), held, far, back)
+
+
+def turn_return_case(timing: reach_return.Timing) -> Case:
+    """Pose targets at ``HOLD_XYZ``: turned by ``HOLD_TURN_RAD``, by ``FAR_TURN_RAD``, then by ``RETURN_TURN_RAD``."""
+    held, far, back = (
+        command.CartesianPosition(RIGHT_MOUNT * grip_down(HOLD_XYZ, turn))
+        for turn in (HOLD_TURN_RAD, FAR_TURN_RAD, RETURN_TURN_RAD)
+    )
+    return _streamed_case(timing, held, far, back)
+
+
+def return_joints() -> tuple[np.ndarray, np.ndarray]:
+    """The joints that put the grip at ``HOLD_XYZ`` and the joints in the same posture at ``RETURN_XYZ``."""
+    kin = YamKinematics()
+    held = kin.ik(grip_down(HOLD_XYZ), np.array([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]), *JOINT_RANGES.T)
+    back = None if held is None else kin.ik(grip_down(RETURN_XYZ), held, *JOINT_RANGES.T)
+    if held is None or back is None:
+        raise ValueError(f'the right arm reaches no joints at {HOLD_XYZ} or {RETURN_XYZ}')
+    return held, back
+
+
+def joint_return_case(
+    timing: reach_return.Timing, far_joint_1_rad: float = JOINT_RANGES[0, 0] - PAST_RANGE_RAD
+) -> Case:
+    """Joint targets, as a policy with joint output sends them: the joints at ``HOLD_XYZ``, the same joints with joint
+    1 at ``far_joint_1_rad``, then the joints at ``RETURN_XYZ``. The default takes joint 1 ``PAST_RANGE_RAD`` under its
+    range, away from the other arm."""
+    held, back = return_joints()
+    far = held.copy()
+    far[0] = far_joint_1_rad
+    return _streamed_case(timing, *(command.JointPosition(q) for q in (held, far, back)))
 
 
 class _Run:
-    """The driver on its ports, on a mock clock."""
+    """The driver on its ports, on a mock clock, with ``servo_on`` on its input of that name."""
 
-    def __init__(self, case: Case, world: pimm.World, robot_kwargs: dict[str, Any], clock: MockClock | None = None):
+    def __init__(
+        self,
+        case: Case,
+        world: pimm.World,
+        robot_kwargs: dict[str, Any],
+        clock: MockClock | None = None,
+        servo_on: bool = False,
+    ):
         self.clock = MockClock() if clock is None else clock
         self.rng = np.random.default_rng(case.seed + 1)
         self.chain = FaultyChain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
@@ -291,6 +351,9 @@ class _Run:
         self.driver.commands._bind(self.commands)
         self.driver.target_grip._bind(self.grip)
         self.driver.idle_park_on._bind(ManualCommandReceiver())
+        servo = ManualCommandReceiver()
+        servo.push(servo_on)
+        self.driver.servo_on._bind(servo)
         self.driver.gripper_force_cap_n._bind(ManualCommandReceiver())
         self.driver.state._bind(self.states, clock=self.clock)
         self.driver.arm_meta._bind(self.arm_metas, clock=self.clock)
@@ -298,6 +361,10 @@ class _Run:
             port._bind(RecordingEmitter(), clock=self.clock)
         self.caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](self.driver)
         wire_call(world, self.caller, self.driver.sync_move)
+        self.bounds_caller: pimm.calls.ControlSystemCaller[sk.Box | None, str | None] = pimm.calls.ControlSystemCaller(
+            self.driver
+        )
+        wire_call(world, self.bounds_caller, self.driver.set_bounds)
         self.stop = StopFlag()
         self.loop = self.driver.run(self.stop, self.clock)
         self.faults = case.faults
@@ -314,8 +381,11 @@ class _Run:
             return 0.0
         if not isinstance(wait, pimm.Sleep):
             return 0.0
-        late = self.rng.random() < self.faults.late_tick_rate
-        return wait.seconds + (self.faults.late_tick_s if late else 0.0)
+        if self.rng.random() >= self.faults.late_tick_rate:
+            return wait.seconds
+        if self.faults.late_tick_max_s is None:
+            return wait.seconds + self.faults.late_tick_s
+        return wait.seconds + float(self.rng.uniform(self.faults.late_tick_s, self.faults.late_tick_max_s))
 
     def tick(self) -> None:
         """Run the driver to its next sleep, and advance the clock past it."""
@@ -338,6 +408,12 @@ class _Run:
     def ready(self) -> None:
         """Tick up to 30 s until the driver ``settled``."""
         self.run_for(30.0, until=self.settled)
+
+    def set_bounds(self, box: 'sk.Box | None') -> pimm.calls.Answer[str | None]:
+        """Send ``box`` through ``set_bounds``, and tick up to 1 s for the answer."""
+        answer = self.bounds_caller(box)
+        self.run_for(1.0, until=answer.done)
+        return answer
 
     def apply(self, step: Step) -> MoveStatus | Exception | None:
         """Send ``step`` to the driver; a blocking step waits up to 10 s and gives the answer."""
@@ -375,12 +451,19 @@ def collect_after(run: Callable[P, T]) -> Callable[P, T]:
 
 
 @collect_after
-def run_case(case: Case, **robot_kwargs: Any) -> Trace:
-    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, then stop the driver, which parks the arm."""
+def run_case(case: Case, servo_on: bool = False, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) -> Trace:
+    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, with its ``servo_on`` input at ``servo_on``,
+    then stop the driver, which parks the arm.
+
+    A ``set_bounds`` call gives the arm ``bounds``, where it is not None, at rest after the start move.
+    """
     answers: list[MoveStatus | Exception] = []
     with pimm.World() as world:
-        run = _Run(case, world, robot_kwargs)
+        run = _Run(case, world, robot_kwargs, servo_on=servo_on)
         run.ready()
+        if bounds is not None:
+            run.run_for(BOUNDS_AT_REST_S)
+            run.set_bounds(bounds).result()
         start = run.clock.now()
         if case.faults.stop_at_s is not None:
             run.chain.stop_at = start + case.faults.stop_at_s

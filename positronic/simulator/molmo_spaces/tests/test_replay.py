@@ -27,8 +27,10 @@ from positronic.drivers.roboarm.ik import _prepare_spec
 from positronic.drivers.roboarm.models import GRIPPER_SITE
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
+from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import launcher, mapping
-from positronic.simulator.molmo_spaces.adapter import WRIST_CAMERAS, MolmoAdapter, ShoulderSide, camera_dict
+from positronic.simulator.molmo_spaces.adapter import WRIST_CAMERAS, MolmoAdapter
+from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 from positronic.simulator.molmo_spaces.tests import make_replay_fixture as fixture_fields
 from positronic.simulator.molmo_spaces.tests.make_replay_fixture import replay_commands
 
@@ -257,7 +259,7 @@ def test_a_selection_without_the_right_shoulder_keeps_the_episodes_it_hides():
 
 
 # The model the MolmoSpaces eval records beside every episode.
-_RECORDED_MODEL = MolmoAdapter(camera_dict([ShoulderSide.LEFT]), with_right_shoulder=False).robot_model
+_RECORDED_MODEL = MolmoAdapter().robot_model
 # The MolmoSpaces FR3 and the recorded FR3 differ slightly: their grasp sites are less than 1 mm and 0.1 degrees apart.
 _FK_POS_ATOL = 1e-3  # metres
 _FK_ROT_ATOL = 5e-3  # radians
@@ -279,7 +281,18 @@ def _recorded_model_fk(q: np.ndarray) -> geom.Transform3D:
 
 
 def _adapter() -> MolmoAdapter:
-    return MolmoAdapter(camera_dict([ShoulderSide.LEFT]), with_right_shoulder=False)
+    """An adapter after the reset token of a trial of ``_episode_token``, with the left shoulder camera alone."""
+    adapter = MolmoAdapter()
+    adapter.reset_token({
+        **dict(zip(molmo_keys.BENCHMARK_DIMENSIONS, _OPEN_BENCHMARK, strict=True)),
+        molmo_keys.EPISODE_INDEX: 1,
+        molmo_keys.EPISODE_CAMERAS: {},
+        molmo_keys.WITH_RIGHT_SHOULDER: False,
+        molmo_keys.WITH_OBJECT_IMAGE_POINTS: True,
+        molmo_keys.SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
+        molmo_keys.ENV_HOOK: None,
+    })
+    return adapter
 
 
 def _reported_ee_pose(obs: dict) -> geom.Transform3D:

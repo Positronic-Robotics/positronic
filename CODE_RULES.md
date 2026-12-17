@@ -509,3 +509,18 @@ class BimanualCartesianAction(CommandsPathCodec): ...
 # Good: the one-arm codec takes the arm as a parameter, and two of them compose
 AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_suffix='right')
 ```
+
+### embodiment-bound-logic
+
+Don't put a behaviour in the code of one embodiment — an arm, a gripper, a rig or a simulator — when more
+than one embodiment needs it. Put it in shared code, with the part that differs as a small adapter or a
+parameter. A jog that stops when the arm cannot follow its line goes in shared code: every arm whose IK
+returns the closest reachable pose needs it.
+
+The code of one embodiment holds only its hardware interface, kinematic tables, real limits and the
+constants calibrated on that hardware. A threshold or a constant in that code says why it is specific to
+that embodiment. If it cannot, it belongs in shared code. `installation-constant` decides whether the
+value is a constant at all.
+
+When a change or a review finds logic that two embodiments could share, propose to move it into shared
+code. Move it in the change when the move is small, else open a ticket.

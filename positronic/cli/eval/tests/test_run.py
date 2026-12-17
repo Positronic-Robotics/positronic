@@ -57,7 +57,7 @@ from positronic.dataset.episode import META_UID, META_WRITER_VIDEO_ENCODER
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.vector import SimpleSignalWriter
 from positronic.dataset.video import LibavEncoder
-from positronic.eval import Embodiment, Eval, InferenceCharge, Task
+from positronic.eval import Embodiment, Eval, InferenceCharge, Task, rig_config_meta
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, PolicyRun, Runtime, Step
 from positronic.policy.harness import Rollout
@@ -294,7 +294,7 @@ def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, s
     made = [Task(instruction='t', timeout_sec=1.0) for _ in range(2)]
     seen: list[Task] = []
 
-    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor):
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor, static_meta):
         seen.extend(evals[0].tasks())
 
     monkeypatch.setattr(run_module, 'main', capture)
@@ -309,7 +309,7 @@ def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, s
 def test_a_local_run_passes_its_cap_on_the_clock_rate_to_the_sweep(run_command, monkeypatch, states, factor):
     seen: list[float | None] = []
 
-    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor):
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor, static_meta):
         seen.append(max_real_time_factor)
 
     monkeypatch.setattr(run_module, 'main', capture)
@@ -383,6 +383,26 @@ def test_a_run_of_an_eval_from_another_package_records_that_packages_revision(ru
     assert metadata['positronic_version'] == importlib.metadata.version('positronic')
 
 
+@pytest.mark.timeout(60.0)
+def test_a_local_run_records_the_eval_config_in_each_episode(run_command, tmp_path):
+    output = tmp_path / 'recording'
+    embodiment = cfn.Config(make_embodiment, simulated=True)
+    eval_cfg = cfn.Config(Eval, embodiment=embodiment, tasks=partial(iter, [Task(instruction='t', timeout_sec=0.2)]))
+
+    with pos3.mirror(cache_root=str(tmp_path / 'mirror'), show_progress=False):
+        run_command(run_module.run, eval=eval_cfg, policy=_IdlePolicy(), output_dir=output)
+
+    (episode,) = LocalDataset(output)
+    recorded = episode.static[eval_keys.RIG_CONFIG]
+    assert recorded == rig_config_meta(eval_cfg)[eval_keys.RIG_CONFIG]
+    assert recorded['embodiment'] == {
+        '@target': f'@{make_embodiment.__module__}.make_embodiment',
+        'simulated': True,
+        'move_s': 0.0,
+        'arm_failures': 0,
+    }
+
+
 SMOKE = 'molmo.franka_pick_mini_smoke'
 
 
@@ -397,15 +417,20 @@ def test_local_eval_accepts_a_writer_preset_from_the_cli(run_command, monkeypatc
 
 def test_a_local_run_of_a_public_eval_runs_the_config_its_definition_names(run_command, monkeypatch):
     seen: list[Eval] = []
-    monkeypatch.setattr(
-        run_module,
-        'main',
-        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: seen.extend(evals),
-    )
+    recorded: list[dict] = []
+
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor, static_meta):
+        seen.extend(evals)
+        recorded.append(static_meta)
+
+    monkeypatch.setattr(run_module, 'main', capture)
 
     run_command(run_module.run, eval=SMOKE, policy='a policy')
 
     assert [ev.embodiment.descriptor for ev in seen] == ['remote.molmo_spaces.droid']
+    (meta,) = recorded
+    assert meta.keys() == {eval_keys.RIG_CONFIG}
+    assert meta[eval_keys.RIG_CONFIG]['eval'].items() >= public_eval(EvalRef(SMOKE)).args.items()
 
 
 def test_a_local_run_of_a_public_eval_prints_the_score_of_the_episodes_it_recorded(
@@ -415,7 +440,7 @@ def test_a_local_run_of_a_public_eval_prints_the_score_of_the_episodes_it_record
     monkeypatch.setattr(
         run_module,
         'main',
-        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: _record(
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor, static_meta: _record(
             output_dir, [True, False, True, True]
         ),
     )
@@ -430,7 +455,7 @@ def test_a_local_run_of_a_public_eval_without_an_output_dir_prints_no_score(run_
     monkeypatch.setattr(
         run_module,
         'main',
-        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: [],
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor, static_meta: [],
     )
 
     with caplog.at_level(logging.WARNING, logger=run_module.logger.name):
