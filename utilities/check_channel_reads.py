@@ -37,8 +37,6 @@ TEST_DIRS = frozenset({'tests', 'test'})
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 SCOPES = (*FUNCTIONS, ast.ClassDef, *COMPREHENSIONS)
-# The nodes that bind the name that they hold.
-DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
 Scope = (
     ast.Module
     | ast.FunctionDef
@@ -151,6 +149,10 @@ def outer_parts(node: ast.AST) -> list[ast.AST]:
         decorators = [] if isinstance(node, ast.Lambda) else node.decorator_list
         return [*decorators, *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
     return []
+
+
+# The nodes that bind the name that they hold.
+DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
 
 
 def other_names(scope: Scope) -> frozenset[str]:
