@@ -88,7 +88,7 @@ def _replay_episode(
     stale = _gt_state_events(out[protocol.FRAME_OBS][robolab_keys.GT_STATE])
     assert not stale, f'the reset frame shows {sorted(stale)}, so it holds the prior demo'
     seen: set[str] = set()
-    drift = float(np.abs(out[protocol.FRAME_OBS][protocol.OBS_JOINT_POS] - actions[0][:7]).max())
+    drift = float(np.abs(protocol.ArmObs.decode(out[protocol.FRAME_OBS]).joint_pos - actions[0][:7]).max())
     print(f'  reset joints vs first action: {drift:.4f} rad')
     assert drift < _RESET_DRIFT_TOL, f'exact-state reset missed the demo start: {drift:.4f} rad'
     for action in [*actions, *([actions[-1]] * _HOLD_TAIL_STEPS)]:
