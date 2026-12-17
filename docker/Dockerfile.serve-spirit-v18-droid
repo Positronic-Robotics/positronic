@@ -1,0 +1,88 @@
+# syntax=docker/dockerfile:1.7
+# A policy image the platform can run: Spirit v1.8 Franka with Spirit AI's code and every weight in the image. It
+# serves positronic's session protocol on port 8000 with no arguments and no network.
+# docs/submit-a-policy-image.md § Spirit v1.8 says what it serves.
+#
+# Usage (from the repository root)
+#   make -C docker build-serve-spirit-v18-droid                                   # positro/spirit-v18-droid:local
+#   docker run --rm --network none --gpus all positro/spirit-v18-droid:local      # the offline pre-flight
+#
+# The repository of the checkpoint is not gated, so the build needs no token. The build downloads 10.6 GB of
+# weights, and the image is about 25 GB on disk. The weights are under the Apache License 2.0, and Spirit AI's code
+# is under the MIT License (positronic/vendors/spirit/NOTICE).
+
+ARG SPIRIT_CHECKPOINT_REPO=Spirit-AI-robotics/Spirit-v1.8-Franka
+ARG SPIRIT_CHECKPOINT_REVISION=73b8da7f3606247f6b4b5a3c47e1d7a67a2dec8d
+ARG SPIRIT_CODE_REV=7eeaa12cba5a5c376ddd3fcf52fddec3b88709ce
+ARG SPIRIT_CHECKPOINT_DIR=/opt/spirit/checkpoints/Spirit-v1.8-Franka
+
+# The weight stage does not build on the base, so a new base reuses the downloaded weights.
+FROM python:3.12-slim@sha256:05cda9777409a9c3ffddd94a4c476b79f0769a0b4857f0c7ed9226b6800b0d6f AS weights
+ARG SPIRIT_CHECKPOINT_REPO SPIRIT_CHECKPOINT_REVISION SPIRIT_CHECKPOINT_DIR
+RUN pip install --no-cache-dir huggingface_hub==1.30.0 \
+ && python -c "from huggingface_hub import snapshot_download as d; \
+d('$SPIRIT_CHECKPOINT_REPO', revision='$SPIRIT_CHECKPOINT_REVISION', local_dir='$SPIRIT_CHECKPOINT_DIR')" \
+ && rm -rf "$SPIRIT_CHECKPOINT_DIR/.cache"
+
+FROM python:3.12-slim-bookworm
+ARG SPIRIT_CODE_REV SPIRIT_CHECKPOINT_DIR
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=ghcr.io/astral-sh/uv:0.11.31 /uv /usr/local/bin/uv
+
+# Spirit AI's code, MIT. torch 2.8 is the version its `pyproject.toml` requires. The CUDA 12.8 build has kernels for
+# sm_120, the RTX PRO 6000. The checkpoint runs its VLM with FlashAttention 2, from the upstream wheel of that torch.
+# OpenCV is the headless build of the version range that Spirit's `franka` extra names.
+WORKDIR /opt/spirit
+RUN git clone https://github.com/Spirit-AI-Tech/spirit-v1.8.git code \
+ && git -C code checkout "$SPIRIT_CODE_REV" \
+ && uv venv --python 3.12 .venv \
+ && uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cu128 \
+      torch==2.8.0 torchvision==0.23.0 \
+ && uv pip install --python .venv/bin/python ./code 'scipy>=1.15,<2' 'opencv-python-headless>=4.8,<4.12' \
+      https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/positronic-vendors \
+    UV_LINK_MODE=copy \
+    UV_HTTP_TIMEOUT=600
+
+# Install only the thin server and its dependencies beside the native model.
+COPY pyproject.toml uv.lock /opt/positronic-packages/
+COPY client/pyproject.toml /opt/positronic-packages/client/
+COPY wire/pyproject.toml /opt/positronic-packages/wire/
+COPY model_server/pyproject.toml /opt/positronic-packages/model_server/
+COPY vocabulary/pyproject.toml /opt/positronic-packages/vocabulary/
+COPY evals/pyproject.toml /opt/positronic-packages/evals/
+COPY docker/install-model-server-deps.sh /opt/positronic-packages/install-model-server-deps.sh
+RUN --mount=type=cache,target=/root/.cache/uv \
+    bash /opt/positronic-packages/install-model-server-deps.sh /opt/spirit/.venv/bin/python
+COPY --link wire /opt/positronic-packages/wire
+COPY --link model_server /opt/positronic-packages/model_server
+RUN uv pip install --python /opt/spirit/.venv/bin/python --no-deps \
+      /opt/positronic-packages/wire /opt/positronic-packages/model_server \
+ && uv pip check --python /opt/spirit/.venv/bin/python
+
+WORKDIR /opt/positronic-vendors
+COPY --link positronic/vendors/spirit/serving /opt/positronic-vendors/spirit_serving
+COPY --link --from=weights $SPIRIT_CHECKPOINT_DIR $SPIRIT_CHECKPOINT_DIR
+COPY --link positronic/vendors/spirit/NOTICE /opt/spirit/
+
+# A fetch the build did not make fails at once on the denied network.
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    UV_OFFLINE=1 \
+    UV_NO_SYNC=1
+
+EXPOSE 8000
+
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/opt/spirit/.venv/bin/python", "-m", "spirit_serving.server"]
+CMD ["droid"]
+
+LABEL org.opencontainers.image.title="spirit-v18-droid" \
+    org.opencontainers.image.description="Spirit v1.8 Franka, fine-tuned on DROID, served over positronic's session protocol. Apache-2.0 weights, MIT code: see /opt/spirit/NOTICE." \
+    org.opencontainers.image.licenses="Apache-2.0 AND MIT" \
+    org.opencontainers.image.source="https://github.com/Positronic-Robotics/positronic"

@@ -48,7 +48,8 @@ GT_STATE_PROGRESS = 'progress'
 # two-arm i2rt YAM. A keys module imports nothing, so the names are strings and ``ROBOTS`` lists them.
 DROID = 'droid'
 YAM = 'yam'
-# The two-arm YAM at the station of Amazon ABC's scenes: ABC's mounts, start pose, cameras and control period.
+# The two-arm YAM at the station of the Amazon ABC scenes with the arm bases at z 0.76 (16 of ABC's 22 YAM scenes; six
+# put them at z 0.75): ABC's mounts, start pose, cameras and control period.
 YAM_ABC = 'yam_abc'
 
 # The cameras RoboLab renders, named as the env's ``image_obs`` group names them.

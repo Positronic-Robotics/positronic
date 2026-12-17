@@ -104,7 +104,7 @@ class YamEnv(RobolabEnv):
 
 
 class YamAbcEnv(YamEnv):
-    """The two-arm YAM at the station of Amazon ABC's scenes (``yam_spec.ABC``): ABC's arm mounts, start pose, ZED-X
-    cameras and control period, with every pose in ABC's world frame."""
+    """The two-arm YAM at the station of the ABC scenes with the arm bases at z 0.76 (``yam_spec.ABC``): ABC's arm
+    mounts, start pose, ZED-X cameras and control period, with every pose in ABC's world frame."""
 
     STATION = yam_spec.ABC

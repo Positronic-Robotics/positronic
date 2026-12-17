@@ -1,6 +1,7 @@
 """The log of the CAN chain of a YAM arm: the status of each motor at each open of the chain, a snapshot of the chain at
 its first motor timeout and at its fault, the CAN error frames that it receives, the temperatures of its motors at a
-low rate, and each motor reply with a heat or load fault.
+low rate, and each motor reply with a heat or load fault. It also gives the kind of a stop of the chain, from its CAN
+link after the stop.
 
 HACK: i2rt logs none of these, so the hooks wrap private members of i2rt's CAN chain, ``DMChainCanInterface``, and of
 its CAN interface, ``DMSingleMotorCanInterface``. A hook reads and logs. It sends no frame, changes no command, no reply
@@ -14,7 +15,10 @@ import heapq
 import itertools
 import logging
 import math
+import os
 import queue
+import socket
+import struct
 import threading
 import time
 from collections.abc import Callable
@@ -637,3 +641,197 @@ def record_faults(loop: object) -> None:
         return
     loop._set_commands = snapshots.send
     loop.motor_interface._receive_message = snapshots.receive
+
+
+@enum.unique
+class CanState(enum.IntEnum):
+    """The state of a CAN controller (``linux/can/netlink.h``, ``enum can_state``)."""
+
+    INVALID = 0  # a number that the kernel does not define
+    ERROR_ACTIVE = 1
+    ERROR_WARNING = 2
+    ERROR_PASSIVE = 3
+    BUS_OFF = 4
+    STOPPED = 5
+    SLEEPING = 6
+
+
+@dataclass(frozen=True)
+class LinkReading:
+    """One reading of a CAN link."""
+
+    state: CanState | None  # None for a link that reports no controller state, such as a virtual one
+    tx_packets: int
+    queued: int  # the frames in its root queue
+    has_device: bool  # a device, such as a USB board, backs the link
+
+
+def _attributes(data: bytes) -> dict[int, bytes]:
+    """The netlink attributes in ``data``, by type."""
+    found, offset = {}, 0
+    while offset + 4 <= len(data):
+        length, kind = struct.unpack_from('=HH', data, offset)
+        found[kind & 0x3FFF] = data[offset + 4 : offset + length]
+        offset += max((length + 3) & ~3, 4)
+    return found
+
+
+# The numbers of linux/rtnetlink.h, pkt_sched.h and gen_stats.h for the root queues
+_TCMSG = struct.Struct('=BxxxiIII')
+_TC_H_ROOT, _TCA_STATS2, _TCA_STATS_QUEUE = 0xFFFFFFFF, 7, 3
+
+
+def _queued(queues: list[bytes], ifindex: int) -> int:
+    """The frames in the root queue of link ``ifindex``, from the payloads of an ``RTM_GETQDISC`` dump."""
+    for payload in queues:
+        _, index, _, parent, _ = _TCMSG.unpack_from(payload)
+        stats = _attributes(_attributes(payload[_TCMSG.size :]).get(_TCA_STATS2, b''))
+        if index == ifindex and parent == _TC_H_ROOT and _TCA_STATS_QUEUE in stats:
+            return struct.unpack_from('=I', stats[_TCA_STATS_QUEUE])[0]
+    return 0
+
+
+# The numbers of linux/rtnetlink.h, if_arp.h, if_link.h and can/netlink.h for the links
+_IFINFOMSG = struct.Struct('=BxHiII')
+_ARPHRD_CAN = 280
+_IFLA_IFNAME, _IFLA_LINKINFO, _IFLA_STATS64, _IFLA_INFO_DATA, _IFLA_CAN_STATE = 3, 18, 23, 2, 4
+_CAN_STATE_OF_KERNEL_NUMBER = {
+    0: CanState.ERROR_ACTIVE,
+    1: CanState.ERROR_WARNING,
+    2: CanState.ERROR_PASSIVE,
+    3: CanState.BUS_OFF,
+    4: CanState.STOPPED,
+    5: CanState.SLEEPING,
+}
+
+
+def parse_link(links: list[bytes], queues: list[bytes], channel: str) -> LinkReading | None:
+    """The reading of CAN link ``channel`` from the payloads of an ``RTM_GETLINK`` and an ``RTM_GETQDISC`` dump, or
+    None where no CAN link has that name."""
+    for payload in links:
+        _, link_type, ifindex, _, _ = _IFINFOMSG.unpack_from(payload)
+        attributes = _attributes(payload[_IFINFOMSG.size :])
+        if link_type != _ARPHRD_CAN or attributes[_IFLA_IFNAME].rstrip(b'\0').decode() != channel:
+            continue
+        data = _attributes(_attributes(attributes.get(_IFLA_LINKINFO, b'')).get(_IFLA_INFO_DATA, b''))
+        state = None
+        if _IFLA_CAN_STATE in data:
+            number = struct.unpack_from('=I', data[_IFLA_CAN_STATE])[0]
+            state = _CAN_STATE_OF_KERNEL_NUMBER.get(number, CanState.INVALID)
+        tx_packets = struct.unpack_from('=8Q', attributes[_IFLA_STATS64])[1]
+        return LinkReading(state, tx_packets, _queued(queues, ifindex), (_NET_DEVICES / channel / 'device').exists())
+    return None
+
+
+# The numbers of linux/netlink.h and rtnetlink.h for a dump
+_NLMSG_HEADER = struct.Struct('=IHHII')
+_NLM_F_DUMP_REQUEST, _NLM_F_DUMP_INTR, _NLMSG_ERROR, _NLMSG_DONE = 0x301, 0x10, 2, 3
+_RTM_GETLINK, _RTM_GETQDISC = 18, 38
+
+
+def _dump(route: socket.socket, message_type: int, header: bytes) -> list[bytes]:
+    """The payload of each message of one rtnetlink dump. A dump that a change of the links interrupts runs again."""
+    route.send(_NLMSG_HEADER.pack(_NLMSG_HEADER.size + len(header), message_type, _NLM_F_DUMP_REQUEST, 0, 0) + header)
+    payloads, interrupted = [], False
+    while True:
+        data, offset = route.recv(1 << 16), 0
+        while offset < len(data):
+            length, kind, flags, _, _ = _NLMSG_HEADER.unpack_from(data, offset)
+            interrupted |= bool(flags & _NLM_F_DUMP_INTR)
+            if kind == _NLMSG_DONE:
+                return _dump(route, message_type, header) if interrupted else payloads
+            if kind == _NLMSG_ERROR:
+                error = -struct.unpack_from('=i', data, offset + _NLMSG_HEADER.size)[0]
+                raise OSError(error, os.strerror(error))
+            payloads.append(data[offset + _NLMSG_HEADER.size : offset + length])
+            offset += (length + 3) & ~3
+
+
+def read_link(channel: str) -> LinkReading | None:
+    """Read CAN link ``channel`` over rtnetlink, which needs no privilege; None where no CAN link has that name or the
+    read fails."""
+    # rules-allow: swallowed-error — a link that does not read gives the stop the kind UNEXPLAINED
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, socket.NETLINK_ROUTE) as route:
+            links = _dump(route, _RTM_GETLINK, _IFINFOMSG.pack(0, 0, 0, 0, 0))
+            queues = _dump(route, _RTM_GETQDISC, _TCMSG.pack(0, 0, 0, 0, 0))
+        return parse_link(links, queues, channel)
+    except Exception:
+        logger.exception(f'The CAN link {channel} did not read')
+        return None
+
+
+@enum.unique
+class ChainStopKind(enum.IntEnum):
+    """Why the motors of a chain stopped answering, from its CAN link ``StopDiagnosis.CLASSIFY_S`` after the stop."""
+
+    INVALID = 0  # no classification gives it
+    NO_ACK = 1  # the link is error-active again and sent frames since the stop: the motors answer on the bus again
+    # The link is error-passive, holds frames in its queue and sent none in the last ``StopDiagnosis.STILL_S``: the
+    # board hangs, or the motors have no power. A reset of the board tells the two apart.
+    SILENT_BOARD = 2
+    UNEXPLAINED = 3  # the link reads as neither kind above, or does not read
+
+
+def classify(at_stop: LinkReading | None, before: LinkReading | None, last: LinkReading | None) -> ChainStopKind:
+    """The kind of a stop from its link at the stop, ``StopDiagnosis.STILL_S`` before ``last`` and at ``last``."""
+    if at_stop is None or before is None or last is None:
+        return ChainStopKind.UNEXPLAINED
+    if last.state is CanState.ERROR_ACTIVE and last.tx_packets > at_stop.tx_packets:
+        return ChainStopKind.NO_ACK
+    still = last.tx_packets == before.tx_packets
+    if last.state is CanState.ERROR_PASSIVE and last.queued > 0 and still and last.has_device:
+        return ChainStopKind.SILENT_BOARD
+    return ChainStopKind.UNEXPLAINED
+
+
+class StopDiagnosis:
+    """The kind of a stop of a chain, from its CAN link: read at the stop, and ``STILL_S`` before and at
+    ``CLASSIFY_S`` after it, or later where the first poll comes later. Poll it: it never blocks."""
+
+    CLASSIFY_S = 3.0  # a stop gets its kind this long after it
+    STILL_S = 1.0  # a silent board sent no frame in this time
+
+    def __init__(self, channel: str, stopped_at: float, at_stop: LinkReading | None):
+        self._channel = channel
+        self._stopped_at = stopped_at
+        self._at_stop = at_stop
+        self._before: LinkReading | None = None
+        self._before_at: float | None = None
+        self._kind: ChainStopKind | None = None
+
+    @classmethod
+    def begin(cls, channel: str, stopped_at: float) -> 'StopDiagnosis':
+        """Read the link of ``channel`` at the stop, at ``stopped_at`` on the clock that ``poll`` gets."""
+        return cls(channel, stopped_at, read_link(channel))
+
+    def poll(self, now: float) -> ChainStopKind | None:
+        """None while the diagnosis runs; the kind once the link was read late enough, the same on each later poll.
+        Read the link where a read is due, and log the kind once."""
+        if self._kind is None:
+            self._kind = self._kind_after_due_reads(now)
+        return self._kind
+
+    def _kind_after_due_reads(self, now: float) -> ChainStopKind | None:
+        if self._before_at is None:
+            if now < self._stopped_at + self.CLASSIFY_S - self.STILL_S:
+                return None
+            self._before, self._before_at = read_link(self._channel), now
+        if now < max(self._stopped_at + self.CLASSIFY_S, self._before_at + self.STILL_S):
+            return None
+        last = read_link(self._channel)
+        kind = classify(self._at_stop, self._before, last)
+        logger.warning(
+            f'CAN chain {self._channel} stopped: {kind.name}, {now - self._stopped_at:.1f} s after the stop. The link '
+            f'at the stop: {self._reading_text(self._at_stop)}; {now - self._before_at:.1f} s before: '
+            f'{self._reading_text(self._before)}; now: {self._reading_text(last)}'
+        )
+        return kind
+
+    @staticmethod
+    def _reading_text(reading: LinkReading | None) -> str:
+        if reading is None:
+            return 'no reading'
+        state = 'no state' if reading.state is None else reading.state.name
+        device = '' if reading.has_device else ', no device'
+        return f'{state}, tx_packets {reading.tx_packets}, {reading.queued} queued{device}'

@@ -163,10 +163,12 @@ class State(ABC):
 
 @dataclass(frozen=True)
 class Setpoint:
-    """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed."""
+    """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed.
+    ``from_servo`` says whether the servo of a stream of world poses (``roboarm.servo``) sent them."""
 
     q: np.ndarray
     grip: float
+    from_servo: bool
 
 
 __all__ = [
