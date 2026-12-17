@@ -22,6 +22,8 @@ import ruckig
 
 from positronic import geom
 
+from .motion import Motion
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,15 +35,6 @@ class Reach:
     center: np.ndarray
     radius_m: float
     wrist_offset: np.ndarray
-
-
-@dataclass(frozen=True)
-class Motion:
-    """The speed, acceleration and jerk limit of each joint, in rad/s, rad/s^2 and rad/s^3."""
-
-    speed: np.ndarray
-    accel: np.ndarray
-    jerk: np.ndarray
 
 
 @dataclass(frozen=True)

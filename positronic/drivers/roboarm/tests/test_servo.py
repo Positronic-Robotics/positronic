@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from positronic import geom
-from positronic.drivers.roboarm.servo import Limit, Motion, Reach, Servo, ServoModel, ServoOutput, ServoTuning
+from positronic.drivers.roboarm.motion import Motion
+from positronic.drivers.roboarm.servo import Limit, Reach, Servo, ServoModel, ServoOutput, ServoTuning
 
 # A 6-joint arm: a pan joint, a planar shoulder and elbow, and a spherical wrist of pitch, yaw and roll
 ARM = """
