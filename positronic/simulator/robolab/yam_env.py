@@ -60,12 +60,12 @@ class YamEnv(RobolabEnv):
         self._gripper = yam_spec.CONTACT_GRIPPERS
 
     def _robot_meta(self) -> dict[str, Any]:
-        # The client holds the arm model, so the meta holds only where each arm stands.
+        # The client holds the arm model, so the meta holds only where each arm stands. No station turns an arm base.
         return {
             protocol.MOUNTS: {
-                protocol.arm_channel(protocol.ROBOT_STATE, side) + protocol.JOINTS_SUFFIX: [
-                    float(v) for v in np.add(yam_spec.mount_xyz(side, self.STATION), self._ENV_IN_WORLD)
-                ]
+                protocol.arm_channel(protocol.ROBOT_STATE, side) + protocol.JOINTS_SUFFIX: protocol.mount(
+                    np.add(yam_spec.mount_xyz(side, self.STATION), self._ENV_IN_WORLD), (1.0, 0.0, 0.0, 0.0)
+                )
                 for side in yam_spec.SIDES
             }
         }
