@@ -16,10 +16,10 @@ from pydantic import ValidationError
 from positronic import geom, keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.vendors.optimist import server
+from positronic.vendors.optimist import server, wire
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, frame_offsets_s
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
-from positronic.vendors.optimist.wire import OptimistError, OptimistServer
+from positronic.vendors.optimist.wire import OptimistError, OptimistServer, server_metadata
 
 TASK = 'put the cup on the plate'
 _QUAT = geom.Rotation.Representation.QUAT
@@ -233,17 +233,41 @@ def test_the_load_compiles_optimist_with_one_request_of_the_full_history():
     assert meta[policy_keys.TYPE] == 'optimist'
 
 
-def test_a_server_of_another_prompt_style_fails_the_load():
-    stand_in = OptimistStandIn(metadata={**METADATA, 'prompt_style': {'episode_prompt': 'task'}})
-    with pytest.raises(ValidationError, match='Now/Next'), _model(stand_in):
+@pytest.mark.parametrize(
+    'change, error',
+    [
+        ({'prompt_style': {'episode_prompt': 'task'}}, 'Now/Next'),
+        ({'expert_history_contract': {**METADATA['expert_history_contract'], 'version': 3}}, 'history contract 3'),
+    ],
+    ids=['prompt_style', 'history_contract'],
+)
+def test_a_server_of_another_wire_fails_the_load(change, error):
+    stand_in = OptimistStandIn(metadata={**METADATA, **change})
+    with pytest.raises(ValidationError, match=error), _model(stand_in):
         pass
+
+
+def test_a_text_frame_in_place_of_the_metadata_raises_with_its_text():
+    stand_in = OptimistStandIn(metadata='Server busy: the router has no free server.')
+    with stand_in.serve() as url, pytest.raises(OptimistError, match='no free server'):
+        server_metadata(url, timeout_s=5.0)
+
+
+def _infer_once(stand_in: OptimistStandIn) -> np.ndarray:
+    """Infer the warm-up request once from a new `OptimistServer` on `stand_in`."""
+    with stand_in.serve() as url:
+        optimist = OptimistServer(url)
+        try:
+            return optimist.infer(server.warm_request(optimist.metadata))
+        finally:
+            optimist.close()
 
 
 def test_a_refused_request_fails_and_the_next_one_opens_a_new_connection():
     stand_in = OptimistStandIn()
     with stand_in.serve() as url:
         optimist = OptimistServer(url)
-        request = server._warm_request(optimist.metadata)
+        request = server.warm_request(optimist.metadata)
         stand_in.refusals = 1
         with pytest.raises(OptimistError, match='refused'):
             optimist.infer(request)
@@ -252,6 +276,43 @@ def test_a_refused_request_fails_and_the_next_one_opens_a_new_connection():
 
     assert actions.shape == (90, 20)
     # The metadata probe, the refused connection and the new one.
+    assert stand_in.connections == 3
+
+
+def test_a_busy_server_gets_the_request_again_on_the_same_connection(monkeypatch):
+    monkeypatch.setattr(wire, 'BUSY_WAIT_S', 0.0)
+    stand_in = OptimistStandIn(busy=2)
+
+    actions = _infer_once(stand_in)
+
+    assert actions.shape == (90, 20)
+    assert len(stand_in.requests) == 3
+    # The metadata probe and the one connection of the requests.
+    assert stand_in.connections == 2
+
+
+def test_a_server_that_stays_busy_fails_the_request(monkeypatch):
+    monkeypatch.setattr(wire, 'BUSY_WAIT_S', 0.0)
+    stand_in = OptimistStandIn(busy=wire.BUSY_RETRIES + 1)
+
+    with pytest.raises(OptimistError, match='Server busy'):
+        _infer_once(stand_in)
+    assert len(stand_in.requests) == wire.BUSY_RETRIES + 1
+
+
+def test_a_request_on_a_connection_that_the_server_closed_goes_on_a_new_one():
+    stand_in = OptimistStandIn(hang_ups=1)
+    with stand_in.serve() as url:
+        optimist = OptimistServer(url)
+        request = server.warm_request(optimist.metadata)
+        optimist.infer(request)
+        assert stand_in.hung_up.wait(timeout=10)
+        actions = optimist.infer(request)
+        optimist.close()
+
+    assert actions.shape == (90, 20)
+    assert len(stand_in.requests) == 2
+    # The metadata probe, the closed connection and the new one.
     assert stand_in.connections == 3
 
 

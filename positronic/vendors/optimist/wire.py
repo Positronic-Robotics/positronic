@@ -6,6 +6,8 @@ with a traceback when the server fails. The names are those of Optimist's `yam_i
 `prompt_style.py`.
 """
 
+import logging
+import time
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -14,6 +16,8 @@ from positronic_model_server.serialization import deserialize, serialize
 from pydantic import BaseModel, ConfigDict, field_validator
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
+
+logger = logging.getLogger(__name__)
 
 # The version of the history contract that the requests follow.
 HISTORY_CONTRACT_VERSION = 2
@@ -30,8 +34,16 @@ BIMANUAL_EEF = 'bimanual_eef'
 ACTION_SHAPE = (90, 20)
 FPS = 30.0
 OPEN_TIMEOUT_S = 30.0
-# The first request after a start compiles the model, which takes minutes.
-REPLY_TIMEOUT_S = 1800.0
+# Optimist answers a request in about a second. The first request after a start compiles the model, which takes
+# minutes.
+REPLY_TIMEOUT_S = 60.0
+COMPILE_TIMEOUT_S = 1800.0
+# The start of the text frame of a server that runs a request of another client. The server computed nothing for this
+# request, and the connection stays open (`websocket_client_policy.BUSY_ERROR_PREFIX`).
+BUSY_PREFIX = 'Server busy:'
+# The wait before each new try of a request that a busy server refused, and the most tries after the first.
+BUSY_WAIT_S = 0.5
+BUSY_RETRIES = 20
 
 
 class Field(StrEnum):
@@ -72,8 +84,15 @@ class HistoryContract(BaseModel):
 
     model_config = ConfigDict(extra='ignore', frozen=True)
 
-    version: Literal[2]
+    version: int
     segments: tuple[StateHistory]
+
+    @field_validator('version')
+    @classmethod
+    def _version(cls, version: int) -> int:
+        if version != HISTORY_CONTRACT_VERSION:
+            raise ValueError(f'The server reads the history contract {version}, not {HISTORY_CONTRACT_VERSION}')
+        return version
 
 
 class ServerMetadata(BaseModel):
@@ -113,10 +132,18 @@ class OptimistError(RuntimeError):
     """The Optimist server refused a request or failed."""
 
 
+def _read_metadata(socket: ClientConnection, timeout_s: float) -> ServerMetadata:
+    """The metadata that the server sends first on `socket`, or the text that it sends in its place."""
+    frame = socket.recv(timeout=timeout_s)
+    if isinstance(frame, str):
+        raise OptimistError(frame)
+    return ServerMetadata.model_validate(deserialize(frame))
+
+
 def server_metadata(url: str, timeout_s: float) -> ServerMetadata:
     """The metadata of the Optimist server at `url`."""
     with connect(url, max_size=None, compression=None, open_timeout=timeout_s) as probe:
-        return ServerMetadata.model_validate(deserialize(probe.recv(timeout=timeout_s)))
+        return _read_metadata(probe, timeout_s)
 
 
 class OptimistServer:
@@ -133,7 +160,7 @@ class OptimistServer:
     def _open(self) -> ClientConnection:
         socket = connect(self._url, max_size=None, compression=None, open_timeout=OPEN_TIMEOUT_S)
         try:
-            metadata = ServerMetadata.model_validate(deserialize(socket.recv(timeout=OPEN_TIMEOUT_S)))
+            metadata = _read_metadata(socket, OPEN_TIMEOUT_S)
         except BaseException:
             socket.close()
             raise
@@ -142,18 +169,41 @@ class OptimistServer:
             raise OptimistError(f'The server changed its metadata from {self.metadata} to {metadata}')
         return socket
 
-    def infer(self, request: dict[str, Any]) -> np.ndarray:
-        """The action chunk for `request`, as Optimist's absolute gripper poses."""
-        if self._socket is None:
-            self._socket = self._open()
+    def _send(self, data: bytes) -> ClientConnection:
+        """Send `data`, and give the socket that sent it. The server computed nothing on a socket that it closed since
+        the last request, so a new socket sends `data` again."""
+        if self._socket is not None:
+            try:
+                self._socket.send(data)
+                return self._socket
+            except ConnectionClosed:
+                logger.info('The Optimist server closed the connection since the last request; opening a new one')
+                self.close()
+        self._socket = self._open()
+        self._socket.send(data)
+        return self._socket
+
+    def _round_trip(self, data: bytes, timeout_s: float) -> bytes | str:
         try:
-            self._socket.send(serialize(request))
-            reply = self._socket.recv(timeout=REPLY_TIMEOUT_S)
+            return self._send(data).recv(timeout=timeout_s)
         except (ConnectionClosed, TimeoutError):
             self.close()
             raise
+
+    def infer(self, request: dict[str, Any], timeout_s: float = REPLY_TIMEOUT_S) -> np.ndarray:
+        """The action chunk for `request`, as Optimist's absolute gripper poses. Each try waits `timeout_s` for the
+        reply."""
+        data = serialize(request)
+        reply = self._round_trip(data, timeout_s)
+        for _ in range(BUSY_RETRIES):
+            if not (isinstance(reply, str) and reply.startswith(BUSY_PREFIX)):
+                break
+            logger.info('The Optimist server runs another request; it gets this one again in %.1f s', BUSY_WAIT_S)
+            time.sleep(BUSY_WAIT_S)
+            reply = self._round_trip(data, timeout_s)
         if isinstance(reply, str):
-            self.close()
+            if not reply.startswith(BUSY_PREFIX):
+                self.close()
             raise OptimistError(reply)
         actions = np.asarray(deserialize(reply)[Field.ACTIONS], dtype=np.float64)
         if actions.shape != ACTION_SHAPE or not np.isfinite(actions).all():

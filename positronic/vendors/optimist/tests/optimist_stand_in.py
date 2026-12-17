@@ -17,6 +17,9 @@ import msgpack
 import numpy as np
 from websockets.sync.server import ServerConnection, serve
 
+# The start of the text frame of a busy server, as Optimist's `websocket_client_policy.BUSY_ERROR_PREFIX` spells it.
+BUSY_PREFIX = 'Server busy:'
+
 # The state history lags of Optimist's released model: 15 lags from 1.5 s to 0.1 s, oldest first.
 LAGS = tuple(round(1.5 - 0.1 * index, 10) for index in range(15))
 METADATA = {
@@ -89,20 +92,33 @@ class OptimistStandIn:
     """Optimist's policy server on a free port of loopback. It records each request, and answers `chunk_of` its state.
 
     With `refusals`, the server answers that many requests with a text frame and closes the connection, as Optimist
-    does after a failed request. `metadata` replaces the metadata that the server sends.
+    does after a failed request. With `busy`, it answers that many requests with the text frame of a busy server, and
+    keeps the connection open. With `hang_ups`, it closes that many connections after an answer, and sets `hung_up`
+    when the client has closed its side. `metadata` replaces the metadata that the server sends; a text in its place
+    goes as a text frame, and the server closes the connection.
     """
 
     refusals: int = 0
-    metadata: dict[str, Any] = field(default_factory=lambda: dict(METADATA))
+    busy: int = 0
+    hang_ups: int = 0
+    metadata: dict[str, Any] | str = field(default_factory=lambda: dict(METADATA))
     requests: list[dict[str, Any]] = field(default_factory=list)
     connections: int = 0
+    hung_up: threading.Event = field(default_factory=threading.Event)
 
     def _handle(self, connection: ServerConnection) -> None:
         self.connections += 1
+        if isinstance(self.metadata, str):
+            connection.send(self.metadata)
+            return
         connection.send(msgpack.packb(self.metadata, default=_pack_array))
         for frame in connection:
             request = msgpack.unpackb(frame, object_hook=_unpack_array)
             self.requests.append(request)
+            if self.busy:
+                self.busy -= 1
+                connection.send(f'{BUSY_PREFIX} another request is running on the devices.')
+                continue
             if self.refusals:
                 self.refusals -= 1
                 connection.send('Traceback (most recent call last):\nValueError: refused')
@@ -115,6 +131,11 @@ class OptimistStandIn:
                 'server_timing': {'infer_ms': 1.0},
             }
             connection.send(msgpack.packb(answer, default=_pack_array))
+            if self.hang_ups:
+                self.hang_ups -= 1
+                connection.close()
+                self.hung_up.set()
+                return
 
     @contextmanager
     def serve(self) -> Iterator[str]:

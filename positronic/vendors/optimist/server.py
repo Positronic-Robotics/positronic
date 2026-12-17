@@ -59,7 +59,14 @@ from positronic.vendors.optimist.task_graph import (
     load_task_graphs,
     task_key,
 )
-from positronic.vendors.optimist.wire import ACTION_SHAPE, FPS, OptimistServer, ServerMetadata, server_metadata
+from positronic.vendors.optimist.wire import (
+    ACTION_SHAPE,
+    COMPILE_TIMEOUT_S,
+    FPS,
+    OptimistServer,
+    ServerMetadata,
+    server_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -192,7 +199,7 @@ WARM_PROMPT = 'Now: pick up the cup.'
 PLACEHOLDER_POSES = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] * 2, dtype=np.float32)
 
 
-def _warm_request(metadata: ServerMetadata) -> dict[str, Any]:
+def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
     """A request of black frames and placeholder poses, with the full history that `metadata` asks for."""
     history = History()
     composite = np.zeros((codecs.TILE_SHAPE[0], len(codecs.Camera) * codecs.TILE_SHAPE[1], 3), dtype=np.uint8)
@@ -233,7 +240,8 @@ def optimist_model(
             graphs = load_task_graphs(Path(graphs_dir))
             checker = Checker(checker_url, checker_model)
             _wait_until(checker.ready, f'The checker at {checker_url}')
-        run_with_progress(lambda: server.infer(_warm_request(server.metadata)), 'Warming up Optimist')
+        warm = warm_request(server.metadata)
+        run_with_progress(lambda: server.infer(warm, COMPILE_TIMEOUT_S), 'Warming up Optimist')
     except BaseException:
         server.close()
         if checker is not None:
