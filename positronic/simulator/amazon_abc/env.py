@@ -182,14 +182,14 @@ class AbcEnv(EnvProtocol):
         obs, reward, terminated, truncated, info = self._env.step(self._joint_action(action))
         task_eval = self._step_task_eval(info)
         step_reward, step_terminated, step_truncated = float(reward), bool(terminated), bool(truncated)
-        # Keep the task evaluator's own ``reward`` when it supplies one (ABC's labeler reads it), and always
-        # record the native termination and truncation flags beside it so training can tell a terminal state
-        # from a time-limit cutoff.
+        # Keep ``task_eval.reward`` owned solely by ABC's task evaluator (unscored tasks omit it, and ABC's
+        # labeler reads it). Record the native step reward, termination, and truncation under separate keys
+        # without overwriting evaluator metrics.
         recorded_eval = {
-            mapping.TASK_EVAL_REWARD: step_reward,
+            mapping.TASK_EVAL_NATIVE_REWARD: step_reward,
+            mapping.TASK_EVAL_NATIVE_TERMINATED: step_terminated,
+            mapping.TASK_EVAL_NATIVE_TRUNCATED: step_truncated,
             **task_eval,
-            mapping.TASK_EVAL_TERMINATED: step_terminated,
-            mapping.TASK_EVAL_TRUNCATED: step_truncated,
         }
         return {
             protocol.SLOTS: [

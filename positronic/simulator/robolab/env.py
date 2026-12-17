@@ -158,6 +158,7 @@ class RobolabEnv(EnvProtocol):
         self._subtask_recorder: Any = None
         self._success_tail: success_tail.SuccessTail | None = None
         self._success_credit: reset_credit.SuccessCredit | None = None
+        self._native_terminated: np.ndarray | None = None
         self._shown_chains: list[Any] = []  # each slot's chain machine at the last frame
         self._episode = 0  # the number of the current episode, counted by resets
         self._episode_task = ''  # the task of the current episode
@@ -333,15 +334,17 @@ class RobolabEnv(EnvProtocol):
             compute()
             assert self._success_tail is not None
             assert self._success_credit is not None
-            fired = terminations.terminated.cpu().numpy()
-            episode_steps = self._env.episode_length_buf.cpu().numpy()
-            in_place = fired & (episode_steps <= success_tail.RESET_IN_PLACE_STEPS)
-            gated = in_place | self._success_credit.apply(fired, reset_in_place=in_place)
-            ended = self._success_tail.step(
-                gated,
+            fired = terminations.terminated.cpu().numpy().astype(bool, copy=True)
+            # Capture RoboLab's pre-tail native termination before overwriting the buffer for the replay tail.
+            self._native_terminated = fired
+            ended = reset_credit.step_success_gate(
+                self._success_credit,
+                self._success_tail,
+                fired,
                 terminations.time_outs.cpu().numpy(),
                 np.array([fault is not None for fault in self._arm_faults()]),
-                episode_steps,
+                self._env.episode_length_buf.cpu().numpy(),
+                reset_in_place_steps=success_tail.RESET_IN_PLACE_STEPS,
             )
             terminations.terminated[:] = torch.as_tensor(ended, device=terminations.terminated.device)
             return terminations.dones
@@ -368,6 +371,7 @@ class RobolabEnv(EnvProtocol):
         assert self._success_credit is not None
         self._success_tail.reset()
         self._success_credit.reset()
+        self._native_terminated = None
         self._grip.zero_()
         self._shown_chains = [None] * self._num_envs
         # RoboLab's own episode runner resets twice — the first randomizes, the second settles the freshly
@@ -461,10 +465,15 @@ class RobolabEnv(EnvProtocol):
         while not self._timeline.is_playing():
             self._kit_app.update()
         succeeded_earlier = self._success_tail.succeeded()
+        self._native_terminated = None
         obs, reward, term, trunc, _info = self._env.step(self._action(actions))
-        rewards = np.asarray(reward.detach().cpu() if hasattr(reward, 'detach') else reward, dtype=np.float64).ravel()
-        terms = np.asarray(term.detach().cpu() if hasattr(term, 'detach') else term, dtype=bool).ravel()
-        truncs = np.asarray(trunc.detach().cpu() if hasattr(trunc, 'detach') else trunc, dtype=bool).ravel()
+        rewards = self._slot_vector(reward, np.float64)
+        terms = (
+            self._slot_vector(self._native_terminated, bool)
+            if self._native_terminated is not None
+            else self._slot_vector(term, bool)
+        )
+        truncs = self._slot_vector(trunc, bool)
         now = success_tail.verdict_faults(self._arm_faults(), succeeded_earlier)
         self._faults = [first or fault for first, fault in zip(self._faults, now, strict=True)]
         # ``done``/``success`` key off RoboLab's frozen-env accounting, not the raw term/trunc flags: a
@@ -490,6 +499,16 @@ class RobolabEnv(EnvProtocol):
             ],
             protocol.FRAME_CONTROL_DT: self._control_dt,
         }
+
+    def _slot_vector(self, value: Any, dtype: Any) -> np.ndarray:
+        """Convert a per-clone tensor or array to a 1-D numpy vector of length ``_num_envs``."""
+        if value is None:
+            raise RuntimeError('expected a per-clone step signal, got None')
+        raw = value.detach().cpu() if hasattr(value, 'detach') else value
+        vec = np.asarray(raw, dtype=dtype).ravel()
+        if vec.size != self._num_envs:
+            raise RuntimeError(f'expected {self._num_envs} slot values, got {vec.size}')
+        return vec
 
     def _measured_q(self) -> torch.Tensor:
         """Every slot's measured arm joints, ``(num_envs, len(_joint_ids))``."""

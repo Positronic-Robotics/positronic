@@ -87,11 +87,10 @@ class ResetCredit:
 
 
 class SuccessCredit:
-    """Per scene clone, whether the task's final success condition held at its first surviving step.
+    """Per scene clone, whether the task's final success condition held at the first step of its episode.
 
-    A clone whose first non-artifact step already satisfies the goal stays blocked from final success until the
-    condition fails once in that episode. Clones that RoboLab resets in place (within ``RESET_IN_PLACE_STEPS``)
-    clear their state instead of starting a surviving episode.
+    A clone whose first step already satisfies the goal stays blocked from final success until the condition fails
+    once in that episode.
     """
 
     def __init__(self, num_envs: int):
@@ -109,18 +108,36 @@ class SuccessCredit:
             self._started[index] = False
             self._blocked[index] = False
 
-    def apply(self, fired: np.ndarray, *, reset_in_place: np.ndarray | None = None) -> np.ndarray:
+    def apply(self, fired: np.ndarray) -> np.ndarray:
         """Filter per-clone final success flags ``fired`` through the reset-credit guard."""
         fired_bool = np.asarray(fired, dtype=bool)
-        in_place = (
-            np.asarray(reset_in_place, dtype=bool)
-            if reset_in_place is not None
-            else np.zeros_like(fired_bool, dtype=bool)
-        )
-        self._started[in_place] = False
-        self._blocked[in_place] = False
-        first = ~self._started & ~in_place
+        first = ~self._started
         self._blocked[first] = fired_bool[first]
         self._started[first] = True
         self._blocked &= fired_bool
-        return fired_bool & ~self._blocked & ~in_place
+        return fired_bool & ~self._blocked
+
+
+def step_success_gate(
+    credit: SuccessCredit,
+    tail: Any,
+    fired: np.ndarray,
+    timed_out: np.ndarray,
+    faulted: np.ndarray,
+    episode_steps: np.ndarray,
+    *,
+    reset_in_place_steps: int,
+) -> np.ndarray:
+    """Compose ``SuccessCredit`` and ``SuccessTail`` for one RoboLab termination step.
+
+    ``SuccessCredit`` runs first so a pre-satisfied step-1 scene is blocked immediately instead of looping
+    in-place resets. If a clone that started non-satisfied fires a physics-artifact termination within
+    ``reset_in_place_steps``, ``SuccessTail`` lets RoboLab reset it in place and this helper clears its credit
+    so the fresh attempt is guarded from its own first step.
+    """
+    gated = credit.apply(fired)
+    ended = tail.step(gated, timed_out, faulted, episode_steps)
+    in_place = gated & (np.asarray(episode_steps) <= reset_in_place_steps)
+    if in_place.any():
+        credit.reset(np.flatnonzero(in_place).tolist())
+    return ended

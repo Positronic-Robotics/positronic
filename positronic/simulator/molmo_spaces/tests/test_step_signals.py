@@ -17,11 +17,17 @@ _MOLMO_DIR = Path(__file__).parents[1]
 _SERVER_DIR = _MOLMO_DIR.parent / 'env_server'
 
 
-def _load_molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Import ``molmo_spaces/env.py`` with lightweight module stubs for the optional ``molmo_spaces`` package."""
-    for path in (str(_MOLMO_DIR), str(_SERVER_DIR)):
-        if path not in sys.path:
-            monkeypatch.syspath_prepend(path)
+def _load(name: str, path: Path) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Load ``molmo_spaces/env.py`` with isolated helper modules registered via ``monkeypatch``."""
 
     def _stub(name: str, **attrs: Any) -> types.ModuleType:
         mod = types.ModuleType(name)
@@ -29,6 +35,16 @@ def _load_molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
             setattr(mod, key, value)
         monkeypatch.setitem(sys.modules, name, mod)
         return mod
+
+    # Pre-register mujoco.cgl stub via monkeypatch so _install_cgl_noop_stub() does not leak into sys.modules.
+    cgl = _stub('mujoco.cgl.cgl', CGLLockContext=lambda *a, **k: None, CGLUnlockContext=lambda *a, **k: None)
+    _stub('mujoco.cgl', cgl=cgl)
+
+    # Register every isolated helper module via monkeypatch so none leak across tests.
+    for name in ('protocol', 'arm_action', 'mujoco_state', 'server'):
+        monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
+    for name in ('mapping', 'env_hook', 'success_profile'):
+        monkeypatch.setitem(sys.modules, name, _load(name, _MOLMO_DIR / f'{name}.py'))
 
     _stub('molmo_spaces')
     _stub('molmo_spaces.configs')
@@ -54,21 +70,16 @@ def _load_molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     _stub('molmo_spaces.tasks.json_eval_task_sampler', JsonEvalTaskSampler=object)
     _stub('molmo_spaces.tasks.opening_tasks', OpeningTask=object)
     _stub('molmo_spaces.tasks.pick_and_place_next_to_task', PickAndPlaceNextToTask=object)
-    _stub('molmo_spaces.tasks.pick_and_place_task', PickAndPlaceTask=object)
     _stub('molmo_spaces.tasks.pick_task', PickTask=object)
+    _stub('molmo_spaces.tasks.pick_and_place_task', PickAndPlaceTask=object)
     _stub('molmo_spaces.utils', mujoco_scene_utils=types.SimpleNamespace())
 
-    spec = importlib.util.spec_from_file_location('_molmo_env_under_test', _MOLMO_DIR / 'env.py')
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _load('_molmo_env_under_test', _MOLMO_DIR / 'env.py')
+    monkeypatch.setitem(sys.modules, '_molmo_env_under_test', module)
     return module
 
 
-def test_molmo_step_preserves_native_reward_terminated_and_truncated_alongside_judge_verdict(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    molmo_env = _load_molmo_env_module(monkeypatch)
+def _make_step_env(molmo_env_module: Any, *, rewards: Any, term: Any, trunc: Any) -> Any:
     model = mujoco.MjModel.from_xml_string('<mujoco><worldbody/></mujoco>')
     data = mujoco.MjData(model)
 
@@ -86,11 +97,7 @@ def test_molmo_step_preserves_native_reward_terminated_and_truncated_alongside_j
     class _Task:
         def step(self, action: dict[str, Any]) -> tuple[Any, Any, Any, Any, Any]:
             obs = [{mapping.MOLMO_OBS_QPOS: {mapping.MOLMO_GRIPPER_GROUP: np.array([0.0], dtype=np.float32)}}]
-            rewards = np.array([0.42], dtype=np.float32)
-            term = np.array([True])
-            trunc = np.array([False])
-            infos = [{'distance': 0.05}]
-            return obs, rewards, term, trunc, infos
+            return obs, rewards, term, trunc, [{'distance': 0.05}]
 
     class _Judge:
         def step(self, info: dict[str, Any]) -> Any:
@@ -103,23 +110,52 @@ def test_molmo_step_preserves_native_reward_terminated_and_truncated_alongside_j
         def grip(self, qpos: np.ndarray) -> float:
             return 0.0
 
-    env = object.__new__(molmo_env.MolmoSpacesEnv)
+    env = object.__new__(molmo_env_module.MolmoSpacesEnv)
     env._task = _Task()
     env._robot_view = _RobotView()
     env._judge = _Judge()
     env._hook = _Hook()
     env._camera_names = []
     env._control_dt = 0.05
+    return env
+
+
+@pytest.mark.parametrize(
+    ('rewards', 'term', 'trunc', 'expected_reward', 'expected_term', 'expected_trunc'),
+    [
+        (np.array([0.42], dtype=np.float32), np.array([True]), np.array([False]), 0.42, True, False),
+        (0.15, False, True, 0.15, False, True),
+    ],
+    ids=['array_terminal', 'scalar_cutoff'],
+)
+def test_molmo_step_preserves_native_reward_terminated_and_truncated_alongside_judge_verdict(
+    molmo_env_module: Any,
+    rewards: Any,
+    term: Any,
+    trunc: Any,
+    expected_reward: float,
+    expected_term: bool,
+    expected_trunc: bool,
+) -> None:
+    env = _make_step_env(molmo_env_module, rewards=rewards, term=term, trunc=trunc)
 
     frame = env.step({0: protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.0)})
     (slot,) = frame[protocol.SLOTS]
 
     assert slot[protocol.FRAME_DONE] is False
     assert slot[protocol.FRAME_SUCCESS] is False
-    assert slot[protocol.FRAME_REWARD] == pytest.approx(0.42)
-    assert slot[protocol.FRAME_TERMINATED] is True
-    assert slot[protocol.FRAME_TRUNCATED] is False
+    assert slot[protocol.FRAME_REWARD] == pytest.approx(expected_reward)
+    assert slot[protocol.FRAME_TERMINATED] is expected_term
+    assert slot[protocol.FRAME_TRUNCATED] is expected_trunc
     metrics = slot[protocol.FRAME_OBS][mapping.OBS_TASK_METRICS]
-    assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(0.42)
-    assert bool(metrics[f'.{mapping.TASK_METRIC_TERMINATED}']) is True
-    assert bool(metrics[f'.{mapping.TASK_METRIC_TRUNCATED}']) is False
+    assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(expected_reward)
+    assert bool(metrics[f'.{mapping.TASK_METRIC_TERMINATED}']) is expected_term
+    assert bool(metrics[f'.{mapping.TASK_METRIC_TRUNCATED}']) is expected_trunc
+
+
+def test_molmo_reset_task_metrics_omits_step_end_flags_and_handles_scalar_reward(molmo_env_module: Any) -> None:
+    metrics = molmo_env_module.MolmoSpacesEnv._task_metrics(0.0, [{'distance': 0.2}], {'profile_hit': 0.0})
+
+    assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(0.0)
+    assert f'.{mapping.TASK_METRIC_TERMINATED}' not in metrics
+    assert f'.{mapping.TASK_METRIC_TRUNCATED}' not in metrics

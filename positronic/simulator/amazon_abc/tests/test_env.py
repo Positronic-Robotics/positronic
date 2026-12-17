@@ -626,17 +626,20 @@ def test_a_step_preserves_native_reward_terminated_and_truncated_separately_from
     assert slot[protocol.FRAME_TERMINATED] is True
     assert slot[protocol.FRAME_TRUNCATED] is False
     recorded = slot[protocol.FRAME_OBS][mapping.OBS_TASK_EVAL]
-    assert recorded[f'.{mapping.TASK_EVAL_REWARD}'] == pytest.approx(0.75)
-    assert bool(recorded[f'.{mapping.TASK_EVAL_TERMINATED}']) is True
-    assert bool(recorded[f'.{mapping.TASK_EVAL_TRUNCATED}']) is False
+    assert '.reward' not in recorded
+    assert recorded[f'.{mapping.TASK_EVAL_NATIVE_REWARD}'] == pytest.approx(0.75)
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TERMINATED}']) is True
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TRUNCATED}']) is False
 
 
-def test_a_step_keeps_the_task_evaluators_own_reward_when_present(env: Any, scene: _FakeScene) -> None:
+def test_a_step_keeps_the_task_evaluators_own_reward_separate_from_native_step_reward(
+    env: Any, scene: _FakeScene
+) -> None:
     env.reset(_TOKEN)
     scene.reward = 0.25
     scene.terminated = False
     scene.truncated = True
-    scene.task_eval = {_EVER_SUCCESS: False, mapping.TASK_EVAL_REWARD: 1.5}
+    scene.task_eval = {_EVER_SUCCESS: False, 'reward': 1.5}
 
     (slot,) = env.step({0: _hold_both()})[protocol.SLOTS]
 
@@ -644,5 +647,27 @@ def test_a_step_keeps_the_task_evaluators_own_reward_when_present(env: Any, scen
     assert slot[protocol.FRAME_TERMINATED] is False
     assert slot[protocol.FRAME_TRUNCATED] is True
     recorded = slot[protocol.FRAME_OBS][mapping.OBS_TASK_EVAL]
-    assert recorded[f'.{mapping.TASK_EVAL_REWARD}'] == pytest.approx(1.5)
-    assert bool(recorded[f'.{mapping.TASK_EVAL_TRUNCATED}']) is True
+    assert recorded['.reward'] == pytest.approx(1.5)
+    assert recorded[f'.{mapping.TASK_EVAL_NATIVE_REWARD}'] == pytest.approx(0.25)
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TERMINATED}']) is False
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TRUNCATED}']) is True
+
+
+def test_an_unscored_task_records_native_step_signals_without_synthesizing_task_eval_reward(
+    env: Any, scene: _FakeScene
+) -> None:
+    scene.task_eval = None
+    env.reset(_TOKEN)
+    scene.reward = -0.1
+    scene.terminated = False
+    scene.truncated = True
+
+    (slot,) = env.step({0: _hold_both()})[protocol.SLOTS]
+
+    assert slot[protocol.FRAME_REWARD] == pytest.approx(-0.1)
+    assert slot[protocol.FRAME_TERMINATED] is False
+    assert slot[protocol.FRAME_TRUNCATED] is True
+    recorded = slot[protocol.FRAME_OBS][mapping.OBS_TASK_EVAL]
+    assert '.reward' not in recorded
+    assert recorded[f'.{mapping.TASK_EVAL_NATIVE_REWARD}'] == pytest.approx(-0.1)
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TRUNCATED}']) is True

@@ -476,7 +476,8 @@ class MolmoSpacesEnv(EnvProtocol):
             flags[mapping.TASK_METRIC_TERMINATED] = terminated
         if truncated is not None:
             flags[mapping.TASK_METRIC_TRUNCATED] = truncated
-        return protocol.numeric_signals({**infos[0], mapping.TASK_METRIC_REWARD: rewards[0], **flags, **judged})
+        reward_value = np.asarray(rewards).ravel()[0]
+        return protocol.numeric_signals({**infos[0], mapping.TASK_METRIC_REWARD: reward_value, **flags, **judged})
 
     def _observe(self, env_obs: dict[str, Any], metrics: dict[str, Any], *, arm_error: bool) -> dict[str, Any]:
         """Raw observations, including the grasp-site pose in the arm base frame."""
