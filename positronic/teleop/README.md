@@ -126,8 +126,11 @@ A real rig uses wall time.
 The headset shows the selected source. The rig can hold a command at a switch.
 The headset sends a missing pose when WebXR marks a grip position as emulated.
 If the service sees a required pose or its buttons missing, it fails the trial even while the model drives.
-A brief loss can go unseen if a later sample replaces it. WebXR can also leave an estimate unmarked.
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
+The headset counts each loss of a controller, and sends the count in each later sample.
+So a loss fails the trial also when its sample does not reach the service.
+A Ready press in the sample that shows a new loss does nothing. Press B again.
+A gap with no samples is not a counted loss. WebXR can also leave an estimate unmarked.
 Each new takeover session waits for Ready, including a reconnect.
 
 ### Record operator terms

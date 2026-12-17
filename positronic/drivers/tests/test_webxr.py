@@ -257,7 +257,7 @@ def test_the_page_input_emits_each_object_that_a_paired_page_posts_and_refuses_a
 
 def test_a_controller_message_parses_back_to_its_poses_and_buttons():
     pose = Transform3D(np.array([0.1, 1.0, -0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
-    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1))
+    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2)
     message = webxr.controller_message({webxr.RIGHT: pose}, {webxr.RIGHT: sent})
     positions, buttons = webxr.parse_controller_message(json.loads(json.dumps(message)))
     assert positions[webxr.LEFT] is None and buttons[webxr.LEFT] is None
@@ -965,6 +965,46 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
+
+
+def _losses_emitted(world: pimm.World, connections: list[list[tuple[int | None, bool, float]]]) -> list[int | None]:
+    """The losses of tracking of the right controller that the controller stream emits for ``connections``, one after
+    the other, or ``None`` for a sample that does not track it. Each message of a connection gives the count of losses
+    of the right controller that the page sends, or ``None`` for a page that sends no count; whether the page tracks
+    the controller; and how many milliseconds before it reaches the stream the page sent it."""
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    buttons = RecordingEmitter()
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    for messages in connections:
+        stream = webxr._ControllerStream(served)
+        for losses, tracked, delay_ms in messages:
+            sent_ms = time.monotonic() * 1000 - delay_ms
+            pose = {webxr.RIGHT: Transform3D()} if tracked else {}
+            message = webxr.controller_message(pose, {webxr.RIGHT: RELEASED} if tracked else {}, sent_ms)
+            if losses is None:
+                message.pop('losses', None)
+            else:
+                message['losses'] = {webxr.LEFT: 0, webxr.RIGHT: losses}
+            stream.take_from_socket(message)
+    return [None if sample[webxr.RIGHT] is None else sample[webxr.RIGHT].losses for _, sample in buttons.emitted]
+
+
+def test_the_controller_stream_emits_the_losses_that_each_connection_counted_and_none_from_before_it(world: pimm.World):
+    connections = [
+        # A sample that does not track the controller does not show its count, and the next one that tracks it does
+        [(0, True, 0), (1, True, 0), (2, False, 0), (3, True, 0)],
+        # The page connects again: it counts on from 3
+        [(3, True, 0), (4, True, 0)],
+        # A new page counts from 0, and a page that counted losses before it connected
+        [(0, True, 0), (1, True, 0)],
+        [(7, True, 0), (7, True, 0)],
+        # A page that sends no count
+        [(None, True, 0), (None, True, 0)],
+        # A backlog after a stall of the network keeps its losses, as a backlog that a channel loses does
+        [(0, True, 0), (1, True, 3000), (1, True, 0)],
+    ]
+    assert _losses_emitted(world, connections) == [0, 1, None, 3, 3, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6]
 
 
 @pytest.mark.parametrize('limit', [0.0, -0.5, float('inf'), float('nan')])
