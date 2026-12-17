@@ -637,7 +637,8 @@ your submissions:
 | `policy_oom` | `diagnostics.container_oom_killed`, and the size of the model against the memory limits |
 | `latency_budget_exceeded` | the inference time for each step |
 | `wall_clock_exceeded` | the run went past its time limit |
+| `not_runnable` | `reason`: what in the submission no machine runs, and what to change |
 
-The reasons `provision_wedged`, `runner_unresponsive`, `internal_error` and `quota_exceeded` are faults of
-the platform. As a `reason_code`, `quota_exceeded` means that the platform had no capacity for the run.
+The reasons `provision_wedged`, `runner_unresponsive`, `internal_error`, `quota_exceeded` and `not_served` are
+faults of the platform. As a `reason_code`, `quota_exceeded` means that the platform had no capacity for the run.
 Tell the organizers about a fault of the platform on the [Positronic Discord](https://discord.gg/PXvBy4NBgv).

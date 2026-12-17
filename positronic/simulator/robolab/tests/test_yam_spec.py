@@ -10,6 +10,7 @@ import mujoco
 import numpy as np
 import pytest
 
+import positronic.cfg.hardware.roboarm as roboarm_cfg
 from positronic import keys
 from positronic.cfg import embodiment
 from positronic.simulator.amazon_abc import mapping as abc_mapping
@@ -20,13 +21,15 @@ from positronic.simulator.robolab import yam_spec as spec
 
 @pytest.fixture(scope='module')
 def urdf() -> ET.Element:
-    return ET.fromstring(spec.bimanual_urdf())
+    return ET.fromstring(spec.bimanual_urdf(spec.YAMBOX))
 
 
 @pytest.fixture(scope='module')
 def model() -> mujoco.MjModel:
     compiler = '<mujoco><compiler discardvisual="false" fusestatic="false" strippath="false"/></mujoco>'
-    text = spec.bimanual_urdf().replace('<robot name="yam_bimanual">', '<robot name="yam_bimanual">' + compiler, 1)
+    text = spec.bimanual_urdf(spec.YAMBOX).replace(
+        '<robot name="yam_bimanual">', '<robot name="yam_bimanual">' + compiler, 1
+    )
     return mujoco.MjModel.from_xml_string(text)
 
 
@@ -49,7 +52,9 @@ def test_the_urdf_is_one_tree_on_the_base_plate(urdf):
     for side in spec.SIDES:
         mount = urdf.find(f"joint[@name='{side}_mount']")
         assert mount.attrib['type'] == 'fixed'
-        assert [float(v) for v in mount.find('origin').attrib['xyz'].split()] == pytest.approx(spec.mount_xyz(side))
+        assert [float(v) for v in mount.find('origin').attrib['xyz'].split()] == pytest.approx(
+            spec.mount_xyz(side, spec.YAMBOX)
+        )
 
 
 def test_each_joint_has_the_spec_limits_and_joint8_mimics_joint7(urdf):
@@ -103,7 +108,9 @@ def test_the_gripper_link_is_the_gripper_site_of_the_single_arm_model(model):
             data.qpos[:] = 0
             _set_joints(model, data, side, dict(zip(spec.ARM_JOINTS, q, strict=True)))
             body = model.body(f'{side}_{spec.GRIPPER_SITE}').id
-            assert data.xpos[body] - spec.mount_xyz(side) == pytest.approx(single_data.site_xpos[site], abs=1e-7)
+            assert data.xpos[body] - spec.mount_xyz(side, spec.YAMBOX) == pytest.approx(
+                single_data.site_xpos[site], abs=1e-7
+            )
             assert data.xmat[body] == pytest.approx(single_data.site_xmat[site], abs=1e-7)
 
 
@@ -153,13 +160,23 @@ def test_the_stand_is_under_the_plate_and_reaches_the_table_top():
     assert spec.PLATE_CENTER_X + spec.PLATE_SIZE[0] / 2 <= x1 + 1e-9
     assert y0 <= -spec.PLATE_SIZE[1] / 2 and spec.PLATE_SIZE[1] / 2 <= y1
     assert z1 == 0.0
-    assert 'PhysicsCollisionAPI' in spec.stand_usda()
+    assert 'PhysicsCollisionAPI' in spec.stand_usda(spec.YAMBOX)
+
+
+def test_the_plate_in_the_rig_world_is_the_yambox_plate_obstacle():
+    plate = roboarm_cfg.yambox_plate.instantiate()
+    root_x, root_y, root_z = spec.ROOT_IN_RIG_WORLD
+    (length, width), center = spec.PLATE_SIZE, spec.PLATE_CENTER_X
+    lower = (root_x + center - length / 2, root_y - width / 2, root_z)
+    upper = (root_x + center + length / 2, root_y + width / 2, root_z + spec.PLATE_THICKNESS)
+    assert lower == pytest.approx(plate.lower)
+    assert upper == pytest.approx(plate.upper)
 
 
 def test_the_arm_mounts_in_the_rig_world_are_those_of_the_rig():
     mounts = embodiment.yam_bimanual_yambox.kwargs['mounts']
     for side in spec.SIDES:
-        assert np.add(spec.mount_xyz(side), spec.ROOT_IN_RIG_WORLD) == pytest.approx(mounts[side])
+        assert np.add(spec.mount_xyz(side, spec.YAMBOX), spec.ROOT_IN_RIG_WORLD) == pytest.approx(mounts[side])
 
 
 def _joint_command(q) -> dict:
@@ -181,7 +198,9 @@ _HOLD = {protocol.COMMAND_TYPE: protocol.HOLD}
 def test_the_action_holds_each_arm_then_its_grip_in_the_term_order():
     left, right = np.full(6, 0.5, dtype=np.float32), np.full(6, -0.5, dtype=np.float32)
 
-    action, grips = spec.action(_wire(_joint_command(left), _joint_command(right), (1.0, 0.0)), _MEASURED, np.zeros(2))
+    action, grips = spec.action(
+        _wire(_joint_command(left), _joint_command(right), (1.0, 0.0)), _MEASURED, np.zeros(2), spec.YAMBOX
+    )
 
     assert spec.ACTION_DIM == action.shape[0] == 14
     assert [name for name, _ in spec.ACTION_TERMS] == ['left_arm', 'left_gripper', 'right_arm', 'right_gripper']
@@ -192,7 +211,7 @@ def test_the_action_holds_each_arm_then_its_grip_in_the_term_order():
 def test_a_joint_delta_moves_from_the_measured_joints_and_a_hold_keeps_them():
     delta = {protocol.COMMAND_TYPE: protocol.JOINT_DELTA, protocol.COMMAND_JOINT_DELTA: np.full(6, 0.25)}
 
-    action = spec.action(_wire(delta, _HOLD), _MEASURED, np.zeros(2)).values
+    action = spec.action(_wire(delta, _HOLD), _MEASURED, np.zeros(2), spec.YAMBOX).values
 
     np.testing.assert_allclose(action[:6], _MEASURED[0] + 0.25)
     np.testing.assert_array_equal(action[7:13], _MEASURED[1])
@@ -208,7 +227,7 @@ def _joint_delta(dq) -> dict:
     ids=['not finite', 'wrong width', 'delta too wide', 'delta too narrow'],
 )
 def test_an_arm_holds_its_measured_joints_on_a_command_the_rig_refuses_and_a_warning_names_it(command, caplog):
-    action = spec.action(_wire(command, _HOLD), _MEASURED, np.zeros(2)).values
+    action = spec.action(_wire(command, _HOLD), _MEASURED, np.zeros(2), spec.YAMBOX).values
 
     np.testing.assert_array_equal(action[:6], _MEASURED[0])
     (record,) = caplog.records
@@ -216,7 +235,7 @@ def test_an_arm_holds_its_measured_joints_on_a_command_the_rig_refuses_and_a_war
 
 
 def test_an_arm_keeps_its_last_grip_when_the_wire_grip_is_not_finite():
-    action, grips = spec.action(_wire(_HOLD, _HOLD, (float('nan'), 1.0)), _MEASURED, np.array([1.0, 0.0]))
+    action, grips = spec.action(_wire(_HOLD, _HOLD, (float('nan'), 1.0)), _MEASURED, np.array([1.0, 0.0]), spec.YAMBOX)
 
     assert (action[6], action[13]) == (1.0, 1.0)
     np.testing.assert_array_equal(grips, [1.0, 1.0])
@@ -242,7 +261,7 @@ def _pose_command(pos: np.ndarray, rot: np.ndarray, kind: str = protocol.CARTESI
 
 @pytest.mark.parametrize('side', spec.SIDES)
 def test_the_chain_of_each_arm_gives_the_pose_and_the_jacobian_of_its_gripper_link(model, side):
-    chain = spec.arm_chains()[side]
+    chain = spec.arm_chains(spec.YAMBOX)[side]
     rng = np.random.default_rng(7)
     assert chain.joints == tuple(f'{side}_{joint}' for joint in spec.ARM_JOINTS)
     np.testing.assert_allclose(np.stack([chain.lower, chain.upper], axis=1), spec.ARM_LIMITS)
@@ -268,7 +287,7 @@ def test_a_pose_command_solves_to_joints_that_reach_the_pose_and_the_other_arm_m
     other = next(arm for arm in spec.SIDES if arm != side)
     commands[other] = _joint_command(joints)
 
-    values = spec.action(_wire(commands[spec.LEFT], commands[spec.RIGHT]), measured, np.zeros(2)).values
+    values = spec.action(_wire(commands[spec.LEFT], commands[spec.RIGHT]), measured, np.zeros(2), spec.YAMBOX).values
 
     arm = spec.SIDES.index(side)
     reached_pos, reached_rot = _gripper_pose(model, side, values[arm * 7 : arm * 7 + 6])
@@ -284,7 +303,7 @@ def test_a_cartesian_delta_moves_the_gripper_link_from_its_measured_pose(model):
     shift = np.array([0.01, -0.02, 0.015])
     delta = _pose_command(shift, np.eye(3), protocol.CARTESIAN_DELTA)
 
-    values = spec.action(_wire(delta, _HOLD), measured, np.zeros(2)).values
+    values = spec.action(_wire(delta, _HOLD), measured, np.zeros(2), spec.YAMBOX).values
 
     reached_pos, reached_rot = _gripper_pose(model, spec.LEFT, values[:6])
     np.testing.assert_allclose(reached_pos, start_pos + shift, atol=1e-3)
@@ -294,7 +313,7 @@ def test_a_cartesian_delta_moves_the_gripper_link_from_its_measured_pose(model):
 def test_a_pose_out_of_reach_holds_its_arm_and_a_warning_names_it(caplog):
     far = _pose_command(np.array([2.0, 0.0, 2.0]), np.eye(3))
 
-    values = spec.action(_wire(far, _HOLD), _MEASURED, np.zeros(2)).values
+    values = spec.action(_wire(far, _HOLD), _MEASURED, np.zeros(2), spec.YAMBOX).values
 
     np.testing.assert_array_equal(values[:6], _MEASURED[0])
     (record,) = caplog.records
@@ -305,7 +324,7 @@ def test_a_channel_of_no_arm_is_refused():
     wire = {**_wire(_HOLD, _HOLD), protocol.ROBOT_COMMAND: _HOLD}
 
     with pytest.raises(ValueError, match='cannot act on channels'):
-        spec.action(wire, _MEASURED, np.zeros(2))
+        spec.action(wire, _MEASURED, np.zeros(2), spec.YAMBOX)
 
 
 def test_only_the_abc_station_replaces_robolabs_light():
@@ -358,13 +377,30 @@ def test_the_abc_arm_bases_are_those_of_abc_scenes():
 
 
 def test_the_yambox_station_holds_the_rig_constants():
-    assert (
-        spec.mount_xyz(spec.LEFT)
-        == spec.mount_xyz(spec.LEFT, spec.YAMBOX)
-        == (0.0, spec.MOUNT_Y, spec.PLATE_THICKNESS - spec.BASE_UNDER_PLATE_TOP)
+    assert spec.mount_xyz(spec.LEFT, spec.YAMBOX) == (
+        0.0,
+        spec.MOUNT_Y,
+        spec.PLATE_THICKNESS - spec.BASE_UNDER_PLATE_TOP,
     )
     assert spec.YAMBOX.cameras is spec.CAMERAS
-    assert spec.STATIONS == {'yambox': spec.YAMBOX, 'abc': spec.ABC}
+
+
+def _plate_geoms(station: spec.Station) -> list[ET.Element]:
+    plate = ET.fromstring(spec.bimanual_urdf(station)).find("link[@name='base_plate']")
+    assert plate is not None
+    return plate.findall('visual') + plate.findall('collision')
+
+
+def test_the_rig_has_a_plate_and_abc_none():
+    assert len(_plate_geoms(spec.YAMBOX)) == 2
+    # ABC's arm bases stand on its gate, with no plate: the top camera sees the gate under the arms.
+    assert _plate_geoms(spec.ABC) == []
+
+
+def test_each_abc_base_frame_is_bundled_yam_base_under_its_abc_base_body():
+    for side in spec.SIDES:
+        base = np.add(spec.mount_xyz(side, spec.ABC), spec.ABC.root_in_world)
+        assert base[2] == pytest.approx(_ABC_ARM_BASES[side][2] - spec.BASE_UNDER_PLATE_TOP)
 
 
 @pytest.mark.parametrize(
@@ -392,14 +428,14 @@ def test_the_abc_top_camera_is_the_zed_x_fit_over_the_arm_bases(camera_fit):
     assert top.fovy_deg == 78.8
 
 
-def test_the_abc_stand_is_under_the_plate_reaches_the_table_top_and_is_invisible():
+def test_the_abc_stand_is_under_the_plate_footprint_reaches_the_table_top_and_is_invisible():
     (x0, x1), (y0, y1), (_z0, z1) = spec.ABC.stand
     assert x0 <= spec.PLATE_CENTER_X - spec.PLATE_SIZE[0] / 2
     assert spec.PLATE_CENTER_X + spec.PLATE_SIZE[0] / 2 <= x1
     assert y0 <= -spec.PLATE_SIZE[1] / 2 and spec.PLATE_SIZE[1] / 2 <= y1
     assert z1 == 0.0
     assert 'token visibility = "invisible"' in spec.stand_usda(spec.ABC)
-    assert 'visibility' not in spec.stand_usda()
+    assert 'visibility' not in spec.stand_usda(spec.YAMBOX)
 
 
 def test_the_abc_fingers_take_the_finger_drive_and_pad_friction_of_abc():
@@ -441,8 +477,8 @@ def test_the_abc_urdf_moves_each_arm_by_the_mount_difference():
     q = _START
     for side in spec.SIDES:
         abc_pos, abc_rot, _ = spec.arm_chains(spec.ABC)[side].kinematics(q)
-        box_pos, box_rot, _ = spec.arm_chains()[side].kinematics(q)
-        shift = np.subtract(spec.mount_xyz(side, spec.ABC), spec.mount_xyz(side))
+        box_pos, box_rot, _ = spec.arm_chains(spec.YAMBOX)[side].kinematics(q)
+        shift = np.subtract(spec.mount_xyz(side, spec.ABC), spec.mount_xyz(side, spec.YAMBOX))
         np.testing.assert_allclose(abc_pos - box_pos, shift, atol=1e-9)
         np.testing.assert_allclose(abc_rot, box_rot, atol=1e-9)
 
@@ -460,6 +496,10 @@ def test_a_pose_command_at_abc_solves_in_the_world_of_abc():
     np.testing.assert_allclose(reached_rot, rot, atol=1e-2)
 
 
+def test_the_abc_station_steps_its_control_at_abc_control_dt():
+    assert spec.ABC.physics_dt * spec.ABC.decimation == pytest.approx(abc_mapping.ABC_CONTROL_DT)
+
+
 # ABC's body ``<side>_camera_d405`` in ABC's ``link_6``, and ABC's ``link_6`` in the i2rt ``link6``, ABC 6c467ce.
 _ABC_D405_IN_LINK_6 = ((-0.0107, 0.095, 0.062), (0.906, 0.423, 0.0, 0.0))
 _ABC_LINK_6_IN_WRIST = ((0.0, 0.0, 0.0003), ((0.0, -1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, -1.0)))
@@ -467,7 +507,7 @@ _ABC_LINK_6_IN_WRIST = ((0.0, 0.0, 0.0003), ((0.0, -1.0, 0.0), (-1.0, 0.0, 0.0),
 
 def test_only_the_abc_station_has_a_wrist_case():
     assert spec.YAMBOX.wrist_case is None
-    urdf = ET.fromstring(spec.bimanual_urdf())
+    urdf = ET.fromstring(spec.bimanual_urdf(spec.YAMBOX))
     assert not [link for link in urdf.findall('link') if link.attrib['name'].endswith('_d405')]
 
 

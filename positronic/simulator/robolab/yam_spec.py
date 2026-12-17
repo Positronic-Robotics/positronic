@@ -53,8 +53,8 @@ FINGER_OPEN = 0.0475
 MOUNT_Y = 0.305
 PLATE_THICKNESS = 0.003
 BASE_UNDER_PLATE_TOP = 0.0095
-# The plate is a box under both bases, 270 mm deep and 760 mm wide, from x -0.23 to 0.04, as measured on the rig on
-# 2026-12-03. A base footprint is x +-0.035, y +-0.1 about its mount.
+# The plate is a box under both bases, from x -0.23 to 0.04, as `yambox_plate` of `positronic.cfg.hardware.roboarm`
+# gives it. A base footprint is x +-0.035, y +-0.1 about its mount.
 PLATE_SIZE = (0.27, 0.76)
 PLATE_CENTER_X = -0.095
 # The robot root in the world frame of the rig recordings: the bottom of the plate, on the table top.
@@ -299,14 +299,14 @@ ABC_WRIST_CASE = WristCase(
 class Station:
     """Where the two arms stand and how the env sees and steps them: one station of the robot.
 
-    ``YAMBOX`` is the YAM rig, ``ABC`` the station of Amazon ABC's sim scenes. The plate footprint and the arms are the
-    same at each; the mounts, the plate thickness, the stand, the start pose, the cameras, the control period, the
-    finger drive and friction and the wrist case differ.
+    ``YAMBOX`` is the YAM rig, ``ABC`` the station of the Amazon ABC sim scenes with their arm bases at z 0.76. The arms
+    are the same at each; the mounts, the plate, the stand, the start pose, the cameras, the control period, the finger
+    drive and friction and the wrist case differ.
     """
 
-    name: str
     mount_y: float  # each arm base at y +-mount_y
-    plate_thickness: float  # the plate top is this far above the table plane
+    mount_z: float  # the top of what the arm bases stand on (the rig's plate) is this far above the table plane
+    plate: bool  # a plate box of ``PLATE_SIZE``, ``mount_z`` thick, under the bases: the rig has one, ABC none
     root_in_world: tuple[float, float, float]  # the robot root in the world frame that poses go in and out in
     stand: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]  # x, y, z ranges, robot frame
     stand_visible: bool
@@ -321,9 +321,9 @@ class Station:
 
 
 YAMBOX = Station(
-    name='yambox',
     mount_y=MOUNT_Y,
-    plate_thickness=PLATE_THICKNESS,
+    mount_z=PLATE_THICKNESS,
+    plate=True,
     root_in_world=ROOT_IN_RIG_WORLD,
     stand=(STAND_X, STAND_Y, STAND_Z),
     stand_visible=True,
@@ -362,18 +362,21 @@ ABC_LOOK = Look(
     render_settings={'/rtx/post/tonemap/op': 0, '/rtx/indirectDiffuse/enabled': False},
 )
 
-# The station of ABC's scenes (ABC 6c467ce, as positronic's ABC launcher pins it). The robot root is the midpoint of
-# ABC's two arm base bodies, on ABC's table plane: (0.2525, 0, 0.75) in ABC's world, and the frames do not turn. ABC's
-# arm base bodies stand on a 0.01 m plate, and the i2rt base frame is 9.5 mm below an ABC arm base body
-# (``amazon_abc.mapping.BUNDLED_YAM_BASE``), as ``BASE_UNDER_PLATE_TOP`` puts it. The stand is ABC's box under the arms,
-# invisible as in ABC, which draws its gate there. The start pose is ABC's ``init_q``, the same for every seed. The
+# The station of the ABC scenes whose arm base bodies stand at z 0.76 (ABC 6c467ce, as positronic's ABC launcher pins
+# it): 16 of ABC's 22 YAM scenes, put_plastic_bottles_in_bin among them. Six put the bases at z 0.75 and do not fit it:
+# ball_tray_balancing, count_into_opaque_box, grab_clutter, lego_blocks_sorting, nuts_bolts_sorting and put_relative.
+# The robot root is the midpoint of ABC's two arm base bodies, on ABC's table plane: (0.2525, 0, 0.75) in ABC's world,
+# and the frames do not turn. ABC has no plate: the base bodies stand 0.01 m above the table plane, on ABC's gate, and
+# the i2rt base frame is 9.5 mm below an ABC arm base body (``amazon_abc.mapping.BUNDLED_YAM_BASE``), as
+# ``BASE_UNDER_PLATE_TOP`` puts it. The stand is ABC's box under the arms, invisible as in ABC, which draws its gate
+# there. The start pose is ABC's ``init_q``, the same for every seed. The
 # cameras are positronic's ZED-X fit of ABC's scene (``amazon_abc.camera_fit.ZED_X_FIT``): the top camera in the root
 # frame, each wrist camera in its link6, which is ABC's ``link_6`` turned and moved 0.3 mm (the same to 1.5e-5 m at
 # random joints). ABC steps its control every 0.034 s.
 ABC = Station(
-    name='abc',
     mount_y=0.31,
-    plate_thickness=0.01,
+    mount_z=0.01,
+    plate=False,
     root_in_world=(0.2525, 0.0, 0.75),
     stand=((-0.55, 0.045), (-0.65, 0.65), (-0.75, 0.0)),
     stand_visible=False,
@@ -408,12 +411,11 @@ ABC = Station(
     fingers=ABC_FINGERS,
     wrist_case=ABC_WRIST_CASE,
 )
-STATIONS = {station.name: station for station in (YAMBOX, ABC)}
 
 
-def mount_xyz(side: str, station: Station = YAMBOX) -> tuple[float, float, float]:
+def mount_xyz(side: str, station: Station) -> tuple[float, float, float]:
     """The arm base frame of ``side`` in the robot root frame of ``station``."""
-    return (0.0, station.mount_y if side == LEFT else -station.mount_y, station.plate_thickness - BASE_UNDER_PLATE_TOP)
+    return (0.0, station.mount_y if side == LEFT else -station.mount_y, station.mount_z - BASE_UNDER_PLATE_TOP)
 
 
 # ---- the URDF and the stand ----
@@ -564,19 +566,20 @@ def _wrist_case(side: str, case: WristCase) -> list[ET.Element]:
     return [link, joint]
 
 
-def bimanual_urdf(source: Path = I2RT_URDF, station: Station = YAMBOX) -> str:
+def bimanual_urdf(station: Station, source: Path = I2RT_URDF) -> str:
     """The URDF of the robot at ``station``: one articulation, whose root link ``base_plate`` carries two copies of the
-    single-arm URDF ``source`` on fixed joints at ``mount_xyz``, and the station's wrist case on each wrist link. The
-    meshes stay where ``source`` and the case name them."""
+    single-arm URDF ``source`` on fixed joints at ``mount_xyz``, the plate box when ``station.plate``, and the station's
+    wrist case on each wrist link. The meshes stay where ``source`` and the case name them."""
     arm = ET.parse(source).getroot()
     robot = ET.Element('robot', name='yam_bimanual')
     plate = ET.SubElement(robot, 'link', name='base_plate')
-    center = (PLATE_CENTER_X, 0.0, station.plate_thickness / 2)
-    size = (*PLATE_SIZE, station.plate_thickness)
+    center = (PLATE_CENTER_X, 0.0, station.mount_z / 2)
     _inertial(plate, 2.0, 0.05, xyz=center)
-    visual = _box(plate, 'visual', center, (0.0, 0.0, 0.0), size)
-    ET.SubElement(ET.SubElement(visual, 'material', name='plate_grey'), 'color', rgba='0.3 0.3 0.32 1')
-    _box(plate, 'collision', center, (0.0, 0.0, 0.0), size, name='plate')
+    if station.plate:
+        size = (*PLATE_SIZE, station.mount_z)
+        visual = _box(plate, 'visual', center, (0.0, 0.0, 0.0), size)
+        ET.SubElement(ET.SubElement(visual, 'material', name='plate_grey'), 'color', rgba='0.3 0.3 0.32 1')
+        _box(plate, 'collision', center, (0.0, 0.0, 0.0), size, name='plate')
     for side in SIDES:
         mount = ET.SubElement(robot, 'joint', name=f'{side}_mount', type='fixed')
         _origin(mount, mount_xyz(side, station), (0.0, 0.0, 0.0))
@@ -589,7 +592,7 @@ def bimanual_urdf(source: Path = I2RT_URDF, station: Station = YAMBOX) -> str:
     return '<?xml version="1.0"?>\n' + ET.tostring(robot, encoding='unicode') + '\n'
 
 
-def stand_usda(station: Station = YAMBOX) -> str:
+def stand_usda(station: Station) -> str:
     """The robot stand of ``station`` as a USD layer: a static box with a collider, in the robot frame."""
     (x0, x1), (y0, y1), (z0, z1) = station.stand
     visibility = '' if station.stand_visible else '\n        token visibility = "invisible"'
@@ -727,10 +730,10 @@ class UrdfChain:
 
 
 @functools.cache
-def arm_chains(station: Station = YAMBOX) -> dict[str, UrdfChain]:
+def arm_chains(station: Station) -> dict[str, UrdfChain]:
     """The chain of each arm of ``bimanual_urdf`` at ``station``, from the root link ``base_plate`` to
     ``<side>_gripper``."""
-    urdf = ET.fromstring(bimanual_urdf(station=station))
+    urdf = ET.fromstring(bimanual_urdf(station))
     return {side: UrdfChain(urdf, f'{side}_{GRIPPER_SITE}') for side in SIDES}
 
 
@@ -770,7 +773,7 @@ class Action(NamedTuple):
     grips: np.ndarray
 
 
-def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray, station: Station = YAMBOX) -> Action:
+def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray, station: Station) -> Action:
     """One clone's action, from the clone's wire action.
 
     ``measured`` holds the measured joints of each arm in ``SIDES`` order, ``(2, 6)``. ``grips`` holds the last grip

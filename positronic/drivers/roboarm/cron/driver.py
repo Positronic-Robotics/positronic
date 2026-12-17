@@ -19,6 +19,7 @@ from positronic.drivers.roboarm.cron.controller import (
     PowerState,
     Reading,
 )
+from positronic.drivers.roboarm.dls import damped_step
 from positronic.drivers.utils import CommandReceipt, DriverRun, MoveRefused, MoveStatus, log_failure
 from positronic.eval import NO_MODEL_ROBOT_META
 
@@ -264,11 +265,7 @@ class _Arm(DriverRun[command.CommandType]):
         for _ in range(_DLS_ITERATIONS):
             now = self.controller.forward(joints)
             error = np.concatenate([pose.translation - now.translation, (pose.rotation * now.rotation.inv).as_rotvec])
-            jacobian = self.controller.jacobian(joints)
-            smallest = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
-            damping = _DLS_DAMPING**2 * max(0.0, 1.0 - (smallest / _DLS_SINGULAR) ** 2)
-            step = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping * np.eye(6), error)
-            joints += step * min(1.0, _DLS_MAX_STEP / max(float(np.max(np.abs(step))), 1e-12))
+            joints += damped_step(self.controller.jacobian(joints), error, _DLS_DAMPING, _DLS_SINGULAR, _DLS_MAX_STEP)
             elbow = float(np.remainder(joints[_ELBOW] + np.pi, 2 * np.pi) - np.pi)
             if side * elbow < least:
                 joints[_ELBOW] += side * least - elbow
