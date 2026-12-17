@@ -1,10 +1,15 @@
+import errno
 import logging
+from abc import abstractmethod
 from collections.abc import Generator
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 import av
 import cv2
 import numpy as np
+from pydantic import TypeAdapter
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
@@ -46,8 +51,12 @@ class _Stream:
         ]
 
 
-class LinuxVideo(pimm.ControlSystem):
-    """A V4L2 camera. It sends each frame as an RGB image, and holds a camera fault until a ready call repairs it."""
+class V4l2Camera(pimm.ControlSystem):
+    """A V4L2 camera. It sends each frame as an RGB image, and holds a camera fault until a ready call repairs it.
+
+    A subclass names the device node that each open opens. ``label`` names the camera in log lines and faults. Each
+    open sets the V4L2 ``controls``, by name or id, to their values, and queues ``buffers`` frame buffers.
+    """
 
     # A ready call reopens a camera whose last frame is older than this.
     STALE_FRAME_SEC = 1.0
@@ -55,13 +64,24 @@ class LinuxVideo(pimm.ControlSystem):
     FIRST_FRAME_SEC = 5.0
     POLL_SEC = 0.002
 
-    def __init__(self, device_path: str, width: int, height: int, fps: int, pixel_format: str):
-        self.device_path = device_path
+    def __init__(
+        self,
+        label: str,
+        width: int,
+        height: int,
+        fps: int,
+        pixel_format: str,
+        controls: tuple[tuple[str | int, int], ...] = (),
+        buffers: int = 2,
+    ):
+        self.label = label
+        self.controls = controls
+        self.buffers = buffers
         self.width = width
         self.height = height
         self.fps = fps
         self.pixel_format = pixel_format
-        self.fps_counter = pimm.utils.RateCounter(f'LinuxVideo {device_path}')
+        self.fps_counter = pimm.utils.RateCounter(f'{type(self).__name__} {label}')
         self.frame: pimm.SignalEmitter = pimm.ControlSystemEmitter(self)
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         self._frame_adapter: NumpySMAdapter | None = None
@@ -69,9 +89,13 @@ class LinuxVideo(pimm.ControlSystem):
         self._stream: _Stream | None = None
         self._error: DeviceFault | None = None
 
+    @abstractmethod
+    def _device_node(self) -> Path:
+        """The device node that the next open opens. Raises ``OSError`` while the camera is not on the bus."""
+
     def _hold(self, error: DeviceFault) -> DeviceFault:
         """Keep ``error`` until a ready call repairs the camera, and send it in place of a frame."""
-        logger.error('Camera %s holds an error until it is asked to be ready: %s', self.device_path, error)
+        logger.error('Camera %s holds an error until it is asked to be ready: %s', self.label, error)
         self._error = error
         self.frame.emit(error)
         return error
@@ -83,7 +107,7 @@ class LinuxVideo(pimm.ControlSystem):
                     part.close()
                 except OSError as e:
                     # The close ends the use of the device, so a failed close leaves nothing to retry.
-                    logger.error('Camera %s did not close cleanly: %s', self.device_path, e)
+                    logger.error('Camera %s did not close cleanly: %s', self.label, e)
 
     def _release(self) -> None:
         stream, self._stream = self._stream, None
@@ -96,19 +120,31 @@ class LinuxVideo(pimm.ControlSystem):
         self._release()
         device = capture = None
         try:
-            device = Device(self.device_path)
+            device = Device(self._device_node())
             device.open()
             buffer_type = device.info.buffers[0]
             device.set_format(buffer_type, self.width, self.height, self.pixel_format)
             device.set_fps(buffer_type, self.fps)
-            capture = VideoCapture(device)
+            self._set_controls(device)
+            capture = VideoCapture(device, size=self.buffers)
             capture.open()
         except (OSError, V4L2Error) as e:
             self._close(capture, device)
-            self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.device_path} did not open: {e}'))
+            self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} did not open: {e}'))
             return
         self._stream = _Stream(device, capture, first_image_by=clock.now() + self.FIRST_FRAME_SEC)
         self._error = None
+
+    def _set_controls(self, device: Device) -> None:
+        for name, value in self.controls:
+            self._set_control(device, name, value)
+
+    @staticmethod
+    def _set_control(device: Device, name: str | int, value: int) -> None:
+        try:
+            device.controls[name].value = value
+        except (KeyError, ValueError) as e:
+            raise OSError(errno.EINVAL, f'Control {name} does not take {value}: {e}') from e
 
     def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
         """The RGB images in ``frame``. No image for a raw frame whose size is not one image."""
@@ -124,22 +160,31 @@ class LinuxVideo(pimm.ControlSystem):
         codec_name = codec_names.get(frame.pixel_format)
         if codec_name is not None:
             return stream.decoded(codec_name, data)
-        packed_yuv = {PixelFormat.YUYV: cv2.COLOR_YUV2RGB_YUYV, PixelFormat.UYVY: cv2.COLOR_YUV2RGB_UYVY}
-        bytes_per_pixel = 2 if frame.pixel_format in packed_yuv else 3
+        bytes_per_pixel = 2 if frame.pixel_format in (PixelFormat.YUYV, PixelFormat.UYVY) else 3
         if data.size != frame.height * frame.width * bytes_per_pixel:
             # A torn frame. A camera that sends no whole frame goes stale, and a ready call reopens it.
             logger.error(
                 'Camera %s sent %d bytes for a %dx%d frame; dropping it',
-                self.device_path,
+                self.label,
                 data.size,
                 frame.width,
                 frame.height,
             )
             return []
         image = data.reshape((frame.height, frame.width, bytes_per_pixel))
-        if frame.pixel_format in packed_yuv:
-            return [cv2.cvtColor(image, packed_yuv[frame.pixel_format])]
-        return [image]
+        return [self._rgb_image(image, frame.pixel_format)]
+
+    def _frame_time(self, frame) -> pimm.Time | None:
+        """The times that the camera gives ``frame``, or None, so that each image carries only its emit time."""
+        return None
+
+    def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
+        """The RGB image of the raw ``image``, which holds 2 bytes a pixel for packed YUV and 3 bytes else."""
+        if pixel_format is PixelFormat.YUYV:
+            return cv2.cvtColor(image, cv2.COLOR_YUV2RGB_YUYV)
+        if pixel_format is PixelFormat.UYVY:
+            return cv2.cvtColor(image, cv2.COLOR_YUV2RGB_UYVY)
+        return image
 
     def _read(self, clock: pimm.Clock) -> None:
         """Send each image of the frame that the device holds, if any.
@@ -151,15 +196,15 @@ class LinuxVideo(pimm.ControlSystem):
         try:
             frame = stream.capture.buffer.frame_reader.read(timeout=0)
         except OSError as e:
-            self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.device_path} is lost: {e}'))
+            self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} is lost: {e}'))
             return
         for image in [] if frame is None else self._images(stream, frame):
             self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
-            self.frame.emit(self._frame_adapter)
+            self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
             stream.image_at = clock.now()
             self.fps_counter.tick()
         if stream.image_at is None and clock.now() >= stream.first_image_by:
-            message = f'Camera {self.device_path} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
+            message = f'Camera {self.label} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
             self._hold(DeviceFault(message, FaultKind.CAMERA))
 
     def _sends_recent_frames(self, clock: pimm.Clock) -> bool:
@@ -185,7 +230,7 @@ class LinuxVideo(pimm.ControlSystem):
             self._read(clock)
             yield pimm.Sleep(self.POLL_SEC)
         if self._error is None:
-            return DeviceFault(f'Camera {self.device_path} stopped before its first frame', FaultKind.CAMERA)
+            return DeviceFault(f'Camera {self.label} stopped before its first frame', FaultKind.CAMERA)
         return self._error
 
     def _make_ready(
@@ -199,7 +244,7 @@ class LinuxVideo(pimm.ControlSystem):
             call.set_result(None)
             return
         if self._error is not None or (self._stream is not None and self._stream.image_at is not None):
-            logger.info('Reopening camera %s to make it ready', self.device_path)
+            logger.info('Reopening camera %s to make it ready', self.label)
             self._open(clock)
         error = yield from self._first_frame(clock, should_stop)
         if error is None:
@@ -218,3 +263,33 @@ class LinuxVideo(pimm.ControlSystem):
                 yield pimm.Sleep(self.POLL_SEC)
         finally:
             self._release()
+
+
+@dataclass(frozen=True)
+class LinuxVideoMeta:
+    """What shapes each image of a `LinuxVideo`: its device node, its stream and the V4L2 controls that each open
+    sets."""
+
+    device: Path
+    width: int
+    height: int
+    fps: int
+    pixel_format: str
+    controls: tuple[tuple[str | int, int], ...]
+
+
+class LinuxVideo(V4l2Camera):
+    """The V4L2 camera at ``device_path``."""
+
+    def __init__(self, device_path: str, width: int, height: int, fps: int, pixel_format: str):
+        super().__init__(device_path, width, height, fps, pixel_format)
+        self.device_path = device_path
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """The `LinuxVideoMeta` of this camera, as JSON values."""
+        meta = LinuxVideoMeta(self._device_node(), self.width, self.height, self.fps, self.pixel_format, self.controls)
+        return TypeAdapter(LinuxVideoMeta).dump_python(meta, mode='json')
+
+    def _device_node(self) -> Path:
+        return Path(self.device_path)

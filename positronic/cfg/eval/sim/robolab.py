@@ -46,6 +46,12 @@ def _yam_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]) 
     )
 
 
+def _yam_abc_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]) -> Embodiment:
+    return remote_embodiment(
+        proxy, camera_dict, descriptor='remote.robolab.abc.yam_bimanual', static_meta=bundled_yam_model()
+    )
+
+
 # The DROID rig: one Franka arm with a Robotiq 2F-85, driven by a joint or a pose command.
 droid = cfn.Config(
     RobolabRobot,
@@ -68,10 +74,13 @@ yam = cfn.Config(
     embodiment=_yam_embodiment,
 )
 
-# The two-arm YAM at the station of Amazon ABC's scenes: ABC's mounts, start pose, ZED-X cameras and control period,
-# with every pose in ABC's world frame. The ABC task library (lab-in-sim ``robolab/abc_tasks``) holds its scenes.
+# The two-arm YAM at the station of the Amazon ABC scenes with the arm bases at z 0.76 (16 of ABC's 22 YAM scenes; see
+# ``yam_spec.ABC``): ABC's mounts, start pose, ZED-X cameras and control period, with every pose in ABC's world frame.
+# The ABC task library (lab-in-sim ``robolab/abc_tasks``) holds its scenes.
 yam_abc = yam.override(
-    env=ROBOT_ENVS[robolab_keys.YAM_ABC], default_cameras=robolab_keys.DEFAULT_CAMERA_SETS[robolab_keys.YAM_ABC]
+    env=ROBOT_ENVS[robolab_keys.YAM_ABC],
+    default_cameras=robolab_keys.DEFAULT_CAMERA_SETS[robolab_keys.YAM_ABC],
+    embodiment=_yam_abc_embodiment,
 )
 
 # The robot of each name of ``keys.ROBOTS``.

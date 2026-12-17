@@ -132,7 +132,7 @@ def _bind_finger_friction(stage: Any, fingers: spec.Fingers) -> None:
     stage.GetRootLayer().Save()
 
 
-def convert(out_dir: Path, station: spec.Station = spec.YAMBOX) -> tuple[Path, Path]:
+def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     """The robot USD and the stand USD of ``station``, written into ``out_dir``.
 
     The fixed joints stay, so the ``gripper`` links keep prims of their own. The mesh colliders become convex hulls.
@@ -140,7 +140,7 @@ def convert(out_dir: Path, station: spec.Station = spec.YAMBOX) -> tuple[Path, P
     ``station.fingers``.
     """
     urdf = out_dir / 'yam_bimanual.urdf'
-    urdf.write_text(spec.bimanual_urdf(station=station))
+    urdf.write_text(spec.bimanual_urdf(station))
     stand = out_dir / 'yam_stand.usda'
     stand.write_text(spec.stand_usda(station))
     converter = UrdfConverter(
@@ -166,21 +166,6 @@ def convert(out_dir: Path, station: spec.Station = spec.YAMBOX) -> tuple[Path, P
         _paint_arms(Usd.Stage.Open(converter.usd_path), station.look.arm_rgb)
     _bind_finger_friction(Usd.Stage.Open(converter.usd_path), station.fingers)
     return Path(converter.usd_path), stand
-
-
-def _look_light_cfg(look: spec.Look) -> type:
-    """The light cfg of ``look``: one distant light pointing straight down. The ambient light is a render setting."""
-    sun = AssetBaseCfg(
-        prim_path='/World/look_sun',
-        spawn=sim_utils.DistantLightCfg(intensity=look.sun, color=(1.0, 1.0, 1.0), angle=0.53),
-        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, 5.0), rot=(1.0, 0.0, 0.0, 0.0)),
-    )
-    return configclass(type('_LookLightCfg', (), {'look_sun': sun}))
-
-
-@configclass
-class _NoBackgroundCfg:
-    """No background: the scene's own walls bound the views of a station with a look."""
 
 
 def apply_look(station: spec.Station) -> None:
@@ -293,11 +278,6 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path, station: spec.Station) -> type:
     return YamCfg
 
 
-def _camera_names_cfg(station: spec.Station) -> type:
-    """Names the three robot cameras for ``generate_image_obs_from_cameras``. The robot cfg spawns them."""
-    return configclass(type('_YamCameraCfg', (), _cameras(station)))
-
-
 def _joint_ids(robot: Any, names: list[str]) -> list[int]:
     return [robot.data.joint_names.index(name) for name in names]
 
@@ -382,7 +362,27 @@ YamJointPositionActionCfg = configclass(
 )
 
 
-def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: spec.Station = spec.YAMBOX) -> Any:
+def _camera_names_cfg(station: spec.Station) -> type:
+    """Names the three robot cameras for ``generate_image_obs_from_cameras``. The robot cfg spawns them."""
+    return configclass(type('_YamCameraCfg', (), _cameras(station)))
+
+
+def _look_light_cfg(look: spec.Look) -> type:
+    """The light cfg of ``look``: one distant light pointing straight down. The ambient light is a render setting."""
+    sun = AssetBaseCfg(
+        prim_path='/World/look_sun',
+        spawn=sim_utils.DistantLightCfg(intensity=look.sun, color=(1.0, 1.0, 1.0), angle=0.53),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, 5.0), rot=(1.0, 0.0, 0.0, 0.0)),
+    )
+    return configclass(type('_LookLightCfg', (), {'look_sun': sun}))
+
+
+@configclass
+class _NoBackgroundCfg:
+    """No background: the scene's own walls bound the views of a station with a look."""
+
+
+def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: spec.Station) -> Any:
     """Register the RoboLab task envs of ``task`` with the YAM robot at ``station``, its three cameras and joint
     position actions.
 

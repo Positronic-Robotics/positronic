@@ -1,23 +1,29 @@
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import configuronic as cfn
 
+import pimm
 import positronic.cfg.hardware.camera
 import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera import cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_BASE_IN_EARLIER_BASE, EEFrame, ee_frames_entry
-from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation
+from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
+from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, robot_static_meta
 from positronic.eval import keys as eval_keys
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
+    from positronic import geom
+    from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
+    from positronic.drivers.roboarm.yam.stream import StreamTuning
 
 
 @cfn.config(
@@ -26,7 +32,8 @@ if TYPE_CHECKING:
     cameras=positronic.cfg.hardware.camera.droid,
 )
 def droid(robot_arm, gripper, cameras):
-    """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras."""
+    """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras. static_meta records the ``meta`` of each camera
+    under its image signal."""
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(gripper.grip, None),
@@ -41,7 +48,7 @@ def droid(robot_arm, gripper, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: gripper.sync_move},
-        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid'},
+        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid', **cameras_entry(cameras)},
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={
@@ -68,7 +75,7 @@ droid_3cam_fake = droid_fake.override(cameras=positronic.cfg.hardware.camera.dro
 @cfn.config(robot_arm=positronic.cfg.hardware.roboarm.yam.override(base_pose=YAM_BASE_IN_EARLIER_BASE), cameras={})
 def yam(robot_arm, cameras):
     """Real single-arm i2rt YAM: the arm driver carries the gripper (they share one CAN chain). static_meta records
-    the mount of the arm."""
+    the mount of the arm, and the ``meta`` of each camera under its image signal."""
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(robot_arm.grip, None),
@@ -84,7 +91,11 @@ def yam(robot_arm, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
-        static_meta={**ROBOT_STATIC_META, eval_keys.MOUNTS: {keys.JOINTS: robot_arm.base_pose.translation.tolist()}},
+        static_meta={
+            **ROBOT_STATIC_META,
+            eval_keys.MOUNTS: {keys.JOINTS: robot_arm.base_pose.translation.tolist()},
+            **cameras_entry(cameras),
+        },
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={eval_keys.ARM: robot_arm.ready, **{name: cam.ready for name, cam in cameras.items()}},
@@ -96,7 +107,8 @@ def yam(robot_arm, cameras):
 
 @cfn.config(robot_arm=positronic.cfg.hardware.roboarm.trossen, cameras={})
 def trossen(robot_arm, cameras):
-    """Real single-arm Trossen WidowX AI: the arm driver carries the gripper (one controller drives both)."""
+    """Real single-arm Trossen WidowX AI: the arm driver carries the gripper (one controller drives both).
+    static_meta records the ``meta`` of each camera under its image signal."""
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(robot_arm.grip, None),
@@ -111,11 +123,94 @@ def trossen(robot_arm, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
-        static_meta=ROBOT_STATIC_META,
+        static_meta={**ROBOT_STATIC_META, **cameras_entry(cameras)},
         meta_source=robot_arm.robot_meta,
+        arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={name: cam.ready for name, cam in cameras.items()},
         control_systems=(*cameras.values(), robot_arm),
         simulated=False,
+    )
+
+
+class BimanualArm(Protocol):
+    """The ports of an arm driver that ``bimanual`` wires. The driver is also a ``pimm.ControlSystem``."""
+
+    state: pimm.ControlSystemEmitter
+    grip: pimm.ControlSystemEmitter
+    setpoint: pimm.ControlSystemEmitter
+    robot_meta: pimm.ControlSystemEmitter
+    arm_meta: pimm.ControlSystemEmitter
+    commands: pimm.ControlSystemReceiver
+    target_grip: pimm.ControlSystemReceiver
+    sync_move: pimm.calls.ControlSystemHandler
+    sync_grip: pimm.calls.ControlSystemHandler
+    ready: pimm.calls.ControlSystemHandler
+
+    @property
+    def base_pose(self) -> 'geom.Transform3D': ...
+
+
+def bimanual(
+    descriptor: str,
+    arms: Mapping[str, BimanualArm],
+    cameras: Mapping[str, Any],
+    idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = (),
+) -> Embodiment:
+    """Two real arms, keyed by the sides of ``keys.BIMANUAL_ARMS``, and ``cameras``, as one embodiment.
+
+    Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states. Each arm
+    places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the world frame the training data
+    uses, and static_meta records that mount. ``idle_park_inputs`` are the inputs of the arms that park after a time
+    with no command.
+    """
+    if set(arms) != set(keys.BIMANUAL_ARMS):
+        raise ValueError(f'bimanual wires the arms {list(keys.BIMANUAL_ARMS)}, got {list(arms)}')
+    sides = keys.BIMANUAL_ARMS
+    observations = {
+        **{
+            keys.arm_channel(keys.ROBOT_STATE, side): Observation(arms[side].state, Serializers.robot_state)
+            for side in sides
+        },
+        **{keys.arm_channel(keys.GRIP, side): Observation(arms[side].grip, None) for side in sides},
+        **{
+            keys.arm_channel(keys.ROBOT_SETPOINT, side): Observation(arms[side].setpoint, Serializers.setpoint)
+            for side in sides
+        },
+        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
+    }
+    commands = {
+        **{
+            keys.arm_channel(keys.ROBOT_COMMAND, side): Command(arms[side].commands, Serializers.robot_command)
+            for side in sides
+        },
+        **{keys.arm_channel(keys.TARGET_GRIP, side): Command(arms[side].target_grip, None) for side in sides},
+    }
+    joint_signals = {side: keys.arm_signal(keys.JOINTS, side) for side in sides}
+    static_meta = {
+        **robot_static_meta(sides),
+        eval_keys.MOUNTS: {signal: arms[side].base_pose.translation.tolist() for side, signal in joint_signals.items()},
+        **cameras_entry(cameras),
+    }
+    return Embodiment(
+        descriptor=descriptor,
+        observations=observations,
+        commands=commands,
+        prepare_handlers={
+            **{keys.arm_channel(eval_keys.ARM, side): arms[side].sync_move for side in sides},
+            **{keys.arm_channel(eval_keys.GRIPPER, side): arms[side].sync_grip for side in sides},
+        },
+        static_meta=static_meta,
+        # Both drivers emit the identical model; record one copy.
+        meta_source=arms[keys.LEFT_ARM].robot_meta,
+        arm_meta_sources={signal: arms[side].arm_meta for side, signal in joint_signals.items()},
+        ready_handlers={
+            **{keys.arm_channel(eval_keys.ARM, side): arms[side].ready for side in sides},
+            **{name: cam.ready for name, cam in cameras.items()},
+        },
+        # A Protocol cannot also name the pimm.ControlSystem base class of each arm driver.
+        control_systems=(*cameras.values(), *(cast(pimm.ControlSystem, arms[side]) for side in sides)),
+        simulated=False,
+        idle_park_inputs=idle_park_inputs,
     )
 
 
@@ -142,6 +237,8 @@ def trossen(robot_arm, cameras):
         keys.RIGHT_ARM: positronic.cfg.hardware.roboarm.yam_compensation,
     },
     gripper_force_cap_n=None,
+    stream=positronic.cfg.hardware.roboarm.yam_stream,
+    obstacles=positronic.cfg.hardware.roboarm.yam_obstacles,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.zed_x_top.override(resolution='svga', fps=30),
         keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.zed_x_one_left.override(resolution='svga', fps=30),
@@ -154,6 +251,8 @@ def yam_bimanual(
     mounts: dict[str, list[float]],
     compensation: dict[str, 'Compensation'],
     gripper_force_cap_n: float | None,
+    stream: 'StreamTuning',
+    obstacles: 'Obstacles',
     cameras,
     park_after_idle_s: float | None,
     park_tuning: dict[str, 'SettleTuning'],
@@ -161,17 +260,13 @@ def yam_bimanual(
     grasp_tuning: dict[str, 'GraspTuning | None'],
     box: dict[str, 'sk.Box | None'],
 ):
-    """Real bimanual i2rt YAM on two CAN chains.
+    """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
 
-    Per-arm channels are the flat names the whole stack shares: ``robot_state.{side}`` expands into
-    ``robot_state.{side}.q/.dq/.ee_pose`` on record and commands are ``robot_command.{side}`` +
-    ``target_grip.{side}``. ``robot_setpoint.{side}.q/.grip`` records the joints and the grip that the driver sent
-    to that arm, after IK. Each arm is mounted at ``mounts[side]``, so real ``ee_pose`` lands in the world
-    frame the training data uses; static_meta records the mount of every arm built, keyed by the joint
-    signal that drives it. ``compensation[side]`` is the gravity model and the friction that i2rt adds to the PD of
-    that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]`` is how the gripper
-    of that arm closes on an object (see ``yam.Robot``). ``box[side]`` is the workspace box of that arm in the world
-    frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
+    Each arm is mounted at ``mounts[side]``. ``compensation[side]`` is the gravity model and the friction that i2rt
+    adds to the PD of that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]``
+    is how the gripper of that arm closes on an object (see ``yam.Robot``). ``stream`` is how a streamed target moves
+    each arm, and ``obstacles`` what each move of each arm keeps clear of. ``box[side]`` is the workspace box of that
+    arm in the world frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -186,53 +281,13 @@ def yam_bimanual(
             move_tuning=move_tuning[side],
             grasp_tuning=grasp_tuning[side],
             gripper_force_cap_n=gripper_force_cap_n,
+            stream=stream,
+            obstacles=obstacles,
             box=box[side],
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
-    observations = {
-        **{f'{keys.ROBOT_STATE}.{s}': Observation(arm.state, Serializers.robot_state) for s, arm in arms.items()},
-        **{f'{keys.GRIP}.{s}': Observation(arm.grip, None) for s, arm in arms.items()},
-        **{
-            keys.arm_channel(keys.ROBOT_SETPOINT, s): Observation(arm.setpoint, Serializers.setpoint)
-            for s, arm in arms.items()
-        },
-        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
-    }
-    commands = {
-        **{f'{keys.ROBOT_COMMAND}.{s}': Command(arm.commands, Serializers.robot_command) for s, arm in arms.items()},
-        **{f'{keys.TARGET_GRIP}.{s}': Command(arm.target_grip, None) for s, arm in arms.items()},
-    }
-    joint_signals = {side: f'{keys.ROBOT_STATE}.{side}.q' for side in arms}
-    pose_signals = [f'{keys.ROBOT_STATE}.{s}{keys.EE_POSE_SUFFIX}' for s in arms] + [
-        f'{keys.ROBOT_COMMAND}.{s}{keys.POSE_SUFFIX}' for s in arms
-    ]
-    static_meta = {
-        eval_keys.JOINT_SIGNALS: list(joint_signals.values()),
-        eval_keys.POSE_SIGNALS: pose_signals,
-        eval_keys.MOUNTS: {sig: mounts[side] for side, sig in joint_signals.items()},
-        **ee_frames_entry({sig: EEFrame(site=GRIPPER_SITE) for sig in pose_signals}),
-    }
-    return Embodiment(
-        descriptor='yam_bimanual',
-        observations=observations,
-        commands=commands,
-        prepare_handlers={
-            **{f'{eval_keys.ARM}.{s}': arm.sync_move for s, arm in arms.items()},
-            **{f'{eval_keys.GRIPPER}.{s}': arm.sync_grip for s, arm in arms.items()},
-        },
-        static_meta=static_meta,
-        # Both drivers emit the identical model; record one copy.
-        meta_source=arms[keys.LEFT_ARM].robot_meta,
-        arm_meta_sources={sig: arms[side].arm_meta for side, sig in joint_signals.items()},
-        ready_handlers={
-            **{f'{eval_keys.ARM}.{s}': arm.ready for s, arm in arms.items()},
-            **{name: cam.ready for name, cam in cameras.items()},
-        },
-        control_systems=(*cameras.values(), *arms.values()),
-        simulated=False,
-        idle_park_inputs=tuple(arm.idle_park_on for arm in arms.values()),
-    )
+    return bimanual('yam_bimanual', arms, cameras, idle_park_inputs=tuple(arm.idle_park_on for arm in arms.values()))
 
 
 # The yambox station. Its CAN chains carry the names udev gives the two adapters, because `can0` and `can1`
@@ -262,6 +317,7 @@ yam_bimanual_yambox = yam_bimanual.override(
     ),
     grasp_tuning=dict.fromkeys(keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yam_grasp_tuning),
     gripper_force_cap_n=20.0,
+    obstacles=positronic.cfg.hardware.roboarm.yambox_obstacles,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yambox_zed_x_top.override(resolution='svga', fps=30),
         keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yambox_zed_x_one_left.override(resolution='svga', fps=30),
