@@ -165,7 +165,7 @@ class Checker:
     """A checker model on an OpenAI-compatible server at `url`, which answers a yes/no question about pictures, as
     Optimist's `providers.yes_no` asks it."""
 
-    def __init__(self, url: str, model: str = CHECKER_MODEL):
+    def __init__(self, url: str, model: str):
         self._model = model
         self._client = httpx.Client(base_url=url, timeout=CHECKER_TIMEOUT_S)
 

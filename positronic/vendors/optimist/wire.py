@@ -46,7 +46,6 @@ class Field(StrEnum):
     HISTORY_CONTRACT_VERSION = 'observation/expert_history_contract_version'
     PROMPT = 'prompt'
     ACTIONS = 'actions'
-    POLICY_TIMING = 'policy_timing'
 
 
 class StateHistory(BaseModel):

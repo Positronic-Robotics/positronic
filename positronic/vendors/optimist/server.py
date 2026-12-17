@@ -52,7 +52,14 @@ from positronic.vendors.optimist.episode import (
     now_next_prompt,
     request,
 )
-from positronic.vendors.optimist.task_graph import Checker, GraphWalk, TaskGraph, load_task_graphs, task_key
+from positronic.vendors.optimist.task_graph import (
+    CHECKER_MODEL,
+    Checker,
+    GraphWalk,
+    TaskGraph,
+    load_task_graphs,
+    task_key,
+)
 from positronic.vendors.optimist.wire import ACTION_SHAPE, FPS, OptimistServer, ServerMetadata, server_metadata
 
 logger = logging.getLogger(__name__)
@@ -195,15 +202,17 @@ def _warm_request(metadata: ServerMetadata) -> dict[str, Any]:
     return request(history, metadata.state_lags, WARM_PROMPT)
 
 
-@cfn.config(executed_actions=45, graphs_dir=None, checker_url='http://127.0.0.1:8856', max_chunks=5)
+@cfn.config(
+    executed_actions=45, graphs_dir=None, checker_url='http://127.0.0.1:8856', checker_model=CHECKER_MODEL, max_chunks=5
+)
 def optimist_model(
-    url: str, executed_actions: int, graphs_dir: str | None, checker_url: str, max_chunks: int
+    url: str, executed_actions: int, graphs_dir: str | None, checker_url: str, checker_model: str, max_chunks: int
 ) -> OptimistModel:
     """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
 
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir` and asks the
-    checker model at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop. The load waits for
-    each server, then sends Optimist one request, which compiles its model.
+    checker model `checker_model` at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop.
+    The load waits for each server, then sends Optimist one request, which compiles its model.
     """
 
     def optimist_ready() -> bool:
@@ -219,7 +228,7 @@ def optimist_model(
     try:
         if graphs_dir is not None:
             graphs = load_task_graphs(Path(graphs_dir))
-            checker = Checker(checker_url)
+            checker = Checker(checker_url, checker_model)
             _wait_until(checker.ready, f'The checker at {checker_url}')
         run_with_progress(lambda: server.infer(_warm_request(server.metadata)), 'Warming up Optimist')
     except BaseException:
