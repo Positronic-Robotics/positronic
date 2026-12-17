@@ -298,79 +298,6 @@ class TestVideoEncoderSeam:
         assert encoder.sessions[0].ended == 'abort'
 
 
-def _camera_clip(seed: int, frames: int, pan: tuple[int, int], object_speed: int) -> list[np.ndarray]:
-    """A 1280x720 clip like a rig camera at 30 fps: a textured table with flat objects, a moving block, sensor noise.
-
-    ``pan`` moves the view by whole pixels per frame (x, y), as a wrist camera moves.
-    """
-    rng = np.random.default_rng(seed)
-    height, width = 720, 1280
-    canvas_h, canvas_w = height + pan[1] * frames, width + pan[0] * frames
-    canvas = np.full((canvas_h, canvas_w, 3), 128, np.float32)
-    for cell, contrast in ((128, 40), (32, 20), (8, 8)):
-        coarse = rng.normal(0, contrast, (canvas_h // cell + 2, canvas_w // cell + 2, 3)).astype(np.float32)
-        canvas += cv2.resize(coarse, (canvas_w, canvas_h), interpolation=cv2.INTER_CUBIC)
-    for _ in range(12):
-        y, x = rng.integers(0, canvas_h - 80), rng.integers(0, canvas_w - 120)
-        canvas[y : y + rng.integers(30, 80), x : x + rng.integers(40, 120)] = rng.uniform(20, 235, 3)
-    block = cv2.resize(rng.normal(90, 50, (10, 14, 3)).astype(np.float32), (140, 100))
-
-    clip = []
-    for i in range(frames):
-        view = canvas[i * pan[1] : i * pan[1] + height, i * pan[0] : i * pan[0] + width].copy()
-        x, y = 200 + i * object_speed, 300 + int(80 * np.sin(i / 8))
-        view[y : y + 100, x : x + 140] = block
-        view += rng.standard_normal(view.shape, dtype=np.float32) * 2.5
-        clip.append(np.clip(view, 0, 255).astype(np.uint8))
-    return clip
-
-
-def _encode(encoder: LibavEncoder, clip: list[np.ndarray], path: Path) -> int:
-    with VideoSignalWriter(path, path.with_suffix('.parquet'), encoder) as w:
-        for i, frame in enumerate(clip):
-            w.append(frame, Time(**{RECORDED_TIME: 33_333_333 * (i + 1)}))
-    return path.stat().st_size
-
-
-def _yuv420p(frame: np.ndarray) -> np.ndarray:
-    return av.VideoFrame.from_ndarray(frame, format='rgb24').reformat(format='yuv420p').to_ndarray()
-
-
-def _planes(yuv: np.ndarray) -> tuple[np.ndarray, ...]:
-    height, width = yuv.shape[0] * 2 // 3, yuv.shape[1]
-    chroma = yuv[height:].reshape(2, height // 2, width // 2)
-    return yuv[:height], chroma[0], chroma[1]
-
-
-def _plane_ssim(a: np.ndarray, b: np.ndarray) -> float:
-    """SSIM of one plane as ffmpeg's ssim filter computes it: 8x8 windows on a 4-pixel grid."""
-
-    def window_sums(x: np.ndarray) -> np.ndarray:
-        h, w = x.shape[0] // 4 * 4, x.shape[1] // 4 * 4
-        blocks = x[:h, :w].reshape(h // 4, 4, w // 4, 4).sum(axis=(1, 3))
-        return (blocks[:-1, :-1] + blocks[1:, :-1] + blocks[:-1, 1:] + blocks[1:, 1:]).astype(np.float64)
-
-    a, b = a.astype(np.int32), b.astype(np.int32)
-    s1, s2, ss, s12 = window_sums(a), window_sums(b), window_sums(a * a + b * b), window_sums(a * b)
-    c1, c2 = round(0.01**2 * 255**2 * 64), round(0.03**2 * 255**2 * 64 * 63)
-    variance, covariance = ss * 64 - s1 * s1 - s2 * s2, s12 * 64 - s1 * s2
-    ssim = (2 * s1 * s2 + c1) * (2 * covariance + c2) / ((s1 * s1 + s2 * s2 + c1) * (variance + c2))
-    return float(ssim.mean())
-
-
-def _psnr_and_ssim(path: Path, sources: list[np.ndarray]) -> tuple[float, float]:
-    """The average PSNR and the All SSIM that ffmpeg's psnr and ssim filters give for a file against its sources."""
-    squared_error, ssim = 0, 0.0
-    with av.open(str(path)) as container:
-        for frame, source in zip(container.decode(video=0), sources, strict=True):
-            decoded = frame.to_ndarray()
-            squared_error += int(((decoded.astype(np.int32) - source) ** 2).sum(dtype=np.int64))
-            planes = zip(_planes(decoded), _planes(source), strict=True)
-            ssim += sum(_plane_ssim(got, want) * want.size for got, want in planes) / source.size
-    mse = squared_error / (len(sources) * sources[0].size)
-    return float(10 * np.log10(255**2 / mse)), ssim / len(sources)
-
-
 class TestLibavEncoder:
     def test_options_reach_the_codec(self, video_paths):
         encoder = LibavEncoder(options=(('preset', 'ultrafast'), ('bframes', '0')))
@@ -453,6 +380,77 @@ class TestLibavEncoder:
         with pytest.raises(RuntimeError, match='cannot open an encoder session'):
             LibavEncoder(options=(('preset', 'no-such-preset'),)).ensure_available()
 
+    @staticmethod
+    def _camera_clip(seed: int, frames: int, pan: tuple[int, int], object_speed: int) -> list[np.ndarray]:
+        """A 1280x720 clip like a rig camera at 30 fps: a textured table with flat objects, a moving block, noise.
+
+        ``pan`` moves the view by whole pixels per frame (x, y), as a wrist camera moves.
+        """
+        rng = np.random.default_rng(seed)
+        height, width = 720, 1280
+        canvas_h, canvas_w = height + pan[1] * frames, width + pan[0] * frames
+        canvas = np.full((canvas_h, canvas_w, 3), 128, np.float32)
+        for cell, contrast in ((128, 40), (32, 20), (8, 8)):
+            coarse = rng.normal(0, contrast, (canvas_h // cell + 2, canvas_w // cell + 2, 3)).astype(np.float32)
+            canvas += cv2.resize(coarse, (canvas_w, canvas_h), interpolation=cv2.INTER_CUBIC)
+        for _ in range(12):
+            y, x = rng.integers(0, canvas_h - 80), rng.integers(0, canvas_w - 120)
+            canvas[y : y + rng.integers(30, 80), x : x + rng.integers(40, 120)] = rng.uniform(20, 235, 3)
+        block = cv2.resize(rng.normal(90, 50, (10, 14, 3)).astype(np.float32), (140, 100))
+
+        clip = []
+        for i in range(frames):
+            view = canvas[i * pan[1] : i * pan[1] + height, i * pan[0] : i * pan[0] + width].copy()
+            x, y = 200 + i * object_speed, 300 + int(80 * np.sin(i / 8))
+            view[y : y + 100, x : x + 140] = block
+            view += rng.standard_normal(view.shape, dtype=np.float32) * 2.5
+            clip.append(np.clip(view, 0, 255).astype(np.uint8))
+        return clip
+
+    @staticmethod
+    def _yuv420p(frame: np.ndarray) -> np.ndarray:
+        return av.VideoFrame.from_ndarray(frame, format='rgb24').reformat(format='yuv420p').to_ndarray()
+
+    @staticmethod
+    def _encode(encoder: LibavEncoder, clip: list[np.ndarray], path: Path) -> int:
+        with VideoSignalWriter(path, path.with_suffix('.parquet'), encoder) as w:
+            for i, frame in enumerate(clip):
+                w.append(frame, Time(**{RECORDED_TIME: 33_333_333 * (i + 1)}))
+        return path.stat().st_size
+
+    @staticmethod
+    def _psnr_and_ssim(path: Path, sources: list[np.ndarray]) -> tuple[float, float]:
+        """The average PSNR and the All SSIM that ffmpeg's psnr and ssim filters give for a file against its sources."""
+
+        def planes(yuv: np.ndarray) -> tuple[np.ndarray, ...]:
+            height, width = yuv.shape[0] * 2 // 3, yuv.shape[1]
+            chroma = yuv[height:].reshape(2, height // 2, width // 2)
+            return yuv[:height], chroma[0], chroma[1]
+
+        def window_sums(x: np.ndarray) -> np.ndarray:
+            h, w = x.shape[0] // 4 * 4, x.shape[1] // 4 * 4
+            blocks = x[:h, :w].reshape(h // 4, 4, w // 4, 4).sum(axis=(1, 3))
+            return (blocks[:-1, :-1] + blocks[1:, :-1] + blocks[:-1, 1:] + blocks[1:, 1:]).astype(np.float64)
+
+        def plane_ssim(a: np.ndarray, b: np.ndarray) -> float:
+            """SSIM of one plane as ffmpeg's ssim filter computes it: 8x8 windows on a 4-pixel grid."""
+            a, b = a.astype(np.int32), b.astype(np.int32)
+            s1, s2, ss, s12 = window_sums(a), window_sums(b), window_sums(a * a + b * b), window_sums(a * b)
+            c1, c2 = round(0.01**2 * 255**2 * 64), round(0.03**2 * 255**2 * 64 * 63)
+            variance, covariance = ss * 64 - s1 * s1 - s2 * s2, s12 * 64 - s1 * s2
+            ssim = (2 * s1 * s2 + c1) * (2 * covariance + c2) / ((s1 * s1 + s2 * s2 + c1) * (variance + c2))
+            return float(ssim.mean())
+
+        squared_error, ssim = 0, 0.0
+        with av.open(str(path)) as container:
+            for frame, source in zip(container.decode(video=0), sources, strict=True):
+                decoded = frame.to_ndarray()
+                squared_error += int(((decoded.astype(np.int32) - source) ** 2).sum(dtype=np.int64))
+                pairs = zip(planes(decoded), planes(source), strict=True)
+                ssim += sum(plane_ssim(got, want) * want.size for got, want in pairs) / source.size
+        mse = squared_error / (len(sources) * sources[0].size)
+        return float(10 * np.log10(255**2 / mse)), ssim / len(sources)
+
     @pytest.mark.skipif(not NVENC_OPENS, reason='needs a GPU and driver that open an NVENC session')
     def test_nvenc_keeps_libx264_quality_within_1_1_times_its_size(
         self, tmp_path: Path, record_property: Callable[[str, object], None]
@@ -461,12 +459,12 @@ class TestLibavEncoder:
         sizes = {'nvenc': 0, 'x264': 0}
         scores = {}
         for seed, (stream, (pan, object_speed)) in enumerate(streams.items()):
-            clip = _camera_clip(seed, 60, pan, object_speed)
-            sources = [_yuv420p(frame) for frame in clip]
+            clip = self._camera_clip(seed, 60, pan, object_speed)
+            sources = [self._yuv420p(frame) for frame in clip]
             for name, encoder in (('nvenc', video_encoder.nvenc_h264.instantiate()), ('x264', LibavEncoder())):
                 path = tmp_path / f'{stream}.{name}.mp4'
-                sizes[name] += _encode(encoder, clip, path)
-                scores[stream, name] = _psnr_and_ssim(path, sources)
+                sizes[name] += self._encode(encoder, clip, path)
+                scores[stream, name] = self._psnr_and_ssim(path, sources)
 
         ratio = sizes['nvenc'] / sizes['x264']
         record_property('size_ratio', f'{ratio:.4f}')
