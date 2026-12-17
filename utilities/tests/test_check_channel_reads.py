@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from utilities import check_channel_reads
+
 SCRIPT = Path(__file__).resolve().parents[1] / 'check_channel_reads.py'
 
 PROTO = "K = 'k'\nOTHER = f'{K}.other'\nlower = 'not a key'\n\n\ndef read(msg):\n    return msg[K], msg.get(OTHER)\n"
@@ -57,6 +59,13 @@ def test_a_hand_read_outside_the_codec_fails_and_names_the_codec(repo: Path):
     assert done.returncode == 1
     assert 'app.py: 1 reads of pkg.proto:K outside the codec of channel wire' in done.stdout
     assert 'Read the channel through pkg/proto.py.' in done.stdout
+
+
+def test_main_takes_its_arguments_as_a_list(repo: Path, monkeypatch: pytest.MonkeyPatch):
+    write(repo, {'app.py': 'from pkg import proto\n\n\ndef f(msg):\n    return msg[proto.K]\n'})
+    monkeypatch.chdir(repo)
+
+    assert check_channel_reads.main(['--registry', 'channels.toml', '--list', 'reads.json']) == 1
 
 
 def test_each_read_form_counts_and_a_write_does_not(repo: Path):

@@ -30,29 +30,60 @@ import tomllib
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
-READ_CALLS = frozenset({'get', 'pop', 'setdefault'})
 TEST_DIRS = frozenset({'tests', 'test'})
 
-Owner = tuple[str, str]  # (path of the module that defines the constant, its name)
-Reads = dict[str, Counter[str]]  # path -> key -> count
+
+class KeyRef(NamedTuple):
+    """A key as the registry and the list write it: `package.module:NAME`, or `package.module:*`."""
+
+    module: str
+    name: str
+
+    @classmethod
+    def parse(cls, text: str) -> 'KeyRef':
+        module, _, name = text.partition(':')
+        return cls(module, name)
+
+    def __str__(self) -> str:
+        return f'{self.module}:{self.name}'
+
+
+Reads = dict[PurePosixPath, Counter[KeyRef]]
+Listed = dict[PurePosixPath, dict[KeyRef, int]]
 
 
 @dataclass(frozen=True)
 class Channel:
     name: str
-    keys: tuple[str, ...]
-    codec: tuple[str, ...]
-    test: str
+    keys: tuple[KeyRef, ...]
+    codec: tuple[PurePosixPath, ...]
+    test: PurePosixPath
+    test_name: str
+
+
+class Owner(NamedTuple):
+    path: PurePosixPath  # the module that defines the constant
+    name: str
+
+
+class Binding(NamedTuple):
+    module: PurePosixPath
+    name: str | None  # the constant that the import names; None where it names the module
+
+
+class Key(NamedTuple):
+    ref: KeyRef
+    channel: Channel
 
 
 def git(*argv: str) -> str:
     return subprocess.run(['git', *argv], check=True, capture_output=True, text=True).stdout
 
 
-def is_test(path: str) -> bool:
-    p = PurePosixPath(path)
-    return bool(TEST_DIRS & set(p.parts[:-1])) or p.name.startswith('test_') or p.name == 'conftest.py'
+def is_test(path: PurePosixPath) -> bool:
+    return bool(TEST_DIRS & set(path.parent.parts)) or path.name.startswith('test_') or path.name == 'conftest.py'
 
 
 def string_constants(tree: ast.Module) -> set[str]:
@@ -73,100 +104,120 @@ def string_constants(tree: ast.Module) -> set[str]:
 class Tree:
     """The Python files of the checkout, and the module that each import names."""
 
-    def __init__(self, paths: list[str]) -> None:
+    def __init__(self, paths: list[PurePosixPath]) -> None:
         self.paths = set(paths)
-        self.by_module: dict[str, list[str]] = defaultdict(list)
+        self.by_module: dict[str, list[PurePosixPath]] = defaultdict(list)
         for path in paths:
-            parts = path.removesuffix('.py').split('/')
-            parts = parts[:-1] if parts[-1] == '__init__' else parts
+            parts = path.parent.parts if path.stem == '__init__' else path.with_suffix('').parts
             for i in range(len(parts)):
                 self.by_module['.'.join(parts[i:])].append(path)
-        self._parsed: dict[str, ast.Module | None] = {}
-        self._constants: dict[str, set[str]] = {}
-        self._imports: dict[str, dict[str, tuple[str, str | None]]] = {}
+        self._parsed: dict[PurePosixPath, ast.Module] = {}
+        self._constants: dict[PurePosixPath, set[str]] = {}
+        self._imports: dict[PurePosixPath, dict[str, Binding]] = {}
 
-    def parsed(self, path: str) -> ast.Module | None:
+    def parsed(self, path: PurePosixPath) -> ast.Module:
         if path not in self._parsed:
-            try:
-                self._parsed[path] = ast.parse(Path(path).read_bytes(), path)
-            except SyntaxError:
-                self._parsed[path] = None  # the linters of the repo report it
+            self._parsed[path] = ast.parse(Path(path).read_bytes(), str(path))
         return self._parsed[path]
 
-    def constants(self, path: str) -> set[str]:
+    def constants(self, path: PurePosixPath) -> set[str]:
         if path not in self._constants:
-            parsed = self.parsed(path)
-            self._constants[path] = string_constants(parsed) if parsed is not None else set()
+            self._constants[path] = string_constants(self.parsed(path))
         return self._constants[path]
 
-    def module(self, name: str) -> str | None:
+    def module(self, name: str) -> PurePosixPath | None:
         found = self.by_module.get(name, [])
         return found[0] if len(found) == 1 else None
 
-    def imports(self, path: str) -> dict[str, tuple[str, str | None]]:
-        """Each name that the file binds by an import: (module path, None) or (module path, constant name)."""
+    def imports(self, path: PurePosixPath) -> dict[str, Binding]:
+        """Each name that the file binds by an import."""
         if path in self._imports:
             return self._imports[path]
-        bound: dict[str, tuple[str, str | None]] = {}
-        package = path.removesuffix('.py').split('/')[:-1]
-        for node in ast.walk(self.parsed(path) or ast.Module(body=[], type_ignores=[])):
+        bound: dict[str, Binding] = {}
+        package = list(path.parent.parts)
+        for node in ast.walk(self.parsed(path)):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if (found := self.module(alias.name)) is not None:
-                        bound[alias.asname or alias.name] = (found, None)
+                        bound[alias.asname or alias.name] = Binding(found, None)
             elif isinstance(node, ast.ImportFrom):
                 base = node.module or ''
                 if node.level:
                     base = '.'.join(package[: len(package) - node.level + 1] + ([base] if base else []))
                 for alias in node.names:
                     if (found := self.module(f'{base}.{alias.name}' if base else alias.name)) is not None:
-                        bound[alias.asname or alias.name] = (found, None)
+                        bound[alias.asname or alias.name] = Binding(found, None)
                     elif (found := self.module(base)) is not None:
-                        bound[alias.asname or alias.name] = (found, alias.name)
+                        bound[alias.asname or alias.name] = Binding(found, alias.name)
         self._imports[path] = bound
         return bound
 
-    def owner(self, path: str, name: str, depth: int = 0) -> Owner | None:
+    def owner(self, path: PurePosixPath, name: str, depth: int = 0) -> Owner | None:
         """The module that defines the string constant `name` of `path`, through re-exports."""
         if name in self.constants(path):
-            return path, name
+            return Owner(path, name)
         bound = self.imports(path).get(name)
-        if bound is None or bound[1] is None or depth > 8:
+        if bound is None or bound.name is None or depth > 8:
             return None
-        return self.owner(bound[0], bound[1], depth + 1)
+        return self.owner(bound.module, bound.name, depth + 1)
 
 
 def load_registry(text: str) -> list[Channel]:
-    tables = tomllib.loads(text).get('channels', {})
-    return [Channel(name, tuple(t['keys']), tuple(t['codec']), t['test']) for name, t in sorted(tables.items())]
+    channels = []
+    for name, table in sorted(tomllib.loads(text).get('channels', {}).items()):
+        test, _, test_name = table['test'].partition('::')
+        codec = tuple(PurePosixPath(p) for p in table['codec'])
+        keys = tuple(KeyRef.parse(key) for key in table['keys'])
+        channels.append(Channel(name, keys, codec, PurePosixPath(test), test_name))
+    return channels
 
 
-def resolve(channels: list[Channel], tree: Tree) -> tuple[dict[Owner, tuple[str, Channel]], list[str]]:
+def read_list(text: str) -> Listed:
+    listed = json.loads(text)
+    return {PurePosixPath(p): {KeyRef.parse(k): n for k, n in entries.items()} for p, entries in listed.items()}
+
+
+def file_faults(ch: Channel, tree: Tree) -> list[str]:
+    """A codec file or a test function that the channel names and the tree does not have."""
+    faults = [f'channel {ch.name}: codec {p} is not a file of this tree' for p in ch.codec if p not in tree.paths]
+    tests = ast.walk(tree.parsed(ch.test)) if ch.test in tree.paths else ()
+    if not any(isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name == ch.test_name for n in tests):
+        faults.append(f'channel {ch.name}: no test {ch.test_name} in {ch.test}')
+    return faults
+
+
+def key_owners(ch: Channel, tree: Tree) -> tuple[dict[Owner, KeyRef], list[str]]:
+    """The key of each owner constant that the channel names, and each key that names none."""
+    owned: dict[Owner, KeyRef] = {}
+    faults = []
+    for ref in ch.keys:
+        path = tree.module(ref.module)
+        if path is None:
+            faults.append(f'channel {ch.name}: {ref.module} names no single module of this tree')
+            continue
+        for one in sorted(n for n in tree.constants(path) if n.isupper()) if ref.name == '*' else [ref.name]:
+            if (owner := tree.owner(path, one)) is None:
+                faults.append(f'channel {ch.name}: {ref.module} has no string constant {one}')
+            else:
+                owned[owner] = KeyRef(ref.module, one)
+    return owned, faults
+
+
+def resolve(channels: list[Channel], tree: Tree) -> tuple[dict[Owner, Key], list[str]]:
     """The key of each owner constant that a channel names, and each fault of the registry."""
-    keys: dict[Owner, tuple[str, Channel]] = {}
+    keys: dict[Owner, Key] = {}
     faults = []
     for ch in channels:
-        faults += [f'channel {ch.name}: codec {p} is not a file of this tree' for p in ch.codec if p not in tree.paths]
-        test_path, _, test_name = ch.test.partition('::')
-        test_tree = tree.parsed(test_path) if test_path in tree.paths else None
-        tests = ast.walk(test_tree) if test_tree is not None else ()
-        if not any(isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name == test_name for n in tests):
-            faults.append(f'channel {ch.name}: no test {test_name} in {test_path}')
-        for key in ch.keys:
-            module, _, name = key.partition(':')
-            path = tree.module(module)
-            if path is None:
-                faults.append(f'channel {ch.name}: {module} names no single module of this tree')
-                continue
-            names = sorted(n for n in tree.constants(path) if n.isupper()) if name == '*' else [name]
-            for one in names:
-                if (owner := tree.owner(path, one)) is None:
-                    faults.append(f'channel {ch.name}: {module} has no string constant {one}')
-                elif owner in keys:
-                    faults.append(f'{module}:{one} is in channels {keys[owner][1].name} and {ch.name}')
-                else:
-                    keys[owner] = (f'{module}:{one}', ch)
+        owned, key_faults = key_owners(ch, tree)
+        faults += file_faults(ch, tree) + key_faults
+        faults += [
+            f'{ref} is in channels {keys[o].channel.name} and {ch.name}' for o, ref in owned.items() if o in keys
+        ]
+        keys |= {o: Key(ref, ch) for o, ref in owned.items() if o not in keys}
     return keys, faults
+
+
+READ_CALLS = frozenset({'get', 'pop', 'setdefault'})
 
 
 def key_sites(tree: ast.Module) -> list[ast.expr]:
@@ -183,90 +234,91 @@ def key_sites(tree: ast.Module) -> list[ast.expr]:
     return sites
 
 
-def hand_reads(tree: Tree, keys: dict[Owner, tuple[str, Channel]]) -> Reads:
-    reads: Reads = defaultdict(Counter)
+def key_of(node: ast.AST, path: PurePosixPath, tree: Tree, keys: dict[Owner, Key]) -> Key | None:
+    """The channel key that a name or an attribute in `path` refers to."""
+    bound = tree.imports(path)
+    ref = None
+    if isinstance(node, ast.Name):
+        ref = Binding(path, node.id) if node.id in tree.constants(path) else bound.get(node.id)
+    elif isinstance(node, ast.Attribute) and (module := bound.get(ast.unparse(node.value))) and module.name is None:
+        ref = Binding(module.module, node.attr)
+    owner = tree.owner(ref.module, ref.name) if ref is not None and ref.name is not None else None
+    return keys.get(owner) if owner is not None else None
+
+
+def hand_reads(tree: Tree, keys: dict[Owner, Key]) -> Reads:
+    reads: Reads = {}
     for path in sorted(p for p in tree.paths if not is_test(p)):
-        parsed = tree.parsed(path)
-        if parsed is None:
-            continue
-        own = tree.constants(path)
-        bound = tree.imports(path)
-        for site in key_sites(parsed):
-            for node in ast.walk(site):
-                ref: tuple[str, str | None] | None = None
-                if isinstance(node, ast.Name):
-                    ref = (path, node.id) if node.id in own else bound.get(node.id)
-                elif isinstance(node, ast.Attribute) and (module := bound.get(ast.unparse(node.value))):
-                    ref = (module[0], node.attr) if module[1] is None else None
-                owner = tree.owner(ref[0], ref[1]) if ref is not None and ref[1] is not None else None
-                if owner in keys and path not in keys[owner][1].codec:
-                    reads[path][keys[owner][0]] += 1
+        nodes = (node for site in key_sites(tree.parsed(path)) for node in ast.walk(site))
+        found = [key for node in nodes if (key := key_of(node, path, tree, keys)) and path not in key.channel.codec]
+        if found:
+            reads[path] = Counter(key.ref for key in found)
     return reads
 
 
-def compare(reads: Reads, listed: dict[str, dict[str, int]], keys: dict[Owner, tuple[str, Channel]]) -> list[str]:
-    codec = dict(keys.values())
+def compare(reads: Reads, listed: Listed, keys: dict[Owner, Key]) -> list[str]:
+    channel_of = {key.ref: key.channel for key in keys.values()}
     faults = []
     for path in sorted(reads.keys() | listed.keys()):
         found, allowed = reads.get(path, Counter()), listed.get(path, {})
         for key in sorted(found.keys() | allowed.keys()):
             if found[key] > allowed.get(key, 0):
-                ch = codec[key]
+                ch = channel_of[key]
                 faults.append(
                     f'{path}: {found[key]} reads of {key} outside the codec of channel {ch.name}, the list allows '
-                    f'{allowed.get(key, 0)}. Read the channel through {", ".join(ch.codec)}.'
+                    f'{allowed.get(key, 0)}. Read the channel through {", ".join(map(str, ch.codec))}.'
                 )
             elif found[key] < allowed[key]:
                 faults.append(f'{path}: the list allows {allowed[key]} reads of {key}, the code has {found[key]}.')
     return faults
 
 
-def at_base(rev: str, path: str) -> str | None:
-    return git('show', f'{rev}:{path}') if git('ls-tree', rev, '--', path).strip() else None
+def at_base(rev: str, path: PurePosixPath) -> str | None:
+    return git('show', f'{rev}:{path}') if git('ls-tree', rev, '--', str(path)).strip() else None
 
 
-def grown(base: str, registry: str, listing: str, listed: dict[str, dict[str, int]]) -> list[str]:
+def grown(base: str, registry: PurePosixPath, listing: PurePosixPath, listed: Listed) -> list[str]:
     """Each entry that holds more reads than at the merge base, for a key that the base registry has."""
     rev = git('merge-base', base, 'HEAD').strip()
     base_keys = {k for ch in load_registry(at_base(rev, registry) or '') for k in ch.keys}
-    before = json.loads(at_base(rev, listing) or '{}')
+    before = read_list(at_base(rev, listing) or '{}')
     renamed = {}
     for line in git('diff', '-M', '--name-status', rev).splitlines():
         status, *paths = line.split('\t')
         if status.startswith('R'):
-            renamed[paths[1]] = paths[0]
+            renamed[PurePosixPath(paths[1])] = PurePosixPath(paths[0])
     faults = []
     for path, entries in sorted(listed.items()):
         for key, count in sorted(entries.items()):
             was = before.get(renamed.get(path, path), {}).get(key, 0)
-            if count > was and (key in base_keys or f'{key.partition(":")[0]}:*' in base_keys):
+            if count > was and (key in base_keys or KeyRef(key.module, '*') in base_keys):
                 faults.append(f'{path}: the list grows from {was} to {count} reads of {key}. Call the codec.')
     return faults
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--registry', required=True, help='the TOML file of the channels')
     ap.add_argument('--list', required=True, dest='listing', help='the JSON file of the hand reads that may stay')
     ap.add_argument('--base', help='also fail an entry that grows since the merge base with REF')
     ap.add_argument('--write', action='store_true', help='write the list from the working tree')
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     registry, listing = Path(args.registry).resolve(), Path(args.listing).resolve()
     root = Path(git('rev-parse', '--show-toplevel').strip())
     os.chdir(root)
-    tree = Tree([p for p in git('ls-files', '-z', '*.py').split('\0') if p and Path(p).is_file()])
+    tree = Tree([PurePosixPath(p) for p in git('ls-files', '-z', '*.py').split('\0') if p and Path(p).is_file()])
     keys, faults = resolve(load_registry(registry.read_text()), tree)
     reads = hand_reads(tree, keys) if keys else {}
     if args.write and not faults:
-        found = {path: dict(sorted(counts.items())) for path, counts in sorted(reads.items())}
+        found = {str(path): {str(k): n for k, n in sorted(counts.items())} for path, counts in sorted(reads.items())}
         listing.write_text(json.dumps(found, indent=2) + '\n')
         return 0
     if not args.write:
-        listed = json.loads(listing.read_text())
+        listed = read_list(listing.read_text())
         faults += compare(reads, listed, keys)
         if args.base:
-            rel = registry.relative_to(root).as_posix(), listing.relative_to(root).as_posix()
+            rel = PurePosixPath(registry.relative_to(root)), PurePosixPath(listing.relative_to(root))
             faults += grown(args.base, *rel, listed)
     for fault in faults:
         print(fault)
