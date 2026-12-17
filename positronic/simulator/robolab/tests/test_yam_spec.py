@@ -438,3 +438,7 @@ def test_a_pose_command_at_abc_solves_in_the_world_of_abc():
     reached_pos, reached_rot, _ = chain.kinematics(values[:6].astype(float))
     np.testing.assert_allclose(reached_pos + spec.ABC.root_in_world, target_pos, atol=1e-3)
     np.testing.assert_allclose(reached_rot, rot, atol=1e-2)
+
+
+def test_the_abc_station_steps_its_control_at_abc_control_dt():
+    assert spec.ABC.physics_dt * spec.ABC.decimation == pytest.approx(abc_mapping.ABC_CONTROL_DT)
