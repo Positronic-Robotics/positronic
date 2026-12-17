@@ -1147,15 +1147,15 @@ SLOW_SHOULDER_AND_ELBOW = dataclasses.replace(
 )
 
 
+# Far from RAISED on joints 1, 2 and 3: each path asks joints 2 and 3 for more than 2.0 rad/s
+FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
+
+
 def _shoulder_and_elbow_speeds(sent: list[tuple[float, np.ndarray]]) -> np.ndarray:
     """The speeds of joints 2 and 3 between the last commands of each tick in ``sent``."""
     last = dict(sent)
     times, joints = np.array(list(last)), np.array(list(last.values()))
     return np.abs(np.diff(joints, axis=0) / np.diff(times)[:, None])[:, SHOULDER_AND_ELBOW]
-
-
-# Far from RAISED on joints 1, 2 and 3: each path asks joints 2 and 3 for more than 2.0 rad/s
-FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
 
 
 def _record_commands(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, np.ndarray]]:
