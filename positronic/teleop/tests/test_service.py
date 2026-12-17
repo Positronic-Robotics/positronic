@@ -2959,6 +2959,21 @@ def test_scripted_headset_refuses_a_late_matching_state(service):
             page.until(lambda state: state.control, within=0.01)
 
 
+def test_scripted_headset_ends_the_wait_with_no_state_when_a_late_state_does_not_match(service):
+    def delayed(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.03)
+        return httpx.Response(200, json=command.PageState(Phase.RUNNING, False).to_json())
+
+    with (
+        _PagePassingASampleAtEachPoll(service) as server,
+        ws_client.connect(server.url.replace('http:', 'ws:').split('#')[0]) as websocket,
+        httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(delayed)) as client,
+    ):
+        hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
+        page = scripted_headset._Page(client, hand, strict=True)
+        assert page.until(lambda state: state.control, within=0.01) is None
+
+
 @pytest.mark.timeout(10)
 def test_the_scripted_headset_does_not_wait_for_an_unrelated_future_assignment(socket_path):
     service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC)

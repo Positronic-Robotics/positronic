@@ -172,12 +172,13 @@ class _Page:
             remaining = deadline - time.monotonic()
             if self._strict and remaining <= 0:
                 return None
-            state = self.state(remaining if self._strict else math.inf)
-            if self._strict and time.monotonic() > deadline:
-                raise TimeoutError('Late headset page state')
-            if condition(state):
-                return state
+            state = self.state()
             remaining = deadline - time.monotonic()
+            if condition(state):
+                # A state that passes after the deadline does not count in a strict wait.
+                if self._strict and remaining < 0:
+                    raise TimeoutError('Late headset page state')
+                return state
             if remaining <= 0:
                 return None
             time.sleep(min(_STATE_POLL_SEC, remaining))

@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 _ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 # The directory of the robot modules that positronic holds, and the ``RobolabEnv`` subclass of each of its robots.
 ROBOT_DIR = Path(__file__).parent
-ROBOT_ENVS = {keys.DROID: 'droid_env:DroidEnv', keys.YAM: 'yam_env:YamEnv'}
+ROBOT_ENVS = {keys.DROID: 'droid_env:DroidEnv', keys.YAM: 'yam_env:YamEnv', keys.YAM_ABC: 'yam_env:YamAbcEnv'}
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
 
 _ROBOLAB_REPO = 'https://github.com/NVLabs/RoboLab.git'
