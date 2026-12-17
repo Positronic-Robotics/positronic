@@ -65,7 +65,7 @@ def test_a_joint_target_solves_a_pose_and_a_pose_delta_from_the_start_pose():
 
 
 @pytest.mark.parametrize('positions', [np.zeros(2), np.array([0.0, np.nan, 0.0])])
-def test_a_joint_target_that_is_not_finite_joints_of_the_arm_is_refused(positions):
+def test_a_joint_target_that_is_not_finite_joints_of_the_arm_is_refused(positions: np.ndarray):
     with pytest.raises(ValueError, match='not a finite position of 3 joints'):
         _joint_target(command.JointPosition(positions))
 
