@@ -35,7 +35,7 @@ from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
-from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS
+from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS, IK_POS_TOL
 from positronic.drivers.roboarm.models import (
     GRIPPER_SITE,
     YAM_BASE_IN_EARLIER_BASE,
@@ -58,7 +58,6 @@ from positronic.drivers.roboarm.yam.kinematics import (
     FINGER_JOINT_NAMES,
     FINGER_OPENINGS,
     FINGERTIP_BODIES,
-    IK_POS_TOL,
     YamKinematics,
 )
 from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
@@ -633,6 +632,19 @@ def test_an_idle_park_that_stops_against_an_object_holds_there_reads_error_and_p
     assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
     assert 'something blocks it' in caplog.text
     assert not rig.vendor.released_at
+
+
+def test_an_arm_whose_idle_park_stopped_gets_no_idle_park_again_after_a_grip_command(rig):
+    rig.raise_arm()
+    _block_joints_2_and_3_at(rig, 0.3)
+    rig.tick(20)
+    stopped_at = rig.vendor._pos[:6].copy()
+    _block_joints_2_and_3_at(rig, 0.0)  # the operator takes the object away
+    rig.grip.push(0.7)
+    rig.tick(5)  # past the idle time
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], stopped_at, atol=0.005)
+    assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
 
 
 def test_a_ready_call_takes_an_arm_whose_park_stopped_to_the_start_pose(world, rig):
@@ -3936,13 +3948,17 @@ def test_a_chain_stop_stays_on_the_state_and_the_grip_until_a_ready_call_opens_t
     assert 'Its CAN link tells no cause' in str(_last(rig.states))
     reopened = FakeYam()
     rig.driver._connect = lambda channel, sim, compensation: reopened
-    answer = _readier(world, rig)(None)
-    rig.tick(0.1)
-    rig.ready()
-    assert answer.result() is None
-    np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=0.005)
+    ready = _readier(world, rig)
+    opened = ready(None)
+    _until_answered(rig, opened)
+    with pytest.raises(DeviceFault, match='fell when its chain was lost'):
+        opened.result()
     for emitter in (rig.states, rig.grips):
         assert not isinstance(_last(emitter), pimm.SignalError)
+    answer = ready(None)
+    _until_answered(rig, answer)
+    assert answer.result() is None
+    np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=0.005)
 
 
 def test_a_move_after_the_motors_stop_answering_is_answered_with_an_e_stop_fault(world, rig):
@@ -4548,6 +4564,185 @@ def test_a_recover_call_whose_start_move_misses_answers_the_miss(world, rig):
     assert answered.value.kind is FaultKind.ARM
     assert isinstance(answered.value.__cause__, TimeoutError)
     assert _last(rig.states).status == RobotStatus.ERROR
+
+
+# An arm that fell onto the table: joints 2 and 3 rest above their stops, and joint 1 is turned.
+FALLEN = np.array([0.4, 0.5, 0.3, 0.0, 0.2, 0.0])
+
+
+def test_an_arm_that_lies_away_from_its_parking_pose_at_the_open_holds_where_it_lies_and_reads_error(rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    rig.tick(5)  # past the idle time
+
+    assert _last(rig.states).status == RobotStatus.ERROR
+    np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005)
+    np.testing.assert_allclose(_asked(rig), np.tile(FALLEN, (len(rig.vendor.targets), 1)), atol=0.005)
+
+
+def test_the_shutdown_releases_an_arm_that_the_open_holds_where_it_lies_with_no_park(rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    rig.finish()
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], FALLEN, atol=0.005)
+
+
+def test_an_open_that_a_hot_motor_refuses_holds_an_arm_that_lies_away_from_its_parking_pose(rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.vendor.temp_rotor[2] = 60.0
+    rig.tick(10)
+
+    assert rig.vendor.closed
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], FALLEN, atol=0.005)
+
+
+def test_the_shutdown_parks_an_arm_that_a_call_moved_from_where_the_open_held_it(world, rig):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    answer = _recoverer(world, rig)(None)
+    _until_answered(rig, answer)
+    answer.result()
+    rig.finish()
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+
+
+@pytest.mark.parametrize('event', ['stops short', 'world stop', 'lost chain'])
+def test_a_lift_that_ends_short_of_the_start_pose_holds_the_arm_and_the_shutdown_releases_it_there(world, rig, event):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+    _recoverer(world, rig)(None)
+    rig.tick(1)
+    lifted_to = rig.vendor._pos[:6].copy()
+    assert np.max(np.abs(lifted_to - FALLEN)) > 0.1 and np.max(np.abs(lifted_to - RAISED)) > 0.1
+    if event == 'stops short':
+        rig.vendor.stuck = True
+        rig.tick(10)
+        assert _last(rig.states).status == RobotStatus.ERROR
+    elif event == 'lost chain':
+        rig.vendor.stop_loop()
+        rig.tick(1)
+    rig.finish()
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], lifted_to, atol=0.02)
+
+
+# The calls that lift an arm that holds where it fell: a person asks for each, and the console guards it with a press
+LIFT_CALLS = {'ready', 'recover'}
+
+
+def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
+    """A message or a call on each other input of the driver, which must move no arm that holds where it fell."""
+    mover = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
+    wire_call(world, mover, rig.driver.sync_move)
+    bounds = pimm.calls.ControlSystemCaller[Any, str | None](rig.driver)
+    wire_call(world, bounds, rig.driver.set_bounds)
+    gripper = _gripper(world, rig)
+    return {
+        'commands': lambda: rig.commands.push(command.JointPosition(RAISED)),
+        'sync_move': lambda: mover(command.JointPosition(RAISED)),
+        'servo_on': lambda: (rig.servo_on.push(True), rig.commands.push(command.JointPosition(RAISED))),
+        'target_grip': lambda: rig.grip.push(0.7),
+        'sync_grip': lambda: gripper(0.3),
+        'idle_park_on': lambda: (rig.idle_park_on.push(False), rig.idle_park_on.push(True)),
+        'power_off': lambda: rig.power_off.push(True),
+        'gripper_force_cap_n': lambda: rig.gripper_force_cap.push(5.0),
+        'set_bounds': lambda: bounds(None),
+        'other_claim': lambda: None,  # read only by the guard between two arms, which only holds an arm back
+    }
+
+
+def test_no_input_but_a_lift_call_moves_an_arm_that_holds_where_it_fell(world, rig):
+    inputs = _hold_inputs(world, rig)
+    ports = {
+        name
+        for name, port in vars(rig.driver).items()
+        if isinstance(port, pimm.ControlSystemReceiver | pimm.calls.ControlSystemHandler)
+    }
+    assert ports == inputs.keys() | LIFT_CALLS, 'say in _hold_inputs how a new input of the driver respects the hold'
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+
+    for name, send in inputs.items():
+        answer = send()
+        rig.tick(3)  # past the idle time
+        assert _last(rig.states).status == RobotStatus.ERROR, name
+        np.testing.assert_allclose(rig.vendor._pos[:6], FALLEN, atol=0.005, err_msg=f'{name} moved the held arm')
+        if name == 'sync_move':
+            with pytest.raises(DeviceFault, match='holds where it fell'):
+                answer.result()
+
+
+def test_an_arm_that_lies_near_its_parking_pose_at_the_open_moves_to_the_start_pose(rig):
+    rig.vendor._pos[:6] = np.full(6, 0.09)
+    rig.ready()
+
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+
+
+def test_an_open_moves_an_arm_within_a_wider_parked_within_rad_to_the_start_pose():
+    vendor = FakeYam()
+    vendor._pos[:6] = FALLEN
+    rig = Rig(driver=yam.Robot(connect=lambda channel, sim, compensation: vendor, parked_within_rad=0.6))
+    rig.ready()
+
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    np.testing.assert_allclose(vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+    rig.loop.close()
+
+
+@pytest.mark.parametrize('within_rad', [0, -0.1, float('nan')])
+def test_an_invalid_parked_within_rad_is_rejected(within_rad):
+    with pytest.raises(ValueError, match='parked_within_rad'):
+        yam.Robot(parked_within_rad=within_rad)
+
+
+@pytest.mark.parametrize('call', ['ready', 'recover'])
+def test_a_call_moves_an_arm_that_the_open_holds_where_it_lies_to_the_start_pose(world, rig, call):
+    rig.vendor._pos[:6] = FALLEN
+    rig.ready()
+
+    answer = (_readier(world, rig) if call == 'ready' else _recoverer(world, rig))(None)
+    _until_answered(rig, answer)
+
+    answer.result()
+    np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+
+
+@pytest.mark.parametrize('error', [SILENT_MOTOR, None], ids=['motors-silent', 'loop-stopped'])
+@pytest.mark.parametrize('held', [False, True], ids=['raised', 'held'])
+@pytest.mark.parametrize('lies_at', [FALLEN, PARK], ids=['away-from-park', 'at-park'])
+def test_a_call_that_opens_the_chain_again_after_a_fall_holds_the_arm_where_it_lies_and_says_why(
+    world, rig, lies_at, held, error
+):
+    if held:
+        rig.vendor._pos[:6] = FALLEN
+        rig.ready()
+    else:
+        rig.raise_arm()
+    rig.vendor.stop_loop(error)
+    rig.tick(1)
+    fallen = FakeYam()
+    fallen._pos[:6] = lies_at
+    rig.driver._connect = lambda channel, sim, compensation: fallen
+
+    recover = _recoverer(world, rig)
+    answer = recover(None)
+    _until_answered(rig, answer)
+
+    with pytest.raises(DeviceFault, match='fell when its chain was lost') as answered:
+        answer.result()
+    assert answered.value.kind is FaultKind.ARM
+    np.testing.assert_allclose(fallen._pos[:6], lies_at, atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
+
+    lift = recover(None)
+    _until_answered(rig, lift)
+    lift.result()
+    np.testing.assert_allclose(fallen._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
 
 
 _START_MOVE_LOG = 'Moving the arm to the start pose'
@@ -6851,7 +7046,9 @@ def test_the_arm_meta_names_the_stall_force_of_i2rts_gripper_limiter_with_no_cap
 
 @pytest.mark.extra('yam')
 def test_the_arm_meta_names_a_gripper_force_cap_sent_during_a_blocking_move(world, monkeypatch):
-    chain, _ = _gripper_chain(monkeypatch)
+    chain, motors = _gripper_chain(monkeypatch)
+    motors.pos[:6] = 0.0  # at the parking pose: the open holds an arm away from it, and a held arm takes no move
+    chain.update()
     rig = Rig(gripper_force_cap_n=SQUEEZE_CAP_N)
     rig.driver._connect = lambda channel, sim, compensation: chain
     rig.ready()

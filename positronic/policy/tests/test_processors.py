@@ -734,6 +734,7 @@ def test_an_overrun_skips_all_but_the_last_due_waypoint_and_counts_the_skip(exec
         f'{prefix}.{eval_keys.SCHEDULED}': 5,
         f'{prefix}.{eval_keys.EMITTED}': 4,
         f'{prefix}.{eval_keys.DROPPED}': 1,
+        f'{prefix}.{eval_keys.LATE_SUM_MS}': 50.0,
         f'{prefix}.{eval_keys.LATE_P50_MS}': 0.0,
         f'{prefix}.{eval_keys.LATE_P90_MS}': pytest.approx(35.0),
         f'{prefix}.{eval_keys.LATE_MAX_MS}': 50.0,

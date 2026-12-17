@@ -300,7 +300,11 @@ def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds
         run.chain.stop_at, run.chain.motor_chain.running = None, True
         opened = ready(None)
         run.run_for(30.0, until=opened.done)
-        opened.result()
+        with pytest.raises(DeviceFault, match='fell when its chain was lost'):
+            opened.result()
+        lifted = ready(None)
+        run.run_for(30.0, until=lifted.done)
+        lifted.result()
         run.commands.push(ACROSS)
         run.run_for(3.0)
     assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
