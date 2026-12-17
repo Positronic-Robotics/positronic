@@ -260,8 +260,8 @@ class _EpisodeTelemetry:
         """Copy the schedule's account from the policy's recorded metadata onto the open episode span."""
         if self._span is None:
             return
-        held = {attr: policy_meta[name] for attr, name in self._SCHEDULE_ATTRS.items() if name in policy_meta}
-        telemetry.set_attrs(self._span, **held)
+        account = {attr: policy_meta[name] for attr, name in self._SCHEDULE_ATTRS.items() if name in policy_meta}
+        telemetry.set_attrs(self._span, **account)
 
     @staticmethod
     def _at_or_above(histogram: list[int]) -> list[int]:
