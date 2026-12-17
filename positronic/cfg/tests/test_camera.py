@@ -15,6 +15,7 @@ def _no_camera_matrix_settings(monkeypatch):
         camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV,
         camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV,
         camera.FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV,
+        camera.FRANKA_ZED_DEPTH_MODE_ENV,
     ):
         monkeypatch.delenv(env, raising=False)
 
@@ -154,6 +155,58 @@ def test_the_uvc_driver_refuses_a_stream_that_it_cannot_send(monkeypatch):
 
     with pytest.raises(ValueError, match="not view='right'"):
         camera.sideview_left.override(view='right').instantiate()
+
+
+def _sdk_driver(monkeypatch) -> None:
+    """Set the rig's ZED driver to the ZED SDK, give each camera a serial, and make `SLCamera` a record of the
+    arguments it gets."""
+    monkeypatch.delenv(camera.FRANKA_ZED_DRIVER_ENV, raising=False)
+    monkeypatch.setitem(sys.modules, 'positronic.drivers.camera.zed', types.SimpleNamespace(SLCamera=dict))
+    for env, serial in (
+        (camera.FRANKA_WRIST_ZED_SERIAL_ENV, 11),
+        (camera.FRANKA_LEFT_ZED_SERIAL_ENV, 22),
+        (camera.FRANKA_RIGHT_ZED_SERIAL_ENV, 33),
+    ):
+        monkeypatch.setenv(env, str(serial))
+
+
+DEPTH_SETTINGS = ('depth_mode', 'depth_size', 'depth_every', 'depth_step_mm')
+
+
+@pytest.mark.parametrize('cameras', [camera.droid_left, camera.droid_right], ids=['left', 'right'])
+def test_a_depth_mode_setting_gives_each_exterior_camera_depth_at_416x234_on_every_second_frame_in_2_mm_steps(
+    monkeypatch, cameras
+):
+    _sdk_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, 'ultra')
+
+    built = {name: config.instantiate() for name, config in cameras.items()}
+
+    for name in (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2):
+        assert {setting: built[name][setting] for setting in DEPTH_SETTINGS} == {
+            'depth_mode': 'ultra',
+            'depth_size': (416, 234),
+            'depth_every': 2,
+            'depth_step_mm': 2,
+        }
+    assert built[keys.WRIST_IMAGE]['depth_mode'] == 'none'
+    assert camera.franka_depth_cameras.instantiate() == (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+
+
+def test_with_no_depth_mode_setting_no_camera_computes_depth_and_the_rig_observes_none(monkeypatch):
+    _sdk_driver(monkeypatch)
+
+    assert {config.instantiate()['depth_mode'] for config in camera.droid_3cam.values()} == {'none'}
+    assert camera.franka_depth_cameras.instantiate() == ()
+
+
+def test_the_uvc_driver_refuses_a_depth_mode_and_names_the_setting(monkeypatch):
+    _uvc_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, '22')
+    monkeypatch.setenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, 'ultra')
+
+    with pytest.raises(RuntimeError, match=f'Unset {camera.FRANKA_ZED_DEPTH_MODE_ENV}'):
+        camera.droid_3cam[keys.EXTERIOR_IMAGE].instantiate()
 
 
 def test_each_sided_droid_declares_the_three_camera_observation_keys():

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Hardware
+- A three-camera DROID rig observes the depth of its two exterior cameras where `FRANKA_ZED_DEPTH_MODE` names a depth mode of the ZED SDK, such as `ultra`. Each exterior camera then sends depth in uint16 millimetres at 416x234, on every second frame, in 2 mm steps, under `depth.exterior` and `depth.exterior_2` (`keys.depth_of`). With the setting unset, no camera computes depth, as before. The plain USB video driver refuses a depth mode.
+
 ### Teleop
 - Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
 - The WebXR banner prints the pairing key only to a terminal. When the output is a pipe or a log, the URL ends in `#key=<key>`, and the banner names the key file or `pairing_key`.
