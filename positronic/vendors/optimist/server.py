@@ -22,6 +22,7 @@ from platform_client.policy_container import WARMUP_DEADLINE_S
 from websockets.exceptions import WebSocketException
 
 from pimm.logging import init_logging
+from positronic import geom
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import run_with_progress, wait_for_subprocess_ready
 from positronic.offboard.spec import Model, PolicyDeployment
@@ -41,15 +42,7 @@ from positronic.policy.processors import (
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
 from positronic.vendors.optimist.codecs import OnDone, PromptMode, Rig
-from positronic.vendors.optimist.episode import (
-    HISTORY_SECONDS,
-    NS,
-    ChunkClock,
-    History,
-    Sample,
-    now_next_prompt,
-    request,
-)
+from positronic.vendors.optimist.episode import HISTORY_SECONDS, NS, ChunkClock, History, Sample, request
 from positronic.vendors.optimist.task_graph import (
     CHECKER_MODEL,
     Checker,
@@ -65,7 +58,10 @@ from positronic.vendors.optimist.wire import (
     OptimistError,
     OptimistServer,
     ServerMetadata,
+    bimanual_state,
+    now_next_prompt,
     server_metadata,
+    task_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -96,7 +92,7 @@ class _Episode:
 
     def prompt(self, task: str) -> str:
         if self.walk is None:
-            return now_next_prompt(task, None)
+            return now_next_prompt(task_text(task), None)
         assert self.walk.step is not None, 'A done walk has no prompt'
         return self.walk.step.prompt
 
@@ -192,9 +188,9 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
 
 # The prompt of the warm-up request.
 WARM_PROMPT = 'Now: pick up the cup.'
-# A valid pose for a request with no robot: both grasp points at the origin, the identity rotation, closed grippers
+# A valid state for a request with no robot: both grasp points at the origin, the identity rotation, closed grippers
 # (`yam_policy.PLACEHOLDER_BIMANUAL_EEF_POSE`).
-PLACEHOLDER_POSES = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] * 2, dtype=np.float32)
+PLACEHOLDER_STATE = bimanual_state([(geom.Transform3D.identity, 0.0)] * 2)
 
 
 def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
@@ -203,7 +199,7 @@ def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
     composite = np.zeros((codecs.TILE_SHAPE[0], len(codecs.Camera) * codecs.TILE_SHAPE[1], 3), dtype=np.uint8)
     # Two samples, so the history reaches back far enough.
     for time_s in (0.0, 2 * HISTORY_SECONDS):
-        history.push(Sample(round(time_s * NS), composite, PLACEHOLDER_POSES))
+        history.push(Sample(round(time_s * NS), composite, PLACEHOLDER_STATE))
     return request(history, metadata.state_lags, WARM_PROMPT)
 
 

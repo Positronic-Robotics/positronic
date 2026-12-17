@@ -21,7 +21,7 @@ from positronic.policy.codecs import AbsolutePositionAction, ChangeEEFrame, Code
 from positronic.policy.codecs.metadata import ACTION
 from positronic.utils import check_rgb_frame
 from positronic.vendors import optimist
-from positronic.vendors.optimist.wire import FPS
+from positronic.vendors.optimist.wire import FPS, bimanual_state
 
 _QUAT = geom.Rotation.Representation.QUAT
 
@@ -70,7 +70,7 @@ class Camera(StrEnum):
 
 
 @dataclass(frozen=True)
-class View:
+class CameraCrop:
     """How Optimist's client makes the tile of one camera (`yam_policy.build_composited_observation`).
 
     The client cuts the window that its training crops hold on average: the aspect ratio of the tile, `scale` of the
@@ -104,12 +104,12 @@ class View:
         return np.clip(tile, 0, 255).astype(np.uint8)
 
 
-# The views of Optimist's client: it keeps 65 % of the top camera and 95 % of each wrist camera, whose windows sit low,
+# The crops of Optimist's client: it keeps 65 % of the top camera and 95 % of each wrist camera, whose windows sit low,
 # toward the gripper (`TRAINING_CROP_SCALES`, `video_observation.mean_camera_crop_window`).
-VIEWS = {
-    Camera.TOP: View(keys.EXTERIOR_IMAGE, scale=0.65, vertical_position=0.5),
-    Camera.LEFT_WRIST: View(keys.WRIST_LEFT_IMAGE, scale=0.95, vertical_position=0.75),
-    Camera.RIGHT_WRIST: View(keys.WRIST_RIGHT_IMAGE, scale=0.95, vertical_position=0.75),
+CROPS = {
+    Camera.TOP: CameraCrop(keys.EXTERIOR_IMAGE, scale=0.65, vertical_position=0.5),
+    Camera.LEFT_WRIST: CameraCrop(keys.WRIST_LEFT_IMAGE, scale=0.95, vertical_position=0.75),
+    Camera.RIGHT_WRIST: CameraCrop(keys.WRIST_RIGHT_IMAGE, scale=0.95, vertical_position=0.75),
 }
 
 
@@ -133,14 +133,13 @@ class OnDone(StrEnum):
 
 
 def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:
-    """Per arm, left first: the grasp-point position, the xyzw quaternion of the gripper axes, and the opening (1 =
-    open, where positronic's grip is 1 = closed)."""
-    rows = []
+    """Optimist's state of the gripper poses in `inputs`. Its opening is 1 for open, where positronic's grip is 1 for
+    closed."""
+    arms = []
     for arm in keys.BIMANUAL_ARMS:
         pose = geom.Transform3D.from_vector(np.asarray(inputs[keys.arm_signal(keys.EE_POSE, arm)]), _QUAT)
-        grip = float(inputs[keys.arm_channel(keys.GRIP, arm)])
-        rows.append(np.concatenate([pose.translation, pose.rotation.as_quat_xyzw, [1.0 - grip]]))
-    return np.concatenate(rows).astype(np.float32)
+        arms.append((pose, 1.0 - float(inputs[keys.arm_channel(keys.GRIP, arm)])))
+    return bimanual_state(arms)
 
 
 # The columns of each arm in a row of Optimist's actions: the position, the Rot6D (the first two columns of the
@@ -177,14 +176,14 @@ class OptimistObservationCodec(Codec):
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         frames = {}
-        for camera, view in VIEWS.items():
-            frames[camera] = np.asarray(inputs[view.key])
-            check_rgb_frame(frames[camera], f"image '{view.key}'")
+        for camera, crop in CROPS.items():
+            frames[camera] = np.asarray(inputs[crop.key])
+            check_rgb_frame(frames[camera], f"image '{crop.key}'")
         finished = {
             timing[policy_keys.CALL_ID]: timing[policy_keys.ELAPSED_SEC] for timing in inputs[policy_keys.CALL_TIMINGS]
         }
         return {
-            optimist.COMPOSITE: np.concatenate([VIEWS[camera].tile(frame) for camera, frame in frames.items()], axis=1),
+            optimist.COMPOSITE: np.concatenate([CROPS[camera].tile(frame) for camera, frame in frames.items()], axis=1),
             optimist.FRAMES: frames,
             optimist.POSES: gripper_poses(inputs),
             optimist.TASK: inputs[keys.TASK],

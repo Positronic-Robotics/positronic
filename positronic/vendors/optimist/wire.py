@@ -8,6 +8,7 @@ with a traceback when the server fails. The names are those of Optimist's `yam_i
 
 import logging
 import time
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -16,6 +17,8 @@ from positronic_model_server.serialization import deserialize, serialize
 from pydantic import BaseModel, ConfigDict, field_validator
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
+
+from positronic import geom
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,9 @@ NOW_NEXT_FLORA_V2 = {
 }
 # The state that the requests carry: the gripper poses of both arms.
 BIMANUAL_EEF = 'bimanual_eef'
+# The state, and each row of the state history, holds per arm, left first: the grasp-point position, the xyzw
+# quaternion of the gripper axes, and the opening (1 = open) (`yam_kinematics.joints_to_bimanual_eef`).
+ARM_STATE_WIDTH = 8
 # Each chunk holds 90 actions of 20 values, at 30 Hz.
 ACTION_SHAPE = (90, 20)
 FPS = 30.0
@@ -44,6 +50,30 @@ BUSY_PREFIX = 'Server busy:'
 # The wait before each new try of a request that a busy server refused, and the most tries after the first.
 BUSY_WAIT_S = 0.5
 BUSY_RETRIES = 20
+
+
+def bimanual_state(arms: Sequence[tuple[geom.Transform3D, float]]) -> np.ndarray:
+    """The state of the gripper pose and the opening of each arm, left first."""
+    rows = [np.concatenate([pose.translation, pose.rotation.as_quat_xyzw, [opening]]) for pose, opening in arms]
+    return np.concatenate(rows).astype(np.float32)
+
+
+def grasp_points(state: np.ndarray) -> np.ndarray:
+    """The grasp-point position of each arm in `state`, one row per arm."""
+    return state.reshape(-1, ARM_STATE_WIDTH)[:, :3]
+
+
+def task_text(task: str) -> str:
+    """The words of `task` with single spaces, as a prompt holds them. A task graph files its task by this text."""
+    return ' '.join(task.split())
+
+
+def now_next_prompt(now: str, next_step: str | None) -> str:
+    """`Now: <now>.`, and `Next: <next_step>.` unless `now` is the last step (`prompt_style.now_next_prompt`)."""
+    parts = [f'Now: {now.rstrip(".")}.']
+    if next_step is not None:
+        parts.append(f'Next: {next_step.rstrip(".")}.')
+    return ' '.join(parts)
 
 
 class Field(StrEnum):

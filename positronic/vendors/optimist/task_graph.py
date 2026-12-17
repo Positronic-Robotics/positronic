@@ -26,7 +26,7 @@ from positronic_model_server.serialization import pillow_jpeg
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from positronic.vendors.optimist.codecs import Camera
-from positronic.vendors.optimist.episode import now_next_prompt
+from positronic.vendors.optimist.wire import now_next_prompt, task_text
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +38,9 @@ LESSONS_FILE = 'lessons.json'
 class View(StrEnum):
     """The pictures that the checker gets for a step: one camera, or both wrist cameras."""
 
-    TOP = 'top'
-    LEFT_WRIST = 'left_wrist'
-    RIGHT_WRIST = 'right_wrist'
+    TOP = Camera.TOP.value
+    LEFT_WRIST = Camera.LEFT_WRIST.value
+    RIGHT_WRIST = Camera.RIGHT_WRIST.value
     BOTH_WRISTS = 'both_wrists'
 
     @property
@@ -67,11 +67,6 @@ VIEW_DESCRIPTIONS = {
         "gripper's fingers."
     ),
 }
-
-
-def task_key(task: str) -> str:
-    """The text of a task as the graphs file it: its words with single spaces."""
-    return ' '.join(task.split())
 
 
 class Step(BaseModel):
@@ -120,7 +115,7 @@ class TaskGraph(BaseModel):
 
 
 def load_task_graphs(directory: Path) -> dict[str, TaskGraph]:
-    """The task graphs of the JSON files in `directory`, by `task_key` of their task. A directory that is missing or
+    """The task graphs of the JSON files in `directory`, by `task_text` of their task. A directory that is missing or
     holds no graph, and a file that is not a valid graph, raise."""
     if not directory.is_dir():
         raise FileNotFoundError(f'There is no task graph directory {directory}')
@@ -132,7 +127,7 @@ def load_task_graphs(directory: Path) -> dict[str, TaskGraph]:
             graph = TaskGraph.model_validate_json(path.read_text())
         except ValidationError as error:
             raise ValueError(f'{path} is not a valid task graph: {error}') from error
-        key = task_key(graph.task)
+        key = task_text(graph.task)
         if key in graphs:
             raise ValueError(f'Two files in {directory} hold a graph of {key!r}')
         graphs[key] = graph
@@ -305,7 +300,7 @@ class GraphWalk:
 
 
 class TaskGraphs:
-    """The task graphs of a server by `task_key` of their task, and the checker that their walks ask. A step that plays
+    """The task graphs of a server by `task_text` of their task, and the checker that their walks ask. A step that plays
     `max_chunks` chunks with no yes ends its loop."""
 
     def __init__(self, graphs: dict[str, TaskGraph], checker: Checker, max_chunks: int):
@@ -319,7 +314,7 @@ class TaskGraphs:
 
     def walk(self, task: str) -> GraphWalk:
         """A new walk through the graph of `task`."""
-        graph = self._graphs.get(task_key(task))
+        graph = self._graphs.get(task_text(task))
         if graph is None:
             raise ValueError(f'No task graph for {task!r}; the graphs are for {self.tasks}')
         return GraphWalk(graph, self._checker, self._max_chunks)

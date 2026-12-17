@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from positronic.vendors.optimist.wire import HISTORY_CONTRACT_VERSION, Field
+from positronic.vendors.optimist.wire import HISTORY_CONTRACT_VERSION, Field, grasp_points
 
 HISTORY_FRAMES = 16
 HISTORY_SECONDS = 1.5
@@ -25,8 +25,6 @@ SETTLE_TIMEOUT_S = 2.0
 # A time this much before the first sample is still on it (`past_samples.START_TIME_TOLERANCE_S`).
 START_TOLERANCE_NS = 1
 NS = 1e9
-# The columns of the grasp-point positions in the gripper poses.
-_POSITIONS = (slice(0, 3), slice(8, 11))
 
 
 def to_ns(seconds: Sequence[float] | np.ndarray) -> np.ndarray:
@@ -38,14 +36,6 @@ def frame_offsets_s() -> np.ndarray:
     """The offsets of the history composites from now, oldest first: 16 frames spread over the 1.5 s before now."""
     spacing = HISTORY_SECONDS / HISTORY_FRAMES
     return -HISTORY_SECONDS + spacing * np.arange(HISTORY_FRAMES)
-
-
-def now_next_prompt(now: str, next_step: str | None) -> str:
-    """`Now: <now>.`, and `Next: <next_step>.` unless `now` is the last step (`prompt_style.now_next_prompt`)."""
-    parts = [f'Now: {now.rstrip(".")}.']
-    if next_step is not None:
-        parts.append(f'Next: {next_step.rstrip(".")}.')
-    return ' '.join(parts)
 
 
 @dataclass(frozen=True)
@@ -112,7 +102,7 @@ class History:
         if then.time_ns >= now.time_ns:
             return np.inf
         seconds = (now.time_ns - then.time_ns) / NS
-        return max(float(np.linalg.norm(now.poses[arm] - then.poses[arm])) / seconds for arm in _POSITIONS)
+        return float(np.linalg.norm(grasp_points(now.poses) - grasp_points(then.poses), axis=1).max()) / seconds
 
 
 class ChunkClock:

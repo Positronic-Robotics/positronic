@@ -6,7 +6,7 @@ NOTICE states its licence."""
 COMPOSITE = 'optimist.composite'
 # The camera frames of one sample, by `codecs.Camera`, for the checker.
 FRAMES = 'optimist.frames'
-# Per arm, left first: the grasp-point position, the xyzw quaternion of the gripper axes, and the opening (1 = open).
+# Optimist's state of the gripper poses (`wire.bimanual_state`).
 POSES = 'optimist.poses'
 TASK = 'optimist.task'
 # The client's clock at the sample, in nanoseconds.

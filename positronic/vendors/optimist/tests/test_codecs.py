@@ -48,9 +48,9 @@ def _codec(mode: PromptMode = PromptMode.INSTRUCTION, rig: Rig = Rig.ABC_SIM):
 
 def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
     # The windows that Optimist's `crop_window_pixels` gives in a 640x360 frame for 192x256 tiles.
-    assert codecs.VIEWS[Camera.TOP].window == (63, 164, 234, 312)
-    assert codecs.VIEWS[Camera.LEFT_WRIST].window == (14, 92, 342, 456)
-    assert codecs.VIEWS[Camera.RIGHT_WRIST].window == (14, 92, 342, 456)
+    assert codecs.CROPS[Camera.TOP].window == (63, 164, 234, 312)
+    assert codecs.CROPS[Camera.LEFT_WRIST].window == (14, 92, 342, 456)
+    assert codecs.CROPS[Camera.RIGHT_WRIST].window == (14, 92, 342, 456)
 
 
 def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():
@@ -63,11 +63,11 @@ def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():
 
 def test_a_tile_holds_only_the_window_of_its_view():
     # A frame of the source size, bright inside the window of the top view and dark outside it.
-    top, left, height, width = codecs.VIEWS[Camera.TOP].window
+    top, left, height, width = codecs.CROPS[Camera.TOP].window
     frame = np.zeros((360, 640, 3), dtype=np.uint8)
     frame[top : top + height, left : left + width] = 255
 
-    np.testing.assert_array_equal(codecs.VIEWS[Camera.TOP].tile(frame), np.full((192, 256, 3), 255, dtype=np.uint8))
+    np.testing.assert_array_equal(codecs.CROPS[Camera.TOP].tile(frame), np.full((192, 256, 3), 255, dtype=np.uint8))
 
 
 def test_the_poses_are_per_arm_the_grasp_point_the_xyzw_quaternion_of_optimists_axes_and_the_opening():

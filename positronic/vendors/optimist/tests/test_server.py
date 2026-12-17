@@ -126,6 +126,17 @@ def test_the_first_chunk_waits_for_one_and_a_half_seconds_of_history(start_serve
     assert sent['observation/expert_history_contract_version'] == 2
 
 
+def test_the_instruction_prompt_holds_the_words_of_the_task_with_single_spaces(start_server):
+    stand_in = OptimistStandIn()
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        client = _Client(session)
+        for _ in range(FIRST_CHUNK_CALL + 1):
+            client.step(**{keys.TASK: '  put the cup\non  the plate '})
+
+    (sent,) = _session_requests(stand_in)
+    assert sent['prompt'] == 'Now: put the cup on the plate.'
+
+
 def test_the_history_holds_the_sample_nearest_each_offset_and_ties_go_to_the_earlier_one(start_server):
     stand_in = OptimistStandIn()
     with _model(stand_in) as model, _session(start_server, model) as session:
