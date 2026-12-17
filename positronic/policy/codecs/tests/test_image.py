@@ -323,7 +323,7 @@ def _image(h, w):
     return np.zeros((h, w, 3), dtype=np.uint8)
 
 
-_CAMERAS = ('image.wrist', 'image.exterior', 'image.exterior_2')
+_CAMERAS = ('camera_a', 'camera_b', 'camera_c')
 _SHRINK = component('restrict_image_size', version=1, width=320, height=180)
 _PLAYER = component('trajectory_player', version=1, replan_on_error=True)
 _EVERY_SAMPLE = component(
