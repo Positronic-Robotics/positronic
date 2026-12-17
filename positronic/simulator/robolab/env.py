@@ -22,7 +22,10 @@ The wire contract:
   score only after it fails once (``subtask_credit``).
 - ``gt_state`` (``keys.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
   frame of ``_ENV_IN_WORLD``; rotation in the world frame) and whether the contact sensor of the robot's gripper label
-  (``_gripper``) touches it; and RoboLab's progress through each condition chain of the current subtask.
+  (``_gripper``) touches it; RoboLab's progress through each condition chain of the current subtask; and, after the
+  first step of the episode, whether each condition of every subtask holds.
+- The robot meta of a reset holds the subtasks of the task (``keys.SUBTASKS``), as ``subtask_credit.SubtaskSpec``
+  values, so that the conditions of ``gt_state`` can be scored again after the run.
 - ``--task-lib`` adds a task library (``task_catalog``) to the server: its tasks run by name beside the
   benchmark. The robot module states whether the camera sets of the library's ``cameras.py`` join its own.
 """
@@ -33,6 +36,7 @@ import sys
 import tempfile
 from abc import abstractmethod
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +161,8 @@ class RobolabEnv(EnvProtocol):
         self._objects: list[str] = []
         self._links: dict[str, tuple[str, str]] = {}  # ``link_pose.articulation_links`` of the world
         self._subtask_recorder: Any = None
+        self._credit: subtask_credit.SubtaskCredit | None = None
+        self._subtasks: list[subtask_credit.SubtaskSpec] = []
         self._success_tail: success_tail.SuccessTail | None = None
         self._shown_chains: list[Any] = []  # each slot's chain machine at the last frame
         self._episode = 0  # the number of the current episode, counted by resets
@@ -256,10 +262,13 @@ class RobolabEnv(EnvProtocol):
         self._links = link_pose.articulation_links(self._world)
         # None for a task without subtasks: RoboLab adds no term for it.
         self._subtask_recorder = self._env.recorder_manager.get_term(SubtaskCompletionRecorderTerm)
+        self._credit = None
+        self._subtasks = []
         if self._subtask_recorder is not None:
-            self._gate_subtask_credit(self._subtask_recorder)
+            self._credit = self._gate_subtask_credit(self._subtask_recorder)
+            self._subtasks = [subtask_credit.SubtaskSpec.of(s) for s in self._subtask_recorder.subtasks]
 
-    def _gate_subtask_credit(self, recorder: Any) -> None:
+    def _gate_subtask_credit(self, recorder: Any) -> subtask_credit.SubtaskCredit:
         """Put ``subtask_credit.SubtaskCredit`` on the subtask conditions of the task. The recorder steps the chain
         machines in ``record_post_step``, so the credit observes each step there first. Each reset of the recorder's
         chain machines, RoboLab's resets in place among them, starts the credit of those clones again."""
@@ -277,6 +286,7 @@ class RobolabEnv(EnvProtocol):
 
         recorder.record_post_step = observed_post_step
         recorder.reset = credited_reset
+        return credit
 
     def _disable_colliders(self) -> None:
         """Take each collider of ``_DISABLED_COLLIDERS`` in every scene clone out of the physics."""
@@ -295,7 +305,11 @@ class RobolabEnv(EnvProtocol):
 
     @abstractmethod
     def _robot_meta(self) -> dict[str, Any]:
-        """The ``robot_meta`` of a reset."""
+        """The meta of the robot in the ``robot_meta`` of a reset."""
+
+    def _reset_meta(self) -> dict[str, Any]:
+        """The ``robot_meta`` of a reset: the meta of the robot, and the subtasks of the task."""
+        return {**self._robot_meta(), keys.SUBTASKS: [asdict(subtask) for subtask in self._subtasks]}
 
     @abstractmethod
     def _action(self, actions: dict[int, dict[str, Any]]) -> torch.Tensor:
@@ -382,7 +396,7 @@ class RobolabEnv(EnvProtocol):
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: o} for o in observed],
             protocol.FRAME_META: self._meta,
-            protocol.FRAME_ROBOT_META: self._robot_meta(),
+            protocol.FRAME_ROBOT_META: self._reset_meta(),
             protocol.FRAME_CONTROL_DT: self._control_dt,
         }
 
@@ -412,7 +426,7 @@ class RobolabEnv(EnvProtocol):
         return {
             protocol.SLOTS: {slot: {protocol.FRAME_OBS: observed}},
             protocol.FRAME_META: self._meta,
-            protocol.FRAME_ROBOT_META: self._robot_meta(),
+            protocol.FRAME_ROBOT_META: self._reset_meta(),
             protocol.FRAME_CONTROL_DT: self._control_dt,
         }
 
@@ -519,6 +533,7 @@ class RobolabEnv(EnvProtocol):
             for name in self._objects:
                 state[f'.{keys.GT_STATE_OBJECTS}.{name}.{keys.GT_STATE_GRIPPER_CONTACT}'] = name in touched
             state.update(self._progress(slot))
+            state.update(self._conditions(slot))
         return states
 
     def _progress(self, slot: int) -> dict[str, bool]:
@@ -548,6 +563,22 @@ class RobolabEnv(EnvProtocol):
                 name, _params = get_callable_info(condition)
                 progress[f'{prefix}.{group}.{index}.{name}'] = bool(condition_done)
         return progress
+
+    def _conditions(self, slot: int) -> dict[str, bool]:
+        """Per condition of every subtask, whether it held for the slot at the last step that the credit observed.
+
+        Empty before the first step of the episode and for a task without subtasks.
+        """
+        if self._credit is None or not self._credit.observed(slot):
+            return {}
+        holding = self._credit.holding(slot)
+        conditions = {}
+        for number, subtask in enumerate(self._subtask_recorder.subtask_state_machines[slot].subtasks):
+            for group, chain in subtask.conditions.items():
+                prefix = f'.{keys.GT_STATE_CONDITIONS}.{number}.{group}'
+                for index, (condition, _score) in enumerate(chain):
+                    conditions[f'{prefix}.{index}.{subtask_credit.condition_name(condition)}'] = condition in holding
+        return conditions
 
     def _observe(
         self, obs: dict[str, Any], subtask: np.ndarray, slots: list[int], *, reset: bool

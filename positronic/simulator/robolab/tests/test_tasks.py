@@ -9,11 +9,13 @@ from typing import Any
 import numpy as np
 import pytest
 from eval_vocabulary.episode import (
+    GT_STATE_CONDITIONS,
     GT_STATE_GRIPPER_CONTACT,
     GT_STATE_OBJECTS,
     GT_STATE_POSE,
     GT_STATE_PROGRESS,
     GT_STATE_SIGNAL,
+    ROBOLAB_SUBTASKS,
     SUBTASK_SIGNAL,
 )
 
@@ -232,7 +234,11 @@ def test_the_env_writes_the_scene_state_in_the_layout_that_a_labeler_reads():
         GT_STATE_POSE,
         GT_STATE_GRIPPER_CONTACT,
     ]
-    assert robolab_keys.GT_STATE_PROGRESS == GT_STATE_PROGRESS
+    assert [robolab_keys.GT_STATE_PROGRESS, robolab_keys.GT_STATE_CONDITIONS] == [
+        GT_STATE_PROGRESS,
+        GT_STATE_CONDITIONS,
+    ]
+    assert robolab_keys.SUBTASKS == ROBOLAB_SUBTASKS
     recorded = dict(expand_suffixed(GT_STATE_SIGNAL, _GT_STATE))
     assert f'{GT_STATE_SIGNAL}.{GT_STATE_OBJECTS}.banana.{GT_STATE_POSE}' in recorded
 
