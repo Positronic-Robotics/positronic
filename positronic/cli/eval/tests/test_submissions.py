@@ -92,10 +92,12 @@ def test_status_prints_no_score_for_a_failed_run_that_published_no_episodes(plat
     assert capsys.readouterr().out.splitlines() == [
         f'submission {ID} errored',
         '  resolved: None',
+        '  resumes: None',
         '  reason_code: policy_oom',
         '  reason: out of memory',
         '  started_at: None',
         '  scores: None',
+        '  combined_scores: None',
         '  artifacts: None',
         "  episodes: {'total': 0, 'done': 0, 'outstanding': 0}",
         '  runs: []',

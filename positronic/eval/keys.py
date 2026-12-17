@@ -50,6 +50,8 @@ INSTRUCTION = vocabulary.INSTRUCTION
 UNIVERSE = 'eval.universe'
 EMBODIMENT = 'eval.embodiment'
 TIMEOUT = 'eval.timeout'
+# The config that built the rig, with the defaults of each target and each secret redacted.
+RIG_CONFIG = 'rig.config'
 
 # A trial's place in its eval's sweep, stamped into every trial's params and recorded in its episode's
 # statics. ``SEED`` also rides an env's reset token, where absent means the env draws its own.

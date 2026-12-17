@@ -162,7 +162,7 @@ The `robot_command` field says what the arm is asked to do. Build one of the com
 | `CartesianPosition` | `pose`: `geom.Transform3D` | Target end-effector pose |
 | `JointPosition` | `positions`: float32 (7,) | Target joint angles (radians) |
 | `JointDelta` | `velocities`: float32 (7,) | Joint velocity command |
-| `CartesianDelta` | `delta`, `frame`: `geom.Transform3D` | Relative motion, composed onto the pose the arm is at when it lands; `frame` is the frame `delta` is expressed in |
+| `CartesianDelta` | `delta`, `frame`: `geom.Transform3D` | Relative motion, composed onto the pose the arm is at when it lands, or onto its last commanded pose on an arm that stands off its command; `frame` is the frame `delta` is expressed in |
 
 Every command also takes an optional `mode`, the control law it asks to execute under:
 `PositionControl(stiffness=...)` for a position servo, or `Impedance(kq, kqd, kx, kxd, frame)` for the hybrid
@@ -192,9 +192,10 @@ The prefix that `RTCSchedule` sends to the model holds `end` like any other comm
 `EndOnField` refuses a malformed value when its element plays. When using `PackFields` with
 `SplitActionChunk`, include a per-step field named `end` in the output layout.
 
-A rig with more than one arm names every channel after the arm that owns it: observations arrive as
-`robot_state.left.ee_pose` and `grip.left`, and an action carries `robot_command.left` alongside
-`target_grip.left`. An arm your action omits holds its last command.
+A rig with more than one arm puts the name of the arm after each channel, in its observations and in its actions.
+For example, the end-effector pose of the left arm arrives as `robot_state.left.ee_pose`. An arm your action omits
+holds its last command. [Signals of a robot with more than one arm](../positronic/MULTI_ARM.md) gives the rule for
+these names.
 
 ### State the end-effector frame
 

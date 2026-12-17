@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import logging
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -17,13 +18,14 @@ from pimm.tests.testing import MockClock, wire_call
 from positronic import geom, telemetry
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.cfg.hardware.roboarm import DROID_WRIST_CAMERA
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
+from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -42,6 +44,8 @@ PAST_J4 = _park_with_j4(-0.05)
 IMPEDANCE = command.Impedance(kq=(40.0,) * 7, kqd=(4.0,) * 7, kx=(750.0,) * 6, kxd=(37.0,) * 6)
 QUAT = geom.Rotation.Representation.QUAT
 TURN = geom.Rotation.from_euler([0.1, -0.2, 0.3])
+# The longest that a recovery of `FakeArm` waits for a control box that does not answer, so a test ends.
+RECOVERY_WAIT_LIMIT_S = 1.0
 # The emergency stop (x31), released and pressed.
 CLEAR = 'Active'
 STOPPED = 'Inactive'
@@ -58,6 +62,7 @@ class Call(StrEnum):
     SET_COLLISION_BEHAVIOR = 'set_collision_behavior'
     SET_CONTROL_MODE = 'set_control_mode'
     INVERSE_KINEMATICS = 'inverse_kinematics'
+    FORWARD_KINEMATICS = 'forward_kinematics'
     SET_LOAD = 'set_load'
     SET_WORKSPACE_BOUNDS = 'set_workspace_bounds'
     OPEN_BRAKES = 'open_brakes'
@@ -68,13 +73,13 @@ class Call(StrEnum):
     REBOOT = 'reboot'
 
 
-class _StatusFromCpp:
-    """A goal status as pybind11 hands one back: equal to the canonical member, and not identical to it.
+class _MemberFromCpp:
+    """An enum member as pybind11 hands one back: equal to the canonical member, and not identical to it.
 
     The type in play is the stub on a default sync, and the real pybind11 enum with the franka extra.
     """
 
-    def __init__(self, member: 'franka.pf.GoalStatus'):
+    def __init__(self, member: 'franka.pf.GoalStatus | franka.pf.RobotMode'):
         self._member = member
 
     def __eq__(self, other: object) -> bool:
@@ -95,8 +100,8 @@ class _Goal:
     reason: str | None
 
     @property
-    def status(self) -> _StatusFromCpp:
-        return _StatusFromCpp(self._status)
+    def status(self) -> _MemberFromCpp:
+        return _MemberFromCpp(self._status)
 
 
 # A goal the arm would not take, and one it did.
@@ -117,6 +122,7 @@ class _ArmState:
     bindings: dict[str, int] = field(default_factory=dict)
     deepest: dict[str, float] = field(default_factory=dict)
     committed_target: np.ndarray | None = None
+    robot_mode: _MemberFromCpp = field(default_factory=lambda: _MemberFromCpp(franka.pf.RobotMode.Idle))
 
 
 class _SideKind(Enum):
@@ -143,6 +149,8 @@ class _Bounds:
     sides: list[_Side]
     base_pose: np.ndarray
     hash: str
+    touch_speed: float = 0.05
+    press_cap: float = 10.0
 
 
 def _held_bounds(bounds) -> _Bounds:
@@ -154,8 +162,14 @@ def _held_bounds(bounds) -> _Bounds:
         for side in bounds.sides
     ]
     base_pose = np.asarray(bounds.base_pose, dtype=np.float64)
-    digest = hashlib.sha256(repr(([dataclasses.astuple(side) for side in sides], base_pose.tolist())).encode())
-    return _Bounds(sides, base_pose, digest.hexdigest()[:16])
+    numbers = (base_pose.tolist(), bounds.touch_speed, bounds.press_cap)
+    digest = hashlib.sha256(repr(([dataclasses.astuple(side) for side in sides], numbers)).encode())
+    return _Bounds(sides, base_pose, digest.hexdigest()[:16], bounds.touch_speed, bounds.press_cap)
+
+
+def _flange_at(q: np.ndarray) -> geom.Transform3D:
+    """The flange pose that ``FakeArm`` solves for the joints ``q``: a made-up map, distinct per joint vector."""
+    return geom.Transform3D(np.array([0.4, 0.0, 0.3]) + 0.1 * np.asarray(q, dtype=np.float64)[:3], TURN)
 
 
 class FakeArm:
@@ -165,13 +179,17 @@ class FakeArm:
     set, is what every call but ``stop`` raises, ``ik_raises`` what only the solver raises,
     ``recover_raises`` what only ``recover_from_errors`` raises, and ``stop_raises`` what only ``stop``
     raises; ``error`` is the vendor fault flag every state carries beside ``error_message``, and
-    ``recover_clears`` whether a recovery puts it back to 0.
+    ``recover_clears`` whether a recovery puts it back to 0. ``robot_mode`` is the mode every state carries; a
+    recovery takes the arm out of ``Reflex``. ``during_recovery``, once set, runs inside each ``recover_from_errors``,
+    as the time that a recovery blocks the caller. ``recover_waits_for``, once set, is an event that
+    ``recover_from_errors`` waits on for up to ``RECOVERY_WAIT_LIMIT_S``, as a control box that does not answer.
     """
 
     def __init__(self, q, *, polls_to_reach: int = 2, goal_status: 'franka.pf.GoalStatus | None' = None):
         self.q = np.asarray(q, dtype=np.float64)
         self.error = 0
         self.error_message = ''
+        self.robot_mode = franka.pf.RobotMode.Idle
         self.calls: list[Call] = []
         self.targets: list[np.ndarray] = []
         self.modes: list[Any] = []
@@ -179,6 +197,8 @@ class FakeArm:
         self.raises_once: Exception | None = None
         self.ik_raises: Exception | None = None
         self.recover_raises: Exception | None = None
+        self.during_recovery: Callable[[], None] | None = None
+        self.recover_waits_for: threading.Event | None = None
         self.stop_raises: Exception | None = None
         self.recover_clears = False
         self.polls_to_reach = polls_to_reach
@@ -192,6 +212,12 @@ class FakeArm:
         self.deepest: dict[str, float] = {}
         self.committed_target: np.ndarray | None = None
         self.ik_targets: list[np.ndarray] = []
+        # The joint speeds every state reports, and what only the forward kinematics raises.
+        self.dq = np.zeros(7)
+        self.fk_raises: Exception | None = None
+        # The arguments of the last `set_collision_behavior` and `set_load` calls.
+        self.collision_thresholds: dict[str, list[float]] = {}
+        self.load: tuple = ()
 
     def _record(self, call: Call) -> None:
         self.calls.append(call)
@@ -205,7 +231,7 @@ class FakeArm:
         self._record(Call.STATE)
         return _ArmState(
             self.q.copy(),
-            np.zeros(7),
+            self.dq.copy(),
             self.flange_pose.copy(),
             np.zeros(6),
             self.error,
@@ -214,6 +240,7 @@ class FakeArm:
             dict(self.bindings),
             dict(self.deepest),
             self.committed_target,
+            _MemberFromCpp(self.robot_mode),
         )
 
     def goal(self) -> _Goal:
@@ -233,8 +260,14 @@ class FakeArm:
 
     def recover_from_errors(self) -> bool:
         self._record(Call.RECOVER_FROM_ERRORS)
+        if self.during_recovery is not None:
+            self.during_recovery()
+        if self.recover_waits_for is not None:
+            self.recover_waits_for.wait(RECOVERY_WAIT_LIMIT_S)
         if self.recover_raises is not None:
             raise self.recover_raises
+        if self.robot_mode == franka.pf.RobotMode.Reflex:
+            self.robot_mode = franka.pf.RobotMode.Idle
         if self.recover_clears:
             self.error, self.error_message = 0, ''
         return self.error == 0
@@ -249,6 +282,7 @@ class FakeArm:
 
     def set_collision_behavior(self, **thresholds) -> None:
         self._record(Call.SET_COLLISION_BEHAVIOR)
+        self.collision_thresholds = thresholds
 
     def inverse_kinematics_with_limits(self, pose) -> np.ndarray:
         self._record(Call.INVERSE_KINEMATICS)
@@ -257,12 +291,19 @@ class FakeArm:
             raise self.ik_raises
         return self.q.copy()
 
+    def forward_kinematics(self, q) -> np.ndarray:
+        self._record(Call.FORWARD_KINEMATICS)
+        if self.fk_raises is not None:
+            raise self.fk_raises
+        return _flange_at(q).as_vector(QUAT)
+
     def set_control_mode(self, mode) -> None:
         self._record(Call.SET_CONTROL_MODE)
         self.modes.append(mode)
 
     def set_load(self, *load) -> None:
         self._record(Call.SET_LOAD)
+        self.load = load
 
     def set_workspace_bounds(self, bounds) -> None:
         """Hold ``bounds``, a ``pf.WorkspaceBounds``, or no box for None; raise as pf does while a move is in flight."""
@@ -276,11 +317,13 @@ class FakeArm:
 
 # The safe inputs as the lab control box reports them while the arm moves under a policy.
 MOVING = {'guidingEnableButton': 'Inactive', 'x31': 'Active', 'x32': 'Inactive', 'x33': 'Inactive', 'x4': 'Inactive'}
+# The safe inputs as the lab control box reports them in SafetyError, with nobody at the arm.
+IN_SAFETY_ERROR = dict.fromkeys(MOVING, 'Active')
 
 
 class FakeDesk:
-    """In-memory ``Desk``: records every prepare, brake, FCI and reboot operation the driver asked for, records that
-    the session released control, and reports whatever ``safe_inputs`` holds.
+    """In-memory ``Desk``: records every prepare, brake, FCI and reboot operation the driver asked for, records whether
+    the last session released control, and reports whatever ``safe_inputs`` holds.
 
     An operation named in ``raises`` raises the exception it maps to. ``safety_error``, ``fsoe_error``,
     ``programming_mode`` and ``holder`` script the control box states that only a reboot clears, where
@@ -310,6 +353,8 @@ class FakeDesk:
         self.status_reads = 0
         # The Desk login that holds robot control, where a session of the driver does not.
         self.holder: str | None = None
+        # The error that the release of control raises, where Desk does not answer it.
+        self.release_refused: Exception | None = None
         self.reboot_clears = True
         # What a reboot does to the box beside clearing it, as a test scripts it.
         self.on_reboot: Callable[[], None] = lambda: None
@@ -320,10 +365,13 @@ class FakeDesk:
         if self.holder is not None:
             raise franka.ControlHeldElsewhere('192.0.2.1', self.holder)
         self.entries += 1
+        self.released = False
         self._ended = False
         return self
 
     def __exit__(self, *exc_info) -> bool:
+        if self.release_refused is not None:
+            raise self.release_refused
         self.released = True
         return False
 
@@ -385,6 +433,9 @@ class FakeDesk:
             franka.SAFE_INPUT_STATE: dict(self.safe_inputs),
             franka.BRAKE_STATE: brakes,
             franka.TIME_TO_TD2: self.time_to_td2,
+            franka.SAFETY_CONTROLLER_STATUS: franka.SAFETY_ERROR if self.safety_error else 'Work',
+            # The reason that `prepare` names in its SafetyControllerError.
+            franka.SAFETY_CONTROLLER_STATUS_REASON: {'scripted': self.safety_error},
             franka.RECOVERABLE_ERRORS: {
                 franka.FSOE_CONNECTION_ERROR: self.fsoe_error,
                 franka.ControlBoxFault.GENERIC_JOINT_ERROR: self.generic_joint_error,
@@ -753,6 +804,29 @@ def test_the_brakes_close_once_no_command_comes_for_the_idle_time(desk):
 
     braking = [c for c in arm.calls[mark:] if c in (Call.STOP, Call.CLOSE_BRAKES)]
     assert braking == [Call.STOP, Call.CLOSE_BRAKES], 'the brakes closed on an arm the control loop still drives'
+
+
+def test_an_idle_brake_lock_that_desk_refuses_streams_the_fault_and_the_run_goes_on(desk, world, monkeypatch):
+    driver = _driver(FakeArm(PARK), brake_after_idle_s=30.0)
+    clock = MockClock()
+    states = RecordingEmitter()
+    driver.state._bind(states, clock=clock)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    desk.raises[Call.CLOSE_BRAKES] = RuntimeError('500 Server Error for url: /desk/api/joints/lock')
+
+    clock.advance(30.0)
+    next(loop)
+
+    error = states.emitted[-1][1]
+    assert str(error).startswith(franka.NO_CONNECTION) and '500 Server Error' in str(error), error
+    del desk.raises[Call.CLOSE_BRAKES]
+    _reconnect_to(monkeypatch, FakeArm(PARK))
+    answer = _recoverer(world, driver)(None)
+    clock.advance(franka.Robot._CONTROL_CALL_PERIOD_S)
+    next(loop)
+    assert answer.result() is RecoveryOutcome.CLEARED
 
 
 def test_a_command_opens_the_brakes_the_idle_time_closed(desk):
@@ -1164,6 +1238,13 @@ def _stop_short(world, driver: franka.Robot, arm: FakeArm, loop) -> None:
     arm.goal_status = None
 
 
+def _paced(loop: Iterator[pimm.Command], clock: MockClock) -> Iterator[pimm.Command]:
+    """``loop`` with ``clock`` moved on by the control call period before each tick, so each tick reads the calls."""
+    for wait in loop:
+        yield wait
+        clock.advance(franka.Robot._CONTROL_CALL_PERIOD_S)
+
+
 def test_a_console_recover_call_that_clears_makes_an_arm_that_stopped_short_read_available(world):
     """The console reads the streamed status to decide whether a person may start an episode. A clear the arm
     answers CLEARED leaves it holding where it is, so ERROR would keep Start off until a move nobody can send."""
@@ -1172,7 +1253,7 @@ def test_a_console_recover_call_that_clears_makes_an_arm_that_stopped_short_read
     states = RecordingEmitter()
     clock = MockClock()
     driver.state._bind(states, clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(2):  # through the opening move
         next(loop)
     _stop_short(world, driver, arm, loop)
@@ -1187,6 +1268,74 @@ def test_a_console_recover_call_that_clears_makes_an_arm_that_stopped_short_read
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+def test_an_arm_in_reflex_with_no_error_flag_reads_error_and_the_driver_recovers_it(caplog):
+    """A reflex with an empty reflex list leaves the arm in Reflex with error 0, and the arm refuses every streamed
+    target. The driver reads ERROR and recovers on its own, as for a reflex that sets the error flag."""
+    caplog.set_level(logging.WARNING, logger=franka.__name__)
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(2):  # through the opening move
+        next(loop)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    feed.push(command.JointPosition(positions=PARK))
+    next(loop)
+
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
+
+    feed.push(command.JointPosition(positions=JOGGED))
+    next(loop)
+
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    np.testing.assert_allclose(arm.targets[-1], JOGGED)
+    assert caplog.messages.count(f'Robot error: {franka.EMPTY_REFLEX}') == 1
+
+
+def test_a_ready_call_recovers_an_arm_in_reflex_with_no_error_flag(desk, world):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    ready = _readier(world, driver)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+
+    answer = ready(None)
+    next(loop)
+
+    assert answer.result() is None
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
+
+
+def test_a_sync_move_recovers_an_arm_that_enters_reflex_with_no_error_flag(world):
+    arm = FakeArm(PARK, polls_to_reach=3)
+    driver = _driver(arm, manage_desk=False)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(2):  # through the opening move
+        next(loop)
+    answer = _mover(world, driver)(command.JointPosition(JOGGED))
+    next(loop)  # the move goes out
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+    next(loop)
+
+    assert not answer.done()
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+    assert arm.robot_mode == franka.pf.RobotMode.Idle
+
+
 def test_a_console_recover_call_that_does_not_clear_leaves_the_arm_reading_error(world, monkeypatch):
     """Only a clear that worked lifts the mark: a recovery that leaves the fault keeps the arm reading ERROR."""
     arm = FakeArm(PARK)
@@ -1194,7 +1343,7 @@ def test_a_console_recover_call_that_does_not_clear_leaves_the_arm_reading_error
     states = RecordingEmitter()
     clock = MockClock()
     driver.state._bind(states, clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(2):  # through the opening move
         next(loop)
     _stop_short(world, driver, arm, loop)
@@ -1918,6 +2067,174 @@ def test_a_cartesian_command_is_solved_for_the_flange_under_the_gripper_site(des
     np.testing.assert_allclose(solved.as_matrix, (target * FLANGE_TO_GRIPPER.inv).as_matrix, atol=1e-12)
 
 
+# How far an arm at rest under impedance stands off the target it committed: above it, and off it in joint space.
+REST_STANDOFF_M = np.array([0.0, 0.0, 0.0015])
+REST_STANDOFF_RAD = np.array([0.0, 0.002, 0.0, -0.002, 0.0, 0.001, 0.0])
+ONE_MM_DOWN = command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, -0.001])))
+SMALL_JOINT_STEP = np.array([0.0, -0.001, 0.0, 0.001, 0.0, 0.0, 0.0])
+
+
+def _parked_off_its_target(arm: FakeArm, **kwargs) -> tuple[ManualCommandReceiver, Iterator[pimm.Command]]:
+    """A run of ``arm`` past its opening move, with the arm at rest off the park target it committed."""
+    driver = _driver(arm, **kwargs)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    np.testing.assert_array_equal(arm.targets[-1], PARK)
+    arm.committed_target = PARK  # pf commits a target that no box shortens as it is
+    arm.q = PARK + REST_STANDOFF_RAD
+    committed = _flange_at(PARK)
+    arm.flange_pose = geom.Transform3D(committed.translation + REST_STANDOFF_M, committed.rotation).as_vector(QUAT)
+    return feed, loop
+
+
+def _solved_flange(arm: FakeArm) -> geom.Transform3D:
+    return geom.Transform3D.from_vector(arm.ik_targets[-1], QUAT)
+
+
+def test_a_cartesian_delta_moves_the_committed_pose_of_an_arm_that_rests_above_it(desk):
+    """A 1 mm jog down from the measured pose of an arm that rests 1.5 mm above its target would move it up."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+
+    feed.push(ONE_MM_DOWN)
+    for _ in range(2):
+        next(loop)
+
+    committed = _flange_at(PARK)
+    one_mm_below = geom.Transform3D(committed.translation - [0.0, 0.0, 0.001], committed.rotation)
+    np.testing.assert_allclose(_solved_flange(arm).as_matrix, one_mm_below.as_matrix, atol=1e-9)
+
+
+def test_a_joint_delta_moves_the_committed_joints_of_an_arm_that_rests_off_them(desk):
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + SMALL_JOINT_STEP, atol=1e-12)
+
+
+def test_a_cartesian_delta_after_a_recovery_moves_the_measured_pose(desk):
+    """A recovery stops the arm where it stands, off the target committed before it, so a jog starts from the arm."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    arm.error, arm.error_message, arm.recover_clears = 1, 'cartesian_reflex', True
+    next(loop)
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+
+    feed.push(ONE_MM_DOWN)
+    for _ in range(2):
+        next(loop)
+
+    measured = geom.Transform3D.from_vector(arm.flange_pose, QUAT)
+    np.testing.assert_allclose(_solved_flange(arm).translation, measured.translation - [0.0, 0.0, 0.001], atol=1e-6)
+
+
+def test_a_joint_delta_after_the_brakes_closed_for_idle_time_moves_the_measured_joints(desk):
+    """A stop moves the reference of the arm to the measured joints, so the arm no longer holds its committed target."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm, brake_after_idle_s=30.0)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    clock = MockClock()
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.committed_target = PARK
+    arm.goal_status = franka.pf.GoalStatus.REACHED  # the fake arm then rests where it stands
+    arm.q = PARK + REST_STANDOFF_RAD
+    next(loop)  # the driver reads the arm at rest off its target
+    clock.advance(30.0)
+    next(loop)
+    assert Call.CLOSE_BRAKES in desk.calls
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + REST_STANDOFF_RAD + SMALL_JOINT_STEP, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    'goal', [franka.pf.GoalStatus.IN_FLIGHT, franka.pf.GoalStatus.ABORTED], ids=['in-flight', 'refused']
+)
+def test_a_joint_delta_before_the_arm_settles_at_its_target_moves_the_measured_joints(desk, goal):
+    """A streamed policy adds each delta to the arm as it is, so the targets cannot run ahead of an arm that lags."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    arm.goal_status = goal
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + REST_STANDOFF_RAD + SMALL_JOINT_STEP, atol=1e-6)
+
+
+# The fastest joint at rest in a recorded Franka episode stays under 0.004 rad/s; pf calls a goal REACHED up to 0.05.
+@pytest.mark.parametrize(
+    'speed, start', [(0.004, PARK), (0.03, PARK + REST_STANDOFF_RAD)], ids=['at-rest', 'reached-and-moving']
+)
+def test_a_joint_delta_starts_from_the_committed_joints_only_while_the_arm_stands_still(desk, speed, start):
+    """pf reports a goal REACHED while the arm still moves, and a streamed delta from its target would run ahead."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    arm.goal_status = franka.pf.GoalStatus.REACHED
+    arm.dq = np.where(np.arange(7) == 1, speed, 0.0)
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], start + SMALL_JOINT_STEP, atol=1e-6)
+
+
+def test_a_joint_delta_starts_from_the_committed_joints_under_the_at_rest_speed_of_the_driver(desk):
+    """An arm whose joints read a higher speed at rest stands still under the speed that its driver sets."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm, at_rest_joint_speed=0.04)
+    arm.goal_status = franka.pf.GoalStatus.REACHED
+    arm.dq = np.where(np.arange(7) == 1, 0.03, 0.0)
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + SMALL_JOINT_STEP, atol=1e-6)
+
+
+def test_a_cartesian_delta_whose_kinematics_lose_the_arm_answers_with_an_arm_fault(desk, world):
+    """The forward kinematics read the robot when no control loop runs, and that read can lose the connection."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.committed_target = PARK
+    arm.fk_raises = RuntimeError('libfranka: UDP receive: Timeout')
+
+    answer = move(ONE_MM_DOWN)
+    for _ in range(3):
+        if answer.done():
+            break
+        next(loop)
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert answered.value.kind is FaultKind.ARM
+    assert Call.STOP in arm.calls, 'the driver kept driving an arm it lost'
+
+
 def test_a_command_pinning_no_mode_returns_the_arm_to_its_native_law(desk):
     """A mode is pinned per command, so one that names none does not inherit what the last one ran under."""
     arm = FakeArm(PARK)
@@ -1943,12 +2260,81 @@ def test_a_command_pinning_no_mode_returns_the_arm_to_its_native_law(desk):
     assert isinstance(arm.modes[mark], franka.pf.InternalImpedance)
 
 
+class _CountedReads(pimm.SignalReceiver):
+    """An empty queue that counts its reads. Across processes, each read is one round trip to the pipe manager."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def read(self) -> None:
+        self.reads += 1
+        return None
+
+
+def _step(loop: Iterator[pimm.Command], clock: MockClock) -> None:
+    """Step ``loop`` one tick, and advance ``clock`` by the wait it asks for, as a world would."""
+    wait = next(loop)
+    if isinstance(wait, pimm.Sleep):
+        clock.advance(wait.seconds)
+
+
+def _run_for(loop: Iterator[pimm.Command], clock: MockClock, seconds: float) -> int:
+    """Step ``loop`` until ``clock`` passes ``seconds``, and count the ticks."""
+    ticks = 0
+    while clock.now() < seconds:
+        _step(loop, clock)
+        ticks += 1
+    return ticks
+
+
+def test_the_loop_reads_the_control_calls_at_100_hz_and_the_moves_at_each_tick():
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    reads = {name: _CountedReads() for name in ('ready', 'set_bounds', 'recover', 'sync_move', 'commands')}
+    for name in ('ready', 'set_bounds', 'recover', 'sync_move'):
+        getattr(driver, name).requests._bind(reads[name])
+    driver.commands._bind(reads['commands'])
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+
+    ticks = _run_for(driver.run(StopFlag(), clock), clock, 1.0)
+
+    assert ticks > 0.95 * franka._Arm._LOOP_HZ
+    control_reads = {name: reads[name].reads for name in ('ready', 'set_bounds', 'recover')}
+    assert max(control_reads.values()) <= 100, control_reads
+    assert min(reads['sync_move'].reads, reads['commands'].reads) > ticks - 10
+
+
+@pytest.mark.parametrize('port', ['ready', 'recover'])
+def test_a_control_call_that_comes_just_after_a_read_is_served_within_10_ms_and_one_tick(world, port):
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    caller = {'ready': _readier, 'recover': _recoverer}[port](world, driver)
+    loop = driver.run(StopFlag(), clock)
+    _run_for(loop, clock, 0.5)
+    _step(loop, clock)  # the tick at 0.5 s reads the control calls
+
+    asked_at = served_at = clock.now()
+    answer = caller(None)
+    for _ in range(100):
+        if answer.done():
+            break
+        served_at = clock.now()
+        _step(loop, clock)
+
+    answer.result()
+    period, tick = franka.Robot._CONTROL_CALL_PERIOD_S, 1 / franka._Arm._LOOP_HZ
+    assert period - tick < served_at - asked_at <= period + tick / 2
+
+
 def test_a_ready_call_on_an_arm_with_no_fault_is_answered_at_once(desk, world):
     arm = FakeArm(PARK)
     driver = _driver(arm)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     before = arm.calls.count(Call.RECOVER_FROM_ERRORS)
@@ -1965,7 +2351,7 @@ def test_a_ready_call_clears_the_fault_a_latched_reflex_holds_before_it_answers(
     driver = _driver(arm)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     arm.goal_status = franka.pf.GoalStatus.ABORTED  # a reflex latched: the arm rejects the goal it holds
@@ -1987,7 +2373,7 @@ def test_a_ready_call_answers_the_fault_that_stays_and_the_run_serves_the_next_o
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     ready = _readier(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     if fault == 'error':
@@ -2015,7 +2401,7 @@ def test_a_ready_call_answers_the_release_instruction_while_the_emergency_stop_i
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     ready = _readier(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     before = arm.calls.count(Call.RECOVER_FROM_ERRORS)
@@ -2038,7 +2424,7 @@ def _started_with_error(
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     ready = _readier(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     arm.error = 1
@@ -2240,7 +2626,7 @@ def test_a_console_recover_call_is_answered_that_the_fault_cleared(desk, world):
     driver = _driver(arm)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2268,7 +2654,7 @@ def test_a_console_recover_call_is_answered_that_the_fault_did_not_clear(desk, w
     driver = _driver(arm)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2290,7 +2676,7 @@ def test_a_fault_the_recovery_leaves_is_cleared_by_desk_prepare(desk, world, mon
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2332,7 +2718,7 @@ def test_a_desk_step_refused_while_another_login_holds_control_touches_nothing(d
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2367,7 +2753,7 @@ def test_desk_prepare_leaves_alone_the_brakes_a_safety_stop_locked(desk, world, 
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2409,7 +2795,7 @@ def test_a_driver_with_no_desk_session_answers_without_desk_prepare(world, monke
     driver = _driver(arm, manage_desk=False)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2428,7 +2814,7 @@ def test_a_failed_desk_prepare_answers_the_console_and_the_run_goes_on_with_no_c
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2462,7 +2848,7 @@ def test_a_desk_step_that_succeeds_connects_once_and_the_run_moves_the_arm_again
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2493,7 +2879,7 @@ def _run_with_no_connection(
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
     stop = StopFlag()
-    loop = driver.run(stop, clock)
+    loop = _paced(driver.run(stop, clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     arm.error = 1
@@ -2593,7 +2979,7 @@ def test_a_new_connection_that_fails_its_configuration_never_drives_the_arm(desk
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2633,7 +3019,7 @@ def test_a_failed_reconnection_holds_its_own_error_and_stops_no_handle_that_fci_
     states = RecordingEmitter()
     driver.state._bind(states, clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2658,7 +3044,7 @@ def test_the_next_command_opens_the_brakes_the_driver_locked_when_fci_stays_on(d
     driver.commands._bind(feed)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2686,7 +3072,7 @@ def test_the_idle_time_brakes_the_arm_over_the_connection_desk_prepare_opened(de
     driver = _driver(arm, brake_after_idle_s=30.0)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2882,7 +3268,7 @@ def test_a_recovery_the_vendor_fails_answers_the_console_rather_than_ending_the_
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2914,7 +3300,7 @@ def test_a_recovery_that_clears_the_fault_leaves_the_tick_no_second_one(desk, wo
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
     recover = _recoverer(world, driver)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
 
     for _ in range(3):  # init + the opening move
         next(loop)
@@ -2971,6 +3357,83 @@ def test_a_recovery_no_console_asked_for_puts_the_vendor_throw_on_the_state(desk
     [error] = _errors(states)
     assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
     assert 'control command rejected' in str(error)
+
+
+def _blocked_recovery(blocked_s: float, world) -> tuple[FakeArm, MockClock, Any, Any]:
+    """A run whose arm errs, with a sync move asked while one recovery blocks the loop for ``blocked_s`` and then
+    clears the fault. Returns the arm, the clock, the answer of the move and the paced loop."""
+    arm = FakeArm(PARK)
+    arm.recover_clears = True
+    driver = _driver(arm)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    move = _mover(world, driver)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.error = 1
+
+    def block() -> None:
+        clock.advance(blocked_s)
+        answer.append(move(command.JointPosition(JOGGED)))
+        arm.during_recovery = None
+
+    answer: list = []
+    arm.during_recovery = block
+    for _ in range(6):
+        next(loop)
+    return arm, clock, answer[0], loop
+
+
+def test_a_move_asked_while_the_driver_loop_was_blocked_is_refused_and_never_made(desk, world):
+    """A recovery that blocks the loop past the limit leaves the move asked meanwhile with an asker that may have
+    given up on it. The driver refuses it, so the arm does not move late."""
+    arm, _, answer, _ = _blocked_recovery(Moves.STALL_S + 1, world)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK)
+    assert answer.done()
+    with pytest.raises(DeviceFault, match='did not run for over') as refused:
+        answer.result()
+    assert refused.value.kind is FaultKind.ARM
+
+
+def test_a_move_asked_while_the_driver_loop_was_briefly_blocked_is_made(desk, world):
+    """Under the limit the asker still waits for the move, so the arm makes it."""
+    arm, _, answer, _ = _blocked_recovery(Moves.STALL_S - 1, world)
+
+    np.testing.assert_allclose(arm.targets[-1], JOGGED)
+    assert answer.result() is MoveStatus.ARRIVED
+
+
+def test_a_recovery_the_control_box_does_not_answer_ends_the_connection_at_its_deadline(desk, world, monkeypatch):
+    """libfranka waits for the answer of the recovery with no deadline. The driver stops the wait at its own deadline,
+    drops the handle that the recovery holds, and its loop goes on with no connection."""
+    monkeypatch.setattr(franka._Arm, '_RECOVERY_DEADLINE_S', 0.05)
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    clock = MockClock()
+    states = RecordingEmitter()
+    driver.state._bind(states, clock=clock)
+    _recoverer(world, driver)
+    loop = driver.run(StopFlag(), clock)
+
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.error = 1
+    arm.recover_waits_for = threading.Event()
+    calls_before = len(arm.calls)
+    started = time.monotonic()
+    for _ in range(3):
+        next(loop)
+    waited = time.monotonic() - started
+    arm.recover_waits_for.set()
+
+    assert waited < RECOVERY_WAIT_LIMIT_S, f'the driver loop waited {waited:.2f} s for the recovery'
+    [error] = _errors(states)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
+    assert 'did not answer the recovery in 0.05 s' in str(error)
+    recovery = arm.calls.index(Call.RECOVER_FROM_ERRORS, calls_before)
+    assert arm.calls[recovery:] == [Call.RECOVER_FROM_ERRORS], 'a call reached the handle that the recovery holds'
 
 
 def test_an_arm_with_no_fault_nobody_called_runs_no_recovery(desk, world):
@@ -3183,7 +3646,14 @@ def _start_run(world: pimm.World, driver: franka.Robot, ticks: int = 2) -> _Run:
     driver.arm_meta._bind(arm_meta, clock=clock)
     stop = StopFlag()
     run = _Run(
-        driver.run(stop, clock), stop, states, steps, meta, arm_meta, _recoverer(world, driver), _readier(world, driver)
+        _paced(driver.run(stop, clock), clock),
+        stop,
+        states,
+        steps,
+        meta,
+        arm_meta,
+        _recoverer(world, driver),
+        _readier(world, driver),
     )
     for _ in range(ticks):
         run.tick()
@@ -3217,7 +3687,9 @@ class StartFailure(StrEnum):
                 desk.holder = 'user'  # the Desk login the fixture gives the driver
             case StartFailure.ANOTHER_LOGIN:
                 desk.holder = 'safe'
-            case StartFailure.JOINT_RECOVERY | StartFailure.BRAKES | StartFailure.FCI:
+            case StartFailure.JOINT_RECOVERY:
+                desk.raises[Call.PREPARE] = franka.JointRecoveryRequired({'jointPositionError': (4,)})
+            case StartFailure.BRAKES | StartFailure.FCI:
                 desk.raises[Call.PREPARE] = RuntimeError(self.reason)
             case StartFailure.FSOE:
                 desk.fsoe_error = True
@@ -3238,7 +3710,7 @@ _START_FAILURE_REASONS = {
     StartFailure.SAFETY_ERROR: 'scripted',
     StartFailure.STRANDED_TOKEN: 'user',
     StartFailure.ANOTHER_LOGIN: 'safe',
-    StartFailure.JOINT_RECOVERY: 'Desk demands a recovery at the robot: joint 4',
+    StartFailure.JOINT_RECOVERY: 'Desk demands a recovery at the robot',
     StartFailure.BRAKES: "Brakes did not reach 'Unlocked' within 20.0s",
     StartFailure.FCI: 'FCI did not activate within 15.0s',
     StartFailure.FSOE: 'Failed Dependency',
@@ -3481,8 +3953,12 @@ def test_a_recovery_no_console_asked_for_runs_no_desk_step_while_desk_holds_an_e
     assert desk.calls[mark:] == []
 
 
-def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_reboots_once(desk, world, monkeypatch):
+@pytest.mark.parametrize('safe_inputs', [MOVING, IN_SAFETY_ERROR], ids=['clear', 'every one Active'])
+def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_reboots_once(
+    desk, world, monkeypatch, safe_inputs
+):
     desk.safety_error = True
+    desk.safe_inputs.update(safe_inputs)
     desk.reboot_clears = False
     monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
     run = _start_run(world, _driver(FakeArm(PARK)))
@@ -3501,11 +3977,13 @@ def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_r
 def test_a_recover_call_that_a_held_safe_input_stops_names_that_input_as_the_reason(desk, world, monkeypatch):
     """The start failure clears meanwhile, so only the safe input stops the reconnect. The boundary is the reboot
     path below, which names the input the same way."""
+    monkeypatch.setattr(franka._SafeInputs, '_POLL_S', 0.01)
     desk.safety_error = True
     desk.safe_inputs['x4'] = 'Active'  # a person holds the enabling device
     monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
     run = _start_run(world, _driver(FakeArm(PARK)))
     desk.safety_error = False
+    _until_the_watch_reads_again(desk)
     mark = len(desk.calls)
 
     answer = run.recover(None)
@@ -3531,6 +4009,40 @@ def test_the_safe_inputs_are_read_again_after_a_reboot_before_the_brakes_open(de
     assert run.step_names[-1] is RecoveryStep.IDLE
     reason = str(run.streamed[-1])
     assert reason.startswith(franka.NO_CONNECTION) and "safe inputs ['x4'] are triggered" in reason, reason
+
+
+def test_a_recover_call_reboots_a_box_in_safety_error_though_desk_reports_the_enabling_device_pressed(
+    desk, world, monkeypatch
+):
+    desk.safety_error = True
+    desk.safe_inputs.update(IN_SAFETY_ERROR)
+    desk.on_reboot = lambda: desk.safe_inputs.update(MOVING)
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    _reconnect_to(monkeypatch, FakeArm(PARK))
+    mark = len(desk.calls)
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert desk.calls[mark:] == [Call.REBOOT, Call.PREPARE]
+    assert run.step_names == [RecoveryStep.IDLE, RecoveryStep.REBOOTING, RecoveryStep.CONNECTING, RecoveryStep.IDLE]
+
+
+def test_a_recover_call_reboots_no_box_in_safety_error_while_the_emergency_stop_reads_pressed(desk, world, monkeypatch):
+    desk.safety_error = True
+    desk.safe_inputs.update(IN_SAFETY_ERROR)
+    desk.safe_inputs[franka.EMERGENCY_STOP_INPUT] = STOPPED
+    monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    mark = len(desk.calls)
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.NOT_CLEARED
+    assert desk.calls[mark:] == []
+    assert str(run.streamed[-1]) == franka.EMERGENCY_STOP_PRESSED
 
 
 @pytest.mark.parametrize('failure', [StartFailure.ANOTHER_LOGIN, StartFailure.JOINT_RECOVERY, StartFailure.BRAKES])
@@ -3578,6 +4090,8 @@ DESK_AND_BACK = _Bounds(
     ],
     base_pose=np.array([[1.0, 0.0, 0.0, 0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
     hash='deadbeefdeadbeef',
+    touch_speed=0.02,
+    press_cap=6.0,
 )
 
 
@@ -3592,6 +4106,8 @@ def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(
     assert meta[roboarm_keys.WORKSPACE_BOUNDS] == {
         roboarm_keys.BOUNDS_HASH: 'deadbeefdeadbeef',
         roboarm_keys.BOUNDS_BASE_POSE: DESK_AND_BACK.base_pose.tolist(),
+        roboarm_keys.BOUNDS_TOUCH_SPEED: 0.02,
+        roboarm_keys.BOUNDS_PRESS_CAP: 6.0,
         roboarm_keys.BOUNDS_SIDES: [
             {
                 roboarm_keys.SIDE_NAME: 'back',
@@ -3613,12 +4129,71 @@ def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(
     }
 
 
-def test_a_run_of_an_arm_with_no_box_sends_an_empty_arm_meta_and_the_model_with_no_box(desk, world):
+def test_a_run_of_an_arm_with_no_box_sends_no_box_on_the_arm_meta_and_the_model_with_no_box(desk, world):
     run = _start_run(world, _driver(FakeArm(PARK)))
 
     [model] = [data for _, data in run.meta.emitted]
     assert roboarm_keys.WORKSPACE_BOUNDS not in model
-    assert [data for _, data in run.arm_meta.emitted] == [{}]
+    assert [roboarm_keys.WORKSPACE_BOUNDS in data for _, data in run.arm_meta.emitted] == [False]
+
+
+# A payload at the flange, as a config gives it, and a part fixed to link7.
+PAYLOAD = (0.9, [0.0, 0.0, 0.057], [0.002768, 0.0, 0.0, 0.0, 0.003149, 0.0, 0.0, 0.0, 0.000564])
+CAMERA = Attachment(name='camera', mount_type='box', link='link7', a=(0.0, 0.0, 0.1), b=(0.0, 0.0, 0.2), radius=0.02)
+
+
+def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(desk, world, tmp_path):
+    arm = FakeArm(PARK)
+    driver = _driver(
+        arm,
+        relative_dynamics_factor=0.3,
+        load=PAYLOAD,
+        collision_coeff=3.0,
+        max_reference_speed=0.5,
+        max_gripper_point_speed=None,
+        guard=Guard(attachments=(CAMERA,)),
+    )
+    [meta] = [data for _, data in _start_run(world, driver).arm_meta.emitted]
+
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        for name, value in meta.items():
+            episode.set_static(name, value)
+    [recorded] = LocalDataset(tmp_path)
+
+    static = recorded.static
+    assert static[roboarm_keys.RELATIVE_DYNAMICS_FACTOR] == 0.3
+    assert static[roboarm_keys.LOAD] == {
+        'mass': 0.9,
+        'center_of_mass': [0.0, 0.0, 0.057],
+        'inertia': [0.002768, 0.0, 0.0, 0.0, 0.003149, 0.0, 0.0, 0.0, 0.000564],
+    }
+    assert arm.load == PAYLOAD
+    assert static[roboarm_keys.COLLISION_THRESHOLDS] == arm.collision_thresholds
+    assert static[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [60.0] * 7
+    assert static[roboarm_keys.COLLISION_THRESHOLDS]['lower_force_threshold_acceleration'] == [30.0] * 6
+    assert (static[roboarm_keys.MAX_REFERENCE_SPEED], static[roboarm_keys.MAX_GRIPPER_POINT_SPEED]) == (0.5, None)
+    assert static[roboarm_keys.CLIP_SELF_COLLISION] is True
+    assert static[roboarm_keys.ATTACHMENTS] == [
+        {
+            'name': 'camera',
+            'mount_type': 'box',
+            'link': 'link7',
+            'a': [0.0, 0.0, 0.1],
+            'b': [0.0, 0.0, 0.2],
+            'radius': 0.02,
+            'self_clearance': None,
+        }
+    ]
+
+
+def test_an_arm_with_no_load_and_no_guard_sends_the_zero_load_that_it_runs_with_and_no_clip(desk, world):
+    arm = FakeArm(PARK)
+    [meta] = [data for _, data in _start_run(world, _driver(arm)).arm_meta.emitted]
+
+    assert meta[roboarm_keys.LOAD]['mass'] == 0.0
+    assert franka.Load(**meta[roboarm_keys.LOAD]) == arm.load
+    assert meta[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [40.0] * 7
+    assert (meta[roboarm_keys.CLIP_SELF_COLLISION], meta[roboarm_keys.ATTACHMENTS]) == (False, [])
 
 
 class _BuiltArm:
@@ -3653,6 +4228,8 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
             },
             finger_bend_travel=0.004,
             margin=0.01,
+            touch_speed=0.02,
+            press_cap=6.0,
             base_pose=base_pose,
         )
     )
@@ -3666,6 +4243,7 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
         'back': (franka.pf.SideKind.VIRTUAL, [1.0, 0.0, 0.0], 0.1, 0.0, -0.01),
     }
     np.testing.assert_array_equal(bounds.base_pose, base_pose.as_matrix)
+    assert (bounds.touch_speed, bounds.press_cap) == (0.02, 6.0)
     assert built.kwargs['clip_joint_targets_self_collision'] is True
 
 
@@ -3719,6 +4297,20 @@ def test_the_droid_guard_checks_the_wrist_camera_against_the_box_and_at_its_own_
 
 
 @needs_arm_model
+def test_the_droid_wrist_camera_clears_link5_at_a_folded_wrist_and_each_arm_link_at_the_nominal_pose():
+    kinematics = _built_guard(roboarm_cfg.droid_guard.instantiate())
+    # A folded wrist at which link7 +x faces the forearm
+    folded = np.array([2.2, -1.0, 0.8, -1.9, 0.9, 0.9, -2.2])
+    nominal = np.array(roboarm_cfg.FRANKA_NOMINAL_JOINTS)
+
+    def camera_clearances(q: np.ndarray) -> dict[str, float]:
+        return {row.pair: row.clearance for row in kinematics.distances(q).pairs if DROID_WRIST_CAMERA.name in row.pair}
+
+    assert camera_clearances(folded)[f'link5-{DROID_WRIST_CAMERA.name}'] > 0.05
+    assert all(clearance > _floor(kinematics, pair) + 0.01 for pair, clearance in camera_clearances(nominal).items())
+
+
+@needs_arm_model
 def test_a_guard_with_no_attachment_gives_the_arm_model_no_attachment(monkeypatch):
 
     model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']
@@ -3733,7 +4325,7 @@ def _distance_to_segment(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> flo
 
 
 @needs_arm_model
-def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
+def test_the_fingers_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     import shared_kinematics as sk  # noqa: PLC0415
 
     model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']
@@ -3743,15 +4335,20 @@ def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     gripper = frames[model.chain.find(GRIPPER_SITE)]
     np.testing.assert_allclose(np.linalg.inv(frames[flange]) @ gripper, flange_to_gripper, atol=1e-12)
 
-    pads = [body.capsule for body in model.bodies if body.role == sk.Role.PAD]
-    assert len(pads) == 2 and all(pad.link == flange for pad in pads)
+    pads = {body.capsule.name: body.capsule for body in model.bodies if body.role == sk.Role.PAD}
+    assert set(pads) == {'left_linkage', 'left_finger', 'right_linkage', 'right_finger'}
+    assert all(pad.link == flange for pad in pads.values())
     point = flange_to_gripper[:3, 3]
-    for pad in pads:
-        assert _distance_to_segment(point, pad.a, pad.b) <= pad.radius
-    # The pads close along y of the gripper point, so each pad is the mirror image of the other across its x-z plane
+    for finger in (pads['left_finger'], pads['right_finger']):
+        assert _distance_to_segment(point, finger.a, finger.b) <= finger.radius
+    # The pads close along y of the gripper point, so each left pad is the mirror image of its right pad across x-z
     to_gripper = np.linalg.inv(flange_to_gripper)
-    ends = [[(to_gripper @ np.append(end, 1.0))[:3] for end in (pad.a, pad.b)] for pad in pads]
-    np.testing.assert_allclose(np.array(ends[0]) * [1.0, -1.0, 1.0], np.array(ends[1]), atol=1e-3)
+    for part in ('linkage', 'finger'):
+        left, right = (
+            [(to_gripper @ np.append(end, 1.0))[:3] for end in (pads[f'{side}_{part}'].a, pads[f'{side}_{part}'].b)]
+            for side in ('left', 'right')
+        )
+        np.testing.assert_allclose(np.array(left) * [1.0, -1.0, 1.0], np.array(right), atol=1e-3)
 
 
 # The box that a set_bounds call gives the arm: a desk under the arm base and a virtual side in front of it.
@@ -3847,7 +4444,7 @@ def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none(desk
 
     assert answer is None
     assert arm.workspace_bounds is None
-    assert [data for _, data in run.arm_meta.emitted][-1] == {}
+    assert roboarm_keys.WORKSPACE_BOUNDS not in [data for _, data in run.arm_meta.emitted][-1]
 
 
 def test_a_set_bounds_call_with_a_box_on_an_arm_with_no_guard_is_refused(desk, world):
@@ -3897,7 +4494,7 @@ def test_a_reconnection_gives_the_arm_the_box_of_the_last_set_bounds_call(desk, 
     [_, _, at_reconnection] = [data for _, data in run.arm_meta.emitted]
     if box is None:
         assert reconnected.workspace_bounds is None
-        assert at_reconnection == {}
+        assert roboarm_keys.WORKSPACE_BOUNDS not in at_reconnection
     else:
         assert reconnected.workspace_bounds is not None
         assert reconnected.workspace_bounds.hash == applied
@@ -3916,6 +4513,83 @@ def test_a_recover_call_after_another_login_releases_control_connects_with_no_re
     assert answer.result() is RecoveryOutcome.CLEARED
     assert Call.REBOOT not in desk.calls and desk.calls[-1] == Call.PREPARE
     assert Call.SET_COLLISION_BEHAVIOR in arm.calls
+
+
+def test_a_recover_call_that_meets_a_demanded_recovery_releases_control_and_the_next_one_takes_it_again(
+    desk, world, monkeypatch
+):
+    """A person does the demanded recovery in the Desk tab, and the tab needs robot control for it."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    StartFailure.JOINT_RECOVERY.script(desk, driver, arm, monkeypatch)
+    run = _start_run(world, driver)
+    entered = desk.entries
+
+    answer = run.recover(None)
+    run.tick()
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert isinstance(answered.value.__cause__, franka.JointRecoveryRequired)
+    assert desk.released, 'the run holds the control that the Desk tab needs for the recovery'
+
+    del desk.raises[Call.PREPARE]  # the person does the recovery, and releases control in the Desk tab
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert desk.entries == entered + 1 and not desk.released
+    assert Call.REBOOT not in desk.calls
+
+
+def test_a_release_that_desk_does_not_answer_still_answers_the_demanded_recovery_and_the_run_goes_on(
+    desk, world, monkeypatch
+):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    StartFailure.JOINT_RECOVERY.script(desk, driver, arm, monkeypatch)
+    run = _start_run(world, driver)
+    desk.release_refused = ConnectionError('the control box is not answering')
+
+    answer = run.recover(None)
+    run.tick()
+    run.tick()
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert isinstance(answered.value.__cause__, franka.JointRecoveryRequired)
+
+
+@pytest.mark.parametrize('error', [franka.ControlBoxFault.GENERIC_JOINT_ERROR, franka.ControlBoxFault.TD2_TIMEOUT])
+def test_a_recover_call_on_an_error_desk_acknowledges_keeps_control(desk, world, monkeypatch, error):
+    monkeypatch.setattr(franka._SafeInputs, '_POLL_S', 0.01)
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    _reconnect_to(monkeypatch, FakeArm(PARK))
+    _hold_in_desk(desk, error)
+    _until_the_watch_reads_again(desk)
+    mark, entered = len(desk.calls), desk.entries
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert Call.PREPARE in desk.calls[mark:]
+    assert desk.entries == entered and not desk.released
+
+
+def test_a_recover_call_on_a_desk_step_failure_that_demands_no_recovery_keeps_control(desk, world, monkeypatch):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    StartFailure.BRAKES.script(desk, driver, arm, monkeypatch)
+    run = _start_run(world, driver)
+    entered = desk.entries
+
+    answer = run.recover(None)
+    run.tick()
+
+    with pytest.raises(DeviceFault, match=StartFailure.BRAKES.reason):
+        answer.result()
+    assert desk.entries == entered and not desk.released
 
 
 def test_a_recover_call_on_a_connected_arm_that_meets_a_safety_error_reboots_and_connects(desk, world, monkeypatch):
@@ -4140,7 +4814,7 @@ def _running(
     clock = MockClock()
     states = RecordingEmitter()
     driver.state._bind(states, clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     return loop, states
@@ -4378,7 +5052,7 @@ def test_a_driver_with_no_desk_session_holds_a_libfranka_failure(world):
     ready = _readier(world, driver)
     clock = MockClock()
     driver.state._bind(RecordingEmitter(), clock=clock)
-    loop = driver.run(StopFlag(), clock)
+    loop = _paced(driver.run(StopFlag(), clock), clock)
     for _ in range(3):  # init + the opening move
         next(loop)
     arm.raises = RuntimeError('libfranka: UDP receive: Timeout')
