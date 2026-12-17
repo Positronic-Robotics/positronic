@@ -10,6 +10,7 @@ from positronic.drivers.camera import ZedDriver
 from positronic.drivers.fakes.zed import FakeSLCamera
 
 if TYPE_CHECKING:
+    from positronic.drivers.camera.zed import DepthModeName
     from positronic.drivers.camera.zed_calibration import CameraMatrix, Resolution
 
 
@@ -51,6 +52,8 @@ FRANKA_ZED_DRIVER_ENV = 'FRANKA_ZED_DRIVER'
 FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV = 'FRANKA_WRIST_ZED_CAMERA_MATRIX'
 FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_LEFT_ZED_CAMERA_MATRIX'
 FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_RIGHT_ZED_CAMERA_MATRIX'
+# The ZED SDK depth mode of the two exterior cameras, as `SLCamera` names it. Unset is `none`.
+FRANKA_ZED_DEPTH_MODE_ENV = 'FRANKA_ZED_DEPTH_MODE'
 
 
 def _serial_from_env(serial_env: str, serial_name: str) -> str:
@@ -91,10 +94,19 @@ def _camera_matrix(camera_matrix_env: str, value: str, resolution: 'Resolution')
 
 
 @cfn.config()
-def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
+def zed_from_env(
+    serial_env: str,
+    camera_matrix_env: str,
+    depth_mode: 'DepthModeName' = 'none',
+    depth_size: tuple[int, int] | None = None,
+    depth_every: int = 1,
+    depth_step_mm: int = 1,
+    **kwargs,
+):
     """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
     that `FRANKA_ZED_DRIVER_ENV` names. With the USB video driver, the variable `camera_matrix_env` can set the
-    camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`."""
+    camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`.
+    The depth settings are those of `SLCamera`. The USB video driver computes no depth, so it takes only `none`."""
 
     def uvc_camera(
         serial: int,
@@ -131,6 +143,11 @@ def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
             f'{FRANKA_ZED_DRIVER_ENV} is {value!r}. Set it to one of {names}, or leave it unset for the ZED SDK.'
         ) from None
     if driver is ZedDriver.UVC:
+        if depth_mode != 'none':
+            raise RuntimeError(
+                f'The depth mode is {depth_mode!r}, and the plain USB video driver of a ZED computes no depth. '
+                f'Unset {FRANKA_ZED_DEPTH_MODE_ENV}, or unset {FRANKA_ZED_DRIVER_ENV} for the ZED SDK.'
+            )
         return uvc_camera(serial, camera_matrix, **kwargs)
     if camera_matrix is not None:
         raise RuntimeError(
@@ -139,7 +156,28 @@ def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
         )
     from positronic.drivers.camera.zed import SLCamera
 
-    return SLCamera(serial_number=serial, **kwargs)
+    return SLCamera(
+        serial_number=serial,
+        depth_mode=depth_mode,
+        depth_size=depth_size,
+        depth_every=depth_every,
+        depth_step_mm=depth_step_mm,
+        **kwargs,
+    )
+
+
+def _franka_depth_mode() -> str:
+    return os.environ.get(FRANKA_ZED_DEPTH_MODE_ENV, 'none')
+
+
+franka_depth_mode = cfn.Config(_franka_depth_mode)
+
+
+@cfn.config()
+def franka_depth_cameras() -> tuple[str, ...]:
+    """The image keys of the exterior cameras whose depth a three-camera DROID rig observes: both where
+    `FRANKA_ZED_DEPTH_MODE_ENV` names a depth mode, none where it is unset."""
+    return () if _franka_depth_mode() == 'none' else (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
 
 
 zed_m = zed_from_env.override(
@@ -153,13 +191,25 @@ sideview_right = zed_from_env.override(
 )
 
 _DROID_STREAM = {'view': 'left', 'resolution': 'hd720', 'fps': 30, 'image_enhancement': False}
+# An exterior camera sends depth in the rig's depth mode at 416x234, on every second frame, in 2 mm steps.
+_EXTERIOR_STREAM = {
+    **_DROID_STREAM,
+    'depth_mode': franka_depth_mode,
+    'depth_size': (416, 234),
+    'depth_every': 2,
+    'depth_step_mm': 2,
+}
 
 droid = {
     keys.WRIST_IMAGE: zed_m.override(**_DROID_STREAM),
     keys.EXTERIOR_IMAGE: sideview_left.override(**_DROID_STREAM),
 }
 
-droid_3cam = {**droid, keys.EXTERIOR_IMAGE_2: sideview_right.override(**_DROID_STREAM)}
+droid_3cam = {
+    keys.WRIST_IMAGE: zed_m.override(**_DROID_STREAM),
+    keys.EXTERIOR_IMAGE: sideview_left.override(**_EXTERIOR_STREAM),
+    keys.EXTERIOR_IMAGE_2: sideview_right.override(**_EXTERIOR_STREAM),
+}
 
 zed_fake = cfn.Config(FakeSLCamera)
 droid_fake = dict.fromkeys(droid, zed_fake)
@@ -170,8 +220,8 @@ droid_3cam_fake = dict.fromkeys(droid_3cam, zed_fake)
 droid_left = droid_3cam  # the unsided three-camera set already binds the left sideview as `exterior`
 droid_right = {
     **droid_3cam,
-    keys.EXTERIOR_IMAGE: sideview_right.override(**_DROID_STREAM),
-    keys.EXTERIOR_IMAGE_2: sideview_left.override(**_DROID_STREAM),
+    keys.EXTERIOR_IMAGE: sideview_right.override(**_EXTERIOR_STREAM),
+    keys.EXTERIOR_IMAGE_2: sideview_left.override(**_EXTERIOR_STREAM),
 }
 
 # YAM station (brunello): ZED X overhead + two ZED X One wrist cameras on the ZED Link Duo.
