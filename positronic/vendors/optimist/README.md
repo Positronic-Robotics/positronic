@@ -13,9 +13,21 @@ sim station runs it like any other bimanual YAM policy. See [NOTICE](NOTICE) for
 - The [server](server.py) speaks Positronic's session protocol to the client, and Optimist's wire
   ([`wire.py`](wire.py)) to the policy server.
 
-Optimist reads the recent past: 16 composites over the last 1.5 s, and the gripper poses at 15 lags, 0.1 s apart. So
-the client sends a sample every 1/20 s, and each lag reads a sample. Most calls only add a sample to the history of the
-session and answer no chunk. A call asks Optimist for a chunk when the next chunk is due, as Optimist's own client asks:
+Optimist reads the recent past: 16 composites over the last 1.5 s, and the gripper poses at 15 lags, 0.1 s apart. Each
+lag and each composite reads the nearest sample. The client asks for a sample every 1/20 s, but the samples are not
+always 50 ms apart:
+
+- The client takes a sample only on a step of the rig. The ABC sim steps every 34 ms, so its samples are 34 or 68 ms
+  apart.
+- The client runs one call at a time, and drops a sample that comes while a call runs. So no sample comes while a
+  chunk call runs. On the ABC sim, a sample also drops when the last call did not answer before the step, and then
+  two samples are 102 ms apart.
+
+So on the ABC sim a lag can be 50 ms or more from its sample. On a real rig the samples are 50 ms apart, except while a
+chunk call runs.
+
+Most calls only add a sample to the history of the session and answer no chunk. A call asks Optimist for a chunk when
+the next chunk is due, as Optimist's own client asks:
 
 - the first chunk, when the history holds 1.5 s;
 - each later chunk, after the client plays the last one and the grasp points of both arms move slower than 2 cm/s,

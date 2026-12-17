@@ -69,8 +69,9 @@ logger = logging.getLogger(__name__)
 
 # The row that ends the run, after the task graph is done.
 END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
-# The client sends a sample at this rate, and the server keeps the history of the samples. Each lag of the state
-# history is a whole number of sample periods, so it reads a sample, not one of two at the same distance.
+# The client asks for a sample at this rate, and the server keeps the history of the samples. Each lag of the state
+# history is a whole number of sample periods, so on a grid of this rate it reads a sample, not one of two at the same
+# distance. The rig's step and the one call at a time move the samples off this grid (README).
 SAMPLE_FPS = 20.0
 # The largest frame (width, height) that the client sends.
 UPLOAD_SIZE = (640, 480)
