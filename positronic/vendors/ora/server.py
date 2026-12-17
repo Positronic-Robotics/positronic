@@ -43,60 +43,6 @@ from positronic.vendors.ora.kinematics import ARM_JOINTS, BACKEND_SCRIPT, Kinema
 
 logger = logging.getLogger(__name__)
 
-# Each chunk plays at Ora's 30 Hz, at the full speed.
-CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
-# Ora's station slows its playback after this many late chunks in a row, to the speed that their round trip keeps up
-# with, with this spare, in steps of this size, and not below this speed (`ora/playground/server.py`).
-LATE_CHUNKS = 3
-SPEED_SPARE = 1.1
-SPEED_STEP = 0.05
-MIN_SPEED = 0.25
-
-
-class _Pace:
-    """The playback speed of one session, which starts at 1.
-
-    A call is late when its round trip outlasts the chunk that played while it ran. After `LATE_CHUNKS` late calls in
-    a row, the speed drops to what the median round trip of those calls keeps up with, as Ora's station sets it. The
-    speed does not rise again in the session.
-    """
-
-    def __init__(self):
-        self.speed = 1.0
-        self._lates: list[float] = []
-
-    def update(self, elapsed: Sequence[float]) -> None:
-        """Count the round trips `elapsed` in seconds, oldest first."""
-        for seconds in elapsed:
-            if seconds <= CHUNK_SEC / self.speed:
-                self._lates = []
-                continue
-            self._lates.append(seconds)
-            if len(self._lates) < LATE_CHUNKS:
-                continue
-            round_trip = statistics.median(self._lates)
-            fit = math.floor(round(CHUNK_SEC / (round_trip * SPEED_SPARE) / SPEED_STEP, 6)) * SPEED_STEP
-            self.speed = max(MIN_SPEED, min(self.speed, fit))
-            self._lates = []
-            logger.info(
-                'Ora playback speed %.2f after %d late chunks, round trip %.0f ms',
-                self.speed,
-                LATE_CHUNKS,
-                round_trip * 1e3,
-            )
-
-    def stretch(self, rows: np.ndarray, start: np.ndarray) -> np.ndarray:
-        """`rows` at the speed, as rows at the full speed: a line from `start` through each row, as Ora's chunk player
-        follows it. The last row stays the last row."""
-        count = round(len(rows) / self.speed)
-        if count == len(rows):
-            return rows
-        path = np.vstack([start, rows])
-        times = np.arange(1, count + 1) * len(rows) / count
-        steps = np.arange(len(path))
-        return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
-
-
 LEFT_ACTION = keys.arm_channel(ACTION, keys.LEFT_ARM)
 RIGHT_ACTION = keys.arm_channel(ACTION, keys.RIGHT_ARM)
 
@@ -110,14 +56,70 @@ def _commands(rows: np.ndarray) -> list[dict[str, Any]]:
 END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
 
 
+# Each chunk plays at Ora's 30 Hz, at the full speed.
+CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
+# The lowest playback speed of Ora's chunk player (`ora/playground/server.py`).
+MIN_SPEED = 0.25
+
+
 class _Episode:
     """One session: its Ora episode, its kinematics, the joint targets that its next chunk starts from, its playback
     speed, and the answer of its rig after Ora's done."""
 
+    class _Pace:
+        """The playback speed of one session, which starts at 1.
+
+        A call is late when its round trip outlasts the chunk that played while it ran. After `LATE_CHUNKS` late calls
+        in a row, the speed drops to what the median round trip of those calls keeps up with, as Ora's station sets it.
+        The speed does not rise again in the session.
+        """
+
+        # Ora's station slows its playback after this many late chunks in a row, to the speed that their round trip
+        # keeps up with, with this spare, in steps of this size (`ora/playground/server.py`).
+        LATE_CHUNKS = 3
+        SPEED_SPARE = 1.1
+        SPEED_STEP = 0.05
+
+        def __init__(self):
+            self.speed = 1.0
+            self._lates: list[float] = []
+
+        def update(self, elapsed: Sequence[float]) -> None:
+            """Count the round trips `elapsed` in seconds, oldest first."""
+            for seconds in elapsed:
+                if seconds <= CHUNK_SEC / self.speed:
+                    self._lates = []
+                    continue
+                self._lates.append(seconds)
+                if len(self._lates) < self.LATE_CHUNKS:
+                    continue
+                round_trip = statistics.median(self._lates)
+                steps = round(CHUNK_SEC / (round_trip * self.SPEED_SPARE) / self.SPEED_STEP, 6)
+                fit = math.floor(steps) * self.SPEED_STEP
+                self.speed = max(MIN_SPEED, min(self.speed, fit))
+                self._lates = []
+                logger.info(
+                    'Ora playback speed %.2f after %d late chunks, round trip %.0f ms',
+                    self.speed,
+                    self.LATE_CHUNKS,
+                    round_trip * 1e3,
+                )
+
+        def stretch(self, rows: np.ndarray, start: np.ndarray) -> np.ndarray:
+            """`rows` at the speed, as rows at the full speed: a line from `start` through each row, as Ora's chunk
+            player follows it. The last row stays the last row."""
+            count = round(len(rows) / self.speed)
+            if count == len(rows):
+                return rows
+            path = np.vstack([start, rows])
+            times = np.arange(1, count + 1) * len(rows) / count
+            steps = np.arange(len(path))
+            return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
+
     def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, on_done: codecs.OnDone):
         self.ora = ora_episode
         self.kinematics = kinematics
-        self.pace = _Pace()
+        self.pace = self._Pace()
         self._on_done = on_done
         # The last two joint targets that the last chunk sent; `None` before the first chunk and after a replan.
         self._tail: np.ndarray | None = None
