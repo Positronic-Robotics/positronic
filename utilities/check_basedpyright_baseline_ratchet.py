@@ -105,20 +105,6 @@ def newly_enabled_codes(
     }
 
 
-def _basedpyright_settings(raw: str) -> dict[str, object]:
-    return tomllib.loads(raw).get('tool', {}).get('basedpyright', {})
-
-
-def _load_base_settings(base: str) -> dict[str, object] | None:
-    raw = _run_git('show', f'{base}:{PYPROJECT_PATH}')
-    return None if raw is None else _basedpyright_settings(raw)
-
-
-def _load_working_settings() -> dict[str, object]:
-    with open(PYPROJECT_PATH, encoding='utf-8') as f:
-        return _basedpyright_settings(f.read())
-
-
 def resolve_base_ref(arg: str | None, env: str | None) -> str:
     """Pick the base ref: an explicit `--base` arg wins, then `RATCHET_BASE` env, else `origin/main`."""
     return arg or env or 'origin/main'
@@ -195,6 +181,20 @@ def _load_working_baseline() -> Any | None:
             return json.load(f)
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _basedpyright_settings(raw: str) -> dict[str, object]:
+    return tomllib.loads(raw).get('tool', {}).get('basedpyright', {})
+
+
+def _load_base_settings(base: str) -> dict[str, object] | None:
+    raw = _run_git('show', f'{base}:{PYPROJECT_PATH}')
+    return None if raw is None else _basedpyright_settings(raw)
+
+
+def _load_working_settings() -> dict[str, object]:
+    with open(PYPROJECT_PATH, encoding='utf-8') as f:
+        return _basedpyright_settings(f.read())
 
 
 def main(argv: list[str]) -> int:
