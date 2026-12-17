@@ -11,6 +11,7 @@ from .action import (
     SplitActionChunk,
 )
 from .base import Codec, PolicyCommandError
+from .depth import EncodeDepth
 from .end import EndCommand
 from .geometry import ChangeEEFrame, ConvertPose
 from .gripper import BinarizeGripInference, BinarizeGripTraining, FlipGrip

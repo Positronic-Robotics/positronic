@@ -203,6 +203,9 @@ shaped `(..., H, W, 3)`, casts pixels to uint8 and preserves every leading dimen
 The receiver recognizes each encoded value without a field schema. The same functions encode
 observations or model results, including returned images.
 
+`encode_png16` sends a uint16 depth image shaped `(H, W)` as a 16-bit PNG. It is lossless, and the receiver
+gets the same uint16 array. `encode_frame` writes the PNG bytes; the default is `pillow_png16`.
+
 `serialization.JpegEncoding(path, quality)` selects a nested mapping/list value, with an empty path
 selecting the whole result. Supply these selectors through `Session.output_images` for returned
 images. `serialization.encode_images` applies the same selections to observations without changing

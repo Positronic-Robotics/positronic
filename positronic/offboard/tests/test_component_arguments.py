@@ -45,6 +45,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
         required=('fps',), optional=('horizon_sec', 'record_stats', 'inference_lead', 'replan_on_error')
     ),
     ('convert_pose', 1): _args(required=('output_rotation',), optional=('keys', 'input_rotation', 'rotation_offset')),
+    ('encode_depth', 1): _args(required=('depths',)),
     ('encode_images', 1): _args(optional=('paths', 'quality')),
     ('encode_images', 2): _args(optional=('paths', 'quality', 'encoder')),
     ('encode_video', 1): _args(required=('paths', 'bitrate', 'fps')),
