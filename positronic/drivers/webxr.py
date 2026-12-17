@@ -27,10 +27,11 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import ValidationError
 
 import pimm
 from positronic import geom, utils
-from positronic.drivers.webrtc import VideoPeer
+from positronic.drivers.webrtc import ICE_SERVERS, IceServer, VideoPeer
 
 logger = logging.getLogger(__name__)
 
@@ -44,12 +45,20 @@ STATE_PATH, CONTROLLER_PATH, INPUT_PATH = '/state', '/ws', '/input'
 PAIRING_FIELD = 'key'
 NOT_PAIRED_CODE = 1008
 
-# The fields of a message of the page on ``/ws``. The orientation is a wxyz quaternion. The timestamp is the time in
+# The fields of a controller message of the page. The orientation is a wxyz quaternion. The timestamp is the time in
 # milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
 _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
+# The field of a message on ``/ws`` to the page that names the hands whose controllers buzz, as a list.
+BUZZ_FIELD = 'buzz'
+# The field of a reply on ``CONTROLLER_CHANNEL`` with the count of the buzzes of each hand. A reply can be lost, so
+# each one has all the counts and the page buzzes a hand whose count grew.
+BUZZ_COUNTS_FIELD = 'buzz_counts'
+# The label of the data channel of the controller messages in the video connection of the headset page. The page opens
+# it unordered and with no resends: the next message replaces a lost one.
+CONTROLLER_CHANNEL = 'controllers'
 # The button values of a controller in the xr-standard gamepad layout, up to B or Y at index 5
 _CONTROLLER_BUTTONS = 6
 # The server listens on all interfaces, so a headset or a phone on the network reaches it.
@@ -369,11 +378,64 @@ class _ConnectionPresses:
         return replace(buttons, presses=tuple(now - then for now, then in zip(buttons.presses, base, strict=True)))
 
 
+class _ControllerStream:
+    """The controller messages of the page of one connection on ``/ws``, from the socket or from ``CONTROLLER_CHANNEL``
+    of its video peer. ``webxr`` emits the poses and the buttons of each message, and gives the buzz counts."""
+
+    def _buzz_counts(self) -> dict[str, int]:
+        """The last count of the buzzes of each hand, or no hand before the first count."""
+        message = self._webxr.buzz.read()
+        return {} if message is None else dict(message.data)
+
+    def __init__(self, webxr: 'WebXR') -> None:
+        self._webxr = webxr
+        self._presses = _ConnectionPresses(webxr.stale_limit)
+        # A buzz from before the connection does not reach the page
+        self._buzzed = self._buzz_counts()
+        # The channel can reorder the messages, so a message from it that is not newer than this does nothing
+        self._newest_channel_ms = -math.inf
+        self._rate = pimm.utils.RateCounter('Controller messages')
+
+    def buzzed_hands(self) -> list[str]:
+        """The hands whose buzz count grew since the last call."""
+        counts = self._buzz_counts()
+        hands = [hand for hand, count in counts.items() if count > self._buzzed.get(hand, count)]
+        self._buzzed = counts
+        return hands
+
+    def take(self, data: Mapping[str, Any]) -> None:
+        received_ms = time.monotonic() * 1000
+        controller_positions, buttons = parse_controller_message(data)
+        buttons = self._presses.counted(buttons, float(data[_TIMESTAMP]), received_ms)
+        for transform in controller_positions.values():
+            if transform is not None:
+                transform.translation *= self._webxr.sensitivity
+        # A sample with no controller in it tells a reader that the controllers are not tracked
+        self._webxr.controller_positions.emit(controller_positions)
+        self._webxr.buttons.emit(buttons)
+        self._rate.tick()
+
+    def take_from_channel(self, message: str | bytes) -> str | None:
+        """Take a message of ``CONTROLLER_CHANNEL``, and give the reply with the buzz counts, or None before the first
+        count."""
+        try:
+            data = json.loads(message)
+            if (sent_ms := float(data[_TIMESTAMP])) > self._newest_channel_ms:
+                self._newest_channel_ms = sent_ms
+                self.take(data)
+        except (ValueError, KeyError, TypeError) as error:
+            # The next message replaces a bad message, as it replaces a lost message
+            logger.error('The WebXR server cannot use a controller message of the page: %s', error)
+        counts = self._buzz_counts()
+        return json.dumps({BUZZ_COUNTS_FIELD: counts}) if counts else None
+
+
 class WebXR(pimm.ControlSystem):
     """WebXR server for a headset or a phone AR controller.
 
-    Serves a single frontend at a time and streams controller/pose data back
-    to the application over WebSocket. The headset page gets the frames of ``frame`` as a WebRTC video track.
+    Serves a single frontend at a time and streams controller/pose data back to the application. The headset page gets
+    the frames of ``frame`` as a WebRTC video track, and sends its controller messages on the data channel
+    ``CONTROLLER_CHANNEL`` of the same connection. The phone page has no video, and sends them on ``/ws``.
 
     Important for iPhone
     - Use a WebXR-capable browser (XR Browser recommended).
@@ -387,12 +449,20 @@ class WebXR(pimm.ControlSystem):
     - `/state`           -> the last `page_state` value as JSON
     - `/input`           -> POST a JSON object from the page, such as a choice of the teleoperator; ``page_input``
                             emits it. The query has the pairing key, and a POST with no key or a wrong key gets 403
-    - `/ws`              -> JSON controller stream from client to server. The query has the pairing key, and the
-                            server closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``. A message
-                            with a ``webrtc`` field carries a WebRTC setup message of the video
-                            (``positronic.drivers.webrtc``), in both directions
+    - `/ws`              -> the WebRTC setup messages of the video, and the JSON controller messages of a page with
+                            no video. The query has the pairing key, and the server closes a client with no key or a
+                            wrong key with ``NOT_PAIRED_CODE``. A message with a ``webrtc`` field carries a setup
+                            message (``positronic.drivers.webrtc``), in both directions. The first one to a paired
+                            client gives the ICE servers of the video. Each other message of the page is a controller
+                            message. ``CONTROLLER_CHANNEL`` of the video connection of the socket also takes the
+                            controller messages, and a message from it that is not newer than each message before it
+                            does nothing.
+                            After a controller message, a message with a ``buzz`` field on the socket names the
+                            controllers whose ``buzz`` count grew since the last controller message. It names a
+                            controller once, also when its count grew by more than one. A reply on the channel has
+                            the ``buzz`` counts of each hand
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
+    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
@@ -404,7 +474,7 @@ class WebXR(pimm.ControlSystem):
     - frontend: the page to serve, a ``Frontend``.
     - session_mode: the WebXR session that the page requests, a ``SessionMode``.
     - use_https: enable HTTPS; set False for iPhone dev.
-    - stale_limit: how many seconds later than the delay base of its connection a message on ``/ws`` may come and
+    - stale_limit: how many seconds later than the delay base of its connection a controller message may come and
       still count its presses. A later message, as in a backlog after a stall of the network, presses nothing.
     - video_fps: the frame rate of the frames that ``frame`` receives.
     - pairing_key: the key that a client of `/ws` and `/input` sends. Each client that sends it is paired. With None,
@@ -412,6 +482,11 @@ class WebXR(pimm.ControlSystem):
       missing. So each server on this host and port has the same key until the temporary directory is cleared, such as
       at a reboot. The banner prints the key in the fragment of the page URL. Over HTTP (`use_https=False`), the key
       goes in clear text in each request, so it keeps out only a client that cannot see the traffic.
+    - ice_servers_file: a JSON file with the STUN and TURN servers of the video, as ``iceServers`` of an
+      ``RTCConfiguration`` in the browser, or None for no servers. The server reads it when it starts, and sends the
+      servers to each paired page. It refuses a file that all users can read, or that a user other than this user and
+      root can change. The server uses only the first STUN URL and the first TURN URL, and a ``turns:`` URL only over
+      TCP.
     """
 
     def __init__(
@@ -426,6 +501,7 @@ class WebXR(pimm.ControlSystem):
         stale_limit: float = 0.5,
         video_fps: int = 30,
         pairing_key: str | None = None,
+        ice_servers_file: str | None = None,
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
@@ -451,6 +527,8 @@ class WebXR(pimm.ControlSystem):
         self.page_state = pimm.ControlSystemReceiver(self)
         # Each JSON object that the page posts to ``/input``.
         self.page_input = pimm.ControlSystemEmitter(self)
+        # The count of the buzzes of each hand since the start, as a dict. ``/ws`` sends the hands whose count grew.
+        self.buzz = pimm.ControlSystemReceiver(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
@@ -459,6 +537,9 @@ class WebXR(pimm.ControlSystem):
         if pairing_key == '':
             raise ValueError('pairing_key must not be empty. Give a key, or None for the key file')
         self.pairing_key = pairing_key
+        if ice_servers_file == '':
+            raise ValueError('ice_servers_file must not be empty. Give a path, or None for no ICE servers')
+        self.ice_servers_file = None if ice_servers_file is None else Path(ice_servers_file).expanduser()
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
         """The frame the video track sends next. ``None`` while no new frame arrived or the camera is lost."""
@@ -467,12 +548,16 @@ class WebXR(pimm.ControlSystem):
             return None
         return msg
 
+    # A page from an older service sends messages that a newer service refuses, so the browser must not run a
+    # cached copy of the page or its scripts without a check.
+    _NO_CACHE = {'Cache-Control': 'no-cache'}
+
     @staticmethod
     def _file_route(path):
         """A route handler that serves the file at ``path``."""
 
         async def serve():
-            return FileResponse(path)
+            return FileResponse(path, headers=WebXR._NO_CACHE)
 
         return serve
 
@@ -488,8 +573,8 @@ class WebXR(pimm.ControlSystem):
             if request.url.query:
                 return RedirectResponse('/')
             if self.frontend is Frontend.HEADSET:
-                return FileResponse(utils.package_assets_path('assets/webxr/index.html'))
-            return FileResponse(utils.package_assets_path('assets/webxr_phone/index.html'))
+                return FileResponse(utils.package_assets_path('assets/webxr/index.html'), headers=self._NO_CACHE)
+            return FileResponse(utils.package_assets_path('assets/webxr_phone/index.html'), headers=self._NO_CACHE)
 
         @app.get(STATE_PATH)
         async def page_state():
@@ -511,19 +596,23 @@ class WebXR(pimm.ControlSystem):
 
         scripts = ['three.min.js', 'webxr-button.js', 'core.js']
         if self.frontend is Frontend.HEADSET:
-            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js']
+            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js', 'haptics.js']
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 
         @app.get('/session-mode.js')
         async def session_mode():
             return Response(
-                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n', media_type='text/javascript'
+                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n',
+                media_type='text/javascript',
+                headers=self._NO_CACHE,
             )
 
-    def _add_controller_route(self, app: FastAPI, should_stop: pimm.SignalReceiver, key: str) -> None:
-        """``/ws``: the controller stream from the page, and the setup messages of its video. The video peer of a socket
-        closes with the socket."""
+    def _add_controller_route(
+        self, app: FastAPI, should_stop: pimm.SignalReceiver, key: str, ice_servers: list[IceServer]
+    ) -> None:
+        """``/ws``: the controller stream from the page, and the setup messages of its video with ``ice_servers``. The
+        video peer of a socket closes with the socket."""
 
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):
@@ -535,35 +624,26 @@ class WebXR(pimm.ControlSystem):
                 await websocket.close(code=NOT_PAIRED_CODE, reason='not paired')
                 return
             logger.info('WebSocket connection accepted')
-            presses = _ConnectionPresses(self.stale_limit)
-            peer: VideoPeer | None = None
+            controllers = _ControllerStream(self)
 
             async def send_signal(message: dict[str, Any]) -> None:
                 await websocket.send_json({SIGNAL_FIELD: message})
 
+            peer = VideoPeer(
+                self._next_frame, send_signal, ice_servers, {CONTROLLER_CHANNEL: controllers.take_from_channel}
+            )
+
             try:
-                fps = pimm.utils.RateCounter('Websocket')
                 while not should_stop.value:
                     try:
                         # Use asyncio.wait_for with timeout to avoid blocking indefinitely
                         data = await asyncio.wait_for(websocket.receive_json(), timeout=1)
                         if SIGNAL_FIELD in data:
-                            peer = peer or VideoPeer(self._next_frame, send_signal)
                             peer.signal(data[SIGNAL_FIELD])
                             continue
-                        received_ms = time.monotonic() * 1000
-                        controller_positions, buttons = parse_controller_message(data)
-                        buttons = presses.counted(buttons, float(data[_TIMESTAMP]), received_ms)
-
-                        # apply scaling
-                        for transform in controller_positions.values():
-                            if transform is not None:
-                                transform.translation *= self.sensitivity
-
-                        # A sample with no controller in it tells a reader that the controllers are not tracked
-                        self.controller_positions.emit(controller_positions)
-                        self.buttons.emit(buttons)
-                        fps.tick()
+                        controllers.take(data)
+                        if hands := controllers.buzzed_hands():
+                            await websocket.send_json({BUZZ_FIELD: hands})
                     except TimeoutError:
                         # Timeout is normal, just continue to check should_stop
                         continue
@@ -573,8 +653,7 @@ class WebXR(pimm.ControlSystem):
             except Exception as e:
                 logger.error(f'WebSocket error: {e}')
             finally:
-                if peer is not None:
-                    await peer.close()
+                await peer.close()
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
         files = None
@@ -596,6 +675,16 @@ class WebXR(pimm.ControlSystem):
             ssl_certfile=None if files is None else files.certfile,
         )
         return uvicorn.Server(config)
+
+    def _read_ice_servers(self) -> list[IceServer]:
+        if self.ice_servers_file is None:
+            return []
+        instead = 'Give an ICE servers file that only this user and root can change'
+        path = _trusted_real_path(self.ice_servers_file, instead, secret=True)
+        try:
+            return ICE_SERVERS.validate_json(path.read_bytes())
+        except ValidationError as error:
+            raise ValueError(f'{self.ice_servers_file} is not a JSON list of ICE servers: {error}') from None
 
     @staticmethod
     def _read_pairing_key(path: Path) -> str:
@@ -625,9 +714,10 @@ class WebXR(pimm.ControlSystem):
         self.port = listener.getsockname()[1]
         try:
             key = self._get_or_create_pairing_key(self.port) if self.pairing_key is None else self.pairing_key
+            ice_servers = self._read_ice_servers()
             app = FastAPI()
             self._add_page_routes(app, key)
-            self._add_controller_route(app, should_stop, key)
+            self._add_controller_route(app, should_stop, key, ice_servers)
             server = self._server(app)
         except BaseException:
             listener.close()
@@ -638,11 +728,16 @@ class WebXR(pimm.ControlSystem):
         primary_host = utils.resolve_host_ip()
         url = _build_access_url(primary_host, self.port, self.use_https) + f'#{PAIRING_FIELD}={quote(key, safe="")}'
         banner = '=' * 80
-        print(banner)
-        print(f' >>> WEBXR interface available at: {url} <<<')
         addresses = ', '.join(f'{name} {address}' for name, address in utils.interface_ipv4_addresses())
-        print(f'     The addresses of this machine: {addresses or "none"}. Use the one that the phone can reach.')
-        print(banner)
+        # A pipe holds the output in a buffer until it is full, so the banner goes out at once
+        print(
+            banner,
+            f' >>> WEBXR interface available at: {url} <<<',
+            f'     The addresses of this machine: {addresses or "none"}. Use the one that the phone can reach.',
+            banner,
+            sep='\n',
+            flush=True,
+        )
 
         while not should_stop.value:
             yield pimm.Sleep(0.1)

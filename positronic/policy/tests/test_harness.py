@@ -1,13 +1,14 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import json
 import re
 import threading
 import time
 import traceback
 from contextlib import contextmanager
 from contextvars import copy_context
-from dataclasses import replace
+from dataclasses import asdict, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -24,6 +25,7 @@ from pimm.tests.testing import Passive, wire_call
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
 from pimm.world import VirtualClock
 from positronic import keys, telemetry, telemetry_keys, wire
+from positronic.cli.eval.timing_report import WaypointReport, timing_report
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import Episode, EpisodeWriter
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -47,9 +49,11 @@ from positronic.eval import (
 )
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
+from positronic.offboard.client import Reply
 from positronic.policy import control
 from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
+from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
 from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields
@@ -110,14 +114,12 @@ class RemoteStubPolicy(StubPolicy):
     """Exercise round-trip telemetry without a network or model dependency."""
 
     def run(self, runtime):
-        session = Mock(
-            infer=Mock(return_value=[{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]),
-            served_timing={},
-            wire_timing={},
-            sent_alone=True,
-        )
+        answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
+        reply = Mock(return_value=Reply(answer, b''))
+        session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
         return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(
-            runtime, lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False))
+            runtime,
+            lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False).reply.result),
         )
 
 
@@ -2152,27 +2154,63 @@ def test_the_harness_stops_counting_collections_when_it_stops(episode_harness, t
     assert gc.callbacks == callbacks
 
 
-def test_the_episode_span_carries_the_holds_of_the_schedule(episode_harness, tmp_path):
-    h = episode_harness
-
-    class Held(Policy):
+def test_the_timing_report_reads_the_account_of_the_schedule_from_the_episode_span(tmp_path):
+    class Move(Policy):
         def run(self, runtime):
-            runtime.set_metadata(f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}', 250.0)
-            runtime.set_metadata(f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}', 150.0)
-            yield
-            while True:
-                yield Step({}, runtime.time_ns + 10_000_000)
+            return Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)).run(
+                runtime, lambda obs: [{MOTOR: 1}, {MOTOR: 2}]
+            )
 
-    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-holds'):
-        h.observation.emit(1)
-        h.caller(Rollout(Task('move', None), Held(), None))
-        next(h.loop)
-        h.world.request_stop()
-        list(h.loop)
-    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
-    episode = next(s for s in spans if s.name == telemetry_keys.SPAN_EPISODE)
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS] == 250.0
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == 150.0
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-schedule'):
+        with pimm.World(virtual_time=True) as world:
+            motion = Motion()
+            embodiment = Embodiment(
+                descriptor='schedule-test',
+                observations={POSITION: Observation(motion.position, None)},
+                commands={MOTOR: Command(motion.command, None)},
+                prepare_handlers={},
+                static_meta={},
+                meta_source=None,
+                simulated=True,
+            )
+            harness = Harness(embodiment)
+            wire.wire_embodiment(world, harness, embodiment)
+            caller = world.pair(harness.perform_task)
+            loop = world.start([harness, motion])
+            answer = caller(Rollout(Task('move', 0.21), Move(), LocalDatasetWriter(tmp_path / 'dataset')))
+            try:
+                for _ in range(1000):
+                    next(loop)
+                    if answer.done():
+                        break
+                answer.result()
+            finally:
+                world.request_stop()
+                list(loop)
+    static = LocalDataset(tmp_path / 'dataset')[0].static
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    episode = next(span for span in spans if span.name == telemetry_keys.SPAN_EPISODE)
+
+    def recorded(name: str):
+        return static[f'{policy_keys.POLICY_META}.{eval_keys.SCHEDULE}.{name}']
+
+    emitted, dropped = recorded(eval_keys.EMITTED), recorded(eval_keys.DROPPED)
+    assert emitted > 0
+    timing_report(run_dir=str(tmp_path), gpu_policy_log=None)
+    summary = json.loads((tmp_path / 'timing_summary.json').read_text())
+    assert summary['waypoints'] == asdict(
+        WaypointReport(
+            episodes=1,
+            scheduled=recorded(eval_keys.SCHEDULED),
+            emitted=emitted,
+            dropped=dropped,
+            dropped_share=dropped / (emitted + dropped),
+            mean_late_ms=recorded(eval_keys.LATE_SUM_MS) / emitted,
+            max_late_ms=recorded(eval_keys.LATE_MAX_MS),
+        )
+    )
+    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS] == recorded(eval_keys.HOLD_SUM_MS)
+    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == recorded(eval_keys.HOLD_MAX_MS)
 
 
 def test_a_submitted_call_carries_the_age_of_the_oldest_camera_frame(tmp_path):
@@ -2830,6 +2868,145 @@ def test_an_output_that_is_a_mapping_fails_the_step(episode_harness):
     with pytest.raises(ValueError, match=r"\['plan'\]"):
         _until_answered(h, answer)
     assert h.commands.values == []
+
+
+LOG_TIMELINES = {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
+
+
+def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an_output(episode_harness, tmp_path):
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            runtime.record('plan', {'id': 1, 'chunk': np.ones(3)})
+            runtime.submit(runtime.record, 'call.answer', b'\x01\x02')
+            yield Step({MOTOR: 1}, runtime.time_ns + 1_000_000)
+            yield Step({MOTOR: 2}, runtime.time_ns + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    assert list(episode[f'{policy_keys.LOG_PREFIX}plan.id'].values()) == [1]
+    np.testing.assert_array_equal(episode[f'{policy_keys.LOG_PREFIX}plan.chunk'][0][0], np.ones(3))
+    assert list(episode[f'{policy_keys.LOG_PREFIX}call.answer'].values()) == [b'\x01\x02']
+    plan = episode[f'{policy_keys.LOG_PREFIX}plan.id']
+    assert set(plan.timelines) == LOG_TIMELINES
+    assert list(plan.timestamps(HARNESS_STEP)) == [0]
+    assert list(plan.timestamps(HARNESS_WORLD)) == list(plan.timestamps(EMITTED_WORLD))
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_VERSION}'] == 1
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_DROPPED}'] == {}
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
+
+
+def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episode_harness, tmp_path):
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            runtime.record('vector', np.array([1.5, -2.0], dtype='>f8'))
+            yield Step({MOTOR: 1}, runtime.time_ns + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    np.testing.assert_array_equal(episode[f'{policy_keys.LOG_PREFIX}vector'][0][0], [1.5, -2.0])
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
+
+
+def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_goes_on(episode_harness, tmp_path):
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            runtime.record('chunk', np.zeros(3))
+            runtime.record('chunk', np.zeros(4))
+            runtime.record('frame', np.zeros((4, 4, 3), dtype=np.uint8))
+            runtime.record('latency', 1.0)
+            runtime.record('latency', np.zeros(3))
+            runtime.record('inference/latency', 1.0)
+            yield Step({MOTOR: 1}, runtime.time_ns + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    assert len(episode[f'{policy_keys.LOG_PREFIX}chunk']) == 1
+    assert list(episode[f'{policy_keys.LOG_PREFIX}latency'].values()) == [1.0]
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {
+        'chunk': 1,
+        'frame': 1,
+        'latency': 1,
+        'inference/latency': 1,
+    }
+    assert list(episode[MOTOR].values()) == [1]
+
+
+def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_end_moves_the_rest(
+    episode_harness, monkeypatch
+):
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            count = 0
+            while True:
+                count += 1
+                runtime.record('count', count)
+                yield Step({MOTOR: count}, runtime.time_ns + 5_000_000)
+
+    h = episode_harness
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('record', 0.012), Record(), h.dataset))
+
+    def logged():
+        return [data for name, data, _ in h.dataset.episodes[0].records if name == f'{policy_keys.LOG_PREFIX}count']
+
+    next(h.loop)
+    assert logged() == [1]
+    monkeypatch.setattr(harness_module, 'LOG_DRAIN_BUDGET_NS', 0)
+    h.world.clock.advance_to_ns(5_000_000)
+    next(h.loop)
+    assert [value for _, value in h.commands.values] == [1, 2]
+    assert logged() == [1]
+    _until_answered(h, answer)
+    assert logged() == list(range(1, len(h.commands.values) + 1))
+    assert h.dataset.episodes[0].static[f'{policy_keys.LOG_META}.{policy_keys.LOG_DROPPED}'] == {}
+
+
+@pytest.mark.parametrize('name', [policy_keys.LOG, f'{policy_keys.LOG}.plan'])
+def test_an_output_named_for_the_policy_log_fails_the_step(episode_harness, name):
+    class Shadow(Policy):
+        def run(self, runtime):
+            yield
+            yield Step({MOTOR: 1}, runtime.time_ns, outputs={name: 1})
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Shadow(), h.dataset))
+    with pytest.raises(ValueError, match=re.escape(f"['{name}']")):
+        _until_answered(h, answer)
+    assert h.commands.values == []
+
+
+def test_a_dagger_source_records_its_log_series_under_its_name(episode_harness, tmp_path):
+    class Manager(Policy):
+        def run(self, runtime):
+            yield
+            runtime.record('plan.id', 7)
+            yield Step({}, runtime.time_ns)
+            return PolicyEnd.GIVE_UP
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
+    episode = LocalDataset(tmp_path)[0]
+    assert list(episode[f'{policy_keys.LOG_PREFIX}{MANAGER}.plan.id'].values()) == [7]
 
 
 def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):

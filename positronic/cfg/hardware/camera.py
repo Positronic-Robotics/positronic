@@ -1,9 +1,16 @@
+import dataclasses
+import math
 import os
+from typing import TYPE_CHECKING
 
 import configuronic as cfn
 
 from positronic import keys
+from positronic.drivers.camera import ZedDriver
 from positronic.drivers.fakes.zed import FakeSLCamera
+
+if TYPE_CHECKING:
+    from positronic.drivers.camera.zed_calibration import CameraMatrix, Resolution
 
 
 @cfn.config()
@@ -38,6 +45,12 @@ def zed(**kwargs):
 FRANKA_WRIST_ZED_SERIAL_ENV = 'FRANKA_WRIST_ZED_SERIAL'
 FRANKA_LEFT_ZED_SERIAL_ENV = 'FRANKA_LEFT_ZED_SERIAL'
 FRANKA_RIGHT_ZED_SERIAL_ENV = 'FRANKA_RIGHT_ZED_SERIAL'
+# The rig's environment also names the driver of its ZED cameras. Unset is the ZED SDK.
+FRANKA_ZED_DRIVER_ENV = 'FRANKA_ZED_DRIVER'
+# With the USB video driver, the rig's environment can set the camera matrix of the image of each camera.
+FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV = 'FRANKA_WRIST_ZED_CAMERA_MATRIX'
+FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_LEFT_ZED_CAMERA_MATRIX'
+FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_RIGHT_ZED_CAMERA_MATRIX'
 
 
 def _serial_from_env(serial_env: str, serial_name: str) -> str:
@@ -53,18 +66,91 @@ def _serial_from_env(serial_env: str, serial_name: str) -> str:
     return serial
 
 
+def _camera_matrix(camera_matrix_env: str, value: str, resolution: 'Resolution') -> 'CameraMatrix':
+    """The camera matrix that `value` of the environment variable `camera_matrix_env` gives for an image of
+    `resolution`."""
+    from positronic.drivers.camera.zed_calibration import CameraMatrix, Resolution
+
+    name, *fields = value.split(',')
+    try:
+        numbers = [float(field) for field in fields]
+    except ValueError:
+        numbers = []
+    resolutions = {member.value for member in Resolution}
+    if name not in resolutions or len(numbers) != 4 or not all(map(math.isfinite, numbers)):
+        raise RuntimeError(
+            f'{camera_matrix_env} is {value!r}, which is not a camera matrix. Set {camera_matrix_env} to '
+            f'resolution,fx,fy,cx,cy in pixels, for example {camera_matrix_env}={resolution.value},700,700,640,360.'
+        )
+    if name != resolution.value:
+        raise RuntimeError(
+            f'{camera_matrix_env} is a camera matrix for {name}, but the camera sends {resolution.value}. '
+            f'Set the camera matrix for {resolution.value}.'
+        )
+    return CameraMatrix(resolution, *numbers)
+
+
 @cfn.config()
-def zed_from_env(serial_env: str, **kwargs):
-    """A ZED camera whose serial number is the value of the environment variable `serial_env`."""
-    serial = _serial_from_env(serial_env, 'serial number of the ZED camera')
+def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
+    """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
+    that `FRANKA_ZED_DRIVER_ENV` names. With the USB video driver, the variable `camera_matrix_env` can set the
+    camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`."""
+
+    def uvc_camera(
+        serial: int,
+        camera_matrix: str | None,
+        view: str = 'left',
+        resolution: str = 'hd720',
+        fps: int = 30,
+        image_enhancement: bool = False,
+    ):
+        """The plain USB video driver of a ZED, for the stream arguments of the SDK driver that it can serve."""
+        if view != 'left' or image_enhancement:
+            raise ValueError(
+                f'The plain USB video driver of a ZED sends the left view with no image enhancement, '
+                f'not view={view!r} and image_enhancement={image_enhancement!r}'
+            )
+        from positronic.drivers.camera.zed_calibration import DEFAULT_RECTIFICATION, Resolution
+        from positronic.drivers.camera.zed_uvc import ZedUvcCamera
+
+        stream = Resolution(resolution)
+        rectification = DEFAULT_RECTIFICATION
+        if camera_matrix is not None:
+            camera = _camera_matrix(camera_matrix_env, camera_matrix, stream)
+            rectification = dataclasses.replace(DEFAULT_RECTIFICATION, camera=camera)
+        return ZedUvcCamera(serial, fps=fps, resolution=stream, rectification=rectification)
+
+    serial = int(_serial_from_env(serial_env, 'serial number of the ZED camera'))
+    camera_matrix = os.environ.get(camera_matrix_env)
+    value = os.environ.get(FRANKA_ZED_DRIVER_ENV, ZedDriver.SDK.value)
+    try:
+        driver = ZedDriver(value)
+    except ValueError:
+        names = ', '.join(member.value for member in ZedDriver)
+        raise RuntimeError(
+            f'{FRANKA_ZED_DRIVER_ENV} is {value!r}. Set it to one of {names}, or leave it unset for the ZED SDK.'
+        ) from None
+    if driver is ZedDriver.UVC:
+        return uvc_camera(serial, camera_matrix, **kwargs)
+    if camera_matrix is not None:
+        raise RuntimeError(
+            f'{camera_matrix_env} is set, but the ZED SDK sets the camera matrix itself. '
+            f'Unset {camera_matrix_env}, or set {FRANKA_ZED_DRIVER_ENV}={ZedDriver.UVC.value}.'
+        )
     from positronic.drivers.camera.zed import SLCamera
 
-    return SLCamera(serial_number=int(serial), **kwargs)
+    return SLCamera(serial_number=serial, **kwargs)
 
 
-zed_m = zed_from_env.override(serial_env=FRANKA_WRIST_ZED_SERIAL_ENV)
-sideview_left = zed_from_env.override(serial_env=FRANKA_LEFT_ZED_SERIAL_ENV)
-sideview_right = zed_from_env.override(serial_env=FRANKA_RIGHT_ZED_SERIAL_ENV)
+zed_m = zed_from_env.override(
+    serial_env=FRANKA_WRIST_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV
+)
+sideview_left = zed_from_env.override(
+    serial_env=FRANKA_LEFT_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV
+)
+sideview_right = zed_from_env.override(
+    serial_env=FRANKA_RIGHT_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV
+)
 
 _DROID_STREAM = {'view': 'left', 'resolution': 'hd720', 'fps': 30, 'image_enhancement': False}
 
@@ -128,6 +214,16 @@ YAM_WRIST_RIGHT_D405_SERIAL_ENV = 'YAM_WRIST_RIGHT_D405_SERIAL'
 yam_d405_top = d405_from_env.override(serial_env=YAM_TOP_D405_SERIAL_ENV)
 yam_d405_wrist_left = d405_from_env.override(serial_env=YAM_WRIST_LEFT_D405_SERIAL_ENV)
 yam_d405_wrist_right = d405_from_env.override(serial_env=YAM_WRIST_RIGHT_D405_SERIAL_ENV)
+
+# The four RealSense D405 cameras of the bimanual Trossen station: two over the table and one on each wrist.
+TROSSEN_TOP_D405_SERIAL_ENV = 'TROSSEN_TOP_D405_SERIAL'
+TROSSEN_BOTTOM_D405_SERIAL_ENV = 'TROSSEN_BOTTOM_D405_SERIAL'
+TROSSEN_WRIST_LEFT_D405_SERIAL_ENV = 'TROSSEN_WRIST_LEFT_D405_SERIAL'
+TROSSEN_WRIST_RIGHT_D405_SERIAL_ENV = 'TROSSEN_WRIST_RIGHT_D405_SERIAL'
+trossen_d405_top = d405_from_env.override(serial_env=TROSSEN_TOP_D405_SERIAL_ENV)
+trossen_d405_bottom = d405_from_env.override(serial_env=TROSSEN_BOTTOM_D405_SERIAL_ENV)
+trossen_d405_wrist_left = d405_from_env.override(serial_env=TROSSEN_WRIST_LEFT_D405_SERIAL_ENV)
+trossen_d405_wrist_right = d405_from_env.override(serial_env=TROSSEN_WRIST_RIGHT_D405_SERIAL_ENV)
 
 
 @cfn.config()

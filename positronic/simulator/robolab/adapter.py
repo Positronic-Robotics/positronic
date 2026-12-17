@@ -84,8 +84,8 @@ class RobolabAdapter(WireCommandAdapter):
         if not result[protocol.FRAME_DONE]:
             return None
         payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
-        if robolab_keys.FRAME_FAULT in result:
-            payload[eval_keys.FAULT] = result[robolab_keys.FRAME_FAULT]
+        if protocol.FRAME_FAULT in result:
+            payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
         return payload
 
 

@@ -50,9 +50,10 @@ COMMAND_SUFFIXES = (JOINT_TARGETS_SUFFIX, JOINT_DELTAS_SUFFIX, POSE_SUFFIX, POSE
 TARGET_GRIP = 'target_grip'
 
 # The arm's setpoint channel: the joints and the grip that its driver sent to the arm last, after it converted a
-# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX`` and ``GRIP_SUFFIX``.
+# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX``, ``GRIP_SUFFIX`` and ``FROM_SERVO_SUFFIX``.
 ROBOT_SETPOINT = 'robot_setpoint'
 GRIP_SUFFIX = '.grip'
+FROM_SERVO_SUFFIX = '.from_servo'
 
 
 def is_robot_command(name: str) -> bool:
@@ -102,7 +103,16 @@ def arm_channel(channel: str, arm: str | None) -> str:
     return channel if arm is None else f'{channel}.{arm}'
 
 
-# The arms of a one-arm embodiment: its channels carry no arm name.
+def arm_signal(signal: str, arm: str | None) -> str:
+    """``signal``, a signal of a one-arm robot, as the signal of ``arm``: the arm follows the channel.
+
+    ``arm_signal(JOINTS, 'left')`` is ``robot_state.left.q``.
+    """
+    channel, dot, rest = signal.partition('.')
+    return f'{arm_channel(channel, arm)}{dot}{rest}'
+
+
+# The arms of a one-arm embodiment: its channels carry no arm name. MULTI_ARM.md gives the rule for more arms.
 ONE_ARM: tuple[str | None, ...] = (None,)
 # The arms of a two-arm embodiment, left first.
 LEFT_ARM, RIGHT_ARM = 'left', 'right'

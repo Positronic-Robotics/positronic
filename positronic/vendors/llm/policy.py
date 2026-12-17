@@ -9,6 +9,7 @@ gives the reply to ``respond`` until it returns a decision. ``accept`` turns tha
 import io
 import itertools
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -112,7 +113,7 @@ class _Hand:
 
     @classmethod
     def read(cls, obs: Mapping[str, Any], arm: str | None) -> '_Hand':
-        pose = np.asarray(obs[f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'], dtype=float)
+        pose = np.asarray(obs[keys.arm_signal(keys.EE_POSE, arm)], dtype=float)
         if (
             pose.shape != (7,)
             or not np.all(np.isfinite(pose))
@@ -134,8 +135,13 @@ class _Hand:
     def progress(self, target: Waypoint | None) -> dict[str, Any]:
         if target is None:
             return {}
+        turn = self.pose.rotation.inv * target.pose.rotation
+        w, _, _, z = turn.as_quat
         return {
             'remaining_translation_m': (target.pose.translation - self.pose.translation).tolist(),
+            'remaining_rotation_rad': turn.angle,
+            # The twist part of a swing-twist split of the turn about hand z.
+            'remaining_twist_rad': math.remainder(2 * math.atan2(z, w), math.tau),
             'remaining_gripper': target.gripper - self.grip,
             'previous_target': target.model_dump(),
         }
@@ -583,8 +589,8 @@ class LLMPolicy(Policy):
 
     def meta(self) -> dict[str, Any]:
         # The model reads the measured pose and moves the hand in the frame the rig reports it in.
-        signals = [f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}' for arm in self.arms] + [
-            f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in self.arms
+        signals = [keys.arm_signal(keys.EE_POSE, arm) for arm in self.arms] + [
+            keys.arm_signal(keys.TARGET_EE_POSE, arm) for arm in self.arms
         ]
         frames = ee_frames_entry(dict.fromkeys(signals, EEFrame(site=GRIPPER_SITE)))
         return frames | flatten_dict({

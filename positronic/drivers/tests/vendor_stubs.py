@@ -41,6 +41,15 @@ def _franka() -> list[types.ModuleType]:
         ABORTED = 'aborted'
         BOUNDED = 'bounded'
 
+    class RobotMode(Enum):
+        Other = 0
+        Idle = 1
+        Move = 2
+        Guiding = 3
+        Reflex = 4
+        UserStopped = 5
+        AutomaticErrorRecovery = 6
+
     class InternalImpedance:
         def __init__(self, k_theta=(3000.0, 3000.0, 3000.0, 2500.0, 2500.0, 2000.0, 2000.0)):
             self.k_theta = list(k_theta)
@@ -64,9 +73,21 @@ def _franka() -> list[types.ModuleType]:
             self.max_tool_point_speed = max_tool_point_speed
             self.tool_point = list(tool_point)
 
-    class SideKind(Enum):
-        SURFACE = 0
-        VIRTUAL = 1
+    class SideKind:
+        """As the pybind11 enum of the binding: not an ``Enum``, and ``SideKind[name]`` raises TypeError."""
+
+        SURFACE: 'SideKind'
+        VIRTUAL: 'SideKind'
+        __members__: dict[str, 'SideKind']
+
+        def __init__(self, name: str, value: int):
+            self.name, self.value = name, value
+
+        def __repr__(self) -> str:
+            return f'<SideKind.{self.name}: {self.value}>'
+
+    SideKind.__members__ = {name: SideKind(name, value) for value, name in enumerate(('SURFACE', 'VIRTUAL'))}
+    SideKind.SURFACE, SideKind.VIRTUAL = SideKind.__members__.values()
 
     @dataclass(frozen=True)
     class Side:
@@ -81,6 +102,8 @@ def _franka() -> list[types.ModuleType]:
     class WorkspaceBounds:
         sides: list[Side]
         base_pose: np.ndarray = field(default_factory=lambda: np.eye(4))
+        touch_speed: float = field(default=0.05, kw_only=True)
+        press_cap: float = field(default=10.0, kw_only=True)
 
     class ControlHeldElsewhere(RuntimeError):
         def __init__(self, host: str, holder: str | None):
@@ -92,9 +115,18 @@ def _franka() -> list[types.ModuleType]:
         def __str__(self) -> str:
             return 'Desk is in Programming mode, so it refuses FCI.'
 
+    class JointRecoveryRequired(RuntimeError):
+        def __init__(self, joints: dict[str, tuple[int, ...]]):
+            super().__init__(joints)
+            self.joints = joints
+
+        def __str__(self) -> str:
+            return f'Desk demands a recovery at the robot: {self.joints}'
+
     vendor = _module(
         f'{FRANKA}._franka',
         GoalStatus=GoalStatus,
+        RobotMode=RobotMode,
         SideKind=SideKind,
         Side=Side,
         WorkspaceBounds=WorkspaceBounds,
@@ -111,6 +143,7 @@ def _franka() -> list[types.ModuleType]:
         SafetyControllerError=type('SafetyControllerError', (RuntimeError,), {}),
         ProgrammingModeError=ProgrammingModeError,
         ControlHeldElsewhere=ControlHeldElsewhere,
+        JointRecoveryRequired=JointRecoveryRequired,
         SELF_TEST_LEAD_SEC=3600,
     )
     return [_module(FRANKA, _franka=vendor, desk=desk), vendor, desk]
@@ -171,6 +204,7 @@ def _linuxpy() -> list[types.ModuleType]:
     """The names the Linux video driver imports. It reaches them only inside ``run``."""
     device = _module(
         f'{LINUXPY}.video.device',
+        BufferFlag=object,
         Device=object,
         PixelFormat=object,
         V4L2Error=type('V4L2Error', (Exception,), {}),

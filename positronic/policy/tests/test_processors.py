@@ -3,6 +3,7 @@
 import json
 import threading
 from concurrent.futures import Future
+from contextlib import closing
 from datetime import date
 from sys import maxsize
 from typing import Any, cast
@@ -15,6 +16,7 @@ from positronic_model_server import serialization
 from positronic_model_server.spec import ARGS, LATEST, NAME, SEQ, VERSION, component, parallel, sequence
 
 import pimm
+from pimm.time import Time
 from pimm.world import VirtualClock
 from positronic import keys
 from positronic.drivers.roboarm import RobotStatus
@@ -35,6 +37,7 @@ from positronic.policy.codecs import (
     EncodeVideo,
     EndCommand,
     FlipGrip,
+    JpegEncoder,
     Metadata,
     Resample,
     ResizeMode,
@@ -58,8 +61,9 @@ from positronic.policy.codecs.observation import (
     StateObservationCodec,
 )
 from positronic.policy.compatibility import CHUNKED_SCHEDULE, ObservationCodecV1, RTCScheduleV1
-from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC
+from positronic.policy.episode_log import EpisodeLog
+from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus
+from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC, PlanLog
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -730,6 +734,7 @@ def test_an_overrun_skips_all_but_the_last_due_waypoint_and_counts_the_skip(exec
         f'{prefix}.{eval_keys.SCHEDULED}': 5,
         f'{prefix}.{eval_keys.EMITTED}': 4,
         f'{prefix}.{eval_keys.DROPPED}': 1,
+        f'{prefix}.{eval_keys.LATE_SUM_MS}': 50.0,
         f'{prefix}.{eval_keys.LATE_P50_MS}': 0.0,
         f'{prefix}.{eval_keys.LATE_P90_MS}': pytest.approx(35.0),
         f'{prefix}.{eval_keys.LATE_MAX_MS}': 50.0,
@@ -991,6 +996,169 @@ class SlowModel:
         assert self._pending is not None
         self._pending.set_result(actions)
         self._pending = None
+
+
+def test_ordinary_polling_stays_compatible_with_version_one():
+    old = {'name': 'hold_latest_commands', 'version': 1, 'args': {'fps': 10}}
+    assert HoldLatestCommands(fps=10).to_spec() == old
+    assert spec.from_spec(old).to_spec() == old
+    with pytest.raises(TypeError):
+        spec.from_spec({**old, 'args': {'fps': 10, 'synchronous': True}})
+
+
+@pytest.mark.parametrize('charge', [InferenceCharge.WALL, InferenceCharge.SERVER])
+def test_charged_simulation_refuses_synchronous_polls_before_the_first_call(charge):
+    infer = Mock(return_value=[{}])
+    with (
+        closing(Executor(lambda: 0, simulated=True, charge=charge)) as runtime,
+        closing(ExecutionRuntime(runtime)) as source,
+        closing(ExecutionRuntime(source)) as remote,
+    ):
+        for execution in (runtime, remote):
+            with pytest.raises(ValueError, match='InferenceCharge.NONE'):
+                execution.start(HoldLatestCommands(fps=10, synchronous=True), infer)
+        infer.assert_not_called()
+
+
+def test_real_time_allows_synchronous_polls_with_the_default_charge():
+    with closing(Executor(lambda: 0, simulated=False, charge=InferenceCharge.WALL)) as runtime:
+        with closing(runtime.start(HoldLatestCommands(fps=10, synchronous=True), lambda obs: [{MOTOR: 1}])) as run:
+            step = run.send({})
+            assert step is not None and step.commands == {MOTOR: 1}
+
+
+def test_a_required_first_reply_precedes_any_step(execution):
+    runtime, _ = execution
+    poll = HoldLatestCommands(fps=10, synchronous=True)
+    infer = Mock(side_effect=ConnectionError('lost'))
+    run = runtime.start(poll, infer)
+    with pytest.raises(ConnectionError, match='lost'):
+        run.send({})
+    infer.assert_called_once_with({})
+    run = runtime.start(poll, lambda obs: [{MOTOR: 1}])
+    assert run.send({}).commands == {MOTOR: 1}
+    run.close()
+
+
+def test_synchronous_polls_apply_each_switch_to_the_current_observation(execution):
+    runtime, clock = execution
+    poll = HoldLatestCommands(fps=10, synchronous=True)
+    # A release lets another source change the target before the next press.
+    infer = Mock(side_effect=lambda obs: [{MOTOR: obs[POSITION]} if obs else {}])
+    run = runtime.start(spec.from_spec(poll.to_spec()), infer)
+    assert run.send({POSITION: 0.8}).commands == {MOTOR: 0.8}
+    clock.advance_to_ns(100_000_000)
+    assert run.send({}).commands == {}
+    clock.advance_to_ns(150_000_000)
+    assert run.send({POSITION: 0.8}).commands == {}
+    clock.advance_to_ns(200_000_000)
+    assert run.send({POSITION: 0.15}).commands == {MOTOR: 0.15}
+    assert infer.call_count == 3
+    run.close()
+
+
+@pytest.fixture
+def logged_execution(monkeypatch):
+    """An episode runtime with a log, whose ``submit`` the test sets."""
+    with pimm.World(virtual_time=True) as world:
+        log = EpisodeLog(lambda: Time(world=world.clock.now_ns()))
+        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE, log=log)
+        try:
+            yield runtime, cast(VirtualClock, world.clock), log
+        finally:
+            runtime.close()
+
+
+def _plan_series(log: EpisodeLog) -> dict[str, list]:
+    series: dict[str, list] = {}
+    log.close()
+    log.drain(lambda name, value, _time: series.setdefault(name.removeprefix(f'{PlanLog.NAME}.'), []).append(value))
+    assert log.dropped == log.rejected == {}
+    return series
+
+
+def test_each_answer_records_its_plan_with_the_numeric_values_of_the_first_chunk_length(logged_execution, monkeypatch):
+    runtime, clock, log = logged_execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
+
+    def chunk(first, length):
+        values = range(first, first + length)
+        return [{MOTOR: float(i), keys.ROBOT_COMMAND: JointPosition(np.array([i, -i])), 'label': 'a'} for i in values]
+
+    try:
+        run.send({})
+        for start_ns, answer in ((0, chunk(0, 3)), (300_000_000, chunk(10, 4)), (700_000_000, chunk(20, 2))):
+            clock.advance_to_ns(start_ns)
+            run.send({})
+            model.answer_with(answer)
+            run.send({})
+    finally:
+        run.close()
+
+    plan = _plan_series(log)
+    assert plan[PlanLog.ID] == [0, 1, 2] and plan[PlanLog.USED] == [True, True, True]
+    assert plan[PlanLog.START_NS] == [0, 300_000_000, 700_000_000] and plan[PlanLog.LEN] == [3, 4, 2]
+    motor = plan[f'{PlanLog.CHUNK}.{MOTOR}']
+    np.testing.assert_array_equal(motor, [[0, 1, 2], [10, 11, 12], [20, 21, np.nan]])
+    joints = plan[f'{PlanLog.CHUNK}.{keys.ROBOT_COMMAND}{keys.JOINT_TARGETS_SUFFIX}']
+    np.testing.assert_array_equal(joints[1], [10, -10, 11, -11, 12, -12])
+    np.testing.assert_array_equal(joints[2], [20, -20, 21, -21, np.nan, np.nan])
+    assert f'{PlanLog.CHUNK}.label' not in plan
+
+
+def test_a_command_value_that_is_no_number_or_numeric_array_makes_no_chunk_series(logged_execution, monkeypatch):
+    runtime, _, log = logged_execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
+    try:
+        run.send({})
+        run.send({})
+        model.answer_with([
+            {MOTOR: float(i), 'ragged': [[1, 2], [3]], 'listed': [1.0, 2.0], 'keyed': {0: 1.0}} for i in range(2)
+        ])
+        run.send({})
+    finally:
+        run.close()
+
+    plan = _plan_series(log)
+    assert plan[PlanLog.USED] == [True] and plan[PlanLog.LEN] == [2]
+    assert [name for name in plan if name.startswith(f'{PlanLog.CHUNK}.')] == [f'{PlanLog.CHUNK}.{MOTOR}']
+
+
+def test_a_chunk_that_a_replan_made_old_records_as_unused_with_no_start(logged_execution, monkeypatch):
+    runtime, clock, log = logged_execution
+    futures = []
+
+    def submit(function, obs):
+        futures.append(Future())
+        return _FutureAnswer(futures[-1], runtime)
+
+    monkeypatch.setattr(runtime, 'submit', submit)
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+    run = runtime.start(schedule, Mock())
+    try:
+        run.send({})
+        clock.advance_to_ns(50_000_000)
+        run.send({policy_keys.REPLAN_NOW: True})
+        futures[0].set_result([{MOTOR: 1.0}])
+        run.send({})
+        futures[1].set_result(None)
+        run.send({})
+    finally:
+        run.close()
+
+    plan = _plan_series(log)
+    assert plan[PlanLog.ID] == [0, 1] and plan[PlanLog.USED] == [False, False] and plan[PlanLog.LEN] == [1, 0]
+    assert PlanLog.START_NS not in plan
+    np.testing.assert_array_equal(plan[f'{PlanLog.CHUNK}.{MOTOR}'], [[1.0]])
 
 
 def test_hold_latest_commands_replaces_the_whole_reply(execution, monkeypatch):
@@ -2586,8 +2754,8 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
-        'hold_latest_commands': HoldLatestCommands(fps=10),
-        'encode_images': EncodeImages([['camera']]),
+        'hold_latest_commands': HoldLatestCommands(fps=10, synchronous=True),
+        'encode_images': EncodeImages([['camera']], encoder=JpegEncoder.OPENCV),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),
         'end_command': EndCommand(),
@@ -2595,7 +2763,7 @@ def test_wire_names_match_the_registered_components():
         'binarize_grip_inference': BinarizeGripInference(),
         'flip_grip': FlipGrip(arms=keys.BIMANUAL_ARMS),
         'metadata': Metadata({'action_fps': 15}),
-        'transform_images': TransformImages(640, 640, mode=ResizeMode.BOUND),
+        'transform_images': TransformImages(640, 640, mode=ResizeMode.BOUND, resample=Resample.LINEAR),
         'observation_codec': ObservationCodecV1(state={}, images={}),
         'pack_fields': PackFields(encode_layout={'state': ['input']}),
         'split_action_chunk': SplitActionChunk(),

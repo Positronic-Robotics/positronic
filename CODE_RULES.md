@@ -509,3 +509,35 @@ class BimanualCartesianAction(CommandsPathCodec): ...
 # Good: the one-arm codec takes the arm as a parameter, and two of them compose
 AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_suffix='right')
 ```
+
+### embodiment-bound-logic
+
+Don't put driver or kinematics logic in the code of one embodiment — an arm, a gripper, a rig or a
+simulator — unless a hardware difference that no config value can express needs it there. Joint limits,
+speed and acceleration caps, IK, guards, collision checks and motion planning go in the shared
+cross-embodiment code. Look in the shared kinematics library (`shared-kinematics`) first, then in the shared
+driver modules, and add what is missing there. Every other difference between two embodiments is a config
+value.
+
+Logic that stays in the code of one embodiment names the hardware difference it serves. A jog that stops
+when the arm cannot follow its line goes in shared code: every arm whose IK returns the closest reachable
+pose needs it. A joint speed cap goes in shared code too, and each embodiment sets only its own numbers.
+
+The code of one embodiment holds only its hardware interface, its kinematic tables, the values of its real
+limits and the constants calibrated on that hardware. A threshold or a constant in that code says why it is
+specific to that embodiment. If it cannot, it belongs in shared code or in config. `installation-constant`
+decides whether the value is a constant at all.
+
+When a change or a review finds logic that two embodiments could share, propose to move it into shared
+code. Move it in the change when the move is small, else open a ticket.
+
+```python
+# Bad: one arm's driver ramps its own joints with its own caps
+class YamArm:
+    _MAX_JOINT_SPEED_RAD_S = np.pi
+
+    def step_toward(self, target): ...  # a ramp and a brake that only this arm uses
+
+# Good: the shared limiter steps every arm, and the arm config holds only the numbers
+limiter = sk.RateLimiter(sk.RateLimits(max_speed=motion.speed, max_accel=motion.accel, ...))
+```

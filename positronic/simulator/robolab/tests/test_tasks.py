@@ -268,7 +268,7 @@ def test_a_horizon_and_a_timeout_must_be_finite_and_positive(arg, value):
         ({protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: True}, {eval_keys.SUCCESS: True}),
         ({protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False}, {eval_keys.SUCCESS: False}),
         (
-            {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False, robolab_keys.FRAME_FAULT: 'not finite'},
+            {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False, protocol.FRAME_FAULT: 'not finite'},
             {eval_keys.SUCCESS: False, eval_keys.FAULT: 'not finite'},
         ),
     ],
@@ -300,6 +300,12 @@ def test_an_eval_that_names_only_the_yam_renders_the_three_yam_cameras(listing):
 
     cameras = {keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE}
     assert cameras <= set(ev.embodiment.observations)
+
+
+def test_a_yam_abc_eval_has_a_descriptor_of_its_own(listing):
+    ev = robolab_cfg.banana_in_bowl.override(robot=robolab_keys.YAM_ABC).instantiate()
+
+    assert ev.embodiment.descriptor == 'remote.robolab.abc.yam_bimanual'
 
 
 def test_a_yam_eval_with_a_droid_camera_set_fails():
