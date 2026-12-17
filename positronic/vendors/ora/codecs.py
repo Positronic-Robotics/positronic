@@ -143,6 +143,10 @@ RIG_META = 'ora.rig'
 PROMPTS_META = 'ora.prompts'
 
 
+# The cameras of the views of a rig, in Ora's camera order.
+CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
+
+
 class OraObservationCodec(Codec):
     """Encodes a bimanual YAM observation as a request to `server.py`.
 
@@ -151,22 +155,14 @@ class OraObservationCodec(Codec):
     instruction is the prompt. `policy_keys.REPLAN_NOW` tells the server that the client dropped its plan.
     """
 
-    def __init__(
-        self,
-        rig: RigName,
-        prompts: dict[str, str],
-        top_camera: str = keys.EXTERIOR_IMAGE,
-        left_camera: str = keys.WRIST_LEFT_IMAGE,
-        right_camera: str = keys.WRIST_RIGHT_IMAGE,
-    ):
+    def __init__(self, rig: RigName, prompts: dict[str, str]):
         self._rig_name = rig
         self._rig = RIGS[rig]
         self._prompts = dict(prompts)
-        self._cameras = (top_camera, left_camera, right_camera)
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         images = []
-        for view, key in zip(self._rig.views, self._cameras, strict=True):
+        for view, key in zip(self._rig.views, CAMERAS, strict=True):
             frame = np.asarray(inputs[key])
             check_rgb_frame(frame, f"image '{key}'")
             images.append(view.model_frame(frame))
