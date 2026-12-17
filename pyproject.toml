@@ -138,7 +138,7 @@ lance = [
 ]
 yam = [
     "i2rt",  # i2rt YAM arm: joint-space position-PD + gravity-comp over CAN; not on PyPI, see [tool.uv.sources]
-    # The arm model that the YAM guard needs.
+    # The arm model that the YAM guard needs, and the joint stream of the YAM driver.
     "shared-kinematics>=0.1.9",
 ]
 trossen = [

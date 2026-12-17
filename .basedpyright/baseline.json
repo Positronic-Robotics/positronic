@@ -32860,16 +32860,6 @@
                 }
             }
         ],
-        "./positronic/drivers/roboarm/tests/test_stream_cap.py": [
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 76,
-                    "endColumn": 78,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./positronic/drivers/roboarm/tests/test_trossen.py": [
             {
                 "code": "reportMissingParameterType",
