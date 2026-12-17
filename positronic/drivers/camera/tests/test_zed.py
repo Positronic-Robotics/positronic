@@ -482,7 +482,9 @@ def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
     return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]]}
 
 
-def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(zed_module, world):
+def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
+    zed_module: types.ModuleType, world: pimm.World
+):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=LOST_AT, listed_at=LISTED_AGAIN_AT)
     camera = _camera(zed_module, sdk, frames)
@@ -499,7 +501,9 @@ def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(zed_m
 @pytest.mark.parametrize(
     ('view', 'sent'), [('right', [_matrix(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
 )
-def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(zed_module, view, sent):
+def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
+    zed_module: types.ModuleType, view: str, sent: list[dict[str, list[list[float]]]]
+):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
     camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, view=view)
     camera.open_meta._bind(opened, clock=clock)
