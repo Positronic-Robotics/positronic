@@ -24,13 +24,6 @@ INSTRUCTION_TYPE = 'robolab.instruction_type'
 # The camera set of the run, in ``ROBOT_CAMERA_SETS``, which ``_reset_token`` reads back.
 CAMERAS = 'robolab.cameras'
 
-# A step frame's field when the env ended a clone's episode because the clone cannot go on. Its value is the fault.
-FRAME_FAULT = 'fault'
-# The fault of a clone whose arm joints or joint velocities hold a value that is not finite.
-FAULT_NONFINITE_ARM = 'nonfinite_arm_state'
-# The fault of a clone whose finite arm state is far outside what the arm can have (``arm_fault.arm_faults``).
-FAULT_ARM_OUT_OF_RANGE = 'arm_state_out_of_range'
-
 # The fields of a reset token. The episode length is absent when the task sets it, the state when the scene randomizes.
 TOKEN_TASK = 'task'
 TOKEN_INSTRUCTION_TYPE = 'instruction_type'
@@ -55,6 +48,9 @@ GT_STATE_PROGRESS = 'progress'
 # two-arm i2rt YAM. A keys module imports nothing, so the names are strings and ``ROBOTS`` lists them.
 DROID = 'droid'
 YAM = 'yam'
+# The two-arm YAM at the station of the Amazon ABC scenes with the arm bases at z 0.76 (16 of ABC's 22 YAM scenes; six
+# put them at z 0.75): ABC's mounts, start pose, cameras and control period.
+YAM_ABC = 'yam_abc'
 
 # The cameras RoboLab renders, named as the env's ``image_obs`` group names them.
 OVER_SHOULDER_LEFT_CAMERA = 'over_shoulder_left_camera'
@@ -83,10 +79,10 @@ CAMERA_SETS = {
 # The camera set of the YAM robot.
 TOP_AND_WRISTS = 'top_and_wrists'
 YAM_CAMERA_SETS = {TOP_AND_WRISTS: (TOP_CAMERA, LEFT_WRIST_CAMERA, RIGHT_WRIST_CAMERA)}
-ROBOT_CAMERA_SETS = {DROID: CAMERA_SETS, YAM: YAM_CAMERA_SETS}
+ROBOT_CAMERA_SETS = {DROID: CAMERA_SETS, YAM: YAM_CAMERA_SETS, YAM_ABC: YAM_CAMERA_SETS}
 ROBOTS = tuple(ROBOT_CAMERA_SETS)
 # The camera set a server of each robot renders when the launch names none.
-DEFAULT_CAMERA_SETS = {DROID: WRIST_LEFT_RIGHT, YAM: TOP_AND_WRISTS}
+DEFAULT_CAMERA_SETS = {DROID: WRIST_LEFT_RIGHT, YAM: TOP_AND_WRISTS, YAM_ABC: TOP_AND_WRISTS}
 
 
 def camera_set(robot: str, name: str) -> tuple[str, ...]:

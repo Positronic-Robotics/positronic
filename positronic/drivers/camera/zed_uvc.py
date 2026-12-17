@@ -1,0 +1,283 @@
+import errno
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from pydantic import TypeAdapter
+
+import pimm
+from positronic.drivers import vendor_import
+from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
+from positronic.drivers.camera.linux_video import (
+    # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
+    Device,  # pyright: ignore[reportAttributeAccessIssue]
+    PixelFormat,  # pyright: ignore[reportAttributeAccessIssue]
+    V4l2Camera,
+    _Stream,
+)
+from positronic.drivers.camera.usb import (
+    device_with_serial,
+    devices_of_vendor,
+    parent_device,
+    port_peer,
+    product_id,
+    vendor_id,
+)
+from positronic.drivers.camera.zed_calibration import (
+    BORDER_RGB,
+    BT601_FULL,
+    DEFAULT_RECTIFICATION,
+    SDK_CALIBRATION_DIR,
+    Array,
+    Rectification,
+    Resolution,
+    StereoCalibration,
+    YuvToRgb,
+    calibration_file,
+    read_calibration,
+    rectification_maps,
+    rectified_left,
+    yuyv_to_yuv,
+)
+from positronic.drivers.camera.zed_isp import GAMMA_PRESETS, ZedRegisters
+
+with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
+    from linuxpy.video.device import BufferFlag  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
+
+STEREOLABS_VENDOR_ID = '2b03'
+# The product ids of the HID half and the video half of the ZED Mini, the ZED 2 and the ZED 2i
+ZED_PRODUCT_IDS = {('f681', 'f682'), ('f781', 'f780'), ('f881', 'f880')}
+
+# The image settings that the ZED SDK documents as its defaults, as V4L2 controls. A camera keeps the values of the
+# last open. The SDK sharpens on the host (`SDK_SHARPENING`) and keeps the sharpness of the camera at 0.
+# A ZED powers on with automatic hue, and uvcvideo refuses a hue write while it is on: it goes off first.
+ZED_SDK_IMAGE_SETTINGS: tuple[tuple[str | int, int], ...] = (
+    ('brightness', 4),
+    ('contrast', 4),
+    ('saturation', 4),
+    ('hue_automatic', 0),
+    ('hue', 0),
+    ('sharpness', 0),
+    ('white_balance_automatic', 1),
+)
+# The SDK's default gamma. A camera powers on with a linear tone curve.
+SDK_GAMMA_PRESET = 8
+# The SDK sharpens R, G and B on the host. At its default sharpness 4, its kernel has 1 + 4 times this at the centre
+# and minus this at each of the 4 neighbours.
+SDK_SHARPENING = 0.5
+# With 2 buffers, a loaded host lost a quarter of the frames of a ZED 2i at 2560x720 and 30 fps.
+ZED_BUFFERS = 8
+
+
+def _capture_node(video_device: Path) -> Path | None:
+    """The capture node of a UVC device: of its two nodes, the one with index 0. The other sends metadata."""
+    for node in sorted(video_device.glob('*/video4linux/video*')):
+        if (node / 'index').read_text().strip() == '0':
+            return Path('/dev') / node.name
+    return None
+
+
+def _peer_capture_node(device: Path) -> Path | None:
+    """The capture node of the Stereolabs device on the SuperSpeed peer port of ``device``, or of a hub above it."""
+    current: Path | None = device
+    while current is not None:
+        peer = port_peer(current)
+        if peer is not None and vendor_id(peer) == STEREOLABS_VENDOR_ID and (node := _capture_node(peer)):
+            return node
+        current = parent_device(current)
+    return None
+
+
+def _stored_serial(node: Path) -> int:
+    """The serial number in the flash memory of the ZED at the capture node ``node``."""
+    fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        return ZedRegisters(fd).stored_serial()
+    finally:
+        os.close(fd)
+
+
+def video_node(serial: int) -> Path:
+    """The capture node of the ZED with the serial ``serial``. Raises ``OSError`` while the kernel shows none.
+
+    The HID half of a ZED carries the serial, and the video half does not. The video half is the SuperSpeed peer of
+    the HID half, or of the hub inside the camera above the HID half. Without a peer, it is the video half that stores
+    the serial in its flash memory, of those that are no HID half's peer. Those of the camera's model are read first.
+    """
+    hid = device_with_serial(str(serial))
+    if hid is None:
+        raise OSError(errno.ENODEV, f'No ZED with serial {serial} on the USB bus')
+    # rules-allow: second-source — the peer link needs no open of a camera, so the stored serial is read only without it
+    if (node := _peer_capture_node(hid)) is not None:
+        return node
+    nodes = {device: _capture_node(device) for device in devices_of_vendor(STEREOLABS_VENDOR_ID)}
+    linked = {_peer_capture_node(device) for device, node in nodes.items() if node is None}
+    hid_product = product_id(hid)
+    suspects = sorted(
+        ((hid_product, product_id(device)) not in ZED_PRODUCT_IDS, node)
+        for device, node in nodes.items()
+        if node is not None and node not in linked
+    )
+    reads: list[str] = []
+    for _, node in suspects:
+        try:
+            stored = _stored_serial(node)
+        except OSError as e:
+            # A later video half can store the serial
+            logger.error('ZED %s: cannot read the serial that %s stores: %s', serial, node, e)
+            reads.append(f'{node}: {e}')
+            continue
+        reads.append(f'{node}: serial {stored}')
+        if stored == serial:
+            logger.info(
+                'ZED %s: no video half on a peer USB port; %s stores the serial (%s)', serial, node, '; '.join(reads)
+            )
+            return node
+    raise OSError(
+        errno.ENODEV,
+        f'ZED {serial} has no video half on a peer USB port, and no unlinked ZED capture node stores the serial '
+        f'({"; ".join(reads) or "none on the bus"})',
+    )
+
+
+@dataclass(frozen=True)
+class ZedUvcMeta:
+    """What shapes each image of a `ZedUvcCamera`: its stream, its image settings, the factory calibration, the
+    rectification with the camera matrix of the image, the colour conversion and the host sharpening."""
+
+    driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
+    serial: int
+    resolution: Resolution
+    fps: int
+    controls: tuple[tuple[str | int, int], ...]
+    gamma_preset: int | None
+    calibration: StereoCalibration
+    rectification: Rectification
+    camera_matrix: Array
+    colour: YuvToRgb
+    sharpening: float
+    border_rgb: tuple[int, int, int]
+
+
+class ZedUvcCamera(V4l2Camera):
+    """A ZED stereo camera in plain USB video mode, which needs no ZED SDK and no GPU.
+
+    The camera sends both images side by side in YUYV. The driver sends the left image, rectified on the CPU from the
+    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. Each open sets the image ``controls``, and
+    the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the camera has.
+    The driver sharpens the RGB image with the kernel of ``sharpening``, as `SDK_SHARPENING` states. 0 turns it off.
+    """
+
+    def __init__(
+        self,
+        serial: int,
+        fps: int = 30,
+        resolution: Resolution = Resolution.HD720,
+        calibration_dir: Path = SDK_CALIBRATION_DIR,
+        rectification: Rectification = DEFAULT_RECTIFICATION,
+        colour: YuvToRgb = BT601_FULL,
+        sharpening: float = SDK_SHARPENING,
+        controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
+        gamma_preset: int | None = SDK_GAMMA_PRESET,
+        border_rgb: tuple[int, int, int] = BORDER_RGB,
+    ):
+        if gamma_preset is not None and not 1 <= gamma_preset <= len(GAMMA_PRESETS):
+            raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {gamma_preset}')
+        width, height = resolution.size
+        super().__init__(f'ZED {serial}', 2 * width, height, fps, 'YUYV', controls, buffers=ZED_BUFFERS)
+        self.serial = serial
+        self.gamma_preset = gamma_preset
+        self.calibration = read_calibration(
+            calibration_file(serial, calibration_dir), resolution, model=rectification.model
+        )
+        self.rectification = rectification
+        self.colour = colour
+        self.sharpening = sharpening
+        self.border_rgb = border_rgb
+        # Built in `run`, so the instance stays small to pickle.
+        self._maps: tuple[np.ndarray, np.ndarray] | None = None
+        self._yuv_to_rgb = colour.affine()
+        self._sharpening_kernel = np.array(
+            [[0, -sharpening, 0], [-sharpening, 1 + 4 * sharpening, -sharpening], [0, -sharpening, 0]], np.float32
+        )
+        self._border_yuv = colour.yuv_of(border_rgb)
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """The `ZedUvcMeta` of this camera, as JSON values."""
+        _, camera_matrix = rectified_left(self.calibration, self.rectification)
+        meta = ZedUvcMeta(
+            serial=self.serial,
+            resolution=self.calibration.resolution,
+            fps=self.fps,
+            controls=self.controls,
+            gamma_preset=self.gamma_preset,
+            calibration=self.calibration,
+            rectification=self.rectification,
+            camera_matrix=camera_matrix,
+            colour=self.colour,
+            sharpening=self.sharpening,
+            border_rgb=self.border_rgb,
+        )
+        return TypeAdapter(ZedUvcMeta).dump_python(meta, mode='json')
+
+    def _device_node(self) -> Path:
+        return video_node(self.serial)
+
+    def _set_controls(self, device: Device) -> None:
+        super()._set_controls(device)
+        if self.gamma_preset is not None:
+            # The SDK writes the tone curve, then gives the V4L2 control the number of the preset.
+            ZedRegisters(device.fileno()).set_gamma_preset(self.gamma_preset)
+            self._set_control(device, 'gamma', self.gamma_preset)
+
+    def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
+        if frame.flags & BufferFlag.ERROR:
+            # uvcvideo flags a frame that lost USB packets. Such a frame is often short.
+            logger.warning('Camera %s sent a frame with the error flag; dropping it', self.label)
+            return []
+        if (frame.width, frame.height) != (self.width, self.height):
+            logger.error(
+                'Camera %s sent a %dx%d frame, not %dx%d; dropping it',
+                self.label,
+                frame.width,
+                frame.height,
+                self.width,
+                self.height,
+            )
+            return []
+        return super()._images(stream, frame)
+
+    def _frame_time(self, frame) -> pimm.Time:
+        """The start of the exposure of ``frame``, and the hand-off now, both on the host's monotonic clock.
+
+        uvcvideo stamps each frame at the start of its exposure, on the monotonic clock.
+        """
+        stamp = frame.buff.timestamp
+        capture_ns = stamp.secs * 1_000_000_000 + stamp.usecs * 1_000
+        return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: time.monotonic_ns()})
+
+    def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
+        assert self._maps is not None, 'a running camera has its maps'
+        left = yuyv_to_yuv(image[:, : self.width // 2])
+        rectified = cv2.remap(
+            left, *self._maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=self._border_yuv
+        )
+        rgb = cv2.transform(rectified, self._yuv_to_rgb)
+        if self.sharpening == 0:
+            return rgb
+        return cv2.filter2D(rgb, -1, self._sharpening_kernel, borderType=cv2.BORDER_REPLICATE)
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
+        # 0 runs each OpenCV call on the calling thread, on every OpenCV build. It takes half the CPU time of 8
+        # threads for the colour and the remap.
+        cv2.setNumThreads(0)
+        self._maps = rectification_maps(self.calibration, self.rectification)
+        yield from super().run(should_stop, clock)

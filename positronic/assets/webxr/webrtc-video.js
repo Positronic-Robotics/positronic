@@ -1,13 +1,18 @@
 // The headset video over WebRTC: one peer connection to the service, which receives one video track into a <video>
-// element. The setup messages go over `signaling` (`SocketSignaling` of core.js). A data channel carries the timing of
-// the frames, so the page measures the age of each frame and the stalls, and reports them to the service, which logs
-// them (`positronic.drivers.webrtc`)
+// element. The setup messages go over `signaling` (`SocketSignaling` of core.js), which also gives the ICE servers of
+// each connection. A data channel carries the timing of the frames, so the page measures the age of each frame and the
+// stalls, and reports them to the service, which logs them (`positronic.drivers.webrtc`). Each connection also opens
+// the channel of `controllerChannel` (`ControllerChannel` of core.js), so the controller messages take the path of the
+// video
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
 const TIMING_CHANNEL = 'timing';
-// With no new decoded frame for this long, the page connects again
+// With no new decoded frame for this long after the connection is up, the page connects again
 const LOST_MS = 5000;
+// A connection that is not up this long after its offer is replaced. Candidate gathering through STUN and TURN servers
+// can take longer than LOST_MS
+const SETUP_MS = 20000;
 
 // Put H.264 first, which the headset decodes in hardware. A browser with no codec choice keeps its own order
 function preferH264(transceiver) {
@@ -20,17 +25,18 @@ function preferH264(transceiver) {
 }
 
 export class WebRTCVideo {
-  constructor(signaling, video) {
+  constructor(signaling, video, controllerChannel) {
     this.signaling = signaling;
     this.video = video;
+    this.controllerChannel = controllerChannel;
     this.connection = null;
     this.timing = null;
     this.offerId = 0;
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
-    signaling.onopen = () => this.connect();
+    signaling.onready = () => this.connect();
     signaling.onmessage = (message) => this.takeSignal(message);
-    if (signaling.isOpen) this.connect();
+    if (signaling.isReady) this.connect();
     this.watchdog = setInterval(() => this.replaceLost(), 1000);
   }
 
@@ -38,11 +44,12 @@ export class WebRTCVideo {
   connect() {
     this.closeConnection();
     const id = ++this.offerId;
-    const connection = new RTCPeerConnection();
+    const connection = new RTCPeerConnection({ iceServers: this.signaling.iceServers });
     this.connection = connection;
     const transceiver = connection.addTransceiver('video', { direction: 'recvonly' });
     preferH264(transceiver);
     this.timing = new FrameTiming(connection, connection.createDataChannel(TIMING_CHANNEL), this.video);
+    this.controllerChannel.open(connection);
     connection.ontrack = (event) => {
       this.video.srcObject = new MediaStream([event.track]);
       this.video.play().catch((error) => console.error('Cannot play the video:', error));
@@ -50,7 +57,12 @@ export class WebRTCVideo {
     connection.onicecandidate = ({ candidate }) => {
       if (candidate) this.signaling.send({ type: SIGNAL_TYPE.candidate, id, ...candidate.toJSON() });
     };
-    connection.onconnectionstatechange = () => console.log(`Video connection ${id}: ${connection.connectionState}`);
+    connection.onconnectionstatechange = () => {
+      console.log(`Video connection ${id}: ${connection.connectionState}`);
+      if (connection === this.connection && connection.connectionState === 'connected' && this.framesDecoded === 0) {
+        this.lastDecodedAt = performance.now();
+      }
+    };
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
     connection.createOffer()
@@ -69,10 +81,11 @@ export class WebRTCVideo {
       .catch((error) => console.error('Cannot take the video answer:', error));
   }
 
-  // Connect again when the connection failed or decodes no frame. The decoder count does not need the frame callbacks
+  // Connect again when the connection failed, is not up in time, or decodes no frame. The decoder count does not need the
+  // frame callbacks
   async replaceLost() {
     const connection = this.connection;
-    if (connection === null || !this.signaling.isOpen) return;
+    if (connection === null || !this.signaling.isReady) return;
     const stats = await connection.getStats();
     stats.forEach((entry) => {
       const decoded = entry.type === 'inbound-rtp' && entry.kind === 'video' ? entry.framesDecoded : undefined;
@@ -82,7 +95,9 @@ export class WebRTCVideo {
       }
     });
     const silentMs = performance.now() - this.lastDecodedAt;
-    if (connection !== this.connection || (silentMs < LOST_MS && connection.connectionState !== 'failed')) return;
+    const up = this.framesDecoded > 0 || connection.connectionState === 'connected';
+    const limitMs = up ? LOST_MS : SETUP_MS;
+    if (connection !== this.connection || (silentMs < limitMs && connection.connectionState !== 'failed')) return;
     console.log(`Video lost (no frame for ${Math.round(silentMs)} ms, ${connection.connectionState}), connecting again`);
     this.connect();
   }
@@ -99,7 +114,7 @@ export class WebRTCVideo {
 
   close() {
     clearInterval(this.watchdog);
-    this.signaling.onopen = null;
+    this.signaling.onready = null;
     this.signaling.onmessage = null;
     this.closeConnection();
   }

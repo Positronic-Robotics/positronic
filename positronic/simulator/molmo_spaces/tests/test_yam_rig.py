@@ -63,7 +63,7 @@ def test_each_joint1_is_where_the_robolab_yam_has_it(scene):
     # The upstream arm model and the i2rt model differ in the joint1 height above the arm frame.
     # The joint1 axes must agree, as the two sims must agree with the rig.
     for side, y in ((yam_spec.LEFT, yam_spec.MOUNT_Y), (yam_spec.RIGHT, -yam_spec.MOUNT_Y)):
-        mount = yam_spec.mount_xyz(side)
+        mount = yam_spec.mount_xyz(side, yam_spec.YAMBOX)
         expected_z = _STAND_HEIGHT + mount[2] + _joint1_above_base_frame()
         assert scene['joint1'][side] == pytest.approx([mount[0], y, expected_z], abs=1e-6)
 

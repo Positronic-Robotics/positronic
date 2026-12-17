@@ -108,8 +108,9 @@ model. It then sends `ready` with a session ID, protocol v3, the pipeline descri
 
 The client may report any additional metadata and owns how it records or combines that information.
 The server checks description structure without importing client components.
-`Session(max_in_flight=...)` sets the client’s outstanding-call limit and worker count (default one),
-sent as a separate field in the ready handshake. Completed answers occupy capacity until the client reads them.
+`Session(max_in_flight=...)` sets the client’s outstanding-call limit and worker count (default one), sent as a
+separate field in the ready handshake. The limit holds for a client stack that keeps no state between encodes. The
+client runs a stack that keeps such state one call at a time. Completed answers occupy capacity until the client reads them.
 
 All model operations run on one worker thread in the server process: load, preparation, inference,
 session cleanup and model cleanup. Each session retains its own settings and history.
@@ -198,6 +199,7 @@ Plain values, nested mappings/sequences, NumPy arrays and NumPy scalars use the 
 representation. Ordinary arrays are lossless, including arrays whose dimensions resemble images.
 JPEG compression is explicit: call `encode_jpeg` on the values to compress. It accepts RGB arrays
 shaped `(..., H, W, 3)`, casts pixels to uint8 and preserves every leading dimension. It is lossy.
+`encode_frame` is the function that writes the JPEG bytes of each frame; the default is `pillow_jpeg`.
 The receiver recognizes each encoded value without a field schema. The same functions encode
 observations or model results, including returned images.
 

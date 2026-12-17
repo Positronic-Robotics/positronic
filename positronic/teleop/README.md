@@ -50,7 +50,22 @@ address.
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
 name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
-from the headset in.
+from the headset in. The headset page sends its controller data on a data channel of the video connection, so the data
+takes the path of the video. The channel does not send a lost sample again: the next sample replaces it. Until the video
+connects, the headset page sends no controller data. The phone page has no video, and sends its controller data on the
+socket of the page.
+
+With no STUN or TURN server, the headset must reach an address of the laptop, as on a LAN or a VPN.
+`--webxr.ice_servers_file=<file>` gives the servers. The file is a JSON list in the form of `iceServers` in the browser:
+
+```json
+[{"urls": "stun:stun.example.org:3478"},
+ {"urls": "turn:turn.example.org:3478?transport=udp", "username": "<user>", "credential": "<credential>"}]
+```
+
+The service reads the file when it starts, and sends the list to the page, so the page and the service use the same
+servers. The file holds a credential, so the service refuses a file that all users can read, or that another user can
+change. The service uses only the first STUN URL and the first TURN URL. It uses a `turns:` URL only over TCP.
 
 The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
 with the key. A page with no key or a wrong key shows "This page is not paired". The page moves the key from its URL to
@@ -86,10 +101,44 @@ confirms that the person holds the controller. The window on the laptop offers o
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
 
+When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
+command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
+or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
+gripper.
+
+### Take over from a model
+
+Use `session_query(takeover=True)` for one arm or `session_query(takeover=True, arms="BIMANUAL")` for two.
+Keep the right controller in view for one arm and both controllers in view for two. This mode requires a clutch.
+With two arms, **A** switches both together. **X** does nothing. Each hand controls its own arm and trigger.
+The rig waits for each headset reply before sending a command. A press uses the grip from that step.
+A dropped reply ends the attempt. The headset service bounds the wait by its controller silence limit.
+For a simulated takeover, set `Task.inference_charge` to `InferenceCharge.NONE`. The simulation clock stops during a headset call.
+A real rig uses wall time.
+
+1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
+2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
+3. Use the trigger to catch the grip. Each takeover starts from the last grip command that `SwitchHold` sent.
+   Before the first command, `SwitchHold` supplies the measured grip. A takeover requires this wrapper.
+4. Press **A** again to hand control back to the model. You can take over again.
+5. Hold **B** for Complete or hold the stick for Give up.
+
+The headset shows the selected source. The rig can hold a command at a switch.
+Loss of a required controller pose or its buttons fails the trial, even while the model drives.
+So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
+Each new takeover session waits for Ready, including a reconnect.
+
+### Record operator terms
+
+If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the
+environment of `positronic teleop`. The episode records the exact value in `inference.policy.manager.server.license`.
+Remove the variable before an operator outside the agreement takes over. Restart the service between runs
+after a change. The service states no license by default. A run cannot supply one in its query.
+
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
-and the right controller drives the right arm. Each arm has its own clutch. The other controls stay on the right
+and the right controller drives the right arm. Outside takeover mode each arm has its own clutch. The other controls stay on the right
 controller, as for one arm.
 
 | Phase | Quest (left controller) | Quest (right controller) | What it does |
@@ -102,6 +151,7 @@ controller, as for one arm.
 | The trial runs | | hold B for 1 s | Complete: the episode ends |
 | The trial runs | | hold the stick for 1 s | Give up: the episode ends |
 | Each phase | press or hold Y | | the camera and the panel (see Cameras) |
+| Each phase | press the stick | | the place of the panel (see Cameras) |
 
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
@@ -144,6 +194,39 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Contact buzz
+
+The Quest controller of an arm under control buzzes when a contact of the arm starts. A contact starts by the force rule
+or by the lag rule. `--contact_force=<newtons>` turns on the force rule, and `--contact_lag=<metres>` turns on the lag
+rule. The service has no buzz when both are unset. The force rule needs the wrench of the arm, so use it only on a robot
+whose driver estimates the wrench. The Franka driver does, and the YAM driver does not. On the Franka, use both rules,
+for example `--contact_force=12 --contact_lag=0.02`. On the YAM, use `--contact_lag` only.
+
+By the force rule: the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by
+default), and the change is still at least `contact_force` `--contact_hold_sec` later (0.1 s by default), and does not
+fall below half of `contact_force` in the time between. The force estimate of the
+Franka drifts slowly with the pose and the speed of the arm, so only a fast change counts. When the arm accelerates, the
+estimate changes by about 10 N for a short time, so a change that does not hold gives no buzz. A push that holds gives
+one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the last contact.
+
+By the lag rule: a press on a table or a book makes almost no change of the force on a Franka, but the arm stays behind
+its target. So a contact also starts when the target stays `--contact_lag` or more below the arm for
+`--contact_lag_hold_sec` (0.3 s by default), while the arm moves toward the target slower than `--contact_approach`
+(0.025 m/s by default), as a mean over `--contact_approach_sec` (0.1 s by default). A block keeps its start over
+`--contact_bridge_frames` frames with no block (2 by default), so a frame rate of the rig far from 100 Hz needs another
+value. `--contact_lag_down` is the cosine of the largest angle from straight down to the direction of the target (0.9 by
+default, about 25°). The contact ends after `--contact_lag_hold_sec` with no lag of this kind.
+
+An arm buzzes again only `--contact_gap_sec` after its last buzz by either rule (1.5 s by default). No buzz comes for
+`--contact_after_error_sec` after an arm error (1.5 s by default). An arm error is an ERROR status of the arm, or a
+wrench that reads the same for `--contact_frozen_sec` (0.1 s by default) with the force rule on. A Franka estimate
+differs in each reading. A collision stop of the Franka freezes its state for about 0.5 s, and the force
+then starts again near zero. An arm error also clears the force before it, so the drop after a stop gives no buzz.
+
+With a rule on, each session asks for the status of each arm. With the force rule on, it also asks for the wrench of
+each arm. The service logs each contact with the rule that started it, and with
+the change of the force or the lag. Set the values on the rig.
 
 ### Help requests
 
@@ -195,15 +278,21 @@ Conversion for training picks its own keys from the recording.
 - The headset video shows all the cameras of the session. The main camera fills the left part. A column on the right
   shows each other camera, with its name. The teleoperator's last choice sets the main camera. With no choice, the
   session parameter `headset_camera` sets it, else the first camera. The choice holds over the trials.
-- The panel in the headset has the aspect of the video: 4:3 for one camera, 2:1 with the column.
+- The panel in the headset has the aspect of the video: 4:3 for one camera, 2:1 with the column. It is 2 m from the
+  head and 50° wide.
+- The panel stays in its place in the room, so a turn of the head shows other parts of it. At the start of the AR
+  session, the page puts the centre of the panel on the line of view of the head, also up or down. The panel faces
+  the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
+  again. A recenter of the headset does the same.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
-  images came in the last 30 s (also between trials), and the camera that the headset shows.
+  images came in the last 30 s (also between trials), and the camera that the headset shows. During a takeover only
+  images received in the last 2 s of this trial count, starting with an empty list at Ready.
 - In the headset, Y on the left controller works the video panel. On the PlayStation VR2 it is Triangle (△). A press
   of Y makes the next camera whose images come now the main camera. A hold of 1 s cycles the panel: on black with the
   camera, on black with the camera and no task (the control line and the hints stay), the text alone over the room
   (the service then sends the view with no camera, and the page shows black as clear), and hidden. A page that loads
-  starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera and the
-  use of Y, with the Quest names as for B and A.
+  starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera, the
+  use of Y and the use of the left stick, with the Quest names as for B and A.
 - The phone page shows no video.
 - Each frame request carries the camera images at 640 x 480, as JPEG. A camera with another aspect gets black bars.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
@@ -303,24 +392,26 @@ A rig run uses the same policy, with the eval of the rig in place of `amazon_abc
 
 ## Collect demonstrations on the Trossen WidowX AI
 
-`teleop_trossen` drives one Trossen WidowX AI arm from the right controller. It sets `operator_position` to `BACK`:
-stand behind the arm and look the way it reaches. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out
-of the target and lags the hand by 32 ms. The station has no camera, so the person sees no video.
+`teleop_trossen` drives the two arms of `cfg.embodiment.trossen`, as `teleop_yam` drives the YAM: stand behind the
+arms. It shows the same three cameras. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out of the
+target and lags the hand by 32 ms. The embodiment also records `image.exterior_2`. The station's environment names the
+USB serial of each D405 camera in `TROSSEN_TOP_D405_SERIAL`, `TROSSEN_BOTTOM_D405_SERIAL`,
+`TROSSEN_WRIST_LEFT_D405_SERIAL` and `TROSSEN_WRIST_RIGHT_D405_SERIAL`.
 
 1. Start `positronic teleop` with the Quest config, as in MuJoCo.
-2. Start a run on the station, with the address of the arm controller:
+2. Start a run on the station, with the address of each arm controller:
 
    ```bash
-   uv run --locked --extra trossen positronic eval run \
-     --eval=@positronic.cfg.eval.real.trossen.single --eval.trial_count=10 \
-     --eval.embodiment.robot_arm.ip=192.168.1.4 \
+   uv run --locked --extra hardware --extra trossen positronic eval run \
+     --eval=@positronic.cfg.eval.real.trossen.bimanual --eval.trial_count=10 \
+     --eval.embodiment.left_ip=192.168.1.4 --eval.embodiment.right_ip=192.168.1.5 \
      --policy=@positronic.cfg.policy.teleop_trossen \
      --output_dir=~/datasets/trossen_demos
    ```
 
-   Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` and opens the gripper before Ready. At the end of the run
-   the arm goes back to its rest pose, because the controller holds the arm only there.
-3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
+   Each trial moves both arms to `TROSSEN_NOMINAL_JOINTS` and opens the grippers before Ready. At the end of the run
+   the arms go back to their rest pose, because the controller holds an arm only there.
+3. In the headset, use the controls of the bimanual YAM.
 
 ## Time a run with no person
 
@@ -346,6 +437,21 @@ the page shows the effect of the press. Then it releases the button for at least
 loaded machine. A press of Ready that the page does not show within 1 s is released and pressed again. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
 self-signed certificate of the page.
 
+For a single-arm [takeover](#take-over-from-a-model), start the scripted headset while the assigned trial waits
+for Ready. Run both on the same host and build. Use the loopback page URL so the script and service share
+the monotonic clock for tracking and image expiry. Isolate the assigned trial on the service until
+the script exits. Use `--trials=1 --handoffs=2` for two corrections in one trial. The script supplies the controller input.
+Configure DAgger on the run itself. On hardware, use the rig owner's approved motion settings and keep a supervisor
+at the stop through the return motion.
+
+The script presses Ready and waits up to `--model_sec` (5 s) for all camera feeds. It leaves the model selected for
+`--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
+circle for `--trial_sec`, then A selects the model again. The script sends each press once. A missing acknowledgement,
+lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
+a new press that could approve a request or ready another trial. The service sets the hold duration.
+A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.
+Check `policy.control.source` and measured motion to confirm which corrections reached the arm.
+
 ## Session parameters
 
 The run sets the parameters of its session in the query of its address. The service takes no session parameters, so
@@ -356,6 +462,7 @@ one service serves runs with different parameters. A parameter that the run does
 |---|---|---|
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
+| `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
@@ -446,7 +553,7 @@ and vary how you come to the object.
   A Ctrl-C during the wait closes the session, and the service stops the wait.
 - The service serves one session at a time, and refuses a second one. Each trial opens a new session.
 - The scripted headset sends only the right controller, so it does the trials of one-arm sessions only.
-- When the connection drops after the first frame request and before the second one, the client opens the session
+- In ordinary teleop, when the connection drops after the first frame request and before the second one, the client opens the session
   again. The trial goes on with no second Ready. The service keeps such a trial for 45 s. A session that ends before
   its first frame request ends its trial at once, so the next session waits for Ready.
 - Each frame request carries the camera images, so the images go at the rate of the frames, about the rate of the

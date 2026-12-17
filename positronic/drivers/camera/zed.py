@@ -1,17 +1,16 @@
-import errno
 import logging
 from collections.abc import Generator, Iterator
 from enum import Enum, auto
-from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Any, Literal, get_args
 
 import numpy as np
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
 from positronic.drivers.camera.device_open_lock import device_open_lock
+from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.utils import RecoveryOutcome
 
@@ -45,8 +44,8 @@ def starts_with_zero_fill(raw_bgra: np.ndarray) -> bool:
     return bool(np.all(raw_bgra[0, :, :3] == ZERO_FILL_BGR))
 
 
-# A ZED can keep sending images near 6 of 255 with no error from the SDK. A lit scene is near 100.
-NEAR_BLACK_MEAN_LEVEL = 16
+# A ZED can keep sending images near 6 or 20 of 255 with no error from the SDK. The dimmest real view reads near 50.
+NEAR_BLACK_MEAN_LEVEL = 32
 
 
 def is_near_black(bgra: np.ndarray) -> bool:
@@ -54,32 +53,9 @@ def is_near_black(bgra: np.ndarray) -> bool:
     return bool(bgra[::8, ::8, :3].mean() < NEAR_BLACK_MEAN_LEVEL)
 
 
-USB_DEVICES_DIR = Path('/sys/bus/usb/devices')
-
-
-class UsbAddress(NamedTuple):
-    """The bus and the device number of a USB device. The kernel gives a new device number at each enumeration."""
-
-    bus: int
-    device: int
-
-
-def usb_address(serial: int) -> UsbAddress | None:
-    """The address of the USB device with the serial ``serial``, or None while the kernel shows no such device.
-
-    The HID half of a ZED 2 or a ZED 2i carries the camera's serial number.
-    """
-    for serial_file in USB_DEVICES_DIR.glob('*/serial'):
-        try:
-            if serial_file.read_text().strip() != str(serial):
-                continue
-            device = serial_file.parent
-            return UsbAddress(int((device / 'busnum').read_text()), int((device / 'devnum').read_text()))
-        except OSError as e:
-            # A device that leaves the bus during the read removes its files: ENOENT at the open, ENODEV at the read.
-            if e.errno not in (errno.ENOENT, errno.ENODEV):
-                raise
-    return None
+# The depth modes of the ZED SDK (`sl.DEPTH_MODE`), by lower-case name.
+DepthModeName = Literal['none', 'performance', 'quality', 'ultra', 'neural_light', 'neural', 'neural_plus']
+MAX_UINT16_DEPTH_M = np.iinfo(np.uint16).max / 1000
 
 
 class SLCamera(pimm.ControlSystem):
@@ -91,7 +67,7 @@ class SLCamera(pimm.ControlSystem):
         resolution: Literal[
             'hd4k', 'qhdplus', 'hd2k', 'hd1080', 'hd1200', 'hd1536', 'hd720', 'svga', 'vga', 'auto'
         ] = 'auto',
-        depth_mode: Literal['none', 'near', 'far', 'high', 'ultra'] = 'none',
+        depth_mode: DepthModeName = 'none',
         max_depth: float = 10,
         depth_mask: bool = False,
         image_enhancement: bool = False,
@@ -104,15 +80,19 @@ class SLCamera(pimm.ControlSystem):
             fps: (int) Frames per second
             view: (sl.VIEW) View to use
             resolution: (sl.RESOLUTION) Resolution to use
-            depth_mode: (sl.DEPTH_MODE) Depth mode to use
+            depth_mode: (sl.DEPTH_MODE) Depth mode to use, by its lower-case name
             coordinate_units: (sl.UNIT) Coordinate units to use
-            max_depth: (float) Maximum depth to use. Depth NaNs and +Inf will be set to this distance.
-                        -Inf will be set to 0. All values above this will be set to max_depth.
+            max_depth: (float) The farthest depth in metres, at most 65.535. The ``depth`` channel sends uint16
+                        millimetres: a farther depth and +Inf read max_depth, and NaN (no depth) and -Inf read 0.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
         """
         super().__init__()
+        if depth_mode not in get_args(DepthModeName):
+            raise ValueError(f'depth_mode is {depth_mode!r}. Set it to one of {", ".join(get_args(DepthModeName))}.')
+        if not 0 < max_depth <= MAX_UINT16_DEPTH_M:
+            raise ValueError(f'max_depth is {max_depth} m. Set it above 0 and at most {MAX_UINT16_DEPTH_M} m.')
         # IMPORTANT: This control system may be spawned under multiprocessing "spawn".
         # Keep only plain-Python config on self so the instance is picklable; construct
         # pyzed objects inside `run()`.
@@ -152,6 +132,23 @@ class SLCamera(pimm.ControlSystem):
         self._near_black_since: float | None = None
         # The hand-off time of the last frame sent. A recorder refuses a time that decreases.
         self._last_handoff_ns: int | None = None
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """The settings that this camera opens with, as JSON values. For the resolution `auto` and the frame rate None,
+        the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
+        return {
+            'driver': ZedDriver.SDK.value,
+            'serial': self._serial_number,
+            'resolution': self._resolution_name,
+            'fps': self._fps,
+            'view': self._view_name,
+            'image_enhancement': self._image_enhancement,
+            'mono': self._mono,
+            'depth_mode': self._depth_mode_name,
+            'max_depth': self.max_depth,
+            'depth_mask': self._depth_mask_requested,
+        }
 
     DEVICE_LIST_POLL_SEC = 0.5
     REBOOTED_CAMERA_MAX_POLLS = 60
@@ -417,6 +414,16 @@ class SLCamera(pimm.ControlSystem):
         self._last_handoff_ns = handoff_ns
         return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: handoff_ns})
 
+    @staticmethod
+    def depth_millimetres(depth: np.ndarray, max_depth: float) -> np.ndarray:
+        """The SDK's depth in metres as uint16 millimetres.
+
+        NaN (no depth) and -inf (nearer than the range) read 0. +inf (past the range) and a depth past ``max_depth``
+        read ``max_depth``.
+        """
+        clipped = np.nan_to_num(depth, nan=0, posinf=max_depth, neginf=0).clip(0, max_depth)
+        return np.rint(clipped * 1000).astype(np.uint16)
+
     def _emit_depth(self, zed, capture_ns: int) -> None:
         depth = sl.Mat()
         if zed.retrieve_measure(depth, sl.MEASURE.DEPTH) != sl.ERROR_CODE.SUCCESS:
@@ -435,11 +442,8 @@ class SLCamera(pimm.ControlSystem):
 
         # Process and emit depth if connected
         if self.depth.num_bound > 0:
-            depth_data = np.nan_to_num(depth_data, copy=False, nan=self.max_depth, posinf=self.max_depth, neginf=0)
-            depth_data = depth_data.clip(max=self.max_depth) / self.max_depth * 255
-            depth_uint8 = depth_data.astype(np.uint8)[..., np.newaxis]
-
-            self._depth_adapter = NumpySMAdapter.lazy_init(depth_uint8, self._depth_adapter)
+            millimetres = SLCamera.depth_millimetres(depth_data, self.max_depth)
+            self._depth_adapter = NumpySMAdapter.lazy_init(millimetres, self._depth_adapter)
             self.depth.emit(self._depth_adapter, time=self._frame_time(zed, capture_ns))
 
     @property
@@ -506,9 +510,10 @@ class SLCamera(pimm.ControlSystem):
 
         # Runtime validation: check if depth channels are connected but not enabled
         if self.depth.num_bound > 0 and self._depth_mode == sl.DEPTH_MODE.NONE:
+            modes = ', '.join(mode for mode in get_args(DepthModeName) if mode != 'none')
             raise RuntimeError(
                 'depth channel is connected but depth_mode is "none". '
-                'Set depth_mode to "near", "far", "high", or "ultra" to enable depth.'
+                f'Set depth_mode to one of {modes} to enable depth.'
             )
 
         if self.depth_mask.num_bound > 0 and not depth_mask_enabled:
