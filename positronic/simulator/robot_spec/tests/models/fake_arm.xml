@@ -1,0 +1,30 @@
+<!-- A small arm for the tests of the robot seam: three hinge joints, each with a position actuator.
+  Like the Franka FR3, it gives the integrator option. -->
+<mujoco model="fake_arm">
+  <compiler angle="radian"/>
+  <option integrator="implicitfast"/>
+  <worldbody>
+    <body name="base">
+      <geom type="cylinder" size="0.03 0.02" mass="1"/>
+      <body name="link_1" pos="0 0 0.04">
+        <joint name="joint1" axis="0 0 1" range="-3 3"/>
+        <!-- Clear of the base geom: a contact with the base, which does not move, would hold the joint. -->
+        <geom type="capsule" fromto="0 0 0.01 0 0 0.1" size="0.02" mass="0.5"/>
+        <body name="link_2" pos="0 0 0.1">
+          <joint name="joint2" axis="0 1 0" range="-2 2"/>
+          <geom type="capsule" fromto="0 0 0 0 0 0.1" size="0.02" mass="0.5"/>
+          <body name="link_3" pos="0 0 0.1">
+            <joint name="joint3" axis="0 1 0" range="-2 2"/>
+            <geom type="capsule" fromto="0 0 0 0 0 0.08" size="0.015" mass="0.3"/>
+            <site name="tip" pos="0 0 0.08"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="joint1" joint="joint1" kp="50" kv="5" ctrlrange="-3 3"/>
+    <position name="joint2" joint="joint2" kp="50" kv="5" ctrlrange="-2 2"/>
+    <position name="joint3" joint="joint3" kp="50" kv="5" ctrlrange="-2 2"/>
+  </actuator>
+</mujoco>

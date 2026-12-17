@@ -1,22 +1,24 @@
 """An independent judge of YAM arm motion: the Menagerie YAM model in MuJoCo measures how far each part of the arm is
 from each side of the work space.
 
-The model comes from google-deepmind/mujoco_menagerie (``menagerie_i2rt_yam/PROVENANCE.md``). It is not the model
-that the driver solves on, nor the capsules of a guard, so a fault in those does not hide in the judge.
+The model is ``yam_linear_4310`` of the Menagerie model ``i2rt_yam``, which ``mujoco_menagerie`` downloads. Menagerie
+derives it from i2rt v1.3.6. The driver solves on ``positronic/assets/i2rt_yam``, from i2rt v1.2.4, and a guard
+uses capsules. So a fault in those does not hide in the judge.
 """
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
 
 import mujoco
+import mujoco_menagerie
 import numpy as np
 from scipy.spatial import ConvexHull
 from scipy.spatial.distance import cdist
 
 from positronic import geom
 
-MODEL_PATH = Path(__file__).parent / 'menagerie_i2rt_yam' / 'yam_linear_4310.xml'
+MODEL = mujoco_menagerie.get('i2rt_yam')
+MODEL_ENTRY = 'yam_linear_4310'
 # The base body of the Menagerie model in the base frame of the bundled YAM model: the bundled base is at the bottom
 # of the arm base, 9.5 mm lower (positronic/assets/i2rt_yam/PROVENANCE.md).
 MENAGERIE_BASE_IN_BASE = geom.Transform3D(np.array([0.0, 0.0, 0.0095]))
@@ -69,7 +71,7 @@ class MenagerieYam:
         return tuple(parts)
 
     def __init__(self, base_pose: geom.Transform3D):
-        self.model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+        self.model = mujoco.MjModel.from_xml_path(str(MODEL.xml(MODEL_ENTRY)))
         self.data = mujoco.MjData(self.model)
         world = base_pose * MENAGERIE_BASE_IN_BASE
         self._rotation = world.rotation.as_rotation_matrix
@@ -259,12 +261,12 @@ class MenagerieYamPair:
     def __init__(self, mounts: tuple[geom.Transform3D, geom.Transform3D]):
         spec = mujoco.MjSpec()
         # An attach warns on each global option that differs between the two models.
-        spec.option.integrator = mujoco.MjSpec.from_file(str(MODEL_PATH)).option.integrator
+        spec.option.integrator = mujoco.MjSpec.from_file(str(MODEL.xml(MODEL_ENTRY))).option.integrator
         self.prefixes = ('first/', 'second/')
         for prefix, mount in zip(self.prefixes, mounts, strict=True):
             world = mount * MENAGERIE_BASE_IN_BASE
             frame = spec.worldbody.add_frame(pos=world.translation.tolist(), quat=world.rotation.as_quat.tolist())
-            frame.attach_body(mujoco.MjSpec.from_file(str(MODEL_PATH)).worldbody.first_body(), prefix, '')
+            frame.attach_body(mujoco.MjSpec.from_file(str(MODEL.xml(MODEL_ENTRY))).worldbody.first_body(), prefix, '')
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
         model = self.model

@@ -1,0 +1,8 @@
+# A one-arm robot for the tests of the robot seam. Its MuJoCo model is in models/.
+descriptor: fake.one_arm
+models:
+  mujoco: {arm: models/fake_arm.xml}
+arms:
+  main: {mount: [0.0, 0.0, 0.0], site: tip}
+commands:
+  robot_command: {kind: pose}

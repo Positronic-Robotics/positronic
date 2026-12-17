@@ -1,0 +1,24 @@
+<!-- A small gripper for the tests of the robot seam: one finger on a slide joint. Like the Robotiq 2F-85, it has a
+  body `base`, the cone and impratio options, and a grip actuator on a tendon with a control range of 0 to 255. -->
+<mujoco model="fake_gripper">
+  <option cone="elliptic" impratio="10"/>
+  <worldbody>
+    <body name="base">
+      <geom type="box" size="0.02 0.04 0.01" mass="0.2"/>
+      <site name="pinch" pos="0 0 0.05"/>
+      <body name="finger" pos="0 0 0.02">
+        <joint name="finger" type="slide" axis="0 1 0" range="0 0.04"/>
+        <geom type="box" size="0.005 0.005 0.02" mass="0.05"/>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <fixed name="split">
+      <joint joint="finger" coef="1"/>
+    </fixed>
+  </tendon>
+  <actuator>
+    <general name="fingers" tendon="split" ctrlrange="0 255" gainprm="0.015686" biastype="affine"
+      biasprm="0 -100 -10"/>
+  </actuator>
+</mujoco>
