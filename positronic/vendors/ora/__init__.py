@@ -6,3 +6,5 @@ JOINTS = 'ora.joints'
 PROMPT = 'ora.prompt'
 RIG = 'ora.rig'
 REPLAN = 'ora.replan'
+# The round trip in seconds of each call that ended since the last request, as the client measures it.
+ELAPSED = 'ora.elapsed'

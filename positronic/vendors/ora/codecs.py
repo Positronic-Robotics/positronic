@@ -162,7 +162,8 @@ class OraObservationCodec(Codec):
 
     Each view of `rig` makes one model frame, in Ora's camera order. The joints are per arm 6 joints, then the grip
     (1 = closed, as Ora's gripper reads), left arm first. `prompts` maps a task instruction to Ora's prompt; any other
-    instruction is the prompt. `policy_keys.REPLAN_NOW` tells the server that the client dropped its plan.
+    instruction is the prompt. `policy_keys.REPLAN_NOW` tells the server that the client dropped its plan, and
+    `policy_keys.CALL_TIMINGS` how long each call took. A direct caller can send neither.
     """
 
     def __init__(self, rig: RigName, prompts: dict[str, str]):
@@ -183,6 +184,7 @@ class OraObservationCodec(Codec):
             ora.PROMPT: self._prompts.get(task, task),
             ora.RIG: self._rig,
             ora.REPLAN: bool(inputs.get(policy_keys.REPLAN_NOW, False)),
+            ora.ELAPSED: [timing[policy_keys.ELAPSED_SEC] for timing in inputs.get(policy_keys.CALL_TIMINGS, ())],
         }
 
     @property

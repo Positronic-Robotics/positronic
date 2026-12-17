@@ -90,15 +90,25 @@ cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X fit at 416x260 by
 
 ## Timing
 
-Each chunk holds 5 actions at 30 Hz, 167 ms. The client asks for the next chunk when a chunk starts, so Ora plans it
-while this one plays, as Ora's stations pipeline their chunks. At most one request is open. When a chunk comes late,
-the arm keeps the last target until it comes.
+Each chunk holds 5 actions at 30 Hz, 167 ms at the full speed. The client asks for the next chunk when a chunk starts,
+so Ora plans it while this one plays, as Ora's stations pipeline their chunks. At most one request is open. When a
+chunk comes late, the arm keeps the last target until it comes.
+
+The [server](server.py) slows the playback as Ora's station does. A call is late when its round trip, as the client
+measures it, is longer than the chunk that played during the call. After 3 late calls in a row, the speed drops to the
+speed that the median round trip of those calls keeps up with. It keeps 10 % spare, goes in steps of 0.05, and does
+not go below 0.25. The speed does not rise again in the session. At the speed `s`, the server sends a chunk as
+`round(5 / s)` rows at 30 Hz, on a line from the last target through each target of the chunk. For example, a round
+trip of 240 ms sets the speed 0.6, and each chunk plays as 8 rows, 267 ms.
+
+Ora's station counts only the network's part of the round trip, and its operator accepts the new speed. The adapter
+counts the whole round trip, and sets the speed itself: on a real YAM rig, the time of Ora's model server alone can be
+longer than a chunk.
 
 These parts of Ora's stations are not in the adapter:
 
 - Ora's station plans a chunk from rest after the arms hold for more than 1 s. The adapter does that only after a
   dropped plan.
-- Ora's station slows its playback after three late chunks. The adapter plays at full speed.
 - Ora's station settles a still arm in its playback. The adapter holds it in the joint targets.
 - The client sends JPEG frames, and the adapter encodes the model frames as JPEG again for Ora.
 

@@ -115,6 +115,16 @@ def test_the_request_names_the_rig_and_a_dropped_plan():
     assert _encode(_obs())[ora.REPLAN] is False
 
 
+def test_the_request_carries_the_round_trip_of_each_call_that_ended():
+    timings = [
+        {policy_keys.CALL_ID: 3, policy_keys.ELAPSED_SEC: 0.25},
+        {policy_keys.CALL_ID: 4, policy_keys.ELAPSED_SEC: 0.2},
+    ]
+
+    assert _encode(_obs(**{policy_keys.CALL_TIMINGS: timings}))[ora.ELAPSED] == [0.25, 0.2]
+    assert _encode(_obs())[ora.ELAPSED] == []
+
+
 def test_the_metadata_names_the_rig_and_the_prompt_map():
     meta = codecs.yam_bimanual.override(rig=codecs.RigName.YAM_BOX).instantiate().meta
 

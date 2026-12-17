@@ -8,9 +8,13 @@ Usage
       --model.ora_python=<Ora>/envs/sglang/.venv/bin/python --model.ora_root=<Ora>
 """
 
+import logging
+import math
 import os
 import socket
+import statistics
 import subprocess
+from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -37,6 +41,8 @@ from positronic.vendors.ora import codecs
 from positronic.vendors.ora.episode import ACTION_SHAPE, Field, OraEpisode, server_hello
 from positronic.vendors.ora.kinematics import ARM_JOINTS, BACKEND_SCRIPT, Kinematics
 
+logger = logging.getLogger(__name__)
+
 LEFT_ACTION = keys.arm_channel(ACTION, keys.LEFT_ARM)
 RIGHT_ACTION = keys.arm_channel(ACTION, keys.RIGHT_ARM)
 # The row that ends the run, after Ora ends its episode as done.
@@ -48,13 +54,68 @@ def _commands(rows: np.ndarray) -> list[dict[str, Any]]:
     return [{LEFT_ACTION: row[:7], RIGHT_ACTION: row[7:]} for row in rows]
 
 
+# Each chunk plays at Ora's 30 Hz, at the full speed.
+CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
+# Ora's station slows its playback after this many late chunks in a row, to the speed that their round trip keeps up
+# with, with this spare, in steps of this size, and not below this speed (`ora/playground/server.py`).
+LATE_CHUNKS = 3
+SPEED_SPARE = 1.1
+SPEED_STEP = 0.05
+MIN_SPEED = 0.25
+
+
+class _Pace:
+    """The playback speed of one session, which starts at 1.
+
+    A call is late when its round trip outlasts the chunk that played while it ran. After `LATE_CHUNKS` late calls in
+    a row, the speed drops to what the median round trip of those calls keeps up with, as Ora's station sets it. The
+    speed does not rise again in the session.
+    """
+
+    def __init__(self):
+        self.speed = 1.0
+        self._lates: list[float] = []
+
+    def update(self, elapsed: Sequence[float]) -> None:
+        """Count the round trips `elapsed` in seconds, oldest first."""
+        for seconds in elapsed:
+            if seconds <= CHUNK_SEC / self.speed:
+                self._lates = []
+                continue
+            self._lates.append(seconds)
+            if len(self._lates) < LATE_CHUNKS:
+                continue
+            round_trip = statistics.median(self._lates)
+            fit = math.floor(round(CHUNK_SEC / (round_trip * SPEED_SPARE) / SPEED_STEP, 6)) * SPEED_STEP
+            self.speed = max(MIN_SPEED, min(self.speed, fit))
+            self._lates = []
+            logger.info(
+                'Ora playback speed %.2f after %d late chunks, round trip %.0f ms',
+                self.speed,
+                LATE_CHUNKS,
+                round_trip * 1e3,
+            )
+
+    def stretch(self, rows: np.ndarray, start: np.ndarray) -> np.ndarray:
+        """`rows` at the speed, as rows at the full speed: a line from `start` through each row, as Ora's chunk player
+        follows it. The last row stays the last row."""
+        count = round(len(rows) / self.speed)
+        if count == len(rows):
+            return rows
+        path = np.vstack([start, rows])
+        times = np.arange(1, count + 1) * len(rows) / count
+        steps = np.arange(len(path))
+        return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
+
+
 class _Episode:
-    """One session: its Ora episode, its kinematics, the joint targets that its next chunk starts from, and the answer
-    of its rig after Ora's done."""
+    """One session: its Ora episode, its kinematics, the joint targets that its next chunk starts from, its playback
+    speed, and the answer of its rig after Ora's done."""
 
     def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, on_done: codecs.OnDone):
         self.ora = ora_episode
         self.kinematics = kinematics
+        self.pace = _Pace()
         self._on_done = on_done
         # The last two joint targets that the last chunk sent; `None` before the first chunk and after a replan.
         self._tail: np.ndarray | None = None
@@ -72,7 +133,8 @@ class _Episode:
         """The joint targets of `actions`, relative to `state`, which Ora's kinematics made from `joints`.
 
         A chunk starts from the last target of the previous chunk, or from `joints` for the first. An arm that Ora's
-        kinematics finds still keeps the joints it had when it stopped, as Ora's `/act` bridge holds it.
+        kinematics finds still keeps the joints it had when it stopped, as Ora's `/act` bridge holds it. The targets
+        come at the playback speed.
         """
         seed = joints if self._tail is None else self._tail
         plan = self.kinematics.plan(actions, state, seed, self._previous)
@@ -83,7 +145,7 @@ class _Episode:
             else:
                 self._held.pop(arm, None)
         self._tail, self._previous = rows[-1], rows[-2]
-        return rows
+        return self.pace.stretch(rows, seed)
 
     def after_done(self, joints: np.ndarray) -> list[dict[str, Any]]:
         """The row that ends the run, or one chunk of the last joint targets, or of `joints` before the first chunk."""
@@ -131,6 +193,7 @@ class OraModel(Model):
             episode = self._episodes[session_id] = self._open(session_id, prompt, obs[ora.RIG])
         if episode.ora.ended:
             return episode.after_done(joints)
+        episode.pace.update(obs[ora.ELAPSED])
         if obs[ora.REPLAN]:
             episode.restart()
         state = episode.kinematics.encode(joints)
@@ -177,6 +240,7 @@ def _warm_request(rig: codecs.Rig) -> dict[str, Any]:
         ora.PROMPT: WARM_PROMPT,
         ora.RIG: rig,
         ora.REPLAN: False,
+        ora.ELAPSED: [],
     }
 
 
@@ -229,15 +293,16 @@ def ora_model(url: str, ora_python: str, ora_root: str, backend_port: int) -> Mo
     return model
 
 
-# Each chunk plays at Ora's 30 Hz.
-CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
+# The longest chunk: a chunk at the lowest speed.
+MAX_CHUNK_SEC = CHUNK_SEC / MIN_SPEED
 
 
 @cfn.config(rig=codecs.RigName.ABC_SIM.value)
 def pipeline(rig: str) -> PolicyDeployment:
     """The views, the kinematics and the decode settings of the Ora rig `rig` of `codecs.RIGS`, which a session sets in
-    its URL query. The client sends each frame at most at the upload size of the rig, plays each chunk at 30 Hz, and
-    ends the run on the row that ends it (`codecs.OnDone.END`). The codec runs on this server."""
+    its URL query. The client sends each frame at most at the upload size of the rig, plays each row at 30 Hz, asks
+    for the next chunk when a chunk starts, and ends the run on the row that ends it (`codecs.OnDone.END`). The codec
+    runs on this server."""
     # The session query gives a string, which becomes its enum here.
     try:
         name = codecs.RigName(rig)
@@ -246,7 +311,7 @@ def pipeline(rig: str) -> PolicyDeployment:
     local = Sequential(
         EndOnField(),
         TrajectoryPlayer(replan_on_error=True),
-        ChunkedSchedule(codecs.FPS, horizon_sec=CHUNK_SEC, inference_lead=ConstantDuration(CHUNK_SEC)),
+        ChunkedSchedule(codecs.FPS, horizon_sec=MAX_CHUNK_SEC, inference_lead=ConstantDuration(MAX_CHUNK_SEC)),
         TransformImages(*codecs.RIGS[name].upload_size, mode=ResizeMode.BOUND),
     )
     return PolicyDeployment(local, codecs.yam_bimanual.override(rig=name).instantiate())

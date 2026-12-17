@@ -254,6 +254,51 @@ def test_a_dropped_plan_starts_the_next_chunk_from_the_measured_joints(start_ser
     assert last[Logged.PLAN][Logged.PREVIOUS] is None
 
 
+def _timings(*elapsed: float) -> dict[str, Any]:
+    """The call timings of calls that took `elapsed` seconds, as the client sends them."""
+    return {
+        policy_keys.CALL_TIMINGS: [
+            {policy_keys.CALL_ID: call, policy_keys.ELAPSED_SEC: seconds} for call, seconds in enumerate(elapsed)
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ('later', 'rows'),
+    [
+        ([(0.1, 0.1, 0.1)], 5),
+        ([(0.3, 0.3, 0.1, 0.3)], 5),
+        ([(0.3, 0.3, 0.3)], 10),
+        ([(0.3, 0.3, 0.3), (0.1, 0.1, 0.1)], 10),
+        ([(0.3, 0.3, 0.3), (0.5, 0.5, 0.5)], 17),
+        ([(2.0, 2.0, 2.0)], 20),
+    ],
+)
+def test_after_three_late_chunks_in_a_row_the_chunks_play_slower_and_never_faster(start_server, checkout, later, rows):
+    # A chunk plays 167 ms at the full speed: 0.3 s is late and sets the speed to 0.5, 0.5 s after that sets 0.3 (17
+    # rows), and 2 s meets the lowest speed.
+    observations = [_obs(), *(_obs(**_timings(*elapsed)) for elapsed in later)]
+    with _model(OraStandIn(), checkout) as model:
+        _, replies = _session(start_server, model, observations)
+
+    assert len(replies[-1]) == rows
+
+
+def test_a_slower_chunk_follows_a_line_from_the_last_target_through_each_target_of_oras_chunk(start_server, checkout):
+    with _model(OraStandIn(), checkout) as model:
+        _, (first, slower) = _session(start_server, model, [_obs(), _obs(**_timings(0.3, 0.3, 0.3))])
+
+    # At half the speed each target of Ora's chunk takes two rows, and the row between two targets is their middle.
+    last = _arm(first[-1], keys.LEFT_ARM)[0]
+    assert len(slower) == 2 * len(ora_stand_in.CHUNK)
+    for index, row in enumerate(slower):
+        left, left_grip = _arm(row, keys.LEFT_ARM)
+        right, right_grip = _arm(row, keys.RIGHT_ARM)
+        np.testing.assert_allclose(left, last + 0.005 * (index + 1))
+        np.testing.assert_allclose(right, RIGHT_JOINTS)
+        assert (left_grip, right_grip) == pytest.approx((1.0, 0.0))
+
+
 def test_a_server_with_fixed_camera_shapes_fails_the_load_on_a_rig_of_other_shapes(checkout):
     with (
         pytest.raises(OraError, match='takes only the camera shapes'),
