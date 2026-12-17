@@ -292,7 +292,7 @@ class Rig:
         gripper_force_cap_n=None,
         grasp_tuning=None,
         stream=DEFAULT_STREAM,
-        motion=yam.DEFAULT_MOTION,
+        motion: Motion = yam.DEFAULT_MOTION,
         obstacles=NO_OBSTACLES,
         base_pose=None,
         driver: yam.Robot | None = None,
@@ -1139,7 +1139,7 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
     assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
 
 
-def _record_commands(rig, monkeypatch) -> list[tuple[float, np.ndarray]]:
+def _record_commands(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, np.ndarray]]:
     """From now on, the time on the rig clock and the joints of each command sent."""
     sent, send = [], rig.vendor.command_joint_pos
 
@@ -1172,7 +1172,9 @@ FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
 
 @pytest.mark.parametrize('ramped', [False, True], ids=['stream', 'ramp'])
 @pytest.mark.parametrize('motion', [yam.DEFAULT_MOTION, SLOW_SHOULDER_AND_ELBOW], ids=['default', 'slow'])
-def test_a_streamed_joint_target_turns_joints_2_and_3_at_their_speed_limit_at_most(motion, ramped, monkeypatch):
+def test_a_streamed_joint_target_turns_joints_2_and_3_at_their_speed_limit_at_most(
+    motion: Motion, ramped: bool, monkeypatch: pytest.MonkeyPatch
+):
     rig = Rig(park_after_idle_s=60.0, motion=motion)
     try:
         rig.raise_arm()
@@ -1189,7 +1191,9 @@ def test_a_streamed_joint_target_turns_joints_2_and_3_at_their_speed_limit_at_mo
 
 
 @STREAMS
-def test_a_streamed_cartesian_target_turns_joints_2_and_3_no_faster_than_their_speed_limit(servo_on, monkeypatch):
+def test_a_streamed_cartesian_target_turns_joints_2_and_3_no_faster_than_their_speed_limit(
+    servo_on: bool, monkeypatch: pytest.MonkeyPatch
+):
     rig = Rig(park_after_idle_s=60.0, motion=SLOW_SHOULDER_AND_ELBOW)
     rig.servo_on.push(servo_on)
     try:
@@ -2237,7 +2241,7 @@ def test_a_stream_that_the_yambox_table_holds_back_turns_each_joint_no_faster_th
 
 @pytest.mark.parametrize('late_s', [0.0095, 0.02], ids=['short-tick', 'late-tick'])
 def test_a_joint_stream_that_the_table_holds_back_turns_each_joint_within_its_speed_limit_over_the_tick_it_counts(
-    late_s, monkeypatch
+    late_s: float, monkeypatch: pytest.MonkeyPatch
 ):
     # Joints 2 and 3 at 0.3 rad/s: the slides along the table in this turn of the wrist reach that speed
     speed = np.array([np.pi, 0.3, 0.3, np.pi, np.pi, np.pi])
