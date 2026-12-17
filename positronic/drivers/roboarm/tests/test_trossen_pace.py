@@ -23,7 +23,9 @@ def test_a_grip_step_moves_the_fingers_at_most_their_share_of_their_velocity_lim
 
 
 @pytest.mark.parametrize(('travel', 'seconds'), [(0.06, trossen_pace.MIN_MOVE_TIME_S), (1.2, 2.0)])
-def test_a_planned_move_takes_its_travel_at_the_move_speed_and_never_less_than_the_least_time(travel, seconds):
+def test_a_planned_move_takes_its_travel_at_the_move_speed_and_never_less_than_the_least_time(
+    travel: float, seconds: float
+):
     assert PACE.move_time(np.zeros(3), np.array([0.0, travel, 0.0])) == pytest.approx(seconds)
 
 
