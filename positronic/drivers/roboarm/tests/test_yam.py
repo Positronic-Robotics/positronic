@@ -2171,6 +2171,52 @@ def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_num
     assert np.max(np.abs(by_reference - asked)) <= SAME_STEP_RAD
 
 
+class _HoldingCheck:
+    """An obstacle check that holds each step at the joints sent while ``holding``, and keeps each step otherwise."""
+
+    def __init__(self, compiled):
+        self._compiled, self.holding = compiled, False
+
+    def least_gap(self, q: np.ndarray) -> float:
+        return self._compiled.least_gap(q)
+
+    def clear_step(self, sent, measured, step, rate, low, high, within_farthest) -> np.ndarray:
+        return np.zeros_like(step) if self.holding else step
+
+
+def test_a_joint_stream_that_an_obstacle_held_speeds_up_again_within_the_acceleration_cap(monkeypatch):
+    sk = pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
+    compiled, checks = YamKinematics.obstacle_check, []
+
+    def holding_check(kinematics, obstacles, base):
+        checks.append(_HoldingCheck(compiled(kinematics, obstacles, base)))
+        return checks[-1]
+
+    def reference_stream(arm):
+        stream = sk.JointStream(arm._straight_limits(), rest_after=arm._MAX_CATCH_UP_S)
+        return ref.ReferenceStream(stream, arm._obstacle_check, arm._obstacles.approach_rate_per_s)
+
+    stream = functools.cached_property(reference_stream)
+    stream.__set_name__(yam._Arm, '_guarded_stream')
+    monkeypatch.setattr(YamKinematics, 'obstacle_check', holding_check)
+    monkeypatch.setattr(yam._Arm, '_guarded_stream', stream)
+    rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
+    try:
+        rig.ready()
+        far = _asked(rig)[-1] + np.array([0.6, 0.0, 0.0, 0.0, 0.0, 0.0])
+        checks[-1].holding = True
+        held = _stream_joints(rig, [far] * 5)
+        checks[-1].holding = False
+        away = _stream_joints(rig, [far] * 100)
+    finally:
+        rig.loop.close()
+    assert np.ptp(held, axis=0).max() == 0.0, 'the obstacle did not hold the stream'
+    speeds = np.diff(np.vstack([held[-1:], away]), axis=0) * yam._CONTROL_HZ
+    assert np.max(np.abs(speeds)) > 1.0, 'the stream did not speed up'
+    changes = np.abs(np.diff(np.vstack([np.zeros(6), speeds]), axis=0))
+    assert np.all(changes <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
+
+
 def test_the_least_gap_of_the_compiled_obstacle_check_is_the_least_gap_of_each_point():
     pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
     kinematics, rng = YamKinematics(), np.random.default_rng(3)

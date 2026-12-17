@@ -873,7 +873,8 @@ class _Arm(DriverRun[command.CommandType]):
             and not np.array_equal(sent, target)
             and np.max(np.abs(self._stream_speeds)) <= self._stream.max_joint_accel_rad_s2 / _CONTROL_HZ
         )
-        held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
+        # A step that the obstacles cut to the joints sent is held as well as one that a later stage holds
+        held = np.array_equal(taken, sent) and (cut or not np.array_equal(joints, sent))
         self._ramping, self._ramped = held or (ramping and not settled), ramping
 
     @property
