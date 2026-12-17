@@ -9,7 +9,7 @@ ACCEL = 12.0
 
 
 @pytest.mark.parametrize('dt', [0.002, 0.01, 0.04])
-def test_a_step_of_the_stop_turn_leaves_the_braking_distance_of_its_speed(dt):
+def test_a_step_of_the_stop_turn_leaves_the_braking_distance_of_its_speed(dt: float):
     distance = np.array([1e-4, 0.01, 0.5])
     speed = stop_turns(distance, dt, ACCEL) / dt
     np.testing.assert_allclose(distance - speed * dt, speed**2 / (2 * ACCEL))
