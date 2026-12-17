@@ -58,16 +58,6 @@ DepthModeName = Literal['none', 'performance', 'quality', 'ultra', 'neural_light
 MAX_UINT16_DEPTH_M = np.iinfo(np.uint16).max / 1000
 
 
-def depth_millimetres(depth: np.ndarray, max_depth: float) -> np.ndarray:
-    """The SDK's depth in metres as uint16 millimetres.
-
-    NaN (no depth) and -inf (nearer than the range) read 0. +inf (past the range) and a depth past ``max_depth`` read
-    ``max_depth``.
-    """
-    clipped = np.nan_to_num(depth, nan=0, posinf=max_depth, neginf=0).clip(0, max_depth)
-    return np.rint(clipped * 1000).astype(np.uint16)
-
-
 class SLCamera(pimm.ControlSystem):
     def __init__(
         self,
@@ -424,6 +414,16 @@ class SLCamera(pimm.ControlSystem):
         self._last_handoff_ns = handoff_ns
         return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: handoff_ns})
 
+    @staticmethod
+    def depth_millimetres(depth: np.ndarray, max_depth: float) -> np.ndarray:
+        """The SDK's depth in metres as uint16 millimetres.
+
+        NaN (no depth) and -inf (nearer than the range) read 0. +inf (past the range) and a depth past ``max_depth``
+        read ``max_depth``.
+        """
+        clipped = np.nan_to_num(depth, nan=0, posinf=max_depth, neginf=0).clip(0, max_depth)
+        return np.rint(clipped * 1000).astype(np.uint16)
+
     def _emit_depth(self, zed, capture_ns: int) -> None:
         depth = sl.Mat()
         if zed.retrieve_measure(depth, sl.MEASURE.DEPTH) != sl.ERROR_CODE.SUCCESS:
@@ -442,7 +442,7 @@ class SLCamera(pimm.ControlSystem):
 
         # Process and emit depth if connected
         if self.depth.num_bound > 0:
-            millimetres = depth_millimetres(depth_data, self.max_depth)
+            millimetres = SLCamera.depth_millimetres(depth_data, self.max_depth)
             self._depth_adapter = NumpySMAdapter.lazy_init(millimetres, self._depth_adapter)
             self.depth.emit(self._depth_adapter, time=self._frame_time(zed, capture_ns))
 
