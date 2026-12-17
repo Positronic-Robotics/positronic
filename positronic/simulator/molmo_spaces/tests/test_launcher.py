@@ -10,6 +10,7 @@ from packaging.requirements import Requirement
 from packaging.version import Version
 
 from positronic.simulator.env_server.client import EnvConnection
+from positronic.simulator.env_server.launcher import PYTHONPATH_ENV
 from positronic.simulator.molmo_spaces import launcher
 
 _MAIN_LOCK = Path(__file__).resolve().parents[4] / 'uv.lock'
@@ -140,6 +141,17 @@ def test_the_launcher_command_refuses_a_hook_env_directory_outside_the_hook_root
     monkeypatch.setattr(sys, 'argv', [*argv, '--hook-env', str(tmp_path / 'other'), 'OBJECTS=x'])
 
     with pytest.raises(ValueError, match='is not under the hook root'):
+        launcher.main()
+    assert _Router.made == []
+
+
+def test_the_launcher_command_refuses_a_hook_env_pythonpath_that_hides_the_env_server_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launched: _Popen
+) -> None:
+    argv = ['launcher', '--port', '8765', '--hook-root', str(tmp_path)]
+    monkeypatch.setattr(sys, 'argv', [*argv, '--hook-env', str(tmp_path), f'{PYTHONPATH_ENV}={tmp_path}'])
+
+    with pytest.raises(ValueError, match=PYTHONPATH_ENV):
         launcher.main()
     assert _Router.made == []
 

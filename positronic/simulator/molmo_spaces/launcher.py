@@ -19,6 +19,7 @@ from pathlib import Path
 from positronic_evals.molmo_spaces import RIGHT_VIEW_BLOCKED_PATH
 
 from positronic.simulator.env_server.launcher import (
+    PYTHONPATH_ENV,
     SERVER_DEPS,
     ensure_pinned_checkout,
     ensure_venv,
@@ -85,8 +86,10 @@ HookEnv = Mapping[Path, Mapping[str, str]]
 def _check_config(hook_root: Path | None, hook_env: HookEnv) -> None:
     if not os.environ.get(mapping.ASSETS_DIR_ENV):
         raise ValueError(f'{mapping.ASSETS_DIR_ENV} must point at the MolmoSpaces asset packs')
-    for directory in hook_env:
+    for directory, variables in hook_env.items():
         under_root(hook_root, directory)
+        if PYTHONPATH_ENV in variables:
+            raise ValueError(f'{PYTHONPATH_ENV} holds the env server modules; a hook file extends its own sys.path')
 
 
 def _spawn(
