@@ -78,7 +78,7 @@
     <script type="module">
         import { PANEL_MODE, WebXRVideoPlayer } from './video-player.js';
         import { bendQuestTrigger } from './quest-trigger.js';
-        import { buzz } from './haptics.js';
+        import { BuzzCounts } from './haptics.js';
         import { PressCounter, controllerInFrame, countPresses } from './press-count.js';
         import { ControllerChannel, controllerSample, startXRApp, withPairingKey } from '/core.js';
 
@@ -326,12 +326,13 @@
         // A page that loads shows the panel on black, so the view comes with its camera and its task
         sendPanelMode(PANEL_MODE.ON_BLACK);
 
+        const buzzes = new BuzzCounts();
         // Start the XR application and WebSocket connection using shared core
         startXRApp({
           onInit,
           onFrame,
           onEveryFrame: ({ session }) => countPresses(session, pressCounters),
-          onMessage: buzz,
+          onMessage: (session, message) => buzzes.take(session, message),
           controllerChannel,
         });
       </script>

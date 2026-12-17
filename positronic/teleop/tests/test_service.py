@@ -3155,6 +3155,40 @@ def test_the_headset_page_buzzes_only_the_controllers_that_a_buzz_names_with_the
     assert _buzzes({webxr.SIGNAL_FIELD: {}}) == []
 
 
+def _buzzes_of_counts(messages: list[dict]) -> list[list]:
+    """The buzzes that ``BuzzCounts`` of the headset page asks for, for each of ``messages`` of the server in turn, with
+    a left and a right controller that each have a haptic actuator."""
+    script = """
+    const { BuzzCounts } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const pulse = (hand) => ({ hapticActuators: [{ pulse: () => asked.at(-1).push(hand) }] });
+    const session = {
+      inputSources: [{ handedness: 'left', gamepad: pulse('left') }, { handedness: 'right', gamepad: pulse('right') }],
+    };
+    const buzzes = new BuzzCounts();
+    const asked = [];
+    for (const message of JSON.parse(input)) {
+      asked.push([]);
+      buzzes.take(session, message);
+    }
+    console.log(JSON.stringify(asked));
+    """
+    return _run_page_module('haptics.js', script, messages)
+
+
+@needs_node
+def test_the_headset_page_buzzes_a_hand_whose_channel_count_is_above_each_count_before_it():
+    def counts(left: int, right: int) -> dict:
+        return {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: left, webxr.RIGHT: right}}
+
+    # The first counts start the page. The reply of (2, 1) is lost, so (3, 1) buzzes the left hand. The late reply of
+    # (2, 1) and a repeat of (3, 1) buzz nothing. A buzz list on the socket still buzzes
+    messages = [counts(1, 1), counts(1, 1), counts(3, 1), counts(2, 1), counts(3, 1), counts(3, 2)]
+    messages.append({webxr.BUZZ_FIELD: [webxr.LEFT]})
+    assert _buzzes_of_counts(messages) == [[], [], [webxr.LEFT], [], [], [webxr.RIGHT], [webxr.LEFT]]
+
+
 def _messages_of_core(messages: list[dict]) -> list:
     """What ``onMessage`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
     script = (

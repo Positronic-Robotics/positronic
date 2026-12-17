@@ -51,8 +51,11 @@ _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'or
 _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
-# The field of a message to the page that names the hands whose controllers buzz, as a list.
+# The field of a message on ``/ws`` to the page that names the hands whose controllers buzz, as a list.
 BUZZ_FIELD = 'buzz'
+# The field of a reply on ``CONTROLLER_CHANNEL`` with the count of the buzzes of each hand. A reply can be lost, so
+# each one has all the counts and the page buzzes a hand whose count grew.
+BUZZ_COUNTS_FIELD = 'buzz_counts'
 # The label of the data channel of the controller messages in the video connection of the headset page. The page opens
 # it unordered and with no resends: the next message replaces a lost one.
 CONTROLLER_CHANNEL = 'controllers'
@@ -413,7 +416,8 @@ class _ControllerStream:
         self._rate.tick()
 
     def take_from_channel(self, message: str | bytes) -> str | None:
-        """Take a message of ``CONTROLLER_CHANNEL``, and give the reply that names the hands to buzz, or None."""
+        """Take a message of ``CONTROLLER_CHANNEL``, and give the reply with the buzz counts, or None before the first
+        count."""
         try:
             data = json.loads(message)
             if (sent_ms := float(data[_TIMESTAMP])) > self._newest_channel_ms:
@@ -422,8 +426,8 @@ class _ControllerStream:
         except (ValueError, KeyError, TypeError) as error:
             # The next message replaces a bad message, as it replaces a lost message
             logger.error('The WebXR server cannot use a controller message of the page: %s', error)
-        hands = self.buzzed_hands()
-        return json.dumps({BUZZ_FIELD: hands}) if hands else None
+        counts = self._buzz_counts()
+        return json.dumps({BUZZ_COUNTS_FIELD: counts}) if counts else None
 
 
 class WebXR(pimm.ControlSystem):
@@ -453,9 +457,10 @@ class WebXR(pimm.ControlSystem):
                             message. ``CONTROLLER_CHANNEL`` of the video connection of the socket also takes the
                             controller messages, and a message from it that is not newer than each message before it
                             does nothing.
-                            After a controller message, a message with a ``buzz`` field on the same socket or channel
-                            names the controllers whose ``buzz`` count grew since the last controller message. It names
-                            a controller once, also when its count grew by more than one
+                            After a controller message, a message with a ``buzz`` field on the socket names the
+                            controllers whose ``buzz`` count grew since the last controller message. It names a
+                            controller once, also when its count grew by more than one. A reply on the channel has
+                            the ``buzz`` counts of each hand
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 

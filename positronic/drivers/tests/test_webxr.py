@@ -1172,9 +1172,7 @@ async def test_the_controller_channel_emits_each_message_newer_than_the_ones_bef
 
 
 @pytest.mark.asyncio
-async def test_the_controller_channel_answers_a_message_with_the_hands_whose_buzz_count_grew_and_no_buzz_from_before(
-    world,
-):
+async def test_the_controller_channel_answers_each_message_with_the_buzz_counts_of_each_hand(world):
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
@@ -1186,14 +1184,15 @@ async def test_the_controller_channel_answers_a_message_with_the_hands_whose_buz
             replies: asyncio.Queue[str] = asyncio.Queue()
             controllers.on('message', replies.put_nowait)
             await _open(controllers)
-            controllers.send(_sample(1.0))
+            controllers.send(_sample(1.0, 10.0))
+            first = json.loads(await asyncio.wait_for(replies.get(), 10))
             buzz.push({webxr.LEFT: 4, webxr.RIGHT: 1})
-            controllers.send(_sample(1.0))
-            left = json.loads(await asyncio.wait_for(replies.get(), 10))
-            buzz.push({webxr.LEFT: 4, webxr.RIGHT: 2})
-            controllers.send(_sample(1.0))
-            right = json.loads(await asyncio.wait_for(replies.get(), 10))
-    assert [left, right] == [{webxr.BUZZ_FIELD: [webxr.LEFT]}, {webxr.BUZZ_FIELD: [webxr.RIGHT]}]
+            controllers.send(_sample(1.0, 20.0))
+            second = json.loads(await asyncio.wait_for(replies.get(), 10))
+    assert [first, second] == [
+        {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: 3, webxr.RIGHT: 1}},
+        {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: 4, webxr.RIGHT: 1}},
+    ]
 
 
 @pytest.mark.asyncio

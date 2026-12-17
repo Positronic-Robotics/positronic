@@ -306,6 +306,14 @@ class VideoPeer:
         candidate.sdpMLineIndex = signal.sdp_mline_index
         return candidate
 
+    @staticmethod
+    def _attach(channel: RTCDataChannel, handler: ChannelHandler) -> None:
+        @channel.on('message')
+        def take(message: str | bytes) -> None:
+            reply = handler(message)
+            if reply is not None and channel.readyState == 'open':
+                channel.send(reply)
+
     async def _answer(self, offer: Offer) -> None:
         await self._close_connection()
         servers = [RTCIceServer(server.urls, server.username, server.credential) for server in self._ice_servers]
@@ -331,14 +339,6 @@ class VideoPeer:
         connection.addTrack(FrameTrack(self._next_frame, clock, timing.frame_sent))
         await connection.setLocalDescription(await connection.createAnswer())
         await self._send(Answer(id=offer.id, sdp=connection.localDescription.sdp).model_dump())
-
-    @staticmethod
-    def _attach(channel: RTCDataChannel, handler: ChannelHandler) -> None:
-        @channel.on('message')
-        def take(message: str | bytes) -> None:
-            reply = handler(message)
-            if reply is not None and channel.readyState == 'open':
-                channel.send(reply)
 
     async def _close_connection(self) -> None:
         if self._connection is not None:
