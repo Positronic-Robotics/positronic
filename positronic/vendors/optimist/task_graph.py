@@ -35,7 +35,7 @@ DONE = 'done'
 LESSONS_FILE = 'lessons.json'
 
 
-class View(StrEnum):
+class View(StrEnum):  # NOLINT(dup_struct): a checker view of a graph step; it adds BOTH_WRISTS to `codecs.Camera`
     """The pictures that the checker gets for a step: one camera, or both wrist cameras."""
 
     TOP = Camera.TOP.value
