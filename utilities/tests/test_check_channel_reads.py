@@ -89,6 +89,29 @@ def test_each_read_form_counts_and_a_write_does_not(repo: Path):
     assert listed(repo) == {'pkg/forms.py': {'pkg.proto:K': 4, 'pkg.proto:OTHER': 2}}
 
 
+def test_a_name_resolves_in_the_scope_of_its_read(repo: Path):
+    write(
+        repo,
+        {
+            'pkg/other.py': "K = 'other'\n",
+            'app.py': (
+                'from pkg.proto import K\n\n\n'
+                'def channel(msg):\n    return msg[K]\n\n\n'
+                'def other(msg):\n    from pkg.other import K\n\n    return msg[K]\n\n\n'
+                'class Local:\n    from pkg.other import K\n\n    def read(self, msg):\n        return msg[K]\n'
+            ),
+        },
+    )
+
+    assert listed(repo) == {'app.py': {'pkg.proto:K': 2}}
+
+
+def test_an_augmented_assignment_to_a_key_counts_as_a_read(repo: Path):
+    write(repo, {'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    msg[K] += 1\n    del msg[K]\n'})
+
+    assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
+
+
 def test_a_listed_read_passes_and_an_entry_above_the_code_fails(repo: Path):
     write(repo, {'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    return msg[K], msg[K]\n'})
     listed(repo)

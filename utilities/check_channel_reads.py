@@ -27,12 +27,15 @@ import os
 import subprocess
 import sys
 import tomllib
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 TEST_DIRS = frozenset({'tests', 'test'})
+SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+Scope = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef
 
 
 class KeyRef(NamedTuple):
@@ -73,6 +76,10 @@ class Binding(NamedTuple):
     name: str | None  # the constant that the import names; None where it names the module
 
 
+# The bindings of the scopes that a name can resolve in, the innermost first.
+Visible = tuple[dict[str, Binding], ...]
+
+
 class Key(NamedTuple):
     ref: KeyRef
     channel: Channel
@@ -101,6 +108,29 @@ def string_constants(tree: ast.Module) -> set[str]:
     return names
 
 
+def body(scope: Scope) -> list[ast.AST]:
+    return [scope.body] if isinstance(scope, ast.Lambda) else list(scope.body)
+
+
+def outer_parts(node: ast.AST) -> list[ast.AST]:
+    """The parts of a function or a class that the enclosing scope runs: decorators, defaults and bases."""
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords]
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+        decorators = [] if isinstance(node, ast.Lambda) else node.decorator_list
+        return [*decorators, *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+    return []
+
+
+def scope_nodes(top: Iterable[ast.AST]) -> Iterator[ast.AST]:
+    """The nodes from `top` down that one scope runs, and not the bodies of the functions and the classes in it."""
+    todo = deque(top)
+    while todo:
+        node = todo.popleft()
+        yield node
+        todo.extend(outer_parts(node) if isinstance(node, SCOPES) else ast.iter_child_nodes(node))
+
+
 class Tree:
     """The Python files of the checkout, and the module that each import names."""
 
@@ -113,7 +143,7 @@ class Tree:
                 self.by_module['.'.join(parts[i:])].append(path)
         self._parsed: dict[PurePosixPath, ast.Module] = {}
         self._constants: dict[PurePosixPath, set[str]] = {}
-        self._imports: dict[PurePosixPath, dict[str, Binding]] = {}
+        self._bindings: dict[Scope, dict[str, Binding]] = {}
 
     def parsed(self, path: PurePosixPath) -> ast.Module:
         if path not in self._parsed:
@@ -129,13 +159,13 @@ class Tree:
         found = self.by_module.get(name, [])
         return found[0] if len(found) == 1 else None
 
-    def imports(self, path: PurePosixPath) -> dict[str, Binding]:
-        """Each name that the file binds by an import."""
-        if path in self._imports:
-            return self._imports[path]
+    def bindings(self, path: PurePosixPath, scope: Scope) -> dict[str, Binding]:
+        """Each name that an import in `scope` binds, and for the module each of its string constants."""
+        if scope in self._bindings:
+            return self._bindings[scope]
         bound: dict[str, Binding] = {}
         package = list(path.parent.parts)
-        for node in ast.walk(self.parsed(path)):
+        for node in scope_nodes(body(scope)):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if (found := self.module(alias.name)) is not None:
@@ -149,14 +179,16 @@ class Tree:
                         bound[alias.asname or alias.name] = Binding(found, None)
                     elif (found := self.module(base)) is not None:
                         bound[alias.asname or alias.name] = Binding(found, alias.name)
-        self._imports[path] = bound
+        if isinstance(scope, ast.Module):
+            bound |= {name: Binding(path, name) for name in self.constants(path)}
+        self._bindings[scope] = bound
         return bound
 
     def owner(self, path: PurePosixPath, name: str, depth: int = 0) -> Owner | None:
         """The module that defines the string constant `name` of `path`, through re-exports."""
         if name in self.constants(path):
             return Owner(path, name)
-        bound = self.imports(path).get(name)
+        bound = self.bindings(path, self.parsed(path)).get(name)
         if bound is None or bound.name is None or depth > 8:
             return None
         return self.owner(bound.module, bound.name, depth + 1)
@@ -220,37 +252,51 @@ def resolve(channels: list[Channel], tree: Tree) -> tuple[dict[Owner, Key], list
 READ_CALLS = frozenset({'get', 'pop', 'setdefault'})
 
 
-def key_sites(tree: ast.Module) -> list[ast.expr]:
-    """The key expression of each read: a subscript load, a get, pop or setdefault call, an `in` test."""
-    sites = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-            sites.append(node.slice)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
-            if node.func.attr in READ_CALLS:
-                sites.append(node.args[0])
-        elif isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.In | ast.NotIn):
-            sites.append(node.left)
-    return sites
+def read_site(node: ast.AST) -> ast.expr | None:
+    """The key expression of a read: a subscript load or augmented assignment, a get, pop or setdefault call, or an
+    `in` test. None where `node` is no read."""
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+        return node.slice
+    if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Subscript):
+        return node.target.slice
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
+        return node.args[0] if node.func.attr in READ_CALLS else None
+    if isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.In | ast.NotIn):
+        return node.left
+    return None
 
 
-def key_of(node: ast.AST, path: PurePosixPath, tree: Tree, keys: dict[Owner, Key]) -> Key | None:
-    """The channel key that a name or an attribute in `path` refers to."""
-    bound = tree.imports(path)
+def key_of(node: ast.AST, seen: Visible, tree: Tree, keys: dict[Owner, Key]) -> Key | None:
+    """The channel key that a name or an attribute refers to, where `seen` binds the names."""
+
+    def lookup(name: str) -> Binding | None:
+        return next((scope[name] for scope in seen if name in scope), None)
+
     ref = None
     if isinstance(node, ast.Name):
-        ref = Binding(path, node.id) if node.id in tree.constants(path) else bound.get(node.id)
-    elif isinstance(node, ast.Attribute) and (module := bound.get(ast.unparse(node.value))) and module.name is None:
+        ref = lookup(node.id)
+    elif isinstance(node, ast.Attribute) and (module := lookup(ast.unparse(node.value))) and module.name is None:
         ref = Binding(module.module, node.attr)
     owner = tree.owner(ref.module, ref.name) if ref is not None and ref.name is not None else None
     return keys.get(owner) if owner is not None else None
 
 
+def scope_keys(path: PurePosixPath, scope: Scope, outer: Visible, tree: Tree, keys: dict[Owner, Key]) -> Iterator[Key]:
+    """The channel keys that the reads of `scope` and of the scopes in it name. `outer` binds the names of the
+    scopes around `scope` that it sees."""
+    seen = (tree.bindings(path, scope), *outer)
+    inner = outer if isinstance(scope, ast.ClassDef) else seen  # a class body is no scope of its methods
+    for node in scope_nodes(body(scope)):
+        if isinstance(node, SCOPES):
+            yield from scope_keys(path, node, inner, tree, keys)
+        elif (site := read_site(node)) is not None:
+            yield from (key for part in ast.walk(site) if (key := key_of(part, seen, tree, keys)))
+
+
 def hand_reads(tree: Tree, keys: dict[Owner, Key]) -> Reads:
     reads: Reads = {}
     for path in sorted(p for p in tree.paths if not is_test(p)):
-        nodes = (node for site in key_sites(tree.parsed(path)) for node in ast.walk(site))
-        found = [key for node in nodes if (key := key_of(node, path, tree, keys)) and path not in key.channel.codec]
+        found = [key for key in scope_keys(path, tree.parsed(path), (), tree, keys) if path not in key.channel.codec]
         if found:
             reads[path] = Counter(key.ref for key in found)
     return reads
