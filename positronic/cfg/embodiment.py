@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from positronic import geom
     from positronic.drivers.roboarm.guard import Guard
+    from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
@@ -246,6 +247,7 @@ def trossen(left_ip: str, right_ip: str, mounts: dict[str, list[float]], guard: 
     },
     gripper_force_cap_n=None,
     stream=positronic.cfg.hardware.roboarm.yam_stream,
+    motion=positronic.cfg.hardware.roboarm.yam_motion,
     obstacles=positronic.cfg.hardware.roboarm.yam_obstacles,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.zed_x_top.override(resolution='svga', fps=30),
@@ -260,6 +262,7 @@ def yam_bimanual(
     compensation: dict[str, 'Compensation'],
     gripper_force_cap_n: float | None,
     stream: 'StreamTuning',
+    motion: 'Motion',
     obstacles: 'Obstacles',
     cameras,
     park_after_idle_s: float | None,
@@ -273,8 +276,9 @@ def yam_bimanual(
     Each arm is mounted at ``mounts[side]``. ``compensation[side]`` is the gravity model and the friction that i2rt
     adds to the PD of that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]``
     is how the gripper of that arm closes on an object (see ``yam.Robot``). ``stream`` is how a streamed target moves
-    each arm, and ``obstacles`` what each move of each arm keeps clear of. ``box[side]`` is the workspace box of that
-    arm in the world frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
+    each arm, ``motion`` the speed, acceleration and jerk limit of each joint of each arm, and ``obstacles`` what each
+    move of each arm keeps clear of. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no
+    guard. Each arm's meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -290,6 +294,7 @@ def yam_bimanual(
             grasp_tuning=grasp_tuning[side],
             gripper_force_cap_n=gripper_force_cap_n,
             stream=stream,
+            motion=motion,
             obstacles=obstacles,
             box=box[side],
         )

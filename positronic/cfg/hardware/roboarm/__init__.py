@@ -2,6 +2,7 @@ import dataclasses
 from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
+import numpy as np
 
 import positronic.cfg.hardware.motors
 from positronic import geom
@@ -9,6 +10,7 @@ from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import BoxSide, command
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
+from positronic.drivers.roboarm.motion import Motion
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -213,6 +215,15 @@ def yam_stream(**fields: Any) -> 'StreamTuning':
     return dataclasses.replace(DEFAULT_STREAM, **fields)
 
 
+@cfn.config()
+def yam_motion(**fields: Any) -> Motion:
+    """The speed, acceleration and jerk limit of each joint of a YAM arm: the YAM defaults with ``fields`` of ``Motion``
+    replaced, one value per joint."""
+    from positronic.drivers.roboarm.yam.driver import DEFAULT_MOTION
+
+    return dataclasses.replace(DEFAULT_MOTION, **{name: np.asarray(value, float) for name, value in fields.items()})
+
+
 @cfn.config(boxes=[])
 def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
     """The obstacles in the world frame that each move of a YAM arm keeps clear of, and how near the arm comes to them.
@@ -273,6 +284,7 @@ yambox_obstacles = yam_obstacles.override(
     grasp_tuning=None,
     gripper_force_cap_n=None,
     stream=yam_stream,
+    motion=yam_motion,
     obstacles=yam_obstacles,
     box=None,
 )
@@ -287,6 +299,7 @@ def yam(
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
     stream: 'StreamTuning',
+    motion: Motion,
     obstacles: 'Obstacles',
     box: 'sk.Box | None',
 ):
@@ -303,6 +316,7 @@ def yam(
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
         stream=stream,
+        motion=motion,
         obstacles=obstacles,
         box=box,
     )
