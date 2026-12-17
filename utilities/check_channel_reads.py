@@ -34,8 +34,22 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 TEST_DIRS = frozenset({'tests', 'test'})
-SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-Scope = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+SCOPES = (*FUNCTIONS, ast.ClassDef, *COMPREHENSIONS)
+# The nodes that bind the name that they hold.
+DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+Scope = (
+    ast.Module
+    | ast.FunctionDef
+    | ast.AsyncFunctionDef
+    | ast.Lambda
+    | ast.ClassDef
+    | ast.ListComp
+    | ast.SetComp
+    | ast.DictComp
+    | ast.GeneratorExp
+)
 
 
 class KeyRef(NamedTuple):
@@ -76,8 +90,15 @@ class Binding(NamedTuple):
     name: str | None  # the constant that the import names; None where it names the module
 
 
-# The bindings of the scopes that a name can resolve in, the innermost first.
-Visible = tuple[dict[str, Binding], ...]
+class Names(NamedTuple):
+    """The names that one scope binds: by an import or as a module constant, and in any other way."""
+
+    bound: dict[str, Binding]
+    other: frozenset[str]
+
+
+# The names of the scopes that a name can resolve in, the innermost first.
+Visible = tuple[Names, ...]
 
 
 class Key(NamedTuple):
@@ -109,17 +130,42 @@ def string_constants(tree: ast.Module) -> set[str]:
 
 
 def body(scope: Scope) -> list[ast.AST]:
-    return [scope.body] if isinstance(scope, ast.Lambda) else list(scope.body)
+    """The parts of `scope` that it runs itself. A comprehension runs its first iterable in the scope around it."""
+    if isinstance(scope, ast.Lambda):
+        return [scope.body]
+    if isinstance(scope, COMPREHENSIONS):
+        first, *rest = scope.generators
+        heads = [scope.key, scope.value] if isinstance(scope, ast.DictComp) else [scope.elt]
+        return [*heads, first.target, *first.ifs, *rest]
+    return list(scope.body)
 
 
 def outer_parts(node: ast.AST) -> list[ast.AST]:
-    """The parts of a function or a class that the enclosing scope runs: decorators, defaults and bases."""
+    """The parts of a function, a class or a comprehension that the scope around it runs: decorators, defaults,
+    bases and the first iterable."""
     if isinstance(node, ast.ClassDef):
         return [*node.decorator_list, *node.bases, *node.keywords]
-    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+    if isinstance(node, COMPREHENSIONS):
+        return [node.generators[0].iter]
+    if isinstance(node, FUNCTIONS):
         decorators = [] if isinstance(node, ast.Lambda) else node.decorator_list
         return [*decorators, *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
     return []
+
+
+def other_names(scope: Scope) -> frozenset[str]:
+    """The names that `scope` binds by a parameter, an assignment, a loop, a `with`, an `except`, a `case` or a
+    definition."""
+    names = set()
+    if isinstance(scope, FUNCTIONS):
+        args = scope.args
+        names |= {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg] if a}
+    for node in scope_nodes(body(scope)):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            names.add(node.id)
+        elif isinstance(node, DEFINITIONS) and node.name:
+            names.add(node.name)
+    return frozenset(names)
 
 
 def scope_nodes(top: Iterable[ast.AST]) -> Iterator[ast.AST]:
@@ -143,7 +189,7 @@ class Tree:
                 self.by_module['.'.join(parts[i:])].append(path)
         self._parsed: dict[PurePosixPath, ast.Module] = {}
         self._constants: dict[PurePosixPath, set[str]] = {}
-        self._bindings: dict[Scope, dict[str, Binding]] = {}
+        self._names: dict[Scope, Names] = {}
 
     def parsed(self, path: PurePosixPath) -> ast.Module:
         if path not in self._parsed:
@@ -159,10 +205,10 @@ class Tree:
         found = self.by_module.get(name, [])
         return found[0] if len(found) == 1 else None
 
-    def bindings(self, path: PurePosixPath, scope: Scope) -> dict[str, Binding]:
-        """Each name that an import in `scope` binds, and for the module each of its string constants."""
-        if scope in self._bindings:
-            return self._bindings[scope]
+    def names(self, path: PurePosixPath, scope: Scope) -> Names:
+        """The names that `scope` binds: each import, each module constant, and the other names."""
+        if scope in self._names:
+            return self._names[scope]
         bound: dict[str, Binding] = {}
         package = list(path.parent.parts)
         for node in scope_nodes(body(scope)):
@@ -181,14 +227,14 @@ class Tree:
                         bound[alias.asname or alias.name] = Binding(found, alias.name)
         if isinstance(scope, ast.Module):
             bound |= {name: Binding(path, name) for name in self.constants(path)}
-        self._bindings[scope] = bound
-        return bound
+        self._names[scope] = Names(bound, other_names(scope) - bound.keys())
+        return self._names[scope]
 
     def owner(self, path: PurePosixPath, name: str, depth: int = 0) -> Owner | None:
         """The module that defines the string constant `name` of `path`, through re-exports."""
         if name in self.constants(path):
             return Owner(path, name)
-        bound = self.bindings(path, self.parsed(path)).get(name)
+        bound = self.names(path, self.parsed(path)).bound.get(name)
         if bound is None or bound.name is None or depth > 8:
             return None
         return self.owner(bound.module, bound.name, depth + 1)
@@ -270,7 +316,8 @@ def key_of(node: ast.AST, seen: Visible, tree: Tree, keys: dict[Owner, Key]) -> 
     """The channel key that a name or an attribute refers to, where `seen` binds the names."""
 
     def lookup(name: str) -> Binding | None:
-        return next((scope[name] for scope in seen if name in scope), None)
+        scope = next((names for names in seen if name in names.bound or name in names.other), None)
+        return scope.bound.get(name) if scope is not None else None
 
     ref = None
     if isinstance(node, ast.Name):
@@ -284,7 +331,7 @@ def key_of(node: ast.AST, seen: Visible, tree: Tree, keys: dict[Owner, Key]) -> 
 def scope_keys(path: PurePosixPath, scope: Scope, outer: Visible, tree: Tree, keys: dict[Owner, Key]) -> Iterator[Key]:
     """The channel keys that the reads of `scope` and of the scopes in it name. `outer` binds the names of the
     scopes around `scope` that it sees."""
-    seen = (tree.bindings(path, scope), *outer)
+    seen = (tree.names(path, scope), *outer)
     inner = outer if isinstance(scope, ast.ClassDef) else seen  # a class body is no scope of its methods
     for node in scope_nodes(body(scope)):
         if isinstance(node, SCOPES):

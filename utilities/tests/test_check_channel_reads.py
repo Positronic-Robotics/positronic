@@ -106,6 +106,23 @@ def test_a_name_resolves_in_the_scope_of_its_read(repo: Path):
     assert listed(repo) == {'app.py': {'pkg.proto:K': 2}}
 
 
+def test_a_local_name_hides_an_imported_key(repo: Path):
+    write(
+        repo,
+        {
+            'app.py': (
+                'from pkg.proto import K\n\n\n'
+                'def parameter(msg, K):\n    return msg[K]\n\n\n'
+                "def assigned(msg):\n    K = 'other'\n    return msg[K]\n\n\n"
+                'def comprehension(msg, keys):\n    return [msg[K] for K in keys]\n\n\n'
+                'def channel(msg):\n    return msg[K]\n'
+            )
+        },
+    )
+
+    assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
+
+
 def test_an_augmented_assignment_to_a_key_counts_as_a_read(repo: Path):
     write(repo, {'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    msg[K] += 1\n    del msg[K]\n'})
 
