@@ -1279,7 +1279,7 @@ class _Arm(DriverRun[command.CommandType]):
             f'{np.degrees(rot):.0f}° off'
         )
 
-    def finite_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
+    def to_joints(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
         """The joint target of ``cmd`` from the joints ``q``; reject an unsupported mode, a pose with no IK answer,
         and a target that is not a finite joint position."""
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its
@@ -1319,7 +1319,7 @@ class _Arm(DriverRun[command.CommandType]):
                     self._checked_target(pose)
                     return pose
                 case _:
-                    asked = np.clip(self.finite_target(cmd, q), *self._joint_range)
+                    asked = np.clip(self.to_joints(cmd, q), *self._joint_range)
         except Exception:
             self._ramping = True
             raise
@@ -1631,7 +1631,7 @@ class _Arm(DriverRun[command.CommandType]):
         ``receipt`` is of ``call``."""
         target: np.ndarray | None = None  # stays None for a command that the arm never sees
         try:
-            asked = self.finite_target(call.request, q)
+            asked = self.to_joints(call.request, q)
             if self._blocked(np.clip(asked, *self._joint_range)):
                 raise ValueError(f'joint target {asked} is refused: it puts the arm in an obstacle')
             # The stream comes to rest first: the guard checks the move from the joints the ramp starts at, and a hold

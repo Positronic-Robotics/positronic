@@ -7515,13 +7515,13 @@ def test_a_blocking_move_that_brakes_a_capped_stream_is_timed_until_its_first_br
 
 def test_a_blocking_move_stopped_before_its_first_command_is_not_timed(world, rig, tmp_path, monkeypatch):
     rig.rest()
-    finite_target = yam._Arm.finite_target
+    to_joints = yam._Arm.to_joints
 
     def stop_while_solving(arm, cmd, q):
         rig.stop.stopped = True
-        return finite_target(arm, cmd, q)
+        return to_joints(arm, cmd, q)
 
-    monkeypatch.setattr(yam._Arm, 'finite_target', stop_while_solving)
+    monkeypatch.setattr(yam._Arm, 'to_joints', stop_while_solving)
     with telemetry.bind(tmp_path, 'arm', 'run'):
         answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
         rig.tick(0.05)
