@@ -124,6 +124,20 @@ def test_a_local_name_hides_an_imported_key(repo: Path):
     assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
 
 
+def test_a_name_in_a_comprehension_of_a_key_resolves_in_the_comprehension(repo: Path):
+    write(
+        repo,
+        {
+            'app.py': (
+                'from pkg.proto import K\n\n\n'
+                'def f(msg, keys):\n    return msg[tuple(K for K in keys)], msg[tuple(K for _ in keys)]\n'
+            )
+        },
+    )
+
+    assert listed(repo) == {'app.py': {'pkg.proto:K': 1}}
+
+
 def test_an_augmented_assignment_to_a_key_counts_as_a_read(repo: Path):
     write(repo, {'app.py': 'from pkg.proto import K\n\n\ndef f(msg):\n    msg[K] += 1\n    del msg[K]\n'})
 

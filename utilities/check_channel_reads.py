@@ -333,6 +333,23 @@ def key_of(node: ast.AST, seen: Visible, tree: Tree, keys: dict[Owner, Key]) -> 
     return keys.get(owner) if owner is not None else None
 
 
+def site_keys(
+    path: PurePosixPath, sites: list[ast.expr], seen: Visible, tree: Tree, keys: dict[Owner, Key]
+) -> Iterator[Key]:
+    """The channel keys that the key expressions `sites` name. A name in a comprehension or a lambda of a key
+    expression resolves in that scope."""
+    todo: deque[tuple[ast.AST, Visible]] = deque((site, seen) for site in sites)
+    while todo:
+        node, names = todo.popleft()
+        if isinstance(node, SCOPES):
+            inner = (tree.names(path, node), *names)
+            todo.extend([*((part, names) for part in outer_parts(node)), *((part, inner) for part in body(node))])
+            continue
+        todo.extend((child, names) for child in ast.iter_child_nodes(node))
+        if (key := key_of(node, names, tree, keys)) is not None:
+            yield key
+
+
 def scope_keys(path: PurePosixPath, scope: Scope, outer: Visible, tree: Tree, keys: dict[Owner, Key]) -> Iterator[Key]:
     """The channel keys that the reads of `scope` and of the scopes in it name. `outer` binds the names of the
     scopes around `scope` that it sees."""
@@ -342,8 +359,7 @@ def scope_keys(path: PurePosixPath, scope: Scope, outer: Visible, tree: Tree, ke
         if isinstance(node, SCOPES):
             yield from scope_keys(path, node, inner, tree, keys)
         else:
-            parts = (part for site in read_sites(node) for part in ast.walk(site))
-            yield from (key for part in parts if (key := key_of(part, seen, tree, keys)))
+            yield from site_keys(path, read_sites(node), seen, tree, keys)
 
 
 def hand_reads(tree: Tree, keys: dict[Owner, Key]) -> Reads:
