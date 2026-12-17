@@ -93,12 +93,21 @@ class ChainFault(RuntimeError):
 
 
 class ChainStopped(ChainFault):
-    """A reading from a chain whose control loop stopped because its motors stopped answering. ``kind`` tells why, once
-    the driver read the CAN link after the stop; None before."""
+    """A reading from a chain whose control loop stopped because its motors stopped answering. ``link`` names the CAN
+    link of the chain, such as ``can_follower_l``: a reset of the CAN board of the arm takes it. ``kind`` tells why,
+    once the driver read the link after the stop; None before.
 
-    def __init__(self, message: str, kind: chain_log.ChainStopKind | None = None):
-        super().__init__(message)
+    The arguments are ``(message, link, kind)``: the error crosses a process boundary, and pickle builds it again from
+    them.
+    """
+
+    def __init__(self, message: str, link: str, kind: chain_log.ChainStopKind | None = None):
+        super().__init__(message, link, kind)
+        self.link = link
         self.kind = kind
+
+    def __str__(self) -> str:
+        return self.args[0]
 
 
 class MotorsHot(ChainFault):
@@ -484,6 +493,7 @@ class _Arm(DriverRun[command.CommandType]):
     def __init__(
         self,
         vendor: Any,
+        link: str,
         sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         out: pimm.SignalEmitter[YamState],
@@ -509,6 +519,7 @@ class _Arm(DriverRun[command.CommandType]):
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
+        self._link = link
         # The runtime Protocol check reads the members by name, so it runs once here and not on each tick
         self._hardware: _HardwareChain | None = vendor if isinstance(vendor, _HardwareChain) else None
         self._silent_motors = (
@@ -601,7 +612,7 @@ class _Arm(DriverRun[command.CommandType]):
             obs = self.vendor.get_observations()
         if self._loop_stopped():
             if self._silent_motors.is_set():
-                raise ChainStopped(_MOTORS_SILENT)
+                raise ChainStopped(_MOTORS_SILENT, self._link)
             raise ChainFault(_LOOP_STOPPED)
         self._measured_joints = np.array(obs[_JOINT_POS], dtype=np.float64)  # the vendor can reuse its buffer
         self._guard_heat(obs)
@@ -1879,6 +1890,7 @@ class Robot(pimm.ControlSystem):
         with _opened(vendor):
             arm = _Arm(
                 vendor,
+                self._channel,
                 self.sync_move,
                 self.commands,
                 self.state,
@@ -2000,7 +2012,7 @@ class Robot(pimm.ControlSystem):
         while not should_stop.value:
             if diagnosis is not None and (kind := diagnosis.poll(clock.now())) is not None:
                 diagnosis = None
-                refusal = error = _chain_fault(ChainStopped(_MOTORS_SILENT, kind))
+                refusal = error = _chain_fault(ChainStopped(_MOTORS_SILENT, self._channel, kind))
                 self._emit_error(error)
             for moves in refused:
                 while isinstance(move := moves.next_request(), pimm.calls.Call):

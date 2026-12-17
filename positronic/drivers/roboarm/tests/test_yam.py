@@ -5933,6 +5933,22 @@ def test_a_stopped_chain_puts_the_kind_of_the_stop_on_the_state_and_the_grip_3_s
     assert (len(rig.states.emitted), len(rig.grips.emitted)) == (emitted[0] + 1, emitted[1] + 1)
 
 
+def test_each_fault_of_a_stopped_chain_names_the_can_link_of_the_chain(world, rig, monkeypatch):
+    """A reset of the CAN board of the arm takes the link. The fault crosses to another process."""
+    monkeypatch.setattr(chain_log, 'read_link', FakeLinkReads(*SILENT_BOARD_READS).read)
+    rig.driver._channel = 'can_arm'
+    rig.raise_arm()
+    rig.vendor.stop_loop()
+    rig.tick(2.9)
+    at_the_stop = pickle.loads(pickle.dumps(_last(rig.states)))
+    rig.tick(0.2)
+    diagnosed = pickle.loads(pickle.dumps(_last(rig.states)))
+
+    stops = [fault.__cause__ for fault in (at_the_stop, diagnosed)]
+    assert [(stop.link, stop.kind) for stop in stops] == [('can_arm', None), ('can_arm', ChainStopKind.SILENT_BOARD)]
+    assert [str(stop) for stop in stops] == [yam._MOTORS_SILENT] * 2
+
+
 class FakeDmBus:
     """A CAN bus under i2rt's own CAN interface. Each DM motor answers a frame to it with ``status`` and fixed readings,
     a clear of its error sets its status to DISABLED, and an enable turns DISABLED to NORMAL. A motor in ``silent``
