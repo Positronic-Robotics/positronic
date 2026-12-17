@@ -410,7 +410,7 @@ def constant_of(ref: KeyRef, tree: Tree) -> Owner | KeyRef:
 def grown(base: str, registry: PurePosixPath, listing: PurePosixPath, listed: Listed, tree: Tree) -> list[str]:
     """Each entry that holds more reads than at the merge base, for a constant that the base registry names. A key
     compares by the constant that it resolves to, in the base tree for the base and in `tree` for the head, with each
-    file that git sees renamed at its new path. So a re-export or a moved module names the same key."""
+    file that git sees renamed at its new path."""
     rev = git('merge-base', base, 'HEAD').strip()
     renamed = {}
     for line in git('diff', '-M', '--name-status', rev).splitlines():
