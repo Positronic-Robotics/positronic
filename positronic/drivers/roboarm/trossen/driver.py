@@ -35,6 +35,7 @@ from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatu
 from .. import GuardReport, RobotStatus, Setpoint, State, command
 from .. import keys as roboarm_keys
 from ..guard import BOUNDS_AT_REST_S, Guard, GuardSlots, SetpointRest, WorkspaceBox
+from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
 from .kinematics import TrossenKinematics
@@ -216,13 +217,6 @@ class _Arm(DriverRun[command.CommandType]):
         self._step_max = self._dq_limit * _COMMANDED_SHARE / _HZ  # what a streamed setpoint may move in a tick
         tolerance = np.array([limits[i].position_tolerance for i in range(_ARM_JOINTS)])
         self._arrived_tol = float(np.min(tolerance) * _ARRIVED_SHARE)
-        # How far a streamed target's solution may sit from the joints last asked for. Further than this the
-        # same pose is reached with the arm in another shape, and moving into one swings the end effector.
-        # The arm holds itself up with a following error, so what it reads stands off from what it was asked
-        # for by as much as the controller allows — and a teleoperator's target starts at what the arm reads.
-        # A cap tighter than that error refuses every one of those targets, so the error the controller
-        # reports is the cap.
-        self._jump_max = tolerance
         # What a delta still owes: a delta is consumed once, and its travel takes more than the one step a
         # streamed pose is paced to
         self._travel_to: geom.Transform3D | None = None
@@ -466,26 +460,26 @@ class _Arm(DriverRun[command.CommandType]):
     # TODO(#685): take which kinematics to use as a constructor argument. The controller solves Cartesian
     # goals itself, through `set_cartesian_positions`, and a station may want that path.
     def _ik(self, pose: geom.Transform3D, *, streamed: bool) -> np.ndarray:
-        """The joints that reach ``pose``; raises what the arm cannot reach.
+        """The joints that reach ``pose``.
 
-        A streamed pose is paced to a step at a time and solved without letting the arm change shape. One
-        somebody waits on is solved as it stands, and may change shape to get there.
+        A streamed pose is paced to a step at a time and followed in the shape the arm holds, as near as that
+        shape reaches. One somebody waits on is solved as it stands, may change shape to get there, and raises
+        where no shape reaches it.
         """
         if not streamed:
-            solution = self._kin.ik(pose, self.q)
+            solution = self._kin.ik(pose, self.q, self._q_lower, self._q_upper)
             if solution is None:
                 raise ValueError(f'{pose} is out of reach')
             return solution
-        # Solved from the joints last asked for, not from the ones read back: the arm stands off from what
-        # it is given, and measuring against the reading would make the room for a step have to cover that
-        # standoff too — which is room enough to change the arm's shape in.
+        # Followed from the joints last asked for, not from the ones read back: the arm stands off from what
+        # it is given, and a follow from the reading would have to cover that standoff too.
         stepped = self._stepped(pose)
-        solution = self._kin.ik(stepped, self._target, max_jump=self._jump_max)
-        if solution is None:
-            raise ValueError(f'{pose} is out of reach')
-        # Only a pose that solved may be stepped on from: an anchor that walked on past one out of reach
-        # would leave every pose after it further out of reach than the last.
-        self._anchor = stepped
+        solution = self._kin.follow(stepped, self._target, self._q_lower, self._q_upper)
+        # TODO(Positronic-Robotics/internal#1012): hold at the edge of reach with the shared pose pacer, as the YAM does
+        # The next step goes on from the pose the arm is asked for: past the reach of the arm, that is short of
+        # the step, so the target cannot walk on out of reach
+        position, turn = self._kin.miss(stepped, solution)
+        self._anchor = stepped if position < IK_POS_TOL and turn < IK_ROT_TOL else self._kin.fk(solution)
         return solution
 
     def _target_of(self, cmd: command.CommandType, *, streamed: bool = True) -> np.ndarray:

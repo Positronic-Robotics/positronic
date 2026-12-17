@@ -78,9 +78,9 @@
     <script type="module">
         import { PANEL_MODE, WebXRVideoPlayer } from './video-player.js';
         import { bendQuestTrigger } from './quest-trigger.js';
-        import { buzz } from './haptics.js';
+        import { BuzzCounts } from './haptics.js';
         import { PressCounter, controllerInFrame, countPresses } from './press-count.js';
-        import { controllerSample, startXRApp, withPairingKey } from '/core.js';
+        import { ControllerChannel, controllerSample, startXRApp, withPairingKey } from '/core.js';
 
         // The routes of the page and the fields of the page state (`PageState` of `positronic.teleop.command`).
         const ROUTES = { state: '/state', input: '/input' };
@@ -113,6 +113,8 @@
         let videoPlayer = null;
         let controllerAxes = { left: null, right: null };
         const pressCounters = { left: new PressCounter(), right: new PressCounter() };
+        // The controller messages take the path of the video, and not `/ws`
+        const controllerChannel = new ControllerChannel();
         // The `performance.now()` instant of the Y press that is down, and whether its hold cycled the panel
         let cameraDownAt = null;
         let cameraHeld = false;
@@ -179,7 +181,7 @@
           initControllerAxes(scene);
           // Initialize video player
           videoPlayer = new WebXRVideoPlayer();
-          videoPlayer.init(scene, signaling);
+          videoPlayer.init(scene, signaling, controllerChannel);
         }
 
         // `presses` are the press counts by hand that `countPresses` returned in this frame
@@ -324,12 +326,15 @@
         // A page that loads shows the panel on black, so the view comes with its camera and its task
         sendPanelMode(PANEL_MODE.ON_BLACK);
 
+        const buzzes = new BuzzCounts();
+        controllerChannel.onopen = () => buzzes.reset();
         // Start the XR application and WebSocket connection using shared core
         startXRApp({
           onInit,
           onFrame,
           onEveryFrame: ({ session }) => countPresses(session, pressCounters),
-          onMessage: buzz,
+          onMessage: (session, message) => buzzes.take(session, message),
+          controllerChannel,
         });
       </script>
   </body>

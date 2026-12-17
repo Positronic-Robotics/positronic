@@ -2,7 +2,8 @@
 
 The page offers and the peer answers, over a channel that the caller owns (``VideoPeer.signal`` and ``send``). Before
 that, the peer sends the ICE servers (``IceServers``), and the page makes each peer connection with them. On the data
-channel ``TIMING_CHANNEL`` the page measures the age of each frame and reports it.
+channel ``TIMING_CHANNEL`` the page measures the age of each frame and reports it. The caller takes the messages of each
+other data channel that it names.
 """
 
 import asyncio
@@ -215,9 +216,6 @@ class _Timing:
         self._channel: RTCDataChannel | None = None
 
     def attach(self, channel: RTCDataChannel) -> None:
-        if channel.label != TIMING_CHANNEL:
-            logger.warning('The page opened a data channel %r, which the video peer does not use', channel.label)
-            return
         self._channel = channel
         channel.on('message', self._take)
 
@@ -243,10 +241,15 @@ class _Timing:
 
 _PAGE_SIGNAL: TypeAdapter[Offer | Candidate] = TypeAdapter(Annotated[Offer | Candidate, Field(discriminator='type')])
 
+# The handler of the messages of one data channel: it takes a message of the page, and gives the reply or None.
+ChannelHandler = Callable[[str | bytes], str | None]
+
 
 class VideoPeer:
     """The WebRTC peer of one page. It answers each offer of the page with a new peer connection, which sends the frames
     of ``next_frame`` (as ``FrameTrack`` takes them) as one video track. ``send`` carries a setup message to the page.
+    ``channels`` has the handler of each data channel label that the page can open, other than ``TIMING_CHANNEL``. The
+    peer sends each reply of a handler on the channel of the message.
 
     The peer and the page use the STUN and TURN servers ``ice_servers``. With none, the peer offers only the addresses
     of this computer, and the page must reach one of them."""
@@ -256,10 +259,12 @@ class VideoPeer:
         next_frame: Callable[[pimm.Time | None], pimm.Message | None],
         send: Callable[[dict[str, Any]], Awaitable[None]],
         ice_servers: list[IceServer],
+        channels: Mapping[str, ChannelHandler],
     ):
         self._next_frame = next_frame
         self._send = send
         self._ice_servers = ice_servers
+        self._channels = channels
         self._connection: RTCPeerConnection | None = None
         self._offer_id: int | None = None
         self._signals: asyncio.Queue[Mapping[str, Any]] = asyncio.Queue()
@@ -301,6 +306,14 @@ class VideoPeer:
         candidate.sdpMLineIndex = signal.sdp_mline_index
         return candidate
 
+    @staticmethod
+    def _attach(channel: RTCDataChannel, handler: ChannelHandler) -> None:
+        @channel.on('message')
+        def take(message: str | bytes) -> None:
+            reply = handler(message)
+            if reply is not None and channel.readyState == 'open':
+                channel.send(reply)
+
     async def _answer(self, offer: Offer) -> None:
         await self._close_connection()
         servers = [RTCIceServer(server.urls, server.username, server.credential) for server in self._ice_servers]
@@ -308,7 +321,15 @@ class VideoPeer:
         self._connection, self._offer_id = connection, offer.id
         clock = _ConnectionClock()
         timing = _Timing(clock)
-        connection.on('datachannel', timing.attach)
+
+        @connection.on('datachannel')
+        def attach(channel: RTCDataChannel) -> None:
+            if channel.label == TIMING_CHANNEL:
+                timing.attach(channel)
+            elif channel.label in self._channels:
+                self._attach(channel, self._channels[channel.label])
+            else:
+                logger.warning('The page opened a data channel %r, which the video peer does not use', channel.label)
 
         @connection.on('connectionstatechange')
         def log_state() -> None:
