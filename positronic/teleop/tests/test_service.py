@@ -3279,21 +3279,30 @@ def test_the_headset_page_counts_each_press_of_a_button_once():
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
 
 
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
+def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | str | None]:
     """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+    missing right controller and ``'skipped'`` for no packet.
+    Each frame gives the button states and a tracked or emulated grip position,
+    a missing grip pose, or a missing viewer pose (the headset draws no frame).
 
-    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
+    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with an idle data channel. The
     page hooks are those of the headset page."""
     script = (
         _XR_SESSION_STAND_INS
         + """
 
-    const { controllerSample, startXRApp } = await import(coreUrl);
+    const { ControllerChannel, controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
     const counters = { left: new PressCounter(), right: new PressCounter() };
+    const packets = [];
+    const controllerChannel = new ControllerChannel();
+    controllerChannel.open({
+      createDataChannel: () => ({
+        readyState: 'open', bufferedAmount: 0, send(text) { packets.push(JSON.parse(text)); },
+      }),
+    });
     startXRApp({
+      controllerChannel,
       onEveryFrame: ({ session }) => countPresses(session, counters),
       onFrame: ({ session, frame, refSpace, everyFrame: presses }) => {
         const controllers = { left: null, right: null };
@@ -3316,13 +3325,15 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     const read = JSON.parse(input).map(([pressed, pose]) => {
       const gamepad = { buttons: pressed.map(down => ({ pressed: down, value: down ? 1 : 0 })) };
       session.inputSources = [{ gamepad, gripSpace: {}, handedness: 'right', profiles: [] }];
-      const before = sent.length;
+      const before = packets.length;
       nextFrame(0, {
         session,
         getViewerPose: () => (pose === 'no_viewer_pose' ? null : { views: [view] }),
-        getPose: () => (pose === 'pose' ? { transform: identity } : null),
+        getPose: () => pose === 'no_grip_pose' ? null : { transform: identity, emulatedPosition: pose === 'emulated' },
       });
-      const right = sent.length > before ? sent.at(-1).controllers.right : null;
+      if (packets.length === before) return 'skipped';
+      if (packets.length !== before + 1) throw new Error('multiple packets per frame');
+      const right = packets.at(-1).controllers.right;
       return right === null ? null : right.presses;
     });
     console.log(JSON.stringify(read));
@@ -3859,6 +3870,29 @@ def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silen
 
 
 @needs_node
+def test_the_headset_page_sends_a_missing_controller_while_webxr_emulates_its_position():
+    frames = [([False] * 6, pose) for pose in ('pose', 'emulated', 'pose')]
+    assert _presses_in_frames(frames) == [[0] * 6, None, [0] * 6]
+
+
+@needs_node
+def test_an_emulated_left_grip_does_not_release_the_camera_button():
+    script = """
+    const { cameraButtonDown, controllerInFrame } = await import(process.argv[1]);
+    const buttons = [0, 0, 0, 0, 0, 1].map(value => ({ value }));
+    const left = { handedness: 'left', gripSpace: {}, gamepad: { buttons } };
+    const session = { inputSources: [left] };
+    const held = [false, true, false].map(emulatedPosition => {
+      const frame = { getPose: () => ({ transform: {}, emulatedPosition }) };
+      return [controllerInFrame(left, frame, {}) !== null, cameraButtonDown(session)];
+    });
+    buttons[5].value = 0;
+    console.log(JSON.stringify([held, cameraButtonDown(session)]));
+    """
+    assert _run_page_module('press-count.js', script, []) == [[[True, True], [False, True], [True, True]], False]
+
+
+@needs_node
 def test_the_headset_page_sends_a_press_from_a_frame_with_no_pose_with_the_next_pose():
     # A press while the controller has no pose, and one while the headset has none, each released with a pose
     frames = [
@@ -3868,7 +3902,7 @@ def test_the_headset_page_sends_a_press_from_a_frame_with_no_pose_with_the_next_
         ([True], 'no_viewer_pose'),
         ([False], 'pose'),
     ]
-    assert _presses_in_frames(frames) == [[0], None, [1], None, [2]]
+    assert _presses_in_frames(frames) == [[0], None, [1], 'skipped', [2]]
 
 
 def _quest_grip(raw_values: list[float]) -> list[float]:
