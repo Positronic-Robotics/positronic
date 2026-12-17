@@ -17,9 +17,11 @@ from positronic import keys
 from positronic.dataset.serializers import expand_suffixed
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
+from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
-from positronic.simulator.molmo_spaces.adapter import MolmoAdapter, ShoulderSide, camera_dict
+from positronic.simulator.molmo_spaces.adapter import MolmoAdapter, ShoulderSide, trial_cameras
 from positronic.simulator.molmo_spaces.launcher import serve_molmo_spaces
+from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 
 
 def _check_sim_state(adapter: MolmoAdapter, raw_obs: dict) -> np.ndarray:
@@ -42,8 +44,7 @@ def _check_task_metrics(adapter: MolmoAdapter, raw_obs: dict) -> dict:
 
 def run(bench: mapping.BenchmarkPath | None, *, episodes: int = 1, steps: int = 5) -> None:
     """Check the first ``episodes`` matching records over the socket, resetting and stepping each one."""
-    cameras = camera_dict(list(ShoulderSide))
-    adapter = MolmoAdapter(cameras, with_right_shoulder=True)
+    adapter = MolmoAdapter()
     with serve_molmo_spaces() as (host, port):
         conn = EnvConnection(host, port)
         try:
@@ -53,8 +54,18 @@ def run(bench: mapping.BenchmarkPath | None, *, episodes: int = 1, steps: int = 
             })[:episodes]:
                 i = record[mapping.TOKEN_EPISODE_INDEX]
                 benchmark = mapping.BenchmarkPath(**{d: record[d] for d in mapping.BenchmarkPath._fields})
-                token = {**benchmark._asdict(), mapping.TOKEN_EPISODE_INDEX: i, mapping.WITH_RIGHT_SHOULDER: True}
-                frame = conn.reset({**token, mapping.TOKEN_SEED: None})
+                params = {
+                    **dict(zip(molmo_keys.BENCHMARK_DIMENSIONS, benchmark, strict=True)),
+                    molmo_keys.EPISODE_INDEX: i,
+                    molmo_keys.EXTERIOR_SIDES: [side.value for side in ShoulderSide],
+                    molmo_keys.EPISODE_CAMERAS: {},
+                    molmo_keys.WITH_RIGHT_SHOULDER: True,
+                    molmo_keys.WITH_OBJECT_IMAGE_POINTS: True,
+                    molmo_keys.SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
+                    molmo_keys.ENV_HOOK: None,
+                }
+                frame = conn.reset(adapter.reset_token(params))
+                cameras = trial_cameras(params)
                 obs = adapter.observations(frame[protocol.FRAME_OBS])
                 assert keys.ROBOT_STATE in obs and keys.GRIP in obs, f'missing contract keys: {sorted(obs)}'
                 assert all(logical in obs for logical in cameras), f'missing cameras: {sorted(obs)}'

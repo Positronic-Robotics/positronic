@@ -9,7 +9,7 @@ import pytest
 import pimm
 from pimm.tests.testing import FakeCall, Passive, wire_call
 from positronic import telemetry
-from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned, Moves, MoveStatus, grip_setpoint
+from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned, Moves, MoveStatus, StallRefusal, grip_setpoint
 from positronic.telemetry_keys import ATTR_COMMAND_AGE_MS, ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver
 
@@ -343,3 +343,44 @@ def test_a_receipt_applied_twice_records_one_span(asking, tmp_path):
         receipt.applied()
 
     assert len(_command_spans(tmp_path)) == 1
+
+
+def test_a_call_and_a_setpoint_that_waited_through_a_stall_of_the_loop_are_refused(asking):
+    """Their askers may have given up on them while the loop did not run."""
+    ask, moves, stream = asking
+    moves.resumed(now=0.0)
+    late = ask(0.9)
+    stream.push(0.25)
+    stalled = RuntimeError('stalled')
+
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 1, stalled=stalled) is StallRefusal.REFUSED
+    with pytest.raises(RuntimeError, match='stalled'):
+        late.result()
+    assert moves.next_request() is None
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 2, stalled=stalled) is StallRefusal.NO_STALL
+
+
+def test_a_call_after_a_short_stall_of_the_loop_is_taken(asking):
+    ask, moves, _ = asking
+    moves.resumed(now=0.0)
+    ask(0.9)
+
+    assert moves.refuse_after_stall(now=Moves.STALL_S - 1, stalled=RuntimeError('stalled')) is StallRefusal.NO_STALL
+    assert grip_setpoint(moves, grip=0.0, now=Moves.STALL_S - 1) == 0.9
+
+
+def test_the_calls_behind_a_move_in_flight_through_a_stall_are_refused_when_it_ends(asking):
+    ask, moves, _ = asking
+    moves.resumed(now=0.0)
+    ask(0.9)
+    assert grip_setpoint(moves, grip=0.0, now=0.0) == 0.9
+    late = ask(0.1)
+    moves.yielded(now=Moves.STALL_S + 1)
+
+    stalled = RuntimeError('stalled')
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 1, stalled=stalled) is StallRefusal.WAITS_FOR_MOVE
+    assert grip_setpoint(moves, grip=0.9, now=Moves.STALL_S + 1) is None  # the move in flight arrives
+    moves.answer()
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 2, stalled=stalled) is StallRefusal.REFUSED
+    with pytest.raises(RuntimeError, match='stalled'):
+        late.result()

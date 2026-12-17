@@ -71,10 +71,7 @@ def yam_bimanual(training_fps: float):
             state_keys=tuple(
                 field
                 for arm in keys.BIMANUAL_ARMS
-                for field in (
-                    keys.arm_channel(keys.ROBOT_STATE, arm) + keys.JOINTS_SUFFIX,
-                    keys.arm_channel(keys.GRIP, arm),
-                )
+                for field in (keys.arm_signal(keys.JOINTS, arm), keys.arm_channel(keys.GRIP, arm))
             ),
         ),
         action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS),

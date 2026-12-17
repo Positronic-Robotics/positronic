@@ -137,7 +137,7 @@ class CartesianDeltaAction(CommandsPathCodec):
 
     ``rotation_rep`` selects the rotation format; the default is a rotation vector.
     Translation is in metres, angles in radians, and grip in ``[0, 1]`` closure units.
-    The driver applies each delta to its live pose; decoding does not integrate a chunk.
+    The driver applies each delta to the pose that ``CartesianDelta`` names; decoding does not integrate a chunk.
     """
 
     WIRE_NAME = 'cartesian_delta_action'
@@ -353,7 +353,7 @@ class JointDeltaAction(CommandsPathCodec):
     """DROID-style joint-delta action decoder (inference only).
 
     Scales the model's per-step joint velocities (clipped to ``[-1, 1]``) by ``MAX_JOINT_DELTA``
-    into a ``JointDelta`` command; the driver integrates each delta onto the live measured joints.
+    into a ``JointDelta`` command; the driver adds each delta to the joints that ``JointDelta`` names.
     """
 
     WIRE_NAME = 'joint_delta_action'

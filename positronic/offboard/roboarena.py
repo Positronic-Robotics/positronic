@@ -9,7 +9,13 @@ from positronic_model_server.serialization import deserialize, serialize
 from positronic_wire import registry, wire
 from positronic_wire import roboarena as roboarena_wire
 
-from positronic.offboard.client import DEFAULT_UNRESOLVED_HOST_DEADLINE, ConnectOutcome, ConnectRetries, time_left
+from positronic.offboard.client import (
+    DEFAULT_UNRESOLVED_HOST_DEADLINE,
+    ConnectOutcome,
+    ConnectRetries,
+    Reply,
+    time_left,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +123,10 @@ class RoboarenaClient:
 
     def infer(self, observation: Mapping[str, Any]) -> Any:
         """The action chunk the server answers ``observation`` with."""
+        return self.infer_reply(observation).result
+
+    def infer_reply(self, observation: Mapping[str, Any]) -> Reply:
+        """``infer``, with the bytes of the answer that carried its result."""
         if self._connection is None:
             self.connect()
         assert self._connection is not None
@@ -128,7 +138,7 @@ class RoboarenaClient:
             # A reply that arrives after this read gave up stays queued, and the next inference reads it as its own.
             self.close(timeout=time_left(deadline))
             raise
-        return deserialize(answer)
+        return Reply(deserialize(answer), answer)
 
     def reset(self, session_id: str | None = None) -> None:
         """End the server's history for ``session_id``, and read the acknowledgement off the connection.
