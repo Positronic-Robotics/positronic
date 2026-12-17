@@ -5,7 +5,7 @@ Arrays use raw bytes, ``dtype.str``, and shape for compatibility between numpy v
 """
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import Enum
 from typing import Any, cast
 
@@ -56,6 +56,11 @@ MOUNTS = 'mounts'
 
 def arm_channel(channel: str, arm: str) -> str:
     return f'{channel}.{arm}'
+
+
+def mount(position: Iterable[float], rotation_wxyz: Iterable[float]) -> list[float]:
+    """An arm base pose as a ``MOUNTS`` value: ``position``, then ``rotation_wxyz``."""
+    return [float(v) for v in (*position, *rotation_wxyz)]
 
 
 COMMAND_TYPE = 'type'

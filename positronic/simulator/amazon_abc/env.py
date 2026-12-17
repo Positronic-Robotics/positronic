@@ -5,8 +5,13 @@ Runs in ABC's own interpreter, which the launcher builds.
 
 import argparse
 import functools
+import importlib.util
+import json
 import logging
 import math
+import sys
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import abc_sim  # pyright: ignore[reportMissingImports] -- installed only in ABC's own venv
@@ -46,8 +51,33 @@ class _Arm:
         self.base_body_id = model.body_parentid[model.jnt_bodyid[joints[0]]]
 
 
+def load_scene_hook(hook: str, kwargs: dict[str, Any]) -> Callable[[Any], Any]:
+    """The function ``hook`` names as ``<file>.py:<function>``, bound to ``kwargs``: the server calls it with each ABC
+    env it builds."""
+    path, sep, name = hook.rpartition(':')
+    if not sep or not path.endswith('.py'):
+        raise ValueError(f'A scene hook is <file>.py:<function>, not {hook!r}')
+    spec = importlib.util.spec_from_file_location(Path(path).stem, path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f'The scene hook file {path} cannot be loaded')
+    if spec.name in sys.modules:
+        raise ValueError(f'The scene hook file {path} has the name of the loaded module {spec.name}; rename it')
+    module = importlib.util.module_from_spec(spec)
+    # A dataclass finds the globals of its module in sys.modules.
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[spec.name]
+        raise
+    return functools.partial(getattr(module, name), **kwargs)
+
+
 class AbcEnv(EnvProtocol):
-    def __init__(self):
+    def __init__(self, scene_hook: Callable[[Any], Any] | None = None):
+        """``scene_hook`` changes each env right after ``abc_sim.make_env`` builds it, such as a layout of its own
+        that the seeded reset then draws."""
+        self._scene_hook = scene_hook
         self._key: tuple[Any, ...] | None = None
         self._env: Any = None
         self._arms: list[_Arm] = []
@@ -88,6 +118,8 @@ class AbcEnv(EnvProtocol):
                 if attempt == _BUILD_ATTEMPTS:
                     raise
                 logger.warning(f'Building the ABC env for {spec.name} failed ({error}); building it again')
+        if self._scene_hook is not None:
+            self._scene_hook(self._env)
         self._key = key
 
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
@@ -204,14 +236,15 @@ class AbcEnv(EnvProtocol):
         return np.concatenate(per_arm).astype(np.float32)
 
     def _mounts(self) -> dict[str, list[float]]:
-        """Where the base frame of the bundled YAM model stands under each arm, keyed by the joint signal the recording
+        """The pose of the base frame of the bundled YAM model under each arm, keyed by the joint signal the recording
         names it by."""
         self._sync_sites()
         mounts = {}
         for arm in self._arms:
             signal = protocol.arm_channel(protocol.ROBOT_STATE, arm.name) + protocol.JOINTS_SUFFIX
             base = self._env.data.xmat[arm.base_body_id].reshape(3, 3) @ np.asarray(mapping.BUNDLED_YAM_BASE)
-            mounts[signal] = (self._env.data.xpos[arm.base_body_id] + base).tolist()
+            position = self._env.data.xpos[arm.base_body_id] + base
+            mounts[signal] = protocol.mount(position, self._env.data.xquat[arm.base_body_id])
         return mounts
 
     def _sync_sites(self) -> None:
@@ -287,8 +320,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='Serve ABC over the env-server protocol.')
     parser.add_argument('--host', default='localhost')
     parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--scene-hook', help='<file>.py:<function> to call with each ABC env after it is built')
+    parser.add_argument('--scene-hook-kwargs', default='{}', help="JSON object of the hook's keyword arguments")
     args = parser.parse_args()
-    EnvServer(AbcEnv(), args.host, args.port).serve_forever()
+    hook = None if args.scene_hook is None else load_scene_hook(args.scene_hook, json.loads(args.scene_hook_kwargs))
+    EnvServer(AbcEnv(hook), args.host, args.port).serve_forever()
 
 
 if __name__ == '__main__':

@@ -38,7 +38,7 @@ from positronic.drivers.webxr import (
 from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 from .command import PageState
-from .service import Button, Phase
+from .service import Button, Phase, TeleopService
 
 logger = logging.getLogger(__name__)
 
@@ -299,7 +299,8 @@ class _Takeover:
                 time.sleep(min(_STATE_POLL_SEC, remaining))
 
         self._press(Button.B, lambda state: state.phase is not Phase.READY_WAIT)
-        if self._page.until(has_views, within=model_sec) is None:
+        # A takeover feed counts as live for FEED_SEC after an image, so the first image gets as long.
+        if self._page.until(has_views, within=TeleopService.FEED_SEC) is None:
             raise TimeoutError('The trial did not show all camera feeds')
         for _ in range(count):
             hold(False, model_sec)
@@ -346,7 +347,8 @@ def drive(
     ``view_fps`` is the ``--webxr.video_fps`` of the service, and ``stale_limit`` is its ``--webxr.stale_limit``.
     ``min_hold_sec`` is the shortest release of a button after a press; a loaded machine needs a longer one.
     With ``handoffs`` above zero, start at Ready. Allow ``model_sec`` for the model before each takeover and
-    after the last handback, and the operator drives for ``trial_sec`` in each takeover.
+    after the last handback, and the operator drives for ``trial_sec`` in each takeover. The first model interval starts
+    when the page shows all camera feeds.
 
     The page of the service has a self-signed certificate, so the scripted headset does not check it.
     """

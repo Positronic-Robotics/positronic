@@ -41,6 +41,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
+from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, SetpointRest
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
@@ -56,7 +57,6 @@ from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
 from .servo_model import yam_servo_model
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
-from .state import YamState
 from .stream import DEFAULT_STREAM, StreamTuning
 
 if TYPE_CHECKING:
@@ -325,7 +325,7 @@ def _connect(channel: str, sim: bool, compensation: Compensation):
     """Open the i2rt chain in position-PD mode; ``sim=True`` runs i2rt's own MuJoCo sim instead of hardware. A hardware
     chain logs the status of each motor at the open, a snapshot at its fault, its CAN error frames and the temperatures
     of its motors (see ``chain_log``). Each of its readings gives the temperatures of its motors."""
-    # i2rt lives in the `yam` extra. Importing it here keeps the module, and `YamState` with it, loadable without it.
+    # i2rt lives in the `yam` extra. Importing it here keeps the module loadable without it.
     with vendor_import('i2rt', 'YAM support', hint=_YAM_EXTRA_HINT):
         from i2rt.motor_drivers.dm_driver import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
             DMChainCanInterface,
@@ -528,7 +528,7 @@ class _Arm(DriverRun[command.CommandType]):
         link: str,
         sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
-        out: pimm.SignalEmitter[YamState],
+        out: pimm.SignalEmitter[SixJointState],
         grip_out: pimm.SignalEmitter[float],
         setpoint_out: pimm.SignalEmitter[Setpoint],
         base_pose: geom.Transform3D,
@@ -537,7 +537,7 @@ class _Arm(DriverRun[command.CommandType]):
         park_tuning: SettleTuning,
         move_tuning: SettleTuning,
         kinematics: YamKinematics,
-        state: YamState,
+        state: SixJointState,
         meta_out: pimm.SignalEmitter[dict[str, Any]],
         ee_mass: float | None,
         gripper_force_cap_n: float | None,
@@ -1848,7 +1848,7 @@ class Robot(pimm.ControlSystem):
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
         self.sync_grip = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
-        self.state = pimm.ControlSystemEmitter[YamState](self)
+        self.state = pimm.ControlSystemEmitter[SixJointState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
         # The joints and the grip that the driver sent to the chain last, with each state it publishes: the joints
         # after IK, and the grip before the gripper force cap of the chain
@@ -1924,7 +1924,7 @@ class Robot(pimm.ControlSystem):
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
         # Built before the chain opens, so nothing can raise between enabling the motors and the protected region.
-        kinematics, state = YamKinematics(), YamState()
+        kinematics, state = YamKinematics(), SixJointState()
         self._guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose)
         meta = bundled_yam_model()
         asked: list[pimm.calls.Call[None, None]] = []
@@ -1964,7 +1964,7 @@ class Robot(pimm.ControlSystem):
     def _drive_chain(
         self,
         kinematics: YamKinematics,
-        state: YamState,
+        state: SixJointState,
         guard: YamGuard | None,
         meta: dict[str, Any],
         asked: list[pimm.calls.Call[None, None]],
@@ -2065,7 +2065,7 @@ class Robot(pimm.ControlSystem):
 
     def _emit_error(self, error: DeviceFault) -> None:
         # The Message types do not name the SignalError that any message can carry.
-        self.state.emit(cast(YamState, error))
+        self.state.emit(cast(SixJointState, error))
         self.grip.emit(cast(float, error))
 
     class _Recovery(pimm.calls.Call[None, None]):

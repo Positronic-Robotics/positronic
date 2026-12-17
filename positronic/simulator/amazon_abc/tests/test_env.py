@@ -10,7 +10,9 @@ import mujoco
 import numpy as np
 import pytest
 
+from positronic import geom
 from positronic.eval import keys as eval_keys
+from positronic.eval import mount_pose
 from positronic.simulator.amazon_abc import mapping
 from positronic.simulator.amazon_abc.adapter import CAMERAS, AbcAdapter
 from positronic.simulator.env_server import protocol
@@ -141,7 +143,9 @@ def env(monkeypatch, scene: _FakeScene) -> Any:
     monkeypatch.setitem(sys.modules, 'mapping', _load('mapping', _ABC_DIR / 'mapping.py'))
     monkeypatch.setitem(sys.modules, 'aperture', _load('aperture', _APERTURE_PATH))
     monkeypatch.setitem(sys.modules, 'camera_fit', _load('camera_fit', _ABC_DIR / 'camera_fit.py'))
-    return _load('abc_env', _ABC_DIR / 'env.py').AbcEnv()
+    module = _load('abc_env', _ABC_DIR / 'env.py')
+    monkeypatch.setitem(sys.modules, 'abc_env', module)
+    return module.AbcEnv()
 
 
 def _zed_x_fit() -> Any:
@@ -223,7 +227,20 @@ def test_each_mount_is_where_the_bundled_yam_model_stands_under_its_abc_arm(env)
     # The fake scene's arm bases stand at y = +-0.3 on the world axes.
     for arm, y in (('left', 0.3), ('right', -0.3)):
         signal = protocol.arm_channel(protocol.ROBOT_STATE, arm) + protocol.JOINTS_SUFFIX
-        np.testing.assert_allclose(mounts[signal], np.array([0.0, y, 0.0]) + mapping.BUNDLED_YAM_BASE, atol=1e-12)
+        assert mount_pose(mounts[signal]) == geom.Transform3D(np.array([0.0, y, 0.0]) + mapping.BUNDLED_YAM_BASE)
+
+
+def test_each_mount_carries_the_rotation_of_its_abc_arm_base(env, scene):
+    # A quarter turn about x also turns the offset of the bundled base, which is along z.
+    quarter_turn = [np.cos(np.pi / 4), np.sin(np.pi / 4), 0.0, 0.0]
+    scene.model.body_quat[scene.model.body('right_base').id] = quarter_turn
+
+    mounts = env.reset(_TOKEN)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+
+    base_body = geom.Transform3D(np.array([0.0, -0.3, 0.0]), geom.Rotation.from_quat(quarter_turn))
+    bundled_base = base_body * geom.Transform3D(np.array(mapping.BUNDLED_YAM_BASE))
+    right = protocol.arm_channel(protocol.ROBOT_STATE, 'right') + protocol.JOINTS_SUFFIX
+    assert mount_pose(mounts[right]) == bundled_base
 
 
 def test_the_zed_x_view_turns_each_wrist_camera_from_abcs_pose_and_keeps_it_on_its_body(env, scene):
@@ -339,6 +356,80 @@ def test_a_token_with_other_episode_steps_builds_the_env_again(env, scene):
     env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50})
 
     assert (scene.builds, scene.max_episode_steps) == (2, 50)
+
+
+def test_a_scene_hook_changes_each_built_env_once_before_its_reset(env, scene):
+    hooked = []
+    hooked_env = type(env)(lambda built: hooked.append((built, scene.builds)))
+    scene.failed_layouts = 1
+
+    hooked_env.reset(_TOKEN)
+    hooked_env.reset({**_TOKEN, mapping.TOKEN_SEED: 3})
+    hooked_env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50})
+
+    # The failed build is not hooked; a reset of the built env is not hooked again; a new build is.
+    assert hooked == [(scene, 2), (scene, 3)]
+
+
+def test_a_scene_hook_file_is_loaded_with_its_keyword_arguments(env, tmp_path):
+    hook_file = tmp_path / 'layout.py'
+    hook_file.write_text('def install(env, bin_kind):\n    env.bin_kind = bin_kind\n')
+    built = types.SimpleNamespace()
+
+    try:
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {'bin_kind': 'rig_bin'})(built)
+    finally:
+        sys.modules.pop('layout', None)
+
+    assert built.bin_kind == 'rig_bin'
+
+
+def test_a_scene_hook_file_with_a_dataclass_of_postponed_annotations_loads(env, tmp_path):
+    hook_file = tmp_path / 'layout_dataclass.py'
+    hook_file.write_text(
+        'from __future__ import annotations\n'
+        'import dataclasses\n\n'
+        '@dataclasses.dataclass\n'
+        'class Bin:\n    kind: str\n\n'
+        'def install(env, bin_kind):\n    env.bin = Bin(bin_kind)\n'
+    )
+    built = types.SimpleNamespace()
+
+    try:
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {'bin_kind': 'rig_bin'})(built)
+    finally:
+        sys.modules.pop('layout_dataclass', None)
+
+    assert built.bin.kind == 'rig_bin'
+
+
+def test_a_scene_hook_file_that_fails_to_load_can_load_after_a_fix(env, tmp_path):
+    hook_file = tmp_path / 'layout_broken.py'
+    hook_file.write_text('raise RuntimeError("broken")\n')
+    with pytest.raises(RuntimeError, match='broken'):
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {})
+    hook_file.write_text('def install(env):\n    env.fixed = True\n')
+    built = types.SimpleNamespace()
+
+    try:
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {})(built)
+    finally:
+        sys.modules.pop('layout_broken', None)
+
+    assert built.fixed
+
+
+def test_a_scene_hook_file_with_the_name_of_a_loaded_module_is_refused(env, tmp_path):
+    hook_file = tmp_path / 'json.py'
+    hook_file.write_text('def install(env):\n    pass\n')
+
+    with pytest.raises(ValueError, match='rename it'):
+        sys.modules['abc_env'].load_scene_hook(f'{hook_file}:install', {})
+
+
+def test_a_scene_hook_without_a_python_file_is_refused(env):
+    with pytest.raises(ValueError, match='<file>.py:<function>'):
+        sys.modules['abc_env'].load_scene_hook('standing.install', {})
 
 
 @pytest.mark.parametrize(('truncated', 'done'), [(False, False), (True, True)], ids=['running', 'at_the_horizon'])
