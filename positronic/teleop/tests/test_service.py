@@ -4113,7 +4113,7 @@ def test_the_headset_page_counts_each_loss_of_a_controller_before_it_chooses_a_p
         _frame('no_grip_pose', left='pose', viewer=False),
         _frame(left='pose'),
     ]
-    sent = [None if packet is None else (packet[0], packet[1]['losses']) for packet in _page_packets(frames)]
+    sent = [None if packet is None else (packet[0], packet[1][webxr.LOSSES_FIELD]) for packet in _page_packets(frames)]
     assert sent == [
         ('channel', {webxr.LEFT: 0, webxr.RIGHT: 0}),
         None,
@@ -4161,7 +4161,7 @@ def test_takeover_fails_on_a_loss_of_tracking_that_no_sample_of_the_service_show
     frames = [_frame(), _frame('no_grip_pose', channel=_Channel.BUSY if miss == 'busy' else _Channel.OPEN), _frame()]
     tracked, lost, recovered = (None if packet is None else packet[1] for packet in _page_packets(frames))
     assert (lost is None) == (miss == 'busy')
-    assert recovered is not None and recovered['losses'] == {webxr.LEFT: 0, webxr.RIGHT: 1}
+    assert recovered is not None and recovered[webxr.LOSSES_FIELD] == {webxr.LEFT: 0, webxr.RIGHT: 1}
     polls = {
         # The channel is unordered, so the lost frame can come after the next one
         'late': [[tracked], [recovered], [lost]],

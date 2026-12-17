@@ -983,9 +983,9 @@ def _losses_emitted(world: pimm.World, connections: list[list[tuple[int | None, 
             pose = {webxr.RIGHT: Transform3D()} if tracked else {}
             message = webxr.controller_message(pose, {webxr.RIGHT: RELEASED} if tracked else {}, sent_ms)
             if losses is None:
-                message.pop('losses', None)
+                message.pop(webxr.LOSSES_FIELD, None)
             else:
-                message['losses'] = {webxr.LEFT: 0, webxr.RIGHT: losses}
+                message[webxr.LOSSES_FIELD] = {webxr.LEFT: 0, webxr.RIGHT: losses}
             stream.take_from_socket(message)
     return [None if sample[webxr.RIGHT] is None else sample[webxr.RIGHT].losses for _, sample in buttons.emitted]
 

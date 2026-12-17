@@ -51,7 +51,7 @@ _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'or
 _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
 # The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
 # do not track a hand that the message before tracked. A page that counts no losses sends no field.
-_LOSSES = 'losses'
+LOSSES_FIELD = 'losses'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
 # The field of a message on ``/ws`` to the page that names the hands whose controllers buzz, as a list.
@@ -96,7 +96,7 @@ def parse_controller_message(
     controller has at least ``_CONTROLLER_BUTTONS`` button values."""
     controller_positions: dict[str, geom.Transform3D | None] = {LEFT: None, RIGHT: None}
     buttons_dict: dict[str, ControllerButtons | None] = {LEFT: None, RIGHT: None}
-    losses = data.get(_LOSSES, {})
+    losses = data.get(LOSSES_FIELD, {})
     for side in [RIGHT, LEFT]:
         controller = data[_CONTROLLERS][side]
         # A hand that the headset tracks with no controller in it has fewer values than a controller, or none. The pose
@@ -133,7 +133,7 @@ def controller_message(
     }
     sent = time.monotonic() * 1000 if sent_ms is None else sent_ms
     losses = {side: state.losses for side, state in buttons.items()}
-    return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, _LOSSES: losses, _TIMESTAMP: sent}
+    return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, LOSSES_FIELD: losses, _TIMESTAMP: sent}
 
 
 def _is_private_group(gid: int) -> bool:
