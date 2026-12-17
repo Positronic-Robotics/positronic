@@ -1,8 +1,8 @@
 """Stand-ins for Ora: a model server that answers as Ora's streaming server answers, and a checkout whose kinematics
 `backend.py` loads.
 
-The server and the kinematics spell Ora's wire and modules as Ora's code does, apart from the constants of the
-adapter, so that a typo there fails a test.
+The server takes the names of Ora's wire from `episode.py`, and spells the rest of Ora's wire and modules as Ora's
+code does.
 """
 
 import io
@@ -12,6 +12,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ import msgpack
 import numpy as np
 from PIL import Image
 from websockets.sync.server import ServerConnection, serve
+
+from positronic.vendors.ora.episode import NDARRAY_MARKER, PROTOCOL_VERSION, Field, MessageType
 
 # The chunk that answers every observation: the left arm moves and closes its gripper, the right arm stays still and
 # opens its gripper.
@@ -34,13 +37,18 @@ REASONING = 'the cup is on the left'
 
 def _pack(value: Any) -> Any:
     if isinstance(value, np.ndarray):
-        return {'__ndarray__': True, 'data': value.tobytes(), 'dtype': value.dtype.str, 'shape': list(value.shape)}
+        return {
+            NDARRAY_MARKER: True,
+            Field.DATA: value.tobytes(),
+            Field.DTYPE: value.dtype.str,
+            Field.SHAPE: list(value.shape),
+        }
     raise TypeError(type(value).__name__)
 
 
 def _unpack(mapping: dict[str, Any]) -> Any:
-    if mapping.get('__ndarray__') is True:
-        return np.frombuffer(mapping['data'], dtype=np.dtype(mapping['dtype'])).reshape(mapping['shape'])
+    if mapping.get(NDARRAY_MARKER) is True:
+        return np.frombuffer(mapping[Field.DATA], dtype=mapping[Field.DTYPE]).reshape(mapping[Field.SHAPE])
     return mapping
 
 
@@ -58,8 +66,8 @@ class Episode:
     # The action chunks that the server sent back.
     chunks: int = 0
 
-    def of_type(self, kind: str) -> list[dict[str, Any]]:
-        return [message for message in self.messages if message['type'] == kind]
+    def of_type(self, kind: MessageType) -> list[dict[str, Any]]:
+        return [message for message in self.messages if message[Field.TYPE] == kind]
 
 
 class OraStandIn:
@@ -76,58 +84,73 @@ class OraStandIn:
         self.episodes: list[Episode] = []
 
     @staticmethod
-    def _send(connection: ServerConnection, kind: str, session_id: str, **fields: Any) -> None:
-        message = {'protocol_version': 6, 'type': kind, 'session_id': session_id, **fields}
+    def _send(connection: ServerConnection, kind: str, session_id: str, fields: dict[str, Any], **unread: Any) -> None:
+        """Send a message of `fields`, which the client reads, and of `unread`, which only Ora's own client reads."""
+        message = {
+            Field.PROTOCOL_VERSION: PROTOCOL_VERSION,
+            Field.TYPE: kind,
+            Field.SESSION_ID: session_id,
+            **fields,
+            **unread,
+        }
         connection.send(msgpack.packb(message, default=_pack, use_bin_type=True))
 
     def _hello(self, connection: ServerConnection) -> None:
-        tokens = {'max_image_tokens': 4096} if self._flexible_shapes else {}
+        hello = {
+            Field.CHECKPOINT_SHA256: CHECKPOINT,
+            Field.CAMERA_KEYS: ['base_0_rgb', 'left_wrist_0_rgb', 'right_wrist_0_rgb'],
+            Field.CAMERA_SHAPES: DEFAULT_SHAPES,
+            Field.STATE_DIM: 20,
+            Field.ACTION_SPACE_ID: ACTION_SPACE,
+            Field.ACTION_HORIZON: 5,
+            Field.ACTION_DIM: 20,
+            Field.DECODE_OPTIONS_OVERRIDE: True,
+        }
+        if self._flexible_shapes:
+            hello[Field.MAX_IMAGE_TOKENS] = 4096
         self._send(
             connection,
-            'server_hello',
+            MessageType.SERVER_HELLO,
             'stand-in',
-            checkpoint_sha256=CHECKPOINT,
+            hello,
             config_sha256='stand-in-config',
-            camera_keys=['base_0_rgb', 'left_wrist_0_rgb', 'right_wrist_0_rgb'],
-            camera_shapes=DEFAULT_SHAPES,
-            state_dim=20,
-            action_space_id=ACTION_SPACE,
-            action_horizon=5,
-            action_dim=20,
             replan_stride=5,
             action_start_offset_steps=5,
             max_context_tokens=65536,
-            decode_options_override=True,
             jpeg_observations=True,
-            **tokens,
         )
 
     def _observe(self, connection: ServerConnection, message: dict[str, Any], episode: Episode) -> None:
         """Answer one observation of `episode`."""
-        session, seq = message['session_id'], message['observation_seq']
-        self._send(connection, 'observation_status', session, observation_seq=seq, status='accepted')
-        if episode.chunks == 0 and len(episode.of_type('observation')) == 1:
-            self._send(connection, 'route', session, turn_id=0, observation_seq=seq, route='text')
-            self._send(connection, 'text_delta', session, turn_id=0, observation_seq=seq, token_ids=[1], text=REASONING)
-            self._send(connection, 'text_done', session, turn_id=0, observation_seq=seq)
+        session, seq = message[Field.SESSION_ID], message[Field.OBSERVATION_SEQ]
+        answer = {Field.OBSERVATION_SEQ: seq}
+        self._send(connection, MessageType.OBSERVATION_STATUS, session, {**answer, Field.STATUS: 'accepted'})
+        if episode.chunks == 0 and len(episode.of_type(MessageType.OBSERVATION)) == 1:
+            self._send(connection, 'route', session, answer, turn_id=0, route='text')
+            self._send(connection, MessageType.TEXT_DELTA, session, {**answer, Field.TEXT: REASONING}, turn_id=0)
+            self._send(connection, MessageType.TEXT_DONE, session, answer, turn_id=0)
             return
         if episode.chunks == self._chunks_before_done:
-            self._send(connection, 'episode_closed', session, reason='task_done', turn_id=1, observation_seq=seq)
+            self._send(
+                connection, MessageType.EPISODE_CLOSED, session, {**answer, Field.REASON: 'task_done'}, turn_id=1
+            )
             connection.close(1000, 'task complete')
             return
-        self._send(connection, 'route', session, turn_id=1, observation_seq=seq, route='action')
-        timing = {'prepare_ms': 1.0, 'generate_ms': 2.0, 'decode_ms': 1.0, 'total_ms': 4.0}
+        self._send(connection, 'route', session, answer, turn_id=1, route='action')
+        chunk = {
+            **answer,
+            Field.ACTIONS: CHUNK,
+            Field.TIMING: {'prepare_ms': 1.0, 'generate_ms': 2.0, 'decode_ms': 1.0, 'total_ms': 4.0},
+        }
         self._send(
             connection,
-            'action_chunk',
+            MessageType.ACTION_CHUNK,
             session,
+            chunk,
             turn_id=1,
-            observation_seq=seq,
-            capture_time_ns=message['capture_time_ns'],
+            capture_time_ns=message[Field.CAPTURE_TIME_NS],
             action_space_id=ACTION_SPACE,
-            actions=CHUNK,
             token_ids=[2],
-            timing=timing,
         )
         episode.chunks += 1
 
@@ -138,19 +161,20 @@ class OraStandIn:
         for frame in connection:
             message = msgpack.unpackb(frame, object_hook=_unpack, raw=False)
             episode.messages.append(message)
-            session, kind = message['session_id'], message['type']
-            if kind == 'start_episode':
-                if 'camera_shapes' in message and not self._flexible_shapes:
-                    self._send(connection, 'error', session, code='protocol_error', message='fixed camera contract')
+            session, kind = message[Field.SESSION_ID], message[Field.TYPE]
+            if kind == MessageType.START_EPISODE:
+                if Field.CAMERA_SHAPES in message and not self._flexible_shapes:
+                    refusal = {Field.CODE: 'protocol_error', Field.MESSAGE: 'fixed camera contract'}
+                    self._send(connection, MessageType.ERROR, session, refusal)
                     return
-                self._send(connection, 'episode_started', session)
-            elif kind == 'observation':
+                self._send(connection, MessageType.EPISODE_STARTED, session, {})
+            elif kind == MessageType.OBSERVATION:
                 self._observe(connection, message, episode)
-            elif kind == 'user_chat':
-                self._send(connection, 'text_delta', session, turn_id=2, observation_seq=None, token_ids=[3], text='ok')
-                self._send(connection, 'text_done', session, turn_id=2, observation_seq=None)
-            elif kind == 'close_episode':
-                self._send(connection, 'episode_closed', session)
+            elif kind == MessageType.USER_CHAT:
+                self._send(connection, MessageType.TEXT_DELTA, session, {Field.TEXT: 'ok'}, turn_id=2)
+                self._send(connection, MessageType.TEXT_DONE, session, {}, turn_id=2)
+            elif kind == MessageType.CLOSE_EPISODE:
+                self._send(connection, MessageType.EPISODE_CLOSED, session, {})
                 return
 
     @contextmanager
@@ -166,6 +190,20 @@ class OraStandIn:
                 thread.join(timeout=10)
 
 
+class Logged(StrEnum):
+    """The names in the log of the stand-in kinematics: the kind of each entry, and the fields of a plan."""
+
+    CONTROL_DT = 'control_dt'
+    STATION = 'station'
+    CONTROLLER = 'controller'
+    FAST_IK = 'fast_ik'
+    RESET = 'reset'
+    PLAN = 'plan'
+    ANCHOR = 'anchor'
+    SEED = 'seed'
+    PREVIOUS = 'previous'
+
+
 # A checkout of Ora with the modules that `backend.py` imports. The forward kinematics copies the 6 joints of each arm
 # into its pose and its gripper into the state; the inverse kinematics steps each row 0.01 from its seed and takes the
 # grippers of the chunk. An arm whose chunk moves less than 1 mm stands still. Each call writes a line to the log that
@@ -178,6 +216,7 @@ _MODULES = {
 
         import numpy as np
 
+        {logged}
         ARM_MJCF = 'data/mujoco/yam/assets/i2rt_yam/yam.xml'
         IK_FRAME_ORIGINS = ((0.2525, 0.31, 0.75), (0.2525, -0.31, 0.75))
 
@@ -193,7 +232,7 @@ _MODULES = {
 
         class YamKinematics:
             def __init__(self, *, control_dt):
-                record({'control_dt': control_dt})
+                record({CONTROL_DT: control_dt})
                 self.encoder = self.controller = None
                 self._fast = 'compiled'
 
@@ -201,11 +240,11 @@ _MODULES = {
                 return self.encoder.encode(measured)
 
             def reset(self):
-                record({'reset': True})
+                record({RESET: True})
 
             def plan(self, chunk, anchor, seed, previous):
-                record({'plan': {'anchor': anchor.tolist(), 'seed': seed.tolist(),
-                                 'previous': None if previous is None else previous.tolist()}})
+                record({PLAN: {ANCHOR: anchor.tolist(), SEED: seed.tolist(),
+                               PREVIOUS: None if previous is None else previous.tolist()}})
                 rows = [seed + 0.01 * (index + 1) for index in range(len(chunk))]
                 for row, action in zip(rows, chunk):
                     row[[6, 13]] = action[[9, 19]]
@@ -215,12 +254,12 @@ _MODULES = {
     'ora/robot/yamctl.py': """
         import numpy as np
 
-        from omni_yam.kinematics import record
+        from omni_yam.kinematics import FAST_IK, STATION, record
 
 
         class EefStateEncoder:
             def __init__(self, path):
-                record({'station': path})
+                record({STATION: path})
 
             def encode(self, measured):
                 state = np.zeros(20, dtype=np.float32)
@@ -232,15 +271,15 @@ _MODULES = {
 
         class FastIK:
             def __init__(self, controller):
-                record({'fast_ik': True})
+                record({FAST_IK: True})
     """,
     'ora/robot/controllers.py': """
-        from omni_yam.kinematics import record
+        from omni_yam.kinematics import CONTROLLER, record
 
 
         class VirtualLeaderEefController:
             def __init__(self, **settings):
-                record({'controller': settings})
+                record({CONTROLLER: settings})
     """,
 }
 
@@ -250,7 +289,8 @@ def write_checkout(root: Path) -> None:
     for name, source in _MODULES.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(textwrap.dedent(source).lstrip())
+        names = '\n'.join(f'{name.name} = {name.value!r}' for name in Logged)
+        path.write_text(textwrap.dedent(source).lstrip().replace('{logged}', names))
 
 
 def read_log(path: Path) -> list[dict[str, Any]]:

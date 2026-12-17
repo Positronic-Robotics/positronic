@@ -4,6 +4,7 @@ import socket
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,9 @@ from positronic import keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.vendors.ora import codecs, server
-from positronic.vendors.ora.episode import OraError
+from positronic.vendors.ora.episode import JPEG_ENCODING, Field, MessageType, OraError, Sampling
 from positronic.vendors.ora.tests import ora_stand_in
-from positronic.vendors.ora.tests.ora_stand_in import OraStandIn
+from positronic.vendors.ora.tests.ora_stand_in import Logged, OraStandIn
 
 TASK = 'put the plastic bottles in the bin'
 LEFT_JOINTS = np.arange(6) / 10
@@ -84,6 +85,15 @@ def _session_episode(stand_in: OraStandIn) -> ora_stand_in.Episode:
     return [episode for episode in stand_in.episodes if episode.messages][-1]
 
 
+def _plans(checkout: Path) -> list[dict[str, Any]]:
+    return [entry[Logged.PLAN] for entry in _kinematics_log(checkout) if Logged.PLAN in entry]
+
+
+def _sampling(message: dict[str, Any]) -> Sampling:
+    """The decode settings that `message` sends."""
+    return Sampling(**{setting.name: message[setting.name] for setting in fields(Sampling)})
+
+
 def _arm(row: dict[str, Any], arm: str) -> tuple[np.ndarray, float]:
     return row[keys.arm_channel(keys.ROBOT_COMMAND, arm)].positions, row[keys.arm_channel(keys.TARGET_GRIP, arm)]
 
@@ -93,7 +103,7 @@ def test_a_session_follows_the_reasoning_turn_and_plays_oras_chunk_as_joint_targ
     with _model(stand_in, checkout) as model:
         meta, (first, second) = _session(start_server, model, [_obs(), _obs()])
 
-    assert meta[codecs.RIG_META] == 'abc_sim'
+    assert meta[codecs.RIG_META] == codecs.RigName.ABC_SIM
     assert len(first) == len(ora_stand_in.CHUNK)
     for index, row in enumerate(first):
         left, left_grip = _arm(row, keys.LEFT_ARM)
@@ -105,29 +115,28 @@ def test_a_session_follows_the_reasoning_turn_and_plays_oras_chunk_as_joint_targ
 
     messages = _session_episode(stand_in).messages
     start, reasoned, acted, *later, close = messages
-    assert start['type'] == 'start_episode' and start['prompt'] == TASK
-    assert start['camera_shapes'] == [[450, 600, 3]] * 3
-    assert start['action_space_id'] == ora_stand_in.ACTION_SPACE
+    assert start[Field.TYPE] == MessageType.START_EPISODE and start[Field.PROMPT] == TASK
+    assert start[Field.CAMERA_SHAPES] == [[450, 600, 3]] * 3
+    assert start[Field.ACTION_SPACE_ID] == ora_stand_in.ACTION_SPACE
     # The first observation turns to reasoning, and the same frames and state go again.
-    assert [m['type'] for m in (reasoned, acted, *later)] == ['observation'] * 3
-    assert [m['observation_seq'] for m in (reasoned, acted, *later)] == [1, 2, 3]
-    assert reasoned['images'] == acted['images']
-    np.testing.assert_array_equal(acted['state'], ora_stand_in.fake_forward_kinematics(JOINTS))
-    assert acted['state'].dtype == np.float32
-    assert [ora_stand_in.jpeg_shape(image) for image in acted['images']] == [(450, 600)] * 3
-    assert acted['image_encoding'] == 'jpeg' and acted['manual'] is True
-    assert (acted['text_temperature'], acted['action_temperature']) == (0.0, 0.05)
-    assert (acted['text_top_k'], acted['action_top_k']) == (10, 25)
-    assert close['type'] == 'close_episode'
+    assert [m[Field.TYPE] for m in (reasoned, acted, *later)] == [MessageType.OBSERVATION] * 3
+    assert [m[Field.OBSERVATION_SEQ] for m in (reasoned, acted, *later)] == [1, 2, 3]
+    assert reasoned[Field.IMAGES] == acted[Field.IMAGES]
+    np.testing.assert_array_equal(acted[Field.STATE], ora_stand_in.fake_forward_kinematics(JOINTS))
+    assert acted[Field.STATE].dtype == np.float32
+    assert [ora_stand_in.jpeg_shape(image) for image in acted[Field.IMAGES]] == [(450, 600)] * 3
+    assert acted[Field.IMAGE_ENCODING] == JPEG_ENCODING and acted[Field.MANUAL] is True
+    assert _sampling(acted) == Sampling(text_temperature=0.0, text_top_k=10, action_temperature=0.05, action_top_k=25)
+    assert close[Field.TYPE] == MessageType.CLOSE_EPISODE
 
-    plans = [entry['plan'] for entry in _kinematics_log(checkout) if 'plan' in entry]
+    plans = _plans(checkout)
     # The second chunk starts from the last two targets of the first: the right arm's are the held joints.
-    np.testing.assert_allclose(plans[-2]['seed'], JOINTS)
-    assert plans[-2]['previous'] is None
-    np.testing.assert_allclose(plans[-1]['seed'][:6], LEFT_JOINTS + 0.05)
-    np.testing.assert_allclose(plans[-1]['seed'][7:13], RIGHT_JOINTS)
-    np.testing.assert_allclose(plans[-1]['previous'][:6], LEFT_JOINTS + 0.04)
-    np.testing.assert_allclose(plans[-1]['anchor'], ora_stand_in.fake_forward_kinematics(JOINTS))
+    np.testing.assert_allclose(plans[-2][Logged.SEED], JOINTS)
+    assert plans[-2][Logged.PREVIOUS] is None
+    np.testing.assert_allclose(plans[-1][Logged.SEED][:6], LEFT_JOINTS + 0.05)
+    np.testing.assert_allclose(plans[-1][Logged.SEED][7:13], RIGHT_JOINTS)
+    np.testing.assert_allclose(plans[-1][Logged.PREVIOUS][:6], LEFT_JOINTS + 0.04)
+    np.testing.assert_allclose(plans[-1][Logged.ANCHOR], ora_stand_in.fake_forward_kinematics(JOINTS))
 
 
 def test_the_load_warms_an_episode_of_each_rig_and_names_oras_checkpoint(start_server, checkout):
@@ -137,31 +146,34 @@ def test_the_load_warms_an_episode_of_each_rig_and_names_oras_checkpoint(start_s
 
     assert meta[policy_keys.CHECKPOINT_ID] == ora_stand_in.CHECKPOINT
     starts = [episode.messages[0] for episode in stand_in.episodes if episode.messages]
-    assert [start['camera_shapes'] for start in starts] == [
+    assert [start[Field.CAMERA_SHAPES] for start in starts] == [
         [[*view.shape, 3] for view in rig.views] for rig in codecs.RIGS.values()
     ]
 
 
 @pytest.mark.parametrize(
     ('rig', 'station', 'height', 'continuity', 'action_temperature'),
-    [('yam', 'yam_station_visual.xml', 0.75, 0.3, 0.6), ('yam_box', 'yam_box_visual.xml', 0.78, 0.2, 0.6)],
+    [
+        (codecs.RigName.YAM, 'yam_station_visual.xml', 0.75, 0.3, 0.6),
+        (codecs.RigName.YAM_BOX, 'yam_box_visual.xml', 0.78, 0.2, 0.6),
+    ],
 )
 def test_a_session_query_names_the_rig_of_the_views_and_the_kinematics(
     start_server, checkout, rig, station, height, continuity, action_temperature
 ):
     stand_in = OraStandIn()
     with _model(stand_in, checkout) as model:
-        meta, _ = _session(start_server, model, [_obs(1280, 720)], query=f'rig={rig}')
+        meta, _ = _session(start_server, model, [_obs(1280, 720)], query=f'rig={rig.value}')
 
     assert meta[codecs.RIG_META] == rig
     start, _, acted, *_ = _session_episode(stand_in).messages
-    assert start['camera_shapes'] == [[*view.shape, 3] for view in codecs.RIGS[codecs.RigName(rig)].views]
-    assert acted['action_temperature'] == action_temperature
+    assert start[Field.CAMERA_SHAPES] == [[*view.shape, 3] for view in codecs.RIGS[rig].views]
+    assert _sampling(acted).action_temperature == action_temperature
     *_, opened, controller = (
-        entry for entry in _kinematics_log(checkout) if 'station' in entry or 'controller' in entry
+        entry for entry in _kinematics_log(checkout) if Logged.STATION in entry or Logged.CONTROLLER in entry
     )
-    assert opened['station'].endswith(f'/data/mujoco/yam/{station}')
-    settings = controller['controller']
+    assert opened[Logged.STATION].endswith(f'/data/mujoco/yam/{station}')
+    settings = controller[Logged.CONTROLLER]
     assert [origin[2] for origin in settings['ik_frame_origins']] == [height, height]
     assert settings['continuity_cost'] == pytest.approx(continuity)
 
@@ -180,18 +192,20 @@ def test_after_ora_ends_the_episode_as_done_each_reply_ends_the_run(start_server
     assert ended == again == [{policy_keys.END: 'complete'}]
     messages = _session_episode(stand_in).messages
     # Ora closed the episode, so the end of the session sends no close and no more observations.
-    assert [m['type'] for m in messages] == ['start_episode', 'observation', 'observation', 'observation']
+    assert [m[Field.TYPE] for m in messages] == [MessageType.START_EPISODE, *[MessageType.OBSERVATION] * 3]
 
 
 def test_a_new_instruction_goes_to_ora_as_a_chat_about_the_frames(start_server, checkout):
     stand_in = OraStandIn()
+    instruction = 'turn mug right side up'
     with _model(stand_in, checkout) as model:
-        _session(start_server, model, [_obs(), _obs(**{keys.TASK: 'turn mug right side up'})])
+        _session(start_server, model, [_obs(), _obs(**{keys.TASK: instruction})])
 
-    chat, *_ = _session_episode(stand_in).of_type('user_chat')
-    assert chat['text'] == 'turn the mug right side up'
-    assert chat['observation']['type'] == 'observation'
-    np.testing.assert_array_equal(chat['observation']['state'], ora_stand_in.fake_forward_kinematics(JOINTS))
+    chat, *_ = _session_episode(stand_in).of_type(MessageType.USER_CHAT)
+    assert chat[Field.TEXT] == codecs.ORA_PROMPTS[instruction]
+    observation = chat[Field.OBSERVATION]
+    assert observation[Field.TYPE] == MessageType.OBSERVATION
+    np.testing.assert_array_equal(observation[Field.STATE], ora_stand_in.fake_forward_kinematics(JOINTS))
 
 
 def test_a_dropped_plan_starts_the_next_chunk_from_the_measured_joints(start_server, checkout):
@@ -200,10 +214,10 @@ def test_a_dropped_plan_starts_the_next_chunk_from_the_measured_joints(start_ser
         _session(start_server, model, [_obs(), _obs(**{policy_keys.REPLAN_NOW: True})])
 
     log = _kinematics_log(checkout)
-    *_, reset, last = (entry for entry in log if 'plan' in entry or 'reset' in entry)
-    assert reset == {'reset': True}
-    np.testing.assert_allclose(last['plan']['seed'], JOINTS)
-    assert last['plan']['previous'] is None
+    *_, reset, last = (entry for entry in log if Logged.PLAN in entry or Logged.RESET in entry)
+    assert reset == {Logged.RESET: True}
+    np.testing.assert_allclose(last[Logged.PLAN][Logged.SEED], JOINTS)
+    assert last[Logged.PLAN][Logged.PREVIOUS] is None
 
 
 def test_a_server_with_fixed_camera_shapes_fails_the_load_on_a_rig_of_other_shapes(checkout):

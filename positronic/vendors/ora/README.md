@@ -57,8 +57,17 @@ Each command sets a default.
 | `yam_box` | 540x960 (a box of 1280x720), 360x640, 360x640 (half size) | 1280x720 | 0.78 m | 0.2 | Ora's real preset |
 
 Each view first cuts the frame to the aspect ratio of its render size and resizes it, as Ora's camera pipeline does.
-A frame of another aspect ratio, such as the 16:10 frames of a ZED camera, loses its sides or its top and bottom.
-The views then differ from the views that Ora trained on. The ABC sim station of Ora's suite renders ABC's own
+A frame of another aspect ratio loses its sides or its top and bottom. For the 960x600 (16:10) ZED frames of
+`yam_bimanual_yambox`:
+
+| `rig` | What each view keeps of a 960x600 frame |
+| --- | --- |
+| `abc_sim` | 800x600: 80 columns go from each side (17 %) |
+| `yam` | the whole frame, because its views are 16:10 |
+| `yam_box` | 960x540: 30 rows go from the top and the bottom (10 %), before the box of the top view |
+
+The `yam` rig cuts a 640x480 frame to 16:10 too, so on Ora's own cameras its views hold less than a 4:3 frame. The
+field of view of each camera still differs from the cameras that Ora trained on. The ABC sim station of Ora's suite renders ABC's own
 cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X fit at 416x260 by default; its `camera_view=d405`,
 `camera_width=600` and `camera_height=450` give the views of Ora's suite.
 

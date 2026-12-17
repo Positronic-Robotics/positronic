@@ -37,7 +37,7 @@ from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
 from positronic.policy.processors import ChunkedSchedule, ConstantDuration, EndOnField, TrajectoryPlayer
 from positronic.vendors import ora
 from positronic.vendors.ora import codecs
-from positronic.vendors.ora.episode import ACTION_SHAPE, OraEpisode, server_hello
+from positronic.vendors.ora.episode import ACTION_SHAPE, Field, OraEpisode, server_hello
 from positronic.vendors.ora.kinematics import ARM_JOINTS, BACKEND_SCRIPT, Kinematics
 
 LEFT_ACTION = keys.arm_channel(ACTION, keys.LEFT_ARM)
@@ -217,7 +217,7 @@ def ora_model(url: str, ora_python: str, ora_root: str, backend_port: int) -> Mo
     except BaseException:
         _stop(backend)
         raise
-    meta = {policy_keys.TYPE: 'ora', policy_keys.CHECKPOINT_ID: hello['checkpoint_sha256']}
+    meta = {policy_keys.TYPE: 'ora', policy_keys.CHECKPOINT_ID: hello[Field.CHECKPOINT_SHA256]}
     model = OraModel(url, backend, backend_port, meta)
     try:
         for rig in codecs.RIGS.values():
@@ -251,9 +251,10 @@ def pipeline(rig: str) -> PolicyDeployment:
     return PolicyDeployment(local, codecs.yam_bimanual.override(rig=name).instantiate())
 
 
+# One command for each rig that a station runs, which sets the default rig.
 COMMANDS = {
-    'abc_sim': serve.override(model=ora_model, pipeline=pipeline),
-    'yam': serve.override(model=ora_model, pipeline=pipeline.override(rig=codecs.RigName.YAM.value)),
+    rig.value: serve.override(model=ora_model, pipeline=pipeline.override(rig=rig.value))
+    for rig in (codecs.RigName.ABC_SIM, codecs.RigName.YAM)
 }
 
 
