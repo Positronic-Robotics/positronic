@@ -4652,16 +4652,8 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 12,
-                    "endColumn": 21,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 23,
-                    "endColumn": 30,
+                    "startColumn": 107,
+                    "endColumn": 114,
                     "lineCount": 1
                 }
             },
@@ -4738,8 +4730,8 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 11,
-                    "endColumn": 21,
+                    "startColumn": 13,
+                    "endColumn": 23,
                     "lineCount": 1
                 }
             }
@@ -5514,14 +5506,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 81,
-                    "endColumn": 84,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 4,
                     "endColumn": 15,
                     "lineCount": 1
@@ -5580,6 +5564,14 @@
                 "range": {
                     "startColumn": 26,
                     "endColumn": 35,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingParameterType",
+                "range": {
+                    "startColumn": 83,
+                    "endColumn": 94,
                     "lineCount": 1
                 }
             },
@@ -51126,16 +51118,8 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 60,
-                    "endColumn": 75,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 77,
-                    "endColumn": 85,
+                    "startColumn": 83,
+                    "endColumn": 91,
                     "lineCount": 1
                 }
             },
