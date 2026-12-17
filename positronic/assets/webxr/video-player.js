@@ -56,8 +56,9 @@ export class WebXRVideoPlayer {
         this.originSpace = null;
     }
 
-    // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js)
-    async init(scene, signaling) {
+    // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js), and the video connection
+    // carries the controller messages of `controllerChannel` (`ControllerChannel` of core.js)
+    async init(scene, signaling, controllerChannel) {
         console.log("Initializing WebXRVideoPlayer");
         this.scene = scene;
 
@@ -119,7 +120,7 @@ export class WebXRVideoPlayer {
         this.applyMode();
 
         this.video.addEventListener('resize', () => this.fitPlane());
-        this.rtc = new WebRTCVideo(signaling, this.video);
+        this.rtc = new WebRTCVideo(signaling, this.video, controllerChannel);
     }
 
     fitPlane() {

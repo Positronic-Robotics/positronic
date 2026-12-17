@@ -50,7 +50,10 @@ address.
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
 name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
-from the headset in.
+from the headset in. The headset page sends its controller data on a data channel of the video connection, so the data
+takes the path of the video. The channel does not send a lost sample again: the next sample replaces it. Until the video
+connects, the headset page sends no controller data. The phone page has no video, and sends its controller data on the
+socket of the page.
 
 With no STUN or TURN server, the headset must reach an address of the laptop, as on a LAN or a VPN.
 `--webxr.ice_servers_file=<file>` gives the servers. The file is a JSON list in the form of `iceServers` in the browser:
