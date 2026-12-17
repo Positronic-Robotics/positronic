@@ -236,14 +236,15 @@ class AbcEnv(EnvProtocol):
         return np.concatenate(per_arm).astype(np.float32)
 
     def _mounts(self) -> dict[str, list[float]]:
-        """Where the base frame of the bundled YAM model stands under each arm, keyed by the joint signal the recording
+        """The pose of the base frame of the bundled YAM model under each arm, keyed by the joint signal the recording
         names it by."""
         self._sync_sites()
         mounts = {}
         for arm in self._arms:
             signal = protocol.arm_channel(protocol.ROBOT_STATE, arm.name) + protocol.JOINTS_SUFFIX
             base = self._env.data.xmat[arm.base_body_id].reshape(3, 3) @ np.asarray(mapping.BUNDLED_YAM_BASE)
-            mounts[signal] = (self._env.data.xpos[arm.base_body_id] + base).tolist()
+            position = self._env.data.xpos[arm.base_body_id] + base
+            mounts[signal] = protocol.mount(position, self._env.data.xquat[arm.base_body_id])
         return mounts
 
     def _sync_sites(self) -> None:

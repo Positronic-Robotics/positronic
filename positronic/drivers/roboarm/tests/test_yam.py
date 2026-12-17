@@ -63,7 +63,7 @@ from positronic.drivers.roboarm.yam.kinematics import (
 )
 from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
-from positronic.eval import Embodiment, Task
+from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Step
 from positronic.policy.harness import Harness, Rollout
@@ -848,11 +848,11 @@ SAME_JOINTS_RAD = 3e-4
 def _earlier_world_poses(embodiment, earlier_z):
     """``(mount, q, pose)`` per arm and per earlier pose: ``pose`` is the world pose the earlier model reported."""
     mounts = embodiment.override(cameras={}).instantiate().static_meta[eval_keys.MOUNTS]
-    for mount in mounts.values():
-        earlier_mount = geom.Transform3D(np.array([*mount[:2], earlier_z]))
+    for mount in map(mount_pose, mounts.values()):
+        earlier_mount = geom.Transform3D(np.array([*mount.translation[:2], earlier_z]))
         for q, translation, quat in EARLIER_MODEL_POSES:
             pose = earlier_mount * geom.Transform3D(np.array(translation), geom.Rotation.from_quat(quat))
-            yield geom.Transform3D(np.array(mount)), np.array(q), pose
+            yield mount, np.array(q), pose
 
 
 @pytest.mark.parametrize('embodiment, earlier_z', EARLIER_MOUNT_Z, ids=['default', 'yambox'])
@@ -903,7 +903,7 @@ def test_the_single_arm_yam_reports_and_records_the_ee_pose_that_the_earlier_mod
     """The earlier single arm reported in its own base frame."""
     embodiment = embodiment_cfg.yam.instantiate()
     (robot,) = [system for system in embodiment.control_systems if isinstance(system, yam.Robot)]
-    recorded = geom.Transform3D(np.array(embodiment.static_meta[eval_keys.MOUNTS][keys.JOINTS]))
+    recorded = mount_pose(embodiment.static_meta[eval_keys.MOUNTS][keys.JOINTS])
     kinematics = YamKinematics()
     for q, translation, quat in EARLIER_MODEL_POSES:
         for mount in (robot.base_pose, recorded):

@@ -28,7 +28,7 @@ from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE
-from positronic.eval import InferenceCharge
+from positronic.eval import InferenceCharge, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -470,6 +470,15 @@ class TestSingleArm:
         assert protocol.ROBOT_STATE == keys.ROBOT_STATE
         assert protocol.JOINTS_SUFFIX == keys.JOINTS_SUFFIX
         assert protocol.MOUNTS == eval_keys.MOUNTS
+
+    def test_the_mount_an_env_writes_reads_back_as_its_arm_base_pose(self):
+        quarter_turn = (np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4))
+
+        mount = protocol.mount((0.3, -0.305, 0.3015), quarter_turn)
+
+        assert mount_pose(mount) == geom.Transform3D(
+            np.array([0.3, -0.305, 0.3015]), geom.Rotation.from_quat(quarter_turn)
+        )
 
     def test_it_returns_the_two_channels(self):
         action = protocol.single_arm(protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.5))
