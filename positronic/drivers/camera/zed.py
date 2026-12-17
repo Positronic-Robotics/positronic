@@ -445,14 +445,15 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
 
     @staticmethod
     def depth_millimetres(depth: np.ndarray, max_depth: float, step_mm: int = 1) -> np.ndarray:
-        """The SDK's depth in metres as uint16 millimetres, rounded to a multiple of ``step_mm``.
+        """The SDK's depth in metres as uint16 millimetres, rounded to a multiple of ``step_mm`` and at most
+        ``max_depth``.
 
         NaN (no depth) and -inf (nearer than the range) read 0. +inf (past the range) and a depth past ``max_depth``
         read ``max_depth``.
         """
         clipped = np.nan_to_num(depth, nan=0, posinf=max_depth, neginf=0).clip(0, max_depth)
-        steps = np.rint(clipped * (1000 / step_mm))
-        return (steps * step_mm).clip(0, MAX_UINT16_DEPTH_M * 1000).astype(np.uint16)
+        rounded = np.rint(clipped * (1000 / step_mm)) * step_mm
+        return np.minimum(rounded, round(max_depth * 1000)).astype(np.uint16)
 
     def _emit_depth(self, zed, capture_ns: int) -> None:
         depth = sl.Mat()

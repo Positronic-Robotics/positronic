@@ -289,9 +289,10 @@ class FakeCamera:
     def grab(self, *runtime: 'FakeRuntimeParameters') -> ErrorCode:
         assert self.opened_at is not None and self.closed_at is None, 'grab on a camera that is not open'
         now, sdk = self._sdk.clock.now(), self._sdk
-        assert len(runtime) == (0 if sdk.mono else 1), 'the runtime parameters of a stereo camera only'
+        assert not (sdk.mono and runtime), '`sl.CameraOne.grab` takes no runtime parameters'
         sdk.grab_times.append(now)
-        sdk.depth_grabs.append(bool(runtime) and runtime[0].enable_depth)
+        # A stereo grab with no runtime parameters computes depth, as the SDK's default parameters do.
+        sdk.depth_grabs.append(not sdk.mono and (not runtime or runtime[0].enable_depth))
         if now < sdk.lost_at or self.opened_at >= sdk.listed_at:
             return ErrorCode.SUCCESS
         if sdk.sdk_recovers_at is not None and now >= sdk.sdk_recovers_at:
@@ -1075,6 +1076,13 @@ def test_a_camera_with_a_depth_step_sends_millimetres_rounded_to_that_step(zed_m
     sent, _ = _depths(zed_module, np.array([[0.5, 1.2346, 1.2353]], dtype=np.float32), depth_step_mm=2)
 
     np.testing.assert_array_equal(sent[-1], [[500, 1234, 1236]])
+
+
+def test_a_depth_step_that_does_not_divide_max_depth_sends_no_depth_past_max_depth(zed_module):
+    depth = np.array([[9.95, 10.0, np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=600)
+
+    np.testing.assert_array_equal(sent[-1], [[10000, 10000, 10000]])
 
 
 @pytest.mark.parametrize('setting', [{'depth_size': (0, 234)}, {'depth_every': 0}, {'depth_step_mm': 0}])
