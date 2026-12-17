@@ -12,7 +12,6 @@ import os
 import socket
 import subprocess
 from contextlib import ExitStack
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -154,25 +153,6 @@ def _stop(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def _answers(url: str) -> bool:
-    """Whether the Ora server at `url` sends its hello."""
-    try:
-        server_hello(url, timeout_s=5.0)
-    except (OSError, TimeoutError, WebSocketException):
-        return False
-    return True
-
-
-def _listens(port: int) -> bool:
-    with socket.socket() as probe:
-        return probe.connect_ex(('127.0.0.1', port)) == 0
-
-
-def _exit_status(process: subprocess.Popen) -> tuple[bool, int | None]:
-    code = process.poll()
-    return code is not None, code
-
-
 # The prompt of each warm-up episode.
 WARM_PROMPT = 'pick up the cup'
 
@@ -204,13 +184,24 @@ def ora_model(url: str, ora_python: str, ora_root: str, backend_port: int) -> Mo
     # Ora's interpreter imports Ora's modules from its checkout and nothing from positronic.
     environment = {**os.environ, 'PYTHONPATH': os.pathsep.join((str(root), str(root / 'serving' / 'sglang')))}
     backend = subprocess.Popen([Path(ora_python), '-P', BACKEND_SCRIPT, f'--port={backend_port}'], env=environment)
+
+    def ready() -> bool:
+        """Whether the kinematics listen and the Ora server at `url` sends its hello."""
+        with socket.socket() as probe:
+            if probe.connect_ex(('127.0.0.1', backend_port)) != 0:
+                return False
+        try:
+            server_hello(url, timeout_s=5.0)
+        except (OSError, TimeoutError, WebSocketException):
+            return False
+        return True
+
+    def exit_status() -> tuple[bool, int | None]:
+        code = backend.poll()
+        return code is not None, code
+
     try:
-        wait_for_subprocess_ready(
-            lambda: _listens(backend_port) and _answers(url),
-            partial(_exit_status, backend),
-            'Ora model server and kinematics',
-            max_wait=WARMUP_DEADLINE_S,
-        )
+        wait_for_subprocess_ready(ready, exit_status, 'Ora model server and kinematics', max_wait=WARMUP_DEADLINE_S)
         hello = server_hello(url, timeout_s=30.0)
     except BaseException:
         _stop(backend)

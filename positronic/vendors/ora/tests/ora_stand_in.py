@@ -35,23 +35,6 @@ DEFAULT_SHAPES = [[540, 960, 3], [360, 640, 3], [360, 640, 3]]
 REASONING = 'the cup is on the left'
 
 
-def _pack(value: Any) -> Any:
-    if isinstance(value, np.ndarray):
-        return {
-            NDARRAY_MARKER: True,
-            Field.DATA: value.tobytes(),
-            Field.DTYPE: value.dtype.str,
-            Field.SHAPE: list(value.shape),
-        }
-    raise TypeError(type(value).__name__)
-
-
-def _unpack(mapping: dict[str, Any]) -> Any:
-    if mapping.get(NDARRAY_MARKER) is True:
-        return np.frombuffer(mapping[Field.DATA], dtype=mapping[Field.DTYPE]).reshape(mapping[Field.SHAPE])
-    return mapping
-
-
 def jpeg_shape(data: bytes) -> tuple[int, int]:
     """The (height, width) of a JPEG frame."""
     with Image.open(io.BytesIO(data), formats=('JPEG',)) as image:
@@ -84,6 +67,23 @@ class OraStandIn:
         self.episodes: list[Episode] = []
 
     @staticmethod
+    def _pack(value: Any) -> Any:
+        if isinstance(value, np.ndarray):
+            return {
+                NDARRAY_MARKER: True,
+                Field.DATA: value.tobytes(),
+                Field.DTYPE: value.dtype.str,
+                Field.SHAPE: list(value.shape),
+            }
+        raise TypeError(type(value).__name__)
+
+    @staticmethod
+    def _unpack(mapping: dict[str, Any]) -> Any:
+        if mapping.get(NDARRAY_MARKER) is True:
+            return np.frombuffer(mapping[Field.DATA], dtype=mapping[Field.DTYPE]).reshape(mapping[Field.SHAPE])
+        return mapping
+
+    @staticmethod
     def _send(connection: ServerConnection, kind: str, session_id: str, fields: dict[str, Any], **unread: Any) -> None:
         """Send a message of `fields`, which the client reads, and of `unread`, which only Ora's own client reads."""
         message = {
@@ -93,7 +93,7 @@ class OraStandIn:
             **fields,
             **unread,
         }
-        connection.send(msgpack.packb(message, default=_pack, use_bin_type=True))
+        connection.send(msgpack.packb(message, default=OraStandIn._pack, use_bin_type=True))
 
     def _hello(self, connection: ServerConnection) -> None:
         hello = {
@@ -159,7 +159,7 @@ class OraStandIn:
         self.episodes.append(episode)
         self._hello(connection)
         for frame in connection:
-            message = msgpack.unpackb(frame, object_hook=_unpack, raw=False)
+            message = msgpack.unpackb(frame, object_hook=self._unpack, raw=False)
             episode.messages.append(message)
             session, kind = message[Field.SESSION_ID], message[Field.TYPE]
             if kind == MessageType.START_EPISODE:
