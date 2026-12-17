@@ -26,12 +26,6 @@ RIGHT_JOINTS = np.arange(6, 12) / 10
 JOINTS = np.concatenate([LEFT_JOINTS, [0.0], RIGHT_JOINTS, [0.5]])
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        return probe.getsockname()[1]
-
-
 @pytest.fixture
 def checkout(tmp_path, monkeypatch) -> Path:
     """A stand-in checkout of Ora, whose kinematics log to `kinematics.jsonl` beside it."""
@@ -41,8 +35,10 @@ def checkout(tmp_path, monkeypatch) -> Path:
     return root
 
 
-def _kinematics_log(checkout: Path) -> list[dict[str, Any]]:
-    return ora_stand_in.read_log(checkout.parent / 'kinematics.jsonl')
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
 
 
 @contextmanager
@@ -83,6 +79,10 @@ def _session(start_server, model, observations: list[dict[str, Any]], query: str
 def _session_episode(stand_in: OraStandIn) -> ora_stand_in.Episode:
     """The last episode that the server opened: the probes before the load send nothing."""
     return [episode for episode in stand_in.episodes if episode.messages][-1]
+
+
+def _kinematics_log(checkout: Path) -> list[dict[str, Any]]:
+    return ora_stand_in.read_log(checkout.parent / 'kinematics.jsonl')
 
 
 def _plans(checkout: Path) -> list[dict[str, Any]]:
