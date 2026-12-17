@@ -15,7 +15,7 @@ from positronic.vendors.optimist.wire import HISTORY_CONTRACT_VERSION, Field, gr
 
 HISTORY_FRAMES = 16
 HISTORY_SECONDS = 1.5
-# The history keeps this much more than it reads, so the oldest offset has a sample on each side.
+# The history keeps this much more than it reads, so the oldest query has a sample on each side.
 HISTORY_SLACK_S = 0.25
 # A time this much before the first sample is still on it (`past_samples.START_TIME_TOLERANCE_S`).
 START_TOLERANCE_NS = 1
@@ -43,13 +43,15 @@ class Sample:
 
 
 class History:
-    """The samples of the last `HISTORY_SECONDS` and `HISTORY_SLACK_S` of one episode.
+    """The samples of the last `horizon_s` and `HISTORY_SLACK_S` of one episode. `horizon_s` is at least
+    `HISTORY_SECONDS`, the reach of the composites.
 
     A query time takes the nearest sample, and the earlier one of two at the same distance
     (`past_samples.nearest_sample_indices`). A time before the first sample of the episode takes the first sample.
     """
 
-    def __init__(self):
+    def __init__(self, horizon_s: float):
+        self._keep_ns = round((max(horizon_s, HISTORY_SECONDS) + HISTORY_SLACK_S) * NS)
         self._samples: deque[Sample] = deque()
         self._start_ns: int | None = None
 
@@ -59,7 +61,7 @@ class History:
         if self._start_ns is None:
             self._start_ns = sample.time_ns
         self._samples.append(sample)
-        oldest_ns = sample.time_ns - round((HISTORY_SECONDS + HISTORY_SLACK_S) * NS)
+        oldest_ns = sample.time_ns - self._keep_ns
         while self._samples[0].time_ns < oldest_ns:
             self._samples.popleft()
 

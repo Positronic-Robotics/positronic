@@ -79,8 +79,8 @@ UPLOAD_SIZE = (640, 480)
 class _Episode:
     """One session: its history, when its next chunk is due, and the walk of its task graph in that mode."""
 
-    def __init__(self, walk: GraphWalk | None, on_done: OnDone, chunk_s: float, settle: Settle):
-        self.history = History()
+    def __init__(self, walk: GraphWalk | None, on_done: OnDone, chunk_s: float, settle: Settle, horizon_s: float):
+        self.history = History(horizon_s)
         self.clock = ChunkClock(chunk_s, settle)
         self.walk = walk
         self.on_done = on_done
@@ -132,7 +132,9 @@ class OptimistModel(Model):
         if episode is None:
             walk = self._walk(obs[optimist.MODE], obs[optimist.TASK])
             chunk_s = self._executed / FPS
-            episode = self._episodes[session_id] = _Episode(walk, obs[optimist.ON_DONE], chunk_s, self._settle)
+            horizon_s = max(self._server.metadata.state_lags)
+            episode = _Episode(walk, obs[optimist.ON_DONE], chunk_s, self._settle, horizon_s)
+            self._episodes[session_id] = episode
         time_ns = obs[optimist.TIME_NS]
         episode.history.push(Sample(time_ns, obs[optimist.COMPOSITE], obs[optimist.POSES]))
         if obs[optimist.REPLAN]:
@@ -199,10 +201,10 @@ PLACEHOLDER_STATE = bimanual_state([(geom.Transform3D.identity, 0.0)] * 2)
 
 def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
     """A request of black frames and placeholder poses, with the full history that `metadata` asks for."""
-    history = History()
+    history = History(max(metadata.state_lags))
     composite = np.zeros((codecs.TILE_SHAPE[0], len(codecs.Camera) * codecs.TILE_SHAPE[1], 3), dtype=np.uint8)
     # Two samples, so the history reaches back far enough.
-    for time_s in (0.0, 2 * HISTORY_SECONDS):
+    for time_s in (0.0, 2 * max(HISTORY_SECONDS, *metadata.state_lags)):
         history.push(Sample(round(time_s * NS), composite, PLACEHOLDER_STATE))
     return request(history, metadata.state_lags, WARM_PROMPT)
 

@@ -177,6 +177,24 @@ def test_a_server_whose_state_lags_fall_between_two_samples_fails_the_load():
         pass
 
 
+def test_a_state_lag_longer_than_the_composite_history_reads_the_sample_at_its_lag(start_server):
+    contract = METADATA['expert_history_contract']
+    segment = {**contract['segments'][0], 'row_seconds_before_now': [2.0, 0.1]}
+    stand_in = OptimistStandIn(metadata={**METADATA, 'expert_history_contract': {**contract, 'segments': [segment]}})
+    with _model(stand_in) as model, _session(start_server, model) as session:
+        client = _Client(session, lift_m=0.003)
+        client.until_reply()
+        client.until_reply()
+        asked = client.call - 1
+
+    sent = _session_requests(stand_in)[-1]
+    lifts = sent['observation/state_history'][:, 2] - LEFT_POSE.translation[2]
+    calls = asked - np.array([2.0, 0.1]) * server.SAMPLE_FPS
+    assert calls[0] > 0
+    np.testing.assert_allclose(lifts, 0.003 * calls, atol=1e-6)
+    assert not sent['observation/state_history_is_pad'].any()
+
+
 def test_a_chunk_plays_its_first_45_actions_as_pose_commands(start_server):
     stand_in = OptimistStandIn()
     with _model(stand_in) as model, _session(start_server, model) as session:
