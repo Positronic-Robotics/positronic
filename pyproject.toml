@@ -352,6 +352,8 @@ skip-magic-trailing-comma = true
 # Grandfathered ratchet: every error present when this landed is captured in
 # .basedpyright/baseline.json; only NEW errors fail. Modules are strictened incrementally.
 typeCheckingMode = "standard"
+# Off in "standard".
+reportMissingParameterType = "error"
 pythonVersion = "3.11"
 include = ["client", "evals", "model_server", "pimm", "positronic", "wire"]
 # mujoco ships no `.pyi` and re-exports from binary extension modules, so its whole API reads as
