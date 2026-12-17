@@ -799,11 +799,6 @@ class _Arm(DriverRun[command.CommandType]):
         """The caps of a streamed step outside a ramp: the stream speed cap, for one control tick at most."""
         return self._rate_limits(self._MAX_STREAMED_JOINT_SPEED_RAD_S, np.inf, 1 / _CONTROL_HZ)
 
-    def _ramp_limits(self, top: float) -> 'sk.RateLimits':
-        """The caps of a ramped step and of a servo step: the speed cap ``top`` and the acceleration cap of the stream,
-        for ``_MAX_CATCH_UP_S`` at most."""
-        return self._rate_limits(top, self._stream.max_joint_accel_rad_s2, self._MAX_CATCH_UP_S)
-
     def _rate_limits(self, speed: float, accel: float, max_dt: float) -> 'sk.RateLimits':
         """The ``speed`` and ``accel`` cap on each joint inside the joint range, for ``max_dt`` s of a step at most."""
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
@@ -821,6 +816,11 @@ class _Arm(DriverRun[command.CommandType]):
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
         return self._obstacle_check is not None and self._obstacle_check.least_gap(q) < -self._BLOCKED_M
+
+    def _ramp_limits(self, top: float) -> 'sk.RateLimits':
+        """The caps of a ramped step and of a servo step: the speed cap ``top`` and the acceleration cap of the stream,
+        for ``_MAX_CATCH_UP_S`` at most."""
+        return self._rate_limits(top, self._stream.max_joint_accel_rad_s2, self._MAX_CATCH_UP_S)
 
     def command_step_toward(
         self, target: np.ndarray, grip: float, receipt: CommandReceipt | None = None, top: float | None = None
