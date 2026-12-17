@@ -434,8 +434,8 @@ class _ControllerStream:
         except (ValueError, KeyError, TypeError) as error:
             # The next message replaces a bad message, as it replaces a lost message
             logger.error('The WebXR server cannot use a controller message of the page: %s', error)
-        # The reply gives each buzz, so a message of the socket after it gives only a later buzz
-        counts = self._buzzed = self._buzz_counts()
+        # The channel can lose this reply, so the socket still gives each buzz that its last reply did not give
+        counts = self._buzz_counts()
         return json.dumps({BUZZ_COUNTS_FIELD: counts}) if counts else None
 
 

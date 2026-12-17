@@ -1307,7 +1307,9 @@ async def test_the_controller_channel_answers_each_message_with_the_buzz_counts_
 
 
 @pytest.mark.asyncio
-async def test_the_controller_stream_emits_no_message_of_the_socket_or_the_channel_older_than_one_of_the_other(world):
+async def test_the_controller_stream_emits_no_message_of_the_socket_or_the_channel_older_than_one_of_the_other(
+    world: pimm.World,
+):
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     positions = RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)
@@ -1330,7 +1332,9 @@ async def test_the_controller_stream_emits_no_message_of_the_socket_or_the_chann
 
 
 @pytest.mark.asyncio
-async def test_the_socket_sends_no_buzz_that_a_reply_on_the_controller_channel_gave(world):
+async def test_the_socket_gives_a_buzz_that_a_reply_on_the_controller_channel_gave_as_the_reply_can_be_lost(
+    world: pimm.World,
+):
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
@@ -1346,11 +1350,9 @@ async def test_the_socket_sends_no_buzz_that_a_reply_on_the_controller_channel_g
             controllers.send(_sample(1.0, 10.0))
             reply = json.loads(await asyncio.wait_for(replies.get(), 10))
             await page.send(_sample(1.0, 20.0))
-            buzz.push({webxr.LEFT: 4, webxr.RIGHT: 2})
-            await page.send(_sample(1.0, 30.0))
             socket_reply = json.loads(await asyncio.wait_for(page.recv(), 10))
     assert reply == {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: 4, webxr.RIGHT: 1}}
-    assert socket_reply == {webxr.BUZZ_FIELD: [webxr.RIGHT]}
+    assert socket_reply == {webxr.BUZZ_FIELD: [webxr.LEFT]}
 
 
 @pytest.mark.asyncio
