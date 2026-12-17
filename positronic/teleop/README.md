@@ -399,7 +399,7 @@ USB serial of each D405 camera in `TROSSEN_TOP_D405_SERIAL`, `TROSSEN_BOTTOM_D40
 2. Start a run on the station, with the address of each arm controller:
 
    ```bash
-   uv run --locked --extra trossen positronic eval run \
+   uv run --locked --extra hardware --extra trossen positronic eval run \
      --eval=@positronic.cfg.eval.real.trossen.bimanual --eval.trial_count=10 \
      --eval.embodiment.left_ip=192.168.1.4 --eval.embodiment.right_ip=192.168.1.5 \
      --policy=@positronic.cfg.policy.teleop_trossen \
