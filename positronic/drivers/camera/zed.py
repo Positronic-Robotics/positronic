@@ -91,7 +91,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
                         None keeps the camera resolution.
             depth_every: The SDK computes depth on every Nth frame only, and the depth channels send those frames.
             depth_step_mm: The ``depth`` channel rounds each depth to a multiple of this step, so the error is at most
-                        half the step.
+                        half the step. A measured depth reads at least one step, so 0 means only no depth. At most
+                        max_depth in millimetres.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
@@ -105,6 +106,11 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             raise ValueError(f'depth_size is {depth_size}. Set a width and a height of at least 1 pixel.')
         if depth_every < 1 or depth_step_mm < 1:
             raise ValueError(f'depth_every is {depth_every}, depth_step_mm is {depth_step_mm}. Set each to 1 or more.')
+        if depth_step_mm > round(max_depth * 1000):
+            raise ValueError(
+                f'depth_step_mm is {depth_step_mm}, more than max_depth ({max_depth} m). '
+                f'Set it to at most {round(max_depth * 1000)}.'
+            )
         # IMPORTANT: This control system may be spawned under multiprocessing "spawn".
         # Keep only plain-Python config on self so the instance is picklable; construct
         # pyzed objects inside `run()`.
@@ -451,12 +457,14 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         """The SDK's depth in metres as uint16 millimetres, rounded to a multiple of ``step_mm`` and at most
         ``max_depth``.
 
-        NaN (no depth) and -inf (nearer than the range) read 0. +inf (past the range) and a depth past ``max_depth``
-        read ``max_depth``.
+        NaN (no depth) and -inf (nearer than the range) read 0. A measured depth reads at least ``step_mm``. +inf
+        (past the range) and a depth at or past ``max_depth`` read ``max_depth``.
         """
+        max_mm = round(max_depth * 1000)
         clipped = np.nan_to_num(depth, nan=0, posinf=max_depth, neginf=0).clip(0, max_depth)
         rounded = np.rint(clipped * (1000 / step_mm)) * step_mm
-        return np.minimum(rounded, round(max_depth * 1000)).astype(np.uint16)
+        measured = np.where(clipped > 0, np.clip(rounded, step_mm, max_mm), 0)
+        return np.where(clipped >= max_depth, max_mm, measured).astype(np.uint16)
 
     def _emit_depth(self, zed, capture_ns: int) -> None:
         depth = sl.Mat()

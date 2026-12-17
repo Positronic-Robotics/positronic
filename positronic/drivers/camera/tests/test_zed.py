@@ -1109,6 +1109,26 @@ def test_a_depth_step_that_does_not_divide_max_depth_sends_no_depth_past_max_dep
     np.testing.assert_array_equal(sent[-1], [[10000, 10000, 10000]])
 
 
+@pytest.mark.parametrize('depth_step_mm', [1, 300, 600])
+def test_a_depth_at_or_past_max_depth_reads_max_depth_with_any_step(zed_module: types.ModuleType, depth_step_mm: int):
+    depth = np.array([[10.0, 12.0, np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=depth_step_mm)
+
+    np.testing.assert_array_equal(sent[-1], [[10000, 10000, 10000]])
+
+
+def test_a_measured_depth_that_the_step_rounds_to_0_reads_one_step(zed_module: types.ModuleType):
+    depth = np.array([[0.001, 0.1, np.nan, -np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=300)
+
+    np.testing.assert_array_equal(sent[-1], [[300, 300, 0, 0]])
+
+
+def test_a_depth_step_past_max_depth_raises_when_the_camera_is_made(zed_module: types.ModuleType):
+    with pytest.raises(ValueError, match='depth_step_mm'):
+        zed_module.SLCamera(depth_mode='neural', max_depth=0.5, depth_step_mm=600)
+
+
 @pytest.mark.parametrize('setting', [{'depth_size': (0, 234)}, {'depth_every': 0}, {'depth_step_mm': 0}])
 def test_a_depth_size_rate_or_step_below_1_raises_when_the_camera_is_made(
     zed_module: types.ModuleType, setting: dict[str, typing.Any]
