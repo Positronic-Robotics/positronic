@@ -162,8 +162,8 @@ class FakeYam(yam._FakeYam):
     that the chain travels. ``stops`` places the lower stops of joints 2 and 3, and a joint closer than
     ``CONTACT_RAD`` to a stop rests on it. ``speed`` is the fraction of its usual step toward each command that
     the chain takes. ``motor_chain`` stands for the CAN motor chain of i2rt, whose control loop runs until
-    ``stop_loop``. Each reading gives the motor temperatures ``temp_mos`` and ``temp_rotor`` in C, as a hardware chain
-    does.
+    ``stop_loop``. Each reading gives the motor temperatures ``temp_mos`` and ``temp_rotor`` in C, and the torque
+    ``gripper_eff`` in Nm of the gripper motor, as a hardware chain does.
     """
 
     def __init__(self):
@@ -181,10 +181,11 @@ class FakeYam(yam._FakeYam):
         self.motor_chain = FakeControlLoop()
         self.temp_mos = np.full(7, 40.0)
         self.temp_rotor = np.full(7, 40.0)
+        self.gripper_eff = 0.0
 
     def get_observations(self):
         temperatures = {yam._TEMP_MOS: self.temp_mos.copy(), yam._TEMP_ROTOR: self.temp_rotor.copy()}
-        return {**super().get_observations(), **temperatures}
+        return {**super().get_observations(), **temperatures, yam._GRIPPER_EFF: np.array([self.gripper_eff])}
 
     def stop_loop(self, error: Exception | None = SILENT_MOTOR):
         """Stop the control loop as i2rt does when a cycle raises ``error``, or when a joint passes its limit for
@@ -4026,6 +4027,24 @@ def test_the_state_of_a_chain_that_reads_no_temperatures_gives_none():
 
     assert _last(rig.states).motor_temperatures is None
     assert keys.MOTOR_TEMP_MOS_SUFFIX not in Serializers.robot_state(_last(rig.states))
+    rig.loop.close()
+
+
+def test_the_state_gives_the_torque_of_the_gripper_motor_and_the_record_carries_it(rig: Rig):
+    rig.ready()
+    rig.vendor.gripper_eff = -0.86
+    rig.tick(0.05)
+
+    assert _last(rig.states).gripper_effort == pytest.approx(-0.86)
+    assert Serializers.robot_state(_last(rig.states))[keys.GRIPPER_EFFORT_SUFFIX] == pytest.approx(-0.86)
+
+
+def test_the_state_of_a_chain_that_reads_no_gripper_torque_gives_none():
+    rig = Rig(driver=yam.Robot(connect=lambda channel, sim, compensation: yam._FakeYam()))
+    rig.ready()
+
+    assert _last(rig.states).gripper_effort is None
+    assert keys.GRIPPER_EFFORT_SUFFIX not in Serializers.robot_state(_last(rig.states))
     rig.loop.close()
 
 
