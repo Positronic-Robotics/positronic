@@ -79,7 +79,7 @@ def _paint_arms(stage: Any, rgb: tuple[float, float, float]) -> None:
     stage.GetRootLayer().Save()
 
 
-def _collider_edges(prim: Any, cache: Any) -> tuple[float, float, float]:
+def _collider_edges(prim: Any, cache: Any) -> tuple[float, ...]:
     """The edge lengths of the box of a collider prim, with its own transform and without its parents'."""
     bound = cache.ComputeLocalBound(prim)
     size, matrix = bound.GetRange().GetSize(), bound.GetMatrix()

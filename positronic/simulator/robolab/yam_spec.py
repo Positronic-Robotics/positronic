@@ -127,7 +127,7 @@ def finger_label(side: str, finger: str) -> str:
 FINGER_BOX_TOLERANCE = 0.002
 
 
-def finger_box(edges: tuple[float, float, float]) -> str | None:
+def finger_box(edges: tuple[float, ...]) -> str | None:
     """The name of the ``FINGER_BOXES`` box whose edges, in any order, match ``edges`` within
     ``FINGER_BOX_TOLERANCE``; None when no box matches.
 

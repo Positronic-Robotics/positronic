@@ -452,6 +452,7 @@ def test_the_abc_fingers_take_the_finger_drive_and_pad_friction_of_abc():
     for side in spec.SIDES:
         for name in (spec.FINGER_JOINT, spec.FINGER_MIMIC_JOINT):
             limit = urdf.find(f"joint[@name='{side}_{name}']/limit")
+            assert limit is not None
             caps = (float(limit.attrib['effort']), float(limit.attrib['velocity']))
             assert caps == (fingers.effort, fingers.velocity)
     # The YAM rig keeps its assumed finger drive and the scene's default friction.
