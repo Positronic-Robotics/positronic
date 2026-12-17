@@ -1246,17 +1246,15 @@ class _Arm(DriverRun[command.CommandType]):
     # A pose target with a coordinate past this in the arm-base frame is refused: the kinematics cannot take it
     _MAX_TARGET_M = 10.0
 
-    def _check_target(self, target: geom.Transform3D) -> None:
-        """Raise ValueError where the arm-base ``target`` is not a finite 3D pose with each coordinate within
-        ``_MAX_TARGET_M`` of the arm."""
-        command.require_finite_pose(target)
+    def _check_reach(self, target: geom.Transform3D) -> None:
+        """Raise ValueError where a coordinate of the finite arm-base ``target`` is past ``_MAX_TARGET_M``."""
         if np.any(np.abs(target.translation) > self._MAX_TARGET_M):
             raise ValueError(f'pose target {target} is not a finite 3D pose within {self._MAX_TARGET_M} m of the arm')
 
     def _ik(self, target: geom.Transform3D, q: np.ndarray) -> np.ndarray:
         """IK for the arm-base ``target``; raise ValueError where each IK answer puts the arm in an obstacle, and with
         the miss of the nearest pose in the posture of ``q`` where the IK finds no answer."""
-        self._check_target(target)
+        self._check_reach(target)
         solution = self._kin.ik(target, q, *self._joint_range, accept=self._unblocked)
         if solution is not None:
             return solution
@@ -1300,16 +1298,11 @@ class _Arm(DriverRun[command.CommandType]):
         try:
             command.require_native_mode(cmd, 'YAM')
             cmd = command.in_base_frame(cmd, self._base_pose)
-            match cmd:
-                case command.CartesianPosition(pose):
-                    self._check_target(pose)
-                    return pose.copy()  # the driver keeps the pose it checked, whatever the sender does with its own
-                case command.CartesianDelta() as delta_cmd:
-                    pose = delta_cmd.apply(self._kin.fk(q))
-                    self._check_target(pose)
-                    return pose
-                case _:
-                    asked = np.clip(self.to_joints(cmd, q), *self._joint_range)
+            pose = command.pose_target(cmd, lambda: self._kin.fk(q))
+            if pose is not None:
+                self._check_reach(pose)
+                return pose.copy()  # the driver keeps the pose it checked, whatever the sender does with its own
+            asked = np.clip(self.to_joints(cmd, q), *self._joint_range)
         except Exception:
             self._ramping = True
             raise

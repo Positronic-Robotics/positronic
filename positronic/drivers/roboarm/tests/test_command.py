@@ -82,6 +82,16 @@ def test_an_arm_with_no_joint_start_refuses_a_joint_delta():
         command.joint_target(delta, 3, start_q=None, start_pose=lambda: AT, ik=_solve)
 
 
+def test_a_pose_target_composes_a_delta_on_the_start_and_names_no_pose_for_joints():
+    delta = command.CartesianDelta(geom.Transform3D(np.array([0.01, 0.0, 0.0])))
+
+    pose = command.pose_target(delta, lambda: AT)
+
+    assert pose is not None
+    _assert_same_pose(pose, delta.apply(AT))
+    assert command.pose_target(command.JointPosition(START_Q), lambda: AT) is None
+
+
 @pytest.mark.parametrize(
     'cmd',
     [

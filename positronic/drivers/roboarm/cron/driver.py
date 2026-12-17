@@ -313,17 +313,9 @@ class _Arm(DriverRun[command.CommandType]):
         in ``reading``."""
         # TODO: PositionControl and Impedance need a controller that takes them; the velocity loop runs its own law
         command.require_native_mode(cmd, 'CRON')
-        match cmd:
-            case command.CartesianPosition(pose):
-                pass
-            case command.CartesianDelta() as delta_cmd:
-                pose = delta_cmd.apply(reading.tcp_pose)
-            case command.JointPosition():
-                return None
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
-        command.require_finite_pose(pose)
-        return pose
+        if isinstance(cmd, command.JointDelta):
+            raise NotImplementedError(f'Unsupported command {cmd}')
+        return command.pose_target(cmd, lambda: reading.tcp_pose)
 
     def _to_joints(self, cmd: command.CommandType, reading: Reading) -> np.ndarray:
         """The joints that a move ``cmd`` goes to from ``reading``: a Cartesian target through the exact solution of

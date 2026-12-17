@@ -282,11 +282,22 @@ def require_native_mode(cmd: CommandType, embodiment: str) -> None:
         raise NotImplementedError(f'{embodiment} cannot execute control mode {cmd.mode}')
 
 
-def require_finite_pose(pose: geom.Transform3D) -> None:
-    """Raise ValueError where ``pose`` is not a finite 3D pose: IK and a followed pose cannot take one."""
+def pose_target(cmd: CommandType, start_pose: Callable[[], geom.Transform3D]) -> geom.Transform3D | None:
+    """The pose that a Cartesian ``cmd`` asks for, a delta composed on ``start_pose()``; None for a joint command.
+
+    A pose that is not a finite 3D pose raises ValueError: IK and a followed pose cannot take one.
+    """
+    match cmd:
+        case CartesianPosition(pose):
+            pass
+        case CartesianDelta() as delta_cmd:
+            pose = delta_cmd.apply(start_pose())
+        case _:
+            return None
     finite = np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))
     if np.shape(pose.translation) != (3,) or not finite:
         raise ValueError(f'pose target {pose} is not a finite 3D pose')
+    return pose
 
 
 def joint_target(
@@ -298,12 +309,15 @@ def joint_target(
 ) -> np.ndarray:
     """The joints that ``cmd`` asks an arm of ``joints`` joints for, not applied yet.
 
-    A joint delta adds to ``start_q()``, a pose delta composes on ``start_pose()``, and a pose solves through ``ik``.
+    A joint delta adds to ``start_q()``, and the ``pose_target`` of a Cartesian command solves through ``ik``.
     ``start_q`` None marks an arm that takes no joint delta. A delta that does not name every joint, a pose that is not
     finite, or a target that is not ``joints`` finite joints, raises ValueError, and another command
     NotImplementedError.
     """
+    pose = pose_target(cmd, start_pose)
     match cmd:
+        case CartesianPosition() | CartesianDelta() if pose is not None:
+            target = ik(pose)
         case JointPosition(positions):
             target = np.asarray(positions, dtype=np.float64)
         case JointDelta(velocities=delta) if start_q is not None:
@@ -311,10 +325,6 @@ def joint_target(
             if step.shape != (joints,):  # one number would broadcast across every joint
                 raise ValueError(f'{cmd} does not name every joint: it moves {step.size} joints, not {joints}')
             target = start_q() + step
-        case CartesianPosition() | CartesianDelta():
-            pose = cmd.pose if isinstance(cmd, CartesianPosition) else cmd.apply(start_pose())
-            require_finite_pose(pose)
-            target = ik(pose)
         case other:
             raise NotImplementedError(f'Unsupported command {other}')
     if np.shape(target) != (joints,) or not np.all(np.isfinite(target)):
