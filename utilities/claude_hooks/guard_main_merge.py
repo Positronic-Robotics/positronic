@@ -717,22 +717,6 @@ def _gh_flag(word: str) -> tuple[str, str]:
     return ('', '') if word.startswith('--') else _gh_shorthand(word)
 
 
-def _matched_head(words: list[str]) -> str:
-    """The commit a `gh pr merge` requires the head to match, or '' when it names none or asks for auto-merge."""
-    head, pending = '', ''
-    for w in words:
-        if pending:
-            head, pending = (w if pending == MATCH_HEAD_FLAG else head), ''
-        elif w == AUTO_MERGE_FLAG or w.startswith(AUTO_MERGE_FLAG + '='):
-            return ''
-        elif w.startswith('-'):
-            flag, value = _gh_flag(w)
-            pending = flag if flag and not value else ''
-            if value and flag == MATCH_HEAD_FLAG:
-                head = value
-    return head
-
-
 def _gh_pr_merge(words: list[str]) -> tuple[bool, int | None, str]:
     """Whether this is `gh pr merge`, the pull request it names, and the repository it targets.
 
@@ -915,6 +899,22 @@ def _push_dest_slug(inv_dir: Path | None, rest: list[str], git: GitInfo) -> str:
     if inv_dir is None:
         return ''
     return repo_slug(git.remote_url(inv_dir, remote))
+
+
+def _matched_head(words: list[str]) -> str:
+    """The commit a `gh pr merge` requires the head to match, or '' when it names none or asks for auto-merge."""
+    head, pending = '', ''
+    for w in words:
+        if pending:
+            head, pending = (w if pending == MATCH_HEAD_FLAG else head), ''
+        elif w == AUTO_MERGE_FLAG or w.startswith(AUTO_MERGE_FLAG + '='):
+            return ''
+        elif w.startswith('-'):
+            flag, value = _gh_flag(w)
+            pending = flag if flag and not value else ''
+            if value and flag == MATCH_HEAD_FLAG:
+                head = value
+    return head
 
 
 def analyze(  # noqa: C901
