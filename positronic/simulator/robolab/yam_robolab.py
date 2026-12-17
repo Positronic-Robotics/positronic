@@ -181,11 +181,6 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path, station: spec.Station) -> type:
     return YamCfg
 
 
-def _camera_names_cfg(station: spec.Station) -> type:
-    """Names the three robot cameras for ``generate_image_obs_from_cameras``. The robot cfg spawns them."""
-    return configclass(type('_YamCameraCfg', (), _cameras(station)))
-
-
 def _joint_ids(robot: Any, names: list[str]) -> list[int]:
     return [robot.data.joint_names.index(name) for name in names]
 
@@ -268,6 +263,11 @@ def _action_term(joints: tuple[str, ...]) -> Any:
 YamJointPositionActionCfg = configclass(
     type('YamJointPositionActionCfg', (), {name: _action_term(joints) for name, joints in spec.ACTION_TERMS})
 )
+
+
+def _camera_names_cfg(station: spec.Station) -> type:
+    """Names the three robot cameras for ``generate_image_obs_from_cameras``. The robot cfg spawns them."""
+    return configclass(type('_YamCameraCfg', (), _cameras(station)))
 
 
 def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: spec.Station) -> Any:
