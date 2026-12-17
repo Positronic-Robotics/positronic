@@ -59,12 +59,15 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
                 inner.close()
 
     def meta(self) -> dict[str, Any]:
-        """Combine metadata, allowing one frame conversion per pose signal; later components override other shared
+        """Require matching licenses and one frame conversion per pose. Later components override other
         keys. ``EE_FRAMES`` stays one entry keyed by pose signal, and ``NEEDS`` joins the needs of the components."""
         metas = [
             dict(component.meta() if isinstance(component, Processor) else component.meta)
             for component in self._components
         ]
+        licenses = [m[policy_keys.LICENSE] for m in metas if policy_keys.LICENSE in m]
+        if any(not isinstance(value, str) or value != licenses[0] for value in licenses):
+            raise ValueError('Sequence components must agree on one license string')
         needs = joined_needs_entry(*metas)
         meta: dict[str, Any] = {}
         frames: dict[str, Any] = {}
@@ -78,6 +81,10 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
         if frames:
             meta[roboarm_keys.EE_FRAMES] = frames
         return meta | needs
+
+    @property
+    def _encode_depends_on_previous(self) -> bool:
+        return any(isinstance(c, Codec) and c._encode_depends_on_previous for c in self._components)
 
     def to_spec(self) -> dict[str, Any]:
         return {SEQ: [component.to_spec() for component in self._components]}

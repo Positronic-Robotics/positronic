@@ -71,9 +71,9 @@ pins the YAM constant to poses of the earlier model.
    before anchoring on the pose the delta starts from: the measured pose, or the last commanded pose on an arm
    that stands off its command (`JointDelta` says why).
 
-An arm whose controller runs settings of its own emits the values that the controller reports. The embodiment names
-that emitter in `arm_meta_sources`, keyed by the arm's joint signal, and the harness records each key as
-`{key: {joint signal: value}}`.
+An arm whose controller runs settings of its own emits them: the values that the controller reports, else the values
+that the driver gives it. The embodiment names that emitter in `arm_meta_sources`, keyed by the arm's joint signal,
+and the harness records each key as `{key: {joint signal: value}}`.
 
 For a remote benchmark env that measures somewhere else, give `WireCommandAdapter` a control frame
 for each arm — the transform from `gripper` to what the env uses for that arm — and it converts both paths
