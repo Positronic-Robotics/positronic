@@ -7,6 +7,7 @@ Optimist's code does.
 
 import json
 import threading
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -66,6 +67,30 @@ def _unpack_array(obj: dict) -> Any:
     return obj
 
 
+def check_request(request: dict[str, Any], contract: dict[str, Any]) -> None:
+    """Raise for a request that Optimist's `yam_inputs.ValidateHistoryRequest` refuses under `contract`, which holds one
+    state history segment, or whose state is not 16 finite floats."""
+    version = request['observation/expert_history_contract_version']
+    if np.ndim(version) != 0 or not np.issubdtype(np.asarray(version).dtype, np.integer):
+        raise ValueError(f'The contract version must be an integer, got {version!r}')
+    if int(version) != contract['version']:
+        raise ValueError(f'The request was built for the contract version {version}, not {contract["version"]}')
+    if present := [key for key in request if key.startswith('observation/action_history/')]:
+        raise ValueError(f'The request carries {present}, but the served model reads no action history')
+    (segment,) = contract['segments']
+    expected = np.asarray(segment['row_seconds_before_now'], dtype=np.float64)
+    lags = np.asarray(request[segment['echo_key']], dtype=np.float64)
+    if lags.shape != expected.shape or not np.allclose(lags, expected, rtol=0, atol=1e-9):
+        raise ValueError(f'The state history lags are {lags.tolist()}, not {expected.tolist()}')
+    for key, shape in ((segment['rows'][0], (len(expected), 16)), ('observation/state', (16,))):
+        rows = np.asarray(request[key])
+        if rows.shape != shape or not np.issubdtype(rows.dtype, np.floating) or not np.isfinite(rows).all():
+            raise ValueError(f'{key!r} must be finite floats of shape {shape}, got {rows.dtype} {rows.shape}')
+    is_pad = np.asarray(request[segment['is_pad_key']])
+    if is_pad.shape != expected.shape or is_pad.dtype != np.bool_:
+        raise ValueError(f'The padding must be {len(expected)} booleans, got {is_pad.dtype} {is_pad.shape}')
+
+
 def chunk_of(state: np.ndarray) -> np.ndarray:
     """The chunk that the stand-in answers for a 16-D state: each row holds the state's poses, as 20-D actions, with
     the left grasp point 1 mm higher per row and each opening of the state."""
@@ -91,11 +116,12 @@ def chunk_of(state: np.ndarray) -> np.ndarray:
 class OptimistStandIn:
     """Optimist's policy server on a free port of loopback. It records each request, and answers `chunk_of` its state.
 
-    With `refusals`, the server answers that many requests with a text frame and closes the connection, as Optimist
-    does after a failed request. With `busy`, it answers that many requests with the text frame of a busy server, and
-    keeps the connection open. With `hang_ups`, it closes that many connections after an answer, and sets `hung_up`
-    when the client has closed its side. `metadata` replaces the metadata that the server sends; a text in its place
-    goes as a text frame, and the server closes the connection.
+    The server refuses a request that `check_request` refuses: it answers with a text frame and closes the connection,
+    as Optimist does after a failed request. With `refusals`, it refuses that many requests more. With `busy`, it
+    answers that many requests with the text frame of a busy server, and keeps the connection open. With `hang_ups`, it
+    closes that many connections after an answer, and sets `hung_up` when the client has closed its side. `metadata`
+    replaces the metadata that the server sends; a text in its place goes as a text frame, and the server closes the
+    connection.
     """
 
     refusals: int = 0
@@ -119,9 +145,13 @@ class OptimistStandIn:
                 self.busy -= 1
                 connection.send(f'{BUSY_PREFIX} another request is running on the devices.')
                 continue
-            if self.refusals:
-                self.refusals -= 1
-                connection.send('Traceback (most recent call last):\nValueError: refused')
+            try:
+                check_request(request, self.metadata['expert_history_contract'])
+                if self.refusals:
+                    self.refusals -= 1
+                    raise ValueError('refused')
+            except Exception:
+                connection.send(traceback.format_exc())
                 connection.close(1011, 'Internal server error. Traceback included in previous frame.')
                 return
             answer = {

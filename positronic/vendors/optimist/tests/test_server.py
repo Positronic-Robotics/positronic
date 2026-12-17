@@ -277,6 +277,27 @@ def _infer_once(stand_in: OptimistStandIn) -> np.ndarray:
             optimist.close()
 
 
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'observation/expert_history_contract_version': 2.0},
+        {'observation/state_history_lag_seconds': np.asarray(LAGS, dtype=np.float32)},
+        {'observation/state_history_is_pad': np.zeros(len(LAGS), dtype=np.int8)},
+        {'observation/state_history': np.zeros((len(LAGS), 16), dtype=np.int32)},
+        {'observation/state': np.full(16, np.nan, dtype=np.float32)},
+        {'observation/action_history/is_pad': np.zeros(4, dtype=bool)},
+    ],
+    ids=['version', 'lags', 'is_pad', 'rows', 'state', 'action_history'],
+)
+def test_the_stand_in_refuses_a_request_that_optimist_refuses(change):
+    stand_in = OptimistStandIn()
+    with stand_in.serve() as url:
+        policy_server = OptimistServer(url)
+        with pytest.raises(OptimistError, match='Traceback'):
+            policy_server.infer({**server.warm_request(policy_server.metadata), **change})
+        policy_server.close()
+
+
 def test_a_refused_request_fails_and_the_next_one_opens_a_new_connection():
     stand_in = OptimistStandIn()
     with stand_in.serve() as url:
