@@ -144,3 +144,5 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
 DEPTH_PREFIX = 'depth.'
+# The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
+ON_ASK_PREFIXES = (DEPTH_PREFIX,)

@@ -261,7 +261,7 @@ class RemotePolicy(Policy):
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
     the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. The
-    declared stack gets a depth image only where those needs name it. A
+    declared stack gets an observation of ``keys.ON_ASK_PREFIXES`` only where those needs name it. A
     server that states usage gives the totals of its latest answer as ``USAGE``. Each call records the series of
     ``policy_keys.CallLog`` with ``runtime.record``. ``wait_for_server`` waits for the server without a session.
     """
@@ -309,9 +309,9 @@ class RemotePolicy(Policy):
                 )
 
     @staticmethod
-    def _without_unasked_depth(obs: Obs, asked: Needs) -> Obs:
-        """``obs`` without each depth image that ``asked`` does not name."""
-        unasked = [name for name in obs if name.startswith(keys.DEPTH_PREFIX) and name not in asked.observations]
+    def _without_unasked(obs: Obs, asked: Needs) -> Obs:
+        """``obs`` without each observation of ``keys.ON_ASK_PREFIXES`` that ``asked`` does not name."""
+        unasked = [name for name in obs if name.startswith(keys.ON_ASK_PREFIXES) and name not in asked.observations]
         return OverlayMapping(obs, remove=unasked) if unasked else obs
 
     @staticmethod
@@ -378,7 +378,7 @@ class RemotePolicy(Policy):
             obs = yield
             while True:
                 try:
-                    step = run.send(self._without_unasked_depth(obs, asked))
+                    step = run.send(self._without_unasked(obs, asked))
                     if isinstance(step, Step):
                         self._require_robot_commands(step)
                 except StopIteration as end:
