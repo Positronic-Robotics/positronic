@@ -11,7 +11,6 @@ Usage
 """
 
 import logging
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,7 +23,7 @@ from websockets.exceptions import WebSocketException
 
 from pimm.logging import init_logging
 from positronic.offboard.server import serve
-from positronic.offboard.server_utils import run_with_progress
+from positronic.offboard.server_utils import run_with_progress, wait_for_subprocess_ready
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
@@ -54,15 +53,16 @@ from positronic.vendors.optimist.episode import (
 from positronic.vendors.optimist.task_graph import (
     CHECKER_MODEL,
     Checker,
+    CheckerError,
     GraphWalk,
-    TaskGraph,
+    TaskGraphs,
     load_task_graphs,
-    task_key,
 )
 from positronic.vendors.optimist.wire import (
     ACTION_SHAPE,
     COMPILE_TIMEOUT_S,
     FPS,
+    OptimistError,
     OptimistServer,
     ServerMetadata,
     server_metadata,
@@ -77,8 +77,6 @@ END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
 SAMPLE_FPS = 20.0
 # The largest frame (width, height) that the client sends. The codec resizes each frame to 640x360.
 UPLOAD_SIZE = (640, 480)
-# How often the load asks whether a server answers.
-READY_POLL_S = 2.0
 
 
 class _Episode:
@@ -116,34 +114,20 @@ class OptimistModel(Model):
     each call answers as the `on_done` of the session says.
     """
 
-    def __init__(
-        self,
-        server: OptimistServer,
-        executed_actions: int,
-        graphs: dict[str, TaskGraph],
-        checker: Checker | None,
-        max_chunks: int,
-        meta: dict[str, Any],
-    ):
+    def __init__(self, server: OptimistServer, executed_actions: int, task_graphs: TaskGraphs | None):
         if not 0 < executed_actions <= ACTION_SHAPE[0]:
             raise ValueError(f'executed_actions must be from 1 to {ACTION_SHAPE[0]}, got {executed_actions}')
         self._server = server
         self._executed = executed_actions
-        self._graphs = graphs
-        self._checker = checker
-        self._max_chunks = max_chunks
-        self._meta = meta
+        self._task_graphs = task_graphs
         self._episodes: dict[str, _Episode] = {}
 
     def _walk(self, mode: PromptMode, task: str) -> GraphWalk | None:
         if mode is PromptMode.INSTRUCTION:
             return None
-        if self._checker is None:
+        if self._task_graphs is None:
             raise ValueError('This server has no task graphs: start it with --model.graphs_dir')
-        graph = self._graphs.get(task_key(task))
-        if graph is None:
-            raise ValueError(f'No task graph for {task!r}; the graphs are for {sorted(self._graphs)}')
-        return GraphWalk(graph, self._checker, self._max_chunks)
+        return self._task_graphs.walk(task)
 
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]] | None:
         episode = self._episodes.get(session_id)
@@ -176,23 +160,34 @@ class OptimistModel(Model):
         self._episodes.pop(session_id, None)
 
     def meta(self) -> dict[str, Any]:
-        return self._meta
+        tasks = [] if self._task_graphs is None else self._task_graphs.tasks
+        return {policy_keys.TYPE: 'optimist', optimist.TASK_GRAPHS: tasks}
 
     def close(self) -> None:
         try:
             self._server.close()
         finally:
-            if self._checker is not None:
-                self._checker.close()
+            if self._task_graphs is not None:
+                self._task_graphs.close()
 
 
-def _wait_until(ready: Callable[[], bool], what: str) -> None:
-    """Wait until `ready`, for at most the warm-up deadline of a policy server."""
-    deadline = time.monotonic() + WARMUP_DEADLINE_S
-    while not ready():
-        if time.monotonic() > deadline:
-            raise TimeoutError(f'{what} is not ready after {WARMUP_DEADLINE_S:.0f} s')
-        time.sleep(READY_POLL_S)
+def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...], what: str) -> None:
+    """Wait until `probe` raises none of `not_ready`, for at most the warm-up deadline of a policy server. Each new
+    reason why `what` is not ready goes to the log."""
+    last_reason = None
+
+    def ready() -> bool:
+        nonlocal last_reason
+        try:
+            probe()
+        except not_ready as error:
+            if repr(error) != last_reason:
+                logger.info('%s is not ready: %r', what, error)
+                last_reason = repr(error)
+            return False
+        return True
+
+    wait_for_subprocess_ready(ready, lambda: (False, None), what, max_wait=WARMUP_DEADLINE_S)
 
 
 # The prompt of the warm-up request.
@@ -222,36 +217,29 @@ def optimist_model(
 
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir` and asks the
     checker model `checker_model` at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop.
-    The load waits for each server, then sends Optimist one request, which compiles its model.
+    The load reads the graphs, waits for each server, then sends Optimist one request, which compiles its model.
     """
-
-    def optimist_ready() -> bool:
-        try:
-            server_metadata(url, timeout_s=5.0)
-        except (OSError, TimeoutError, WebSocketException):
-            return False
-        return True
-
-    _wait_until(optimist_ready, f'The Optimist server at {url}')
+    graphs = None if graphs_dir is None else load_task_graphs(Path(graphs_dir))
+    optimist_down = (OSError, TimeoutError, WebSocketException, OptimistError)
+    _wait_for(lambda: server_metadata(url, timeout_s=5.0), optimist_down, f'The Optimist server at {url}')
     server = OptimistServer(url)
-    checker, graphs = None, {}
+    task_graphs = None
     try:
         periods = np.asarray(server.metadata.state_lags) * SAMPLE_FPS
         if not np.allclose(periods, np.round(periods), rtol=0, atol=1e-6):
             raise ValueError(f'The state lags {server.metadata.state_lags} are not whole periods at {SAMPLE_FPS} Hz')
-        if graphs_dir is not None:
-            graphs = load_task_graphs(Path(graphs_dir))
+        if graphs is not None:
             checker = Checker(checker_url, checker_model)
-            _wait_until(checker.ready, f'The checker at {checker_url}')
+            task_graphs = TaskGraphs(graphs, checker, max_chunks)
+            _wait_for(checker.probe, (CheckerError,), f'The checker at {checker_url}')
         warm = warm_request(server.metadata)
         run_with_progress(lambda: server.infer(warm, COMPILE_TIMEOUT_S), 'Warming up Optimist')
+        return OptimistModel(server, executed_actions, task_graphs)
     except BaseException:
         server.close()
-        if checker is not None:
-            checker.close()
+        if task_graphs is not None:
+            task_graphs.close()
         raise
-    meta = {policy_keys.TYPE: 'optimist', 'optimist.task_graphs': sorted(graphs)}
-    return OptimistModel(server, executed_actions, graphs, checker, max_chunks, meta)
 
 
 @cfn.config(rig=Rig.ABC_SIM.value, mode=PromptMode.INSTRUCTION.value)

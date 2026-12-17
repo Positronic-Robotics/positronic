@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,7 +17,7 @@ from pydantic import ValidationError
 from positronic import geom, keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.vendors.optimist import server, wire
+from positronic.vendors.optimist import TASK_GRAPHS, server, wire
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, frame_offsets_s
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, server_metadata
@@ -231,6 +232,7 @@ def test_the_load_compiles_optimist_with_one_request_of_the_full_history():
     assert warm['observation/history/composite_rgb'].shape == (16, 192, 768, 3)
     np.testing.assert_array_equal(warm['observation/state_history_lag_seconds'], LAGS)
     assert meta[policy_keys.TYPE] == 'optimist'
+    assert meta[TASK_GRAPHS] == []
 
 
 @pytest.mark.parametrize(
@@ -361,6 +363,41 @@ def graphs_dir(tmp_path) -> Path:
     return tmp_path
 
 
+@pytest.mark.parametrize(
+    'files, error',
+    [
+        (None, 'no task graph directory'),
+        ({'lessons.json': {'lessons': []}}, 'holds no task graph'),
+        ({'put_the_cup.json': {**GRAPH, 'start': 'fly'}}, 'put_the_cup.json is not a valid task graph'),
+    ],
+    ids=['missing', 'empty', 'invalid'],
+)
+def test_a_bad_graphs_dir_fails_the_load_before_it_waits_for_optimist(tmp_path, monkeypatch, files, error):
+    monkeypatch.setattr(server, 'WARMUP_DEADLINE_S', 0.1)
+    graphs = tmp_path / 'graphs'
+    if files is not None:
+        graphs.mkdir()
+        for name, content in files.items():
+            (graphs / name).write_text(json.dumps(content))
+
+    # Port 1 refuses the connection, so a load that waits for Optimist fails on its deadline.
+    with pytest.raises((FileNotFoundError, ValueError), match=error):
+        server.optimist_model(url='ws://127.0.0.1:1', graphs_dir=str(graphs))
+
+
+def test_a_checker_that_does_not_serve_the_model_fails_the_load_and_logs_why(graphs_dir, monkeypatch, caplog):
+    monkeypatch.setattr(server, 'WARMUP_DEADLINE_S', 0.1)
+    checker = CheckerStandIn([], model='another-model')
+    with checker.serve() as checker_url, pytest.raises(RuntimeError, match='did not become ready'):
+        with (
+            caplog.at_level(logging.INFO),
+            _model(OptimistStandIn(), graphs_dir=str(graphs_dir), checker_url=checker_url),
+        ):
+            pass
+
+    assert any("serves ['another-model']" in record.getMessage() for record in caplog.records)
+
+
 def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes(start_server, graphs_dir):
     stand_in = OptimistStandIn()
     checker = CheckerStandIn([NO, 'the cup is hidden', YES, YES])
@@ -405,6 +442,7 @@ def test_on_the_abc_sim_rig_after_the_graph_is_done_the_arms_hold_their_targets(
     stand_in = OptimistStandIn()
     checker = CheckerStandIn([YES, YES])
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        assert model.meta()[TASK_GRAPHS] == [TASK]
         with _session(start_server, model, 'mode=task_graph') as session:
             client = _Client(session)
             client.until_reply()

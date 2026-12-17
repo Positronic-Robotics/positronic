@@ -120,16 +120,24 @@ class TaskGraph(BaseModel):
 
 
 def load_task_graphs(directory: Path) -> dict[str, TaskGraph]:
-    """The task graphs of the JSON files in `directory`, by `task_key` of their task."""
+    """The task graphs of the JSON files in `directory`, by `task_key` of their task. A directory that is missing or
+    holds no graph, and a file that is not a valid graph, raise."""
+    if not directory.is_dir():
+        raise FileNotFoundError(f'There is no task graph directory {directory}')
     graphs = {}
     for path in sorted(directory.glob('*.json')):
         if path.name == LESSONS_FILE:
             continue
-        graph = TaskGraph.model_validate_json(path.read_text())
+        try:
+            graph = TaskGraph.model_validate_json(path.read_text())
+        except ValidationError as error:
+            raise ValueError(f'{path} is not a valid task graph: {error}') from error
         key = task_key(graph.task)
         if key in graphs:
             raise ValueError(f'Two files in {directory} hold a graph of {key!r}')
         graphs[key] = graph
+    if not graphs:
+        raise ValueError(f'{directory} holds no task graph')
     return graphs
 
 
@@ -173,13 +181,16 @@ class Checker:
         self._model = model
         self._client = httpx.Client(base_url=url, timeout=CHECKER_TIMEOUT_S)
 
-    def ready(self) -> bool:
-        """Whether the server answers and serves the model."""
+    def probe(self) -> None:
+        """Raise unless the server answers and serves the model."""
         try:
             response = self._client.get('/v1/models')
-        except httpx.TransportError:
-            return False
-        return response.is_success and any(entry.get('id') == self._model for entry in response.json()['data'])
+            response.raise_for_status()
+            served = [entry['id'] for entry in response.json()['data']]
+        except (httpx.HTTPError, ValueError, LookupError, TypeError) as error:
+            raise CheckerError(f'The checker gives no model list: {error!r}') from error
+        if self._model not in served:
+            raise CheckerError(f'The checker serves {served}, not {self._model!r}')
 
     def ask(self, question: str, view: View, frames: dict[Camera, np.ndarray]) -> Answer:
         """The answer to `question` about the frames of the cameras of `view`."""
@@ -291,3 +302,27 @@ class GraphWalk:
         assert self.step is not None, 'A done walk plays no chunk'
         logger.info('Task graph step %s runs again: the client cut its chunk short', self.step.id)
         self._go(self.step.id)
+
+
+class TaskGraphs:
+    """The task graphs of a server by `task_key` of their task, and the checker that their walks ask. A step that plays
+    `max_chunks` chunks with no yes ends its loop."""
+
+    def __init__(self, graphs: dict[str, TaskGraph], checker: Checker, max_chunks: int):
+        self._graphs = graphs
+        self._checker = checker
+        self._max_chunks = max_chunks
+
+    @property
+    def tasks(self) -> list[str]:
+        return sorted(self._graphs)
+
+    def walk(self, task: str) -> GraphWalk:
+        """A new walk through the graph of `task`."""
+        graph = self._graphs.get(task_key(task))
+        if graph is None:
+            raise ValueError(f'No task graph for {task!r}; the graphs are for {self.tasks}')
+        return GraphWalk(graph, self._checker, self._max_chunks)
+
+    def close(self) -> None:
+        self._checker.close()
