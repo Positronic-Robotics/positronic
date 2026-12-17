@@ -77,6 +77,11 @@ FRAME_ROBOT_META = 'robot_meta'
 FRAME_CONTROL_DT = 'control_dt'
 FRAME_DONE = 'done'
 FRAME_SUCCESS = 'success'
+# Optional native step signals from the underlying simulator, kept separate from ``FRAME_DONE`` and
+# ``FRAME_SUCCESS`` so training can distinguish a terminal state from a time-limit cutoff.
+FRAME_REWARD = 'reward'
+FRAME_TERMINATED = 'terminated'
+FRAME_TRUNCATED = 'truncated'
 # A simulator that supplies the instruction sets this on reset and on each subsequent change.
 FRAME_GOAL = 'goal'
 # Whether the environment reports an arm error in this observation.

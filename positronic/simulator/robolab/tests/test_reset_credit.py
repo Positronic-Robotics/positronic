@@ -227,3 +227,46 @@ def test_a_condition_that_answers_for_every_clone_counts_for_the_clone_asked():
     second = [gated(env=world, env_id=env_id) for env_id in (0, 1)]
 
     assert (first, second) == ([False, False], [False, True])
+
+
+def test_final_success_holding_at_first_step_is_withheld_until_it_fails_once():
+    credit = reset_credit.SuccessCredit(1)
+
+    seen = [bool(credit.apply(np.array([holds]))[0]) for holds in (True, True, False, True)]
+
+    assert seen == [False, False, False, True]
+
+
+def test_final_success_failing_at_first_step_counts_as_soon_as_it_holds():
+    credit = reset_credit.SuccessCredit(1)
+
+    seen = [bool(credit.apply(np.array([holds]))[0]) for holds in (False, True)]
+
+    assert seen == [False, True]
+
+
+def test_reset_in_place_clears_success_credit_without_consuming_the_first_surviving_step():
+    credit = reset_credit.SuccessCredit(2)
+
+    # Clone 0 fires inside the in-place reset window and resets in place; clone 1 does not.
+    first = credit.apply(np.array([True, False]), reset_in_place=np.array([True, False]))
+    # Clone 0's first surviving step still holds (blocked); clone 1 now genuinely succeeds.
+    second = credit.apply(np.array([True, True]), reset_in_place=np.array([False, False]))
+    # Clone 0 fails once, then genuinely succeeds.
+    third = credit.apply(np.array([False, False]), reset_in_place=np.array([False, False]))
+    fourth = credit.apply(np.array([True, False]), reset_in_place=np.array([False, False]))
+
+    assert first.tolist() == [False, False]
+    assert second.tolist() == [False, True]
+    assert third.tolist() == [False, False]
+    assert fourth.tolist() == [True, False]
+
+
+def test_resetting_one_slot_restarts_only_that_slots_success_credit():
+    credit = reset_credit.SuccessCredit(2)
+    credit.apply(np.array([False, False]))
+
+    credit.reset([1])
+    out = credit.apply(np.array([True, True]))
+
+    assert out.tolist() == [True, False]

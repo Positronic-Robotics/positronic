@@ -66,6 +66,9 @@ def episode_steps(timeout_sec: float) -> int:
 # end-effector pose in ABC world coordinates, as a wxyz quaternion.
 OBS_SIM_STATE = 'sim_state'  # MuJoCo mjSTATE_INTEGRATION vector.
 OBS_TASK_EVAL = 'task_eval'  # The task evaluator's numeric metrics, keyed by recording suffix.
+TASK_EVAL_REWARD = 'reward'
+TASK_EVAL_TERMINATED = 'terminated'
+TASK_EVAL_TRUNCATED = 'truncated'
 
 
 def task_names(selection: str | Sequence[str] | None) -> list[str] | None:
