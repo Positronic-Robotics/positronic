@@ -145,6 +145,7 @@ class OptimistModel(Model):
             return None
         if episode.walk is not None and episode.unchecked:
             episode.walk.after_chunk(obs[optimist.FRAMES])
+            episode.unchecked = False
             if episode.done:
                 return episode.after_done()
         prompt = episode.prompt(obs[optimist.TASK])

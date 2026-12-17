@@ -164,6 +164,10 @@ CHECKER_TIMEOUT_S = 60.0
 JPEG_QUALITY = 92
 
 
+class _Reply(BaseModel):
+    answer: str
+
+
 class Checker:
     """A checker model on an OpenAI-compatible server at `url`, which answers a yes/no question about pictures, as
     Optimist's `providers.yes_no` asks it."""
@@ -193,7 +197,7 @@ class Checker:
         where = f'The picture is {labels}.' if len(cameras) == 1 else f'The pictures are {labels}.'
         prompt = f'{VIEW_DESCRIPTIONS[view]} {where}\nQuestion: {question}\nAnswer yes or no.'
         pictures = [
-            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + _jpeg_base64(frames[camera])}}
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + self._jpeg_base64(frames[camera])}}
             for camera in cameras
         ]
         schema_text = 'Reply with only the JSON object, matching this JSON schema: ' + json.dumps(YES_NO_SCHEMA)
@@ -219,30 +223,26 @@ class Checker:
             text = response.json()['choices'][0]['message']['content']
         except (httpx.HTTPError, ValueError, LookupError, TypeError) as error:
             raise CheckerError(f'The checker failed on {question!r}: {error!r}') from error
-        return _answer(question, text)
+        return self._answer(question, text)
+
+    @staticmethod
+    def _answer(question: str, text: str | None) -> Answer:
+        """The answer in the text of the checker's reply, as Optimist's `providers.yes_no` reads it."""
+        try:
+            word = _Reply.model_validate_json(text or '').answer.strip().lower().rstrip('.!')
+        except ValidationError:
+            word = None
+        if word in (Answer.YES, Answer.NO):
+            return Answer(word)
+        logger.warning('The checker gave no yes or no to %r: %r', question, text)
+        return Answer.UNCERTAIN
+
+    @staticmethod
+    def _jpeg_base64(frame: np.ndarray) -> str:
+        return base64.b64encode(pillow_jpeg(np.ascontiguousarray(frame, dtype=np.uint8), JPEG_QUALITY)).decode()
 
     def close(self) -> None:
         self._client.close()
-
-
-class _Reply(BaseModel):
-    answer: str
-
-
-def _answer(question: str, text: str | None) -> Answer:
-    """The answer in the text of the checker's reply, as Optimist's `providers.yes_no` reads it."""
-    try:
-        word = _Reply.model_validate_json(text or '').answer.strip().lower().rstrip('.!')
-    except ValidationError:
-        word = None
-    if word in (Answer.YES, Answer.NO):
-        return Answer(word)
-    logger.warning('The checker gave no yes or no to %r: %r', question, text)
-    return Answer.UNCERTAIN
-
-
-def _jpeg_base64(frame: np.ndarray) -> str:
-    return base64.b64encode(pillow_jpeg(np.ascontiguousarray(frame, dtype=np.uint8), JPEG_QUALITY)).decode()
 
 
 class GraphWalk:

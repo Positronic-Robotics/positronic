@@ -525,3 +525,19 @@ def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_
     assert picture.shape == (round(height * 480 / 360), width, 3)
     # The red channel of the top view numbers the call, through JPEG.
     assert abs(int(picture[height // 2, width // 2, 0]) - checked) <= 3
+
+
+def test_on_the_abc_sim_rig_a_replan_after_the_graph_is_done_keeps_the_hold(start_server, graphs_dir):
+    stand_in = OptimistStandIn()
+    checker = CheckerStandIn([YES, YES])
+    with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        with _session(start_server, model, 'mode=task_graph') as session:
+            client = _Client(session)
+            client.until_reply()
+            client.until_reply()
+            held = [client.step() for _ in range(80)]
+            replanned = client.step(**{policy_keys.REPLAN_NOW: True})
+
+    assert held == [None] * 80
+    assert replanned is None
+    assert len(_session_requests(stand_in)) == 2
