@@ -232,7 +232,7 @@ def optimist_model(
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir` and asks the
     checker model `checker_model` at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop.
     `settle` says when the arms count as settled after a chunk. The load reads the graphs, waits for each server,
-    then sends Optimist one request, which compiles its model.
+    asks the checker one question, then sends Optimist one request, which compiles its model.
     """
     graphs = None if graphs_dir is None else load_task_graphs(Path(graphs_dir))
     optimist_down = (OSError, TimeoutError, WebSocketException, OptimistError)
@@ -247,6 +247,7 @@ def optimist_model(
             checker = Checker(checker_url, checker_model)
             task_graphs = TaskGraphs(graphs, checker, max_chunks)
             _wait_for(checker.probe, (CheckerError,), f'The checker at {checker_url}')
+            run_with_progress(checker.warm, 'Warming up the checker')
         warm = warm_request(server.metadata)
         run_with_progress(lambda: server.infer(warm, COMPILE_TIMEOUT_S), 'Warming up Optimist')
         return OptimistModel(server, executed_actions, task_graphs, settle)

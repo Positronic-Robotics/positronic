@@ -20,6 +20,7 @@ from positronic.policy import keys as policy_keys
 from positronic.vendors.optimist import TASK_GRAPHS, codecs, server, wire
 from positronic.vendors.optimist.codecs import Camera
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, Settle, frame_offsets_s
+from positronic.vendors.optimist.task_graph import CheckerError
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, server_metadata
 
@@ -407,6 +408,16 @@ GRAPH = {
 YES, NO = json.dumps({'answer': 'yes'}), json.dumps({'answer': 'no'})
 
 
+def _checker(*replies: str | None | int) -> CheckerStandIn:
+    """A checker stand-in that answers the question of the load, then each of `replies`."""
+    return CheckerStandIn([NO, *replies])
+
+
+def _session_questions(checker: CheckerStandIn) -> list[dict[str, Any]]:
+    """The questions of the sessions: the load asks the first one."""
+    return checker.requests[1:]
+
+
 @pytest.fixture
 def graphs_dir(tmp_path) -> Path:
     (tmp_path / 'put_the_cup_on_the_plate-0a1b2c3d.json').write_text(json.dumps(GRAPH))
@@ -449,9 +460,27 @@ def test_a_checker_that_does_not_serve_the_model_fails_the_load_and_logs_why(gra
     assert any("serves ['another-model']" in record.getMessage() for record in caplog.records)
 
 
+def test_the_load_warms_the_checker_with_one_question_about_a_top_picture(graphs_dir):
+    checker = CheckerStandIn([NO])
+    with checker.serve() as checker_url, _model(OptimistStandIn(), graphs_dir=str(graphs_dir), checker_url=checker_url):
+        pass
+
+    (question,) = checker.requests
+    text, picture, _ = question['messages'][0]['content']
+    assert '(top camera).\nQuestion: ' in text['text']
+    assert picture['image_url']['url'].startswith('data:image/jpeg;base64,')
+
+
+def test_a_checker_that_fails_its_first_question_fails_the_load(graphs_dir):
+    checker = CheckerStandIn([500])
+    with checker.serve() as checker_url, pytest.raises(CheckerError, match='500'):
+        with _model(OptimistStandIn(), graphs_dir=str(graphs_dir), checker_url=checker_url):
+            pass
+
+
 def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes(start_server, graphs_dir):
     stand_in = OptimistStandIn()
-    checker = CheckerStandIn([NO, 'the cup is hidden', YES, YES])
+    checker = _checker(NO, 'the cup is hidden', YES, YES)
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
         with _session(start_server, model, 'rig=yam&mode=task_graph') as session:
             client = _Client(session)
@@ -463,19 +492,19 @@ def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes
     assert prompts == [lift, lift, lift, place]
     assert [len(reply) for reply in replies[:4]] == [45] * 4
     assert replies[4] == [{policy_keys.END: 'complete'}]
-    questions = [body['messages'][0]['content'] for body in checker.requests]
+    questions = [body['messages'][0]['content'] for body in _session_questions(checker)]
     assert [len(content) for content in questions] == [3, 3, 3, 4]
     assert questions[0][0]['text'].endswith(
         'The picture is [attached frame 1] (top camera).\nQuestion: Is the cup in the air?\nAnswer yes or no.'
     )
     assert '(left wrist camera), [attached frame 2] (right wrist camera)' in questions[3][0]['text']
     assert questions[0][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
-    assert checker.requests[0]['response_format']['json_schema']['strict'] is True
+    assert _session_questions(checker)[0]['response_format']['json_schema']['strict'] is True
 
 
 def test_a_chunk_that_the_client_cuts_short_runs_its_step_again_with_no_question(start_server, graphs_dir):
     stand_in = OptimistStandIn()
-    checker = CheckerStandIn([])
+    checker = _checker()
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
         with _session(start_server, model, 'mode=task_graph') as session:
             client = _Client(session)
@@ -486,12 +515,12 @@ def test_a_chunk_that_the_client_cuts_short_runs_its_step_again_with_no_question
     # The step `lift` runs at most two loops, then goes to `place`.
     lift, place = 'Now: lift the cup. Next: place the cup.', 'Now: place the cup.'
     assert [sent['prompt'] for sent in _session_requests(stand_in)] == [lift, lift, place]
-    assert checker.requests == []
+    assert _session_questions(checker) == []
 
 
 def test_on_the_abc_sim_rig_after_the_graph_is_done_the_arms_hold_their_targets(start_server, graphs_dir):
     stand_in = OptimistStandIn()
-    checker = CheckerStandIn([YES, YES])
+    checker = _checker(YES, YES)
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
         assert model.meta()[TASK_GRAPHS] == [TASK]
         with _session(start_server, model, 'mode=task_graph') as session:
@@ -502,11 +531,11 @@ def test_on_the_abc_sim_rig_after_the_graph_is_done_the_arms_hold_their_targets(
 
     assert held == [None] * 80
     assert len(_session_requests(stand_in)) == 2
-    assert len(checker.requests) == 2
+    assert len(_session_questions(checker)) == 2
 
 
 def test_the_task_graph_mode_refuses_a_task_with_no_graph(start_server, graphs_dir):
-    checker = CheckerStandIn([])
+    checker = _checker()
     stand_in = OptimistStandIn()
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
         with _session(start_server, model, 'mode=task_graph') as session, pytest.raises(RuntimeError, match='graph'):
@@ -527,7 +556,7 @@ def test_a_session_query_with_an_unknown_mode_is_refused(start_server):
 
 def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_dir):
     stand_in = OptimistStandIn()
-    checker = CheckerStandIn([YES, YES])
+    checker = _checker(YES, YES)
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
         with _session(start_server, model, 'mode=task_graph') as session:
             client = _Client(session)
@@ -535,7 +564,7 @@ def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_
             client.until_reply()
             checked = client.call - 1
 
-    (question,) = checker.requests
+    (question,) = _session_questions(checker)
     data = question['messages'][0]['content'][1]['image_url']['url'].removeprefix('data:image/jpeg;base64,')
     picture = np.asarray(Image.open(io.BytesIO(base64.b64decode(data))))
     # The window of the top camera's tile, in a frame of 640x480.
@@ -547,7 +576,7 @@ def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_
 
 def test_on_the_abc_sim_rig_a_replan_after_the_graph_is_done_keeps_the_hold(start_server, graphs_dir):
     stand_in = OptimistStandIn()
-    checker = CheckerStandIn([YES, YES])
+    checker = _checker(YES, YES)
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
         with _session(start_server, model, 'mode=task_graph') as session:
             client = _Client(session)

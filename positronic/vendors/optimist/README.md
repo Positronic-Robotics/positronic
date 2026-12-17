@@ -99,7 +99,8 @@ uv run --locked python -m positronic.vendors.optimist.server abc_sim --model.url
 ```
 
 Optimist's policy server takes port 8000, so the adapter takes another port. `abc_sim` and `yam` set the default rig.
-The load waits for the policy server and the checker, then sends Optimist one request, which compiles its model.
+The load waits for the policy server and the checker. With `--model.graphs_dir`, it asks the checker one question, so
+the first question of an episode finds the checker warm. Then it sends Optimist one request, which compiles its model.
 
 One adapter serves one Optimist server, and one session at a time. The adapter runs one model call at a time for all
 of its sessions, and a chunk call holds the checker question and the Optimist request. So a second session waits
