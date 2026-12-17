@@ -215,6 +215,16 @@ yam_d405_top = d405_from_env.override(serial_env=YAM_TOP_D405_SERIAL_ENV)
 yam_d405_wrist_left = d405_from_env.override(serial_env=YAM_WRIST_LEFT_D405_SERIAL_ENV)
 yam_d405_wrist_right = d405_from_env.override(serial_env=YAM_WRIST_RIGHT_D405_SERIAL_ENV)
 
+# The four RealSense D405 cameras of the bimanual Trossen station: two over the table and one on each wrist.
+TROSSEN_TOP_D405_SERIAL_ENV = 'TROSSEN_TOP_D405_SERIAL'
+TROSSEN_BOTTOM_D405_SERIAL_ENV = 'TROSSEN_BOTTOM_D405_SERIAL'
+TROSSEN_WRIST_LEFT_D405_SERIAL_ENV = 'TROSSEN_WRIST_LEFT_D405_SERIAL'
+TROSSEN_WRIST_RIGHT_D405_SERIAL_ENV = 'TROSSEN_WRIST_RIGHT_D405_SERIAL'
+trossen_d405_top = d405_from_env.override(serial_env=TROSSEN_TOP_D405_SERIAL_ENV)
+trossen_d405_bottom = d405_from_env.override(serial_env=TROSSEN_BOTTOM_D405_SERIAL_ENV)
+trossen_d405_wrist_left = d405_from_env.override(serial_env=TROSSEN_WRIST_LEFT_D405_SERIAL_ENV)
+trossen_d405_wrist_right = d405_from_env.override(serial_env=TROSSEN_WRIST_RIGHT_D405_SERIAL_ENV)
+
 
 @cfn.config()
 def luxonis(**kwargs):
