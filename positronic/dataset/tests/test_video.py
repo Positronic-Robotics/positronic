@@ -378,6 +378,16 @@ class TestLibavEncoder:
         with pytest.raises(RuntimeError, match='cannot open an encoder session'):
             LibavEncoder(options=(('preset', 'no-such-preset'),)).ensure_available()
 
+    def test_nvenc_runs_at_the_point_that_matched_libx264_quality(self):
+        # cq 29.25 with no adaptive quantization met libx264's PSNR and SSIM on recorded camera streams at 1.08x size
+        options = dict(video_encoder.nvenc_h264.instantiate().options)
+        assert {name: options[name] for name in ('preset', 'cq', 'spatial_aq', 'temporal_aq')} == {
+            'preset': 'p4',
+            'cq': '29.25',
+            'spatial_aq': '0',
+            'temporal_aq': '0',
+        }
+
     @pytest.mark.skipif(not NVENC_OPENS, reason='needs a GPU and driver that open an NVENC session')
     def test_nvenc_writes_a_file_that_reads_back_at_every_index(self, video_paths):
         encoder = video_encoder.nvenc_h264.instantiate()
