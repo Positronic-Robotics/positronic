@@ -2452,6 +2452,37 @@ def test_a_remote_server_whose_needs_the_run_gives_gets_each_observation():
     assert keys.JOINTS in session.infer.call_args_list[0].args[0]
 
 
+DEPTH = f'{keys.DEPTH_PREFIX}exterior'
+
+
+def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: Executor) -> dict:
+    """The observation that the server gets for one call with a task and a depth image."""
+    session.infer.return_value = [{keys.TARGET_GRIP: 0.5}]
+    with closing(runtime.start(policy)) as run:
+        run.send({keys.TASK: 'stack the cups', DEPTH: np.zeros((2, 3), dtype=np.uint16)})
+        assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+    return session.infer.call_args_list[0].args[0]
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_a_server_whose_needs_name_no_depth_image_gets_none(runtime, version):
+    policy, session = _policy_stating_needs(WRIST_NEEDS, version=version)
+    sent = _first_observation_sent(policy, session, runtime)
+    assert keys.TASK in sent and DEPTH not in sent
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize(
+    'stack_needs, server_needs',
+    [(Needs(observations=(DEPTH,)), None), (None, Needs(observations=(DEPTH,)))],
+    ids=['stack', 'server'],
+)
+def test_a_server_whose_needs_name_a_depth_image_gets_it(runtime, version, stack_needs, server_needs):
+    policy, session = _policy_stating_needs(stack_needs, server_needs, version)
+    sent = _first_observation_sent(policy, session, runtime)
+    assert keys.TASK in sent and DEPTH in sent
+
+
 def test_policy_meta_holds_only_client_values_and_makes_no_call():
     policy = RemotePolicy('websocket', _address('localhost', 0))
     client = MagicMock()

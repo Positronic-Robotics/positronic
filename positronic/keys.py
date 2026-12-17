@@ -143,3 +143,5 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 # An upright view from the wrist, and a view from the right side of the hand.
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
+# The prefix of a depth image. A remote policy gets one only where its needs name it (``policy.needs.Needs``).
+DEPTH_PREFIX = 'depth.'

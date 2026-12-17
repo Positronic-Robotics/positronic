@@ -89,7 +89,8 @@ The run gives the helpers: none
 A policy that learns its needs only as it starts writes its `needs` entry with `runtime.set_metadata` once,
 before its first yield. Only one run on a runtime may write `needs`: a second write replaces the first.
 `RemotePolicy` writes the needs that its server and the declared client stack state, as one entry, when its session
-opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
+opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read. The declared stack, and
+so the server, gets a depth image (a key that starts with `keys.DEPTH_PREFIX`) only where those needs name it.
 Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
 
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
