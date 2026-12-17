@@ -6,7 +6,8 @@ import numpy as np
 from positronic.utils import package_assets_path
 
 from ..models import GRIPPER_SITE, YAM_MJCF_PATH
-from ..servo import Motion, Reach, ServoModel
+from ..motion import Motion
+from ..servo import Reach, ServoModel
 from .kinematics import FINGER_JOINT_NAMES
 
 # The axis of joint 2 at the height that joint 1 turns it about, in the arm-base frame. The origin of link 6, the wrist
