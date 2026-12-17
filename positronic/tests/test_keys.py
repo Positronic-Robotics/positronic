@@ -141,3 +141,10 @@ def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_or_a_camera():
     assert keys.is_observation(keys.EXTERIOR_IMAGE_2)
     assert not keys.is_observation(keys.TARGET_GRIP)
     assert not keys.is_observation(keys.TASK)
+
+
+def test_a_signal_of_a_named_arm_carries_the_arm_after_its_channel():
+    assert keys.arm_signal(keys.JOINTS, None) == keys.JOINTS
+    assert keys.arm_signal(keys.JOINTS, keys.LEFT_ARM) == 'robot_state.left.q'
+    assert keys.arm_signal(keys.TARGET_EE_POSE, keys.RIGHT_ARM) == 'robot_command.right.pose'
+    assert keys.arm_signal(keys.GRIP, keys.LEFT_ARM) == keys.arm_channel(keys.GRIP, keys.LEFT_ARM)

@@ -68,7 +68,7 @@ function showNotPaired(shown) {
   document.querySelector('header')?.appendChild(added);
 }
 
-// One controller in a message on `/ws`: its position, its wxyz orientation, the value of each button and the number
+// One controller in a controller message: its position, its wxyz orientation, the value of each button and the number
 // of presses of each button since the page loaded
 export function controllerSample(position, orientation, buttons, presses) {
   return { position, orientation, buttons, presses };
@@ -77,37 +77,79 @@ export function controllerSample(position, orientation, buttons, presses) {
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
 // (`positronic.drivers.webxr`)
 const SIGNAL = 'webrtc';
+// The type of the setup message that gives the ICE servers, which the service sends first on each socket
+const ICE_SERVERS = 'ice_servers';
 
-// The WebRTC setup messages on the controller socket. Another channel of setup messages gives the same surface:
-// `isOpen`, `send(message)`, and the handlers `onopen` and `onmessage`
+// The WebRTC setup messages on the controller socket. The channel is ready when the service gave the ICE servers of
+// the socket. Another channel of setup messages gives the same surface: `isReady`, `iceServers`, `send(message)`, and
+// the handlers `onready` and `onmessage`
 export class SocketSignaling {
   constructor() {
     this.socket = null;
-    this.onopen = null;
+    this.iceServers = null;
+    this.onready = null;
     this.onmessage = null;
   }
 
   // Carry the setup messages on `socket`, in place of the socket before it
   attach(socket) {
     this.socket = socket;
-    socket.onopen = () => this.onopen?.();
+    this.iceServers = null;
     socket.onmessage = (event) => {
       const data = JSON.parse(event.data);
-      if (SIGNAL in data) this.onmessage?.(data[SIGNAL]);
+      if (!(SIGNAL in data)) return;
+      const message = data[SIGNAL];
+      if (message.type !== ICE_SERVERS) {
+        this.onmessage?.(message);
+        return;
+      }
+      this.iceServers = message.iceServers;
+      this.onready?.();
     };
   }
 
-  get isOpen() {
-    return this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+  get isReady() {
+    return this.iceServers !== null && this.socket.readyState === WebSocket.OPEN;
   }
 
   send(message) {
-    if (this.isOpen) this.socket.send(JSON.stringify({ [SIGNAL]: message }));
+    if (this.isReady) this.socket.send(JSON.stringify({ [SIGNAL]: message }));
   }
 }
 
-export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// The label of the data channel of the controller messages (`CONTROLLER_CHANNEL` of `positronic/drivers/webxr.py`)
+const CONTROLLER_CHANNEL = 'controllers';
+
+// The controller messages on a data channel of the video connection. The channel is unordered and does not send a lost
+// message again: the next message replaces it. While the channel is not open, or holds a message that did not go out,
+// the page sends no message. `onmessage` gets each message of the service on the channel, and `onopen` runs for each new
+// channel
+export class ControllerChannel {
+  constructor() {
+    this.channel = null;
+    this.onmessage = null;
+    this.onopen = null;
+  }
+
+  // Send on a new channel of `connection`, in place of the channel before it
+  open(connection) {
+    const channel = connection.createDataChannel(CONTROLLER_CHANNEL, { ordered: false, maxRetransmits: 0 });
+    channel.onmessage = (event) => this.onmessage?.(JSON.parse(event.data));
+    this.channel = channel;
+    this.onopen?.();
+  }
+
+  send(message) {
+    if (this.channel?.readyState !== 'open' || this.channel.bufferedAmount > 0) return;
+    this.channel.send(JSON.stringify(message));
+  }
+}
+
+// `onMessage(session, message)` gets each message of the service while the immersive session runs. With a
+// `controllerChannel` (a `ControllerChannel`), the page sends its controller messages on it, else on `/ws`
+export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
+  let xrSession = null;
   const signaling = new SocketSignaling();
   let xrButton = null;
   let xrRefSpace = null;
@@ -145,6 +187,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
   }
 
   function onSessionStarted(session) {
+    xrSession = session;
     session.addEventListener('end', onSessionEnded);
     initGL();
     renderer.xr.setSession(session);
@@ -157,15 +200,24 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
 
   function onSessionEnded(event) {
     // Always reset button state on session end
+    xrSession = null;
     xrButton.setSession(null);
     try { document.body && document.body.classList.remove('xr-active'); } catch {}
   }
 
+  function takeMessage(message) {
+    if (xrSession && typeof onMessage === 'function') onMessage(xrSession, message);
+  }
+  if (controllerChannel !== null) controllerChannel.onmessage = takeMessage;
+
   function sendControllers(controllers) {
-    if (websocket.readyState !== WebSocket.OPEN) return;
     // The timestamp is on the monotonic clock of the page, so that the service can find a message that comes late
     const payload = { controllers, timestamp: performance.now() };
-    websocket.send(JSON.stringify(payload));
+    if (controllerChannel !== null) {
+      controllerChannel.send(payload);
+    } else if (websocket.readyState === WebSocket.OPEN) {
+      websocket.send(JSON.stringify(payload));
+    }
   }
 
   function onXRFrame(t, frame) {
@@ -207,6 +259,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     websocket = new WebSocket(`${protocol}//${window.location.host}${withPairingKey('/ws')}`);
     signaling.attach(websocket);
     websocket.addEventListener('open', () => showNotPaired(false));
+    websocket.addEventListener('message', (event) => takeMessage(JSON.parse(event.data)));
     websocket.onclose = (event) => {
       if (event.code !== NOT_PAIRED_CODE) {
         console.log('Controller WebSocket closed, attempting to reconnect...');

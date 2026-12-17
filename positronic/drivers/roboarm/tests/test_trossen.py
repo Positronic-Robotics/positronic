@@ -26,8 +26,6 @@ JOGGED = np.array([0.2, 0.4, 0.3, 0.0, 0.1, 0.0])
 # no solution in half the directions, so every Cartesian test starts from here instead.
 HOME = np.array([0.0, 1.571, 1.178, 0.0, 0.0, 0.0])
 ARM = trossen_driver._ARM_JOINTS
-# What the wxai_v0 controller reports as the following error it allows, and what caps a streamed solution
-TOLERANCE = np.array([0.2, 0.2, 0.2, 0.4, 0.4, 0.4])
 
 
 class FakeArm(trossen_driver._FakeTrossen):
@@ -83,9 +81,14 @@ class FakeArm(trossen_driver._FakeTrossen):
             super()._servo()
 
 
-def _driven(arm: FakeArm, clock: MockClock | None = None, stop: StopFlag | None = None):
+def _driven(
+    arm: FakeArm,
+    clock: MockClock | None = None,
+    stop: StopFlag | None = None,
+    base_pose: geom.Transform3D | None = None,
+):
     """A driver over ``arm`` with its state recorded, and its loop ready to pump."""
-    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), connect=lambda ip: arm)
+    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), base_pose=base_pose, connect=lambda ip: arm)
     states, clock = RecordingEmitter(), clock or MockClock()
     driver.state._bind(states, clock=clock)
     return driver, states, driver.run(stop or StopFlag(), clock)
@@ -100,23 +103,9 @@ def _settle(loop, ticks: int = 400) -> None:
         next(loop)
 
 
-def _held(arm: FakeArm) -> np.ndarray:
-    return np.asarray(arm.goals[-1][:ARM])
-
-
 def _homed(loop, ticks: int = 60) -> None:
     """Run the loop past the travel the driver makes to the pose a run opens at."""
     _settle(loop, ticks)
-
-
-def _drain(loop, ticks: int = 1200) -> None:
-    """Run the loop to its end. A run rests the arm before it gives the handle back."""
-    for _ in range(ticks):
-        try:
-            next(loop)
-        except StopIteration:
-            return
-    raise AssertionError('the run did not end')
 
 
 def test_the_link_is_written_only_once_something_has_asked_for_a_setpoint():
@@ -206,6 +195,10 @@ def test_a_joint_reading_just_outside_its_range_still_comes_back_a_grip():
     next(loop)  # the reading goes out before the arm is moved anywhere
 
     assert grips.emitted[-1][1] == pytest.approx(1.0)
+
+
+def _held(arm: FakeArm) -> np.ndarray:
+    return np.asarray(arm.goals[-1][:ARM])
 
 
 def test_a_run_opens_by_taking_the_arm_off_its_rest_pose():
@@ -408,6 +401,16 @@ def test_home_joints_that_are_not_six_finite_joints_are_refused(home_joints):
         trossen_driver.Robot('192.168.1.4', home_joints, connect=lambda ip: FakeArm())
 
 
+def _drain(loop, ticks: int = 1200) -> None:
+    """Run the loop to its end. A run rests the arm before it gives the handle back."""
+    for _ in range(ticks):
+        try:
+            next(loop)
+        except StopIteration:
+            return
+    raise AssertionError('the run did not end')
+
+
 def test_a_run_ends_by_putting_the_arm_back_on_it():
     """The controller holds the arm only at rest: `_opened` sets it idle, and idle anywhere else falls."""
     arm = FakeArm()
@@ -516,8 +519,7 @@ def test_a_grip_that_is_not_a_number_leaves_the_fingers_alone(caplog):
 def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is(monkeypatch):
     """A command stream cannot end the run: the next command supersedes one that could not be applied.
 
-    Every target is brought within a step of where the arm stands before it is solved, so one the solver
-    cannot reach is rare enough that the solver is what stands in for it here.
+    The follow gives every target an answer, so a follow that raises stands in for a command that fails.
     """
     arm = FakeArm()
     driver, _, loop = _driven(arm)
@@ -526,18 +528,14 @@ def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is(monke
     _homed(loop)
     where_it_is = _held(arm)
 
-    monkeypatch.setattr(TrossenKinematics, 'ik', lambda self, target, current_q: None)
+    def refused(*_args, **_kwargs) -> np.ndarray:
+        raise ValueError('out of reach')
+
+    monkeypatch.setattr(TrossenKinematics, 'follow', refused)
     commands.push(command.CartesianPosition(geom.Transform3D(np.array([3.0, 0.0, 0.2]))))
     next(loop)
 
     np.testing.assert_allclose(_held(arm), where_it_is, atol=1e-6)
-
-
-def _reject_writes(arm: FakeArm, commands: ManualCommandReceiver, loop) -> None:
-    """Break the command half of the link, and give the driver a setpoint that finds out."""
-    arm.write_raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
-    commands.push(command.JointPosition(JOGGED))
-    next(loop)
 
 
 def test_a_read_that_raises_reads_error_and_the_run_carries_on():
@@ -572,6 +570,13 @@ def test_an_arm_that_stops_streaming_reads_error_though_the_read_still_answers()
     arm.frozen = False
     next(loop)
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def _reject_writes(arm: FakeArm, commands: ManualCommandReceiver, loop) -> None:
+    """Break the command half of the link, and give the driver a setpoint that finds out."""
+    arm.write_raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
+    commands.push(command.JointPosition(JOGGED))
+    next(loop)
 
 
 def test_a_setpoint_the_link_refuses_reads_error_and_stops_the_writes():
@@ -714,6 +719,133 @@ def test_a_sync_move_answers_once_the_arm_reads_back_at_its_target(world):
     answer.result()
 
     np.testing.assert_allclose(states.emitted[-1][1].q, JOGGED, atol=0.1)
+
+
+def test_the_setpoint_that_goes_out_is_the_joints_and_the_grip_last_written_to_the_arm():
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    setpoints, commands, grip = RecordingEmitter(), ManualCommandReceiver(), ManualCommandReceiver()
+    driver.setpoint._bind(setpoints, clock=MockClock())
+    driver.commands._bind(commands)
+    driver.target_grip._bind(grip)
+    _homed(loop)
+
+    commands.push(command.JointPosition(JOGGED))
+    grip.push(1.0)
+    _settle(loop)
+
+    sent = setpoints.emitted[-1][1]
+    np.testing.assert_allclose(sent.q, _held(arm), atol=1e-9)
+    np.testing.assert_allclose(sent.q, JOGGED, atol=1e-6)
+    assert sent.grip == pytest.approx(1.0)
+    assert not sent.from_servo
+
+
+def _answered(loop, answer, ticks: int = 400) -> None:
+    for _ in range(ticks):
+        if answer.done():
+            return
+        next(loop)
+    raise AssertionError('the call got no answer')
+
+
+def test_a_ready_call_answers_once_the_arm_is_home_and_with_the_error_while_the_link_is_down(world):
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+
+    home = caller(None)
+    _answered(loop, home)
+    home.result()
+    np.testing.assert_allclose(arm.get_robot_output().joint.arm.positions, HOME, atol=0.1)
+
+    _reject_writes(arm, commands, loop)
+    down = caller(None)
+    _answered(loop, down)
+    with pytest.raises(ConnectionError):
+        down.result()
+
+
+def test_a_ready_call_after_a_travel_home_that_stopped_short_travels_home_again_and_fails_until_it_arrives(world):
+    arm = FakeArm()
+    clock = MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+    arm.blocked = True
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    next(loop)
+
+    short = caller(None)
+    for _ in range(5):  # the call sends the arm home again
+        next(loop)
+    assert not short.done()
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)  # and that travel times out too
+    _answered(loop, short)
+    with pytest.raises(RuntimeError, match='short of'):
+        short.result()
+
+    arm.blocked = False
+    home = caller(None)
+    _answered(loop, home)
+    home.result()
+    np.testing.assert_allclose(arm.get_robot_output().joint.arm.positions, HOME, atol=0.1)
+
+
+def test_a_ready_call_while_a_joint_runs_too_fast_on_the_way_home_answers_with_the_error(world):
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+    arm.velocities = np.full(ARM, 10.0)
+
+    fast = caller(None)
+    _answered(loop, fast, ticks=20)
+    with pytest.raises(RuntimeError, match='too fast'):
+        fast.result()
+
+
+def test_a_ready_call_whose_travel_home_a_joint_runs_too_fast_in_answers_with_the_error(world):
+    arm = FakeArm()
+    clock = MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+    arm.blocked = True
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    next(loop)
+    arm.blocked = False
+
+    fast = caller(None)
+    for _ in range(5):  # the call sends the arm home again
+        next(loop)
+    arm.velocities = np.full(ARM, 10.0)
+    _answered(loop, fast, ticks=20)
+    with pytest.raises(RuntimeError, match='too fast'):
+        fast.result()
+
+
+def test_a_ready_call_fails_while_the_joint_limits_hold_the_arm_short_of_home(world):
+    arm = FakeArm()
+    past_the_limit = [10.0, *HOME[1:]]
+    driver = trossen_driver.Robot('192.168.1.4', past_the_limit, connect=lambda ip: arm)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    loop = driver.run(StopFlag(), MockClock())
+
+    short = caller(None)
+    _answered(loop, short)
+    with pytest.raises(RuntimeError, match='short of'):
+        short.result()
 
 
 def test_a_sync_grip_answers_once_the_fingers_read_back_at_it(world):
@@ -938,6 +1070,49 @@ def test_a_cartesian_delta_composes_onto_the_pose_the_joints_put_the_arm_at():
     np.testing.assert_allclose(_ee(states).translation, started + np.array([0.0, 0.01, 0.0]), atol=2e-3)
 
 
+# An arm base in the world frame: off the origin, and a quarter turn about z
+MOUNT = geom.Transform3D(np.array([0.3, 0.305, 0.3]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.pi / 2])))
+
+
+def test_a_mounted_arm_states_its_pose_in_the_world_frame():
+    _, at_base, loop = _driven(FakeArm())
+    _, mounted, mounted_loop = _driven(FakeArm(), base_pose=MOUNT)
+
+    next(loop)
+    next(mounted_loop)
+
+    world = MOUNT * _ee(at_base)
+    np.testing.assert_allclose(_ee(mounted).translation, world.translation, atol=1e-6)
+    np.testing.assert_allclose(_ee(mounted).rotation.as_rotation_matrix, world.rotation.as_rotation_matrix, atol=1e-6)
+
+
+def test_a_mounted_arm_takes_a_streamed_pose_in_the_world_frame():
+    driver, states, loop = _driven(FakeArm(), base_pose=MOUNT)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    target = geom.Transform3D(_ee(states).translation + np.array([0.0, 0.04, -0.03]), _ee(states).rotation)
+
+    for _ in range(60):
+        commands.push(command.CartesianPosition(target))
+        _settle(loop, 10)
+
+    np.testing.assert_allclose(_ee(states).translation, target.translation, atol=2e-3)
+
+
+def test_a_mounted_arm_moves_a_delta_along_the_world_axes():
+    driver, states, loop = _driven(FakeArm(), base_pose=MOUNT)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    started = _ee(states).translation.copy()
+
+    commands.push(command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.01, 0.0]))))
+    _settle(loop)
+
+    np.testing.assert_allclose(_ee(states).translation, started + np.array([0.0, 0.01, 0.0]), atol=2e-3)
+
+
 def test_a_delta_longer_than_one_step_is_walked_the_whole_way():
     """A delta is consumed once, and it asks for a travel: paced to a step a tick, the rest of it would
     have nowhere to live and the arm would stop a step in."""
@@ -1125,24 +1300,6 @@ def test_a_sync_move_to_a_pose_is_answered_like_any_other(world):
     np.testing.assert_allclose(_ee(states).translation, target.translation, atol=6e-2)
 
 
-def test_a_pose_far_from_where_the_arm_stands_is_solved_only_when_it_may_change_shape():
-    """The same pose is reachable with the arm in more than one shape, and moving between them swings it."""
-    kin = TrossenKinematics()
-    here = kin.fk(HOME)
-    far = geom.Transform3D(here.translation + np.array([-0.15, 0.15, -0.1]), here.rotation)
-
-    assert kin.ik(far, HOME, max_jump=TOLERANCE) is None
-    assert kin.ik(far, HOME) is not None
-
-
-def test_a_target_the_arm_has_drooped_away_from_is_still_solved():
-    """A teleoperator's target starts at what the arm reads, which stands off from what it was asked for."""
-    kin = TrossenKinematics()
-    drooped = HOME + np.array([0.0, 0.08, -0.06, -0.05, 0.0, 0.0])  # the following error measured on the arm
-
-    assert kin.ik(kin.fk(drooped), HOME, max_jump=TOLERANCE) is not None
-
-
 def test_a_stream_of_poses_the_arm_cannot_follow_says_so_once(caplog, monkeypatch):
     """The pose differs every tick and the fault that refuses it does not, so one complaint stands for all."""
     arm = FakeArm()
@@ -1152,7 +1309,10 @@ def test_a_stream_of_poses_the_arm_cannot_follow_says_so_once(caplog, monkeypatc
     driver.commands._bind(commands)
     _homed(loop)
 
-    monkeypatch.setattr(TrossenKinematics, 'ik', lambda self, target, current_q, max_jump=None: None)
+    def refused(*_args, **_kwargs) -> np.ndarray:
+        raise ValueError('out of reach')
+
+    monkeypatch.setattr(TrossenKinematics, 'follow', refused)
     for tick in range(5):
         commands.push(command.CartesianPosition(geom.Transform3D(np.array([0.4, 0.001 * tick, 0.2]))))
         next(loop)
@@ -1224,8 +1384,8 @@ def _pose(turn_rad: float = 0.0, xyz: tuple[float, float, float] | None = None) 
 
 def _return_joints() -> tuple[np.ndarray, np.ndarray]:
     kin = TrossenKinematics()
-    held = kin.ik(_pose(HOLD_TURN_RAD), HOME)
-    back = None if held is None else kin.ik(_pose(RETURN_TURN_RAD), held)
+    held = kin.ik(_pose(HOLD_TURN_RAD), HOME, kin.lower, kin.upper)
+    back = None if held is None else kin.ik(_pose(RETURN_TURN_RAD), held, kin.lower, kin.upper)
     if held is None or back is None:
         raise ValueError('the arm reaches no joints at the held or the return pose')
     return held, back
@@ -1237,12 +1397,6 @@ def joint_return() -> reach_return.Ticks:
     far = held.copy()
     far[0] = trossen_driver._FakeTrossen._LIMITS[0].position_min - PAST_RANGE_RAD
     return _sent(*(command.JointPosition(q) for q in (held, far, back)))
-
-
-@pytest.fixture(scope='module')
-def pose_return() -> reach_return.Ticks:
-    poses = (_pose(HOLD_TURN_RAD), _pose(xyz=FAR_XYZ), _pose(RETURN_TURN_RAD))
-    return _sent(*(command.CartesianPosition(pose) for pose in poses))
 
 
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
@@ -1265,6 +1419,12 @@ def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
     accelerations = joint_return.accelerations()
     bound = _speed_cap_rad_s() / reach_return.RAMP_S
     assert np.all(np.abs(accelerations) <= bound * (1 + reach_return.CAP_ROUNDING))
+
+
+@pytest.fixture(scope='module')
+def pose_return() -> reach_return.Ticks:
+    poses = (_pose(HOLD_TURN_RAD), _pose(xyz=FAR_XYZ), _pose(RETURN_TURN_RAD))
+    return _sent(*(command.CartesianPosition(pose) for pose in poses))
 
 
 def test_the_return_into_reach_ends_at_the_pose_back_in_reach(pose_return):

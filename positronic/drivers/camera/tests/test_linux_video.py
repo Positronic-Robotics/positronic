@@ -5,6 +5,7 @@ import errno
 import inspect
 import types
 from fractions import Fraction
+from pathlib import Path
 
 import av
 import numpy as np
@@ -74,7 +75,7 @@ class FakeCamera:
     def is_away(self) -> bool:
         return self.lost_at <= self.clock.now() < self.back_at
 
-    def device(self, path: str) -> 'FakeDevice':
+    def device(self, path: Path) -> 'FakeDevice':
         stream = self.streams[len(self.devices)] if self.streams else None
         device = FakeDevice(self, path, stream)
         self.devices.append(device)
@@ -82,7 +83,7 @@ class FakeCamera:
 
 
 class FakeDevice:
-    def __init__(self, camera: FakeCamera, path: str, stream: list[bytes] | None):
+    def __init__(self, camera: FakeCamera, path: Path, stream: list[bytes] | None):
         self.camera, self.path = camera, path
         self.packets = None if stream is None else iter(stream)
         self.info = types.SimpleNamespace(buffers=['capture'])
@@ -127,7 +128,7 @@ class FakeDevice:
 
 
 class FakeCapture:
-    def __init__(self, device: FakeDevice):
+    def __init__(self, device: FakeDevice, size: int = 2):
         self.device = device
         self.buffer = types.SimpleNamespace(frame_reader=types.SimpleNamespace(read=device.read))
 
@@ -422,3 +423,16 @@ def test_the_device_closes_when_the_world_stops(monkeypatch):
     assert inspect.getgeneratorstate(loop) == inspect.GEN_CLOSED
     (device,) = fake.devices
     assert device.closed_at is not None
+
+
+def test_the_meta_of_a_camera_holds_its_device_its_stream_and_the_controls_that_each_open_sets():
+    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG')
+
+    assert camera.meta == {
+        'device': PATH,
+        'width': WIDTH,
+        'height': HEIGHT,
+        'fps': FPS,
+        'pixel_format': 'MJPG',
+        'controls': [],
+    }

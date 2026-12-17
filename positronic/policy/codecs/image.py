@@ -1,17 +1,15 @@
 import os
+import threading
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
 from functools import partial
-from typing import Any, Self
+from typing import Any, Self, TypeVar
 
+import cv2
 import numpy as np
-from positronic_model_server.serialization import (
-    DEFAULT_JPEG_QUALITY,
-    JpegEncoding,
-    check_int_range,
-    encode_images,
-    encode_jpeg,
-)
+from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range, encode_jpeg
 from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic_model_server.tree import map_leaves, update_at
 
@@ -23,43 +21,145 @@ from positronic.utils import check_positive_int
 from .base import Codec
 from .observation import SelectObservationFields
 
+# One pool for all image codecs: a new pool for each call costs about 2 ms of thread starts on a loaded Jetson.
+_pool: ThreadPoolExecutor | None = None
+_pool_lock = threading.Lock()
+
+
+def _forget_pool() -> None:
+    global _pool, _pool_lock
+    _pool, _pool_lock = None, threading.Lock()
+
+
+# A forked child has no threads of the pool, and a lock that another thread held at the fork stays held.
+os.register_at_fork(after_in_child=_forget_pool)
+
+
+_MIN_PARALLEL_PIXELS = 256 * 256
+_MAX_WORKERS = 8
+
+T = TypeVar('T')
+R = TypeVar('R')
+
+
+def _available_cpus() -> int:
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+
+
+def _map_on_threads(fn: Callable[[T], R], items: Sequence[T], pixels: int) -> list[R]:
+    """``fn`` of each item, in order: on parallel threads when the items hold ``_MIN_PARALLEL_PIXELS`` or more."""
+    global _pool
+    workers = min(_MAX_WORKERS, _available_cpus())
+    if min(len(items), workers) <= 1 or pixels < _MIN_PARALLEL_PIXELS:
+        return [fn(item) for item in items]
+    with _pool_lock:  # One check and one assignment; the executor starts its threads in `map`, not here.
+        if _pool is None:
+            _pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='image-codec')
+        pool = _pool
+    return list(pool.map(fn, items))
+
+
+def opencv_jpeg(frame: np.ndarray, quality: int) -> bytes:
+    """One contiguous uint8 RGB frame shaped ``(H, W, 3)`` as JPEG bytes, written by OpenCV."""
+    ok, buffer = cv2.imencode('.jpg', cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise ValueError(f'OpenCV cannot write a JPEG of a frame of shape {frame.shape}')
+    return buffer.tobytes()
+
+
+class JpegEncoder(Enum):
+    """The library that writes the JPEG bytes."""
+
+    PILLOW = 'pillow'
+    OPENCV = 'opencv'
+
+
+def _image_paths(paths: list[list[str | int]]) -> tuple[tuple[str | int, ...], ...]:
+    if any(type(part) not in (str, int) for path in paths for part in path):
+        raise ValueError('Image paths contain only mapping keys and list indices')
+    return tuple(tuple(path) for path in paths)
+
 
 class EncodeImages(Codec):
     """JPEG-encode uint8 RGB observations recursively, or restrict encoding to explicit paths.
 
     Automatic selection matches ``(..., H, W, 3)`` arrays with positive height and width. ``paths=[]``
-    selects nothing. Decoded native results pass through unchanged.
+    selects nothing. Decoded native results pass through unchanged. ``JpegEncoder.OPENCV`` encodes the
+    images on parallel threads and publishes version 2.
     """
 
     WIRE_NAME = 'encode_images'
+    WIRE_VERSION = 2
+    PILLOW_VERSION = 1
 
-    def __init__(self, paths: list[list[str | int]] | None = None, quality: int = DEFAULT_JPEG_QUALITY):
+    def __init__(
+        self,
+        paths: list[list[str | int]] | None = None,
+        quality: int = DEFAULT_JPEG_QUALITY,
+        encoder: JpegEncoder = JpegEncoder.PILLOW,
+    ):
         check_int_range(quality, 0, 100, 'JPEG quality')
-        self._images = None if paths is None else tuple(JpegEncoding(tuple(path), quality) for path in paths)
+        self._paths = None if paths is None else _image_paths(paths)
         self._quality = quality
+        self._encoder = encoder
 
-    def _encode_value(self, value: Any) -> Any:
-        if (
+    @classmethod
+    def from_spec_args(cls, **args: Any) -> Self:
+        if 'encoder' in args:
+            args['encoder'] = JpegEncoder(args['encoder'])
+        return cls(**args)
+
+    @staticmethod
+    def _is_image(value: Any) -> bool:
+        return (
             isinstance(value, np.ndarray)
             and value.dtype == np.uint8
             and value.ndim >= 3
             and value.shape[-1] == 3
             and min(value.shape[-3:-1]) > 0
-        ):
-            return encode_jpeg(value, self._quality)
-        return value
+        )
+
+    def _map_images(self, data: Any, transform: Callable[[np.ndarray], Any]) -> Any:
+        if self._paths is None:
+            return map_leaves(data, lambda value: transform(value) if self._is_image(value) else value)
+
+        def transform_array(path: tuple[str | int, ...], value: Any) -> Any:
+            if not isinstance(value, np.ndarray):
+                raise ValueError(f'JPEG path {path!r} does not select an array')
+            return transform(value)
+
+        for path in self._paths:
+            data = update_at(data, path, partial(transform_array, path))
+        return data
+
+    def _encode_image(self, image: np.ndarray) -> dict[bytes, Any]:
+        if self._encoder is JpegEncoder.PILLOW:
+            return encode_jpeg(image, self._quality)
+        return encode_jpeg(image, self._quality, opencv_jpeg)
 
     def encode(self, data: dict) -> dict:
-        return map_leaves(data, self._encode_value) if self._images is None else encode_images(data, self._images)
+        images: list[np.ndarray] = []
+
+        def collect(value: np.ndarray) -> np.ndarray:
+            images.append(value)
+            return value
+
+        self._map_images(data, collect)
+        # Pillow keeps the GIL for part of each encode, so its encodes on threads take longer than in turn.
+        pixels = 0 if self._encoder is JpegEncoder.PILLOW else sum(image.size // 3 for image in images)
+        encoded = iter(_map_on_threads(self._encode_image, images, pixels))
+        return self._map_images(data, lambda _: next(encoded))
 
     def decode(self, data: Any) -> Any:
         return data
 
     def to_spec(self) -> dict[str, Any]:
         args: dict[str, Any] = {'quality': self._quality}
-        if self._images is not None:
-            args['paths'] = [list(image.path) for image in self._images]
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
+        if self._paths is not None:
+            args['paths'] = [list(path) for path in self._paths]
+        if self._encoder is JpegEncoder.PILLOW:
+            return {NAME: self.WIRE_NAME, VERSION: self.PILLOW_VERSION, ARGS: args}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | {'encoder': self._encoder.value}}
 
 
 class EncodeVideo(Codec):
@@ -74,11 +174,9 @@ class EncodeVideo(Codec):
     def __init__(self, paths: list[list[str | int]], bitrate: int, fps: int):
         check_positive_int(bitrate, 'bitrate')
         check_positive_int(fps, 'fps')
-        if any(type(part) not in (str, int) for path in paths for part in path):
-            raise ValueError('Image paths contain only mapping keys and list indices')
         self._bitrate = bitrate
         self._fps = fps
-        self._encoders = {tuple(path): AnnexBEncoder(fps, fps, bitrate) for path in paths}
+        self._encoders = {path: AnnexBEncoder(fps, fps, bitrate) for path in _image_paths(paths)}
 
     def _encode_image(self, path: tuple[str | int, ...], value: Any) -> bytes:
         if not isinstance(value, np.ndarray) or value.dtype != np.uint8 or value.ndim != 3 or value.shape[-1] != 3:
@@ -93,6 +191,10 @@ class EncodeVideo(Codec):
     def decode(self, data: Any) -> Any:
         return data
 
+    @property
+    def _encode_depends_on_previous(self) -> bool:
+        return True
+
     def to_spec(self) -> dict[str, Any]:
         args = {'paths': [list(path) for path in self._encoders], 'bitrate': self._bitrate, 'fps': self._fps}
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
@@ -106,13 +208,13 @@ class TransformImages(Codec):
     ``paths=None`` finds arrays automatically. Each explicit path must select an RGB image or a stack
     of equally sized frames in the input. All selections must be valid before resizing; use separate
     codecs when one transformation depends on another.
-    Other values, field names and decoded results pass through unchanged.
+    Other values, field names and decoded results pass through unchanged. ``Resample.LINEAR`` publishes
+    version 2.
     """
 
     WIRE_NAME = 'transform_images'
-
-    _MIN_PARALLEL_PIXELS = 256 * 256
-    _MAX_WORKERS = 8
+    WIRE_VERSION = 2
+    BILINEAR_OR_AREA_VERSION = 1
 
     def __init__(
         self,
@@ -125,13 +227,11 @@ class TransformImages(Codec):
     ):
         check_positive_int(width, 'width')
         check_positive_int(height, 'height')
-        if paths is not None and any(type(part) not in (str, int) for path in paths for part in path):
-            raise ValueError('Image paths contain only mapping keys and list indices')
         self._width = width
         self._height = height
         self._mode = mode
         self._resample = resample
-        self._paths = None if paths is None else tuple(tuple(path) for path in paths)
+        self._paths = None if paths is None else _image_paths(paths)
 
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
@@ -149,12 +249,7 @@ class TransformImages(Codec):
     def transform_frames(self, frames: Sequence[np.ndarray]) -> list[np.ndarray]:
         """Each frame as ``encode`` transforms it, in order. Large frames are transformed on parallel threads."""
         pixels = sum(frame.shape[0] * frame.shape[1] for frame in frames if self._needs_resize(frame))
-        cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
-        workers = min(len(frames), self._MAX_WORKERS, cpus)
-        if workers <= 1 or pixels < self._MIN_PARALLEL_PIXELS:
-            return [self.transform_frame(frame) for frame in frames]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(self.transform_frame, frames))
+        return _map_on_threads(self.transform_frame, frames, pixels)
 
     def _needs_resize(self, frame: np.ndarray) -> bool:
         height, width = frame.shape[:2]
@@ -205,7 +300,7 @@ class TransformImages(Codec):
     def to_spec(self):
         return {
             NAME: self.WIRE_NAME,
-            VERSION: self.WIRE_VERSION,
+            VERSION: self.WIRE_VERSION if self._resample is Resample.LINEAR else self.BILINEAR_OR_AREA_VERSION,
             ARGS: {
                 'width': self._width,
                 'height': self._height,
@@ -217,8 +312,11 @@ class TransformImages(Codec):
 
 
 def image_observation(images: dict[str, tuple[str, tuple[int, int]]], resample: Resample = Resample.BILINEAR) -> Codec:
-    """Select camera fields and resize each image with padding."""
+    """Select camera fields and resize each image with padding. One transform resizes the cameras of one size."""
     result = SelectObservationFields({name: source for name, (source, _) in images.items()})
+    paths_by_size: dict[tuple[int, int], list[list[str | int]]] = defaultdict(list)
     for name, (_, (width, height)) in images.items():
-        result = result | TransformImages(width, height, mode=ResizeMode.PAD, resample=resample, paths=[[name]])
+        paths_by_size[width, height].append([name])
+    for (width, height), paths in paths_by_size.items():
+        result = result | TransformImages(width, height, mode=ResizeMode.PAD, resample=resample, paths=paths)
     return result

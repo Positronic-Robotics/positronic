@@ -53,8 +53,8 @@ FINGER_OPEN = 0.0475
 MOUNT_Y = 0.305
 PLATE_THICKNESS = 0.003
 BASE_UNDER_PLATE_TOP = 0.0095
-# The plate is a box under both bases, 270 mm deep and 760 mm wide, from x -0.23 to 0.04, as measured on the rig on
-# 2026-12-03. A base footprint is x +-0.035, y +-0.1 about its mount.
+# The plate is a box under both bases, from x -0.23 to 0.04, as `yambox_plate` of `positronic.cfg.hardware.roboarm`
+# gives it. A base footprint is x +-0.035, y +-0.1 about its mount.
 PLATE_SIZE = (0.27, 0.76)
 PLATE_CENTER_X = -0.095
 # The robot root in the world frame of the rig recordings: the bottom of the plate, on the table top.
@@ -67,12 +67,9 @@ ARM_DAMPING = (5.0, 5.0, 5.0, 1.5, 1.5, 1.5)
 ARM_EFFORT = (28.0, 28.0, 28.0, 10.0, 10.0, 10.0)
 ARM_VELOCITY = (5.0, 5.0, 5.0, 20.0, 20.0, 20.0)
 ARM_ARMATURE = (0.032, 0.032, 0.032, 0.0018, 0.0018, 0.0018)
-# Finger drive per finger, in N/m, N s/m, N and m/s. The effort limit caps the grasp force of each finger. These values
-# are assumed: no measured grasp force of the linear_4310 gripper is available.
-FINGER_STIFFNESS = 10000.0
-FINGER_DAMPING = 50.0
-FINGER_EFFORT = 40.0
-FINGER_VELOCITY = 0.2
+# A finger collider material combines its friction with the other part by 'max', as MuJoCo does at equal priority. A
+# pad friction above the part's friction is then the contact friction, as ABC's priority 2 pads make it.
+FINGER_FRICTION_COMBINE = 'max'
 # The i2rt joint limits.
 ARM_LIMITS = (
     (-2.61799, 3.14159),
@@ -91,12 +88,13 @@ GRIPPER_SITE_RPY = (3.1415926536, 0.0, -1.5707963268)
 
 # Finger collision boxes in the wrist link with the fingers closed, for tip_left. tip_right is the mirror in y.
 # The pad face is the plane y = 0 between z -0.146 and -0.078. The carriage is the part below the gripper housing.
+PAD_BOX, CARRIAGE_BOX = 'pad', 'carriage'
 FINGER_BOXES = {
-    'pad': {'center': (0.0, -0.004, -0.112), 'size': (0.018, 0.008, 0.068)},
-    'carriage': {'center': (0.0, -0.0125, -0.078), 'size': (0.068, 0.021, 0.024)},
+    PAD_BOX: {'center': (0.0, -0.004, -0.112), 'size': (0.018, 0.008, 0.068)},
+    CARRIAGE_BOX: {'center': (0.0, -0.0125, -0.078), 'size': (0.068, 0.021, 0.024)},
 }
 # The point midway between the pads of one hand, in the wrist link.
-PAD_MIDDLE_IN_WRIST = (FINGER_BOXES['pad']['center'][0], 0.0, FINGER_BOXES['pad']['center'][2])
+PAD_MIDDLE_IN_WRIST = (FINGER_BOXES[PAD_BOX]['center'][0], 0.0, FINGER_BOXES[PAD_BOX]['center'][2])
 
 # The 14 action values: per arm the six joint targets in rad, then the grip (0 open, 1 closed, linear between).
 ACTION_TERMS = tuple(
@@ -123,6 +121,23 @@ def proprio_term(side: str, term: str) -> str:
 
 def finger_label(side: str, finger: str) -> str:
     return f'{side}_{finger}'
+
+
+# How far a collider's edge may lie from the edge of its ``FINGER_BOXES`` box, in m.
+FINGER_BOX_TOLERANCE = 0.002
+
+
+def finger_box(edges: tuple[float, ...]) -> str | None:
+    """The name of the ``FINGER_BOXES`` box whose edges, in any order, match ``edges`` within
+    ``FINGER_BOX_TOLERANCE``; None when no box matches.
+
+    The URDF importer does not keep the names of the collisions, so the size tells the pad from the carriage.
+    """
+    found = sorted(edges)
+    for name, box in FINGER_BOXES.items():
+        if all(abs(a - b) <= FINGER_BOX_TOLERANCE for a, b in zip(found, sorted(box['size']), strict=True)):
+            return name
+    return None
 
 
 # The RoboLab labels. A contact sensor label must match one prim per env, so each finger has a label of its own. The
@@ -220,17 +235,48 @@ AMBIENT_COLOR_SETTING = '/rtx/sceneDb/ambientLightColor'
 AMBIENT_COLOR = (0.1, 0.1, 0.1)  # RTX's default, kept so that ``ambient`` keeps its calibration
 
 
+@dataclass(frozen=True)
+class Fingers:
+    """The drive of each finger joint and the friction of the finger colliders.
+
+    ``effort`` caps the grasp force of each finger. ``armature`` None keeps the value of the URDF import. A friction of
+    None leaves those colliders on the scene's default material.
+    """
+
+    stiffness: float  # N/m
+    damping: float  # N s/m
+    effort: float  # N
+    velocity: float  # m/s
+    armature: float | None  # kg
+    pad_friction: float | None
+    carriage_friction: float | None
+
+
+# Assumed values: no measured grasp force of the linear_4310 gripper is available.
+YAMBOX_FINGERS = Fingers(
+    stiffness=10000.0, damping=50.0, effort=40.0, velocity=0.2, armature=None, pad_friction=None, carriage_friction=None
+)
+# The ``finger`` class of ABC's YAM model: a position actuator of kp 400 and kv 14 with no force range, armature 0.1.
+# ABC caps neither the force nor the speed; kp 400 over the 0.0475 m travel gives at most 19 N, so these caps never
+# bind. The pads are ABC's pad boxes, friction 4.0 at priority 2; the carriage is ABC's finger capsules, friction 2.0.
+# The joint frictionloss of 0.1 N stays out: PhysX's joint friction is a coefficient, not a force.
+ABC_FINGERS = Fingers(
+    stiffness=400.0, damping=14.0, effort=100.0, velocity=10.0, armature=0.1, pad_friction=4.0, carriage_friction=2.0
+)
+
+
 @dataclass(frozen=True, eq=False)
 class Station:
     """Where the two arms stand and how the env sees and steps them: one station of the robot.
 
-    ``YAMBOX`` is the YAM rig, ``ABC`` the station of Amazon ABC's sim scenes. The plate footprint and the arms are the
-    same at each; the mounts, the plate thickness, the stand, the start pose, the cameras and the control period differ.
+    ``YAMBOX`` is the YAM rig, ``ABC`` the station of the Amazon ABC sim scenes with their arm bases at z 0.76. The arms
+    are the same at each; the mounts, the plate, the stand, the start pose, the cameras, the control period and the
+    finger drive and friction differ.
     """
 
-    name: str
     mount_y: float  # each arm base at y +-mount_y
-    plate_thickness: float  # the plate top is this far above the table plane
+    mount_z: float  # the top of what the arm bases stand on (the rig's plate) is this far above the table plane
+    plate: bool  # a plate box of ``PLATE_SIZE``, ``mount_z`` thick, under the bases: the rig has one, ABC none
     root_in_world: tuple[float, float, float]  # the robot root in the world frame that poses go in and out in
     stand: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]  # x, y, z ranges, robot frame
     stand_visible: bool
@@ -240,12 +286,13 @@ class Station:
     physics_dt: float  # s
     decimation: int  # physics steps per action
     look: Look | None  # None keeps RoboLab's sphere light, home office background and the URDF import's colours
+    fingers: Fingers
 
 
 YAMBOX = Station(
-    name='yambox',
     mount_y=MOUNT_Y,
-    plate_thickness=PLATE_THICKNESS,
+    mount_z=PLATE_THICKNESS,
+    plate=True,
     root_in_world=ROOT_IN_RIG_WORLD,
     stand=(STAND_X, STAND_Y, STAND_Z),
     stand_visible=True,
@@ -255,6 +302,7 @@ YAMBOX = Station(
     physics_dt=1 / 120,
     decimation=8,
     look=None,
+    fingers=YAMBOX_FINGERS,
 )
 
 # positronic's ABC eval renders ABC's cameras at 416 x 260, with square pixels.
@@ -282,18 +330,21 @@ ABC_LOOK = Look(
     render_settings={'/rtx/post/tonemap/op': 0, '/rtx/indirectDiffuse/enabled': False},
 )
 
-# The station of ABC's scenes (ABC 6c467ce, as positronic's ABC launcher pins it). The robot root is the midpoint of
-# ABC's two arm base bodies, on ABC's table plane: (0.2525, 0, 0.75) in ABC's world, and the frames do not turn. ABC's
-# arm base bodies stand on a 0.01 m plate, and the i2rt base frame is 9.5 mm below an ABC arm base body
-# (``amazon_abc.mapping.BUNDLED_YAM_BASE``), as ``BASE_UNDER_PLATE_TOP`` puts it. The stand is ABC's box under the arms,
-# invisible as in ABC, which draws its gate there. The start pose is ABC's ``init_q``, the same for every seed. The
+# The station of the ABC scenes whose arm base bodies stand at z 0.76 (ABC 6c467ce, as positronic's ABC launcher pins
+# it): 16 of ABC's 22 YAM scenes, put_plastic_bottles_in_bin among them. Six put the bases at z 0.75 and do not fit it:
+# ball_tray_balancing, count_into_opaque_box, grab_clutter, lego_blocks_sorting, nuts_bolts_sorting and put_relative.
+# The robot root is the midpoint of ABC's two arm base bodies, on ABC's table plane: (0.2525, 0, 0.75) in ABC's world,
+# and the frames do not turn. ABC has no plate: the base bodies stand 0.01 m above the table plane, on ABC's gate, and
+# the i2rt base frame is 9.5 mm below an ABC arm base body (``amazon_abc.mapping.BUNDLED_YAM_BASE``), as
+# ``BASE_UNDER_PLATE_TOP`` puts it. The stand is ABC's box under the arms, invisible as in ABC, which draws its gate
+# there. The start pose is ABC's ``init_q``, the same for every seed. The
 # cameras are positronic's ZED-X fit of ABC's scene (``amazon_abc.camera_fit.ZED_X_FIT``): the top camera in the root
 # frame, each wrist camera in its link6, which is ABC's ``link_6`` turned and moved 0.3 mm (the same to 1.5e-5 m at
 # random joints). ABC steps its control every 0.034 s.
 ABC = Station(
-    name='abc',
     mount_y=0.31,
-    plate_thickness=0.01,
+    mount_z=0.01,
+    plate=False,
     root_in_world=(0.2525, 0.0, 0.75),
     stand=((-0.55, 0.045), (-0.65, 0.65), (-0.75, 0.0)),
     stand_visible=False,
@@ -325,13 +376,13 @@ ABC = Station(
     physics_dt=0.0085,
     decimation=4,
     look=ABC_LOOK,
+    fingers=ABC_FINGERS,
 )
-STATIONS = {station.name: station for station in (YAMBOX, ABC)}
 
 
-def mount_xyz(side: str, station: Station = YAMBOX) -> tuple[float, float, float]:
+def mount_xyz(side: str, station: Station) -> tuple[float, float, float]:
     """The arm base frame of ``side`` in the robot root frame of ``station``."""
-    return (0.0, station.mount_y if side == LEFT else -station.mount_y, station.plate_thickness - BASE_UNDER_PLATE_TOP)
+    return (0.0, station.mount_y if side == LEFT else -station.mount_y, station.mount_z - BASE_UNDER_PLATE_TOP)
 
 
 # ---- the URDF and the stand ----
@@ -417,7 +468,7 @@ def _joint_frame(joint: ET.Element) -> np.ndarray:
     return frame
 
 
-def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str) -> list[ET.Element]:
+def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str, fingers: Fingers) -> list[ET.Element]:
     """The links and joints of one arm, renamed with ``<side>_``, with collisions, limits and the finger mimic."""
     joints = {j.attrib['name']: j for j in source.findall('joint')}
     out = []
@@ -450,7 +501,7 @@ def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str) -> list[ET.Elem
             lower, upper = ARM_LIMITS[i]
             effort, velocity = ARM_EFFORT[i], ARM_VELOCITY[i]
         else:
-            lower, upper, effort, velocity = FINGER_CLOSED, FINGER_OPEN, FINGER_EFFORT, FINGER_VELOCITY
+            lower, upper, effort, velocity = FINGER_CLOSED, FINGER_OPEN, fingers.effort, fingers.velocity
             if name == FINGER_MIMIC_JOINT:
                 ET.SubElement(new, 'mimic', joint=f'{side}_{FINGER_JOINT}', multiplier='1', offset='0')
         limit.attrib.update(lower=_fmt([lower]), upper=_fmt([upper]), effort=_fmt([effort]), velocity=_fmt([velocity]))
@@ -464,29 +515,31 @@ def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str) -> list[ET.Elem
     return [*out, site, site_joint]
 
 
-def bimanual_urdf(source: Path = I2RT_URDF, station: Station = YAMBOX) -> str:
+def bimanual_urdf(station: Station, source: Path = I2RT_URDF) -> str:
     """The URDF of the robot at ``station``: one articulation, whose root link ``base_plate`` carries two copies of the
-    single-arm URDF ``source`` on fixed joints at ``mount_xyz``. The meshes stay where ``source`` names them."""
+    single-arm URDF ``source`` on fixed joints at ``mount_xyz``, and the plate box when ``station.plate``. The meshes
+    stay where ``source`` names them."""
     arm = ET.parse(source).getroot()
     robot = ET.Element('robot', name='yam_bimanual')
     plate = ET.SubElement(robot, 'link', name='base_plate')
-    center = (PLATE_CENTER_X, 0.0, station.plate_thickness / 2)
-    size = (*PLATE_SIZE, station.plate_thickness)
+    center = (PLATE_CENTER_X, 0.0, station.mount_z / 2)
     _inertial(plate, 2.0, 0.05, xyz=center)
-    visual = _box(plate, 'visual', center, (0.0, 0.0, 0.0), size)
-    ET.SubElement(ET.SubElement(visual, 'material', name='plate_grey'), 'color', rgba='0.3 0.3 0.32 1')
-    _box(plate, 'collision', center, (0.0, 0.0, 0.0), size, name='plate')
+    if station.plate:
+        size = (*PLATE_SIZE, station.mount_z)
+        visual = _box(plate, 'visual', center, (0.0, 0.0, 0.0), size)
+        ET.SubElement(ET.SubElement(visual, 'material', name='plate_grey'), 'color', rgba='0.3 0.3 0.32 1')
+        _box(plate, 'collision', center, (0.0, 0.0, 0.0), size, name='plate')
     for side in SIDES:
         mount = ET.SubElement(robot, 'joint', name=f'{side}_mount', type='fixed')
         _origin(mount, mount_xyz(side, station), (0.0, 0.0, 0.0))
         ET.SubElement(mount, 'parent', link='base_plate')
         ET.SubElement(mount, 'child', link=f'{side}_base')
-        robot.extend(_prefixed_arm(arm, source.parent, side))
+        robot.extend(_prefixed_arm(arm, source.parent, side, station.fingers))
     ET.indent(robot, space='  ')
     return '<?xml version="1.0"?>\n' + ET.tostring(robot, encoding='unicode') + '\n'
 
 
-def stand_usda(station: Station = YAMBOX) -> str:
+def stand_usda(station: Station) -> str:
     """The robot stand of ``station`` as a USD layer: a static box with a collider, in the robot frame."""
     (x0, x1), (y0, y1), (z0, z1) = station.stand
     visibility = '' if station.stand_visible else '\n        token visibility = "invisible"'
@@ -624,10 +677,10 @@ class UrdfChain:
 
 
 @functools.cache
-def arm_chains(station: Station = YAMBOX) -> dict[str, UrdfChain]:
+def arm_chains(station: Station) -> dict[str, UrdfChain]:
     """The chain of each arm of ``bimanual_urdf`` at ``station``, from the root link ``base_plate`` to
     ``<side>_gripper``."""
-    urdf = ET.fromstring(bimanual_urdf(station=station))
+    urdf = ET.fromstring(bimanual_urdf(station))
     return {side: UrdfChain(urdf, f'{side}_{GRIPPER_SITE}') for side in SIDES}
 
 
@@ -667,7 +720,7 @@ class Action(NamedTuple):
     grips: np.ndarray
 
 
-def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray, station: Station = YAMBOX) -> Action:
+def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray, station: Station) -> Action:
     """One clone's action, from the clone's wire action.
 
     ``measured`` holds the measured joints of each arm in ``SIDES`` order, ``(2, 6)``. ``grips`` holds the last grip
