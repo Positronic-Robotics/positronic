@@ -3503,10 +3503,6 @@ def test_the_headset_page_makes_its_video_connection_only_with_the_ice_servers_t
     assert _ice_servers_of_each_video_connection(video_first) == ['before the servers', servers]
 
 
-# The mark of a controller message that the headset page sent on ``/ws``
-SOCKET = 'socket'
-
-
 class _ChannelStep(StrEnum):
     """A step of the controller channel of the newest video connection of the headset page"""
 
@@ -3577,6 +3573,10 @@ def _controller_channels(steps: list[_ChannelStep]) -> dict:
     """
     )
     return _run_page_module('core.js', script, steps)
+
+
+# The mark of a controller message that the headset page sent on ``/ws``
+SOCKET = 'socket'
 
 
 @needs_node
