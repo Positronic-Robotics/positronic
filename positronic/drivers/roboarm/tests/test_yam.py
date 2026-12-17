@@ -15,7 +15,7 @@ import types
 from collections.abc import Callable, Generator, Iterator
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mujoco as mj
 import numpy as np
@@ -71,6 +71,9 @@ from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 from positronic.utils import package_assets_path
+
+if TYPE_CHECKING:
+    from shared_kinematics import ObstacleCheck  # pyright: ignore[reportMissingImports]
 
 PARK = np.zeros(6)
 RAISED = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
@@ -2148,22 +2151,88 @@ SAME_STEP_RAD = 1e-9
 
 
 def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_numpy_reference(monkeypatch):
-    compiled, gaps, cut = yam._Arm._kept_clear, [], []
-
-    def both(arm, sent, step, cap=None):
-        out = compiled(arm, sent, step, cap)
-        gaps.append(float(np.max(np.abs(out - ref.kept_clear(arm, sent, step, cap)))))
-        cut.append(bool(np.any(out != step)))
-        return out
-
-    monkeypatch.setattr(yam._Arm, '_kept_clear', both)
+    sk = pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
     _, asked = _fast_moves_near_the_yambox_table()
+    compiled, gaps, cut = YamKinematics.obstacle_check, [], []
+
+    def reference_check(kinematics: YamKinematics, obstacles: Obstacles, base: geom.Transform3D):
+        scene = ref.Scene(kinematics, obstacles, base)
+        return ref.ReferenceCheck(compiled(kinematics, obstacles, base), scene, gaps, cut)
+
+    def reference_stream(arm: yam._Arm):
+        check = arm._obstacle_check
+        assert check is not None
+        stream = sk.JointStream(arm._straight_limits(), rest_after=arm._MAX_CATCH_UP_S)
+        return ref.ReferenceStream(stream, check, arm._obstacles.approach_rate_per_s)
+
+    stream = functools.cached_property(reference_stream)
+    stream.__set_name__(yam._Arm, '_guarded_stream')
+    monkeypatch.setattr(YamKinematics, 'obstacle_check', reference_check)
+    monkeypatch.setattr(yam._Arm, '_guarded_stream', stream)
+    _, by_reference = _fast_moves_near_the_yambox_table()
     assert max(gaps) <= SAME_STEP_RAD
     assert sum(cut) >= 20 and len(cut) - sum(cut) >= 20  # the check cuts some steps and keeps others
-    monkeypatch.setattr(yam._Arm, '_kept_clear', ref.kept_clear)
-    _, by_reference = _fast_moves_near_the_yambox_table()
     assert by_reference.shape == asked.shape
     assert np.max(np.abs(by_reference - asked)) <= SAME_STEP_RAD
+
+
+class _HoldingCheck:
+    """An obstacle check that holds each step at the joints sent while ``holding``, and keeps each step otherwise."""
+
+    def __init__(self, compiled: 'ObstacleCheck'):
+        self._compiled, self.holding = compiled, False
+
+    def least_gap(self, q: np.ndarray) -> float:
+        return self._compiled.least_gap(q)
+
+    def clear_step(
+        self,
+        sent: np.ndarray,
+        measured: np.ndarray,
+        step: np.ndarray,
+        rate: float,
+        low: np.ndarray,
+        high: np.ndarray,
+        within_farthest: bool,
+    ) -> np.ndarray:
+        return np.zeros_like(step) if self.holding else step
+
+
+def test_a_joint_stream_that_an_obstacle_held_speeds_up_again_within_the_acceleration_cap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    sk = pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
+    compiled, checks = YamKinematics.obstacle_check, []
+
+    def holding_check(kinematics: YamKinematics, obstacles: Obstacles, base: geom.Transform3D):
+        checks.append(_HoldingCheck(compiled(kinematics, obstacles, base)))
+        return checks[-1]
+
+    def reference_stream(arm: yam._Arm):
+        check = arm._obstacle_check
+        assert check is not None
+        stream = sk.JointStream(arm._straight_limits(), rest_after=arm._MAX_CATCH_UP_S)
+        return ref.ReferenceStream(stream, check, arm._obstacles.approach_rate_per_s)
+
+    stream = functools.cached_property(reference_stream)
+    stream.__set_name__(yam._Arm, '_guarded_stream')
+    monkeypatch.setattr(YamKinematics, 'obstacle_check', holding_check)
+    monkeypatch.setattr(yam._Arm, '_guarded_stream', stream)
+    rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
+    try:
+        rig.ready()
+        far = _asked(rig)[-1] + np.array([0.6, 0.0, 0.0, 0.0, 0.0, 0.0])
+        checks[-1].holding = True
+        held = _stream_joints(rig, [far] * 5)
+        checks[-1].holding = False
+        away = _stream_joints(rig, [far] * 100)
+    finally:
+        rig.loop.close()
+    assert np.ptp(held, axis=0).max() == 0.0, 'the obstacle did not hold the stream'
+    speeds = np.diff(np.vstack([held[-1:], away]), axis=0) * yam._CONTROL_HZ
+    assert np.max(np.abs(speeds)) > 1.0, 'the stream did not speed up'
+    changes = np.abs(np.diff(np.vstack([np.zeros(6), speeds]), axis=0))
+    assert np.all(changes <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
 
 
 def test_the_least_gap_of_the_compiled_obstacle_check_is_the_least_gap_of_each_point():

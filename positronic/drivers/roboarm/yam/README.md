@@ -56,6 +56,12 @@ takes only a target clear of the obstacles: a joint target in an obstacle, or a 
 is in an obstacle, is refused at once with a `ValueError`. Under the acceleration cap, the step that an obstacle holds
 back keeps the cap, unless only a sharper stop keeps the arm clear.
 
+A streamed step keeps clear with the `GuardedStream` of `shared-kinematics`, and the servo with the same rule: a step
+that an obstacle cuts slides along the obstacle, with each joint within its own speed cap and the acceleration cap over
+the time that the step counts: one control tick at most for a joint target, 40 ms at most under the acceleration cap.
+The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
+of their step.
+
 ## Add or change a wall
 
 An obstacle is a `box` config: its lower and its upper corner in meters, in the world frame of the embodiment. The
