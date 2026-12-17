@@ -322,12 +322,7 @@ class _Arm(DriverRun[command.CommandType]):
                 return None
             case other:
                 raise NotImplementedError(f'Unsupported command {other}')
-        return self._finite(cmd, pose)
-
-    @staticmethod
-    def _finite(cmd: command.CommandType, pose: geom.Transform3D) -> geom.Transform3D:
-        if not (np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))):
-            raise ValueError(f'{cmd} asks for a pose that is not finite: {pose}')
+        command.require_finite_pose(pose)
         return pose
 
     def _to_joints(self, cmd: command.CommandType, reading: Reading) -> np.ndarray:
@@ -340,7 +335,7 @@ class _Arm(DriverRun[command.CommandType]):
             JOINTS,
             start_q=None,
             start_pose=lambda: reading.tcp_pose,
-            ik=lambda pose: self.controller.inverse(self._finite(cmd, pose), reading.q),
+            ik=lambda pose: self.controller.inverse(pose, reading.q),
         )
 
     def _end_stream(self) -> None:

@@ -1249,9 +1249,7 @@ class _Arm(DriverRun[command.CommandType]):
     def _check_target(self, target: geom.Transform3D) -> None:
         """Raise ValueError where the arm-base ``target`` is not a finite 3D pose with each coordinate within
         ``_MAX_TARGET_M`` of the arm."""
-        finite = np.all(np.isfinite(target.translation)) and np.all(np.isfinite(target.rotation.as_quat))
-        if target.translation.shape != (3,) or not finite:
-            raise ValueError(f'pose target {target} is not a finite 3D pose')
+        command.require_finite_pose(target)
         if np.any(np.abs(target.translation) > self._MAX_TARGET_M):
             raise ValueError(f'pose target {target} is not a finite 3D pose within {self._MAX_TARGET_M} m of the arm')
 

@@ -82,6 +82,21 @@ def test_an_arm_with_no_joint_start_refuses_a_joint_delta():
         command.joint_target(delta, 3, start_q=None, start_pose=lambda: AT, ik=_solve)
 
 
+@pytest.mark.parametrize(
+    'cmd',
+    [
+        command.CartesianPosition(geom.Transform3D(np.array([0.1, np.nan, 0.3]))),
+        command.CartesianDelta(geom.Transform3D(np.array([np.inf, 0.0, 0.0]))),
+    ],
+)
+def test_a_pose_that_is_not_finite_is_refused_before_the_ik(cmd):
+    def unsolved(pose: geom.Transform3D) -> NoReturn:
+        raise AssertionError('the IK ran')
+
+    with pytest.raises(ValueError, match='is not a finite 3D pose'):
+        command.joint_target(cmd, 3, start_q=lambda: START_Q, start_pose=lambda: AT, ik=unsolved)
+
+
 def test_a_joint_target_reads_the_start_only_for_a_delta():
     def unread() -> NoReturn:
         raise AssertionError('the start was read')
