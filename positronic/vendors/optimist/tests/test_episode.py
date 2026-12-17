@@ -98,3 +98,27 @@ def test_a_lag_on_a_sample_reads_that_sample():
     rows, _ = history.poses(START_NS + 4 * PERIOD_NS, [0.15, 0.05])
 
     assert rows[:, 0].tolist() == [1.0, 3.0]
+
+
+def _gap_history() -> History:
+    """Samples at 0, 0.1, 1.0, 1.5 and 2.0 s, at the position of their time. No sample comes while a chunk call runs,
+    so two samples can be far apart around the oldest lag."""
+    history = History(HISTORY_SECONDS)
+    for index, time_s in enumerate((0.0, 0.1, 1.0, 1.5, 2.0)):
+        composite = np.full((1, 1, 3), index, np.uint8)
+        history.push(Sample(START_NS + round(time_s * 1e9), composite, _state([time_s, 0.0, 0.0], 0.0, 1.0)))
+    return history
+
+
+def test_the_oldest_lag_reads_between_the_two_samples_around_it_across_a_long_gap():
+    rows, is_pad = _gap_history().poses(START_NS + 2_000_000_000, [1.5])
+
+    assert rows[0, 0] == pytest.approx(0.5, abs=1e-6)
+    assert is_pad.tolist() == [False]
+
+
+def test_the_oldest_composite_reads_the_nearest_sample_across_a_long_gap():
+    composites = _gap_history().composites(START_NS + 2_000_000_000)
+
+    # The oldest offset is 1.5 s before now, at 0.5 s: 0.4 s after the sample at 0.1 s, 0.5 s before the one at 1.0 s.
+    assert composites[0, 0, 0, 0] == 1
