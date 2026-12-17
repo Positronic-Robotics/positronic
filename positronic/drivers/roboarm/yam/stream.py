@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..mjcf_kinematics import FOLLOW_ITERATIONS, FOLLOW_STEPS
 from ..servo import ServoTuning
-from .kinematics import FOLLOW_ITERATIONS, FOLLOW_STEPS
 
 
 @dataclass(frozen=True)
@@ -22,9 +22,9 @@ class StreamTuning:
     acceleration cap, and never moves faster than the joint speed cap. The cost of a posture is its miss, a turn of 1
     rad weighing as 0.1 m, plus ``travel_cost_m_per_rad`` for each radian of the joint that travels farthest to it.
     ``search_steps_per_tick`` caps the LM steps of a search of the postures in a tick; it holds one follow
-    (``kinematics.FOLLOW_STEPS``) at least, the largest piece of a search.
+    (``mjcf_kinematics.FOLLOW_STEPS``) at least, the largest piece of a search.
     ``follow_iterations`` sets the damped least squares steps that follow the target in each tick; the follows of a
-    search keep ``kinematics.FOLLOW_ITERATIONS``.
+    search keep ``mjcf_kinematics.FOLLOW_ITERATIONS``.
 
     ``servo`` tunes the shared servo (``positronic.drivers.roboarm.servo``). A Cartesian stream that starts while the
     ``servo_on`` input of the driver is on runs on the servo in place of the follow, the ramp and the turn. Its output
