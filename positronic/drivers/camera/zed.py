@@ -167,6 +167,9 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             'mono': self._mono,
             'depth_mode': self._depth_mode_name,
             'max_depth': self.max_depth,
+            'depth_size': None if self._depth_size is None else list(self._depth_size),
+            'depth_every': self._depth_every,
+            'depth_step_mm': self._depth_step_mm,
             'depth_mask': self._depth_mask_requested,
         }
 

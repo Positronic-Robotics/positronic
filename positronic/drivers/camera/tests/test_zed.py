@@ -175,7 +175,21 @@ def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_ope
         'mono': False,
         'depth_mode': 'none',
         'max_depth': 10.0,
+        'depth_size': None,
+        'depth_every': 1,
+        'depth_step_mm': 1,
         'depth_mask': False,
+    }
+
+
+def test_the_meta_of_a_camera_states_the_size_rate_and_step_of_its_depth(zed_module):
+    camera = zed_module.SLCamera(depth_mode='ultra', depth_size=(416, 234), depth_every=2, depth_step_mm=2)
+
+    assert {name: camera.meta[name] for name in ('depth_mode', 'depth_size', 'depth_every', 'depth_step_mm')} == {
+        'depth_mode': 'ultra',
+        'depth_size': [416, 234],
+        'depth_every': 2,
+        'depth_step_mm': 2,
     }
 
 
