@@ -82,7 +82,7 @@ MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL
 STREAMS = pytest.mark.parametrize('servo_on', [False, True], ids=['follow', 'servo'])
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
-# The yambox station keeps its arms clear of its obstacles with shared_kinematics, which installs on Linux only.
+# The yambox station keeps its arms clear of its obstacles with shared_kinematics.
 NEEDS_SHARED_KINEMATICS = pytest.mark.skipif(
     importlib.util.find_spec('shared_kinematics') is None, reason='the yambox obstacle check needs shared_kinematics'
 )
