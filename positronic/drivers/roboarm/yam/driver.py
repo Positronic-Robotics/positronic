@@ -730,20 +730,6 @@ class _Arm(DriverRun[command.CommandType]):
         """The time since the joints sent, within one tick and ``_MAX_CATCH_UP_S``: the time the next step covers."""
         return min(max(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ), self._MAX_CATCH_UP_S)
 
-    def command_target(
-        self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None, goal: np.ndarray | None = None
-    ) -> None:
-        """Command the joints and the grip; the vendor takes the grip as open width.
-
-        ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
-        the joints sent keeps the arm clear of the obstacles, at the joints sent and at the joints read. ``goal`` is
-        where the arm moves on to after ``joints``, or ``joints`` where it is None.
-        """
-        sent = None if self._setpoint is None else self._setpoint.q
-        if self._obstacle_check is not None and sent is not None:
-            joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent)
-        self._command(joints, grip, receipt, goal)
-
     def _command(
         self,
         joints: np.ndarray,
@@ -759,6 +745,26 @@ class _Arm(DriverRun[command.CommandType]):
         if receipt is not None:
             receipt.applied()
 
+    def command_target(
+        self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None, goal: np.ndarray | None = None
+    ) -> None:
+        """Command the joints and the grip; the vendor takes the grip as open width.
+
+        ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
+        the joints sent keeps the arm clear of the obstacles, at the joints sent and at the joints read. ``goal`` is
+        where the arm moves on to after ``joints``, or ``joints`` where it is None.
+        """
+        sent = None if self._setpoint is None else self._setpoint.q
+        if self._obstacle_check is not None and sent is not None:
+            joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent)
+        self._command(joints, grip, receipt, goal)
+
+    def _read_joints(self) -> np.ndarray:
+        """The joints of the last reading, at which the obstacle check keeps the arm clear too."""
+        if self._measured_joints is None:
+            raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
+        return self._measured_joints
+
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
@@ -770,12 +776,6 @@ class _Arm(DriverRun[command.CommandType]):
         high = np.maximum(upper, sent + np.maximum(step, 0.0)) - sent
         rate = self._obstacles.approach_rate_per_s * self._since_sent()
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, low, high, True)
-
-    def _read_joints(self) -> np.ndarray:
-        """The joints of the last reading, at which the obstacle check keeps the arm clear too."""
-        if self._measured_joints is None:
-            raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
-        return self._measured_joints
 
     @functools.cached_property
     def _guarded_stream(self) -> 'sk.GuardedStream':
@@ -889,6 +889,20 @@ class _Arm(DriverRun[command.CommandType]):
         model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
         return Servo(model, self._stream.servo)
 
+    def _servo_kept(self, sent: np.ndarray, step: np.ndarray, speeds: np.ndarray, elapsed: float) -> np.ndarray:
+        """The servo ``step`` from ``sent`` at the joint ``speeds``, of ``elapsed`` s, within the caps of a ramped
+        stream step, kept clear of the obstacles as a stream step is. The plan keeps the acceleration cap at each
+        instant, but a mean speed over a short tick after a long one can change by more than the cap allows."""
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        limiter = sk.RateLimiter(self._ramp_limits(self._MAX_STREAMED_JOINT_SPEED_RAD_S))
+        bounds = limiter.step_bounds(sent, speeds, elapsed)
+        step = np.clip(step, bounds.least, bounds.most)
+        if self._obstacle_check is None:
+            return step
+        rate = self._obstacles.approach_rate_per_s * min(elapsed, self._MAX_CATCH_UP_S)
+        return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, bounds.least, bounds.most, False)
+
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
         obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
@@ -917,20 +931,6 @@ class _Arm(DriverRun[command.CommandType]):
         speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else speeds
         self._joint_stream = self._stream_from(taken, now, speeds)
         self._ramping, self._ramped, self._sent_at = True, True, now
-
-    def _servo_kept(self, sent: np.ndarray, step: np.ndarray, speeds: np.ndarray, elapsed: float) -> np.ndarray:
-        """The servo ``step`` from ``sent`` at the joint ``speeds``, of ``elapsed`` s, within the caps of a ramped
-        stream step, kept clear of the obstacles as a stream step is. The plan keeps the acceleration cap at each
-        instant, but a mean speed over a short tick after a long one can change by more than the cap allows."""
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-        limiter = sk.RateLimiter(self._ramp_limits(self._MAX_STREAMED_JOINT_SPEED_RAD_S))
-        bounds = limiter.step_bounds(sent, speeds, elapsed)
-        step = np.clip(step, bounds.least, bounds.most)
-        if self._obstacle_check is None:
-            return step
-        rate = self._obstacles.approach_rate_per_s * min(elapsed, self._MAX_CATCH_UP_S)
-        return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, bounds.least, bounds.most, False)
 
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
