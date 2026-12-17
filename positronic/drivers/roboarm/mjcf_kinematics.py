@@ -1,6 +1,7 @@
-"""FK and a damped least squares follow of an arm on its vendored MJCF, at ``GRIPPER_SITE``, in the arm-base frame."""
+"""FK, IK and a damped least squares follow of an arm on its vendored MJCF, at ``GRIPPER_SITE``, in the arm-base
+frame."""
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 
 import mujoco as mj
@@ -9,9 +10,11 @@ import numpy as np
 from positronic import geom
 
 from .dls import damped_step
-from .ik import run_to_end
+from .ik import run_to_end, site_pose_steps
 from .models import GRIPPER_SITE
 
+IK_POS_TOL = 1e-3  # meters; FK-verify acceptance for an IK solution after limit clamping
+IK_ROT_TOL = 1e-2  # radians
 # Damped least squares steps of `MjcfKinematics.follow`. A turn of 1 rad weighs as a shift of 0.1 m, so near a joint
 # limit the tool keeps its point and gives up its turn. The damping fades in as the smallest singular value of the
 # weighted Jacobian falls below FOLLOW_SINGULAR. Each step turns a joint at most FOLLOW_MAX_STEP_RAD.
@@ -23,14 +26,15 @@ FOLLOW_MAX_STEP_RAD = 0.05
 # `MjcfKinematics.reach` stops once a follow turns no joint farther than this, or after REACH_FOLLOWS follows
 REACH_STEP_RAD = 1e-4
 REACH_FOLLOWS = 40
-# `MjcfKinematics.reach_steps` and `YamKinematics.ik_steps` yield their work in LM steps of `site_pose_steps`. A follow
+# `MjcfKinematics.reach_steps` and `MjcfKinematics.ik_steps` yield their work in LM steps of `site_pose_steps`. A follow
 # of FOLLOW_ITERATIONS takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
 FOLLOW_STEPS = 7
 CHECK_STEPS = 4
 
 
+# TODO(#517): let the MuJoCo sim (`simulator/mujoco/sim.py`) solve IK through this too.
 class MjcfKinematics:
-    """FK on the MJCF file at ``mjcf_path`` at ``GRIPPER_SITE``, over ``joint_names``, in the arm-base frame."""
+    """FK/IK on the MJCF file at ``mjcf_path`` at ``GRIPPER_SITE``, over ``joint_names``, in the arm-base frame."""
 
     def __init__(self, mjcf_path: Path, joint_names: Sequence[str]):
         self._model = mj.MjModel.from_xml_path(str(mjcf_path))
@@ -154,3 +158,89 @@ class MjcfKinematics:
         """How far the tool at joints ``q`` is from ``target``: meters, radians."""
         error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
         return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
+
+    def _reach_postures(self, x: float, y: float) -> list[np.ndarray]:
+        """IK warm starts toward arm-base point (x, y), tried after the live posture."""
+        raise NotImplementedError
+
+    def _wide_postures(self, x: float, y: float) -> list[np.ndarray]:
+        """More IK warm starts toward arm-base point (x, y), for an IK that is not in a control tick."""
+        return []
+
+    def ik(
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool] = lambda q: True,
+    ) -> np.ndarray | None:
+        """Multi-start LM IK: the live posture first, then the reach postures and the wide postures toward the target's
+        azimuth. Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified, and taken
+        where ``accept`` takes it."""
+        x, y = target.translation[:2]
+        starts = [current_q, *self._reach_postures(x, y), *self._wide_postures(x, y)]
+        return run_to_end(self._ik_steps(target, starts, lower, upper, accept, self._data))
+
+    def ik_steps(
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool] = lambda q: True,
+    ) -> Generator[int, None, np.ndarray | None]:
+        """``ik`` from the live posture and the reach postures only, as steps, on MuJoCo data of its own, so that other
+        calls can run between its steps. Once ``accept`` refuses an answer at the target, it also tries the reach
+        postures with joint 1 turned half a turn, for a reach over the shoulder. It yields 1 after each LM step, and
+        CHECK_STEPS after each answer it refuses. One ``ik_steps`` search runs at a time."""
+        x, y = target.translation[:2]
+        starts = [current_q, *self._reach_postures(x, y)]
+        behind = tuple(self._reach_postures(-x, -y))
+        return self._ik_steps(target, starts, lower, upper, accept, self._search_data, behind)
+
+    @staticmethod
+    def _into_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        """``q`` inside ``[lower, upper]``: a joint out of range turns a full turn back in where that fits, as the same
+        pose, and is clipped to its limit where it does not."""
+        q = np.where((q > upper) & (q - 2 * np.pi >= lower), q - 2 * np.pi, q)
+        q = np.where((q < lower) & (q + 2 * np.pi <= upper), q + 2 * np.pi, q)
+        return np.clip(q, lower, upper)
+
+    def _ik_steps(
+        self,
+        target: geom.Transform3D,
+        starts: list[np.ndarray],
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool],
+        data: mj.MjData,
+        fallback_starts: tuple[np.ndarray, ...] = (),
+    ) -> Generator[int, None, np.ndarray | None]:
+        """The first answer from ``starts`` at the target that ``accept`` takes, then from ``fallback_starts`` once
+        ``accept`` refuses an answer at the target."""
+        starts, fallback = list(starts), list(fallback_starts)
+        for start in starts:
+            data.qpos[:] = 0.0
+            data.qpos[self._qpos_ids] = start
+            # The FK check below accepts or refuses the answer: the solver reports success only below an error of 1e-14.
+            qpos, _, _ = yield from site_pose_steps(
+                self._model,
+                data,
+                self._site_id,
+                self._dof_ids,
+                target.translation,
+                target.rotation.as_quat,
+                rot_weight=0.5,
+            )
+            q = self._into_range(qpos[self._qpos_ids], lower, upper)
+            reached = self.fk(q)
+            rot_err = (reached.rotation.inv * target.rotation).angle
+            rot_err = min(rot_err, 2 * np.pi - rot_err)
+            if np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL and rot_err < IK_ROT_TOL:
+                if accept(q):
+                    return q
+                starts += fallback
+                fallback = []
+            yield CHECK_STEPS
+        return None
