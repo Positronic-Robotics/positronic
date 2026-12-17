@@ -148,9 +148,8 @@ export class ControllerChannel {
   }
 }
 
-// The number of times that each hand went from tracked to not tracked in a controller message of the page, since the
-// page loaded (the `losses` field of a controller message of `positronic/drivers/webxr.py`). The page counts each
-// message before it chooses its path or drops it, so each later message that comes gives a loss whose message did not
+// The losses of tracking of each hand since the page loaded (`_LOSSES` of `positronic/drivers/webxr.py`). The count
+// comes before the path and the drop of a message, so a later message gives a loss that its own message did not
 class TrackingLosses {
   #counts = { left: 0, right: 0 };
   #tracked = { left: false, right: false };

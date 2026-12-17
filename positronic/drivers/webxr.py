@@ -49,9 +49,8 @@ NOT_PAIRED_CODE = 1008
 # milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
 _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
-# The field of a controller message with the count of the losses of tracking of each hand since the page loaded, by
-# hand. A loss is a message in which the page stops to track a hand that it tracked in the message before. A page that
-# counts no losses sends no field.
+# The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
+# do not track a hand that the message before tracked. A page that counts no losses sends no field.
 _LOSSES = 'losses'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
@@ -71,8 +70,7 @@ _HOST = '0.0.0.0'
 
 @dataclass(frozen=True)
 class ControllerButtons:
-    """The value of each button of a controller, the number of presses of each button that the page counted since
-    it loaded, and the number of losses of tracking of the controller."""
+    """The value and the press count of each button of a controller, and its count of losses of tracking."""
 
     values: tuple[float, ...]
     presses: tuple[int, ...]
