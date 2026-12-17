@@ -335,11 +335,13 @@ class FakeCamera:
             stamp = now_ns
         return types.SimpleNamespace(get_nanoseconds=lambda: stamp)
 
-    def retrieve_measure(self, measure: 'FakeMat', _measure, _memory, size: types.SimpleNamespace) -> ErrorCode:
-        """Give the depth at ``size``, by the nearest pixel, or at its own size for a size of 0 by 0."""
+    def retrieve_measure(
+        self, measure: 'FakeMat', _measure=None, _memory=None, size: types.SimpleNamespace | None = None
+    ) -> ErrorCode:
+        """Give the depth at ``size``, by the nearest pixel, or at its own size for no size or 0 by 0, as the SDK."""
         depth = self._sdk.depth
         assert self.opened_at is not None and depth is not None
-        if size.width == 0 and size.height == 0:
+        if size is None or (size.width == 0 and size.height == 0):
             measure.data = depth.copy()
         else:
             rows = np.arange(size.height) * depth.shape[0] // size.height
