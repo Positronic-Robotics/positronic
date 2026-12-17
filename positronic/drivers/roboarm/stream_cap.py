@@ -3,14 +3,15 @@
 import numpy as np
 
 
-def stop_speed(distance: np.ndarray | float, dt: float, accel: float) -> np.ndarray:
-    """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of ``distance`` at
-    the acceleration cap ``accel``. Zero for a distance that is not positive.
+def stop_turns(distance: np.ndarray, elapsed: float, accel: float) -> np.ndarray:
+    """The farthest turn of each joint in a step of ``elapsed`` s after which it can still stop within the rest of
+    ``distance`` at the acceleration cap ``accel``: the stop speed of ``shared_kinematics`` times ``elapsed``. Zero in a
+    step of no time."""
+    if elapsed <= 0:
+        return np.zeros_like(distance)
+    from shared_kinematics import RateLimiter  # noqa: PLC0415
 
-    The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to stop
-    in, and the speed of the next step is then ``accel * dt`` lower at most, for any ``dt``."""
-    brake = accel * dt
-    return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
+    return RateLimiter.stop_speed(distance, elapsed, accel) * elapsed
 
 
 def capped_turns(speed: np.ndarray, elapsed: float, accel: float) -> tuple[np.ndarray, np.ndarray]:
@@ -27,7 +28,6 @@ def capped_turns_in_range(
     acceleration cap ``accel``, and short enough that the joint can stop inside ``joint_range``. Where both cannot
     hold, the joint stops sharper."""
     lower, upper = joint_range
-    down = -stop_speed(sent - lower, elapsed, accel) * elapsed
-    up = stop_speed(upper - sent, elapsed, accel) * elapsed
+    down, up = -stop_turns(sent - lower, elapsed, accel), stop_turns(upper - sent, elapsed, accel)
     least, most = capped_turns(speed, elapsed, accel)
     return np.clip(least, down, up), np.clip(most, down, up)
