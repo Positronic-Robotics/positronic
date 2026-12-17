@@ -1,9 +1,9 @@
 """Fail a read of a channel key outside the channel's codec.
 
-A channel is data that crosses a boundary: a message, a file, the statics of an episode. A registry names the key
-constants of each channel, its codec modules and its round-trip test. A read of a key (`x[K]`, `x.get(K)`,
-`x.pop(K)`, `x.setdefault(K)`, `K in x`) outside the codec modules and the tests is a hand read, and it fails. The
-hand reads that exist when a channel joins the registry go on a list. An entry of the list can only go down.
+A registry names the key constants of each channel (a message, a file, the statics of an episode), its codec
+modules and its round-trip test. A read of a key (`x[K]`, `x[K] += v`, `x.get(K)`, `x.pop(K)`, `x.setdefault(K)`,
+`K in x`) outside the codec modules and the tests fails. The reads that exist when a channel joins go on a list,
+whose entries only go down.
 
 Usage, in a git checkout:
   check_channel_reads.py --registry FILE --list FILE [--base REF]   # check the working tree
