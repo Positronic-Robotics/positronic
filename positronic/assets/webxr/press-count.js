@@ -25,6 +25,15 @@ export function countPresses(session, counters) {
   return Object.fromEntries(Object.entries(counters).map(([hand, counter]) => [hand, counter.counts]));
 }
 
+// Y on the left gamepad controls the camera even when WebXR cannot track the grip.
+const CAMERA_BUTTON = 5;
+export function cameraButtonDown(session) {
+  for (const source of session.inputSources) {
+    if (source.handedness === 'left' && source.gamepad?.buttons[CAMERA_BUTTON]?.value > 0.5) return true;
+  }
+  return false;
+}
+
 // Return null when WebXR has no tracked grip position for this controller.
 export function controllerInFrame(inputSource, frame, refSpace) {
   const gripPose = frame.getPose(inputSource.gripSpace, refSpace);
