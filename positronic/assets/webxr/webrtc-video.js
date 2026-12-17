@@ -3,7 +3,7 @@
 // each connection. A data channel carries the timing of the frames, so the page measures the age of each frame and the
 // stalls, and reports them to the service, which logs them (`positronic.drivers.webrtc`). Each connection also opens
 // the channel of `controllerChannel` (`ControllerChannel` of core.js), so the controller messages take the path of the
-// video
+// video while the channel is open
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
