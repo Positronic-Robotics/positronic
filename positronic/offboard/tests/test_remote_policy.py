@@ -2465,7 +2465,7 @@ def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: E
 
 
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
-def test_a_server_whose_needs_name_no_depth_image_gets_none(runtime, version):
+def test_a_server_whose_needs_name_no_depth_image_gets_none(runtime: Executor, version: protocol.ProtocolVersion):
     policy, session = _policy_stating_needs(WRIST_NEEDS, version=version)
     sent = _first_observation_sent(policy, session, runtime)
     assert keys.TASK in sent and DEPTH not in sent
@@ -2477,7 +2477,9 @@ def test_a_server_whose_needs_name_no_depth_image_gets_none(runtime, version):
     [(Needs(observations=(DEPTH,)), None), (None, Needs(observations=(DEPTH,)))],
     ids=['stack', 'server'],
 )
-def test_a_server_whose_needs_name_a_depth_image_gets_it(runtime, version, stack_needs, server_needs):
+def test_a_server_whose_needs_name_a_depth_image_gets_it(
+    runtime: Executor, version: protocol.ProtocolVersion, stack_needs: Needs | None, server_needs: Needs | None
+):
     policy, session = _policy_stating_needs(stack_needs, server_needs, version)
     sent = _first_observation_sent(policy, session, runtime)
     assert keys.TASK in sent and DEPTH in sent
@@ -2488,7 +2490,9 @@ SECOND_ON_ASK_PREFIX = 'on_ask_test.'
 
 
 @pytest.mark.parametrize('asked', [False, True], ids=['unasked', 'asked'])
-def test_each_on_ask_prefix_holds_back_its_observations_alike(runtime, monkeypatch, asked):
+def test_each_on_ask_prefix_holds_back_its_observations_alike(
+    runtime: Executor, monkeypatch: pytest.MonkeyPatch, asked: bool
+):
     """A second prefix in the list holds back the observations it starts as the depth prefix does."""
     monkeypatch.setattr(keys, 'ON_ASK_PREFIXES', (*keys.ON_ASK_PREFIXES, SECOND_ON_ASK_PREFIX))
     name = f'{SECOND_ON_ASK_PREFIX}exterior'
