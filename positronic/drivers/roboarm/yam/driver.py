@@ -47,7 +47,7 @@ from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..obstacles import NO_OBSTACLES, Obstacles
 from ..servo import Servo
-from ..stream_cap import capped_turns, capped_turns_in_range, stop_speed
+from ..stream_cap import capped_turns, capped_turns_in_range, stop_turns
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -73,6 +73,8 @@ _CONTROL_HZ = 100
 # The vendor's observation contract
 _JOINT_POS, _JOINT_VEL, _GRIPPER_POS = 'joint_pos', 'joint_vel', 'gripper_pos'
 _TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'  # in C per motor, from a hardware chain with its temp_record_flag
+# rules-allow: stranded-definition — the vendor's observation contract keeps each i2rt key in this block
+_GRIPPER_EFF = 'gripper_eff'  # the torque in Nm that the gripper motor reads, from i2rt's hardware and sim chains
 _JOINT_LIMITS = 'joint_limits'  # the arm's (lower, upper) per joint in the vendor's get_robot_info()
 _GRAVITY_COMP_FACTOR = 'gravity_comp_factor'  # the factor per motor that the chain runs, in get_robot_info()
 # The Coulomb friction per motor that the chain adds, and whether it adds it, in get_robot_info()
@@ -586,8 +588,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._ramping = False
         # Whether the last step sent was a ramped one
         self._ramped = False
-        # The joint speeds of the last streamed step, which the next ramped one changes within the acceleration cap
-        self._stream_speeds = np.zeros(len(YAM_JOINT_NAMES))
+        # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
+        self._joint_stream: sk.JointStream | None = None
         self.meta_out = meta_out
         self._ee_mass = ee_mass
         self._force_cap_n = gripper_force_cap_n  # the gripper force cap in force
@@ -680,7 +682,8 @@ class _Arm(DriverRun[command.CommandType]):
             self._guard.record_depth(q)
         report = None if self._guard is None else self._guard.report
         temperatures = MotorTemperatures(obs[_TEMP_MOS], obs[_TEMP_ROTOR]) if _TEMP_MOS in obs else None
-        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures)
+        effort = float(obs[_GRIPPER_EFF][0]) if _GRIPPER_EFF in obs else None
+        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures, effort)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:
             self.out.emit(self.state)
@@ -720,7 +723,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._sent_at = sent_at
         self._follow = None
         # A move, a hold and a park end at rest
-        self._ramping, self._ramped, self._stream_speeds = False, False, np.zeros(len(YAM_JOINT_NAMES))
+        self._ramping, self._ramped, self._joint_stream = False, False, None
 
     def rest_s(self) -> float:
         """How long the joints sent rest; 0 before the first send."""
@@ -787,30 +790,38 @@ class _Arm(DriverRun[command.CommandType]):
             farthest, elapsed = float(np.max(np.abs(step))), cap.elapsed
             accel = self._stream.max_joint_accel_rad_s2
             least, most = capped_turns(cap.speed, elapsed, accel)
-            least = np.maximum(least, -stop_speed(sent - lower, elapsed, accel) * elapsed)
-            most = np.minimum(most, stop_speed(upper - sent, elapsed, accel) * elapsed)
+            least = np.maximum(least, -stop_turns(sent - lower, elapsed, accel))
+            most = np.minimum(most, stop_turns(upper - sent, elapsed, accel))
             least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
             low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
         return low, high
 
-    def _capped_speeds(
-        self, sent: np.ndarray, speeds: np.ndarray, target: np.ndarray, dt: float, top: float
-    ) -> np.ndarray:
-        """The joint speeds of a step of ``dt`` s from ``sent`` at ``speeds`` toward ``target``, no faster than ``top``.
-        The joints keep the line to ``target`` from rest, and brake to stop on it and inside the joint range."""
-        accel = self._stream.max_joint_accel_rad_s2
-        step = target - sent
-        farthest = float(np.max(np.abs(step)))
-        wanted = np.zeros_like(step)
-        if farthest > 0:
-            wanted = step * (min(top, float(stop_speed(farthest, dt, accel))) / farthest)
-        # One scale for the change of every joint keeps the direction of the change
-        change = wanted - speeds
-        largest = float(np.max(np.abs(change)))
-        if largest > accel * dt:
-            change *= accel * dt / largest
+    def _stream_from(self, q: np.ndarray, at: float, speeds: np.ndarray) -> 'sk.JointStream':
+        """A joint stream at the joints ``q`` sent at ``at`` s, at the joint ``speeds``. A tick later than
+        ``_MAX_CATCH_UP_S`` counts as a hold, so the step after it starts from rest."""
+        with vendor_import('shared_kinematics', 'the YAM joint stream', hint=_YAM_EXTRA_HINT):
+            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+        stream = sk.JointStream(self._straight_limits(), rest_after=self._MAX_CATCH_UP_S)
+        stream.reset(q, at, speeds)
+        return stream
+
+    def _straight_limits(self) -> 'sk.RateLimits':
+        """The caps of a streamed step outside a ramp: the stream speed cap, for one control tick at most."""
+        return self._rate_limits(self._MAX_STREAMED_JOINT_SPEED_RAD_S, np.inf, 1 / _CONTROL_HZ)
+
+    def _rate_limits(self, speed: float, accel: float, max_dt: float) -> 'sk.RateLimits':
+        """The ``speed`` and ``accel`` cap on each joint inside the joint range, for ``max_dt`` s of a step at most."""
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
         lower, upper = self._joint_range
-        return np.clip(speeds + change, -stop_speed(sent - lower, dt, accel), stop_speed(upper - sent, dt, accel))
+        each = np.ones(len(YAM_JOINT_NAMES))
+        return sk.RateLimits(max_speed=speed * each, max_accel=accel * each, lower=lower, upper=upper, max_dt=max_dt)
+
+    @property
+    def _stream_speeds(self) -> np.ndarray:
+        """The joint speeds of the last streamed step: zero after a move, a hold or a park."""
+        stream = self._joint_stream
+        return np.zeros(len(YAM_JOINT_NAMES)) if stream is None else np.asarray(stream.speeds)
 
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
@@ -829,31 +840,43 @@ class _Arm(DriverRun[command.CommandType]):
         if self._setpoint is None:
             raise RuntimeError('the chain has received no joints to step from')
         now = self.clock.now()
-        sent, ramping, speeds = self._setpoint.q, self._ramping, self._stream_speeds
+        sent, ramping, stream = self._setpoint.q, self._ramping, self._joint_stream
+        if stream is None:
+            stream = self._stream_from(sent, self._sent_at, np.zeros(len(YAM_JOINT_NAMES)))
         elapsed = now - self._sent_at
-        # The time that the step counts, which a stall makes shorter than the time it took
+        # The time that a ramped step counts, which a stall makes shorter than the time it took
         dt = min(elapsed, self._MAX_CATCH_UP_S)
-        if ramping:
-            if elapsed > dt:
-                speeds = np.zeros_like(speeds)
-            fastest = float(np.max(np.abs(speeds)))
-            if not self._ramped and dt > 0 and fastest > 0:
-                stop = float(stop_speed(np.max(np.abs(target - sent)), dt, self._stream.max_joint_accel_rad_s2))
-                speeds = speeds * min(1.0, stop / fastest)
-            top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
-            joints = sent if dt <= 0 else sent + self._capped_speeds(sent, speeds, target, dt, top) * dt
-            if np.allclose(joints, target, rtol=0.0, atol=self._LANDING_ROUNDING_RAD):
-                joints = target
+        cap = None
+        if elapsed <= 0:
+            joints = sent  # the stream takes a step only once time has passed
         else:
-            step = target - sent
-            farthest = float(np.max(np.abs(step)))
-            max_step = self._MAX_STREAMED_JOINT_SPEED_RAD_S * min(elapsed, 1 / _CONTROL_HZ)
-            joints = target if farthest <= max_step else sent + step * (max_step / farthest)
-        cap = _Cap(speeds, dt) if ramping and dt > 0 else None
+            limits = self._straight_limits()
+            if ramping:
+                speeds = np.zeros(len(YAM_JOINT_NAMES)) if elapsed > dt else np.asarray(stream.speeds)
+                fastest = float(np.max(np.abs(speeds)))
+                if not self._ramped and fastest > 0:
+                    from shared_kinematics import RateLimiter  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+                    accel = self._stream.max_joint_accel_rad_s2
+                    stop = float(RateLimiter.stop_speed(float(np.max(np.abs(target - sent))), dt, accel))
+                    speeds = speeds * min(1.0, stop / fastest)
+                    stream.reset(sent, self._sent_at, speeds)
+                cap = _Cap(speeds, dt)
+                top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
+                limits = self._rate_limits(top, self._stream.max_joint_accel_rad_s2, self._MAX_CATCH_UP_S)
+            stream.set_limits(limits)
+            joints = np.asarray(stream.step(target, now).q)
+        if ramping and np.allclose(joints, target, rtol=0.0, atol=self._LANDING_ROUNDING_RAD):
+            joints = target
         self.command_target(joints, grip, receipt, cap, goal=target)
         self._sent_at = now  # the next step covers the time from this one, also when this one took long to compute
         taken = cast(Setpoint, self._setpoint).q
-        self._stream_speeds = speeds if dt <= 0 else (taken - sent) / dt
+        if not ramping and elapsed > 1 / _CONTROL_HZ:
+            # A late step with no acceleration cap keeps its mean speed over the time it covered for a ramp after it
+            stream.reset(taken, now, (taken - sent) / dt)
+        elif elapsed > 0:
+            stream.commit(taken)
+        self._joint_stream = stream
         settled = (
             np.array_equal(taken, target)
             and not np.array_equal(sent, target)
@@ -903,7 +926,8 @@ class _Arm(DriverRun[command.CommandType]):
         self.command_target(joints, grip, receipt, cap, goal=out.goal, from_servo=True)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
-        self._stream_speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else cap.speed
+        speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else cap.speed
+        self._joint_stream = self._stream_from(taken, now, speeds)
         self._ramping, self._ramped, self._sent_at = True, True, now
 
     def step_toward(

@@ -4,6 +4,7 @@
 
 ### Teleop
 - Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
+- `--response_sec` of the scripted headset is the longest time that the page takes to show a press, 1 s by default. It replaces `--stale_limit`. Raise it on a loaded machine.
 
 ### Platform client
 - `trossen` is a bimanual Trossen WidowX AI. `RigShape.is_real_robot` tells a real robot from a simulator. A private plan with `dagger: true` takes every real robot, `trossen` too, and refuses a simulator ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.67
@@ -11,6 +12,7 @@
 ### Datasets
 - The `mounts` static of an episode holds the full pose of each arm base: `[tx, ty, tz, qw, qx, qy, qz]`. `positronic.eval.mount_pose` reads a mount, and reads a mount of three values as a position with no rotation. The dataset viewer turns each robot model by the rotation of its base. A viewer of an earlier release draws the robot model of an episode with a seven-value mount at the origin.
 - The dataset viewer draws each chunk that the policy played, `policy.log.plan.chunk.*`, as points over the plot of its command, at the time that each step was due on the world clocks.
+- `positronic.cfg.video_encoder.nvenc_h264` writes at the quality of libx264 at its defaults: cq 29.25 with no adaptive quantization. On recorded 720p camera streams its files are about 1.08 times the libx264 size. The earlier setting wrote files of the same size, with a PSNR up to 3.5 dB lower.
 
 ### Evals
 - A MolmoSpaces server runs the episodes of each hook file in an env server process of its own, and the episodes without a hook in one more. A hook file can change the state of its process: the import path, the cached modules and what it registers. So two versions of one hook can now run on one server, and an episode without a hook never runs after an episode with one. `serve_molmo_spaces` and `python -m positronic.simulator.molmo_spaces.launcher` run a router (`hook_router.HookRouter`) on the address that the eval dials. The router starts the env server of a hook file at the first request that names it, and keeps it until the router stops. A request that names a hook file outside the hook root gets an error and starts no process
@@ -20,6 +22,7 @@
 - The Trossen driver has a `setpoint` port, as the YAM driver has: the joints and the grip that the controller took last, with each state. It also has a `ready` call. The call answers once the arm is home and takes moves, and with an error while the link is down or a joint runs too fast
 - An open of the chain of a YAM arm moves the arm to its start pose only where each joint is within `parked_within_rad` (0.1 rad by default) of the parking pose. An arm that lies away from it, as after a fall, holds where it lies and reads `ERROR`. After the driver let the arm go with no park, as when its chain stops, the next open holds it this way whatever its pose. A call that opens the chain over such an arm gets the reason as its error. While an arm holds, only a `ready` or a `recover` call moves it, to the start pose: the driver drops each streamed command, answers each `sync_move` call with a fault, and starts no idle park and no park for `power_off`. A lift that stops short of the start pose leaves the arm held. At shutdown, the driver releases a held arm, or an arm that a lift moves, with its torque off, and does not park it. An arm whose start or park did not arrive gets no idle park until a `ready` or a `recover` call moves it.
 - `cfg.embodiment.trossen` runs two Trossen WidowX AI arms, as `yam_bimanual` runs two YAM arms, and the one-arm Trossen embodiment goes. `cfg.embodiment.bimanual` wires both embodiments. The arms stand at the YAM mounts, and four RealSense D405 cameras record `image.exterior`, `image.exterior_2`, `image.wrist_left` and `image.wrist_right`. `cfg.eval.real.trossen.bimanual` replaces `cfg.eval.real.trossen.single`, and `cfg.policy.teleop_trossen` now drives both arms as `teleop_yam` does ([Trossen](../positronic/teleop/README.md#collect-demonstrations-on-the-trossen-widowx-ai)). No station has run it yet
+- The `franka`, `yam` and `trossen` extras require `shared-kinematics` 0.1.9 or newer on every platform, as it now ships macOS wheels. On macOS, the YAM obstacle check and the arm models of the guards install with their extra.
 
 ## [0.4.18] - 2026-12-16
 

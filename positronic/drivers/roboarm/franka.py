@@ -447,7 +447,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.holds = holds
         self._at_rest_joint_speed = at_rest_joint_speed
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
-        # the first self-collision hold only, because `shared-kinematics` ships wheels for Linux only.
+        # the first self-collision hold only, so that a run with no such hold builds no arm model.
         self._kinematics_guard = kinematics_guard
         self._robot: pf.Robot | None = None
         # Why the driver has no connection to the arm; None while ``robot`` drives the arm.

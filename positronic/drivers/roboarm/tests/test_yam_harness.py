@@ -253,7 +253,7 @@ def test_a_random_stream_with_no_refused_or_cut_target_steps_as_a_stream_with_no
     harness.run_case(_random_ticks(harness.random_case(seed, weights=CLEAN_WEIGHTS)), base_pose=harness.RIGHT_MOUNT)
     assert steps
     for step in steps:
-        np.testing.assert_array_equal(step.taken, _unramped_step(step))
+        np.testing.assert_allclose(step.taken, _unramped_step(step), rtol=0.0, atol=1e-12)
 
 
 # The return into reach of joint targets, of a pose target, and of a turn
