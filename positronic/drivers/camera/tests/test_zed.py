@@ -14,7 +14,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -254,9 +254,20 @@ class DroppingSdk:
         return ErrorCode.INVALID_FUNCTION_CALL
 
 
+# The principal points of the rectified left and right lens that `FakeCamera` gives
+LEFT_CX, RIGHT_CX, CY = 656.0, 640.0, 359.5
+
+
+def _lens(opens: int, cx: float) -> types.SimpleNamespace:
+    """The rectified lens of the SDK at its open number ``opens``: each open adds 0.25 px to the focal length."""
+    focal = 532.0 + 0.25 * opens
+    return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
+
+
 class FakeCamera:
     def __init__(self, sdk: DroppingSdk):
         self._sdk = sdk
+        self._opens = len(sdk.cameras)
         self.opened_at: float | None = None
         self.closed_at: float | None = None
         self.init_params: FakeInitParameters | None = None
@@ -286,7 +297,12 @@ class FakeCamera:
 
     def get_camera_information(self) -> types.SimpleNamespace:
         assert self.opened_at is not None and self.closed_at is None, 'camera information of a camera that is not open'
-        return types.SimpleNamespace(camera_model=self._sdk.model)
+        calibration = types.SimpleNamespace(
+            left_cam=_lens(self._opens, LEFT_CX), right_cam=_lens(self._opens, RIGHT_CX)
+        )
+        return types.SimpleNamespace(
+            camera_model=self._sdk.model, camera_configuration=types.SimpleNamespace(calibration_parameters=calibration)
+        )
 
     def get_timestamp(self, reference) -> types.SimpleNamespace:
         now_ns = self._sdk.clock.now_ns()
@@ -368,7 +384,9 @@ def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter, **settings):
         InitParameters=FakeInitParameters,
         Mat=FakeMat,
         RESOLUTION=types.SimpleNamespace(AUTO='auto'),
-        VIEW=types.SimpleNamespace(LEFT='left', LEFT_UNRECTIFIED='left_unrectified'),
+        VIEW=types.SimpleNamespace(
+            LEFT='left', RIGHT='right', SIDE_BY_SIDE='side_by_side', LEFT_UNRECTIFIED='left_unrectified'
+        ),
         DEPTH_MODE=FakeDepthMode,
         MEASURE=types.SimpleNamespace(DEPTH='depth'),
         UNIT=types.SimpleNamespace(METER='meter'),
@@ -458,6 +476,40 @@ def test_a_ready_call_reopens_a_lost_camera_and_answers_once_a_frame_arrives(zed
     assert lost.closed_at is not None and reopened.opened_at is not None and reopened.opened_at >= 10.0
     assert len(_frame_times(frames)) > sent
     assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
+
+
+def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
+    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]]}
+
+
+def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
+    zed_module: types.ModuleType, world: pimm.World
+):
+    clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=LOST_AT, listed_at=LISTED_AGAIN_AT)
+    camera = _camera(zed_module, sdk, frames)
+    camera.open_meta._bind(opened, clock=clock)
+    loop = camera.run(stop, clock)
+    _drive(loop, clock, until=10.0)
+    answer = _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+    assert answer.result() is None
+    assert len(sdk.cameras) == 2
+    assert [meta for _, meta in opened.emitted] == [_matrix(532.0, LEFT_CX), _matrix(532.25, LEFT_CX)]
+
+
+@pytest.mark.parametrize(
+    ('view', 'sent'), [('right', [_matrix(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
+)
+def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
+    zed_module: types.ModuleType, view: str, sent: list[dict[str, list[list[float]]]]
+):
+    clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
+    camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, view=view)
+    camera.open_meta._bind(opened, clock=clock)
+    _drive(camera.run(stop, clock), clock, until=0.05)
+    assert _frame_times(frames)
+    assert [meta for _, meta in opened.emitted] == sent
 
 
 def test_a_ready_call_reopens_a_camera_whose_images_stopped_with_no_error(zed_module, world):
