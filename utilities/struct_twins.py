@@ -308,19 +308,6 @@ class Tree:
         read = read_classes(self.root, [p for p in found if p not in self.now])
         return {p: self.now[p] if p in self.now else read[p] for p in found}
 
-    def structs(self, files: dict[PurePosixPath, list[RawClass]]) -> dict[Ref, Struct]:
-        """Each struct of `files` (`self.files`, or the tree at `rev`) by its ref, with the fields of its bases."""
-        by_name: dict[str, list[tuple[PurePosixPath, RawClass]]] = {}
-        for path, found in files.items():
-            for raw in found:
-                by_name.setdefault(raw.name.rsplit('.', 1)[-1], []).append((path, raw))
-        structs = (self._struct(path, raw, files, by_name) for path, found in files.items() for raw in found)
-        return {s.ref: s for s in structs if s is not None}
-
-    @property
-    def at_rev(self) -> dict[PurePosixPath, list[RawClass]]:
-        return self.files | self.then
-
     def _struct(self, path: PurePosixPath, raw: RawClass, files: dict, by_name: dict) -> Struct | None:
         """`raw` as a `Struct`, with the fields of its bases in `files`, or None where it is not one."""
         kind, fields = raw.kind, {f.lstrip('_').lower() for f in raw.own}
@@ -350,6 +337,19 @@ class Tree:
         refs = frozenset(Ref(self.name, base_path, name) for base_path, name in seen)
         is_enum, names, given = kind is Kind.ENUM, frozenset(fields), frozenset(inherited.items())
         return Struct(Ref(self.name, path, raw.name), raw.line, is_enum, names, given, refs, raw.nolint)
+
+    def structs(self, files: dict[PurePosixPath, list[RawClass]]) -> dict[Ref, Struct]:
+        """Each struct of `files` (`self.files`, or the tree at `rev`) by its ref, with the fields of its bases."""
+        by_name: dict[str, list[tuple[PurePosixPath, RawClass]]] = {}
+        for path, found in files.items():
+            for raw in found:
+                by_name.setdefault(raw.name.rsplit('.', 1)[-1], []).append((path, raw))
+        structs = (self._struct(path, raw, files, by_name) for path, found in files.items() for raw in found)
+        return {s.ref: s for s in structs if s is not None}
+
+    @property
+    def at_rev(self) -> dict[PurePosixPath, list[RawClass]]:
+        return self.files | self.then
 
 
 def score(a: Struct, b: Struct, weight: dict[str, float]) -> tuple[float, frozenset[str]]:
