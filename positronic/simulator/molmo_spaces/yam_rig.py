@@ -16,6 +16,7 @@ from typing import Any
 
 import mujoco as mj
 
+# MolmoSpaces is available only in the server's isolated interpreter.
 from molmo_spaces.configs.robot_configs import (  # pyright: ignore[reportMissingImports]
     BimanualYamRobotConfig,
 )
@@ -33,9 +34,9 @@ class RigYamRobot(BimanualYamRobot):
     """The upstream two-arm YAM, on a stand and a plate with the sizes of the rig."""
 
     @classmethod
-    def add_robot_to_scene(  # pyright: ignore[reportIncompatibleMethodOverride]
+    def add_robot_to_scene(
         cls,
-        robot_config: 'RigYamRobotConfig',
+        robot_config: BimanualYamRobotConfig,
         spec: mj.MjSpec,
         prefix: str,
         pos: list[float],
@@ -43,6 +44,8 @@ class RigYamRobot(BimanualYamRobot):
         randomize_textures: bool = False,
         strip_meshes: bool = False,
     ) -> None:
+        if not isinstance(robot_config, RigYamRobotConfig):
+            raise TypeError('The rig plate and arm mounts require a RigYamRobotConfig')
         pos = [*pos, 0.0] if len(pos) == 2 else pos
         robot_body = spec.worldbody.add_body(name=f'{prefix}base', pos=pos, quat=quat, mocap=True)
         stand_height = robot_config.stand_height

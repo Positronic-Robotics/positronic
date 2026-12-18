@@ -22,7 +22,11 @@ _STAND_HEIGHT = 0.7
 def _joint1_above_base_frame() -> float:
     joint = ET.parse(yam_spec.I2RT_URDF).getroot().find("joint[@name='joint1']")
     assert joint is not None
-    return float(joint.find('origin').get('xyz').split()[2])  # pyright: ignore[reportOptionalMemberAccess]
+    origin = joint.find('origin')
+    assert origin is not None
+    xyz = origin.get('xyz')
+    assert xyz is not None
+    return float(xyz.split()[2])
 
 
 _RIG = {
