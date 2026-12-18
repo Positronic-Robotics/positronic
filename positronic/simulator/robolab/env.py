@@ -20,6 +20,8 @@ The wire contract:
 - A chain of subtask conditions earns them in order, at most one new condition per step; a ``logical='all'`` list of
   conditions is one chain. A subtask condition that holds at the first step of an episode counts toward the subtask
   score only after it fails once (``subtask_credit``).
+- A final success condition that holds at the first surviving step of an episode counts only after it fails once
+  (``reset_credit``).
 - ``gt_state`` (``keys.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
   frame of ``_ENV_IN_WORLD``; rotation in the world frame) and whether the contact sensor of the robot's gripper label
   (``_gripper``) touches it; and RoboLab's progress through each condition chain of the current subtask.
@@ -42,6 +44,7 @@ import keys
 import link_pose
 import numpy as np
 import protocol  # pyright: ignore[reportMissingImports]
+import reset_credit
 import subtask_credit
 import success_tail
 import telemetry
@@ -158,6 +161,8 @@ class RobolabEnv(EnvProtocol):
         self._links: dict[str, tuple[str, str]] = {}  # ``link_pose.articulation_links`` of the world
         self._subtask_recorder: Any = None
         self._success_tail: success_tail.SuccessTail | None = None
+        self._success_credit: reset_credit.SuccessCredit | None = None
+        self._native_terminated: np.ndarray | None = None
         self._shown_chains: list[Any] = []  # each slot's chain machine at the last frame
         self._episode = 0  # the number of the current episode, counted by resets
         self._episode_task = ''  # the task of the current episode
@@ -239,6 +244,7 @@ class RobolabEnv(EnvProtocol):
             self._env.sim.step = self._timed_phase(self._env.sim.step, 'physics')
             self._env.sim.render = self._timed_phase(self._env.sim.render, 'render')
         self._success_tail = success_tail.SuccessTail(self._num_envs, self._control_dt)
+        self._success_credit = reset_credit.SuccessCredit(self._num_envs)
         terminations = self._env.termination_manager
         terminations.compute = self._tailed(terminations.compute)
         # ``META_INSTRUCTION`` is the instruction text in the phrasing of the reset: ``create_env`` keeps the selected
@@ -331,8 +337,14 @@ class RobolabEnv(EnvProtocol):
         def tailed() -> torch.Tensor:
             compute()
             assert self._success_tail is not None
-            ended = self._success_tail.step(
-                terminations.terminated.cpu().numpy(),
+            assert self._success_credit is not None
+            fired = terminations.terminated.cpu().numpy().astype(bool, copy=True)
+            # Capture RoboLab's pre-tail native termination before overwriting the buffer for the replay tail.
+            self._native_terminated = fired
+            ended = success_tail.step_success_gate(
+                self._success_credit,
+                self._success_tail,
+                fired,
                 terminations.time_outs.cpu().numpy(),
                 np.array([fault is not None for fault in self._arm_faults()]),
                 self._env.episode_length_buf.cpu().numpy(),
@@ -359,7 +371,10 @@ class RobolabEnv(EnvProtocol):
             self._env.reset_eval_state()  # unfreeze terminated envs so the next trial runs on the cached env
         assert self._env is not None  # built above (key change) or already live (cached)
         assert self._success_tail is not None
+        assert self._success_credit is not None
         self._success_tail.reset()
+        self._success_credit.reset()
+        self._native_terminated = None
         self._grip.zero_()
         self._shown_chains = [None] * self._num_envs
         # RoboLab's own episode runner resets twice — the first randomizes, the second settles the freshly
@@ -400,8 +415,10 @@ class RobolabEnv(EnvProtocol):
         if token.get(keys.TOKEN_STATE) is not None:
             raise ValueError('a slot that resets alone restores no recorded state')
         assert self._success_tail is not None  # built with the env
+        assert self._success_credit is not None  # built with the env
         self._end_episode([slot])
         self._success_tail.reset([slot])
+        self._success_credit.reset([slot])
         self._grip[slot] = 0.0
         self._shown_chains[slot] = None
         env_ids = torch.tensor([slot], dtype=torch.long, device=self._env.device)
@@ -442,6 +459,16 @@ class RobolabEnv(EnvProtocol):
         active = set(self._env.active_env_ids)
         return [slot not in active for slot in range(self._num_envs)]
 
+    def _slot_vector(self, value: Any, dtype: Any) -> np.ndarray:
+        """Convert a per-clone tensor or array to a 1-D numpy vector of length ``_num_envs``."""
+        if value is None:
+            raise RuntimeError('expected a per-clone step signal, got None')
+        raw = value.detach().cpu() if hasattr(value, 'detach') else value
+        vec = np.asarray(raw, dtype=dtype).ravel()
+        if vec.size != self._num_envs:
+            raise RuntimeError(f'expected {self._num_envs} slot values, got {vec.size}')
+        return vec
+
     @telemetry.traced(telemetry.SPAN_ENV_STEP)
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         assert self._env is not None  # step is only served after a reset built the env
@@ -451,7 +478,13 @@ class RobolabEnv(EnvProtocol):
         while not self._timeline.is_playing():
             self._kit_app.update()
         succeeded_earlier = self._success_tail.succeeded()
-        obs, _reward, _term, _trunc, _info = self._env.step(self._action(actions))
+        self._native_terminated = None
+        obs, reward, _term, trunc, _info = self._env.step(self._action(actions))
+        if self._native_terminated is None:
+            raise RuntimeError('RoboLab termination wrapper did not capture native termination for this step')
+        rewards = self._slot_vector(reward, np.float64)
+        terms = self._slot_vector(self._native_terminated, bool)
+        truncs = self._slot_vector(trunc, bool)
         now = success_tail.verdict_faults(self._arm_faults(), succeeded_earlier)
         self._faults = [first or fault for first, fault in zip(self._faults, now, strict=True)]
         # ``done``/``success`` key off RoboLab's frozen-env accounting, not the raw term/trunc flags: a
@@ -468,6 +501,9 @@ class RobolabEnv(EnvProtocol):
                     protocol.FRAME_OBS: observed[slot],
                     protocol.FRAME_DONE: frozen[slot] or fault is not None,
                     protocol.FRAME_SUCCESS: frozen[slot] and fault is None and bool(results[slot]['success']),
+                    protocol.FRAME_REWARD: float(rewards[slot]),
+                    protocol.FRAME_TERMINATED: bool(terms[slot]),
+                    protocol.FRAME_TRUNCATED: bool(truncs[slot]),
                     **({protocol.FRAME_FAULT: fault} if fault is not None else {}),
                 }
                 for slot, fault in enumerate(self._faults)

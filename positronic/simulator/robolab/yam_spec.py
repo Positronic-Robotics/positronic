@@ -265,13 +265,40 @@ ABC_FINGERS = Fingers(
 )
 
 
+@dataclass(frozen=True)
+class WristCase:
+    """A camera case on each wrist link: a visual mesh of colour ``rgb``, and a sphere collider at the case origin."""
+
+    mesh: Path
+    xyz: tuple[float, float, float]  # the case origin in the wrist link
+    rpy: tuple[float, float, float]
+    rgb: tuple[float, float, float]
+    collider_radius: float  # m
+
+
+def case_link(side: str) -> str:
+    return f'{side}_d405'
+
+
+# ABC's wrist D405, the body ``<side>_camera_d405`` of ABC's YAM model: pos (-0.0107, 0.095, 0.062) and quat (0.906,
+# 0.423, 0, 0) in ABC's ``link_6``, a mesh of rgba (0.22, 0.22, 0.24) and a 0.02 m sphere that collides. ABC's
+# ``link_6`` is at (0, 0, 0.0003) in ``WRIST_LINK``, turned by rows (0, -1, 0), (-1, 0, 0), (0, 0, -1).
+ABC_WRIST_CASE = WristCase(
+    mesh=Path(__file__).resolve().parents[2] / 'assets' / 'abc_d405' / 'd405.stl',
+    xyz=(-0.095, 0.0107, -0.0617),
+    rpy=(-2.2679758181066116, 0.0, -1.5707963267948966),
+    rgb=(0.22, 0.22, 0.24),
+    collider_radius=0.02,
+)
+
+
 @dataclass(frozen=True, eq=False)
 class Station:
     """Where the two arms stand and how the env sees and steps them: one station of the robot.
 
     ``YAMBOX`` is the YAM rig, ``ABC`` the station of the Amazon ABC sim scenes with their arm bases at z 0.76. The arms
-    are the same at each; the mounts, the plate, the stand, the start pose, the cameras, the control period and the
-    finger drive and friction differ.
+    are the same at each; the mounts, the plate, the stand, the start pose, the cameras, the control period, the finger
+    drive and friction and the wrist case differ.
     """
 
     mount_y: float  # each arm base at y +-mount_y
@@ -287,6 +314,7 @@ class Station:
     decimation: int  # physics steps per action
     look: Look | None  # None keeps RoboLab's sphere light, home office background and the URDF import's colours
     fingers: Fingers
+    wrist_case: WristCase | None
 
 
 YAMBOX = Station(
@@ -303,6 +331,7 @@ YAMBOX = Station(
     decimation=8,
     look=None,
     fingers=YAMBOX_FINGERS,
+    wrist_case=None,
 )
 
 # positronic's ABC eval renders ABC's cameras at 416 x 260, with square pixels.
@@ -377,6 +406,7 @@ ABC = Station(
     decimation=4,
     look=ABC_LOOK,
     fingers=ABC_FINGERS,
+    wrist_case=ABC_WRIST_CASE,
 )
 
 
@@ -515,10 +545,33 @@ def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str, fingers: Finger
     return [*out, site, site_joint]
 
 
+# The case mass and inertia, which PhysX cannot take as zero. ABC gives the mesh and the sphere 0.001 kg each.
+_CASE_MASS = 0.002
+_CASE_INERTIA = 1e-7
+
+
+def _wrist_case(side: str, case: WristCase) -> list[ET.Element]:
+    """The case link of ``side`` and its fixed joint on the wrist link."""
+    link = ET.Element('link', name=case_link(side))
+    _inertial(link, _CASE_MASS, _CASE_INERTIA)
+    visual = ET.SubElement(link, 'visual')
+    _origin(visual, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    ET.SubElement(ET.SubElement(visual, 'geometry'), 'mesh', filename=str(case.mesh))
+    ET.SubElement(ET.SubElement(visual, 'material', name=f'{side}_case'), 'color', rgba=_fmt([*case.rgb, 1.0]))
+    collision = ET.SubElement(link, 'collision', name=f'{side}_case')
+    _origin(collision, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    ET.SubElement(ET.SubElement(collision, 'geometry'), 'sphere', radius=_fmt([case.collider_radius]))
+    joint = ET.Element('joint', name=f'{side}_case_joint', type='fixed')
+    _origin(joint, case.xyz, case.rpy)
+    ET.SubElement(joint, 'parent', link=f'{side}_{WRIST_LINK}')
+    ET.SubElement(joint, 'child', link=case_link(side))
+    return [link, joint]
+
+
 def bimanual_urdf(station: Station, source: Path = I2RT_URDF) -> str:
     """The URDF of the robot at ``station``: one articulation, whose root link ``base_plate`` carries two copies of the
-    single-arm URDF ``source`` on fixed joints at ``mount_xyz``, and the plate box when ``station.plate``. The meshes
-    stay where ``source`` names them."""
+    single-arm URDF ``source`` on fixed joints at ``mount_xyz``, the plate box when ``station.plate``, and the station's
+    wrist case on each wrist link. The meshes stay where ``source`` and the case name them."""
     arm = ET.parse(source).getroot()
     robot = ET.Element('robot', name='yam_bimanual')
     plate = ET.SubElement(robot, 'link', name='base_plate')
@@ -535,6 +588,8 @@ def bimanual_urdf(station: Station, source: Path = I2RT_URDF) -> str:
         ET.SubElement(mount, 'parent', link='base_plate')
         ET.SubElement(mount, 'child', link=f'{side}_base')
         robot.extend(_prefixed_arm(arm, source.parent, side, station.fingers))
+        if station.wrist_case is not None:
+            robot.extend(_wrist_case(side, station.wrist_case))
     ET.indent(robot, space='  ')
     return '<?xml version="1.0"?>\n' + ET.tostring(robot, encoding='unicode') + '\n'
 

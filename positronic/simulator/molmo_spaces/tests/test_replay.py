@@ -29,7 +29,7 @@ from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import launcher, mapping
-from positronic.simulator.molmo_spaces.adapter import WRIST_CAMERAS, MolmoAdapter
+from positronic.simulator.molmo_spaces.adapter import WRIST_CAMERAS, MolmoAdapter, benchmark_params
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 from positronic.simulator.molmo_spaces.tests import make_replay_fixture as fixture_fields
 from positronic.simulator.molmo_spaces.tests.make_replay_fixture import replay_commands
@@ -284,7 +284,7 @@ def _adapter() -> MolmoAdapter:
     """An adapter after the reset token of a trial of ``_episode_token``, with the left shoulder camera alone."""
     adapter = MolmoAdapter()
     adapter.reset_token({
-        **dict(zip(molmo_keys.BENCHMARK_DIMENSIONS, _OPEN_BENCHMARK, strict=True)),
+        **benchmark_params(_OPEN_BENCHMARK),
         molmo_keys.EPISODE_INDEX: 1,
         molmo_keys.EPISODE_CAMERAS: {},
         molmo_keys.WITH_RIGHT_SHOULDER: False,

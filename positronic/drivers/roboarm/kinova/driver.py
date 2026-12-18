@@ -116,16 +116,13 @@ class _Arm(DriverRun[command.CommandType]):
         # at the fixed `K_p`/`K_d` in `base.py` off Ruckig-shaped references; accepting one means feeding
         # `kq`/`kqd` through and stepping the references.
         command.require_native_mode(cmd, 'Kinova')
-        match cmd:
-            case command.CartesianPosition(pose):
-                return self.solver.inverse(pose, self.q)
-            case command.CartesianDelta() as delta_cmd:
-                target = delta_cmd.apply(self.solver.forward(self.controller.q_s))
-                return self.solver.inverse(target, self.q)
-            case command.JointPosition(positions):
-                return np.array(positions, dtype=np.float32)
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
+        return command.joint_target(
+            cmd,
+            len(self.q),
+            start_q=None,
+            start_pose=lambda: self.solver.forward(self.controller.q_s),
+            ik=lambda pose: self.solver.inverse(pose, self.q),
+        )
 
     def track(self, cmd: command.CommandType) -> None:
         """Put the controller on the setpoint ``cmd`` asks for, with nobody waiting on the arrival."""

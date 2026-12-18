@@ -200,6 +200,9 @@ Choose `ResizeMode.BOUND` to shrink within bounds, `PAD` to fit and pad to the e
 `STRETCH` to resize exactly, allowing distortion. Bilinear is the default interpolation;
 `Resample.AREA` and `Resample.LINEAR` produce different pixels, so choose the filter to match the model.
 `Resample.LINEAR` is OpenCV bilinear with no antialiasing, the fastest filter, and publishes version 2.
+Each filter keeps the pixel centres: a point at `(u, v)` of a `w x h` image goes to
+`(w' / w * (u + 0.5) - 0.5, h' / h * (v + 0.5) - 0.5)` of the `w' x h'` image, before any `PAD` padding.
+[The `cameras` static](../../drivers/camera/README.md) applies this to a camera matrix.
 
 `IKJointsAction` requires Python construction; it does not provide a JSON component description.
 

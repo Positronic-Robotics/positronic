@@ -45,8 +45,8 @@ class Serializers:
         return x.as_vector(geom.Rotation.Representation.QUAT)
 
     @staticmethod
-    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus | int | None]:
-        entries: dict[str, np.ndarray | RobotStatus | int | None] = {
+    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus | int | float | None]:
+        entries: dict[str, np.ndarray | RobotStatus | int | float | None] = {
             keys.STATUS_SUFFIX: state.status,
             keys.JOINTS_SUFFIX: state.q,
             keys.JOINT_VEL_SUFFIX: state.dq,
@@ -62,6 +62,8 @@ class Serializers:
             }
         if (temperatures := state.motor_temperatures) is not None:
             entries |= {keys.MOTOR_TEMP_MOS_SUFFIX: temperatures.mos, keys.MOTOR_TEMP_ROTOR_SUFFIX: temperatures.rotor}
+        if (effort := state.gripper_effort) is not None:
+            entries[keys.GRIPPER_EFFORT_SUFFIX] = effort
         return entries
 
     @staticmethod
