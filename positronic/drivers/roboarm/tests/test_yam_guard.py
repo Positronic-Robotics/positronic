@@ -290,25 +290,46 @@ def test_a_set_bounds_call_while_the_chain_is_lost_answers_with_its_fault():
         answer.result()
 
 
+def _reopen_after_a_fault(world: pimm.World, run: harness._Run) -> None:
+    """Stop the chain, then open it with a ready call and lift the arm to the start pose with a second one."""
+    ready = pimm.calls.ControlSystemCaller[None, None](run.driver)
+    wire_call(world, ready, run.driver.ready)
+    run.chain.stop_at = run.clock.now()
+    run.run_for(1.0)
+    run.chain.stop_at, run.chain.motor_chain.running = None, True
+    opened = ready(None)
+    run.run_for(30.0, until=opened.done)
+    with pytest.raises(DeviceFault, match='fell when its chain was lost'):
+        opened.result()
+    lifted = ready(None)
+    run.run_for(30.0, until=lifted.done)
+    lifted.result()
+
+
 def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds_call():
     with pimm.World() as world:
         run = _at_rest(world)
-        ready = pimm.calls.ControlSystemCaller[None, None](run.driver)
-        wire_call(world, ready, run.driver.ready)
         applied = run.set_bounds(BOX).result()
-        run.chain.stop_at = run.clock.now()
-        run.run_for(1.0)
-        run.chain.stop_at, run.chain.motor_chain.running = None, True
-        opened = ready(None)
-        run.run_for(30.0, until=opened.done)
-        with pytest.raises(DeviceFault, match='fell when its chain was lost'):
-            opened.result()
-        lifted = ready(None)
-        run.run_for(30.0, until=lifted.done)
-        lifted.result()
+        _reopen_after_a_fault(world, run)
         run.commands.push(ACROSS)
         run.run_for(3.0)
     assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
+
+
+def test_an_open_of_the_chain_after_a_fault_guards_the_lift_with_the_box_that_a_set_bounds_call_turned_off():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        applied = run.set_bounds(BOX).result()
+        assert run.set_bounds(None).result() is None
+        before_fault = len(run.arm_metas.emitted)
+        _reopen_after_a_fault(world, run)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    opened_meta = run.arm_metas.emitted[before_fault][1]  # the open sends it before the lift moves the arm
+    assert opened_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
     report = _last_state(run).guard
     assert report is not None
     assert report.bindings[BoxSide.LEFT] == 1
