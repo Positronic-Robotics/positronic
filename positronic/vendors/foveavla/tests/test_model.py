@@ -1,5 +1,6 @@
 from collections.abc import Iterable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
@@ -11,6 +12,7 @@ from positronic_wire import wire
 from positronic import keys
 from positronic.policy.codecs import ACTION
 from positronic.vendors.foveavla import codecs
+from positronic.vendors.foveavla import model as model_module
 from positronic.vendors.foveavla.model import FoveaVLAModel, FoveaVLAServer
 
 ACTIONS = np.arange(16 * 8, dtype=np.float32).reshape(16, 8) / 100
@@ -184,3 +186,22 @@ def test_a_server_that_does_not_serve_foveavla_single_is_refused(rig_obs: dict):
     with pytest.raises(ValueError, match='foveal_context_scale'):
         call(FoveaVLAModel(fake, 1.0, {}), rig_obs)
     assert fake.connections[0].closed
+
+
+def test_a_relative_foveavla_root_runs_the_server_from_that_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    started: list[tuple[list[str], Path]] = []
+
+    def popen(command: list[str], cwd: Path, env: dict[str, str]) -> SimpleNamespace:
+        started.append((command, cwd))
+        return SimpleNamespace(poll=lambda: None, returncode=None)
+
+    monkeypatch.setattr(model_module.subprocess, 'Popen', popen)
+    monkeypatch.setattr(model_module, 'wait_for_subprocess_ready', lambda *args, **kwargs: None)
+    monkeypatch.chdir(tmp_path)
+
+    FoveaVLAServer(Path('FoveaVLA'), Path('checkpoints/foveavla_single'), port=0, mem_fraction=0.7).start()
+
+    [(command, cwd)] = started
+    # The child resolves a relative project in its working directory, and the parent resolves that in its own.
+    project = tmp_path / cwd / command[command.index('--project') + 1]
+    assert project == tmp_path / 'FoveaVLA'
