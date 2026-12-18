@@ -6,7 +6,7 @@ import pytest
 from positronic import geom
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _driven, _homed
-from positronic.drivers.roboarm.trossen import driver as trossen_driver
+from positronic.drivers.roboarm.trossen import controller as trossen_controller
 from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.tests.testing_coutils import ManualCommandReceiver
@@ -39,7 +39,7 @@ def _step_cap() -> np.ndarray:
     return (
         np.array([limits[i].velocity_max for i in range(ARM)])
         * trossen_pace.DEFAULT_PACE_LIMITS.commanded_share
-        / trossen_driver._HZ
+        / trossen_controller.HZ
     )
 
 

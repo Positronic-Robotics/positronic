@@ -27,6 +27,7 @@ from positronic.drivers.roboarm.guard import (
 )
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _answered, _drain, _held, _homed, _settle
+from positronic.drivers.roboarm.trossen import controller as trossen_controller
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen.guard import TrossenGuard
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
@@ -369,9 +370,9 @@ class _Bench:
         wire_call(self.world, self.move, self.driver.sync_move)
 
     def run_for(self, seconds: float) -> None:
-        for _ in range(round(seconds * trossen_driver._HZ)):
+        for _ in range(round(seconds * trossen_controller.HZ)):
             next(self.loop)
-            self.clock.advance(1.0 / trossen_driver._HZ)
+            self.clock.advance(1.0 / trossen_controller.HZ)
 
     def at_rest(self) -> '_Bench':
         """Run past the travel home, and then for ``BOUNDS_AT_REST_S``."""

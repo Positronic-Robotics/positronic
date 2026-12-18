@@ -12,7 +12,6 @@ parks the arm at rest before ``opened`` sets it idle. A link that drops ends the
 then sends a ``DeviceFault`` on both ports, and the next ``sync_move`` call opens a new session.
 """
 
-import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterator
 from typing import Any, cast
@@ -26,8 +25,19 @@ from positronic.drivers.utils import MoveStatus
 
 from .. import command
 from ..models import TROSSEN_REST_JOINTS
-from .driver import opened
-from .pace import Pace
+from .controller import (
+    ARM_JOINTS,
+    ARRIVED_SHARE,
+    GRIPPER_JOINT,
+    HZ,
+    RECONNECT_TIMEOUT_S,
+    STALE_AFTER_S,
+    configure,
+    connect,
+    grip_of,
+    opened,
+)
+from .pace import MOVE_TIMEOUT_S, Pace
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -37,36 +47,12 @@ with vendor_import(
 
 logger = logging.getLogger(__name__)
 
-_ARM_JOINTS = 6
-_GRIPPER_JOINT = 6
-_HZ = 100
-_CONNECT_TIMEOUT_S = 20.0
-# A new session opens on the control loop, so its timeout is what the loop stands still for on a failed attempt.
-_RECONNECT_TIMEOUT_S = 1.0
-# How long the controller's clock may stand still before the link counts as down. Telemetry arrives at over 200 Hz.
-_STALE_AFTER_S = 0.25
-_MOVE_TIMEOUT_S = 15.0  # the whole range of a joint at `pace.MOVE_SPEED`, and time to settle after it
-# The share of the position tolerance that the controller reports within which a joint counts as arrived
-_ARRIVED_SHARE = 0.5
-
-
-def _configure(driver: Any, ip: str, timeout_s: float) -> None:
-    """Open a session with the controller of a leader arm, and clear an error that a previous one left behind."""
-    driver.configure(trossen_arm.Model.wxai_v0, trossen_arm.StandardEndEffector.wxai_v0_leader, ip, True, timeout_s)
+_END_EFFECTOR = trossen_arm.StandardEndEffector.wxai_v0_leader
 
 
 def _connect(ip: str) -> Any:
     """Open the controller of a leader arm and take ownership of it."""
-    driver = trossen_arm.TrossenArmDriver()
-    try:
-        _configure(driver, ip, _CONNECT_TIMEOUT_S)
-    except BaseException:
-        # rules-allow: swallowed-error — the failure to configure is the one to report, and a session that
-        # never opened has nothing to say about closing
-        with contextlib.suppress(Exception):
-            driver.cleanup()
-        raise
-    return driver
+    return connect(ip, _END_EFFECTOR)
 
 
 class _Arm:
@@ -85,14 +71,14 @@ class _Arm:
         self._joints = joints
         self._grip = grip
         self._clock = clock
-        self.limiter = pimm.RateLimiter(clock, hz=_HZ)
+        self.limiter = pimm.RateLimiter(clock, hz=HZ)
         limits = driver.get_joint_limits()
-        self._lower = np.array([limits[i].position_min for i in range(_ARM_JOINTS)])
-        self._upper = np.array([limits[i].position_max for i in range(_ARM_JOINTS)])
-        self._grip_closed = float(limits[_GRIPPER_JOINT].position_min)
-        self._grip_travel = float(limits[_GRIPPER_JOINT].position_max) - self._grip_closed
-        tolerance = min(limits[i].position_tolerance for i in range(_ARM_JOINTS))
-        self._arrived_tol = float(tolerance) * _ARRIVED_SHARE
+        self._lower = np.array([limits[i].position_min for i in range(ARM_JOINTS)])
+        self._upper = np.array([limits[i].position_max for i in range(ARM_JOINTS)])
+        self._grip_closed = float(limits[GRIPPER_JOINT].position_min)
+        self._grip_travel = float(limits[GRIPPER_JOINT].position_max) - self._grip_closed
+        tolerance = min(limits[i].position_tolerance for i in range(ARM_JOINTS))
+        self._arrived_tol = float(tolerance) * ARRIVED_SHARE
         self.fault: DeviceFault | None = None
         output = driver.get_robot_output()
         self.q = np.asarray(output.joint.arm.positions, dtype=np.float64)
@@ -124,19 +110,17 @@ class _Arm:
         stamp = int(output.header.timestamp)
         if stamp != self._stamp:
             self._stamp, self._stamp_at = stamp, now
-        elif now - self._stamp_at > _STALE_AFTER_S:
+        elif now - self._stamp_at > STALE_AFTER_S:
             self._hold(f'The leader at {self._ip} sent no telemetry for {now - self._stamp_at:.2f} s')
             return
         self.q = np.asarray(output.joint.arm.positions, dtype=np.float64)
         self._joints.emit(self.q)
-        travelled = (float(output.joint.gripper.position) - self._grip_closed) / self._grip_travel
-        # The reading sits a little outside the joint range at either end, and the port carries 0..1
-        self._grip.emit(float(np.clip(1.0 - travelled, 0.0, 1.0)))
+        self._grip.emit(grip_of(float(output.joint.gripper.position), self._grip_closed, self._grip_travel))
 
     def free(self) -> None:
         """Hold the weight of the arm, and leave each joint free in the hand."""
         self._driver.set_all_modes(trossen_arm.Mode.external_effort)
-        self._driver.set_all_external_efforts([0.0] * (_ARM_JOINTS + 1), 0.0, False)
+        self._driver.set_all_external_efforts([0.0] * (ARM_JOINTS + 1), 0.0, False)
 
     def reopen(self) -> None:
         """Open a new session in place of the one that dropped, free the arm, and clear the fault."""
@@ -147,7 +131,7 @@ class _Arm:
         # replacement still has to be opened
         except trossen_arm.RuntimeError as exc:
             logger.error(f'The old session with the leader at {self._ip} did not close: {exc}')
-        _configure(self._driver, self._ip, _RECONNECT_TIMEOUT_S)
+        configure(self._driver, self._ip, RECONNECT_TIMEOUT_S, _END_EFFECTOR)
         self.free()
         self.fault = None
         self._stamp, self._stamp_at = None, self._clock.now()
@@ -165,7 +149,7 @@ class _Arm:
         try:
             self._driver.set_arm_modes(trossen_arm.Mode.position)
             self._driver.set_arm_positions(target.tolist(), Pace.move_time(self.q, target), False)
-            deadline = self._clock.now() + _MOVE_TIMEOUT_S
+            deadline = self._clock.now() + MOVE_TIMEOUT_S
             while True:
                 yield self.limiter.wait()
                 self.read()
@@ -199,8 +183,8 @@ class _Arm:
         them. A move on an arm that holds a fault opens a new session first."""
         with pimm.calls.raise_to(call):
             asked = np.asarray(call.request.positions, dtype=np.float64)
-            if asked.shape != (_ARM_JOINTS,) or not np.all(np.isfinite(asked)):
-                raise ValueError(f'a leader takes {_ARM_JOINTS} finite joint positions, not {asked}')
+            if asked.shape != (ARM_JOINTS,) or not np.all(np.isfinite(asked)):
+                raise ValueError(f'a leader takes {ARM_JOINTS} finite joint positions, not {asked}')
             if self.fault is not None:
                 self.reopen()
             target = np.clip(asked, self._lower, self._upper)

@@ -18,6 +18,7 @@ from positronic.drivers.roboarm.ik import frame_transform
 from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_trossen_model
 from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.drivers.roboarm.trossen import controller as trossen_controller
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
@@ -31,7 +32,7 @@ JOGGED = np.array([0.2, 0.4, 0.3, 0.0, 0.1, 0.0])
 # Mid-range on every joint. The arm rests on the lower limit of joints 1 and 2, where Cartesian targets have
 # no solution in half the directions, so every Cartesian test starts from here instead.
 HOME = np.array([0.0, 1.571, 1.178, 0.0, 0.0, 0.0])
-ARM = trossen_driver._ARM_JOINTS
+ARM = trossen_controller.ARM_JOINTS
 
 
 class FakeArm(trossen_driver._FakeTrossen):
@@ -176,7 +177,7 @@ def test_the_fingers_are_never_asked_for_more_than_they_may_travel_in_a_tick():
     grip.push(0.0)  # from closed to fully open in one message
     next(loop)
 
-    travelled = abs(arm.gripper_goals[-1] - was) * trossen_driver._HZ
+    travelled = abs(arm.gripper_goals[-1] - was) * trossen_controller.HZ
     assert travelled < GRIP_SPEED_M_S, travelled
 
 
@@ -197,7 +198,7 @@ def test_an_open_lands_the_fingers_slowly_and_short_of_their_upper_limit():
 
     goals = np.array(arm.gripper_goals[start - 1 :])
     assert goals.max() <= GRIP_OPEN_M + 1e-12
-    speeds = np.abs(np.diff(goals)) * trossen_driver._HZ
+    speeds = np.abs(np.diff(goals)) * trossen_controller.HZ
     near_the_end = goals[1:] > GRIP_OPEN_M - 0.001
     assert speeds[near_the_end].max() < GRIP_SPEED_M_S / 5
 
@@ -300,7 +301,7 @@ def test_a_link_that_drops_while_the_run_waits_for_a_moving_arm_gets_a_new_sessi
 
     arm.frozen = True
     next(loop)
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
     next(loop)
@@ -346,7 +347,7 @@ def test_a_link_that_drops_on_the_way_home_gets_a_new_session_and_goes_home():
         next(loop)
 
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
     next(loop)
@@ -403,7 +404,7 @@ def test_a_new_session_on_an_arm_too_fast_to_take_waits_for_it_to_slow():
     _homed(loop)
 
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     arm.velocities = np.full(ARM, 10.0)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
@@ -528,7 +529,7 @@ def test_a_setpoint_never_asks_a_joint_for_more_than_it_may_travel_in_a_tick():
         next(loop)
 
     per_tick = np.array([limit.velocity_max for limit in arm.get_joint_limits()[:ARM]])
-    per_tick = per_tick * trossen_pace.DEFAULT_PACE_LIMITS.commanded_share / trossen_driver._HZ
+    per_tick = per_tick * trossen_pace.DEFAULT_PACE_LIMITS.commanded_share / trossen_controller.HZ
     steps = np.abs(np.diff(np.array([goal[:ARM] for goal in arm.goals]), axis=0))
     assert np.all(steps <= per_tick + 1e-9), steps.max(axis=0)
 
@@ -634,7 +635,7 @@ def test_an_arm_that_stops_streaming_reads_error_though_the_read_still_answers()
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     assert states.emitted[-1][1].status == RobotStatus.ERROR
 
@@ -1126,7 +1127,7 @@ def test_a_park_that_the_link_drops_in_is_tried_again_on_a_new_session():
     for _ in range(5):  # the run is on its way to rest
         next(loop)
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
     next(loop)
@@ -1940,7 +1941,7 @@ def test_a_stream_of_poses_the_arm_cannot_follow_says_so_once(caplog, monkeypatc
     for tick in range(5):
         commands.push(command.CartesianPosition(geom.Transform3D(np.array([0.4, 0.001 * tick, 0.2]))))
         next(loop)
-        clock.advance(1.0 / trossen_driver._HZ)
+        clock.advance(1.0 / trossen_controller.HZ)
 
     assert caplog.text.count('not applied') == 1
 
@@ -1989,7 +1990,7 @@ def test_fingers_that_read_past_the_open_end_at_connect_come_back_at_their_pace(
     _homed(loop)
 
     sent = np.array([reading, *arm.fingers])
-    assert np.abs(np.diff(sent)).max() * trossen_driver._HZ <= GRIP_SPEED_M_S
+    assert np.abs(np.diff(sent)).max() * trossen_controller.HZ <= GRIP_SPEED_M_S
     assert sent[-1] == pytest.approx(GRIP_OPEN_M)
 
 
