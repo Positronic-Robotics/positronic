@@ -48,8 +48,9 @@ from positronic.vendors.optimist.task_graph import (
     Checker,
     CheckerError,
     CheckerModel,
-    GraphWalk,
+    Snapshot,
     TaskGraphs,
+    Walk,
     load_task_graphs,
 )
 from positronic.vendors.optimist.wire import (
@@ -77,25 +78,26 @@ UPLOAD_SIZE = (640, 480)
 
 
 class _Episode:
-    """One session: its history, when its next chunk is due, and the walk of its task graph in that mode."""
+    """One session: its history, when its next chunk is due, and the walk of its prompts in a walk mode."""
 
-    def __init__(self, walk: GraphWalk | None, on_done: OnDone, chunk_s: float, settle: Settle, horizon_s: float):
+    def __init__(self, walk: Walk | None, on_done: OnDone, chunk_s: float, settle: Settle, horizon_s: float):
         self.history = History(horizon_s)
         self.clock = ChunkClock(chunk_s, settle)
         self.walk = walk
         self.on_done = on_done
-        # Whether the walk's step played a chunk that the checker has not seen.
+        # Whether the walk's last prompt played a chunk that the walk has not seen.
         self.unchecked = False
 
     @property
     def done(self) -> bool:
-        return self.walk is not None and self.walk.step is None
+        return self.walk is not None and self.walk.done
 
-    def prompt(self, task: str) -> str:
+    def prompt(self, task: str, now: Snapshot) -> str | None:
+        """The prompt of the chunk that is due at `now`, or `None` for no chunk: the walk is done, or it waits."""
         if self.walk is None:
             return now_next_prompt(task_text(task), None)
-        assert self.walk.step is not None, 'A done walk has no prompt'
-        return self.walk.step.prompt
+        played, self.unchecked = self.unchecked, False
+        return self.walk.prompt(now, played)
 
     def after_done(self) -> list[dict[str, Any]] | None:
         """The row that ends the run, or no new chunk, so the arms hold their last targets."""
@@ -120,7 +122,7 @@ class OptimistModel(Model):
         self._task_graphs = task_graphs
         self._episodes: dict[str, _Episode] = {}
 
-    def _walk(self, mode: PromptMode, task: str) -> GraphWalk | None:
+    def _walk(self, mode: PromptMode, task: str) -> Walk | None:
         if mode is PromptMode.INSTRUCTION:
             return None
         if self._task_graphs is None:
@@ -147,12 +149,9 @@ class OptimistModel(Model):
             return episode.after_done()
         if not (episode.history.covers(time_ns) and episode.clock.due(time_ns, episode.history)):
             return None
-        if episode.walk is not None and episode.unchecked:
-            episode.walk.after_chunk(obs[optimist.FRAMES])
-            episode.unchecked = False
-            if episode.done:
-                return episode.after_done()
-        prompt = episode.prompt(obs[optimist.TASK])
+        prompt = episode.prompt(obs[optimist.TASK], Snapshot(time_ns, obs[optimist.FRAMES], obs[optimist.POSES]))
+        if prompt is None:
+            return episode.after_done() if episode.done else None
         actions = self._server.infer(request(episode.history, self._server.metadata.state_lags, prompt))
         episode.clock.asked(obs[optimist.CALL_ID], time_ns)
         episode.unchecked = True
