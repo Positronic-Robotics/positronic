@@ -52,7 +52,19 @@ def _probe(layout: dict, rig: yam_rig.RigYamRobotConfig) -> dict:
         joint.qvel = 0.0
     twin.step(_steps(_DROP_S))
     dropped = {'items': twin.items_in_tote(), 'success': twin.success()}
-    return {'at_reset': at_reset, 'settle': settle, 'dropped': dropped}
+    model = twin.model
+    pairs = []
+    for a, b, solref in zip(model.pair_geom1, model.pair_geom2, model.pair_solref, strict=True):
+        for obj, finger in ((a, b), (b, a)):
+            bottle = model.body(int(model.geom_bodyid[obj])).name
+            if bottle in twin.bottles:
+                pairs.append({
+                    'bottle': bottle,
+                    'collides': bool(model.geom_contype[obj] or model.geom_conaffinity[obj]),
+                    'finger': model.geom(int(finger)).name,
+                    'solref': solref.tolist(),
+                })
+    return {'at_reset': at_reset, 'settle': settle, 'dropped': dropped, 'pairs': pairs}
 
 
 def main() -> None:
