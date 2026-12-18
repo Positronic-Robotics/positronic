@@ -2340,6 +2340,21 @@ def test_the_record_gives_each_step_the_stereo_views_that_the_policy_got_at_that
     assert [(recorded(LEFT, step), recorded(RIGHT, step)) for step in range(len(views))] == views
 
 
+def test_the_record_stamps_both_views_of_a_stereo_pair_on_the_harness_timeline_at_the_time_that_it_pairs_them():
+    _, dataset = _stereo_steps(list(STEREO_EMITS), steps=5)
+    records = dataset.episodes[0].records
+
+    def recorded(name: str, world_ns: int) -> int:
+        return int([data for signal, data, ts in records if signal == name and ts[HARNESS_WORLD] <= world_ns][-1][0])
+
+    stamps = sorted({ts[HARNESS_WORLD] for signal, _, ts in records if signal in (LEFT, RIGHT)})
+    # A reader of the record at any harness time, as a replay, finds the views of one grab.
+    assert [(recorded(LEFT, ns), recorded(RIGHT, ns)) for ns in stamps] == [(1, 1), (2, 2), (3, 3)]
+    assert stamps == [0, 20_000_000, 40_000_000]
+    # Each view keeps the capture time of its own grab.
+    assert all(ts[CAPTURE_TIME] == int(data[0]) for signal, data, ts in records if signal in (LEFT, RIGHT))
+
+
 def test_a_call_on_an_older_stereo_pair_carries_the_age_of_that_pair(tmp_path: Path):
     class SubmitAtTheSecondStep(Policy):
         def run(self, runtime: Runtime) -> PolicyRun:

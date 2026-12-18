@@ -735,12 +735,14 @@ class Harness(pimm.ControlSystem):
         message: pimm.Message,
         values: dict[str, Any],
         timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
+        at: pimm.Time | None = None,
     ) -> None:
-        """Record ``values``, which the harness converted from ``message``, with the number of the current step."""
+        """Record ``values``, which the harness converted from ``message``, with the number of the current step. On the
+        harness timelines, the sample takes the time of ``message``, or ``at`` where it is given."""
         if self._writer is None:
             return
-        stamp = message.time
-        if not message.updated:
+        stamp = message.time if at is None else at
+        if at is None and not message.updated:
             assert self._clock is not None, 'an episode records only inside run'
             # A held message arrived before this read, so it records at the read.
             stamp = emission_time(self._clock)
@@ -798,9 +800,11 @@ class Harness(pimm.ControlSystem):
             return
         left_values, right_values = self._obs_by_signal[image], self._obs_by_signal[right]
         assert isinstance(left_values, dict) and isinstance(right_values, dict), 'a view with a capture time has values'
+        # Both views take the pairing time on the harness timelines, so a reader of the record never mixes two grabs.
+        paired_at = None if self._clock is None else emission_time(self._clock)
         for name in (image, right):
             if (unpaired := self._unpaired.pop(name, None)) is not None:
-                self._record(*unpaired, timing)
+                self._record(*unpaired, timing, at=paired_at)
         frame_ns = self._frame_ns_by_signal.get(image)
         self._stereo_pairs[image] = _StereoPair(left_values | right_values, capture_ns, frame_ns)
 
