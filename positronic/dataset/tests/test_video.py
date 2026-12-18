@@ -23,21 +23,6 @@ from positronic.dataset.vector import RECORDED_TIME, SIGNAL_VERSION, SIGNAL_VERS
 from positronic.dataset.video import FrameSize, LibavEncoder, VideoSignal, VideoSignalWriter, preferred_or_fallback
 
 
-def _opens(encoder: LibavEncoder) -> bool:
-    try:
-        encoder.ensure_available()
-    except (UnknownCodecError, RuntimeError):
-        return False
-    return True
-
-
-NVENC_OPENS = _opens(video_encoder.nvenc_h264.instantiate())
-QSV_OPENS = _opens(video_encoder.qsv_h264.instantiate())
-
-NEEDS_NVENC = pytest.mark.skipif(not NVENC_OPENS, reason='needs a GPU and driver that open an NVENC session')
-NEEDS_QSV = pytest.mark.skipif(not QSV_OPENS, reason='needs an Intel GPU and driver that open a Quick Sync session')
-
-
 @pytest.fixture
 def video_paths(tmp_path):
     """Create paths for video and index files."""
@@ -471,6 +456,22 @@ class TestLibavEncoder:
                 ssim += sum(plane_ssim(got, want) * want.size for got, want in pairs) / source.size
         mse = squared_error / (len(sources) * sources[0].size)
         return float(10 * np.log10(255**2 / mse)), ssim / len(sources)
+
+    @staticmethod
+    def _opens(encoder: LibavEncoder) -> bool:
+        try:
+            encoder.ensure_available()
+        except (UnknownCodecError, RuntimeError):
+            return False
+        return True
+
+    NEEDS_NVENC = pytest.mark.skipif(
+        not _opens(video_encoder.nvenc_h264.instantiate()), reason='needs a GPU and driver that open an NVENC session'
+    )
+    NEEDS_QSV = pytest.mark.skipif(
+        not _opens(video_encoder.qsv_h264.instantiate()),
+        reason='needs an Intel GPU and driver that open a Quick Sync session',
+    )
 
     @pytest.mark.parametrize(
         ('encoder', 'peer'),
