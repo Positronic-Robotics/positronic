@@ -290,3 +290,54 @@ def test_a_stop_during_a_move_answers_the_move_with_an_error_and_parks_the_arm(w
         answer.result()
     np.testing.assert_allclose(arm.arm_goals[-1], np.zeros(6))
     assert arm.mode is Mode.idle
+
+
+def test_a_move_that_pins_a_control_mode_is_refused_and_the_arm_stays_free(world: pimm.World):
+    """The leader runs only its native position law, so a move under another law is not a move it can make."""
+    bench = Bench(HandHeldArm(), world)
+    bench.tick()
+
+    answer = bench.move(
+        command.JointPosition(
+            START, mode=command.Impedance(kq=(1.0,) * 6, kqd=(0.1,) * 6, kx=(1.0,) * 6, kxd=(0.1,) * 6)
+        )
+    )
+    bench.until_done(answer)
+
+    with pytest.raises(NotImplementedError):
+        answer.result()
+    assert not bench.arm.arm_goals
+    assert bench.arm.mode is Mode.external_effort
+
+
+def test_a_move_that_waits_behind_a_move_that_a_stop_ends_is_refused_and_does_not_drive_the_arm(world: pimm.World):
+    arm = HandHeldArm()
+    bench = Bench(arm, world)
+    bench.tick()
+    first = bench.move(command.JointPosition(START))
+    second = bench.move(command.JointPosition(HELD))
+    bench.tick(3)
+
+    bench.finish()
+
+    for answer in (first, second):
+        with pytest.raises(RuntimeError, match='stop'):
+            answer.result()
+    assert [goal for goal in arm.arm_goals if not np.allclose(goal, np.zeros(6))] == [START.tolist()]
+
+
+def test_a_move_whose_arm_does_not_go_free_on_arrival_answers_the_fault(world: pimm.World):
+    """An arm left in position mode fights the hand on it, so the move is not a success."""
+    arm = HandHeldArm()
+    bench = Bench(arm, world)
+    bench.tick()
+    answer = bench.move(command.JointPosition(START))
+    bench.tick()
+    arm.write_raises = trossen_leader.trossen_arm.RuntimeError('Broken pipe')
+
+    bench.until_done(answer)
+
+    with pytest.raises(DeviceFault):
+        answer.result()
+    [fault] = bench.faults(bench.joints)
+    assert fault.kind is FaultKind.ARM
