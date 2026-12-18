@@ -79,7 +79,7 @@ A session picks the mode with the `mode` query parameter. Each command defaults 
   `on_yes` step. A step that plays `--model.max_chunks` chunks (5) with no yes goes to its `on_limit` step. A reply
   that is not yes or no, a checker failure, or a chunk that the client cuts short (`replan_now`) runs the step again,
   as a new loop. A step that runs `max_visits` loops goes to its `on_exhausted` step. The `done` target ends the
-  episode.
+  walk, and the rig sets what follows (below).
 
 The adapter does not ask a step's `fail_if` question and does not follow `on_failure`. It refuses a graph whose step
 targets the `planner`, because it runs no planner model.
@@ -90,12 +90,12 @@ that is not a valid graph stops the load with an error that names the directory 
 ## Rigs
 
 A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`. Each
-command sets a default. The rig sets the answer after the task graph is done:
+command sets a default. The rig sets what follows after the task graph is done. The episode ends by its own rule:
 
 | `rig` | After the graph is done |
 | --- | --- |
-| `abc_sim` | no new chunk: the arms hold their last targets. The sim scores the episode at its own end, so a policy end would lose its verdict |
-| `yam` | a row with `end` set to `complete`. The client ends the run on it (`EndOnField`) |
+| `abc_sim` | no new chunk: the arms hold their last targets. The sim scores the episode at its own end |
+| `yam` | the prompt is `Now: <task>.` for the rest of the episode, as in the `instruction` mode. The walk often runs out of steps with time left |
 
 The rig also sets the window of the top camera: the share of the largest box of the tile's aspect (`scale`), and where
 the window sits in the free columns and rows (`horizontal_position`, `vertical_position`, 0 at the left and the top).

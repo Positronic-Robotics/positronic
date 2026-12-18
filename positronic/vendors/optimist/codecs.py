@@ -165,13 +165,12 @@ class PromptMode(StrEnum):
 
 
 class OnDone(StrEnum):
-    """What a session answers after the task graph ends the episode."""
+    """What a session does after its task graph is done. The episode ends by its own rule."""
 
-    # The row that ends the run.
-    END = 'end'
-    # No new chunk, so the arms hold the last targets until the episode ends by its own rule: a sim scores the episode
-    # at its own end.
+    # No new chunk, so the arms hold the last targets: a sim scores the episode at its own end.
     HOLD = 'hold'
+    # The prompt is `Now: <task>.` for the rest of the episode, as in `PromptMode.INSTRUCTION`.
+    INSTRUCTION = 'instruction'
 
 
 def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:
@@ -266,9 +265,9 @@ class OptimistObservationCodec(Codec):
         return {optimist.MODE: self._mode.value, optimist.ON_DONE: self._on_done.value}
 
 
-# What each rig answers after the task graph is done. The ABC sim scores an episode at its own end, so a policy end
-# would lose its verdict.
-ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.END}
+# What each rig does after the task graph is done. On the YAM rig the walk often runs out of steps with time left, so
+# the episode goes on with the task as the prompt.
+ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.INSTRUCTION}
 
 
 @cfn.config(mode=PromptMode.INSTRUCTION)

@@ -18,7 +18,6 @@ from typing import Any
 
 import configuronic as cfn
 import numpy as np
-from eval_vocabulary.episode import PolicyEnd
 from platform_client.policy_container import WARMUP_DEADLINE_S
 from websockets.exceptions import WebSocketException
 
@@ -77,8 +76,6 @@ from positronic.vendors.optimist.wire import (
 
 logger = logging.getLogger(__name__)
 
-# The row that ends the run, after the task graph is done.
-END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
 # The client asks for a sample at this rate, and the server keeps the history of the samples. The rig's step and the
 # one call at a time move the samples off this grid (README).
 SAMPLE_FPS = 20.0
@@ -116,7 +113,8 @@ class _Episode:
         self.history = History(self._horizon_s)
 
     @property
-    def done(self) -> bool:
+    def holds(self) -> bool:
+        """Whether the walk is done and the arms hold their last targets."""
         return self.walk is not None and self.walk.step is None
 
     def prompt(self, task: str) -> str:
@@ -125,9 +123,24 @@ class _Episode:
         assert self.walk.step is not None, 'A done walk has no prompt'
         return self.walk.step.prompt
 
-    def after_done(self) -> list[dict[str, Any]] | None:
-        """The row that ends the run, or no new chunk, so the arms hold their last targets."""
-        return [END_ROW] if self.on_done is OnDone.END else None
+    def cut_short(self) -> None:
+        """End the loop of the walk's step with no answer: the client cut the last chunk short."""
+        if self.walk is not None and self.unchecked:
+            self.walk.cut_short()
+            self._after_walk()
+        self.unchecked = False
+
+    def check(self, frames: dict[codecs.Camera, np.ndarray]) -> None:
+        """Ask the checker about the last chunk of the walk's step, which `frames` show."""
+        if self.walk is not None and self.unchecked:
+            self.walk.after_chunk(frames)
+            self._after_walk()
+        self.unchecked = False
+
+    def _after_walk(self) -> None:
+        if self.walk is not None and self.walk.step is None and self.on_done is OnDone.INSTRUCTION:
+            logger.info('The task graph is done: the task is the prompt for the rest of the episode')
+            self.walk = None
 
 
 class OptimistModel(Model):
@@ -137,7 +150,7 @@ class OptimistModel(Model):
     moves of the sweep, each when it is due. When the next chunk is due, the call asks Optimist for a chunk and
     answers its first `executed_actions` rows. Every other call answers `None`, so the client plays on.
     In the task-graph mode, the call first asks the checker about the step of the last chunk. After the graph is done,
-    each call answers as the `on_done` of the session says.
+    the session goes on as its `on_done` says.
     """
 
     def __init__(
@@ -175,24 +188,20 @@ class OptimistModel(Model):
         time_ns = obs[optimist.TIME_NS]
         if obs[optimist.REPLAN]:
             episode.clock.drop()
-            if episode.walk is not None and episode.unchecked:
-                episode.walk.cut_short()
-                episode.unchecked = False
+            episode.cut_short()
         episode.clock.finished(obs[optimist.FINISHED_CALLS])
         current = Sample(time_ns, obs[optimist.COMPOSITE], obs[optimist.POSES])
         episode.add(current)
-        if episode.done:
-            return episode.after_done()
+        if episode.holds:
+            return None
         if episode.sweep_moves:
             return self._sweep_move(episode, current, obs[optimist.CALL_ID])
         history_ns = episode.history_clock.time_ns
         if not (episode.history.covers(history_ns) and episode.clock.due(time_ns, episode.live)):
             return None
-        if episode.walk is not None and episode.unchecked:
-            episode.walk.after_chunk(obs[optimist.FRAMES])
-            episode.unchecked = False
-            if episode.done:
-                return episode.after_done()
+        episode.check(obs[optimist.FRAMES])
+        if episode.holds:
+            return None
         prompt = episode.prompt(obs[optimist.TASK])
         lags_s = self._server.metadata.state_lags
         actions = self._server.infer(request(current, episode.history, history_ns, lags_s, prompt))

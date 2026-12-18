@@ -602,9 +602,8 @@ def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes
     prompts = [sent['prompt'] for sent in _session_requests(stand_in)]
     lift, place = 'Now: lift the cup. Next: place the cup.', 'Now: place the cup.'
     # The checker answers no, then gives no answer, which runs the step again, then yes twice.
-    assert prompts == [lift, lift, lift, place]
-    assert [len(reply) for reply in replies[:4]] == [45] * 4
-    assert replies[4] == [{policy_keys.END: 'complete'}]
+    assert prompts == [lift, lift, lift, place, f'Now: {TASK}.']
+    assert [len(reply) for reply in replies] == [45] * 5
     questions = [body['messages'][0]['content'] for body in _session_questions(checker)]
     assert [len(content) for content in questions] == [3, 3, 3, 4]
     assert questions[0][0]['text'].endswith(
@@ -613,6 +612,23 @@ def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes
     assert '(left wrist camera), [attached frame 2] (right wrist camera)' in questions[3][0]['text']
     assert questions[0][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
     assert _session_questions(checker)[0]['response_format']['json_schema']['strict'] is True
+
+
+def test_on_the_yam_rig_after_the_graph_is_done_the_task_is_the_prompt_for_the_rest_of_the_episode(
+    start_server, graphs_dir
+):
+    stand_in = OptimistStandIn()
+    checker = _checker(YES, YES)
+    with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
+        with _session(start_server, model, 'rig=yam&mode=task_graph') as session:
+            client = _Client(session)
+            replies = [client.until_reply() for _ in range(5)]
+            replanned = client.step(**{policy_keys.REPLAN_NOW: True})
+
+    lift, place, task = 'Now: lift the cup. Next: place the cup.', 'Now: place the cup.', f'Now: {TASK}.'
+    assert [sent['prompt'] for sent in _session_requests(stand_in)] == [lift, place, task, task, task, task]
+    assert [len(reply) for reply in [*replies, replanned]] == [45] * 6
+    assert len(_session_questions(checker)) == 2
 
 
 def test_a_chunk_that_the_client_cuts_short_runs_its_step_again_with_no_question(start_server, graphs_dir):

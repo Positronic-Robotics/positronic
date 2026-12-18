@@ -8,7 +8,7 @@ end of its loop. A loop plays one chunk after the other, and asks the checker af
 - after `max_chunks` chunks with no yes: the walk goes to `on_limit`;
 - on another answer, a checker failure, or a chunk that the client cuts short: the step runs again.
 
-A target is a step id, or `done`, which ends the episode. A step runs at most `max_visits` loops; after that the walk
+A target is a step id, or `done`, which ends the walk. A step runs at most `max_visits` loops; after that the walk
 goes to its `on_exhausted` target. These are the rules of Optimist's `task_graph.GraphRunner`, with no planner model
 and no failure question.
 """

@@ -216,6 +216,6 @@ def test_the_sample_carries_the_timing_of_the_client_stack_and_the_settings_of_t
     assert encoded[optimist.FINISHED_CALLS] == {5: 0.5}
     assert encoded[optimist.REPLAN] is True
     assert encoded[optimist.MODE] is PromptMode.TASK_GRAPH
-    assert encoded[optimist.ON_DONE] is OnDone.END
+    assert encoded[optimist.ON_DONE] is OnDone.INSTRUCTION
     assert encoded[optimist.TASK] == TASK
     assert list(encoded[optimist.FRAMES]) == list(Camera)
