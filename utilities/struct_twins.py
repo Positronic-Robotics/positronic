@@ -278,6 +278,21 @@ def tree_name(root: Path) -> str:
     return url.removesuffix('.git').replace(':', '/').rsplit('/', 1)[-1]
 
 
+ClassAt = tuple[PurePosixPath, RawClass]  # a class and the file that holds it
+
+
+def _merge(orders: list[list[ClassAt]]) -> list[ClassAt] | None:
+    """The C3 merge of `orders`, as Python merges the orders of the bases of a class, or None where none is."""
+    merged, orders = [], [order for order in orders if order]
+    while orders:
+        head = next((o[0] for o in orders if not any(o[0] in rest[1:] for rest in orders)), None)
+        if head is None:
+            return None
+        merged.append(head)
+        orders = [rest for order in orders if (rest := order[1:] if order[0] == head else order)]
+    return merged
+
+
 class Tree:
     """The classes of one checkout's work tree by file, and the classes of the files that changed since `rev` there."""
 
@@ -314,43 +329,62 @@ class Tree:
         read = read_classes(self.root, [p for p in found if p not in self.now])
         return {p: self.now[p] if p in self.now else read[p] for p in found}
 
-    def _struct(self, path: PurePosixPath, raw: RawClass, files: dict, by_name: dict) -> Struct | None:
-        """`raw` as a `Struct`, with the fields of its bases in `files`, or None where it is not one."""
+    def _base(self, name: str, at: PurePosixPath, child: str, files: dict, by_name: dict) -> ClassAt | None:
+        """The class that the base `name` of the class `child` of `at` names, or None where none or several are.
+
+        It is the class of that name in the nearest scope around `child`, else the only one in the tree."""
+        scopes = child.split('.')[:-1]
+        here = {c.name: c for c in files.get(at, [])}
+        near = [here[q] for i in range(len(scopes), -1, -1) if (q := '.'.join([*scopes[:i], name])) in here]
+        hits = [(at, near[0])] if near else [h for h in by_name.get(_last(name), []) if _in_module(name, h[0])]
+        return hits[0] if len(hits) == 1 else None
+
+    def _order(self, class_at: ClassAt, files: dict, by_name: dict, done: dict, entered: set) -> list[ClassAt]:
+        """`class_at` and the classes it inherits from, in Python's method resolution order.
+
+        Where the bases have no such order, they come depth first and left to right. A base that leads back to a class
+        in `entered` is left out, and `done` keeps each order found."""
+        if class_at not in done:
+            entered.add(class_at)
+            path, raw = class_at
+            bases = [b for n in raw.bases if (b := self._base(n, path, raw.name, files, by_name)) and b not in entered]
+            orders = [self._order(base, files, by_name, done, entered) for base in bases]
+            entered.discard(class_at)
+            merged = _merge([*orders, bases])
+            done[class_at] = [
+                class_at,
+                *(merged if merged is not None else dict.fromkeys(k for o in orders for k in o)),
+            ]
+        return done[class_at]
+
+    def _struct(self, class_at: ClassAt, ancestors: list[ClassAt]) -> Struct | None:
+        """`class_at` as a `Struct`, with the fields of its `ancestors` in their order, or None where it is not one."""
+        path, raw = class_at
         kind, fields = raw.kind, {f.lstrip('_').lower() for f in raw.own}
-        inherited: dict[str, Ref] = {}
-        todo, seen = [(b, path, raw.name) for b in raw.bases], set()
-        while todo:
-            name, at, child = todo.pop()
-            # A base is the class of that name in the nearest scope around its subclass, else the only one in the tree.
-            scopes = child.split('.')[:-1]
-            here = {c.name: c for c in files.get(at, [])}
-            near = [here[q] for i in range(len(scopes), -1, -1) if (q := '.'.join([*scopes[:i], name])) in here]
-            hits = [(at, near[0])] if near else [h for h in by_name.get(_last(name), []) if _in_module(name, h[0])]
-            if len(hits) != 1 or (hits[0][0], hits[0][1].name) in seen:
-                continue
-            base_path, base = hits[0]
-            seen.add((base_path, base.name))
+        inherited: dict[str, Ref] = {}  # each field with the first ancestor that declares it
+        for base_path, base in ancestors:
             if kind in (Kind.PLAIN, Kind.OTHER) and base.kind.rank < kind.rank:
                 kind = base.kind
             for field in base.own:
                 inherited.setdefault(field.lstrip('_').lower(), Ref(self.name, base_path, base.name))
-            todo.extend((b, base_path, base.name) for b in base.bases)
         if kind is Kind.ENUM:  # members, also where only a custom enum base makes it an enum
             fields = {f.lstrip('_').lower() for f in raw.members}
         fields |= set(inherited)
         if kind is Kind.OTHER or len(fields) < 2:
             return None
-        refs = frozenset(Ref(self.name, base_path, name) for base_path, name in seen)
+        refs = frozenset(Ref(self.name, base_path, base.name) for base_path, base in ancestors)
         is_enum, names, given = kind is Kind.ENUM, frozenset(fields), frozenset(inherited.items())
         return Struct(Ref(self.name, path, raw.name), raw.line, is_enum, names, given, refs, raw.nolint)
 
     def structs(self, files: dict[PurePosixPath, list[RawClass]]) -> dict[Ref, Struct]:
         """Each struct of `files` (`self.files`, or the tree at `rev`) by its ref, with the fields of its bases."""
-        by_name: dict[str, list[tuple[PurePosixPath, RawClass]]] = {}
+        by_name: dict[str, list[ClassAt]] = {}
         for path, found in files.items():
             for raw in found:
                 by_name.setdefault(raw.name.rsplit('.', 1)[-1], []).append((path, raw))
-        structs = (self._struct(path, raw, files, by_name) for path, found in files.items() for raw in found)
+        done: dict[ClassAt, list[ClassAt]] = {}
+        classes = [(path, raw) for path, found in files.items() for raw in found]
+        structs = (self._struct(k, self._order(k, files, by_name, done, set())[1:]) for k in classes)
         return {s.ref: s for s in structs if s is not None}
 
     @property

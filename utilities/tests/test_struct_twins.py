@@ -195,6 +195,17 @@ def test_a_base_named_with_its_class_is_found_in_that_class():
     assert _structs(source)['Child'] == {'sku', 'qty'}
 
 
+def test_an_inherited_field_comes_from_the_first_class_that_declares_it_in_python_order():
+    found = _struct_map(
+        'class Left(BaseModel):\n    x: int\n    y: int\nclass Right(BaseModel):\n    x: int\n    y: int\n'
+        'class A(Left, Right):\n    pass\nclass B(Left):\n    pass\n'
+        'class L(Left):\n    pass\nclass R(Left):\n    x: int\n    y: int\n'
+        'class D(L, R):\n    pass\nclass E(R):\n    pass\n'
+    )
+    assert struct_twins.score(found['A'], found['B'], {}) == (0.0, frozenset())
+    assert struct_twins.score(found['D'], found['E'], {}) == (0.0, frozenset())
+
+
 def test_a_dotted_base_is_the_class_in_the_module_of_that_name():
     found = _tree_structs({
         'pkg/meta.py': 'class Module(BaseModel):\n    path: str\n    name: str\n',
