@@ -13,7 +13,6 @@ from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
-from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import SOLVERS
 from positronic.policy.codecs import (
     ACTION,
@@ -24,7 +23,7 @@ from positronic.policy.codecs import (
     lerobot_image,
     lerobot_vector,
 )
-from positronic.policy.codecs.action import IKJointsAction
+from positronic.policy.codecs.action import AbsoluteJointsAction, IKJointsAction
 from positronic.vendors.dreamzero import roboarena
 
 IMAGE_WIDTH = 320
@@ -148,6 +147,7 @@ class DreamZeroActionCodec(Codec):
         self._tgt_joints_key = tgt_joints_key
         self._tgt_grip_key = tgt_grip_key
         self._num_joints = num_joints
+        self._decoder = AbsoluteJointsAction(tgt_joints_key, tgt_grip_key, num_joints)
 
         self._training_meta = {
             LEROBOT_FEATURES: {
@@ -175,10 +175,7 @@ class DreamZeroActionCodec(Codec):
         return transforms.concat(joints, grip, timelines=(timeline,), dtype=np.float32)
 
     def _decode_single(self, data: dict) -> dict:
-        action = data[ACTION]
-        joints = action[: self._num_joints]
-        grip = action[self._num_joints].item()
-        return {keys.ROBOT_COMMAND: command.JointPosition(positions=joints), keys.TARGET_GRIP: grip}
+        return self._decoder.decode(data)
 
     @property
     def training_encoder(self):

@@ -66,6 +66,12 @@ def _joint_targets(values: Mapping[str, Any], channel: str, num_joints: int) -> 
     return np.asarray(target.positions, dtype=np.float32).reshape(num_joints)
 
 
+def _finite(values: np.ndarray, what: str) -> np.ndarray:
+    if not np.isfinite(values).all():
+        raise ValueError(f'{what} must be finite, got {values}')
+    return values
+
+
 def _command_channels(suffix: str | None) -> tuple[str, str]:
     return keys.arm_channel(keys.ROBOT_COMMAND, suffix), keys.arm_channel(keys.TARGET_GRIP, suffix)
 
@@ -114,12 +120,9 @@ class JointPositionAction(CommandsPathCodec):
     def _decode_single(self, data: dict) -> dict:
         if not data or _channel_absent(data, self._channel_suffix, self._joints_key, self._grip_key):
             return {}
-        return {
-            self._command: command.JointPosition(
-                positions=np.asarray(data[self._joints_key]).reshape(self._num_joints)
-            ),
-            self._grip: np.asarray(data[self._grip_key]).item(),
-        }
+        positions = _finite(np.asarray(data[self._joints_key]).reshape(self._num_joints), self._joints_key)
+        grip = _finite(np.asarray(data[self._grip_key]).reshape(1), self._grip_key)
+        return {self._command: command.JointPosition(positions=positions), self._grip: grip.item()}
 
     def to_spec(self):
         args = {
@@ -284,6 +287,7 @@ class AbsoluteJointsAction(CommandsPathCodec):
         action_vector = np.asarray(data[self._action])
         if action_vector.shape != (self.num_joints + 1,):
             raise ValueError(f'Expected action vector of size {self.num_joints + 1}, got shape {action_vector.shape}')
+        _finite(action_vector, self._action)
 
         joint_positions = action_vector[: self.num_joints]
         target_grip = action_vector[-1].item()
