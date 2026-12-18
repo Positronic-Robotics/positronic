@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import logging
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -355,13 +356,19 @@ def test_a_busy_server_gets_the_request_again_on_the_same_connection(monkeypatch
     assert stand_in.connections == 2
 
 
-def test_a_server_that_stays_busy_fails_the_request(monkeypatch):
-    monkeypatch.setattr(wire, 'BUSY_WAIT_S', 0.0)
-    stand_in = OptimistStandIn(busy=wire.BUSY_RETRIES + 1)
+def test_a_server_that_stays_busy_fails_the_request_after_the_busy_timeout(monkeypatch):
+    monkeypatch.setattr(wire, 'BUSY_WAIT_S', 0.05)
+    stand_in = OptimistStandIn(busy=1000)
+    with stand_in.serve() as url:
+        optimist = OptimistServer(url, Timeouts(busy_s=0.3))
+        started = time.monotonic()
+        with pytest.raises(OptimistError, match='Server busy'):
+            optimist.infer(server.warm_request(optimist.metadata))
+        waited_s = time.monotonic() - started
+        optimist.close()
 
-    with pytest.raises(OptimistError, match='Server busy'):
-        _infer_once(stand_in)
-    assert len(stand_in.requests) == wire.BUSY_RETRIES + 1
+    assert 0.3 <= waited_s < 2.0
+    assert len(stand_in.requests) > 1
 
 
 def test_a_request_on_a_connection_that_the_server_closed_goes_on_a_new_one():

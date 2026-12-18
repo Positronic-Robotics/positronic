@@ -214,6 +214,7 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
     graphs_dir=None,
     checker_url='http://127.0.0.1:8856',
     checker_model=CHECKER_MODEL,
+    checker_timeout_s=60.0,
     max_chunks=5,
     settle=cfn.Config(Settle),
     timeouts=cfn.Config(Timeouts),
@@ -224,26 +225,28 @@ def optimist_model(
     graphs_dir: str | None,
     checker_url: str,
     checker_model: str,
+    checker_timeout_s: float,
     max_chunks: int,
     settle: Settle,
     timeouts: Timeouts,
 ) -> OptimistModel:
     """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
 
-    With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir` and asks the
-    checker model `checker_model` at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop.
+    With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir`, asks the checker
+    model `checker_model` at `checker_url`, and waits `checker_timeout_s` for each answer. A step that plays
+    `max_chunks` chunks with no yes ends its loop.
     `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. The load
     reads the graphs, waits for each server, asks the checker one question, then sends Optimist one request, which
     compiles its model.
     """
     graphs = None if graphs_dir is None else load_task_graphs(Path(graphs_dir))
     optimist_down = (OSError, TimeoutError, WebSocketException, OptimistError)
-    _wait_for(lambda: server_metadata(url, timeout_s=5.0), optimist_down, f'The Optimist server at {url}')
+    _wait_for(lambda: server_metadata(url, timeouts.open_s), optimist_down, f'The Optimist server at {url}')
     server = OptimistServer(url, timeouts)
     task_graphs = None
     try:
         if graphs is not None:
-            checker = Checker(checker_url, checker_model)
+            checker = Checker(checker_url, checker_model, checker_timeout_s)
             task_graphs = TaskGraphs(graphs, checker, max_chunks)
             _wait_for(checker.probe, (CheckerError,), f'The checker at {checker_url}')
             run_with_progress(checker.warm, 'Warming up the checker')

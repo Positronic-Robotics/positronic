@@ -43,9 +43,8 @@ FPS = 30.0
 # The start of the text frame of a server that runs a request of another client. The server computed nothing for this
 # request, and the connection stays open (`websocket_client_policy.BUSY_ERROR_PREFIX`).
 BUSY_PREFIX = 'Server busy:'
-# The wait before each new try of a request that a busy server refused, and the most tries after the first.
+# The wait before each new try of a request that a busy server refused.
 BUSY_WAIT_S = 0.5
-BUSY_RETRIES = 20
 
 
 def bimanual_state(arms: Sequence[tuple[geom.Transform3D, float]]) -> np.ndarray:
@@ -191,11 +190,13 @@ def server_metadata(url: str, timeout_s: float) -> ServerMetadata:
 @dataclass(frozen=True)
 class Timeouts:
     """How long the transport waits, in seconds: to open a WebSocket and read the metadata, for the reply to a request,
-    and for the reply to the first request after a start, which compiles the model and takes minutes."""
+    for the reply to the first request after a start, which compiles the model and takes minutes, and for a busy
+    server, which runs the request of another client, before the request fails."""
 
     open_s: float = 30.0
     reply_s: float = 60.0
     compile_s: float = 1800.0
+    busy_s: float = 10.0
 
 
 class OptimistServer:
@@ -256,9 +257,8 @@ class OptimistServer:
         """Each try waits `timeout_s` for the reply."""
         data = serialize(request)
         reply = self._round_trip(data, timeout_s)
-        for _ in range(BUSY_RETRIES):
-            if not (isinstance(reply, str) and reply.startswith(BUSY_PREFIX)):
-                break
+        busy_until = time.monotonic() + self._timeouts.busy_s
+        while isinstance(reply, str) and reply.startswith(BUSY_PREFIX) and time.monotonic() < busy_until:
             logger.info('The Optimist server runs another request; it gets this one again in %.1f s', BUSY_WAIT_S)
             time.sleep(BUSY_WAIT_S)
             reply = self._round_trip(data, timeout_s)

@@ -10,7 +10,16 @@ import pytest
 from pydantic import ValidationError
 
 from positronic.vendors.optimist.codecs import Camera
-from positronic.vendors.optimist.task_graph import CHECKER_MODEL, DONE, Answer, Checker, GraphWalk, TaskGraph, View
+from positronic.vendors.optimist.task_graph import (
+    CHECKER_MODEL,
+    DONE,
+    Answer,
+    Checker,
+    CheckerError,
+    GraphWalk,
+    TaskGraph,
+    View,
+)
 from positronic.vendors.optimist.tests.optimist_stand_in import CheckerStandIn
 
 YES, NO, MAYBE = (json.dumps({'answer': answer}) for answer in ('yes', 'no', 'maybe'))
@@ -31,7 +40,7 @@ def _graph(*steps: dict) -> TaskGraph:
 def _walk(graph: TaskGraph, replies: list[str | None | int], max_chunks: int = 2) -> Iterator[GraphWalk]:
     stand_in = CheckerStandIn(replies)
     with stand_in.serve() as url:
-        checker = Checker(url, CHECKER_MODEL)
+        checker = Checker(url, CHECKER_MODEL, timeout_s=60.0)
         try:
             yield GraphWalk(graph, checker, max_chunks)
         finally:
@@ -107,8 +116,17 @@ def test_a_graph_whose_step_hands_the_decision_to_the_planner_is_refused():
 def test_the_checker_reads_its_reply_as_optimist_reads_it(text, answer, caplog):
     stand_in = CheckerStandIn([text])
     with stand_in.serve() as url, caplog.at_level(logging.WARNING):
-        checker = Checker(url, CHECKER_MODEL)
+        checker = Checker(url, CHECKER_MODEL, timeout_s=60.0)
         assert checker.ask('Is the cup in the air?', View.TOP, FRAMES) is answer
         checker.close()
 
     assert (answer is Answer.UNCERTAIN) == any('no yes or no' in record.message for record in caplog.records)
+
+
+def test_a_checker_answer_slower_than_the_checker_timeout_fails():
+    stand_in = CheckerStandIn([json.dumps({'answer': 'yes'})], reply_delay_s=0.5)
+    with stand_in.serve() as url:
+        checker = Checker(url, CHECKER_MODEL, timeout_s=0.1)
+        with pytest.raises(CheckerError, match='Timeout'):
+            checker.ask('Is the cup in the air?', View.TOP, FRAMES)
+        checker.close()

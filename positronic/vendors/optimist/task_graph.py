@@ -159,7 +159,6 @@ CHECKER_MODEL = 'inkling-2-mini'
 CHECKER_MAX_TOKENS = 1024
 CHECKER_TEMPERATURE = 1.0
 CHECKER_REASONING_EFFORT = 'low'
-CHECKER_TIMEOUT_S = 60.0
 # Optimist's client sends each picture to the checker as a JPEG of this quality.
 JPEG_QUALITY = 92
 # The question that the load asks the checker about a black picture, so that the first question of a step finds the
@@ -175,9 +174,9 @@ class Checker:
     """A checker model on an OpenAI-compatible server at `url`, which answers a yes/no question about pictures, as
     Optimist's `providers.yes_no` asks it."""
 
-    def __init__(self, url: str, model: str):
+    def __init__(self, url: str, model: str, timeout_s: float):
         self._model = model
-        self._client = httpx.Client(base_url=url, timeout=CHECKER_TIMEOUT_S)
+        self._client = httpx.Client(base_url=url, timeout=timeout_s)
 
     def probe(self) -> None:
         """Raise unless the server answers and serves the model."""

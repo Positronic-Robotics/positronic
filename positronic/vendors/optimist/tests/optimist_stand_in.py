@@ -187,10 +187,12 @@ class OptimistStandIn:
 @dataclass
 class CheckerStandIn:
     """A checker server on a free port of loopback. It answers each question with the next of `replies`, and records
-    each request body. A reply is the text of the model's message, or an HTTP error status."""
+    each request body. A reply is the text of the model's message, or an HTTP error status. Each answer waits
+    `reply_delay_s`."""
 
     replies: list[str | None | int]
     model: str = 'inkling-2-mini'
+    reply_delay_s: float = 0.0
     requests: list[dict[str, Any]] = field(default_factory=list)
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
@@ -212,6 +214,7 @@ class CheckerStandIn:
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 stand_in.requests.append(body)
                 reply = stand_in.replies.pop(0)
+                time.sleep(stand_in.reply_delay_s)
                 if isinstance(reply, int):
                     self.send_error(reply)
                     return
