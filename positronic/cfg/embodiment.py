@@ -33,15 +33,18 @@ if TYPE_CHECKING:
     gripper=positronic.cfg.hardware.gripper.robotiq,
     cameras=positronic.cfg.hardware.camera.droid,
 )
-def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = ()):
+def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = (), right: tuple[str, ...] = ()):
     """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras. static_meta records the ``meta`` of each camera
     under its image signal. ``depth`` names the image keys of the cameras whose depth images the embodiment observes,
-    each under its depth key (``keys.depth_of``). Each of these cameras needs a depth mode."""
+    each under its depth key (``keys.depth_of``). Each of these cameras needs a depth mode. ``right`` names the image
+    keys of the stereo cameras whose rectified right view the embodiment observes, each under its right view key
+    (``keys.right_of``)."""
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(gripper.grip, None),
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
         **{keys.depth_of(name): Observation(cameras[name].depth, Serializers.camera_images) for name in depth},
+        **{keys.right_of(name): Observation(cameras[name].right_frame, Serializers.camera_images) for name in right},
     }
     commands = {
         keys.ROBOT_COMMAND: Command(robot_arm.commands, Serializers.robot_command),
@@ -67,7 +70,9 @@ def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = ()):
 
 
 droid_3cam = droid.override(
-    cameras=positronic.cfg.hardware.camera.droid_3cam, depth=positronic.cfg.hardware.camera.franka_depth_cameras
+    cameras=positronic.cfg.hardware.camera.droid_3cam,
+    depth=positronic.cfg.hardware.camera.franka_depth_cameras,
+    right=positronic.cfg.hardware.camera.franka_right_cameras,
 )
 # DROID with no device behind it, for code that reads the embodiment's contract on a box without the vendor packages.
 droid_fake = droid.override(
