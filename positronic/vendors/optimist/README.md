@@ -99,8 +99,9 @@ each grasp point, and one line on how each arm moved since the last chunk call. 
 - `Done`: the episode ends, and the rig's answer after the end applies (below).
 
 The decision blocks the chunk call, and the arms hold their last targets while the planner thinks. The broker requests
-of one chunk call take at most 150 s, under the client's call timeout of 180 s. When a request fails or takes longer,
-the call answers no chunk, so the arms hold, and the adapter asks again 2 s later on the client's clock.
+of one chunk call take at most `--model.planner_budget_s` (150 s), under the client's call timeout of 180 s. When a
+request fails or takes longer, the call answers no chunk, so the arms hold. After a failed request, the adapter asks
+again `--model.planner_retry_s` (2 s) later on the client's clock.
 
 The adapter asks no failure question. Start the broker with `fail_check` off, so the planner writes no `fail_if`.
 

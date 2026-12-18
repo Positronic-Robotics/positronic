@@ -27,11 +27,6 @@ from positronic.vendors.optimist.wire import ARM_STATE_WIDTH, now_next_prompt
 
 logger = logging.getLogger(__name__)
 
-# The longest time that the broker requests of one chunk call take. It stays under the client's call timeout of 180 s
-# (`offboard.client.DEFAULT_INFER_TIMEOUT`), so the Optimist request of the call has time left.
-BROKER_BUDGET_S = 150.0
-# After a broker request fails, the walk waits this long on the client's clock before it asks again.
-RETRY_S = 2.0
 # Optimist's client tells the planner and the checker that each picture is the window of the policy's crop
 # (`link.CROPPED_NOTE`).
 CROPPED_NOTE = "Each camera's picture is cropped to the part of it the robot's policy sees."
@@ -79,7 +74,7 @@ class Broker:
             raise BrokerError(f'The broker failed: {reply["error"]}')
         return reply
 
-    def settings(self, timeout_s: float = 10.0) -> str:
+    def settings(self, timeout_s: float) -> str:
         """The label of the broker's settings: its planner, effort, checker and tools."""
         reply = self._ask({'kind': 'settings', 'set': {}}, timeout_s)
         if not isinstance(reply.get('settings'), str):
@@ -144,13 +139,24 @@ class PlannerWalk(Walk):
     clock. Each chunk plays `chunk_rows` rows; a `PolicyUntil` loop plays at most `max_chunks` chunks.
 
     A decision ends with a prompt or with `Done`. A `PolicyUntil` loop asks the broker's checker after each chunk, and
-    goes on with no decision while it answers no. Any other end of the loop goes back to the planner. When a broker
-    request fails or takes longer than `BROKER_BUDGET_S`, the walk gives no prompt, so the arms hold, and asks again
-    `RETRY_S` later.
+    goes on with no decision while it answers no. Any other end of the loop goes back to the planner. The broker
+    requests of one chunk call take at most `budget_s`. When a request fails or takes longer, the walk gives no prompt,
+    so the arms hold, and asks again `retry_s` later on the client's clock.
     """
 
-    def __init__(self, broker: Broker, task: str, start_ns: int, max_chunks: int, chunk_rows: int):
+    def __init__(
+        self,
+        broker: Broker,
+        task: str,
+        start_ns: int,
+        max_chunks: int,
+        chunk_rows: int,
+        budget_s: float,
+        retry_s: float,
+    ):
         self._broker = broker
+        self._budget_s = budget_s
+        self._retry_s = retry_s
         self._task = task
         self._start_ns = start_ns
         self._max_chunks = max_chunks
@@ -172,7 +178,7 @@ class PlannerWalk(Walk):
         return self._done
 
     def prompt(self, now: Snapshot, played: bool) -> str | None:
-        deadline = time.monotonic() + BROKER_BUDGET_S
+        deadline = time.monotonic() + self._budget_s
         if played:
             self._after_chunk(now, deadline)
         if self._command is None:
@@ -181,8 +187,8 @@ class PlannerWalk(Walk):
             try:
                 self._command = self._decide(now, deadline)
             except BrokerError as error:
-                logger.error('No planner decision; the arms hold for %.1f s: %s', RETRY_S, error)
-                self._retry_ns = now.time_ns + round(RETRY_S * NS)
+                logger.error('No planner decision; the arms hold for %.1f s: %s', self._retry_s, error)
+                self._retry_ns = now.time_ns + round(self._retry_s * NS)
                 return None
             self._retry_ns = None
             if self._command is None:
@@ -299,13 +305,16 @@ class PlannerWalk(Walk):
 
 
 class Planner:
-    """The broker of a server, its settings label, and the chunk cap of each `PolicyUntil` loop."""
+    """The broker of a server, its settings label, the chunk cap of each `PolicyUntil` loop, the most time of the
+    broker requests of one chunk call, and the wait after a failed request (`PlannerWalk`)."""
 
-    def __init__(self, broker: Broker, label: str, max_chunks: int):
+    def __init__(self, broker: Broker, label: str, max_chunks: int, budget_s: float, retry_s: float):
         self.broker = broker
         self.label = label
         self._max_chunks = max_chunks
+        self._budget_s = budget_s
+        self._retry_s = retry_s
 
     def walk(self, task: str, start_ns: int, chunk_rows: int) -> PlannerWalk:
         """A new episode of `task` that starts at `start_ns`, with chunks of `chunk_rows` rows."""
-        return PlannerWalk(self.broker, task, start_ns, self._max_chunks, chunk_rows)
+        return PlannerWalk(self.broker, task, start_ns, self._max_chunks, chunk_rows, self._budget_s, self._retry_s)

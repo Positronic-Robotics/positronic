@@ -19,7 +19,7 @@ from positronic import geom, keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.vendors import optimist
-from positronic.vendors.optimist import PLANNER, TASK_GRAPHS, codecs, planner, server, wire
+from positronic.vendors.optimist import PLANNER, TASK_GRAPHS, codecs, server, wire
 from positronic.vendors.optimist.codecs import Camera, Rig
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, Settle, frame_offsets_s
 from positronic.vendors.optimist.task_graph import CheckerError
@@ -695,13 +695,13 @@ def test_the_planner_mode_plays_the_prompts_of_the_planner_until_it_is_done(star
 def test_a_planner_that_fails_holds_the_arms_and_asks_again_after_the_retry_wait(start_server):
     stand_in = OptimistStandIn()
     broker = BrokerStandIn([{'error': 'RuntimeError: The planner exhausted its tool turns'}, policy('place the cup')])
-    with broker.serve() as path, _model(stand_in, planner_socket=str(path)) as model:
+    with broker.serve() as path, _model(stand_in, planner_socket=str(path), planner_retry_s=1.0) as model:
         with _session(start_server, model, 'mode=planner') as session:
             client = _Client(session)
             client.until_reply()
             answered = client.call - 1
 
-    assert answered == FIRST_CHUNK_CALL + round(planner.RETRY_S * server.SAMPLE_FPS)
+    assert answered == FIRST_CHUNK_CALL + round(1.0 * server.SAMPLE_FPS)
     assert len(broker.decision_requests) == 2
     assert [sent['prompt'] for sent in _session_requests(stand_in)] == ['Now: place the cup.']
 

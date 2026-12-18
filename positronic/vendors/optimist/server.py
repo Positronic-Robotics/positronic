@@ -16,6 +16,7 @@ Usage, with Optimist's policy server on port 8000
 
 import logging
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -236,6 +237,8 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
     checker_model=cfn.Config(CheckerModel),
     checker_timeout_s=60.0,
     planner_socket=None,
+    planner_budget_s=150.0,
+    planner_retry_s=2.0,
     max_chunks=5,
     settle=cfn.Config(Settle),
     timeouts=cfn.Config(Timeouts),
@@ -248,6 +251,8 @@ def optimist_model(
     checker_model: CheckerModel,
     checker_timeout_s: float,
     planner_socket: str | None,
+    planner_budget_s: float,
+    planner_retry_s: float,
     max_chunks: int,
     settle: Settle,
     timeouts: Timeouts,
@@ -257,7 +262,9 @@ def optimist_model(
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir`, asks the checker
     model `checker_model` at `checker_url` with its answer settings, and waits `checker_timeout_s` for each answer.
     With `planner_socket`, the server also runs the planner mode: it asks Optimist's planner broker on that Unix
-    socket. A loop that plays `max_chunks` chunks with no yes ends.
+    socket. The broker requests of one chunk call take at most `planner_budget_s`, which stays under the client's call
+    timeout of 180 s. After a failed request, the arms hold `planner_retry_s`. A loop that plays `max_chunks` chunks
+    with no yes ends.
     `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. The load
     reads the graphs, waits for each server, asks the checker one question, reads the settings of the broker, then
     sends Optimist one request, which compiles its model.
@@ -276,8 +283,9 @@ def optimist_model(
         planner = None
         if planner_socket is not None:
             broker = Broker(Path(planner_socket))
-            _wait_for(broker.settings, (BrokerError,), f'The planner broker at {planner_socket}')
-            planner = Planner(broker, broker.settings(), max_chunks)
+            probe = partial(broker.settings, planner_budget_s)
+            _wait_for(probe, (BrokerError,), f'The planner broker at {planner_socket}')
+            planner = Planner(broker, probe(), max_chunks, planner_budget_s, planner_retry_s)
             logger.info('Planner: %s', planner.label)
         warm = warm_request(server.metadata)
         run_with_progress(lambda: server.warm(warm), 'Warming up Optimist')

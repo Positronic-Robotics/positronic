@@ -23,6 +23,8 @@ from positronic.vendors.optimist.wire import bimanual_state
 TASK = 'put the cup on the plate'
 START_NS = 1_000_000_000
 CHUNK_ROWS = 45
+BUDGET_S = 150.0
+RETRY_S = 2.0
 LIFT = policy_until('lift the cup', 'Is the cup in the air?', next_step='place the cup')
 PLACE = policy('place the cup')
 NO, YES = {'answer': 'no', 'model': 'inkling-2-mini'}, {'answer': 'yes', 'model': 'inkling-2-mini'}
@@ -40,9 +42,9 @@ def _now(seconds: float, red: int = 0, lift_m: float = 0.0, left_opening: float 
 
 
 @contextmanager
-def _walk(stand_in: BrokerStandIn, max_chunks: int = 5) -> Iterator[PlannerWalk]:
+def _walk(stand_in: BrokerStandIn, max_chunks: int = 5, budget_s: float = BUDGET_S) -> Iterator[PlannerWalk]:
     with stand_in.serve() as path:
-        yield PlannerWalk(Broker(path), TASK, START_NS, max_chunks, CHUNK_ROWS)
+        yield PlannerWalk(Broker(path), TASK, START_NS, max_chunks, CHUNK_ROWS, budget_s, RETRY_S)
 
 
 def _observation(request: dict[str, Any]) -> dict[str, Any]:
@@ -158,19 +160,18 @@ def test_done_ends_the_walk():
 def test_a_failed_decision_holds_the_arms_and_asks_again_after_the_retry_wait():
     stand_in = BrokerStandIn([{'error': 'RuntimeError: The planner exhausted its tool turns'}, PLACE])
     with _walk(stand_in) as walk:
-        held = [walk.prompt(_now(seconds), played=False) for seconds in (1.5, 1.5 + planner.RETRY_S / 2)]
+        held = [walk.prompt(_now(seconds), played=False) for seconds in (1.5, 1.5 + RETRY_S / 2)]
         asked = len(stand_in.requests)
-        prompt = walk.prompt(_now(1.5 + planner.RETRY_S), played=False)
+        prompt = walk.prompt(_now(1.5 + RETRY_S), played=False)
 
     assert held == [None, None] and not walk.done
     assert asked == 1
     assert prompt == 'Now: place the cup.'
 
 
-def test_a_decision_that_takes_longer_than_the_budget_holds_the_arms(monkeypatch):
-    monkeypatch.setattr(planner, 'BROKER_BUDGET_S', 0.3)
+def test_a_decision_that_takes_longer_than_the_budget_holds_the_arms():
     stand_in = BrokerStandIn([1.0])
-    with _walk(stand_in) as walk:
+    with _walk(stand_in, budget_s=0.3) as walk:
         started = time.monotonic()
         prompt = walk.prompt(_now(1.5), played=False)
         took = time.monotonic() - started
@@ -179,10 +180,9 @@ def test_a_decision_that_takes_longer_than_the_budget_holds_the_arms(monkeypatch
     assert took < 0.9
 
 
-def test_the_checker_and_the_decision_of_one_call_share_the_budget(monkeypatch):
-    monkeypatch.setattr(planner, 'BROKER_BUDGET_S', 0.6)
+def test_the_checker_and_the_decision_of_one_call_share_the_budget():
     stand_in = BrokerStandIn([LIFT, 0.5], answers=[0.4])
-    with _walk(stand_in) as walk:
+    with _walk(stand_in, budget_s=0.6) as walk:
         walk.prompt(_now(1.5), played=False)
         started = time.monotonic()
         prompt = walk.prompt(_now(3.5), played=True)
@@ -203,7 +203,7 @@ def test_a_command_whose_prompt_is_not_the_text_of_its_steps_holds_the_arms():
 def test_the_settings_probe_reads_the_label_of_the_broker():
     stand_in = BrokerStandIn([])
     with stand_in.serve() as path:
-        label = Broker(path).settings()
+        label = Broker(path).settings(timeout_s=1.0)
 
     assert 'claude-opus' in label
     assert stand_in.requests == [{'kind': 'settings', 'set': {}}]
