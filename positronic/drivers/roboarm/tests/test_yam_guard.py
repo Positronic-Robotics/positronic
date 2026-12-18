@@ -2,6 +2,7 @@
 independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
 """
 
+import dataclasses
 from collections.abc import Generator
 
 import numpy as np
@@ -340,13 +341,15 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
 
 
-# The highest joint acceleration limit of the arm
-MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
+# The joint motion limits with an acceleration limit on each joint, and that limit
+CAPPED_MOTION = dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(6, 12.0))
+MAX_JOINT_ACCEL = float(np.max(CAPPED_MOTION.accel))
 
 
 def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
     case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
-    motion = harness.commanded_motion(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
     assert np.max(motion.speed_rad_s) > 1.0
     assert np.max(motion.accel_rad_s2) <= MAX_JOINT_ACCEL * (1 + 1e-6)
 
@@ -363,9 +366,9 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
 
     monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
     away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
-    motion = harness.commanded_motion(
-        harness.run_case(_one_step(away, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0
-    )
+    case = _one_step(away, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
     assert len(held) == held_steps
     stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
     hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once
