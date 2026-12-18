@@ -78,6 +78,6 @@ def test_a_depth_codec_from_its_wire_spec_encodes_as_the_codec():
 
 
 @pytest.mark.parametrize('depths', [{}, {'exterior_depth': (keys.EXTERIOR_DEPTH, (0, 6))}])
-def test_a_depth_codec_needs_a_field_of_a_positive_size(depths):
+def test_a_depth_codec_needs_a_field_of_a_positive_size(depths: dict[str, tuple[str, tuple[int, int]]]):
     with pytest.raises(ValueError):
         EncodeDepth(depths)

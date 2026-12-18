@@ -169,6 +169,6 @@ def test_a_frame_encoder_writes_the_png16_image():
 
 
 @pytest.mark.parametrize(('shape', 'dtype'), [((6, 8, 1), np.uint16), ((0, 8), np.uint16), ((6, 8), np.float32)])
-def test_a_png16_depth_image_is_uint16_shaped_h_w(shape, dtype):
+def test_a_png16_depth_image_is_uint16_shaped_h_w(shape: tuple[int, ...], dtype: type[np.generic]):
     with pytest.raises(ValueError, match='PNG16 depth image'):
         serialization.encode_png16(np.zeros(shape, dtype=dtype))

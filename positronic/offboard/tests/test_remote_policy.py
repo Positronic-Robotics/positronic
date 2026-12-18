@@ -2502,7 +2502,7 @@ def test_each_on_ask_prefix_holds_back_its_observations_alike(
     assert keys.TASK in sent and (name in sent) is asked
 
 
-def _policy_encoding_depth(version=protocol.ProtocolVersion.V3):
+def _policy_encoding_depth(version: protocol.ProtocolVersion = protocol.ProtocolVersion.V3):
     """A server whose declared stack sends the depth image ``DEPTH`` as the field ``depth``."""
     encode = EncodeDepth({'depth': (DEPTH, (3, 2))}).to_spec()
     stack = spec.sequence(encode, spec.component('chunked_schedule', version=2, fps=10))
@@ -2512,7 +2512,9 @@ def _policy_encoding_depth(version=protocol.ProtocolVersion.V3):
 
 
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
-def test_a_server_whose_stack_encodes_depth_gets_the_depth_image_as_a_lossless_png(runtime, version):
+def test_a_server_whose_stack_encodes_depth_gets_the_depth_image_as_a_lossless_png(
+    runtime: Executor, version: protocol.ProtocolVersion
+):
     policy, session = _policy_encoding_depth(version)
     sent = _first_observation_sent(policy, session, runtime)
     assert keys.TASK not in sent and DEPTH not in sent
