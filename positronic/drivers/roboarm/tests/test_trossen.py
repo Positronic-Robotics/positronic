@@ -415,7 +415,7 @@ def _drain(loop, ticks: int = 1200) -> None:
 
 
 def test_a_run_ends_by_putting_the_arm_back_on_it():
-    """The controller holds the arm only at rest: `_opened` sets it idle, and idle anywhere else falls."""
+    """The controller holds the arm only at rest: `opened` sets it idle, and idle anywhere else falls."""
     arm = FakeArm()
     stop = StopFlag()
     _, _, loop = _driven(arm, stop=stop)
