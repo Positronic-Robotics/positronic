@@ -1,11 +1,14 @@
-"""Stand-ins for Optimist: a policy server that answers as Optimist's `websocket_policy_server.py`, and a checker
-server that answers as an OpenAI-compatible server of Inkling 2 Mini.
+"""Stand-ins for Optimist: a policy server that answers as Optimist's `websocket_policy_server.py`, a checker
+server that answers as an OpenAI-compatible server of Inkling 2 Mini, and a planner broker that answers as Optimist's
+`apps/planner_harness/broker.py`.
 
 The policy server packs and unpacks its frames as Optimist's `msgpack_numpy.py` does, and spells its metadata as
 Optimist's code does.
 """
 
 import json
+import socketserver
+import tempfile
 import threading
 import time
 import traceback
@@ -13,6 +16,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import msgpack
@@ -237,3 +241,91 @@ class CheckerStandIn:
             server.shutdown()
             server.server_close()
             thread.join(timeout=10)
+
+
+# The settings label of the stand-in broker, as Optimist's `settings.Settings.label` writes it.
+BROKER_LABEL = 'planner claude-opus (effort low) · checker inkling-2-mini · until on (no failure check)'
+
+
+def policy(now: str, next_step: str | None = None) -> dict[str, Any]:
+    """The broker's reply for a `Policy` decision."""
+    prompt = f'Now: {now}.' + ('' if next_step is None else f' Next: {next_step}.')
+    return {'now': now, 'next': next_step, 'example_id': 0, 'prompt': prompt, 'trace': []}
+
+
+def policy_until(now: str, until: str, view: str = 'top', next_step: str | None = None) -> dict[str, Any]:
+    """The broker's reply for a `PolicyUntil` decision."""
+    return {**policy(now, next_step), 'view': view, 'until': until}
+
+
+DONE = {'done': True, 'trace': []}
+
+
+@dataclass(frozen=True)
+class Held:
+    """A broker reply that the broker sends only after the test sets `release`."""
+
+    reply: dict[str, Any]
+    release: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class BrokerStandIn:
+    """A planner broker on a Unix socket. It answers each decision with the next of `decisions` and each checker
+    question with the next of `answers`, and records each request. A reply is a JSON object, a `Held` JSON object,
+    or a number of seconds that the broker waits before it closes the connection with no reply. A request with no
+    reply left gets an error reply."""
+
+    decisions: list[dict[str, Any] | Held | float]
+    answers: list[dict[str, Any] | Held | float] = field(default_factory=list)
+    requests: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def decision_requests(self) -> list[dict[str, Any]]:
+        return [request for request in self.requests if 'kind' not in request]
+
+    @property
+    def checker_requests(self) -> list[dict[str, Any]]:
+        return [request for request in self.requests if request.get('kind') == 'verify']
+
+    def _reply(self, request: dict[str, Any]) -> dict[str, Any] | Held | float:
+        kind = request.get('kind')
+        if kind == 'settings':
+            return {'settings': BROKER_LABEL, 'errors': []}
+        replies = self.answers if kind == 'verify' else self.decisions
+        return replies.pop(0) if replies else {'error': 'RuntimeError: the stand-in has no reply left'}
+
+    def _handler(self) -> type[socketserver.StreamRequestHandler]:
+        stand_in = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                request = json.loads(self.rfile.readline())
+                stand_in.requests.append(request)
+                reply = stand_in._reply(request)
+                if isinstance(reply, float | int):
+                    time.sleep(reply)
+                    return
+                if isinstance(reply, Held):
+                    reply.release.wait()
+                    reply = reply.reply
+                self.wfile.write(json.dumps(reply).encode() + b'\n')
+
+        return Handler
+
+    @contextmanager
+    def serve(self) -> Iterator[Path]:
+        """Serve, and yield the path of the socket."""
+        # A Unix socket path has a short byte limit, which a test's own directory can pass.
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='broker-') as directory:
+            path = Path(directory) / 'broker.sock'
+            server = socketserver.ThreadingUnixStreamServer(str(path), self._handler())
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield path
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=10)

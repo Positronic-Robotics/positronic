@@ -12,6 +12,9 @@ sim station runs it like any other bimanual YAM policy. See [NOTICE](NOTICE) for
   policy) answers yes/no questions at `--model.checker_url`, as the model `--model.checker_model.name`. The
   answer settings of the model (`max_tokens`, `temperature`, `reasoning_effort`) are settings under
   `--model.checker_model`.
+- In the planner mode, Optimist's own planner broker (`apps/planner_harness/broker.py`) holds the planner model and
+  the checker. The adapter asks it for each decision and each checker answer on the Unix socket
+  `--model.planner_socket`.
 - The [server](server.py) speaks Positronic's session protocol to the client, and Optimist's wire
   ([`wire.py`](wire.py)) to the policy server.
 
@@ -70,18 +73,47 @@ A session picks the mode with the `mode` query parameter. Each command defaults 
   as a new loop. A step that runs `max_visits` loops goes to its `on_exhausted` step. The `done` target ends the
   episode.
 
+- `planner`: a planner model picks each prompt, as in Optimist's live planner. See [Planner mode](#planner-mode).
+
 The adapter does not ask a step's `fail_if` question and does not follow `on_failure`. It refuses a graph whose step
-targets the `planner`, because it runs no planner model.
+targets the `planner`, because the task-graph mode runs no planner model.
 
 The load reads the graphs before it waits for the servers. A missing directory, a directory with no graph, or a file
 that is not a valid graph stops the load with an error that names the directory or the file.
 
+## Planner mode
+
+The adapter does what Optimist's rig client (`apps/planner_harness/rig_client/link.py`) does, and Optimist's broker
+does the rest: the planner's prompts and tools, its transcript, the checker, and the log of each turn. So the planner
+is Optimist's own code, and its settings (the planner model, its effort, the checker) are settings of the broker.
+
+When a chunk is due and no prompt plays, the adapter asks the broker for a decision. The request holds the task, the
+window of each camera and the top window of the last chunk call (`previous_top`), each a JPEG of quality 92. Its
+observation holds the result of the last chunk and of the last loop, the episode time, the position and the opening of
+each grasp point, and one line on how each arm moved since the last chunk call. The planner answers:
+
+- `Policy`: the prompt plays one chunk, then the planner decides again;
+- `PolicyUntil`: the prompt plays one chunk after the other. After each chunk the broker's checker answers the
+  question of the prompt about the named camera. On a no, the next chunk plays with no decision. On any other answer,
+  a checker failure, `--model.max_chunks` chunks, or a chunk that the client cuts short, the planner decides again;
+- `Done`: the episode ends, and the rig's answer after the end applies (below).
+
+The decision blocks the chunk call, and the arms hold their last targets while the planner thinks. One chunk call takes
+at most `--model.call_budget_s` (170 s), under the client's call timeout of 180 s. The broker requests of the call take
+what the Optimist reply timeout (`--model.timeouts.reply_s`, 60 s) leaves of it: 110 s by default. When a
+request fails or takes longer, the call answers no chunk, so the arms hold. A decision that takes longer goes on in the
+broker. The next call waits for its reply on the same connection and sends no new decision, so the broker never runs
+two decisions of one episode at once. After a failed request, the adapter asks again `--model.planner_retry_s` (2 s)
+later on the client's clock.
+
+The adapter asks no failure question. Start the broker with `fail_check` off, so the planner writes no `fail_if`.
+
 ## Rigs
 
 A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`. Each
-command sets a default. The rig sets the answer after the task graph is done:
+command sets a default. The rig sets the answer after the task graph or the planner is done:
 
-| `rig` | After the graph is done |
+| `rig` | After the graph or the planner is done |
 | --- | --- |
 | `abc_sim` | no new chunk: the arms hold their last targets. The sim scores the episode at its own end, so a policy end would lose its verdict |
 | `yam` | a row with `end` set to `complete`. The client ends the run on it (`EndOnField`) |
@@ -113,11 +145,17 @@ uv run --locked python -m positronic.vendors.optimist.server abc_sim --model.url
     --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856 --websocket.served_address.port=8100
 ```
 
+For the planner mode, start Optimist's broker on a Unix socket in Optimist's own environment, with the planner and
+checker settings of the run, and give the socket to the adapter with `--model.planner_socket=<socket>`. Positronic does
+not hold the start script of the broker.
+
 Optimist's policy server takes port 8000, so the adapter takes another port. `abc_sim` and `yam` set the default rig.
 The load waits for the policy server and the checker. With `--model.graphs_dir`, it asks the checker one question, so
-the first question of an episode finds the checker warm. Then it sends Optimist one request, which compiles its model.
+the first question of an episode finds the checker warm. With `--model.planner_socket`, it waits for the broker, and
+reads the label of its settings, which the meta gives as `optimist.planner`. Then it sends Optimist one request, which
+compiles its model.
 
 One adapter serves one Optimist server, and one session at a time. The adapter runs one model call at a time for all
-of its sessions, and a chunk call holds the checker question and the Optimist request. So a second session waits
+of its sessions, and a chunk call holds the checker question, the planner decision and the Optimist request. So a second session waits
 behind each chunk of the first. A plan that runs this adapter states `max_concurrent_sessions: 1` on its endpoint
 ([client README](../../../client/README.md)).

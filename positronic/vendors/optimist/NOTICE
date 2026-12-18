@@ -6,7 +6,8 @@ Agreement of Lightricks, which the model card states. Optimist's policy server a
 own environment, from an Optimist checkout that the user supplies.
 
 The request format, the camera crops and the composite in codecs.py and episode.py, the gripper axes, the task graph
-format and the checker prompt in task_graph.py are facts that Optimist's code states, at commit
-2cb8a0e5218f596976bb534ec1f05a34437a6fd2.
+format and the checker prompt in task_graph.py, and the broker requests and the planner observation in planner.py are
+facts that Optimist's code states, at commit 2cb8a0e5218f596976bb534ec1f05a34437a6fd2. Optimist's planner broker and
+its planner model run in Optimist's own environment.
 
 Positronic wrote this adapter. It is not an official product of the Optimist authors.

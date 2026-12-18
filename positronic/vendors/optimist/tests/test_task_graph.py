@@ -17,6 +17,7 @@ from positronic.vendors.optimist.task_graph import (
     CheckerError,
     CheckerModel,
     GraphWalk,
+    Snapshot,
     TaskGraph,
     View,
 )
@@ -24,6 +25,7 @@ from positronic.vendors.optimist.tests.optimist_stand_in import CheckerStandIn
 
 YES, NO, MAYBE = (json.dumps({'answer': answer}) for answer in ('yes', 'no', 'maybe'))
 FRAMES = {camera: np.zeros((48, 64, 3), dtype=np.uint8) for camera in Camera}
+NOW = Snapshot(0, FRAMES, np.zeros(16, dtype=np.float32))
 
 
 def _step(step_id: str, **changes) -> dict:
@@ -51,7 +53,8 @@ def _ids(walk: GraphWalk, chunks: int) -> list[str | None]:
     """The step after each of `chunks` chunks."""
     ids = []
     for _ in range(chunks):
-        walk.after_chunk(FRAMES)
+        prompt = walk.prompt(NOW, played=True)
+        assert (prompt is None) == walk.done
         ids.append(None if walk.step is None else walk.step.id)
     return ids
 
@@ -84,7 +87,7 @@ def test_a_checker_failure_runs_the_step_again():
 def test_a_chunk_that_the_client_cuts_short_runs_the_step_again():
     graph = _graph(_step('lay', max_visits=2, on_limit='fold', on_exhausted='clean'), _step('fold'), _step('clean'))
     with _walk(graph, [NO, NO]) as walk:
-        walk.after_chunk(FRAMES)
+        walk.prompt(NOW, played=True)
         walk.cut_short()
         assert _ids(walk, 1) == ['lay']
         walk.cut_short()
