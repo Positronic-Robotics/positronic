@@ -1280,28 +1280,18 @@ class _Arm(DriverRun[command.CommandType]):
         )
 
     def to_joints(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """Convert a command to joint targets; reject unsupported modes, and a pose with no IK answer."""
+        """The joint target of ``cmd`` from the joints ``q``; reject an unsupported mode, a pose with no IK answer,
+        and a target that is not a finite joint position."""
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its
         # joints are position-servoed, so `PositionControl` names the rule already running.
         command.require_native_mode(cmd, 'YAM')
-        match cmd:
-            case command.JointPosition(positions):
-                return np.asarray(positions, dtype=np.float64)
-            case command.JointDelta(velocities=delta):
-                return q + np.asarray(delta, dtype=np.float64)
-            case command.CartesianPosition(pose):
-                return self._ik(pose, q)
-            case command.CartesianDelta() as delta_cmd:
-                return self._ik(delta_cmd.apply(self._base_pose * self._kin.fk(q)), q)
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
-
-    def finite_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """The joint target of ``cmd``; reject one that is not a finite joint position."""
-        target = self.to_joints(cmd, q)
-        if target.shape != (len(YAM_JOINT_NAMES),) or not np.all(np.isfinite(target)):
-            raise ValueError(f'joint target {target} is not a finite position of the {len(YAM_JOINT_NAMES)} joints')
-        return target
+        return command.joint_target(
+            cmd,
+            len(YAM_JOINT_NAMES),
+            start_q=lambda: q,
+            start_pose=lambda: self._base_pose * self._kin.fk(q),
+            ik=lambda pose: self._ik(pose, q),
+        )
 
     def _guarded(self, q: np.ndarray, target: np.ndarray, *, count: bool = True) -> np.ndarray:
         """``target`` inside the joint range, cut where the guard stops the straight move to it from the joints sent
@@ -1329,7 +1319,7 @@ class _Arm(DriverRun[command.CommandType]):
                     self._checked_target(pose)
                     return pose
                 case _:
-                    asked = np.clip(self.finite_target(cmd, q), *self._joint_range)
+                    asked = np.clip(self.to_joints(cmd, q), *self._joint_range)
         except Exception:
             self._ramping = True
             raise
@@ -1641,7 +1631,7 @@ class _Arm(DriverRun[command.CommandType]):
         ``receipt`` is of ``call``."""
         target: np.ndarray | None = None  # stays None for a command that the arm never sees
         try:
-            asked = self.finite_target(call.request, q)
+            asked = self.to_joints(call.request, q)
             if self._blocked(np.clip(asked, *self._joint_range)):
                 raise ValueError(f'joint target {asked} is refused: it puts the arm in an obstacle')
             # The stream comes to rest first: the guard checks the move from the joints the ramp starts at, and a hold

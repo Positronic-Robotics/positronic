@@ -9,7 +9,7 @@ pinning a mode the driver may not run.
 """
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -280,3 +280,31 @@ def require_native_mode(cmd: CommandType, embodiment: str) -> None:
     """Raises on a command that pins a control mode: ``embodiment`` runs only its native law."""
     if cmd.mode is not None:
         raise NotImplementedError(f'{embodiment} cannot execute control mode {cmd.mode}')
+
+
+def joint_target(
+    cmd: CommandType,
+    joints: int,
+    start_q: Callable[[], np.ndarray],
+    start_pose: Callable[[], geom.Transform3D],
+    ik: Callable[[geom.Transform3D], np.ndarray],
+) -> np.ndarray:
+    """The joints that ``cmd`` asks an arm of ``joints`` joints for, not applied yet.
+
+    A joint delta adds to ``start_q()``, a pose delta composes on ``start_pose()``, and a pose solves through ``ik``.
+    A target that is not ``joints`` finite joints raises ValueError, and another command NotImplementedError.
+    """
+    match cmd:
+        case JointPosition(positions):
+            target = np.asarray(positions, dtype=np.float64)
+        case JointDelta(velocities=delta):
+            target = start_q() + np.asarray(delta, dtype=np.float64)
+        case CartesianPosition(pose):
+            target = ik(pose)
+        case CartesianDelta() as delta_cmd:
+            target = ik(delta_cmd.apply(start_pose()))
+        case other:
+            raise NotImplementedError(f'Unsupported command {other}')
+    if np.shape(target) != (joints,) or not np.all(np.isfinite(target)):
+        raise ValueError(f'{cmd} does not name a joint target: {target} is not a finite position of {joints} joints')
+    return np.asarray(target, dtype=np.float64)
