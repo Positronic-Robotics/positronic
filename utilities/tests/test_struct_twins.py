@@ -106,6 +106,36 @@ def test_a_file_with_carriage_return_line_ends_gives_its_classes(newline: str):
     assert [(raw.name, raw.line, raw.nolint) for raw in found] == [('Outer', 1, 'not Inner'), ('Outer.Inner', 2, None)]
 
 
+NESTED = (
+    'class Outer:\n    def method(self):\n        return 2\n    class Inner:\n        a: int\n'
+    'def build():\n    if True:\n        try:\n            pass\n        except ValueError:\n'
+    '            class InHandler:\n                a: int\n    return 1\n'
+    'match value:\n    case 1:\n        class InCase:\n            a: int\n'
+    'async def run():\n    async with lock:\n        for _ in ():\n            class InLoop:\n                a: int\n'
+)
+NESTED_NAMES = ['Outer', 'Outer.Inner', 'build.InHandler', 'InCase', 'run.InLoop']
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n', '\r'])
+def test_a_class_is_found_in_each_statement_list_with_each_line_end(newline: str):
+    found = struct_twins.classes_of(NESTED.replace('\n', newline).encode(), 'm.py')
+    assert [raw.name for raw in found] == NESTED_NAMES
+    assert [raw.line for raw in found] == [1, 4, 11, 16, 21]
+
+
+def test_the_classes_read_in_several_processes_are_those_read_in_one(tmp_path: Path):
+    files = {f'pkg/m{i}.py': NESTED if i % 2 else ARM.replace('Arm', f'Arm{i}') for i in range(9)}
+    files['pkg/broken.py'] = 'class Broken(:\n'
+    repo = _repo(tmp_path / 'app')
+    _commit(repo, files)
+    paths = [PurePosixPath(path) for path in [*files, 'pkg/gone.py']]
+    one = struct_twins.read_classes(repo, paths, workers=1)
+    assert struct_twins.read_classes(repo, paths, workers=3) == one
+    assert list(one) == paths
+    assert [raw.name for raw in one[PurePosixPath('pkg/m1.py')]] == NESTED_NAMES
+    assert one[PurePosixPath('pkg/gone.py')] == one[PurePosixPath('pkg/broken.py')] == []
+
+
 def test_an_enum_member_with_an_annotation_is_a_member():
     source = 'import enum\nclass Mode(enum.Enum):\n    ON: int = 1\n    OFF: int = 2\n    _ignore_: list\n'
     assert _structs(source) == {'Mode': {'on', 'off'}}

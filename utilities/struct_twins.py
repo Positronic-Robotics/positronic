@@ -6,14 +6,18 @@ one value on two sides of a file, a message or a body, and the copies drift apar
 """
 
 import ast
+import bisect
 import enum
 import io
 import logging
+import multiprocessing
+import os
 import re
 import subprocess
 import tokenize
 from collections import Counter
 from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
@@ -42,6 +46,8 @@ class Kind(enum.Enum):
 STATEMENT_LISTS = ('body', 'orelse', 'finalbody', 'handlers', 'cases')
 HAS_CLASS = re.compile(rb'^[ \t]*class[ \t]', re.MULTILINE)
 NOLINT = re.compile(r'#\s*NOLINT\(dup_struct\):?(.*)')
+WORKERS = 4  # the most processes that read a tree: a shared host keeps its other cores
+FILES_PER_WORKER = 64  # a process for fewer files costs more than it saves
 logger = logging.getLogger(__name__)
 
 
@@ -187,15 +193,70 @@ def classes_of(source: bytes, where: str) -> list[RawClass]:
         return []
     if '\r' in text:  # the parser also ends a line at '\r\n' and at '\r'
         text = text.replace('\r\n', '\n').replace('\r', '\n')
-    lines, found, todo = text.split('\n'), [], [(tree, '')]
+    lines, found, todo, marks = text.split('\n'), [], [(tree, '')], _word_lines(text, 'class')
     while todo:  # a class statement sits only in a statement list, so expressions are not walked
         node, scope = todo.pop()
         if isinstance(node, ast.ClassDef):
             found.append(_raw_class(node, scope + node.name, lines))
         if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
             scope = f'{scope}{node.name}.'
-        todo.extend((child, scope) for name in STATEMENT_LISTS for child in getattr(node, name, ()))
+        statements = (child for name in STATEMENT_LISTS for child in getattr(node, name, ()))
+        todo.extend((child, scope) for child in statements if _spans_a_line(child, marks))
     return sorted(found, key=lambda raw: raw.line)
+
+
+def _word_lines(text: str, word: str) -> list[int]:
+    """The number of each line of `text` that holds `word`, in order. Each line of `text` ends with '\n'."""
+    found, line, at = [], 1, 0
+    while (hit := text.find(word, at)) >= 0:
+        line += text.count('\n', at, hit)
+        found.append(line)
+        at = hit + len(word)
+    return found
+
+
+def _spans_a_line(node: ast.AST, lines: list[int]) -> bool:
+    """Whether the statement `node` spans one of the sorted `lines`. A match case has no lines, so it spans all."""
+    first, last = getattr(node, 'lineno', None), getattr(node, 'end_lineno', None)
+    if first is None or last is None:
+        return True
+    at = bisect.bisect_left(lines, first)
+    return at < len(lines) and lines[at] <= last
+
+
+def classes_in(root: Path, path: PurePosixPath) -> list[RawClass]:
+    """The classes of `path` in the work tree at `root`: none where the work tree lacks it."""
+    file = root / path
+    return classes_of(file.read_bytes(), str(path)) if file.is_file() else []
+
+
+def _classes_in_each(root: Path, paths: list[PurePosixPath]) -> list[list[RawClass]]:
+    return [classes_in(root, path) for path in paths]
+
+
+def cores() -> int:
+    """The number of cores that this process may run on."""
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+
+
+def read_classes(
+    root: Path, paths: list[PurePosixPath], workers: int | None = None
+) -> dict[PurePosixPath, list[RawClass]]:
+    """The classes of each of `paths` in the work tree at `root`, read in `workers` processes.
+
+    By default, a process reads each 64 files, with no more processes than 4 and the cores that this one may use. One
+    process reads them where `workers` is below 2 or the system cannot fork. A forked process has the modules of this
+    one, also a module that was imported from a path that has left `sys.path` since."""
+    if workers is None:
+        workers = min(WORKERS, cores(), len(paths) // FILES_PER_WORKER)
+    if workers < 2 or 'fork' not in multiprocessing.get_all_start_methods():
+        return dict(zip(paths, _classes_in_each(root, paths), strict=True))
+    chunks = [paths[i::workers] for i in range(workers)]  # interleaved, so that each takes a share of the large files
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context('fork')) as pool:
+        parts = list(pool.map(_classes_in_each, [root] * workers, chunks))
+    return {
+        path: found for chunk, part in zip(chunks, parts, strict=True) for path, found in zip(chunk, part, strict=True)
+    }
 
 
 def indexed(path: PurePosixPath) -> bool:
@@ -223,14 +284,13 @@ class Tree:
             else []
         )
         paths = [p for p in dict.fromkeys([*changed, *gone]) if indexed(p)]
-        self.now = {p: self.classes(p) for p in paths}
+        self.now = read_classes(root, paths)
         blobs = files_at(rev, paths, root) if rev else {}
         self.then = {p: classes_of(blobs[p], f'{p} at {rev}') if p in blobs else [] for p in paths}
 
     def classes(self, path: PurePosixPath) -> list[RawClass]:
         """The classes of `path` in the work tree: none where the work tree lacks it."""
-        file = self.root / path
-        return classes_of(file.read_bytes(), str(path)) if file.is_file() else []
+        return classes_in(self.root, path)
 
     def touched(self) -> bool:
         """Whether the change adds, removes or alters a class: only such a change can make a pair."""
@@ -245,7 +305,8 @@ class Tree:
         """The classes of every file of the tree, read on first use."""
         listed = git_paths('ls-files', '-z', '--', '*.py', cwd=self.root)
         found = [p for p in dict.fromkeys([*listed, *self.now]) if indexed(p)]  # a named file before it is staged
-        return {p: self.now[p] if p in self.now else self.classes(p) for p in found}
+        read = read_classes(self.root, [p for p in found if p not in self.now])
+        return {p: self.now[p] if p in self.now else read[p] for p in found}
 
     def structs(self, files: dict[PurePosixPath, list[RawClass]]) -> dict[Ref, Struct]:
         """Each struct of `files` (`self.files`, or the tree at `rev`) by its ref, with the fields of its bases."""
