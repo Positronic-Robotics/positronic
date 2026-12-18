@@ -614,9 +614,10 @@ Your server can write its own files, for example a trace of each call, and the r
 
 - Write the files under `/policy_files`. The variable `POLICY_FILES_DIR` names that path. Any
   user in the container can write there.
-- The directory holds up to 1 GiB and 16,384 entries for the life of the container. A write past
-  that fails with "No space left on device". The platform does not delete your files. Delete the
-  old ones yourself.
+- The directory holds up to 1 GiB and 16,384 entries for the life of the container. The file
+  system rounds its entry count up, so a few more entries fit, but a run takes no file past the
+  first 16,384 entries (`walk_stopped` below). A write past the room fails with "No space left on
+  device". The platform does not delete your files. Delete the old ones yourself.
 - One container serves many runs and many episodes, also at the same time. Put the session id in
   each file name, for example `/policy_files/<session_id>/trace.jsonl`. A model in the positronic
   server gets that id as `session_id` on each call ([Connect your model](connect-your-model.md)).
@@ -636,12 +637,36 @@ Your server can write its own files, for example a trace of each call, and the r
   `policy_log`.
 
 `positronic eval download --id=<run> --output_dir=<dir>` saves the files under
-`<dir>/policy_files/`: one archive for each container that the run used, `1.tar.gz`, `2.tar.gz`
-and on, and `manifest.json`. Unpack an archive with `tar -xzf`. The manifest names, for each
-archive, the run's session times on that container and the time the files were taken. It names
-each file that was cut, the files that were left out, up to 1,000, and the count of each kind of
-skipped entry. It also names each container whose files the run did not get, and the reason. A
-run whose containers hold no file gets no `policy_files/`.
+`<dir>/policy_files/`: `manifest.json`, and one archive `<number>.tar.gz` for each container that
+gives its files. Unpack an archive with `tar -xzf`. A run whose containers hold no file gets no
+`policy_files/`.
+
+`manifest.json` holds `copies`: one entry for each container that served a session of the run, in
+the order of the run's first session on each. An entry has these fields:
+
+| Field | What it holds |
+|---|---|
+| `number` | The number of the container in the run, from 1. Its archive is `<number>.tar.gz`. |
+| `windows` | The times of the run's sessions on the container, each a `start` and an `end`. An empty list means that the container served this run alone. |
+| `archive` | The name of the archive, or `null` where the container gives no file. |
+| `taken_at` | When the platform took the files. |
+| `files` | Each file in the archive, newest first: its `path` under `/policy_files`, its `size`, its `mtime`, and `cut`, which is `true` where the archive holds only the last bytes of the file. |
+| `left_out` | The newest files past the share of a run, up to 1,000, in the form of `files`. |
+| `more_left_out` | The count of the other files past the share. |
+| `skipped` | The count of each kind of entry that the platform does not take: `links`, `special_files` (pipes, sockets and devices), `bad_names`, `too_deep`, and `unreadable` (an entry that went away or changed while the platform read it). |
+| `walk_stopped` | `true` where the directory held more than 16,384 entries. The platform reads only the first 16,384 entries that it finds, so it does not take the files past them, and `files`, `left_out` and the counts miss them. |
+| `withheld` | Why the run gets no files of the container, or `null`. |
+
+`withheld` is one of these:
+
+- `another_account`: before the files were taken, the container served a run of another account.
+- `unknown_account`: before the files were taken, the container served a session that the
+  platform could not tie to a run.
+- `no_record`: the platform took no files of the container.
+- `another_generation`: the files that the platform holds are of another container.
+- `archive_changed`: the files changed at each of three reads, so the platform got no whole copy.
+- `bad_record`: the platform's record of the files is too large or does not parse.
+- `archive_too_large`: the archive is larger than the share of a run.
 
 ### The episodes
 
