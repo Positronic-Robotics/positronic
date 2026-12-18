@@ -292,6 +292,34 @@ def _lens(opens: int, cx: float) -> types.SimpleNamespace:
     return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
 
 
+# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
+ZERO_FILL_BGRA = (0, 135, 0, 255)
+
+
+RIGHT_VIEW = 'right'
+
+
+def _right_scene(scene: np.ndarray) -> np.ndarray:
+    """The right view of the fake SDK: ``scene`` mirrored."""
+    return scene[:, ::-1]
+
+
+def _nearest(image: np.ndarray, size: types.SimpleNamespace | None) -> np.ndarray:
+    """``image`` at ``size`` by the nearest pixel, or at its own size for no size or 0 by 0."""
+    if size is None or (size.width == 0 and size.height == 0):
+        return image.copy()
+    rows = np.arange(size.height) * image.shape[0] // size.height
+    columns = np.arange(size.width) * image.shape[1] // size.width
+    return image[np.ix_(rows, columns)]
+
+
+def _torn(scene: np.ndarray) -> np.ndarray:
+    """``scene`` as a torn frame: two rows of zero fill, and the rest shifted down."""
+    torn = np.roll(scene, 2, axis=0)
+    torn[:2] = ZERO_FILL_BGRA
+    return torn
+
+
 class FakeCamera:
     def __init__(self, sdk: DroppingSdk):
         self._sdk = sdk
@@ -410,34 +438,6 @@ class FakeDepthMode(enum.Enum):
     NEURAL_LIGHT = 'NEURAL_LIGHT'
     NEURAL = 'NEURAL'
     NEURAL_PLUS = 'NEURAL_PLUS'
-
-
-# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
-ZERO_FILL_BGRA = (0, 135, 0, 255)
-
-
-RIGHT_VIEW = 'right'
-
-
-def _right_scene(scene: np.ndarray) -> np.ndarray:
-    """The right view of the fake SDK: ``scene`` mirrored."""
-    return scene[:, ::-1]
-
-
-def _nearest(image: np.ndarray, size: types.SimpleNamespace | None) -> np.ndarray:
-    """``image`` at ``size`` by the nearest pixel, or at its own size for no size or 0 by 0."""
-    if size is None or (size.width == 0 and size.height == 0):
-        return image.copy()
-    rows = np.arange(size.height) * image.shape[0] // size.height
-    columns = np.arange(size.width) * image.shape[1] // size.width
-    return image[np.ix_(rows, columns)]
-
-
-def _torn(scene: np.ndarray) -> np.ndarray:
-    """``scene`` as a torn frame: two rows of zero fill, and the rest shifted down."""
-    torn = np.roll(scene, 2, axis=0)
-    torn[:2] = ZERO_FILL_BGRA
-    return torn
 
 
 LOST_AT = 1.0
