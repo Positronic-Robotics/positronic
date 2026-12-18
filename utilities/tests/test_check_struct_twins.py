@@ -263,15 +263,15 @@ def test_a_base_that_moves_to_another_file_keeps_its_subclass_unchanged(tmp_path
 
 def test_a_listed_pair_is_not_a_finding_and_a_stale_entry_is(tmp_path: Path, run: Run):
     repo = _repo(tmp_path / 'app', 'app')
-    base = _commit(repo, {'pkg/arm.py': ARM, 'pkg/order.py': OTHER})
-    _commit(repo, {'pkg/hand.py': HAND})
+    base = _commit(repo, {'pkg/arm.py': ARM, 'pkg/hand.py': HAND, 'pkg/order.py': OTHER})
+    _commit(repo, {'pkg/note.py': 'class Note(BaseModel):\n    text: str\n    stamp: float\n'})
     entry = '[[pair]]\nstructs = ["app:pkg/arm.py:Arm", "{other}"]\nreason = "the wire form and the driver form"\n'
     (tmp_path / 'struct_twins.toml').write_text(entry.format(other='app:pkg/hand.py:Hand'))
     assert run(repo, '--base', base) == (0, '')
     _commit(repo, {'pkg/hand.py': HAND.replace('grip: float', 'force: float')})
     status, out = run(repo, '--base', base)
     assert status == 1
-    assert "struct_twins.toml: struct-twin: the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand']" in out
+    assert "struct_twins.toml: struct-twin: the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand'] no longer" in out
 
 
 def test_an_entry_whose_structs_the_change_does_not_alter_is_not_scored_again(tmp_path: Path, run: Run):
@@ -371,6 +371,44 @@ def test_the_list_that_a_change_adds_takes_no_pair_that_the_base_lacks(tmp_path:
     status, out = run(repo, '--base', base, listing=repo / 'lists' / 'struct_twins.toml')
     assert status == 1
     assert "the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand'] does not match at the base" in out
+
+
+PAIR_ENTRY = '[[pair]]\nstructs = ["app:pkg/arm.py:Arm", "app:pkg/hand.py:Hand"]\nreason = "clean-up"\n'
+
+
+def _listed_pair(tmp_path: Path) -> tuple[Path, str]:
+    """A repository whose list holds the pair of the twins `Arm` and `Hand`, and its base."""
+    repo = _repo(tmp_path / 'app', 'app')
+    files = {'pkg/arm.py': ARM, 'pkg/hand.py': HAND, 'pkg/order.py': OTHER, 'lists/struct_twins.toml': PAIR_ENTRY}
+    return repo, _commit(repo, files)
+
+
+def test_an_entry_does_not_cover_a_struct_that_the_change_alters(tmp_path: Path, run: Run):
+    repo, base = _listed_pair(tmp_path)
+    _commit(repo, {'pkg/arm.py': ARM + '    force: float\n', 'pkg/hand.py': HAND + '    force: float\n'})
+    status, out = run(repo, '--base', base, listing=repo / 'lists' / 'struct_twins.toml')
+    assert status == 1
+    assert "the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand'] covers a struct that the change alters" in out
+
+
+@pytest.mark.parametrize(
+    ('hand', 'status'),
+    [
+        (HAND, 1),
+        (HAND.replace('grip: float', 'force: float\n    torque: float'), 0),
+        (HAND.replace('class Hand:', 'class Hand:  # NOLINT(dup_struct): the driver form, not the wire form Arm'), 0),
+    ],
+)
+def test_a_pair_leaves_the_list_only_when_it_no_longer_matches_or_is_marked(
+    tmp_path: Path, run: Run, hand: str, status: int
+):
+    repo, base = _listed_pair(tmp_path)
+    _commit(repo, {'pkg/hand.py': hand, 'lists/struct_twins.toml': ''})
+    found, out = run(repo, '--base', base, listing=repo / 'lists' / 'struct_twins.toml')
+    assert found == status
+    assert ("the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand'] leaves the list, but it still matches" in out) == (
+        status == 1
+    )
 
 
 def test_a_change_that_deletes_a_listed_struct_finds_the_stale_entry(tmp_path: Path, run: Run):
