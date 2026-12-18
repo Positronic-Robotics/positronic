@@ -1,12 +1,8 @@
 """The planner mode of Optimist: a planner model picks the prompt of each chunk, as in Optimist's live planner.
 
-Optimist's own planner side, its broker (`apps/planner_harness/broker.py`), runs beside the policy server. It holds the
-planner's transcript, its prompts and tools, and the checker. This module is the rig side of Optimist's
-`rig_client/link.py`: it asks the broker for each decision, and runs each `PolicyUntil` loop. The broker serves one JSON
-line per request on a Unix socket.
-
-A decision is a `Policy` prompt, which plays one chunk, a `PolicyUntil` prompt, which plays until the checker answers
-yes about the named camera, or `Done`, which ends the episode. The adapter asks no failure question (`fail_if`).
+Optimist's own broker (`apps/planner_harness/broker.py`) holds the planner, its prompts and tools, and the checker, and
+serves one JSON line per request on a Unix socket. This module is the rig side of Optimist's `rig_client/link.py`: it
+asks the broker for each decision and runs each `PolicyUntil` loop, with no failure question.
 """
 
 import json
@@ -49,30 +45,83 @@ class BrokerError(RuntimeError):
     """The broker failed, gave no reply in time, or gave a reply that is not of its protocol."""
 
 
+class BrokerTimeout(BrokerError):
+    """The broker gave no reply in time. Its request may still run."""
+
+
+# The most bytes that one read of a reply takes.
+READ_BYTES = 1 << 16
+
+
+class PendingReply:
+    """The reply to one request, on the connection of that request. A read that times out keeps the connection, so a
+    later read takes the reply of the same request."""
+
+    def __init__(self, connection: socket.socket):
+        self._connection = connection
+        self._data = bytearray()
+
+    def read(self, timeout_s: float) -> dict[str, Any]:
+        """The reply, as a JSON object. Raise `BrokerTimeout` when it does not come in `timeout_s`."""
+        deadline = time.monotonic() + timeout_s
+        while b'\n' not in self._data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BrokerTimeout(f'The broker gave no reply in {timeout_s:.1f} s')
+            self._connection.settimeout(remaining)
+            try:
+                chunk = self._connection.recv(READ_BYTES)
+            except TimeoutError:
+                continue
+            except OSError as error:
+                self.close()
+                raise BrokerError(f'The broker connection failed: {error!r}') from error
+            if not chunk:
+                self.close()
+                raise BrokerError('The broker closed the connection with no reply')
+            self._data += chunk
+        self.close()
+        try:
+            reply = json.loads(self._data[: self._data.index(b'\n')])
+        except ValueError as error:
+            raise BrokerError(f'The broker gave no JSON: {error}') from error
+        if not isinstance(reply, dict):
+            raise BrokerError(f'The broker gave {reply!r}, not a JSON object')
+        if 'error' in reply:
+            raise BrokerError(f'The broker failed: {reply["error"]}')
+        return reply
+
+    def close(self) -> None:
+        self._connection.close()
+
+
 class Broker:
     """Optimist's planner broker on the Unix socket at `path`. Each request opens its own connection."""
 
     def __init__(self, path: Path):
         self._path = path
 
-    def _ask(self, request: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+    def send(self, request: dict[str, Any], timeout_s: float) -> PendingReply:
+        """Send `request` on a new connection, in at most `timeout_s`, and give its reply to come."""
         if timeout_s <= 0:
-            raise BrokerError('The chunk call has no time left for the broker')
+            raise BrokerTimeout('The chunk call has no time left for the broker')
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(timeout_s)
-                connection.connect(str(self._path))
-                connection.sendall(json.dumps(request, allow_nan=False).encode() + b'\n')
-                with connection.makefile('rb') as stream:
-                    line = stream.readline()
-            reply = json.loads(line)
+            connection.settimeout(timeout_s)
+            connection.connect(str(self._path))
+            connection.sendall(json.dumps(request, allow_nan=False).encode() + b'\n')
         except (OSError, ValueError) as error:
+            connection.close()
             raise BrokerError(f'The broker at {self._path} failed: {error!r}') from error
-        if not isinstance(reply, dict):
-            raise BrokerError(f'The broker gave {reply!r}, not a JSON object')
-        if 'error' in reply:
-            raise BrokerError(f'The broker failed: {reply["error"]}')
-        return reply
+        return PendingReply(connection)
+
+    def _ask(self, request: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        pending = self.send(request, timeout_s)
+        try:
+            return pending.read(deadline - time.monotonic())
+        finally:
+            pending.close()
 
     def settings(self, timeout_s: float) -> str:
         """The label of the broker's settings: its planner, effort, checker and tools."""
@@ -80,9 +129,6 @@ class Broker:
         if not isinstance(reply.get('settings'), str):
             raise BrokerError(f'The broker gave no settings label: {reply!r}')
         return reply['settings']
-
-    def decide(self, request: dict[str, Any], timeout_s: float) -> dict[str, Any]:
-        return self._ask(request, timeout_s)
 
     def verify(self, request: dict[str, Any], timeout_s: float) -> Answer:
         reply = self._ask({'kind': 'verify', **request}, timeout_s)
@@ -141,7 +187,9 @@ class PlannerWalk(Walk):
     A decision ends with a prompt or with `Done`. A `PolicyUntil` loop asks the broker's checker after each chunk, and
     goes on with no decision while it answers no. Any other end of the loop goes back to the planner. The broker
     requests of one chunk call take at most `budget_s`. When a request fails or takes longer, the walk gives no prompt,
-    so the arms hold, and asks again `retry_s` later on the client's clock.
+    so the arms hold. A decision that takes longer goes on in the broker, and the next call waits for its reply on
+    the same connection, so the broker never runs two decisions of the walk at once. After a failed request, the walk
+    asks again `retry_s` later on the client's clock.
     """
 
     def __init__(
@@ -172,6 +220,8 @@ class PlannerWalk(Walk):
         self._previous_top: np.ndarray | None = None
         self._previous_arms: list[dict[str, Any]] | None = None
         self._retry_ns: int | None = None
+        # The decision that the broker runs past the budget of an earlier call.
+        self._pending: PendingReply | None = None
 
     @property
     def done(self) -> bool:
@@ -182,10 +232,13 @@ class PlannerWalk(Walk):
         if played:
             self._after_chunk(now, deadline)
         if self._command is None:
-            if self._retry_ns is not None and now.time_ns < self._retry_ns:
+            if self._pending is None and self._retry_ns is not None and now.time_ns < self._retry_ns:
                 return None
             try:
                 self._command = self._decide(now, deadline)
+            except BrokerTimeout as error:
+                logger.warning('The planner decision takes longer; the arms hold until its reply: %s', error)
+                return None
             except BrokerError as error:
                 logger.error('No planner decision; the arms hold for %.1f s: %s', self._retry_s, error)
                 self._retry_ns = now.time_ns + round(self._retry_s * NS)
@@ -262,7 +315,21 @@ class PlannerWalk(Walk):
         self._loop, self._checks = None, []
 
     def _decide(self, now: Snapshot, deadline: float) -> Command | None:
-        """The planner's decision about `now`, or `None` when it ends the episode."""
+        """The planner's decision about `now`, or `None` when it ends the episode. A decision that an earlier call left
+        pending is about the sample of that call."""
+        if self._pending is None:
+            self._pending = self._broker.send(self._decision_request(now), deadline - time.monotonic())
+        try:
+            reply = self._pending.read(deadline - time.monotonic())
+        except BrokerTimeout:
+            raise
+        except BrokerError:
+            self._pending = None
+            raise
+        self._pending = None
+        return self._command_of(reply)
+
+    def _decision_request(self, now: Snapshot) -> dict[str, Any]:
         arms = arm_states(now.poses)
         observation = {
             'previous_rig_result': self._chunk_result,
@@ -275,14 +342,16 @@ class PlannerWalk(Walk):
         }
         frames: dict[str, np.ndarray] = {} if self._previous_top is None else {PREVIOUS_TOP: self._previous_top}
         frames.update({camera.value: frame for camera, frame in now.frames.items()})
-        request = {
+        return {
             'episode': self._episode,
             'task': self._task,
             'observation': json.dumps(observation),
             'images': {name: jpeg_base64(frame) for name, frame in frames.items()},
             'cropped': True,
         }
-        reply = self._broker.decide(request, deadline - time.monotonic())
+
+    def _command_of(self, reply: dict[str, Any]) -> Command | None:
+        """The command of the planner's `reply`, or `None` when it ends the episode."""
         if reply.get('done') is True:
             logger.info('The planner ended the episode')
             self._done = True

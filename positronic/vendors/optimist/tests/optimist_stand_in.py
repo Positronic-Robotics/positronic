@@ -261,14 +261,23 @@ def policy_until(now: str, until: str, view: str = 'top', next_step: str | None 
 DONE = {'done': True, 'trace': []}
 
 
+@dataclass(frozen=True)
+class Delayed:
+    """A broker reply that comes `delay_s` after the request."""
+
+    delay_s: float
+    reply: dict[str, Any]
+
+
 @dataclass
 class BrokerStandIn:
     """A planner broker on a Unix socket. It answers each decision with the next of `decisions` and each checker
-    question with the next of `answers`, and records each request. A reply is a JSON object, or a number of seconds
-    that the broker waits before it closes the connection with no reply."""
+    question with the next of `answers`, and records each request. A reply is a JSON object, a `Delayed` JSON object,
+    or a number of seconds that the broker waits before it closes the connection with no reply. A request with no
+    reply left gets an error reply."""
 
-    decisions: list[dict[str, Any] | float]
-    answers: list[dict[str, Any] | float] = field(default_factory=list)
+    decisions: list[dict[str, Any] | Delayed | float]
+    answers: list[dict[str, Any] | Delayed | float] = field(default_factory=list)
     requests: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -279,13 +288,12 @@ class BrokerStandIn:
     def checker_requests(self) -> list[dict[str, Any]]:
         return [request for request in self.requests if request.get('kind') == 'verify']
 
-    def _reply(self, request: dict[str, Any]) -> dict[str, Any] | float:
+    def _reply(self, request: dict[str, Any]) -> dict[str, Any] | Delayed | float:
         kind = request.get('kind')
         if kind == 'settings':
             return {'settings': BROKER_LABEL, 'errors': []}
-        if kind == 'verify':
-            return self.answers.pop(0)
-        return self.decisions.pop(0)
+        replies = self.answers if kind == 'verify' else self.decisions
+        return replies.pop(0) if replies else {'error': 'RuntimeError: the stand-in has no reply left'}
 
     def _handler(self) -> type[socketserver.StreamRequestHandler]:
         stand_in = self
@@ -298,6 +306,9 @@ class BrokerStandIn:
                 if isinstance(reply, float | int):
                     time.sleep(reply)
                     return
+                if isinstance(reply, Delayed):
+                    time.sleep(reply.delay_s)
+                    reply = reply.reply
                 self.wfile.write(json.dumps(reply).encode() + b'\n')
 
         return Handler
