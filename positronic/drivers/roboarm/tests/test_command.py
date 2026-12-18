@@ -70,6 +70,43 @@ def test_a_joint_target_that_is_not_finite_joints_of_the_arm_is_refused(position
         _joint_target(command.JointPosition(positions))
 
 
+@pytest.mark.parametrize('delta', [np.array(0.1), np.array([0.1]), np.zeros(4)])
+def test_a_joint_delta_that_does_not_name_every_joint_is_refused(delta: np.ndarray):
+    with pytest.raises(ValueError, match='does not name every joint'):
+        _joint_target(command.JointDelta(delta))
+
+
+def test_an_arm_with_no_joint_start_refuses_a_joint_delta():
+    delta = command.JointDelta(np.array([0.1, 0.1, 0.1]))
+    with pytest.raises(NotImplementedError):
+        command.joint_target(delta, 3, start_q=None, start_pose=lambda: AT, ik=_solve)
+
+
+def test_a_pose_target_composes_a_delta_on_the_start_and_names_no_pose_for_joints():
+    delta = command.CartesianDelta(geom.Transform3D(np.array([0.01, 0.0, 0.0])))
+
+    pose = command.pose_target(delta, lambda: AT)
+
+    assert pose is not None
+    _assert_same_pose(pose, delta.apply(AT))
+    assert command.pose_target(command.JointPosition(START_Q), lambda: AT) is None
+
+
+@pytest.mark.parametrize(
+    'cmd',
+    [
+        command.CartesianPosition(geom.Transform3D(np.array([0.1, np.nan, 0.3]))),
+        command.CartesianDelta(geom.Transform3D(np.array([np.inf, 0.0, 0.0]))),
+    ],
+)
+def test_a_pose_that_is_not_finite_is_refused_before_the_ik(cmd: command.CommandType):
+    def unsolved(pose: geom.Transform3D) -> NoReturn:
+        raise AssertionError('the IK ran')
+
+    with pytest.raises(ValueError, match='is not a finite 3D pose'):
+        command.joint_target(cmd, 3, start_q=lambda: START_Q, start_pose=lambda: AT, ik=unsolved)
+
+
 def test_a_joint_target_reads_the_start_only_for_a_delta():
     def unread() -> NoReturn:
         raise AssertionError('the start was read')
