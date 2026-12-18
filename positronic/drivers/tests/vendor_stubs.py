@@ -228,6 +228,7 @@ def _trossen() -> list[types.ModuleType]:
     class Mode(Enum):
         idle = 'idle'
         position = 'position'
+        external_effort = 'external_effort'
 
     class Model(Enum):
         wxai_v0 = 'wxai_v0'
@@ -237,7 +238,7 @@ def _trossen() -> list[types.ModuleType]:
             TROSSEN,
             Mode=Mode,
             Model=Model,
-            StandardEndEffector=types.SimpleNamespace(wxai_v0_follower=object()),
+            StandardEndEffector=types.SimpleNamespace(wxai_v0_follower=object(), wxai_v0_leader=object()),
             TrossenArmDriver=object,
             RuntimeError=type('RuntimeError', (RuntimeError,), {}),
         )

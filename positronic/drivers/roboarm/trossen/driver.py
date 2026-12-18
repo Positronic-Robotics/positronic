@@ -304,7 +304,7 @@ class _Arm(DriverRun[command.CommandType]):
         return self
 
     def __exit__(self, exc_type, exc: BaseException | None, tb) -> None:
-        """Answer whatever was waiting on a move; ``_opened`` takes the arm back to idle."""
+        """Answer whatever was waiting on a move; ``opened`` takes the arm back to idle."""
         self.moves.abandon(exc)
         self.fingers.abandon(exc)
 
@@ -846,7 +846,7 @@ class _Arm(DriverRun[command.CommandType]):
 
 
 @contextlib.contextmanager
-def _opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
+def opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
     """The arm, left idle and its handle given back however the run ends — including one that never starts."""
     driver = connect(ip)
     try:
@@ -981,7 +981,7 @@ class Robot(ParkingArm):
         session that does not open answers each of ``asked`` with its error, and raises it."""
         with contextlib.ExitStack() as session:
             try:
-                driver = session.enter_context(_opened(self._connect, self._ip))
+                driver = session.enter_context(opened(self._connect, self._ip))
                 fingers = Moves[float](self.sync_grip, self.target_grip)
                 arm = _Arm(
                     driver,
@@ -1198,15 +1198,21 @@ class _FakeTrossen:
         self.rotor_temperatures = np.full(7, 30.0)
         self.driver_temperatures = np.full(7, 30.0)
         self.sessions = 1
-        self.mode: Any = None
+        self.end_effector: Any = None
+        self.mode: Any = None  # the mode of the arm joints
+        self.gripper_mode: Any = None
         self.goals: list[list[float]] = []
+        self.arm_goals: list[list[float]] = []
         self.goal_times: list[float] = []
         self.gripper_goals: list[float] = []
+        self.external_efforts: list[list[float]] = []
+        self._arm_goal: np.ndarray | None = None
         self._gripper_goal: float | None = None
         self.cleaned_up = False
 
     def configure(self, model: Any, end_effector: Any, serv_ip: str, clear_error: bool, timeout: float = 20.0):
-        self.mode = None
+        self.mode = self.gripper_mode = None
+        self.end_effector = end_effector
         self.cleaned_up = False
         self.sessions += 1
 
@@ -1227,30 +1233,52 @@ class _FakeTrossen:
         )
 
     def set_all_modes(self, mode: Any) -> None:
+        self.mode = self.gripper_mode = mode
+
+    def set_arm_modes(self, mode: Any) -> None:
         self.mode = mode
 
     def set_gripper_position(self, goal_position, goal_time=2.0, blocking=True) -> None:
-        if self.mode is not trossen_arm.Mode.position:
-            raise trossen_arm.RuntimeError(f'a gripper goal needs the joint in position mode, not {self.mode}')
+        if self.gripper_mode is not trossen_arm.Mode.position:
+            raise trossen_arm.RuntimeError(f'a gripper goal needs the joint in position mode, not {self.gripper_mode}')
         self._gripper_goal = float(goal_position)
         self.gripper_goals.append(self._gripper_goal)
 
     def set_all_positions(self, goal_positions, goal_time=2.0, blocking=True) -> None:
-        if self.mode is not trossen_arm.Mode.position:
+        if self.mode is not trossen_arm.Mode.position or self.gripper_mode is not trossen_arm.Mode.position:
             raise trossen_arm.RuntimeError(f'set_all_positions needs every joint in position mode, not {self.mode}')
         self.goals.append([float(v) for v in goal_positions])
         self.goal_times.append(float(goal_time))
+        self._arm_goal = np.asarray(self.goals[-1][:_ARM_JOINTS])
+        self._gripper_goal = self.goals[-1][_GRIPPER_JOINT]
+
+    def set_arm_positions(self, goal_positions: Sequence[float], goal_time: float = 2.0, blocking: bool = True) -> None:
+        if self.mode is not trossen_arm.Mode.position:
+            raise trossen_arm.RuntimeError(f'set_arm_positions needs the arm joints in position mode, not {self.mode}')
+        self.arm_goals.append([float(v) for v in goal_positions])
+        self.goal_times.append(float(goal_time))
+        self._arm_goal = np.asarray(self.arm_goals[-1])
+
+    def set_all_external_efforts(
+        self, goal_external_efforts: Sequence[float], goal_time: float = 2.0, blocking: bool = True
+    ) -> None:
+        external = trossen_arm.Mode.external_effort
+        if self.mode is not external or self.gripper_mode is not external:
+            raise trossen_arm.RuntimeError(
+                f'external efforts need every joint in external_effort mode, not {self.mode}'
+            )
+        self.external_efforts.append([float(v) for v in goal_external_efforts])
 
     def _servo(self) -> None:
-        """Advance the joints towards the goal they were last given, as the controller's own loop does.
+        """Advance the joints in position mode towards the goal they were last given, as the controller's own loop does.
 
         A Cartesian goal needs kinematics to follow, which this fake does not have; the fingers still move.
         """
-        if not self.goals:
-            return
-        goal = np.asarray(self.goals[-1])
-        if self._gripper_goal is not None:
-            goal = np.append(goal[:_ARM_JOINTS], self._gripper_goal)
+        goal = self._position.copy()
+        if self.mode is trossen_arm.Mode.position and self._arm_goal is not None:
+            goal[:_ARM_JOINTS] = self._arm_goal
+        if self.gripper_mode is trossen_arm.Mode.position and self._gripper_goal is not None:
+            goal[_GRIPPER_JOINT] = self._gripper_goal
         step = self._alpha * (goal - self._position)
         # Half of what each joint may do, which is the headroom a servo keeps when it is not faulting.
         per_tick = np.array([limit.velocity_max for limit in _FakeTrossen._LIMITS]) / (2 * _HZ)
