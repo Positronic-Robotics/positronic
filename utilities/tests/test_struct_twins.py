@@ -182,6 +182,15 @@ def test_an_enum_member_with_an_annotation_is_a_member():
     assert _structs(source) == {'Mode': {'on', 'off'}}
 
 
+@pytest.mark.parametrize('ignore', ["['helper', 'cached']", "'helper cached'"])
+def test_a_name_that_an_enum_lists_in_its_ignore_is_not_a_member(ignore: str):
+    body = f'    _ignore_ = {ignore}\n    helper = 1\n    cached = 2\n    ON = 3\n    OFF = 4\n'
+    source = 'import enum\nclass Mode(enum.Enum):\n' + body
+    source += 'class Labeled(enum.Enum):\n    def label(self):\n        return self.name\n'
+    source += 'class Side(Labeled):\n' + body.replace('ON', 'LEFT').replace('OFF', 'RIGHT')
+    assert _structs(source) == {'Mode': {'on', 'off'}, 'Side': {'left', 'right'}}
+
+
 def test_an_enum_of_a_custom_enum_base_has_its_members():
     source = 'import enum\nclass Labeled(enum.Enum):\n    def label(self):\n        return self.name\n'
     source += 'class Mode(Labeled):\n    ON = 1\n    OFF = 2\n'

@@ -25,6 +25,7 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 from utilities.check_channel_reads import is_test
+from utilities.check_int_enum_zero import ignored_names
 
 RULE = 'struct-twin'
 STRUCT_BASES = frozenset({'BaseModel', 'RootModel', 'NamedTuple', 'TypedDict', 'BaseSettings'})
@@ -161,9 +162,11 @@ def _nolint(node: ast.ClassDef, lines: list[str]) -> str | None:
 def _raw_class(node: ast.ClassDef, name: str, lines: list[str]) -> RawClass:
     bases, nolint = tuple(_name(b) for b in node.bases), _nolint(node, lines)
     short = {_last(b) for b in bases}
-    targets = [t for s in node.body if isinstance(s, ast.Assign) for t in s.targets]
-    targets += [s.target for s in node.body if isinstance(s, ast.AnnAssign) and s.value]  # `ON: int = 1`
-    members = tuple(t.id for t in targets if isinstance(t, ast.Name) and not t.id.startswith('_'))
+    assigned = [(t, s.value) for s in node.body if isinstance(s, ast.Assign) for t in s.targets]
+    assigned += [(s.target, s.value) for s in node.body if isinstance(s, ast.AnnAssign) and s.value]  # `ON: int = 1`
+    names = [(t.id, value) for t, value in assigned if isinstance(t, ast.Name)]
+    ignored = {n for name, value in names if name == '_ignore_' for n in ignored_names(value) or ()}
+    members = tuple(name for name, _ in names if not name.startswith('_') and name not in ignored)
     if 'Protocol' in short or any(b.endswith(('Exception', 'Error')) for b in bases):
         return RawClass(name, node.lineno, bases, (), Kind.OTHER, (), nolint)
     if ENUM_BASES & short:
