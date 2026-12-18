@@ -1,3 +1,4 @@
+import logging
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -121,9 +122,11 @@ def test_a_test_file_is_not_indexed():
     assert struct_twins.indexed(PurePosixPath('pkg/arm.py'))
 
 
-def test_a_file_that_does_not_parse_gives_a_warning_and_no_struct(capsys: pytest.CaptureFixture[str]):
+def test_a_file_that_does_not_parse_logs_an_error_and_gives_no_struct(caplog: pytest.LogCaptureFixture):
     assert struct_twins.classes_of(b'class Broken(:\n', 'pkg/broken.py') == []
-    assert 'pkg/broken.py: warning: struct-twin: not checked: the file does not parse' in capsys.readouterr().err
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+    assert 'pkg/broken.py: struct-twin: not checked: the file does not parse' in record.getMessage()
 
 
 def test_two_structs_with_the_same_fields_score_one():
@@ -151,6 +154,9 @@ def test_fields_from_one_base_do_not_pair_two_subclasses_or_a_class_with_its_bas
     found = _struct_map(source)
     assert struct_twins.score(found['A'], found['B'], {}) == (0.0, frozenset())
     assert struct_twins.score(found['A'], found['Stamp'], {}) == (0.0, frozenset())
+    redeclared = 'class C(Stamp):\n    created_at: str\n    created_by: str\n'
+    again = _struct_map(source + redeclared + redeclared.replace('C(', 'D('))
+    assert struct_twins.score(again['C'], again['D'], {}) == (0.0, frozenset())
 
 
 def test_a_nolint_comment_marks_the_pair_only_where_it_names_the_other_struct():
@@ -173,9 +179,35 @@ def test_a_tree_reads_its_name_its_structs_and_whether_a_change_touches_a_class(
     _commit(repo, {'pkg/arm.py': ARM + '\n\ndef helper():\n    return 1\n'})
     unchanged = struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')])
     assert not unchanged.touched()
-    assert [s.ref for s in unchanged.structs(unchanged.files).values()] == ['app:pkg/arm.py:Arm']
+    assert [str(s.ref) for s in unchanged.structs(unchanged.files).values()] == ['app:pkg/arm.py:Arm']
     _commit(repo, {'pkg/arm.py': ARM + '    force: float\n'})
     assert struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')]).touched()
+
+
+def test_a_file_deleted_in_the_work_tree_keeps_its_classes_at_the_revision(tmp_path: Path):
+    repo = _repo(tmp_path / 'app')
+    base = _commit(repo, {'pkg/arm.py': ARM})
+    (repo / 'pkg/arm.py').unlink()
+    tree = struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')])
+    assert tree.touched()
+    assert [str(s.ref) for s in tree.structs(tree.at_rev).values()] == ['app:pkg/arm.py:Arm']
+
+
+def test_a_file_that_git_cannot_read_at_the_revision_raises(tmp_path: Path):
+    repo = _repo(tmp_path / 'app')
+    base = _commit(repo, {'pkg/arm.py': ARM})
+    blob = _git(repo, 'rev-parse', f'{base}:pkg/arm.py')
+    (repo / '.git' / 'objects' / blob[:2] / blob[2:]).unlink()
+    with pytest.raises(subprocess.CalledProcessError):
+        struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')])
+
+
+def test_a_ref_reads_back_from_its_text():
+    ref = struct_twins.Ref.parse('app:pkg/arm.py:Arm')
+    assert ref == struct_twins.Ref('app', PurePosixPath('pkg/arm.py'), 'Arm')
+    assert str(ref) == 'app:pkg/arm.py:Arm'
+    with pytest.raises(ValueError, match='tree:path:Class'):
+        struct_twins.Ref.parse('pkg/arm.py:Arm')
 
 
 def test_a_revision_that_git_cannot_read_raises(tmp_path: Path):

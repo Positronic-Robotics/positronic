@@ -8,15 +8,16 @@ one value on two sides of a file, a message or a body, and the copies drift apar
 import ast
 import enum
 import io
+import logging
 import re
 import subprocess
-import sys
 import tokenize
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 from utilities.check_channel_reads import is_test
 
@@ -41,23 +42,38 @@ class Kind(enum.Enum):
 STATEMENT_LISTS = ('body', 'orelse', 'finalbody', 'handlers', 'cases')
 HAS_CLASS = re.compile(rb'^[ \t]*class[ \t]', re.MULTILINE)
 NOLINT = re.compile(r'#\s*NOLINT\(dup_struct\):?(.*)')
+logger = logging.getLogger(__name__)
+
+
+def git_bytes(*argv: str, cwd: Path) -> bytes:
+    """The stdout of git in `cwd`. A non-zero exit raises, and git writes its reason to stderr."""
+    return subprocess.run(['git', *argv], cwd=cwd, stdout=subprocess.PIPE, check=True).stdout
 
 
 def git(*argv: str, cwd: Path) -> str:
-    """The stdout of git in `cwd`. A non-zero exit raises."""
-    out = subprocess.run(['git', *argv], cwd=cwd, capture_output=True, check=True)
-    return out.stdout.decode('utf-8', errors='surrogateescape')
+    return git_bytes(*argv, cwd=cwd).decode('utf-8', errors='surrogateescape')
 
 
 def git_answer(*argv: str, cwd: Path) -> bytes | None:
-    """The stdout of git in `cwd`, or None where git answers no: a file that a revision lacks, a key that is unset."""
-    out = subprocess.run(['git', *argv], cwd=cwd, capture_output=True, check=False)
-    return out.stdout if out.returncode == 0 else None
+    """The stdout of git in `cwd`, or None where git answers no with exit 1: an unset key, an absent ref, no merge base.
+
+    Another non-zero exit raises."""
+    out = subprocess.run(['git', *argv], cwd=cwd, stdout=subprocess.PIPE, check=False)
+    if out.returncode == 1:
+        return None
+    out.check_returncode()
+    return out.stdout
 
 
 def git_paths(*argv: str, cwd: Path) -> list[PurePosixPath]:
     """The paths that a `git ... -z` command lists."""
     return [PurePosixPath(p) for p in git(*argv, cwd=cwd).split('\0') if p]
+
+
+def files_at(rev: str, paths: list[PurePosixPath], cwd: Path) -> dict[PurePosixPath, bytes]:
+    """The content at `rev` of each of `paths` that `rev` holds."""
+    held = git_paths('ls-tree', '-r', '--name-only', '-z', rev, '--', *map(str, paths), cwd=cwd) if paths else []
+    return {path: git_bytes('show', f'{rev}:{path}', cwd=cwd) for path in held}
 
 
 @dataclass(frozen=True)
@@ -71,6 +87,24 @@ class RawClass:
     nolint: str | None  # the reason of its NOLINT(dup_struct) comment
 
 
+class Ref(NamedTuple):
+    """A struct by its tree, file and class name, written `tree:path:Class`."""
+
+    tree: str
+    path: PurePosixPath
+    name: str
+
+    @classmethod
+    def parse(cls, text: str) -> 'Ref':
+        parts = text.split(':')
+        if len(parts) != 3:
+            raise ValueError(f'a struct ref is `tree:path:Class`, not {text!r}')
+        return cls(parts[0], PurePosixPath(parts[1]), parts[2])
+
+    def __str__(self) -> str:
+        return f'{self.tree}:{self.path}:{self.name}'
+
+
 @dataclass(frozen=True)
 class Struct:
     tree: str
@@ -80,13 +114,13 @@ class Struct:
     enum: bool
     fields: frozenset[str]
     # Each inherited field name and the base that gives it: two classes of one base do not pair on its fields.
-    inherited: frozenset[tuple[str, str]]
-    ancestors: frozenset[str]  # the refs of its bases
+    inherited: frozenset[tuple[str, Ref]]
+    ancestors: frozenset[Ref]  # its bases
     nolint: str | None
 
     @property
-    def ref(self) -> str:
-        return f'{self.tree}:{self.path}:{self.name}'
+    def ref(self) -> Ref:
+        return Ref(self.tree, self.path, self.name)
 
     @property
     def shape(self) -> tuple:
@@ -140,14 +174,15 @@ def _raw_class(node: ast.ClassDef, name: str, lines: list[str]) -> RawClass:
 
 
 def classes_of(source: bytes, where: str) -> list[RawClass]:
-    """Every class in `source`, nested ones too. A file that does not parse gives none and a warning."""
+    """Every class in `source`, nested ones too. A file that does not parse gives none and an error in the log."""
     if not HAS_CLASS.search(source):
         return []
     try:  # in the encoding that the coding cookie of the file declares, as Python reads it
         tree = ast.parse(source)
         text = source.decode(tokenize.detect_encoding(io.BytesIO(source).readline)[0])
-    except (SyntaxError, ValueError):
-        print(f'{where}: warning: {RULE}: not checked: the file does not parse', file=sys.stderr)
+    except (SyntaxError, ValueError) as error:
+        # The other files are still checked: the interpreter and the tests refuse this file on their own.
+        logger.error('%s: %s: not checked: the file does not parse: %s', where, RULE, error)
         return []
     lines, found, todo = text.split('\n'), [], [(tree, '')]
     while todo:  # a class statement sits only in a statement list, so expressions are not walked
@@ -184,13 +219,10 @@ class Tree:
             if rev
             else []
         )
-        paths = [p for p in changed if indexed(p) and (root / p).is_file()]
-        paths += [p for p in gone if indexed(p)]
+        paths = [p for p in dict.fromkeys([*changed, *gone]) if indexed(p)]
         self.now = {p: self.classes(p) for p in paths}
-        self.then: dict[PurePosixPath, list[RawClass]] = {}
-        for path in paths:
-            blob = git_answer('show', f'{rev}:{path}', cwd=root) if rev else None
-            self.then[path] = classes_of(blob, f'{path} at {rev}') if blob is not None else []
+        blobs = files_at(rev, paths, root) if rev else {}
+        self.then = {p: classes_of(blobs[p], f'{p} at {rev}') if p in blobs else [] for p in paths}
 
     def classes(self, path: PurePosixPath) -> list[RawClass]:
         """The classes of `path` in the work tree: none where the work tree lacks it."""
@@ -212,7 +244,7 @@ class Tree:
         found = [p for p in dict.fromkeys([*listed, *self.now]) if indexed(p)]  # a named file before it is staged
         return {p: self.now[p] if p in self.now else self.classes(p) for p in found}
 
-    def structs(self, files: dict[PurePosixPath, list[RawClass]]) -> dict[str, Struct]:
+    def structs(self, files: dict[PurePosixPath, list[RawClass]]) -> dict[Ref, Struct]:
         """Each struct of `files` (`self.files`, or the tree at `rev`) by its ref, with the fields of its bases."""
         by_name: dict[str, list[tuple[PurePosixPath, RawClass]]] = {}
         for path, found in files.items():
@@ -228,7 +260,7 @@ class Tree:
     def _struct(self, path: PurePosixPath, raw: RawClass, files: dict, by_name: dict) -> Struct | None:
         """`raw` as a `Struct`, with the fields of its bases in `files`, or None where it is not one."""
         kind, fields = raw.kind, {f.lstrip('_').lower() for f in raw.own}
-        inherited: dict[str, str] = {}
+        inherited: dict[str, Ref] = {}
         todo, seen = [(b, path, raw.name) for b in raw.bases], set()
         while todo:
             name, at, child = todo.pop()
@@ -244,14 +276,14 @@ class Tree:
             if kind in (Kind.PLAIN, Kind.OTHER) and base.kind.rank < kind.rank:
                 kind = base.kind
             for field in base.own:
-                inherited.setdefault(field.lstrip('_').lower(), f'{self.name}:{base_path}:{base.name}')
+                inherited.setdefault(field.lstrip('_').lower(), Ref(self.name, base_path, base.name))
             todo.extend((b, base_path, base.name) for b in base.bases)
         if kind is Kind.ENUM:  # members, also where only a custom enum base makes it an enum
             fields = {f.lstrip('_').lower() for f in raw.members}
         fields |= set(inherited)
         if kind is Kind.OTHER or len(fields) < 2:
             return None
-        refs = frozenset(f'{self.name}:{base_path}:{name}' for base_path, name in seen)
+        refs = frozenset(Ref(self.name, base_path, name) for base_path, name in seen)
         is_enum, names, given = kind is Kind.ENUM, frozenset(fields), frozenset(inherited.items())
         return Struct(self.name, path, raw.name, raw.line, is_enum, names, given, refs, raw.nolint)
 
