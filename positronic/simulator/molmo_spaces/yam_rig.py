@@ -45,6 +45,36 @@ _STAND_RGBA = (0.3, 0.2, 0.1, 1.0)
 class RigYamRobot(BimanualYamRobot):
     """The upstream two-arm YAM, on a stand and a plate with the sizes of the rig."""
 
+    @staticmethod
+    def _put_i2rt_fingers(robot_spec: mj.MjSpec, finger_boxes: dict[str, dict[str, Any]]) -> None:
+        """Replace the finger colliders of ``robot_spec`` with ``finger_boxes``, at the closed fingers."""
+        model = robot_spec.copy().compile()
+        data = mj.MjData(model)
+        mj.mj_kinematics(model, data)
+        for side in (LEFT, RIGHT):
+            for name in _FINGER_BODIES:
+                for geom in robot_spec.body(f'{side}_{name}').geoms:
+                    geom.contype = geom.conaffinity = 0
+            wrist = data.body(_WRIST_BODY.format(side=side))
+            wrist_rot = wrist.xmat.reshape(3, 3) @ _WRIST_TURN
+            for name, mirror in _PAD_BODIES:
+                body = data.body(f'{side}_{name}')
+                body_rot = body.xmat.reshape(3, 3)
+                quat = np.zeros(4)
+                mj.mju_mat2Quat(quat, (body_rot.T @ wrist_rot).ravel())
+                for part, box in finger_boxes.items():
+                    cx, cy, cz = box['center']
+                    center = wrist.xpos + wrist_rot @ np.array([cx, mirror * cy, cz])
+                    robot_spec.body(f'{side}_{name}').add_geom(
+                        name=f'{side}_{name}_{part}',
+                        type=mj.mjtGeom.mjGEOM_BOX,
+                        size=[v / 2 for v in box['size']],
+                        pos=(body_rot.T @ (center - body.xpos)).tolist(),
+                        quat=quat.tolist(),
+                        group=4,
+                        density=0.0,
+                    )
+
     @classmethod
     def add_robot_to_scene(
         cls,
@@ -92,39 +122,9 @@ class RigYamRobot(BimanualYamRobot):
                 y,
                 plate_top + robot_config.joint2_above_plate_top - joint2_height,
             ]
-        _put_i2rt_fingers(robot_spec, robot_config.finger_boxes)
+        cls._put_i2rt_fingers(robot_spec, robot_config.finger_boxes)
         robot_root = robot_spec.body(cls.robot_model_root_name())
         robot_body.add_frame().attach_body(robot_root, prefix, '')
-
-
-def _put_i2rt_fingers(robot_spec: mj.MjSpec, finger_boxes: dict[str, dict[str, Any]]) -> None:
-    """Replace the finger colliders of ``robot_spec`` with ``finger_boxes``, at the closed fingers."""
-    model = robot_spec.copy().compile()
-    data = mj.MjData(model)
-    mj.mj_kinematics(model, data)
-    for side in (LEFT, RIGHT):
-        for name in _FINGER_BODIES:
-            for geom in robot_spec.body(f'{side}_{name}').geoms:
-                geom.contype = geom.conaffinity = 0
-        wrist = data.body(_WRIST_BODY.format(side=side))
-        wrist_rot = wrist.xmat.reshape(3, 3) @ _WRIST_TURN
-        for name, mirror in _PAD_BODIES:
-            body = data.body(f'{side}_{name}')
-            body_rot = body.xmat.reshape(3, 3)
-            quat = np.zeros(4)
-            mj.mju_mat2Quat(quat, (body_rot.T @ wrist_rot).ravel())
-            for part, box in finger_boxes.items():
-                cx, cy, cz = box['center']
-                center = wrist.xpos + wrist_rot @ np.array([cx, mirror * cy, cz])
-                robot_spec.body(f'{side}_{name}').add_geom(
-                    name=f'{side}_{name}_{part}',
-                    type=mj.mjtGeom.mjGEOM_BOX,
-                    size=[v / 2 for v in box['size']],
-                    pos=(body_rot.T @ (center - body.xpos)).tolist(),
-                    quat=quat.tolist(),
-                    group=4,
-                    density=0.0,
-                )
 
 
 class RigYamRobotConfig(BimanualYamRobotConfig):

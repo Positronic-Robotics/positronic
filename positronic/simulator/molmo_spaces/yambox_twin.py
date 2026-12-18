@@ -96,93 +96,12 @@ class Drives:
     finger_effort: float | None
 
 
-def _wall_box(body: mj.MjsBody, name: str, center: Any, half: Any, euler: Any = (0.0, 0.0, 0.0)) -> None:
-    quat = np.zeros(4)
-    mj.mju_euler2Quat(quat, np.asarray(euler, dtype=np.float64), 'xyz')
-    body.add_geom(
-        name=name,
-        type=mj.mjtGeom.mjGEOM_BOX,
-        size=list(half),
-        pos=list(center),
-        quat=quat.tolist(),
-        friction=[OBJECT_FRICTION, 0.005, 0.0001],
-        rgba=list(_TOTE_RGBA),
-        density=0.0,
-    )
-
-
 def tote_inner_half_size(z: float) -> tuple[float, float]:
     """The inner half length and half width of the tote walls at the height ``z`` above its bottom."""
     top = [r - 2 * o for r, o in zip(TOTE_RIM_SIZE, TOTE_LIP_OVERHANG, strict=True)]
     return tuple(  # pyright: ignore[reportReturnType]
         (b + (t - b) * z / TOTE_HEIGHT) / 2 - TOTE_WALL for b, t in zip(TOTE_BOTTOM_SIZE, top, strict=True)
     )
-
-
-def _add_tote(spec: mj.MjSpec, name: str, pos: Any, quat: Any) -> None:
-    body = spec.worldbody.add_body(name=name, pos=list(pos), quat=list(quat))
-    body.add_freejoint(name=f'{name}_free')
-    body.explicitinertial = True
-    body.mass = TOTE_MASS
-    body.ipos = np.array([0.0, 0.0, TOTE_HEIGHT * 0.4])
-    lx, ly = TOTE_RIM_SIZE
-    inertia = TOTE_MASS / 12
-    body.inertia = np.array([
-        inertia * (ly**2 + TOTE_HEIGHT**2),
-        inertia * (lx**2 + TOTE_HEIGHT**2),
-        inertia * (lx**2 + ly**2),
-    ])
-    bx, by = TOTE_BOTTOM_SIZE
-    _wall_box(body, f'{name}_floor', (0.0, 0.0, TOTE_WALL / 2), (bx / 2, by / 2, TOTE_WALL / 2))
-    top = [r - 2 * o for r, o in zip(TOTE_RIM_SIZE, TOTE_LIP_OVERHANG, strict=True)]
-    for axis in (0, 1):
-        bottom_half, top_half = TOTE_BOTTOM_SIZE[axis] / 2, top[axis] / 2
-        tilt = math.atan2(top_half - bottom_half, TOTE_HEIGHT)
-        slant = math.hypot(top_half - bottom_half, TOTE_HEIGHT) / 2
-        across = TOTE_BOTTOM_SIZE[1 - axis] / 2 + (top[1 - axis] - TOTE_BOTTOM_SIZE[1 - axis]) / 4
-        for sign in (-1.0, 1.0):
-            offset = (bottom_half + top_half) / 2 - TOTE_WALL / 2
-            center = [0.0, 0.0, TOTE_HEIGHT / 2]
-            center[axis] = sign * offset
-            half = [0.0, 0.0, slant]
-            half[axis] = TOTE_WALL / 2
-            half[1 - axis] = across
-            # A wall leans out: it turns about the other horizontal axis.
-            euler = [0.0, 0.0, 0.0]
-            euler[1 - axis] = sign * tilt * (1.0 if axis == 0 else -1.0)
-            _wall_box(body, f'{name}_wall_{"xy"[axis]}{"-+"[sign > 0]}', center, half, euler)
-    lip_z = TOTE_HEIGHT - TOTE_LIP_HEIGHT / 2
-    for axis in (0, 1):
-        overhang = TOTE_LIP_OVERHANG[axis]
-        for sign in (-1.0, 1.0):
-            center = [0.0, 0.0, lip_z]
-            center[axis] = sign * (TOTE_RIM_SIZE[axis] / 2 - overhang / 2)
-            half = [0.0, 0.0, TOTE_LIP_HEIGHT / 2]
-            half[axis] = overhang / 2
-            half[1 - axis] = TOTE_RIM_SIZE[1 - axis] / 2
-            _wall_box(body, f'{name}_lip_{"xy"[axis]}{"-+"[sign > 0]}', center, half)
-
-
-def _add_table(spec: mj.MjSpec, table: dict[str, Any]) -> None:
-    (x0, x1), (y0, y1) = table['x_range'], table['y_range']
-    top = table['top_z']
-    spec.worldbody.add_geom(
-        name='table',
-        type=mj.mjtGeom.mjGEOM_BOX,
-        size=[(x1 - x0) / 2, (y1 - y0) / 2, TABLE_THICKNESS / 2],
-        pos=[(x0 + x1) / 2, (y0 + y1) / 2, top - TABLE_THICKNESS / 2],
-        friction=[TABLE_FRICTION, 0.005, 0.0001],
-        rgba=list(_TABLE_RGBA),
-    )
-
-
-def _drive(model: mj.MjModel, actuator: str, kp: float, kd: float, effort: float | None) -> None:
-    i = model.actuator(actuator).id
-    model.actuator_gainprm[i, 0] = kp
-    model.actuator_biasprm[i, 1:3] = (-kp, -kd)
-    model.actuator_forcelimited[i] = effort is not None
-    if effort is not None:
-        model.actuator_forcerange[i] = (-effort, effort)
 
 
 class YamboxTwin:
@@ -248,6 +167,86 @@ class YamboxTwin:
             **visual,
         )
 
+    @staticmethod
+    def _add_tote(spec: mj.MjSpec, name: str, pos: Any, quat: Any) -> None:
+        def _wall_box(body: mj.MjsBody, name: str, center: Any, half: Any, euler: Any = (0.0, 0.0, 0.0)) -> None:
+            quat = np.zeros(4)
+            mj.mju_euler2Quat(quat, np.asarray(euler, dtype=np.float64), 'xyz')
+            body.add_geom(
+                name=name,
+                type=mj.mjtGeom.mjGEOM_BOX,
+                size=list(half),
+                pos=list(center),
+                quat=quat.tolist(),
+                friction=[OBJECT_FRICTION, 0.005, 0.0001],
+                rgba=list(_TOTE_RGBA),
+                density=0.0,
+            )
+
+        body = spec.worldbody.add_body(name=name, pos=list(pos), quat=list(quat))
+        body.add_freejoint(name=f'{name}_free')
+        body.explicitinertial = True
+        body.mass = TOTE_MASS
+        body.ipos = np.array([0.0, 0.0, TOTE_HEIGHT * 0.4])
+        lx, ly = TOTE_RIM_SIZE
+        inertia = TOTE_MASS / 12
+        body.inertia = np.array([
+            inertia * (ly**2 + TOTE_HEIGHT**2),
+            inertia * (lx**2 + TOTE_HEIGHT**2),
+            inertia * (lx**2 + ly**2),
+        ])
+        bx, by = TOTE_BOTTOM_SIZE
+        _wall_box(body, f'{name}_floor', (0.0, 0.0, TOTE_WALL / 2), (bx / 2, by / 2, TOTE_WALL / 2))
+        top = [r - 2 * o for r, o in zip(TOTE_RIM_SIZE, TOTE_LIP_OVERHANG, strict=True)]
+        for axis in (0, 1):
+            bottom_half, top_half = TOTE_BOTTOM_SIZE[axis] / 2, top[axis] / 2
+            tilt = math.atan2(top_half - bottom_half, TOTE_HEIGHT)
+            slant = math.hypot(top_half - bottom_half, TOTE_HEIGHT) / 2
+            across = TOTE_BOTTOM_SIZE[1 - axis] / 2 + (top[1 - axis] - TOTE_BOTTOM_SIZE[1 - axis]) / 4
+            for sign in (-1.0, 1.0):
+                offset = (bottom_half + top_half) / 2 - TOTE_WALL / 2
+                center = [0.0, 0.0, TOTE_HEIGHT / 2]
+                center[axis] = sign * offset
+                half = [0.0, 0.0, slant]
+                half[axis] = TOTE_WALL / 2
+                half[1 - axis] = across
+                # A wall leans out: it turns about the other horizontal axis.
+                euler = [0.0, 0.0, 0.0]
+                euler[1 - axis] = sign * tilt * (1.0 if axis == 0 else -1.0)
+                _wall_box(body, f'{name}_wall_{"xy"[axis]}{"-+"[sign > 0]}', center, half, euler)
+        lip_z = TOTE_HEIGHT - TOTE_LIP_HEIGHT / 2
+        for axis in (0, 1):
+            overhang = TOTE_LIP_OVERHANG[axis]
+            for sign in (-1.0, 1.0):
+                center = [0.0, 0.0, lip_z]
+                center[axis] = sign * (TOTE_RIM_SIZE[axis] / 2 - overhang / 2)
+                half = [0.0, 0.0, TOTE_LIP_HEIGHT / 2]
+                half[axis] = overhang / 2
+                half[1 - axis] = TOTE_RIM_SIZE[1 - axis] / 2
+                _wall_box(body, f'{name}_lip_{"xy"[axis]}{"-+"[sign > 0]}', center, half)
+
+    @staticmethod
+    def _add_table(spec: mj.MjSpec, table: dict[str, Any]) -> None:
+        (x0, x1), (y0, y1) = table['x_range'], table['y_range']
+        top = table['top_z']
+        spec.worldbody.add_geom(
+            name='table',
+            type=mj.mjtGeom.mjGEOM_BOX,
+            size=[(x1 - x0) / 2, (y1 - y0) / 2, TABLE_THICKNESS / 2],
+            pos=[(x0 + x1) / 2, (y0 + y1) / 2, top - TABLE_THICKNESS / 2],
+            friction=[TABLE_FRICTION, 0.005, 0.0001],
+            rgba=list(_TABLE_RGBA),
+        )
+
+    @staticmethod
+    def _drive(model: mj.MjModel, actuator: str, kp: float, kd: float, effort: float | None) -> None:
+        i = model.actuator(actuator).id
+        model.actuator_gainprm[i, 0] = kp
+        model.actuator_biasprm[i, 1:3] = (-kp, -kd)
+        model.actuator_forcelimited[i] = effort is not None
+        if effort is not None:
+            model.actuator_forcerange[i] = (-effort, effort)
+
     def __init__(self, layout: dict[str, Any], robot_config: yam_rig.RigYamRobotConfig, drives: Drives | None = None):
         """``drives`` None keeps the drives of the upstream arm model."""
         if layout['schema'] != LAYOUT_SCHEMA or layout['task'] != TASK:
@@ -263,7 +262,7 @@ class YamboxTwin:
         if robot_config.stand_height != -floor_z:
             raise ValueError(f'the stand height {robot_config.stand_height} must reach the floor at {floor_z}')
         yam_rig.RigYamRobot.add_robot_to_scene(robot_config, spec, PREFIX, pos=[0.0, 0.0, floor_z], quat=[1, 0, 0, 0])
-        _add_table(spec, layout['table'])
+        self._add_table(spec, layout['table'])
         for wall in layout['walls']:
             spec.worldbody.add_geom(
                 name=wall['name'],
@@ -282,7 +281,7 @@ class YamboxTwin:
                 self._add_bottle(spec, obj['name'], obj['pos'], obj['quat'], meshes)
                 self.bottles.append(obj['name'])
             elif obj['model'] == 'grey_tote':
-                _add_tote(spec, obj['name'], obj['pos'], obj['quat'])
+                self._add_tote(spec, obj['name'], obj['pos'], obj['quat'])
                 self.tote = obj['name']
             else:
                 raise ValueError(f'{TASK} has no object model {obj["model"]}')
@@ -293,14 +292,14 @@ class YamboxTwin:
         if drives is not None:
             for side in SIDES:
                 for i in range(6):
-                    _drive(
+                    self._drive(
                         self.model,
                         f'{PREFIX}{side}_joint{i + 1}',
                         drives.arm_stiffness[i],
                         drives.arm_damping[i],
                         drives.arm_effort[i],
                     )
-                _drive(
+                self._drive(
                     self.model,
                     f'{PREFIX}{side}_gripper',
                     drives.finger_stiffness,
