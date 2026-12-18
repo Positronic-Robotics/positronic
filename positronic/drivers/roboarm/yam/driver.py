@@ -1767,8 +1767,8 @@ class Robot(pimm.ControlSystem):
         :param box: The sides of the work space in the world frame at the start; a ``set_bounds`` call gives another.
             The guard keeps each command inside them, and the links clear of each other. The arm meta carries the box.
             None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances. A
-            ``set_bounds`` call with no box turns the box off until the next box, or until a fault of the chain: the
-            open after the fault guards the arm with the last box again.
+            ``set_bounds`` call with no box turns the box off until the next box, or until a fault or ``power_off``
+            closes the chain: the open after it guards the arm with the last box again.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1814,7 +1814,7 @@ class Robot(pimm.ControlSystem):
         if self._guard_box is not None:
             YamGuard(self._guard_box, self._base_pose)  # refuses a bad box here, not in the background process
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
-        self._bounds_off = False  # a set_bounds call with no box turned `_guard_box` off, until a box or a fault
+        self._bounds_off = False  # a set_bounds call with no box turned `_guard_box` off, until a box or a `_hold`
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -1907,9 +1907,6 @@ class Robot(pimm.ControlSystem):
             lost = yield from self._drive_chain(kinematics, state, self._guard, meta, asked, should_stop, clock)
             asked = []
             if lost is not None:
-                if self._bounds_off:  # the open after the fault moves the arm, so the last box guards it
-                    self._take_box(self._guard_box)
-                    self._bounds_off = False
                 hot = lost.error.kind is FaultKind.OVERHEAT
                 cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
                 asked = yield from self._hold(
@@ -2082,6 +2079,9 @@ class Robot(pimm.ControlSystem):
         they cool. After an error, wait for a call too. Where the world stops first, answer them with the refusal and
         return none.
         """
+        if self._bounds_off:  # the open after the hold moves the arm, and no set_bounds call can reach it first
+            self._take_box(self._guard_box)
+            self._bounds_off = False
         refusal = error if error is not None else RuntimeError(_POWERED_OFF)
         limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
         refused = (

@@ -335,6 +335,25 @@ def test_an_open_of_the_chain_after_a_fault_guards_the_lift_with_the_box_that_a_
     assert report.bindings[BoxSide.LEFT] == 1
 
 
+def test_an_open_of_the_chain_after_a_power_off_guards_the_start_move_with_the_box_that_a_set_bounds_call_turned_off():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        applied = run.set_bounds(BOX).result()
+        assert run.set_bounds(None).result() is None
+        run.power_off.push(True)
+        run.run_for(30.0)
+        before_open = len(run.arm_metas.emitted)
+        run.power_off.push(False)
+        run.run_for(30.0)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    opened_meta = run.arm_metas.emitted[before_open][1]  # the open sends it before the start move
+    assert opened_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
+
+
 # A real YAM park rests 22-27 mrad short of the parking pose on joints 2-4, so it corrects past the stops
 PARK_GAP_RAD = 0.027
 
