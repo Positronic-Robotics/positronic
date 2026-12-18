@@ -4,6 +4,7 @@ import enum
 import importlib.util
 import inspect
 import logging
+import os
 import sys
 import types
 import typing
@@ -15,7 +16,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -23,6 +24,7 @@ from positronic.tests.testing_coutils import RecordingEmitter
 
 SERIAL = 39567055
 ZED_PATH = Path(__file__).parents[1] / 'zed.py'
+CALIBRATION_SOURCE_ENV = 'ZED_SDK_CALIB_PREFER_DOWNLOAD'
 
 
 class ErrorCode(enum.Enum):
@@ -58,8 +60,7 @@ class FakeSdk:
         return self.reboot_result
 
 
-@pytest.fixture
-def zed_module(monkeypatch):
+def _load_with_fake_sdk(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load `zed.py` under a private name against a fake `pyzed`, so no other test sees the fake."""
     sl = types.ModuleType('pyzed.sl')
     pyzed = types.ModuleType('pyzed')
@@ -71,6 +72,12 @@ def zed_module(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'device_open_lock', nullcontext)
     return module
+
+
+@pytest.fixture
+def zed_module(monkeypatch):
+    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
+    return _load_with_fake_sdk(monkeypatch)
 
 
 def _bind(module, sdk: FakeSdk) -> None:
@@ -89,6 +96,20 @@ def _open(module, sdk: FakeSdk, reboot_serial: int | None = SERIAL) -> list[pimm
 
 
 NOT_DETECTED = ErrorCode.CAMERA_NOT_DETECTED
+
+
+def test_the_driver_has_the_sdk_download_a_missing_calibration_before_it_reads_the_camera(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
+    _load_with_fake_sdk(monkeypatch)
+    assert os.environ[CALIBRATION_SOURCE_ENV] == '1'
+
+
+def test_the_driver_keeps_a_calibration_source_that_the_environment_sets(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(CALIBRATION_SOURCE_ENV, '0')
+    _load_with_fake_sdk(monkeypatch)
+    assert os.environ[CALIBRATION_SOURCE_ENV] == '0'
 
 
 def test_a_camera_the_sdk_cannot_find_is_rebooted_once_and_opened(zed_module):
@@ -291,6 +312,8 @@ RIGHT_VIEW = 'right'
 
 # The principal points of the rectified left and right lens that `FakeCamera` gives
 LEFT_CX, RIGHT_CX, CY = 656.0, 640.0, 359.5
+# The distance between the lenses that the fake SDK calibrates, in metres
+BASELINE_M = 0.12
 
 
 def _lens(opens: int, cx: float) -> types.SimpleNamespace:
@@ -357,7 +380,9 @@ class FakeCamera:
     def get_camera_information(self) -> types.SimpleNamespace:
         assert self.opened_at is not None and self.closed_at is None, 'camera information of a camera that is not open'
         calibration = types.SimpleNamespace(
-            left_cam=_lens(self._opens, LEFT_CX), right_cam=_lens(self._opens, RIGHT_CX)
+            left_cam=_lens(self._opens, LEFT_CX),
+            right_cam=_lens(self._opens, RIGHT_CX),
+            get_camera_baseline=lambda: BASELINE_M,
         )
         return types.SimpleNamespace(
             camera_model=self._sdk.model, camera_configuration=types.SimpleNamespace(calibration_parameters=calibration)
@@ -556,11 +581,11 @@ def test_a_ready_call_reopens_a_lost_camera_and_answers_once_a_frame_arrives(zed
     assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
 
 
-def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
-    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]]}
+def _matrix(focal: float, cx: float) -> dict[str, typing.Any]:
+    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]], BASELINE: BASELINE_M}
 
 
-def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
+def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_at_that_open(
     zed_module: types.ModuleType, world: pimm.World
 ):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
@@ -580,7 +605,7 @@ def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
     ('view', 'sent'), [('right', [_matrix(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
 )
 def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
-    zed_module: types.ModuleType, view: str, sent: list[dict[str, list[list[float]]]]
+    zed_module: types.ModuleType, view: str, sent: list[dict[str, typing.Any]]
 ):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
     camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, view=view)
