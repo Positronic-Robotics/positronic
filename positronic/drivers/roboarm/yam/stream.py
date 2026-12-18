@@ -12,10 +12,9 @@ from ..servo import ServoTuning
 class StreamTuning:
     """How a streamed target moves this arm, within the joint motion limits of the arm (``Robot.motion``).
 
-    A followed Cartesian target and a turn to another posture keep the speed and the acceleration limit of each joint.
-    A joint target keeps the speed limit alone, until a target that the driver refuses or the guard cuts, or a step
-    that the guard holds: from there the acceleration limit holds until a step lands on its target at a speed that can
-    stop in one control tick. A followed target that the posture misses for
+    Each streamed step of a joint target, a followed Cartesian target and a turn to another posture keeps the speed and
+    the acceleration limit of each joint, over one control tick at most. With no acceleration limit, the default of
+    ``Robot.motion``, a step keeps the speed limit alone. A followed target that the posture misses for
     ``turn_after_s`` turns the arm to the IK answer in another posture where that answer costs less, at
     ``turn_speed_rad_s``. The turn, and a followed target that the search of the postures found out of reach, hold
     after ``turn_after_s`` with no command. A joint that moves faster as the turn starts slows to that speed within the
