@@ -23,7 +23,7 @@ from positronic.vendors.optimist.codecs import Camera, Rig
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, Settle, frame_offsets_s
 from positronic.vendors.optimist.task_graph import CheckerError
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
-from positronic.vendors.optimist.wire import OptimistError, OptimistServer, server_metadata
+from positronic.vendors.optimist.wire import OptimistError, OptimistServer, Timeouts, server_metadata
 
 TASK = 'put the cup on the plate'
 _QUAT = geom.Rotation.Representation.QUAT
@@ -299,7 +299,7 @@ def test_a_text_frame_in_place_of_the_metadata_raises_with_its_text():
 def _infer_once(stand_in: OptimistStandIn) -> np.ndarray:
     """Infer the warm-up request once from a new `OptimistServer` on `stand_in`."""
     with stand_in.serve() as url:
-        optimist = OptimistServer(url)
+        optimist = OptimistServer(url, Timeouts())
         try:
             return optimist.infer(server.warm_request(optimist.metadata))
         finally:
@@ -321,7 +321,7 @@ def _infer_once(stand_in: OptimistStandIn) -> np.ndarray:
 def test_the_stand_in_refuses_a_request_that_optimist_refuses(change):
     stand_in = OptimistStandIn()
     with stand_in.serve() as url:
-        policy_server = OptimistServer(url)
+        policy_server = OptimistServer(url, Timeouts())
         with pytest.raises(OptimistError, match='Traceback'):
             policy_server.infer({**server.warm_request(policy_server.metadata), **change})
         policy_server.close()
@@ -330,7 +330,7 @@ def test_the_stand_in_refuses_a_request_that_optimist_refuses(change):
 def test_a_refused_request_fails_and_the_next_one_opens_a_new_connection():
     stand_in = OptimistStandIn()
     with stand_in.serve() as url:
-        optimist = OptimistServer(url)
+        optimist = OptimistServer(url, Timeouts())
         request = server.warm_request(optimist.metadata)
         stand_in.refusals = 1
         with pytest.raises(OptimistError, match='refused'):
@@ -367,7 +367,7 @@ def test_a_server_that_stays_busy_fails_the_request(monkeypatch):
 def test_a_request_on_a_connection_that_the_server_closed_goes_on_a_new_one():
     stand_in = OptimistStandIn(hang_ups=1)
     with stand_in.serve() as url:
-        optimist = OptimistServer(url)
+        optimist = OptimistServer(url, Timeouts())
         request = server.warm_request(optimist.metadata)
         optimist.infer(request)
         assert stand_in.hung_up.wait(timeout=10)
@@ -378,6 +378,19 @@ def test_a_request_on_a_connection_that_the_server_closed_goes_on_a_new_one():
     assert len(stand_in.requests) == 2
     # The metadata probe, the closed connection and the new one.
     assert stand_in.connections == 3
+
+
+def test_the_warm_up_waits_for_the_compile_timeout_and_a_request_for_the_reply_timeout():
+    stand_in = OptimistStandIn(reply_delay_s=0.5)
+    with stand_in.serve() as url:
+        optimist = OptimistServer(url, Timeouts(reply_s=0.1, compile_s=5.0))
+        request = server.warm_request(optimist.metadata)
+        actions = optimist.warm(request)
+        with pytest.raises(TimeoutError):
+            optimist.infer(request)
+        optimist.close()
+
+    assert actions.shape == (90, 20)
 
 
 # A graph of two steps, as Optimist's `bake.py` writes it, with fields that this package does not read.

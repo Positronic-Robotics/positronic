@@ -9,6 +9,7 @@ with a traceback when the server fails. The names are those of Optimist's `yam_i
 import logging
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -39,10 +40,6 @@ ARM_STATE_WIDTH = 8
 # Each chunk holds 90 actions of 20 values, at 30 Hz.
 ACTION_SHAPE = (90, 20)
 FPS = 30.0
-OPEN_TIMEOUT_S = 30.0
-# How long a request waits for its reply. The first request after a start compiles the model, which takes minutes.
-REPLY_TIMEOUT_S = 60.0
-COMPILE_TIMEOUT_S = 1800.0
 # The start of the text frame of a server that runs a request of another client. The server computed nothing for this
 # request, and the connection stays open (`websocket_client_policy.BUSY_ERROR_PREFIX`).
 BUSY_PREFIX = 'Server busy:'
@@ -191,6 +188,16 @@ def server_metadata(url: str, timeout_s: float) -> ServerMetadata:
         return _read_metadata(probe, timeout_s)
 
 
+@dataclass(frozen=True)
+class Timeouts:
+    """How long the transport waits, in seconds: to open a WebSocket and read the metadata, for the reply to a request,
+    and for the reply to the first request after a start, which compiles the model and takes minutes."""
+
+    open_s: float = 30.0
+    reply_s: float = 60.0
+    compile_s: float = 1800.0
+
+
 class OptimistServer:
     """Optimist's policy server at `url`, over one WebSocket that this object opens again after the server closes it.
 
@@ -198,15 +205,16 @@ class OptimistServer:
     WebSocket open, and gets the request again.
     """
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, timeouts: Timeouts):
         self._url = url
+        self._timeouts = timeouts
         self._socket: ClientConnection | None = None
-        self.metadata = server_metadata(url, OPEN_TIMEOUT_S)
+        self.metadata = server_metadata(url, timeouts.open_s)
 
     def _open(self) -> ClientConnection:
-        socket = connect(self._url, max_size=None, compression=None, open_timeout=OPEN_TIMEOUT_S)
+        socket = connect(self._url, max_size=None, compression=None, open_timeout=self._timeouts.open_s)
         try:
-            metadata = _read_metadata(socket, OPEN_TIMEOUT_S)
+            metadata = _read_metadata(socket, self._timeouts.open_s)
         except BaseException:
             socket.close()
             raise
@@ -236,9 +244,16 @@ class OptimistServer:
             self.close()
             raise
 
-    def infer(self, request: dict[str, Any], timeout_s: float = REPLY_TIMEOUT_S) -> np.ndarray:
-        """The action chunk for `request`, as Optimist's absolute gripper poses. Each try waits `timeout_s` for the
-        reply."""
+    def infer(self, request: dict[str, Any]) -> np.ndarray:
+        """The action chunk for `request`, as Optimist's absolute gripper poses."""
+        return self._infer(request, self._timeouts.reply_s)
+
+    def warm(self, request: dict[str, Any]) -> np.ndarray:
+        """The action chunk for the first request after a start, which compiles the model."""
+        return self._infer(request, self._timeouts.compile_s)
+
+    def _infer(self, request: dict[str, Any], timeout_s: float) -> np.ndarray:
+        """Each try waits `timeout_s` for the reply."""
         data = serialize(request)
         reply = self._round_trip(data, timeout_s)
         for _ in range(BUSY_RETRIES):

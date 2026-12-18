@@ -7,6 +7,7 @@ Optimist's code does.
 
 import json
 import threading
+import time
 import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -119,7 +120,8 @@ class OptimistStandIn:
     The server refuses a request that `check_request` refuses: it answers with a text frame and closes the connection,
     as Optimist does after a failed request. With `refusals`, it refuses that many requests more. With `busy`, it
     answers that many requests with the text frame of a busy server, and keeps the connection open. With `hang_ups`, it
-    closes that many connections after an answer, and sets `hung_up` when the client has closed its side. `metadata`
+    closes that many connections after an answer, and sets `hung_up` when the client has closed its side. Each answer
+    waits `reply_delay_s`. `metadata`
     replaces the metadata that the server sends; a text in its place goes as a text frame, and the server closes the
     connection.
     """
@@ -127,6 +129,7 @@ class OptimistStandIn:
     refusals: int = 0
     busy: int = 0
     hang_ups: int = 0
+    reply_delay_s: float = 0.0
     metadata: dict[str, Any] | str = field(default_factory=lambda: dict(METADATA))
     requests: list[dict[str, Any]] = field(default_factory=list)
     connections: int = 0
@@ -160,6 +163,7 @@ class OptimistStandIn:
                 'policy_timing': {'infer_ms': 1.0},
                 'server_timing': {'infer_ms': 1.0},
             }
+            time.sleep(self.reply_delay_s)
             connection.send(msgpack.packb(answer, default=_pack_array))
             if self.hang_ups:
                 self.hang_ups -= 1

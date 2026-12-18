@@ -54,11 +54,11 @@ from positronic.vendors.optimist.task_graph import (
 )
 from positronic.vendors.optimist.wire import (
     ACTION_SHAPE,
-    COMPILE_TIMEOUT_S,
     FPS,
     OptimistError,
     OptimistServer,
     ServerMetadata,
+    Timeouts,
     bimanual_state,
     now_next_prompt,
     server_metadata,
@@ -173,6 +173,23 @@ class OptimistModel(Model):
                 self._task_graphs.close()
 
 
+# The prompt of the warm-up request.
+WARM_PROMPT = 'Now: pick up the cup.'
+# A valid state for a request with no robot: both grasp points at the origin, the identity rotation, closed grippers
+# (`yam_policy.PLACEHOLDER_BIMANUAL_EEF_POSE`).
+PLACEHOLDER_STATE = bimanual_state([(geom.Transform3D.identity, 0.0)] * 2)
+
+
+def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
+    """A request of black frames and placeholder poses, with the full history that `metadata` asks for."""
+    history = History(max(metadata.state_lags))
+    composite = np.zeros((codecs.TILE_SHAPE[0], len(codecs.Camera) * codecs.TILE_SHAPE[1], 3), dtype=np.uint8)
+    # Two samples, so the history reaches back far enough.
+    for time_s in (0.0, 2 * max(HISTORY_SECONDS, *metadata.state_lags)):
+        history.push(Sample(round(time_s * NS), composite, PLACEHOLDER_STATE))
+    return request(history, metadata.state_lags, WARM_PROMPT)
+
+
 def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...], what: str) -> None:
     """Wait until `probe` raises none of `not_ready`, for at most the warm-up deadline of a policy server. Each new
     reason why `what` is not ready goes to the log."""
@@ -192,23 +209,6 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
     wait_for_subprocess_ready(ready, lambda: (False, None), what, max_wait=WARMUP_DEADLINE_S)
 
 
-# The prompt of the warm-up request.
-WARM_PROMPT = 'Now: pick up the cup.'
-# A valid state for a request with no robot: both grasp points at the origin, the identity rotation, closed grippers
-# (`yam_policy.PLACEHOLDER_BIMANUAL_EEF_POSE`).
-PLACEHOLDER_STATE = bimanual_state([(geom.Transform3D.identity, 0.0)] * 2)
-
-
-def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
-    """A request of black frames and placeholder poses, with the full history that `metadata` asks for."""
-    history = History(max(metadata.state_lags))
-    composite = np.zeros((codecs.TILE_SHAPE[0], len(codecs.Camera) * codecs.TILE_SHAPE[1], 3), dtype=np.uint8)
-    # Two samples, so the history reaches back far enough.
-    for time_s in (0.0, 2 * max(HISTORY_SECONDS, *metadata.state_lags)):
-        history.push(Sample(round(time_s * NS), composite, PLACEHOLDER_STATE))
-    return request(history, metadata.state_lags, WARM_PROMPT)
-
-
 @cfn.config(
     executed_actions=45,
     graphs_dir=None,
@@ -216,6 +216,7 @@ def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
     checker_model=CHECKER_MODEL,
     max_chunks=5,
     settle=cfn.Config(Settle),
+    timeouts=cfn.Config(Timeouts),
 )
 def optimist_model(
     url: str,
@@ -225,18 +226,20 @@ def optimist_model(
     checker_model: str,
     max_chunks: int,
     settle: Settle,
+    timeouts: Timeouts,
 ) -> OptimistModel:
     """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
 
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir` and asks the
     checker model `checker_model` at `checker_url`. A step that plays `max_chunks` chunks with no yes ends its loop.
-    `settle` says when the arms count as settled after a chunk. The load reads the graphs, waits for each server,
-    asks the checker one question, then sends Optimist one request, which compiles its model.
+    `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. The load
+    reads the graphs, waits for each server, asks the checker one question, then sends Optimist one request, which
+    compiles its model.
     """
     graphs = None if graphs_dir is None else load_task_graphs(Path(graphs_dir))
     optimist_down = (OSError, TimeoutError, WebSocketException, OptimistError)
     _wait_for(lambda: server_metadata(url, timeout_s=5.0), optimist_down, f'The Optimist server at {url}')
-    server = OptimistServer(url)
+    server = OptimistServer(url, timeouts)
     task_graphs = None
     try:
         if graphs is not None:
@@ -245,7 +248,7 @@ def optimist_model(
             _wait_for(checker.probe, (CheckerError,), f'The checker at {checker_url}')
             run_with_progress(checker.warm, 'Warming up the checker')
         warm = warm_request(server.metadata)
-        run_with_progress(lambda: server.infer(warm, COMPILE_TIMEOUT_S), 'Warming up Optimist')
+        run_with_progress(lambda: server.warm(warm), 'Warming up Optimist')
         return OptimistModel(server, executed_actions, task_graphs, settle)
     except BaseException:
         server.close()
