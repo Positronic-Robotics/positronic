@@ -31,13 +31,15 @@ def _commit(root: Path, files: dict[str, str]) -> str:
     return _git(root, 'rev-parse', 'HEAD')
 
 
-def _struct_map(source: str) -> dict[str, struct_twins.Struct]:
+def _tree_structs(files: dict[str, str]) -> dict[str, struct_twins.Struct]:
     tree = struct_twins.Tree.__new__(struct_twins.Tree)
     tree.name = 'repo'
-    return {
-        s.name: s
-        for s in tree.structs({PurePosixPath('m.py'): struct_twins.classes_of(source.encode(), 'm.py')}).values()
-    }
+    found = {PurePosixPath(path): struct_twins.classes_of(source.encode(), path) for path, source in files.items()}
+    return {s.ref.name: s for s in tree.structs(found).values()}
+
+
+def _struct_map(source: str) -> dict[str, struct_twins.Struct]:
+    return _tree_structs({'m.py': source})
 
 
 def _structs(source: str) -> dict[str, frozenset[str]]:
@@ -115,6 +117,19 @@ def test_a_base_named_with_its_class_is_found_in_that_class():
     assert _structs(source)['Child'] == {'sku', 'qty'}
 
 
+def test_a_dotted_base_is_the_class_in_the_module_of_that_name():
+    found = _tree_structs({
+        'pkg/meta.py': 'class Module(BaseModel):\n    path: str\n    name: str\n',
+        'pkg/models/__init__.py': 'class Arm(BaseModel):\n    pose: list\n    grip: float\n',
+        'pkg/net.py': 'class Net(nn.Module):\n    pass\nclass Tool(meta.Module):\n    pass\n'
+        'class Hand(models.Arm):\n    pass\n',
+    })
+    assert {name: s.fields for name, s in found.items() if name in ('Net', 'Tool', 'Hand')} == {
+        'Tool': {'path', 'name'},
+        'Hand': {'pose', 'grip'},
+    }
+
+
 def test_a_test_file_is_not_indexed():
     assert not struct_twins.indexed(PurePosixPath('pkg/tests/fixtures.py'))
     assert not struct_twins.indexed(PurePosixPath('pkg/test_arm.py'))
@@ -179,7 +194,7 @@ def test_a_tree_reads_its_name_its_structs_and_whether_a_change_touches_a_class(
     _commit(repo, {'pkg/arm.py': ARM + '\n\ndef helper():\n    return 1\n'})
     unchanged = struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')])
     assert not unchanged.touched()
-    assert [str(s.ref) for s in unchanged.structs(unchanged.files).values()] == ['app:pkg/arm.py:Arm']
+    assert [str(ref) for ref in unchanged.structs(unchanged.files)] == ['app:pkg/arm.py:Arm']
     _commit(repo, {'pkg/arm.py': ARM + '    force: float\n'})
     assert struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')]).touched()
 
@@ -190,7 +205,7 @@ def test_a_file_deleted_in_the_work_tree_keeps_its_classes_at_the_revision(tmp_p
     (repo / 'pkg/arm.py').unlink()
     tree = struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')])
     assert tree.touched()
-    assert [str(s.ref) for s in tree.structs(tree.at_rev).values()] == ['app:pkg/arm.py:Arm']
+    assert [str(ref) for ref in tree.structs(tree.at_rev)] == ['app:pkg/arm.py:Arm']
 
 
 def test_a_file_that_git_cannot_read_at_the_revision_raises(tmp_path: Path):

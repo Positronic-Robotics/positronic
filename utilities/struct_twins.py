@@ -87,6 +87,7 @@ class RawClass:
     nolint: str | None  # the reason of its NOLINT(dup_struct) comment
 
 
+# NOLINT(dup_struct): a Module holds the syntax tree of one module; a Ref names a struct of a checkout.
 class Ref(NamedTuple):
     """A struct by its tree, file and class name, written `tree:path:Class`."""
 
@@ -107,9 +108,7 @@ class Ref(NamedTuple):
 
 @dataclass(frozen=True)
 class Struct:
-    tree: str
-    path: PurePosixPath
-    name: str
+    ref: Ref
     line: int
     enum: bool
     fields: frozenset[str]
@@ -117,10 +116,6 @@ class Struct:
     inherited: frozenset[tuple[str, Ref]]
     ancestors: frozenset[Ref]  # its bases
     nolint: str | None
-
-    @property
-    def ref(self) -> Ref:
-        return Ref(self.tree, self.path, self.name)
 
     @property
     def shape(self) -> tuple:
@@ -139,6 +134,12 @@ def _name(node: ast.expr) -> str:
 
 def _last(name: str) -> str:
     return name.rsplit('.', 1)[-1]
+
+
+def _in_module(base: str, path: PurePosixPath) -> bool:
+    """Whether `path` can hold `base` as written: `models.Arm` only in a module `models`, `Arm` in any module."""
+    module = base.split('.')[-2:-1]
+    return not module or (path.parent.name if path.stem == '__init__' else path.stem) == module[0]
 
 
 def _nolint(node: ast.ClassDef, lines: list[str]) -> str | None:
@@ -268,7 +269,7 @@ class Tree:
             scopes = child.split('.')[:-1]
             here = {c.name: c for c in files.get(at, [])}
             near = [here[q] for i in range(len(scopes), -1, -1) if (q := '.'.join([*scopes[:i], name])) in here]
-            hits = [(at, near[0])] if near else by_name.get(_last(name), [])
+            hits = [(at, near[0])] if near else [h for h in by_name.get(_last(name), []) if _in_module(name, h[0])]
             if len(hits) != 1 or (hits[0][0], hits[0][1].name) in seen:
                 continue
             base_path, base = hits[0]
@@ -285,7 +286,7 @@ class Tree:
             return None
         refs = frozenset(Ref(self.name, base_path, name) for base_path, name in seen)
         is_enum, names, given = kind is Kind.ENUM, frozenset(fields), frozenset(inherited.items())
-        return Struct(self.name, path, raw.name, raw.line, is_enum, names, given, refs, raw.nolint)
+        return Struct(Ref(self.name, path, raw.name), raw.line, is_enum, names, given, refs, raw.nolint)
 
 
 def score(a: Struct, b: Struct, weight: dict[str, float]) -> tuple[float, frozenset[str]]:
@@ -312,6 +313,4 @@ def score(a: Struct, b: Struct, weight: dict[str, float]) -> tuple[float, frozen
 
 def marked(a: Struct, b: Struct) -> bool:
     """Whether the NOLINT comment of one struct of the pair names the other."""
-    return any(
-        x.nolint and re.search(rf'\b{re.escape(y.name.rsplit(".", 1)[-1])}\b', x.nolint) for x, y in ((a, b), (b, a))
-    )
+    return any(x.nolint and re.search(rf'\b{re.escape(_last(y.ref.name))}\b', x.nolint) for x, y in ((a, b), (b, a)))
