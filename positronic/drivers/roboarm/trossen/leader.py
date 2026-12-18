@@ -173,8 +173,11 @@ class _Arm:
         self, call: pimm.calls.Call[command.JointPosition, MoveStatus], stopped: Callable[[], bool]
     ) -> Generator[pimm.Command]:
         """Answer ``call`` with ARRIVED once the arm reads back at its joints, or BOUNDED at the joint limits that cut
-        them. A move on an arm that holds a fault opens a new session first."""
+        them. A move on an arm that holds a fault opens a new session first, and a move after a stop is refused."""
         with pimm.calls.raise_to(call):
+            if stopped():
+                raise RuntimeError(f'the leader at {self._ip} stopped before the move')
+            command.require_native_mode(call.request, 'A Trossen leader')
             asked = np.asarray(call.request.positions, dtype=np.float64)
             if asked.shape != (ARM_JOINTS,) or not np.all(np.isfinite(asked)):
                 raise ValueError(f'a leader takes {ARM_JOINTS} finite joint positions, not {asked}')
@@ -186,6 +189,8 @@ class _Arm:
                     f'The leader at {self._ip} was asked for {asked}, outside its limits; it goes to {target}'
                 )
             yield from self.travel_to(target, 'the pose it was asked for', stopped)
+            if self.fault is not None:  # the arm did not go free after it arrived
+                raise self.fault
             call.set_result(MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED)
 
     def park(self) -> Generator[pimm.Command]:
