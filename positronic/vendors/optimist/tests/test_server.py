@@ -19,11 +19,21 @@ from positronic import geom, keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.vendors import optimist
-from positronic.vendors.optimist import TASK_GRAPHS, codecs, server, wire
+from positronic.vendors.optimist import PLANNER, TASK_GRAPHS, codecs, server, wire
 from positronic.vendors.optimist.codecs import Camera, Rig
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, HistorySweep, Settle, frame_offsets_s
 from positronic.vendors.optimist.task_graph import CheckerError
-from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
+from positronic.vendors.optimist.tests.optimist_stand_in import (
+    BROKER_LABEL,
+    DONE,
+    LAGS,
+    METADATA,
+    BrokerStandIn,
+    CheckerStandIn,
+    OptimistStandIn,
+    policy,
+    policy_until,
+)
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, Timeouts, server_metadata
 
 TASK = 'put the cup on the plate'
@@ -691,7 +701,7 @@ def test_a_server_with_no_graphs_refuses_the_task_graph_mode(start_server):
             _Client(session).step()
 
 
-@pytest.mark.parametrize('query', ['mode=planner', 'grasp=firm'])
+@pytest.mark.parametrize('query', ['mode=oracle', 'grasp=firm'])
 def test_a_session_query_with_an_unknown_setting_is_refused(start_server, query):
     with _model(OptimistStandIn()) as model, pytest.raises(RuntimeError, match='Server error'):
         with _session(start_server, model, query) as session:
@@ -775,3 +785,104 @@ def test_a_settle_window_longer_than_the_history_sees_a_move_at_its_start(start_
         again = client.call - 1
 
     assert again == asked + 1 + round(settle.window_s * server.SAMPLE_FPS)
+
+
+def test_on_the_yam_rig_the_planner_mode_plays_the_prompts_of_the_planner_then_the_task_after_done(start_server):
+    stand_in = OptimistStandIn()
+    lift = policy_until('lift the cup', 'Is the cup in the air?', next_step='place the cup')
+    broker = BrokerStandIn([lift, policy('place the cup'), DONE], answers=[{'answer': 'no'}, {'answer': 'yes'}])
+    with broker.serve() as path, _model(stand_in, planner_socket=str(path)) as model:
+        assert model.meta()[PLANNER] == BROKER_LABEL
+        with _session(start_server, model, 'rig=yam&mode=planner') as session:
+            client = _Client(session)
+            replies = [client.until_reply() for _ in range(5)]
+
+    prompts = [sent['prompt'] for sent in _session_requests(stand_in)]
+    lift_prompt, task = 'Now: lift the cup. Next: place the cup.', f'Now: {TASK}.'
+    assert prompts == [lift_prompt] * 2 + ['Now: place the cup.', task, task]
+    assert [len(reply) for reply in replies] == [45] * 5
+    assert broker.requests[0] == {'kind': 'settings', 'set': {}}
+    assert len(broker.decision_requests) == 3 and len(broker.checker_requests) == 2
+    assert {request['task'] for request in broker.decision_requests} == {TASK}
+
+
+def test_on_the_abc_sim_rig_after_the_planner_is_done_the_arms_hold_their_targets(start_server):
+    stand_in = OptimistStandIn()
+    broker = BrokerStandIn([policy('place the cup'), DONE])
+    with broker.serve() as path, _model(stand_in, planner_socket=str(path)) as model:
+        with _session(start_server, model, 'rig=abc_sim&mode=planner') as session:
+            client = _Client(session)
+            client.until_reply()
+            held = [client.step() for _ in range(80)]
+
+    assert held == [None] * 80
+    assert [sent['prompt'] for sent in _session_requests(stand_in)] == ['Now: place the cup.']
+    assert len(broker.decision_requests) == 2
+
+
+def test_the_planner_mode_moves_the_grippers_in_the_history_sweep_before_the_first_decision(start_server):
+    stand_in = OptimistStandIn()
+    broker = BrokerStandIn([policy('place the cup')])
+    with broker.serve() as path, _model(stand_in, planner_socket=str(path), sweep=HistorySweep()) as model:
+        with _session(start_server, model, 'rig=yam&mode=planner') as session:
+            client = _Client(session)
+            back = client.until_reply()
+            forward = client.until_reply()
+            decided_after = len(broker.decision_requests)
+            chunk = client.until_reply()
+
+    assert len(back) == len(forward) == 46
+    assert decided_after == 0
+    assert len(chunk) == 45
+    assert [sent['prompt'] for sent in _session_requests(stand_in)] == ['Now: place the cup.']
+
+
+def test_a_planner_that_fails_holds_the_arms_and_asks_again_after_the_retry_wait(start_server):
+    stand_in = OptimistStandIn()
+    broker = BrokerStandIn([{'error': 'RuntimeError: The planner exhausted its tool turns'}, policy('place the cup')])
+    with broker.serve() as path, _model(stand_in, planner_socket=str(path), planner_retry_s=1.0) as model:
+        with _session(start_server, model, 'mode=planner') as session:
+            client = _Client(session)
+            client.until_reply()
+            answered = client.call - 1
+
+    assert answered == FIRST_CHUNK_CALL + round(1.0 * server.SAMPLE_FPS)
+    assert len(broker.decision_requests) == 2
+    assert [sent['prompt'] for sent in _session_requests(stand_in)] == ['Now: place the cup.']
+
+
+def test_a_server_with_no_planner_refuses_the_planner_mode(start_server):
+    with _model(OptimistStandIn()) as model, _session(start_server, model, 'mode=planner') as session:
+        assert model.meta()[PLANNER] is None
+        with pytest.raises(RuntimeError, match='planner_socket'):
+            _Client(session).step()
+
+
+def test_a_call_budget_with_no_time_left_for_the_planner_fails_the_load(tmp_path):
+    with pytest.raises(ValueError, match='call_budget_s'):
+        with _model(OptimistStandIn(), planner_socket=str(tmp_path / 'none.sock'), call_budget_s=60.0):
+            pass
+
+
+def test_a_broker_that_does_not_answer_fails_the_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, 'WARMUP_DEADLINE_S', 0.1)
+    with pytest.raises(RuntimeError, match='did not become ready'):
+        with _model(OptimistStandIn(), planner_socket=str(tmp_path / 'none.sock')):
+            pass
+
+
+@pytest.mark.parametrize('mode', ['task_graph', 'planner'])
+def test_the_full_close_grasp_holds_in_each_walk_mode(start_server, graphs_dir, mode):
+    grips = {keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.5, keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 0.05}
+    checker, broker = _checker(), BrokerStandIn([policy('place the cup')])
+    with checker.serve() as checker_url, broker.serve() as path:
+        settings = {'graphs_dir': str(graphs_dir), 'checker_url': checker_url, 'planner_socket': str(path)}
+        with _model(OptimistStandIn(), **settings) as model:
+            with _session(start_server, model, f'mode={mode}&grasp=full_close') as session:
+                client = _Client(session)
+                while (chunk := client.step(**grips)) is None:
+                    pass
+
+    for row in chunk:
+        assert row[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(1.0)
+        assert row[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(0.05)

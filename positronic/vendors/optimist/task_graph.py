@@ -11,11 +11,14 @@ end of its loop. A loop plays one chunk after the other, and asks the checker af
 A target is a step id, or `done`, which ends the walk. A step runs at most `max_visits` loops; after that the walk
 goes to its `on_exhausted` target. These are the rules of Optimist's `task_graph.GraphRunner`, with no planner model
 and no failure question.
+
+The planner mode (`planner.py`) runs the same loops, and takes its prompts from a planner model in place of a graph.
 """
 
 import base64
 import json
 import logging
+from abc import ABC, abstractmethod
 from collections import Counter
 from dataclasses import dataclass
 from enum import StrEnum
@@ -144,6 +147,35 @@ class Answer(StrEnum):
     UNCERTAIN = 'uncertain'
 
 
+class LoopEnd(StrEnum):
+    """Why a loop ended, in the words of Optimist's rig client (`link.PlannerLink._finish`)."""
+
+    YES = 'yes'
+    UNCERTAIN = 'uncertain'
+    CHECKER_ERROR = 'checker error'
+    CHUNK_CAP = 'chunk cap reached'
+    CUT_SHORT = 'chunk rejected or cut short'
+
+
+class UntilLoop:
+    """The chunks of one prompt, which play until the checker answers yes. The loop ends on any answer that is not
+    no, on a checker failure, after `max_chunks` chunks, or on a chunk that the client cuts short."""
+
+    def __init__(self, max_chunks: int):
+        self.max_chunks = max_chunks
+        self.chunks = 0
+
+    def after_chunk(self, answer: Answer | None) -> LoopEnd | None:
+        """Count a chunk that played to its end, and give why the loop ends on the checker's `answer` about it
+        (`None` for a checker failure), or `None` when the loop goes on."""
+        self.chunks += 1
+        if answer is None:
+            return LoopEnd.CHECKER_ERROR
+        if answer is not Answer.NO:
+            return LoopEnd(answer.value)
+        return LoopEnd.CHUNK_CAP if self.chunks >= self.max_chunks else None
+
+
 class CheckerError(RuntimeError):
     """The checker server failed, or gave a reply that is not a chat completion."""
 
@@ -157,11 +189,16 @@ YES_NO_SCHEMA = {
 }
 
 
-# Optimist's client sends each picture to the checker as a JPEG of this quality.
+# Optimist's client sends each picture to the checker and the planner as a JPEG of this quality.
 JPEG_QUALITY = 92
 # The question that the load asks the checker about a black picture, so that the first question of a step finds the
 # checker warm.
 WARM_QUESTION = 'Is the table empty?'
+
+
+def jpeg_base64(frame: np.ndarray) -> str:
+    """`frame` as a JPEG of `JPEG_QUALITY`, in base64."""
+    return base64.b64encode(pillow_jpeg(np.ascontiguousarray(frame, dtype=np.uint8), JPEG_QUALITY)).decode()
 
 
 class _Reply(BaseModel):
@@ -213,7 +250,7 @@ class Checker:
         where = f'The picture is {labels}.' if len(cameras) == 1 else f'The pictures are {labels}.'
         prompt = f'{VIEW_DESCRIPTIONS[view]} {where}\nQuestion: {question}\nAnswer yes or no.'
         pictures = [
-            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + self._jpeg_base64(frames[camera])}}
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + jpeg_base64(frames[camera])}}
             for camera in cameras
         ]
         schema_text = 'Reply with only the JSON object, matching this JSON schema: ' + json.dumps(YES_NO_SCHEMA)
@@ -253,15 +290,39 @@ class Checker:
         logger.warning('The checker gave no yes or no to %r: %r', question, text)
         return Answer.UNCERTAIN
 
-    @staticmethod
-    def _jpeg_base64(frame: np.ndarray) -> str:
-        return base64.b64encode(pillow_jpeg(np.ascontiguousarray(frame, dtype=np.uint8), JPEG_QUALITY)).decode()
-
     def close(self) -> None:
         self._client.close()
 
 
-class GraphWalk:
+@dataclass(frozen=True)
+class Snapshot:
+    """The sample at which a chunk is due, as a walk sees it: its time on the client's clock, the window of each camera
+    at the camera's own resolution, and the gripper poses (`wire.bimanual_state`)."""
+
+    time_ns: int
+    frames: dict[Camera, np.ndarray]
+    poses: np.ndarray
+
+
+class Walk(ABC):
+    """The prompts of one episode, from a task graph or from a planner model."""
+
+    @property
+    @abstractmethod
+    def done(self) -> bool:
+        """Whether the walk ended the episode."""
+
+    @abstractmethod
+    def prompt(self, now: Snapshot, played: bool) -> str | None:
+        """The prompt of the chunk that is due at `now`, or `None` for no chunk: the walk is done, or it waits.
+        `played` says that the last chunk played to its end after the last prompt."""
+
+    @abstractmethod
+    def cut_short(self) -> None:
+        """End the loop of the last prompt, because the client cut its chunk short."""
+
+
+class GraphWalk(Walk):
     """One episode's walk through a task graph. `step` is the step that plays, or `None` once the walk is done."""
 
     def __init__(self, graph: TaskGraph, checker: Checker, max_chunks: int):
@@ -269,7 +330,7 @@ class GraphWalk:
         self._checker = checker
         self._max_chunks = max_chunks
         self._visits: Counter[str] = Counter()
-        self._chunks = 0
+        self._loop = UntilLoop(max_chunks)
         self.step: Step | None = None
         self._go(graph.start)
 
@@ -280,7 +341,7 @@ class GraphWalk:
             step = self._graph.step(target)
             if self._visits[target] < step.max_visits:
                 self._visits[target] += 1
-                self.step, self._chunks = step, 0
+                self.step, self._loop = step, UntilLoop(self._max_chunks)
                 logger.info('Task graph step %s: %s', step.id, step.prompt)
                 return
             passed.add(target)
@@ -288,30 +349,39 @@ class GraphWalk:
         self.step = None
         logger.info('The task graph is done')
 
-    def after_chunk(self, frames: dict[Camera, np.ndarray]) -> None:
+    @property
+    def done(self) -> bool:
+        return self.step is None
+
+    def prompt(self, now: Snapshot, played: bool) -> str | None:
+        if played:
+            self._after_chunk(now.frames)
+        return None if self.step is None else self.step.prompt
+
+    def _after_chunk(self, frames: dict[Camera, np.ndarray]) -> None:
         """Ask the checker about `frames`, which the cameras took after a chunk of the step, and follow its answer."""
         assert self.step is not None, 'A done walk plays no chunk'
         step = self.step
-        self._chunks += 1
         try:
             answer = self._checker.ask(step.until, step.view, frames)
         except CheckerError as error:
             # A checker failure ends the loop with no answer, and the episode goes on with the step again.
-            logger.error('Task graph step %s runs again: %s', step.id, error)
-            self._go(step.id)
-            return
-        logger.info('Checker: %s -> %s (chunk %d of step %s)', step.until, answer, self._chunks, step.id)
-        if answer is Answer.YES:
+            logger.error('Task graph step %s: %s', step.id, error)
+            answer = None
+        end = self._loop.after_chunk(answer)
+        logger.info('Checker: %s -> %s (chunk %d of step %s)', step.until, answer, self._loop.chunks, step.id)
+        if end is LoopEnd.YES:
             self._go(step.on_yes)
-        elif answer is Answer.UNCERTAIN:
-            self._go(step.id)
-        elif self._chunks >= self._max_chunks:
+        elif end is LoopEnd.CHUNK_CAP:
             self._go(step.on_limit)
+        elif end is not None:
+            logger.info('Task graph step %s runs again: %s', step.id, end)
+            self._go(step.id)
 
     def cut_short(self) -> None:
-        """End the loop of the step with no answer, because the client cut its chunk short, and run the step again."""
+        """End the loop of the step with no answer, and run the step again."""
         assert self.step is not None, 'A done walk plays no chunk'
-        logger.info('Task graph step %s runs again: the client cut its chunk short', self.step.id)
+        logger.info('Task graph step %s runs again: %s', self.step.id, LoopEnd.CUT_SHORT)
         self._go(self.step.id)
 
 

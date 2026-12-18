@@ -162,10 +162,12 @@ class PromptMode(StrEnum):
     INSTRUCTION = 'instruction'
     # The steps of the task's graph; a checker model tells when a step is done.
     TASK_GRAPH = 'task_graph'
+    # The decisions of a planner model, through Optimist's planner broker (`planner.py`).
+    PLANNER = 'planner'
 
 
 class OnDone(StrEnum):
-    """What a session does after its task graph is done. The episode ends by its own rule."""
+    """What a session does after its task graph or its planner is done. The episode ends by its own rule."""
 
     # No new chunk, so the arms hold the last targets: a sim scores the episode at its own end.
     HOLD = 'hold'
@@ -287,8 +289,8 @@ class OptimistObservationCodec(Codec):
         }
 
 
-# What each rig does after the task graph is done. On the YAM rig the walk often runs out of steps with time left, so
-# the episode goes on with the task as the prompt.
+# What each rig does after the task graph or the planner is done. On the YAM rig the walk often runs out of steps with
+# time left, so the episode goes on with the task as the prompt.
 ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.INSTRUCTION}
 
 

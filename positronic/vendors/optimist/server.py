@@ -1,18 +1,22 @@
 """Serve Optimist over positronic's session protocol.
 
 This server reaches Optimist's own policy server at a URL. In the task-graph mode it reads the task graphs from a
-directory and asks a checker model at a URL. Each session is one episode. A session can name a rig other than the
-default of its command, a prompt mode and a grasp, for example `?rig=yam&mode=task_graph&grasp=full_close`.
+directory and asks a checker model at a URL. In the planner mode it asks Optimist's planner broker on a Unix socket.
+Each session is one episode. A session can name a rig other than the default of its command, a prompt mode and a
+grasp, for example `?rig=yam&mode=task_graph&grasp=full_close`.
 
 Usage, with Optimist's policy server on port 8000
   python -m positronic.vendors.optimist.server abc_sim --model.url=ws://127.0.0.1:8000 \
       --websocket.served_address.port=8100
   python -m positronic.vendors.optimist.server yam --model.url=ws://127.0.0.1:8000 \
       --model.graphs_dir=<graphs> --model.checker_url=http://127.0.0.1:8856 --websocket.served_address.port=8100
+  python -m positronic.vendors.optimist.server yam --model.url=ws://127.0.0.1:8000 \
+      --model.planner_socket=<broker socket> --websocket.served_address.port=8100
 """
 
 import logging
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -52,12 +56,14 @@ from positronic.vendors.optimist.episode import (
     Settle,
     request,
 )
+from positronic.vendors.optimist.planner import Broker, BrokerError, Planner
 from positronic.vendors.optimist.task_graph import (
     Checker,
     CheckerError,
     CheckerModel,
-    GraphWalk,
+    Snapshot,
     TaskGraphs,
+    Walk,
     load_task_graphs,
 )
 from positronic.vendors.optimist.wire import (
@@ -84,11 +90,9 @@ UPLOAD_SIZE = (640, 480)
 
 class _Episode:
     """One session: its samples, its history, when its next chunk is due, the distances of the sweep moves that are
-    left, and the walk of its task graph in that mode."""
+    left, and the walk of its prompts in a walk mode."""
 
-    def __init__(
-        self, walk: GraphWalk | None, on_done: OnDone, settle: Settle, horizon_s: float, sweep_moves: list[float]
-    ):
+    def __init__(self, walk: Walk | None, on_done: OnDone, settle: Settle, horizon_s: float, sweep_moves: list[float]):
         # The samples on the client's clock, which tell when the arms settle.
         self.live = History(settle.window_s)
         self._horizon_s = horizon_s
@@ -98,7 +102,7 @@ class _Episode:
         self.sweep_moves = sweep_moves
         self.walk = walk
         self.on_done = on_done
-        # Whether the walk's step played a chunk that the checker has not seen.
+        # Whether the walk's last prompt played a chunk that the walk has not seen.
         self.unchecked = False
 
     def add(self, sample: Sample) -> None:
@@ -114,41 +118,40 @@ class _Episode:
     @property
     def holds(self) -> bool:
         """Whether the walk is done and the arms hold their last targets."""
-        return self.walk is not None and self.walk.step is None
+        return self.walk is not None and self.walk.done
 
-    def prompt(self, task: str) -> str:
-        if self.walk is None:
-            return now_next_prompt(task_text(task), None)
-        assert self.walk.step is not None, 'A done walk has no prompt'
-        return self.walk.step.prompt
+    def prompt(self, task: str, now: Snapshot) -> str | None:
+        """The prompt of the chunk that is due at `now`, or `None` for no chunk: the walk holds, or it waits."""
+        if self.walk is not None:
+            played, self.unchecked = self.unchecked, False
+            prompt = self.walk.prompt(now, played)
+            self._after_walk()
+            if self.walk is not None:
+                return prompt
+        return now_next_prompt(task_text(task), None)
 
     def cut_short(self) -> None:
-        """End the loop of the walk's step with no answer: the client cut the last chunk short."""
+        """End the loop of the walk's last prompt with no answer: the client cut the last chunk short."""
         if self.walk is not None and self.unchecked:
             self.walk.cut_short()
             self._after_walk()
         self.unchecked = False
 
-    def check(self, frames: dict[codecs.Camera, np.ndarray]) -> None:
-        """Ask the checker about the last chunk of the walk's step, which `frames` show."""
-        if self.walk is not None and self.unchecked:
-            self.walk.after_chunk(frames)
-            self._after_walk()
-        self.unchecked = False
-
     def _after_walk(self) -> None:
-        if self.walk is not None and self.walk.step is None and self.on_done is OnDone.INSTRUCTION:
-            logger.info('The task graph is done: the task is the prompt for the rest of the episode')
+        if self.walk is not None and self.walk.done and self.on_done is OnDone.INSTRUCTION:
+            logger.info('The walk is done: the task is the prompt for the rest of the episode')
             self.walk = None
 
 
 class OptimistModel(Model):
-    """Optimist's policy server, and in the task-graph mode the task graphs and the checker.
+    """Optimist's policy server, in the task-graph mode the task graphs and the checker, and in the planner mode the
+    planner broker.
 
     Each call adds its sample to the history of its session. With a `sweep`, the first calls of a session answer the
     moves of the sweep, each when it is due. When the next chunk is due, the call asks Optimist for a chunk and
     answers its first `executed_actions` rows. Every other call answers `None`, so the client plays on.
-    In the task-graph mode, the call first asks the checker about the step of the last chunk. After the graph is done,
+    In a walk mode, the walk first gives the prompt of the chunk: the task graph asks the checker about the step of the
+    last chunk, and the planner asks the broker. A walk that gives no prompt holds the arms. After the walk is done,
     the session goes on as its `on_done` says.
     """
 
@@ -157,6 +160,7 @@ class OptimistModel(Model):
         server: OptimistServer,
         executed_actions: int,
         task_graphs: TaskGraphs | None,
+        planner: Planner | None,
         settle: Settle,
         sweep: HistorySweep | None,
     ):
@@ -167,24 +171,31 @@ class OptimistModel(Model):
         self._settle = settle
         self._sweep = sweep
         self._task_graphs = task_graphs
+        self._planner = planner
         self._episodes: dict[str, _Episode] = {}
 
-    def _walk(self, mode: PromptMode, task: str) -> GraphWalk | None:
-        if mode is PromptMode.INSTRUCTION:
-            return None
-        if self._task_graphs is None:
-            raise ValueError('This server has no task graphs: start it with --model.graphs_dir')
-        return self._task_graphs.walk(task)
+    def _walk(self, mode: PromptMode, task: str, start_ns: int) -> Walk | None:
+        match mode:
+            case PromptMode.INSTRUCTION:
+                return None
+            case PromptMode.TASK_GRAPH:
+                if self._task_graphs is None:
+                    raise ValueError('This server has no task graphs: start it with --model.graphs_dir')
+                return self._task_graphs.walk(task)
+            case PromptMode.PLANNER:
+                if self._planner is None:
+                    raise ValueError('This server has no planner: start it with --model.planner_socket')
+                return self._planner.walk(task, start_ns, self._executed)
 
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]] | None:
         episode = self._episodes.get(session_id)
+        time_ns = obs[optimist.TIME_NS]
         if episode is None:
-            walk = self._walk(obs[optimist.MODE], obs[optimist.TASK])
+            walk = self._walk(obs[optimist.MODE], obs[optimist.TASK], time_ns)
             horizon_s = max(self._server.metadata.state_lags)
             sweep_moves = [] if self._sweep is None else [-self._sweep.distance_m, self._sweep.distance_m]
             episode = _Episode(walk, obs[optimist.ON_DONE], self._settle, horizon_s, sweep_moves)
             self._episodes[session_id] = episode
-        time_ns = obs[optimist.TIME_NS]
         if obs[optimist.REPLAN]:
             episode.clock.drop()
             episode.cut_short()
@@ -198,10 +209,9 @@ class OptimistModel(Model):
         history_ns = episode.history_clock.time_ns
         if not (episode.history.covers(history_ns) and episode.clock.due(time_ns, episode.live)):
             return None
-        episode.check(obs[optimist.FRAMES])
-        if episode.holds:
+        prompt = episode.prompt(obs[optimist.TASK], Snapshot(time_ns, obs[optimist.FRAMES], obs[optimist.POSES]))
+        if prompt is None:
             return None
-        prompt = episode.prompt(obs[optimist.TASK])
         lags_s = self._server.metadata.state_lags
         actions = self._server.infer(request(current, episode.history, history_ns, lags_s, prompt))
         episode.clock.asked(obs[optimist.CALL_ID], time_ns, self._executed / FPS)
@@ -225,7 +235,8 @@ class OptimistModel(Model):
 
     def meta(self) -> dict[str, Any]:
         tasks = [] if self._task_graphs is None else self._task_graphs.tasks
-        return {policy_keys.TYPE: 'optimist', optimist.TASK_GRAPHS: tasks}
+        planner = None if self._planner is None else self._planner.label
+        return {policy_keys.TYPE: 'optimist', optimist.TASK_GRAPHS: tasks, optimist.PLANNER: planner}
 
     def close(self) -> None:
         try:
@@ -277,6 +288,9 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
     checker_url='http://127.0.0.1:8856',
     checker_model=cfn.Config(CheckerModel),
     checker_timeout_s=60.0,
+    planner_socket=None,
+    call_budget_s=170.0,
+    planner_retry_s=2.0,
     max_chunks=5,
     settle=cfn.Config(Settle),
     sweep=cfn.Config(HistorySweep),
@@ -289,6 +303,9 @@ def optimist_model(
     checker_url: str,
     checker_model: CheckerModel,
     checker_timeout_s: float,
+    planner_socket: str | None,
+    call_budget_s: float,
+    planner_retry_s: float,
     max_chunks: int,
     settle: Settle,
     sweep: HistorySweep | None,
@@ -297,13 +314,21 @@ def optimist_model(
     """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
 
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir`, asks the checker
-    model `checker_model` at `checker_url` with its answer settings, and waits `checker_timeout_s` for each answer. A
-    step that plays `max_chunks` chunks with no yes ends its loop.
+    model `checker_model` at `checker_url` with its answer settings, and waits `checker_timeout_s` for each answer.
+    With `planner_socket`, the server also runs the planner mode: it asks Optimist's planner broker on that Unix
+    socket. One chunk call takes at most `call_budget_s`, under the client's call timeout of 180 s: the broker requests
+    take what the Optimist reply timeout leaves of it. After a failed request, the arms hold `planner_retry_s`. A loop
+    that plays `max_chunks` chunks with no yes ends.
     `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. `sweep`
-    moves the grippers before the first chunk of each session; `--model.sweep=None` turns it off. The load
-    reads the graphs, waits for each server, asks the checker one question, then sends Optimist one request, which
-    compiles its model.
+    moves the grippers before the first chunk of each session; `--model.sweep=None` turns it off. The load reads the
+    graphs, waits for each server, asks the checker one question, reads the settings of the broker, then sends
+    Optimist one request, which compiles its model.
     """
+    planner_budget_s = call_budget_s - timeouts.reply_s
+    if planner_socket is not None and planner_budget_s <= 0:
+        raise ValueError(
+            f'call_budget_s ({call_budget_s}) leaves no time for the planner after the Optimist reply timeout'
+        )
     graphs = None if graphs_dir is None else load_task_graphs(Path(graphs_dir))
     optimist_down = (OSError, TimeoutError, WebSocketException, OptimistError)
     _wait_for(lambda: server_metadata(url, timeouts.open_s), optimist_down, f'The Optimist server at {url}')
@@ -315,9 +340,16 @@ def optimist_model(
             task_graphs = TaskGraphs(graphs, checker, max_chunks)
             _wait_for(checker.probe, (CheckerError,), f'The checker at {checker_url}')
             run_with_progress(checker.warm, 'Warming up the checker')
+        planner = None
+        if planner_socket is not None:
+            broker = Broker(Path(planner_socket))
+            probe = partial(broker.settings, planner_budget_s)
+            _wait_for(probe, (BrokerError,), f'The planner broker at {planner_socket}')
+            planner = Planner(broker, probe(), max_chunks, planner_budget_s, planner_retry_s)
+            logger.info('Planner: %s', planner.label)
         warm = warm_request(server.metadata)
         run_with_progress(lambda: server.warm(warm), 'Warming up Optimist')
-        return OptimistModel(server, executed_actions, task_graphs, settle, sweep)
+        return OptimistModel(server, executed_actions, task_graphs, planner, settle, sweep)
     except BaseException:
         server.close()
         if task_graphs is not None:

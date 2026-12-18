@@ -21,3 +21,5 @@ ON_DONE = 'optimist.on_done'
 GRASP = 'optimist.grasp'
 # The tasks that the server has a task graph for, in its meta.
 TASK_GRAPHS = 'optimist.task_graphs'
+# The settings label of the server's planner broker, in its meta, or `None` with no planner.
+PLANNER = 'optimist.planner'
