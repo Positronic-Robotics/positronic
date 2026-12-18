@@ -157,6 +157,9 @@ def test_the_uvc_driver_refuses_a_stream_that_it_cannot_send(monkeypatch):
         camera.sideview_left.override(view='right').instantiate()
 
 
+DEPTH_SETTINGS = ('depth_mode', 'depth_size', 'depth_every', 'depth_step_mm')
+
+
 def _sdk_driver(monkeypatch: pytest.MonkeyPatch) -> None:
     """Set the rig's ZED driver to the ZED SDK, give each camera a serial, and make `SLCamera` a record of the
     arguments it gets."""
@@ -168,9 +171,6 @@ def _sdk_driver(monkeypatch: pytest.MonkeyPatch) -> None:
         (camera.FRANKA_RIGHT_ZED_SERIAL_ENV, 33),
     ):
         monkeypatch.setenv(env, str(serial))
-
-
-DEPTH_SETTINGS = ('depth_mode', 'depth_size', 'depth_every', 'depth_step_mm')
 
 
 @pytest.mark.parametrize('cameras', [camera.droid_left, camera.droid_right], ids=['left', 'right'])
