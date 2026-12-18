@@ -1,0 +1,192 @@
+import subprocess
+from pathlib import Path, PurePosixPath
+
+import pytest
+
+from utilities import struct_twins
+
+ARM = 'from dataclasses import dataclass\n\n\n@dataclass\nclass Arm:\n    pose: list\n    grip: float\n'
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _repo(root: Path) -> Path:
+    root.mkdir(parents=True)
+    _git(root, 'init', '-q')
+    for key, value in (('user.email', 't@t'), ('user.name', 't'), ('commit.gpgsign', 'false')):
+        _git(root, 'config', key, value)
+    _git(root, 'config', 'remote.origin.url', 'https://github.com/org/app.git')
+    return root
+
+
+def _commit(root: Path, files: dict[str, str]) -> str:
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-qm', 'change')
+    return _git(root, 'rev-parse', 'HEAD')
+
+
+def _struct_map(source: str) -> dict[str, struct_twins.Struct]:
+    tree = struct_twins.Tree.__new__(struct_twins.Tree)
+    tree.name = 'repo'
+    return {
+        s.name: s
+        for s in tree.structs({PurePosixPath('m.py'): struct_twins.classes_of(source.encode(), 'm.py')}).values()
+    }
+
+
+def _structs(source: str) -> dict[str, frozenset[str]]:
+    return {name: s.fields for name, s in _struct_map(source).items()}
+
+
+def test_each_kind_of_struct_is_read_with_its_field_names():
+    source = (
+        'import enum\nfrom typing import ClassVar, NamedTuple, Protocol, TypedDict\n'
+        'from pydantic import BaseModel, ConfigDict\n'
+        'class M(BaseModel):\n    model_config = ConfigDict()\n    a: int\n    b: int\n    LIMIT: ClassVar[int] = 3\n'
+        'class N(NamedTuple):\n    a: int\n    c: int\n'
+        'class T(TypedDict):\n    a: int\n    d: int\n'
+        'class E(enum.StrEnum):\n    ON = "on"\n    OFF = "off"\n'
+        'class P(Protocol):\n    a: int\n    b: int\n'
+        'class Plain:\n    _a: int\n    B: int\n'
+        'class Helper:\n    def run(self): ...\n'
+    )
+    assert _structs(source) == {
+        'M': {'a', 'b'},
+        'N': {'a', 'c'},
+        'T': {'a', 'd'},
+        'E': {'on', 'off'},
+        'Plain': {'a', 'b'},
+    }
+
+
+def test_a_class_takes_the_fields_and_the_kind_of_its_base_in_the_same_file():
+    source = 'class Base(BaseModel):\n    a: int\nclass Child(Base):\n    b: int\n'
+    assert _structs(source) == {'Child': {'a', 'b'}}
+
+
+def test_a_class_without_fields_takes_the_fields_of_its_plain_bases():
+    source = 'class Position:\n    pose: list\nclass Gripper:\n    grip: float\n'
+    source += 'class Both(Position, Gripper):\n    pass\n'
+    assert _structs(source) == {'Both': {'pose', 'grip'}}
+
+
+def test_an_annotation_is_a_class_variable_only_when_its_qualifier_is_classvar_or_final():
+    source = (
+        'import typing\nclass Codename(BaseModel):\n    rater: Finalizer\n    codename: str\n'
+        '    LIMIT: Final[int] = 3\n    KIND: typing.ClassVar[str] = "a"\n    SIZE: typing.Final = 2\n'
+    )
+    assert _structs(source) == {'Codename': {'rater', 'codename'}}
+
+
+def test_two_nested_classes_with_one_name_are_two_classes():
+    nested = (
+        'class Left:\n    class Item(BaseModel):\n        pose: list\n        grip: float\n'
+        'class Right:\n    class Item(BaseModel):\n        sku: str\n        qty: int\n'
+    )
+    assert {raw.name for raw in struct_twins.classes_of(nested.encode(), 'm.py')} == {
+        'Left',
+        'Left.Item',
+        'Right',
+        'Right.Item',
+    }
+
+
+def test_an_enum_member_with_an_annotation_is_a_member():
+    source = 'import enum\nclass Mode(enum.Enum):\n    ON: int = 1\n    OFF: int = 2\n    _ignore_: list\n'
+    assert _structs(source) == {'Mode': {'on', 'off'}}
+
+
+def test_an_enum_of_a_custom_enum_base_has_its_members():
+    source = 'import enum\nclass Labeled(enum.Enum):\n    def label(self):\n        return self.name\n'
+    source += 'class Mode(Labeled):\n    ON = 1\n    OFF = 2\n'
+    assert _structs(source) == {'Mode': {'on', 'off'}}
+
+
+def test_a_base_named_with_its_class_is_found_in_that_class():
+    source = 'class Left:\n    class Base(BaseModel):\n        pose: list\n        grip: float\n'
+    source += 'class Right:\n    class Base(BaseModel):\n        sku: str\n        qty: int\n'
+    source += 'class Child(Right.Base):\n    pass\n'
+    assert _structs(source)['Child'] == {'sku', 'qty'}
+
+
+def test_a_test_file_is_not_indexed():
+    assert not struct_twins.indexed(PurePosixPath('pkg/tests/fixtures.py'))
+    assert not struct_twins.indexed(PurePosixPath('pkg/test_arm.py'))
+    assert not struct_twins.indexed(PurePosixPath('scripts/oneoff/fix.py'))
+    assert struct_twins.indexed(PurePosixPath('pkg/arm.py'))
+
+
+def test_a_file_that_does_not_parse_gives_a_warning_and_no_struct(capsys: pytest.CaptureFixture[str]):
+    assert struct_twins.classes_of(b'class Broken(:\n', 'pkg/broken.py') == []
+    assert 'pkg/broken.py: warning: struct-twin: not checked: the file does not parse' in capsys.readouterr().err
+
+
+def test_two_structs_with_the_same_fields_score_one():
+    found = _struct_map(ARM + 'class Hand(BaseModel):\n    pose: list\n    grip: float\n')
+    assert struct_twins.score(found['Arm'], found['Hand'], {}) == (1.0, {'pose', 'grip'})
+
+
+def test_an_enum_does_not_pair_with_a_struct():
+    switch = 'class Switch(BaseModel):\n    on: bool\n    off: bool\n'
+    found = _struct_map(switch + 'class Mode(enum.Enum):\n    ON = 1\n    OFF = 2\n')
+    assert struct_twins.score(found['Switch'], found['Mode'], {}) == (0.0, frozenset())
+
+
+def test_a_subset_of_three_names_scores_by_the_share_of_the_smaller_struct():
+    small = 'class Error(BaseModel):\n    cause: str\n    pool_fault: bool\n    session_unanswered: bool\n'
+    found = _struct_map(small + small.replace('Error', 'Result') + '    id: int\n    outcome: str\n')
+    value, shared = struct_twins.score(found['Error'], found['Result'], {})
+    assert value == pytest.approx(0.85)
+    assert shared == {'cause', 'pool_fault', 'session_unanswered'}
+
+
+def test_fields_from_one_base_do_not_pair_two_subclasses_or_a_class_with_its_base():
+    source = 'class Stamp(BaseModel):\n    created_at: str\n    created_by: str\n'
+    source += 'class A(Stamp):\n    size: int\nclass B(Stamp):\n    color: str\n'
+    found = _struct_map(source)
+    assert struct_twins.score(found['A'], found['B'], {}) == (0.0, frozenset())
+    assert struct_twins.score(found['A'], found['Stamp'], {}) == (0.0, frozenset())
+
+
+def test_a_nolint_comment_marks_the_pair_only_where_it_names_the_other_struct():
+    hand = '# NOLINT(dup_struct): a hand is not an {}.\nclass Hand(BaseModel):\n    pose: list\n    grip: float\n'
+    named, other = _struct_map(ARM + hand.format('Arm')), _struct_map(ARM + hand.format('Order'))
+    assert struct_twins.marked(named['Hand'], named['Arm'])
+    assert not struct_twins.marked(other['Hand'], other['Arm'])
+
+
+def test_a_tree_without_an_origin_remote_is_refused(tmp_path: Path):
+    repo = _repo(tmp_path / 'app')
+    _git(repo, 'config', '--unset', 'remote.origin.url')
+    with pytest.raises(SystemExit, match='no `origin` remote names the repository'):
+        struct_twins.Tree(repo, None, [])
+
+
+def test_a_tree_reads_its_name_its_structs_and_whether_a_change_touches_a_class(tmp_path: Path):
+    repo = _repo(tmp_path / 'app')
+    base = _commit(repo, {'pkg/arm.py': ARM, 'pkg/tests/test_arm.py': ARM.replace('Arm', 'Fixture')})
+    _commit(repo, {'pkg/arm.py': ARM + '\n\ndef helper():\n    return 1\n'})
+    unchanged = struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')])
+    assert not unchanged.touched()
+    assert [s.ref for s in unchanged.structs(unchanged.files).values()] == ['app:pkg/arm.py:Arm']
+    _commit(repo, {'pkg/arm.py': ARM + '    force: float\n'})
+    assert struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')]).touched()
+
+
+def test_a_revision_that_git_cannot_read_raises(tmp_path: Path):
+    repo = _repo(tmp_path / 'app')
+    _commit(repo, {'pkg/arm.py': ARM})
+    with pytest.raises(subprocess.CalledProcessError):
+        struct_twins.Tree(repo, 'no-such-revision', [])
+
+
+def test_a_file_is_read_in_the_encoding_that_its_coding_cookie_declares():
+    source = '# -*- coding: latin-1 -*-\nclass Caf\u00e9(BaseModel):  # NOLINT(dup_struct): not Th\u00e9\n'
+    source += '    a: int\n    b: int\n'
+    [raw] = struct_twins.classes_of(source.encode('latin-1'), 'm.py')
+    assert (raw.name, raw.nolint) == ('Caf\u00e9', 'not Th\u00e9')
