@@ -69,84 +69,6 @@ class FoveaVLAServer:
         self._process = None
 
 
-# FoveaVLA's ``image_tools._DROID_DIRECT_PIXEL_EPSILON``.
-_PIXEL_EPSILON = 1e-3
-
-
-def _crop_start(requested: int, side: int, length: int, box_min: float, box_max: float) -> int:
-    if side <= length:
-        lower = max(0, math.ceil(box_max - side - _PIXEL_EPSILON))
-        upper = min(length - side, math.floor(box_min + _PIXEL_EPSILON))
-    else:
-        lower, upper = length - side, 0
-    if lower > upper:
-        raise ValueError('No square crop holds the interaction box')
-    return min(max(requested, lower), upper)
-
-
-def _crop_square(height: int, width: int, box: np.ndarray) -> tuple[int, int, int, int]:
-    """The square around ``box`` in source pixels, shifted into the frame: FoveaVLA's direct-v2.2 foveal crop."""
-    x1, y1, x2, y2 = box
-    left, top, right, bottom = float(x1) * width, float(y1) * height, float(x2) * width, float(y2) * height
-    required = max(
-        2,
-        math.ceil(right - _PIXEL_EPSILON) - math.floor(left + _PIXEL_EPSILON),
-        math.ceil(bottom - _PIXEL_EPSILON) - math.floor(top + _PIXEL_EPSILON),
-    )
-    side = max(required, math.ceil(max(right - left, bottom - top) * foveavla.FOVEAL_CONTEXT_SCALE - _PIXEL_EPSILON))
-    side = min(side, min(width, height) if required <= min(width, height) else max(width, height))
-    requested_left = math.floor(float(x1 + x2) * width / 2 - side / 2 + _PIXEL_EPSILON)
-    requested_top = math.floor(float(y1 + y2) * height / 2 - side / 2 + _PIXEL_EPSILON)
-    crop_left = _crop_start(requested_left, side, width, left, right)
-    crop_top = _crop_start(requested_top, side, height, top, bottom)
-    return crop_left, crop_top, crop_left + side, crop_top + side
-
-
-def _foveal_crop(image: np.ndarray, box: np.ndarray | None) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
-    """The foveal view of ``image`` around ``box`` and its square, or the full view and no square with no box."""
-    if box is None:
-        return codecs.full_view(image), None
-    height, width = image.shape[:2]
-    left, top, right, bottom = square = _crop_square(height, width, box)
-    side = right - left
-    # Black fills the part of the square outside the frame.
-    canvas = np.zeros((side, side, image.shape[-1]), dtype=image.dtype)
-    rows, cols = slice(max(top, 0), min(bottom, height)), slice(max(left, 0), min(right, width))
-    canvas[rows.start - top : rows.stop - top, cols.start - left : cols.stop - left] = image[rows, cols]
-    if side == foveavla.VIEW_SIZE:
-        return canvas, square
-    return cv2.resize(canvas, (foveavla.VIEW_SIZE, foveavla.VIEW_SIZE), interpolation=cv2.INTER_AREA), square
-
-
-def _valid_box(result: dict[str, Any]) -> np.ndarray | None:
-    """The future box of ``result``, or ``None`` where FoveaVLA's DROID client finds it invalid."""
-    box = np.asarray(result[foveavla.FUTURE_BOX], dtype=np.float32)
-    valid = np.asarray(result.get(foveavla.FUTURE_BOX_VALID, True), dtype=bool)
-    if box.shape != (4,) or valid.ndim != 0 or not valid or not np.all(np.isfinite(box)):
-        return None
-    if np.any((box < 0.0) | (box > 1.0)) or box[0] >= box[2] or box[1] >= box[3]:
-        return None
-    return box
-
-
-# What FoveaVLA's DROID client requires of the server it drives as FoveaVLA-Single, as msgpack carries it.
-_SINGLE_METADATA = {
-    'droid_exterior_views': ['physical_left'],
-    'future_bbox_views': ['physical_left'],
-    'action_space': 'joint_position',
-    'requires_wrist_camera': False,
-    'foveal_context_format': 'direct_v2.2.0',
-    'foveal_context_scale': foveavla.FOVEAL_CONTEXT_SCALE,
-    'future_bbox_horizon': foveavla.EXECUTED_STEPS,
-    'requires_metric_depth': True,
-    'requires_fast_foundation_stereo_pair': True,
-    'fast_foundation_online_input_contract': 'rectified_rgb_pair_fx_baseline_and_direct_roi_crop_v1',
-    'fast_foundation_input_resolution': list(foveavla.STEREO_SIZE),
-}
-# The metadata of FoveaVLA's server that names the model and the depth stage it serves.
-_SHOWN_METADATA = ('model_name', 'fast_foundation_repository_commit', 'fast_foundation_checkpoint_sha256')
-
-
 @dataclass
 class _Session:
     """One session's connection to FoveaVLA's server, and the last valid future box that crops its next request."""
@@ -156,6 +78,10 @@ class _Session:
     # The request whose future box the server sends after its actions, and the count of requests sent.
     pending: str | None = None
     sent: int = 0
+
+
+# FoveaVLA's ``image_tools._DROID_DIRECT_PIXEL_EPSILON``.
+_PIXEL_EPSILON = 1e-3
 
 
 class FoveaVLAModel(Model):
@@ -179,12 +105,23 @@ class FoveaVLAModel(Model):
         stage = Stage(message[foveavla.STAGE])
         return stage, message[foveavla.ERROR if stage is Stage.ERROR else foveavla.RESULT]
 
+    @staticmethod
+    def _valid_box(result: dict[str, Any]) -> np.ndarray | None:
+        """The future box of ``result``, or ``None`` where FoveaVLA's DROID client finds it invalid."""
+        box = np.asarray(result[foveavla.FUTURE_BOX], dtype=np.float32)
+        valid = np.asarray(result.get(foveavla.FUTURE_BOX_VALID, True), dtype=bool)
+        if box.shape != (4,) or valid.ndim != 0 or not valid or not np.all(np.isfinite(box)):
+            return None
+        if np.any((box < 0.0) | (box > 1.0)) or box[0] >= box[2] or box[1] >= box[3]:
+            return None
+        return box
+
     def _take_box(self, session: _Session) -> None:
         stage, answer = self._receive(session)
         session.pending = None
         # FoveaVLA's DROID client crops around the last valid box when the server predicts no valid one.
         match stage:
-            case Stage.FUTURE_BOX if (box := _valid_box(answer)) is not None:
+            case Stage.FUTURE_BOX if (box := self._valid_box(answer)) is not None:
                 session.box = box
             case Stage.FUTURE_BOX:
                 logger.warning('FoveaVLA predicted an invalid future box; the last valid box stays')
@@ -193,11 +130,58 @@ class FoveaVLAModel(Model):
             case _:
                 raise RuntimeError(f'FoveaVLA answered with {stage} where it owes a future box')
 
+    @staticmethod
+    def _crop_start(requested: int, side: int, length: int, box_min: float, box_max: float) -> int:
+        if side <= length:
+            lower = max(0, math.ceil(box_max - side - _PIXEL_EPSILON))
+            upper = min(length - side, math.floor(box_min + _PIXEL_EPSILON))
+        else:
+            lower, upper = length - side, 0
+        if lower > upper:
+            raise ValueError('No square crop holds the interaction box')
+        return min(max(requested, lower), upper)
+
+    @staticmethod
+    def _crop_square(height: int, width: int, box: np.ndarray) -> tuple[int, int, int, int]:
+        """The square around ``box`` in source pixels, shifted into the frame: FoveaVLA's direct-v2.2 foveal crop."""
+        x1, y1, x2, y2 = box
+        left, top, right, bottom = float(x1) * width, float(y1) * height, float(x2) * width, float(y2) * height
+        required = max(
+            2,
+            math.ceil(right - _PIXEL_EPSILON) - math.floor(left + _PIXEL_EPSILON),
+            math.ceil(bottom - _PIXEL_EPSILON) - math.floor(top + _PIXEL_EPSILON),
+        )
+        side = max(
+            required, math.ceil(max(right - left, bottom - top) * foveavla.FOVEAL_CONTEXT_SCALE - _PIXEL_EPSILON)
+        )
+        side = min(side, min(width, height) if required <= min(width, height) else max(width, height))
+        requested_left = math.floor(float(x1 + x2) * width / 2 - side / 2 + _PIXEL_EPSILON)
+        requested_top = math.floor(float(y1 + y2) * height / 2 - side / 2 + _PIXEL_EPSILON)
+        crop_left = FoveaVLAModel._crop_start(requested_left, side, width, left, right)
+        crop_top = FoveaVLAModel._crop_start(requested_top, side, height, top, bottom)
+        return crop_left, crop_top, crop_left + side, crop_top + side
+
+    @staticmethod
+    def _foveal_crop(image: np.ndarray, box: np.ndarray | None) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
+        """The foveal view of ``image`` around ``box`` and its square, or the full view and no square with no box."""
+        if box is None:
+            return codecs.full_view(image), None
+        height, width = image.shape[:2]
+        left, top, right, bottom = square = FoveaVLAModel._crop_square(height, width, box)
+        side = right - left
+        # Black fills the part of the square outside the frame.
+        canvas = np.zeros((side, side, image.shape[-1]), dtype=image.dtype)
+        rows, cols = slice(max(top, 0), min(bottom, height)), slice(max(left, 0), min(right, width))
+        canvas[rows.start - top : rows.stop - top, cols.start - left : cols.stop - left] = image[rows, cols]
+        if side == foveavla.VIEW_SIZE:
+            return canvas, square
+        return cv2.resize(canvas, (foveavla.VIEW_SIZE, foveavla.VIEW_SIZE), interpolation=cv2.INTER_AREA), square
+
     def _infer(self, session: _Session, obs: Obs) -> list[dict[str, Any]]:
         if session.pending is not None:
             self._take_box(session)
         request = dict(obs)
-        request[foveavla.FOVEAL_IMAGE], request[foveavla.CROP_BBOX] = _foveal_crop(
+        request[foveavla.FOVEAL_IMAGE], request[foveavla.CROP_BBOX] = self._foveal_crop(
             request.pop(foveavla.SOURCE_IMAGE), session.box
         )
         session.pending = str(session.sent)
@@ -216,18 +200,35 @@ class FoveaVLAModel(Model):
             raise ValueError(f'FoveaVLA answered {len(actions)} actions; the rig plays {foveavla.EXECUTED_STEPS}')
         return [{ACTION: action} for action in actions]
 
+    # What FoveaVLA's DROID client requires of the server it drives as FoveaVLA-Single, as msgpack carries it.
+    _SINGLE_METADATA = {
+        'droid_exterior_views': ['physical_left'],
+        'future_bbox_views': ['physical_left'],
+        'action_space': 'joint_position',
+        'requires_wrist_camera': False,
+        'foveal_context_format': 'direct_v2.2.0',
+        'foveal_context_scale': foveavla.FOVEAL_CONTEXT_SCALE,
+        'future_bbox_horizon': foveavla.EXECUTED_STEPS,
+        'requires_metric_depth': True,
+        'requires_fast_foundation_stereo_pair': True,
+        'fast_foundation_online_input_contract': 'rectified_rgb_pair_fx_baseline_and_direct_roi_crop_v1',
+        'fast_foundation_input_resolution': list(foveavla.STEREO_SIZE),
+    }
+    # The metadata of FoveaVLA's server that names the model and the depth stage it serves.
+    _SHOWN_METADATA = ('model_name', 'fast_foundation_repository_commit', 'fast_foundation_checkpoint_sha256')
+
     def _open(self) -> _Session:
         connection = self._server.dial()
         try:
             metadata = deserialize(connection.recv(timeout=self._infer_timeout))
-            if wrong := [name for name, value in _SINGLE_METADATA.items() if metadata.get(name) != value]:
+            if wrong := [name for name, value in self._SINGLE_METADATA.items() if metadata.get(name) != value]:
                 raise ValueError(
                     f'The FoveaVLA server does not serve FoveaVLA-Single as its DROID client needs: {wrong}'
                 )
         except BaseException:
             connection.close()
             raise
-        self._meta.update({name: metadata[name] for name in _SHOWN_METADATA})
+        self._meta.update({name: metadata[name] for name in self._SHOWN_METADATA})
         return _Session(connection)
 
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]]:
