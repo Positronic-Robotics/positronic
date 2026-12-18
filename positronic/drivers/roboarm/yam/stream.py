@@ -27,7 +27,7 @@ class StreamTuning:
     search keep ``mjcf_kinematics.FOLLOW_ITERATIONS``.
 
     ``servo`` tunes the shared servo (``positronic.drivers.roboarm.servo``). A Cartesian stream that starts while the
-    ``servo_on`` input of the driver is on runs on the servo in place of the follow, the ramp and the turn. Its output
+    ``servo_on`` input of the driver is on runs on the servo in place of the follow and the turn. Its output
     keeps the speed, the acceleration and the jerk limit of each joint.
     """
 
