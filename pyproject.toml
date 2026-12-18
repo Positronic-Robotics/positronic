@@ -421,9 +421,10 @@ max_file_cpu_seconds = 12
 max_total_cpu_seconds = 700
 
 # Scale every cap by the factor of the runner named with `--time-budget-runner`.
+# GitHub Ubuntu runners vary by ~1.65x across hosts (607s to 998s total CPU observed on PR #1872).
 [tool.time_budget.runner_factor]
-github-ubuntu = 1.5
-github-macos = 2.0
+github-ubuntu = 2.25
+github-macos = 2.25
 
 # Legacy files above `max_file_cpu_seconds`, sized from GitHub Actions `ubuntu-latest` CPU readings
 # (607s total across 257 files; heaviest unpinned file `pimm/tests/test_world.py` at 9.4s).
