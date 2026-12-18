@@ -6,12 +6,13 @@ are in the eef control frame (``eef_frame``): position env-local, rotation world
 ``cameras.py`` of a task library returns join RoboLab's presets for the reset token.
 """
 
-import math
+import logging
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
+import arm_action  # pyright: ignore[reportMissingImports]
 import keys
 import numpy as np
 import pose_ik
@@ -34,6 +35,8 @@ from robolab.registrations.droid.auto_env_registrations_jointpos import (  # pyr
     auto_register_droid_envs,
 )
 from robolab.robots.droid import EEF_OFFSET_ROT, DroidCfg  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -107,9 +110,7 @@ class DroidEnv(RobolabEnv):
     def _action(self, actions: dict[int, dict[str, Any]]) -> torch.Tensor:
         wires = {slot: protocol.single_arm(action) for slot, action in actions.items()}
         for slot, wire in wires.items():
-            grip = float(wire[protocol.TARGET_GRIP])
-            if math.isfinite(grip):  # the rig refuses a grip that is not finite, so the slot keeps its last grip
-                self._grip[slot] = grip
+            self._grip[slot] = arm_action.applied_grip(wire[protocol.TARGET_GRIP], float(self._grip[slot]))
         act = torch.zeros(self._num_envs, 8, device=self._env.device)
         act[:, :7] = self._joint_targets({slot: wire[protocol.ROBOT_COMMAND] for slot, wire in wires.items()})
         # The binary gripper term closes above 0.5, so the wire grip ([0, 1], 1 = closed) feeds it as-is.
@@ -135,7 +136,8 @@ class DroidEnv(RobolabEnv):
     def _joint_targets(self, commands: dict[int, dict[str, Any]]) -> torch.Tensor:
         """The ``(num_envs, 7)`` absolute joint targets the substrate steps, from each slot's wire command.
 
-        A slot with no command, or with a command whose targets are not finite, holds its measured joints.
+        A slot with no command, with a command that ``arm_action.refusal`` names, or with targets that are not finite
+        holds its measured joints.
         """
         measured = self._measured_q()
         targets = measured.clone()  # what ``hold`` commands, and the neutral row for every other case
@@ -143,6 +145,9 @@ class DroidEnv(RobolabEnv):
         pose_pos, pose_quat = cur_pos.clone(), cur_quat.clone()
         pose_slots = []
         for slot, command in commands.items():
+            if (reason := arm_action.refusal(command, len(self._joint_ids))) is not None:
+                logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, slot {slot} holds: {reason}')
+                continue
             match command[protocol.COMMAND_TYPE]:
                 case protocol.JOINT_POS:  # pass through untouched — bit-identical to RoboLab's own leaderboard stack
                     targets[slot] = torch.as_tensor(
@@ -165,8 +170,6 @@ class DroidEnv(RobolabEnv):
                     pose_pos[slot] = cur_pos[slot] + delta_pos
                     pose_quat[slot] = quat_mul(delta_quat.unsqueeze(0), cur_quat[slot].unsqueeze(0)).squeeze(0)
                     pose_slots.append(slot)
-                case other:
-                    raise ValueError(f'unknown command type {other!r}')
         if pose_slots:
             # ``pose_ik`` cannot solve from a faulted arm state or towards a pose that is not finite, so the slot holds.
             finite = torch.isfinite(pose_pos).all(dim=1) & torch.isfinite(pose_quat).all(dim=1)
