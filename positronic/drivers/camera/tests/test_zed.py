@@ -175,7 +175,21 @@ def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_ope
         'mono': False,
         'depth_mode': 'none',
         'max_depth': 10.0,
+        'depth_size': None,
+        'depth_every': 1,
+        'depth_step_mm': 1,
         'depth_mask': False,
+    }
+
+
+def test_the_meta_of_a_camera_states_the_size_rate_and_step_of_its_depth(zed_module: types.ModuleType):
+    camera = zed_module.SLCamera(depth_mode='ultra', depth_size=(416, 234), depth_every=2, depth_step_mm=2)
+
+    assert {name: camera.meta[name] for name in ('depth_mode', 'depth_size', 'depth_every', 'depth_step_mm')} == {
+        'depth_mode': 'ultra',
+        'depth_size': [416, 234],
+        'depth_every': 2,
+        'depth_step_mm': 2,
     }
 
 
@@ -235,6 +249,10 @@ class DroppingSdk:
         self.scene = _noisy_scene(60, 160) if scene is None else scene
         self.torn_grabs = torn_grabs
         self.grab_times: list[float] = []
+        # Whether the SDK computed depth at each grab
+        self.depth_grabs: list[bool] = []
+        # A mono camera (`sl.CameraOne`), whose grab takes no runtime parameters
+        self.mono = False
         self.cameras: list[FakeCamera] = []
         self.reboots: list[int] = []
 
@@ -282,10 +300,13 @@ class FakeCamera:
         self.opened_at = self._sdk.clock.now()
         return ErrorCode.SUCCESS
 
-    def grab(self) -> ErrorCode:
+    def grab(self, *runtime: 'FakeRuntimeParameters') -> ErrorCode:
         assert self.opened_at is not None and self.closed_at is None, 'grab on a camera that is not open'
         now, sdk = self._sdk.clock.now(), self._sdk
+        assert not (sdk.mono and runtime), '`sl.CameraOne.grab` takes no runtime parameters'
         sdk.grab_times.append(now)
+        # A stereo grab with no runtime parameters computes depth, as the SDK's default parameters do.
+        sdk.depth_grabs.append(not sdk.mono and (not runtime or runtime[0].enable_depth))
         if now < sdk.lost_at or self.opened_at >= sdk.listed_at:
             return ErrorCode.SUCCESS
         if sdk.sdk_recovers_at is not None and now >= sdk.sdk_recovers_at:
@@ -314,9 +335,22 @@ class FakeCamera:
             stamp = now_ns
         return types.SimpleNamespace(get_nanoseconds=lambda: stamp)
 
-    def retrieve_measure(self, measure: 'FakeMat', _measure) -> ErrorCode:
-        assert self.opened_at is not None and self._sdk.depth is not None
-        measure.data = self._sdk.depth.copy()
+    def retrieve_measure(
+        self,
+        measure: 'FakeMat',
+        _measure: object = None,
+        _memory: object = None,
+        size: types.SimpleNamespace | None = None,
+    ) -> ErrorCode:
+        """Give the depth at ``size``, by the nearest pixel, or at its own size for no size or 0 by 0, as the SDK."""
+        depth = self._sdk.depth
+        assert self.opened_at is not None and depth is not None
+        if size is None or (size.width == 0 and size.height == 0):
+            measure.data = depth.copy()
+        else:
+            rows = np.arange(size.height) * depth.shape[0] // size.height
+            columns = np.arange(size.width) * depth.shape[1] // size.width
+            measure.data = depth[np.ix_(rows, columns)]
         return ErrorCode.SUCCESS
 
     def retrieve_image(self, image: 'FakeMat', _view) -> ErrorCode:
@@ -326,6 +360,10 @@ class FakeCamera:
         torn = len(self._sdk.grab_times) - 1 in self._sdk.torn_grabs
         image.data = _torn(self._sdk.scene) if torn else self._sdk.scene
         return ErrorCode.SUCCESS
+
+
+class FakeRuntimeParameters:
+    enable_depth: bool = True
 
 
 class FakeInitParameters:
@@ -389,6 +427,9 @@ def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter, **settings):
         ),
         DEPTH_MODE=FakeDepthMode,
         MEASURE=types.SimpleNamespace(DEPTH='depth'),
+        MEM=types.SimpleNamespace(CPU='cpu'),
+        Resolution=lambda width, height: types.SimpleNamespace(width=width, height=height),
+        RuntimeParameters=FakeRuntimeParameters,
         UNIT=types.SimpleNamespace(METER='meter'),
         TIME_REFERENCE=types.SimpleNamespace(IMAGE='image', CURRENT='current'),
     )
@@ -668,6 +709,7 @@ def _rebooting_camera(module, sdk: RebootingSdk, frames: RecordingEmitter, mono:
     module.usb_address = sdk.usb_address
     if not mono:
         return stereo
+    sdk.mono = True
     camera = module.SLCamera(serial_number=SERIAL, mono=True)
     camera.frame._bind(frames, clock=sdk.clock)
     return camera
@@ -1018,3 +1060,78 @@ def test_a_camera_with_depth_on_sends_millimetres_with_0_where_the_sdk_measured_
     sent = depths.emitted[-1][1].array
     assert sent.dtype == np.uint16
     np.testing.assert_array_equal(sent, [[500, 1235, 0], [10000, 0, 10000]])
+
+
+def _depths(
+    zed_module: types.ModuleType, depth: np.ndarray, until: float = 0.5, connect: bool = True, **settings: typing.Any
+) -> tuple:
+    """The depth images that a camera with ``settings`` sends while the SDK measures ``depth``, and the SDK."""
+    clock, depths = MockClock(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, depth=depth)
+    camera = _camera(zed_module, sdk, RecordingEmitter(), depth_mode='neural', **settings)
+    if connect:
+        camera.depth._bind(depths, clock=clock)
+    _drive(camera.run(StopFlag(), clock), clock, until=until)
+    return [data.array for _, data in depths.emitted], sdk
+
+
+def test_a_camera_with_depth_every_2_has_the_sdk_compute_and_send_depth_on_every_second_frame(
+    zed_module: types.ModuleType,
+):
+    sent, sdk = _depths(zed_module, np.ones((2, 3), np.float32), depth_every=2)
+
+    assert sdk.depth_grabs[:4] == [True, False, True, False]
+    assert len(sent) == sum(sdk.depth_grabs) > 1
+
+
+def test_a_camera_with_a_depth_channel_not_connected_has_the_sdk_compute_no_depth(zed_module: types.ModuleType):
+    _, sdk = _depths(zed_module, np.ones((2, 3), np.float32), connect=False)
+
+    assert sdk.grab_times and not any(sdk.depth_grabs)
+
+
+def test_a_camera_with_a_depth_size_sends_depth_images_of_that_width_and_height(zed_module: types.ModuleType):
+    sent, _ = _depths(zed_module, np.ones((8, 12), np.float32), depth_size=(6, 4))
+
+    assert {image.shape for image in sent} == {(4, 6)}
+
+
+def test_a_camera_with_a_depth_step_sends_millimetres_rounded_to_that_step(zed_module: types.ModuleType):
+    sent, _ = _depths(zed_module, np.array([[0.5, 1.2346, 1.2353]], dtype=np.float32), depth_step_mm=2)
+
+    np.testing.assert_array_equal(sent[-1], [[500, 1234, 1236]])
+
+
+def test_a_depth_step_that_does_not_divide_max_depth_sends_no_depth_past_max_depth(zed_module: types.ModuleType):
+    depth = np.array([[9.95, 10.0, np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=600)
+
+    np.testing.assert_array_equal(sent[-1], [[10000, 10000, 10000]])
+
+
+@pytest.mark.parametrize('depth_step_mm', [1, 300, 600])
+def test_a_depth_at_or_past_max_depth_reads_max_depth_with_any_step(zed_module: types.ModuleType, depth_step_mm: int):
+    depth = np.array([[10.0, 12.0, np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=depth_step_mm)
+
+    np.testing.assert_array_equal(sent[-1], [[10000, 10000, 10000]])
+
+
+def test_a_measured_depth_that_the_step_rounds_to_0_reads_one_step(zed_module: types.ModuleType):
+    depth = np.array([[0.001, 0.1, np.nan, -np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=300)
+
+    np.testing.assert_array_equal(sent[-1], [[300, 300, 0, 0]])
+
+
+def test_a_depth_step_past_max_depth_raises_when_the_camera_is_made(zed_module: types.ModuleType):
+    with pytest.raises(ValueError, match='depth_step_mm'):
+        zed_module.SLCamera(depth_mode='neural', max_depth=0.5, depth_step_mm=600)
+
+
+@pytest.mark.parametrize('setting', [{'depth_size': (0, 234)}, {'depth_every': 0}, {'depth_step_mm': 0}])
+def test_a_depth_size_rate_or_step_below_1_raises_when_the_camera_is_made(
+    zed_module: types.ModuleType, setting: dict[str, typing.Any]
+):
+    with pytest.raises(ValueError, match='1'):
+        zed_module.SLCamera(depth_mode='neural', **setting)
