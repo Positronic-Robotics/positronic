@@ -38,6 +38,26 @@ def camera_dict(exterior_sides: Sequence[ShoulderSide]) -> dict[str, tuple[str, 
     return {keys.WRIST_IMAGE: WRIST_CAMERAS, **{slot: SHOULDER_CAMERAS[side] for slot, side in slots}}
 
 
+def benchmark_params(bench: mapping.BenchmarkPath) -> dict[str, str]:
+    """The trial params that name a benchmark."""
+    return {
+        molmo_keys.SUITE: bench.suite,
+        molmo_keys.SCENE_DATASET: bench.scene_dataset,
+        molmo_keys.TASK_CONFIG: bench.task_config,
+        molmo_keys.BENCHMARK: bench.benchmark,
+    }
+
+
+def trial_benchmark(params: Mapping[str, Any]) -> mapping.BenchmarkPath:
+    """The benchmark that the params of a trial name."""
+    return mapping.BenchmarkPath(
+        suite=params[molmo_keys.SUITE],
+        scene_dataset=params[molmo_keys.SCENE_DATASET],
+        task_config=params[molmo_keys.TASK_CONFIG],
+        benchmark=params[molmo_keys.BENCHMARK],
+    )
+
+
 def trial_cameras(params: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
     """The camera aliases of each image key of a trial: the shoulder of each exterior side, then its episode cameras."""
     if params[molmo_keys.WITH_RIGHT_SHOULDER]:
@@ -54,8 +74,6 @@ class MolmoAdapter(WireCommandAdapter):
     ``hook_files`` are the hook files that the trials of the eval name, each by its ``HookFile.record``.
     """
 
-    _DIMENSION_KEYS = dict(zip(mapping.BenchmarkPath._fields, molmo_keys.BENCHMARK_DIMENSIONS, strict=True))
-
     def __init__(self, hook_files: Sequence[mapping.HookFile] = ()):
         # The env measures and drives at the 2F-85 grip point of this model, ``GRIPPER_SITE``, as the rig does.
         self.robot_model = bundled_franka_model()
@@ -66,7 +84,9 @@ class MolmoAdapter(WireCommandAdapter):
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
             {
-                **{key: record[dimension] for dimension, key in self._DIMENSION_KEYS.items()},
+                **benchmark_params(
+                    mapping.BenchmarkPath(**{field: record[field] for field in mapping.BenchmarkPath._fields})
+                ),
                 eval_keys.TASK: record[mapping.TASK_NAME],
                 molmo_keys.EPISODE_INDEX: record[mapping.TOKEN_EPISODE_INDEX],
                 molmo_keys.TASK_HORIZON: record[mapping.TASK_HORIZON_SEC],
@@ -83,7 +103,7 @@ class MolmoAdapter(WireCommandAdapter):
         self._cameras = trial_cameras(params)
         hook = params[molmo_keys.ENV_HOOK]
         return {
-            **{dimension: params[key] for dimension, key in self._DIMENSION_KEYS.items()},
+            **trial_benchmark(params)._asdict(),
             mapping.TOKEN_EPISODE_INDEX: params[molmo_keys.EPISODE_INDEX],
             mapping.TOKEN_SEED: params.get(eval_keys.SEED),
             **(

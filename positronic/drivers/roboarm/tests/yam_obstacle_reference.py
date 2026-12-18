@@ -2,15 +2,17 @@
 frames and Jacobians come from MuJoCo."""
 
 import functools
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple
 
 import mujoco as mj
 import numpy as np
 
 from positronic import geom
 from positronic.drivers.roboarm.obstacles import Box, Obstacles
-from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
 
 # No point of the arm and its gripper is farther than this from a joint axis
 REACH_M = 1.0
@@ -305,24 +307,30 @@ class Gaps:
         return pairs.normal[i] @ shift[at, b] + pairs.lever[i] @ turn[at, b]
 
 
-# `kept_clear` adds the pairs that a step breaks this many times, then scales the step toward rest
+# `clear_step` adds the pairs that a step breaks this many times, then scales the step toward rest
 CLEAR_ROUNDS = 3
-# `kept_clear` halves a step that curves into a clearance this many times at most, then stops the arm
+# `clear_step` halves a step that curves into a clearance this many times at most, then stops the arm
 KEPT_OUT_HALVINGS = 4
 
 
-def kept_clear(arm: yam._Arm, sent: np.ndarray, step: np.ndarray, cap: yam._Cap | None = None) -> np.ndarray:
-    """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
-    moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
-    ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does.
+def clear_step(
+    scene: Scene,
+    sent: np.ndarray,
+    measured: np.ndarray,
+    step: np.ndarray,
+    rate: float,
+    low: np.ndarray,
+    high: np.ndarray,
+    within_farthest: bool,
+) -> np.ndarray:
+    """The reference of ``ObstacleCheck.clear_step``: the joint step nearest to ``step`` from ``sent`` that keeps each
+    point of the arm clear of the obstacles, at ``sent`` and at the joints ``measured``. It moves a point toward an
+    obstacle no farther than ``rate`` times its gap, and turns each joint from ``low`` to ``high``. With
+    ``within_farthest``, it turns no joint farther than ``step`` turns its farthest one.
 
-    Under an acceleration ``cap``, ``step`` is within the cap, and so is the step kept clear, unless only a sharper
-    stop keeps the arm clear."""
-    if arm._measured_joints is None:
-        raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
-    scene = Scene(arm._kin, arm._obstacles, arm._base_pose)
-    rate = arm._obstacles.approach_rate_per_s * (arm._since_sent() if cap is None else cap.elapsed)
-    gaps = Gaps(scene, sent, arm._measured_joints)
+    Where ``step`` is within ``low`` and ``high``, so is the step kept clear, unless only a sharper stop keeps the arm
+    clear."""
+    gaps = Gaps(scene, sent, measured)
     if spheres_keep_clear(gaps.least, rate, step):
         return step
     # A step whose least approach of a body to an obstacle is no less than this keeps each pair of the two
@@ -334,14 +342,13 @@ def kept_clear(arm: yam._Arm, sent: np.ndarray, step: np.ndarray, cap: yam._Cap 
         found = gaps.pairs(np.argwhere(gaps.least_approach(x) < keeps))
         return found, -rate * np.maximum(found.gap, 0.0)
 
-    low, high = arm._step_range(sent, step, cap)
     farthest = float(np.max(np.abs(step)))
     chosen: dict[tuple[int, int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a pair
     for _ in range(CLEAR_ROUNDS):
         pairs, bounds = near(step)
         slack = gaps.approach(pairs, step) - bounds
         if np.all(slack >= -1e-12):
-            pairs, entered, curve = entered_pairs(scene, arm, gaps, sent, step)
+            pairs, entered, curve = entered_pairs(scene, measured, gaps, sent, step)
             if not len(entered):
                 return step
             # The linear bound of a pair that curves into its clearance grows by how far the point curves
@@ -362,7 +369,7 @@ def kept_clear(arm: yam._Arm, sent: np.ndarray, step: np.ndarray, cap: yam._Cap 
                     )
         rows, row_bounds = zip(*(chosen[key] for key in sorted(chosen)), strict=True)
         step = np.clip(bounded_step(step, np.array(rows), np.array(row_bounds)), low, high)
-        if cap is None:  # a shorter step keeps each bound of zero or less, and curves less
+        if within_farthest:  # a shorter step keeps each bound of zero or less, and curves less
             step = step * min(1.0, farthest / max(float(np.max(np.abs(step))), 1e-12))
     # The step shrinks toward the slowest step within the cap. That step brakes as hard as the cap lets it, so the
     # arm takes it where it keeps each point out of its clearance, though it comes nearer than the approach rate.
@@ -378,7 +385,7 @@ def kept_clear(arm: yam._Arm, sent: np.ndarray, step: np.ndarray, cap: yam._Cap 
     # A step that curves into a clearance halves toward the same steps, and toward rest where those curve in too
     for toward in [toward for toward in towards if np.any(toward != step)]:
         for _ in range(KEPT_OUT_HALVINGS):
-            if not len(entered_pairs(scene, arm, gaps, sent, step)[1]):
+            if not len(entered_pairs(scene, measured, gaps, sent, step)[1]):
                 return step
             step = toward + (step - toward) / 2.0
     return rest
@@ -413,7 +420,7 @@ def kept_part(gaps: Gaps, rate: float, step: np.ndarray, toward: np.ndarray) -> 
 
 
 def entered_pairs(
-    scene: Scene, arm: yam._Arm, gaps: Gaps, sent: np.ndarray, step: np.ndarray
+    scene: Scene, measured: np.ndarray, gaps: Gaps, sent: np.ndarray, step: np.ndarray
 ) -> tuple[Pairs, np.ndarray, np.ndarray]:
     """The pairs near enough for ``step`` to bring into a clearance, the index of each pair that the joints the step
     reaches hold deeper in its clearance than ``gaps`` does, and how far each of those curves past its linear
@@ -425,7 +432,6 @@ def entered_pairs(
     near = np.flatnonzero(linear < curve)
     if not len(near):
         return pairs, near, np.empty(0)
-    measured = cast(np.ndarray, arm._measured_joints)
     after = Gaps(scene, sent + step, measured + step)
     gap = after.gaps_of(Pairs(*(field[near] for field in pairs)))
     deeper = gap < np.minimum(pairs.gap[near], 0.0) - Gaps.ROUNDING_M
@@ -437,3 +443,73 @@ def least_gap(scene: Scene, q: np.ndarray) -> float:
     gaps = Gaps(scene, q)
     bodies, boxes = gaps.least.shape
     return float(gaps.pairs(np.array([(b, k) for b in range(bodies) for k in range(boxes)])).gap.min())
+
+
+class ReferenceCheck:
+    """A stand-in for the ``compiled`` obstacle check of ``scene`` whose steps come from ``clear_step``. Of each step,
+    ``gaps`` takes how far the compiled step is from the reference step, and ``cuts`` whether the reference cut it."""
+
+    def __init__(self, compiled: 'sk.ObstacleCheck', scene: Scene, gaps: list[float], cuts: list[bool]):
+        self._compiled, self._scene, self._gaps, self._cuts = compiled, scene, gaps, cuts
+
+    def least_gap(self, q: np.ndarray) -> float:
+        return self._compiled.least_gap(q)
+
+    def clear_step(
+        self,
+        sent: np.ndarray,
+        measured: np.ndarray,
+        step: np.ndarray,
+        rate: float,
+        low: np.ndarray,
+        high: np.ndarray,
+        within_farthest: bool,
+    ) -> np.ndarray:
+        kept = clear_step(self._scene, sent, measured, step, rate, low, high, within_farthest)
+        compiled = self._compiled.clear_step(sent, measured, step, rate, low, high, within_farthest)
+        self._gaps.append(float(np.max(np.abs(compiled - kept))))
+        self._cuts.append(bool(np.any(kept != step)))
+        return kept
+
+
+class Step(NamedTuple):
+    q: np.ndarray
+
+
+class Tick(NamedTuple):
+    step: Step
+    obstacle_cut: bool
+
+
+class ReferenceStream:
+    """A stand-in for ``shared_kinematics.GuardedStream`` with no guard: ``stream`` takes each step, and ``check`` keeps
+    it clear of the obstacles, as the guarded stream does with its own check and ``approach_rate``."""
+
+    def __init__(self, stream: 'sk.JointStream', check: ReferenceCheck, approach_rate: float):
+        self._stream, self._check, self._approach_rate = stream, check, approach_rate
+
+    @property
+    def speeds(self) -> np.ndarray:
+        return self._stream.speeds
+
+    def reset(self, q: np.ndarray, now: float, speeds: np.ndarray) -> None:
+        self._stream.reset(q, now, speeds)
+
+    def set_limits(self, limits: 'sk.RateLimits') -> None:
+        self._stream.set_limits(limits)
+
+    def commit(self, q_sent: np.ndarray) -> None:
+        self._stream.commit(q_sent)
+
+    def tick(self, goal: np.ndarray, q_read: np.ndarray, now: float) -> Tick:
+        sent, bounds = np.array(self._stream.sent), self._stream.step_bounds(now)
+        out = self._stream.step(goal, now)
+        step = np.asarray(out.q) - sent
+        if not np.any(step):
+            return Tick(Step(np.asarray(out.q)), False)
+        low, high = np.minimum(bounds.least, step), np.maximum(bounds.most, step)
+        clear = self._check.clear_step(sent, q_read, step, self._approach_rate * out.dt, low, high, False)
+        if np.array_equal(clear, step):
+            return Tick(Step(np.asarray(out.q)), False)
+        self._stream.commit(sent + clear)
+        return Tick(Step(sent + clear), True)
