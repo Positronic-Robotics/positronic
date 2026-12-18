@@ -258,6 +258,8 @@ class DroppingSdk:
         self.depth_grabs: list[bool] = []
         # The grab index and the view of each image that a camera retrieved
         self.views: list[tuple[int, str]] = []
+        # Whether a retrieve of the right view fails
+        self.right_fails = False
         # A mono camera (`sl.CameraOne`), whose grab takes no runtime parameters
         self.mono = False
         self.cameras: list[FakeCamera] = []
@@ -370,6 +372,8 @@ class FakeCamera:
             return ErrorCode.FAILURE
         self._sdk.views.append((len(self._sdk.grab_times) - 1, view))
         if view == RIGHT_VIEW:
+            if self._sdk.right_fails:
+                return ErrorCode.FAILURE
             image.data = _nearest(_right_scene(self._sdk.scene), size)
             return ErrorCode.SUCCESS
         torn = len(self._sdk.grab_times) - 1 in self._sdk.torn_grabs
@@ -1204,6 +1208,17 @@ def test_each_frame_sends_its_right_view_first_with_the_capture_time_of_its_left
     assert len(rights.emitted) == len(frames.emitted) > 1
     assert order[:4] == ['right', 'left', 'right', 'left']
     assert [t[CAPTURE_TIME] for t, _ in rights.emitted] == [t[CAPTURE_TIME] for t, _ in frames.emitted]
+
+
+def test_a_frame_whose_right_view_the_sdk_does_not_give_sends_neither_view(zed_module: types.ModuleType):
+    clock, frames, rights = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    sdk.right_fails = True
+    camera = _camera(zed_module, sdk, frames)
+    camera.right_frame._bind(rights, clock=clock)
+    _drive(camera.run(StopFlag(), clock), clock, until=0.5)
+
+    assert sdk.grab_times and not frames.emitted and not rights.emitted
 
 
 def test_a_camera_with_no_right_channel_connected_retrieves_no_right_view(zed_module: types.ModuleType):

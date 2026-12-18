@@ -97,7 +97,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             right_size: (width, height) of the rectified right view that the ``right_frame`` channel sends before the
                         left view of each frame, with the same capture time. The SDK resizes it on the GPU. None keeps
-                        the camera resolution.
+                        the camera resolution. A frame whose right view the SDK does not give sends neither view.
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
         """
@@ -556,7 +556,11 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         # Consumer is responsible for splitting if needed
         # The right view goes first, so a reader that sees a left view finds the right view of its frame
         if self.right_frame.num_bound > 0 and self._view_name == 'left':
-            self._emit_right(camera, capture_ns)
+            right = self._right_view(camera)
+            if right is None:
+                return GrabOutcome.NO_IMAGE
+            self._right_adapter = NumpySMAdapter.lazy_init(right, self._right_adapter)
+            self.right_frame.emit(self._right_adapter, time=self._frame_time(camera, capture_ns))
         self._frame_adapter = NumpySMAdapter.lazy_init(np_image, self._frame_adapter)
         self.frame.emit(self._frame_adapter, time=self._frame_time(camera, capture_ns))
         self._frame_at = clock.now()
@@ -565,13 +569,13 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             self._emit_depth(camera, capture_ns)
         return GrabOutcome.SENT
 
-    def _emit_right(self, camera: 'sl.Camera', capture_ns: int) -> None:
+    def _right_view(self, camera: 'sl.Camera') -> np.ndarray | None:
+        """The rectified right view of the grabbed frame in RGB at `right_size`, or None where the SDK gives none."""
         right = sl.Mat()
         size = sl.Resolution(0, 0) if self._right_size is None else sl.Resolution(*self._right_size)
         if camera.retrieve_image(right, sl.VIEW.RIGHT, sl.MEM.CPU, size) != sl.ERROR_CODE.SUCCESS:
-            return
-        self._right_adapter = NumpySMAdapter.lazy_init(right.get_data()[:, :, [2, 1, 0]], self._right_adapter)
-        self.right_frame.emit(self._right_adapter, time=self._frame_time(camera, capture_ns))
+            return None
+        return right.get_data()[:, :, [2, 1, 0]]
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         fps_counter = pimm.utils.RateCounter('Camera')
