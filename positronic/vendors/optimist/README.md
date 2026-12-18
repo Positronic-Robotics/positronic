@@ -9,7 +9,9 @@ sim station runs it like any other bimanual YAM policy. See [NOTICE](NOTICE) for
 - Optimist's own policy server (`scripts/release/serve.sh` of Optimist's repository) holds the model on loopback. The
   adapter does not change it, and reaches it at `--model.url`.
 - In the task-graph mode, a checker model (Inkling 2 Mini on vLLM, which Optimist's launcher starts beside the
-  policy) answers yes/no questions at `--model.checker_url`, as the model `--model.checker_model`.
+  policy) answers yes/no questions at `--model.checker_url`, as the model `--model.checker_model.name`. The
+  answer settings of the model (`max_tokens`, `temperature`, `reasoning_effort`) are settings under
+  `--model.checker_model`.
 - The [server](server.py) speaks Positronic's session protocol to the client, and Optimist's wire
   ([`wire.py`](wire.py)) to the policy server.
 

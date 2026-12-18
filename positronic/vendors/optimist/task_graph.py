@@ -17,6 +17,7 @@ import base64
 import json
 import logging
 from collections import Counter
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
@@ -154,11 +155,8 @@ YES_NO_SCHEMA = {
     'required': ['answer'],
     'additionalProperties': False,
 }
-# The checker settings of Optimist's catalogue entry `inkling-2-mini` (`apps/planner_harness/models.json`).
-CHECKER_MODEL = 'inkling-2-mini'
-CHECKER_MAX_TOKENS = 1024
-CHECKER_TEMPERATURE = 1.0
-CHECKER_REASONING_EFFORT = 'low'
+
+
 # Optimist's client sends each picture to the checker as a JPEG of this quality.
 JPEG_QUALITY = 92
 # The question that the load asks the checker about a black picture, so that the first question of a step finds the
@@ -170,11 +168,23 @@ class _Reply(BaseModel):
     answer: str
 
 
+@dataclass(frozen=True)
+class CheckerModel:
+    """The checker model and the settings of its answers. The defaults are those of Optimist's catalogue entry
+    `inkling-2-mini` (`apps/planner_harness/models.json`)."""
+
+    name: str = 'inkling-2-mini'
+    max_tokens: int = 1024
+    temperature: float = 1.0
+    # The server's chat template reads it, so the values that it takes depend on the model.
+    reasoning_effort: str = 'low'
+
+
 class Checker:
     """A checker model on an OpenAI-compatible server at `url`, which answers a yes/no question about pictures, as
     Optimist's `providers.yes_no` asks it."""
 
-    def __init__(self, url: str, model: str, timeout_s: float):
+    def __init__(self, url: str, model: CheckerModel, timeout_s: float):
         self._model = model
         self._client = httpx.Client(base_url=url, timeout=timeout_s)
 
@@ -186,8 +196,8 @@ class Checker:
             served = [entry['id'] for entry in response.json()['data']]
         except (httpx.HTTPError, ValueError, LookupError, TypeError) as error:
             raise CheckerError(f'The checker gives no model list: {error!r}') from error
-        if self._model not in served:
-            raise CheckerError(f'The checker serves {served}, not {self._model!r}')
+        if self._model.name not in served:
+            raise CheckerError(f'The checker serves {served}, not {self._model.name!r}')
 
     def warm(self) -> None:
         """Ask `WARM_QUESTION` about a black top picture of the size of a tile."""
@@ -208,16 +218,16 @@ class Checker:
         ]
         schema_text = 'Reply with only the JSON object, matching this JSON schema: ' + json.dumps(YES_NO_SCHEMA)
         body = {
-            'model': self._model,
+            'model': self._model.name,
             'messages': [
                 {
                     'role': 'user',
                     'content': [{'type': 'text', 'text': prompt}, *pictures, {'type': 'text', 'text': schema_text}],
                 }
             ],
-            'max_tokens': CHECKER_MAX_TOKENS,
-            'temperature': CHECKER_TEMPERATURE,
-            'chat_template_kwargs': {'reasoning_effort': CHECKER_REASONING_EFFORT},
+            'max_tokens': self._model.max_tokens,
+            'temperature': self._model.temperature,
+            'chat_template_kwargs': {'reasoning_effort': self._model.reasoning_effort},
             'response_format': {
                 'type': 'json_schema',
                 'json_schema': {'name': 'reply', 'strict': True, 'schema': YES_NO_SCHEMA},

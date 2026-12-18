@@ -45,9 +45,9 @@ from positronic.vendors.optimist import codecs
 from positronic.vendors.optimist.codecs import OnDone, PromptMode, Rig
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, NS, ChunkClock, History, Sample, Settle, request
 from positronic.vendors.optimist.task_graph import (
-    CHECKER_MODEL,
     Checker,
     CheckerError,
+    CheckerModel,
     GraphWalk,
     TaskGraphs,
     load_task_graphs,
@@ -213,7 +213,7 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
     executed_actions=45,
     graphs_dir=None,
     checker_url='http://127.0.0.1:8856',
-    checker_model=CHECKER_MODEL,
+    checker_model=cfn.Config(CheckerModel),
     checker_timeout_s=60.0,
     max_chunks=5,
     settle=cfn.Config(Settle),
@@ -224,7 +224,7 @@ def optimist_model(
     executed_actions: int,
     graphs_dir: str | None,
     checker_url: str,
-    checker_model: str,
+    checker_model: CheckerModel,
     checker_timeout_s: float,
     max_chunks: int,
     settle: Settle,
@@ -233,8 +233,8 @@ def optimist_model(
     """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
 
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir`, asks the checker
-    model `checker_model` at `checker_url`, and waits `checker_timeout_s` for each answer. A step that plays
-    `max_chunks` chunks with no yes ends its loop.
+    model `checker_model` at `checker_url` with its answer settings, and waits `checker_timeout_s` for each answer. A
+    step that plays `max_chunks` chunks with no yes ends its loop.
     `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. The load
     reads the graphs, waits for each server, asks the checker one question, then sends Optimist one request, which
     compiles its model.
