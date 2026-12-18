@@ -8,8 +8,8 @@ const PULSE_HANDS = ['left', 'right'];
 const PULSE_INTENSITY = 1.0;
 const PULSE_MS = 300;
 
-// The cue of each trial that starts to wait for Ready. The browser plays no sound before a user gesture, so the page
-// calls `unlockAudio` in a gesture, such as the press that enters XR
+// The cue of each trial that starts to wait for Ready. The browser plays no sound before a user gesture, so
+// `unlockAudio` must run in one
 export class TrialCue {
   #audio = null;
   #waiting = false;
