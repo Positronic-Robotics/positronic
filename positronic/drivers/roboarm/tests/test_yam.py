@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import mujoco as mj
 import numpy as np
 import pytest
+from scipy.spatial.distance import cdist
 
 import pimm
 import positronic.cfg.embodiment as embodiment_cfg
@@ -2576,12 +2577,48 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
         rig.loop.close()
 
 
-def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) -> np.ndarray:
-    """Points on the triangle ``a``, ``b``, ``c``, no farther apart than ``spacing``."""
-    n = max(1, int(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - a), np.linalg.norm(c - b)) / spacing)))
-    i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1))
-    inside = i + j <= n
-    return a + np.outer(i[inside] / n, b - a) + np.outer(j[inside] / n, c - a)
+def _mesh_faces_covered(
+    vertices: np.ndarray, faces: np.ndarray, points: np.ndarray, radius: np.ndarray, spacing: float
+) -> bool:
+    """Return True if every point on every triangle lies inside at least one cover sphere.
+
+    A sphere is convex, so any triangle whose three vertices all fall inside one sphere is covered without sampling.
+    Only triangles that straddle multiple spheres are recursively subdivided at edge midpoints down to ``spacing``.
+    """
+    radius_sq = radius**2
+    inside = cdist(vertices, points, 'sqeuclidean') <= radius_sq[None, :]
+    if not np.all(inside.any(axis=1)):
+        return False
+    covered = (inside[faces[:, 0]] & inside[faces[:, 1]] & inside[faces[:, 2]]).any(axis=1)
+    rem = faces[~covered]
+    v0, v1, v2 = vertices[rem[:, 0]], vertices[rem[:, 1]], vertices[rem[:, 2]]
+    in0, in1, in2 = inside[rem[:, 0]], inside[rem[:, 1]], inside[rem[:, 2]]
+    spacing_sq = spacing**2
+    while len(v0):
+        edges_sq = np.maximum(
+            np.maximum(np.sum((v1 - v0) ** 2, axis=1), np.sum((v2 - v0) ** 2, axis=1)), np.sum((v2 - v1) ** 2, axis=1)
+        )
+        big = edges_sq > spacing_sq
+        if not np.any(big):
+            break
+        a, b, c = v0[big], v1[big], v2[big]
+        ia, ib, ic = in0[big], in1[big], in2[big]
+        ab, bc, ca = 0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)
+        in_mids = cdist(np.vstack([ab, bc, ca]), points, 'sqeuclidean') <= radius_sq[None, :]
+        if not np.all(in_mids.any(axis=1)):
+            return False
+        k = len(a)
+        iab, ibc, ica = in_mids[:k], in_mids[k : 2 * k], in_mids[2 * k :]
+        na = np.vstack([a, ab, ca, ab])
+        nb = np.vstack([ab, b, bc, bc])
+        nc = np.vstack([ca, bc, c, ca])
+        ina = np.vstack([ia, iab, ica, iab])
+        inb = np.vstack([iab, ib, ibc, ibc])
+        inc = np.vstack([ica, ibc, ic, ica])
+        sub_cov = (ina & inb & inc).any(axis=1)
+        v0, v1, v2 = na[~sub_cov], nb[~sub_cov], nc[~sub_cov]
+        in0, in1, in2 = ina[~sub_cov], inb[~sub_cov], inc[~sub_cov]
+    return True
 
 
 @pytest.mark.parametrize('opening', np.linspace(0.0, 1.0, FINGER_OPENINGS))
@@ -2598,9 +2635,15 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
         data.qpos[model.joint(name).qposadr.item()] = low + opening * (high - low)
     mj.mj_kinematics(model, data)
     for i, name in enumerate(CLEAR_BODIES):
+        if opening > 0.0 and name not in FINGERTIP_BODIES:
+            continue  # Non-finger links do not move with finger opening; opening == 0.0 checks them once.
         body = model.body(name).id
         meshes = [g for g in range(model.ngeom) if model.geom_bodyid[g] == body and model.geom_dataid[g] >= 0]
-        surface = []
+        shape = kinematics.clear_shapes[i]
+        points = shape.points @ frames.rotations[i].T + frames.origins[i]
+        # A face reaches past the cover of its points only between them, where an edge of an obstacle can meet it
+        allowed = 0.0025 if name in FINGERTIP_BODIES else 0.0045
+        radius = shape.cover_m + allowed
         for g in meshes:
             if model.geom_type[g] != mj.mjtGeom.mjGEOM_MESH:
                 continue
@@ -2611,14 +2654,9 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
                 + data.geom_xpos[g]
             )
             faces = model.mesh_face[model.mesh_faceadr[mesh] :][: model.mesh_facenum[mesh]]
-            surface += [vertices, *(_on_triangle(vertices[a], vertices[b], vertices[c], 0.004) for a, b, c in faces)]
-        shape = kinematics.clear_shapes[i]
-        points = shape.points @ frames.rotations[i].T + frames.origins[i]
-        # A face reaches past the cover of its points only between them, where an edge of an obstacle can meet it
-        allowed = 0.0025 if name in FINGERTIP_BODIES else 0.0045
-        for part in np.array_split(np.vstack(surface), 64):
-            reach = np.linalg.norm(part[:, None] - points[None], axis=2) - shape.cover_m
-            assert np.all(reach.min(axis=1) <= allowed), f'a mesh face of {name} is out of the cover of its points'
+            assert _mesh_faces_covered(vertices, faces, points, radius, 0.004), (
+                f'a mesh face of {name} is out of the cover of its points'
+            )
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():
