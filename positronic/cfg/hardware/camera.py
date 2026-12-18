@@ -191,6 +191,12 @@ sideview_right = zed_from_env.override(
 )
 
 _DROID_STREAM = {'view': 'left', 'resolution': 'hd720', 'fps': 30, 'image_enhancement': False}
+
+droid = {
+    keys.WRIST_IMAGE: zed_m.override(**_DROID_STREAM),
+    keys.EXTERIOR_IMAGE: sideview_left.override(**_DROID_STREAM),
+}
+
 # An exterior camera sends depth in the rig's depth mode at 416x234, on every second frame, in 2 mm steps.
 _EXTERIOR_STREAM = {
     **_DROID_STREAM,
@@ -198,11 +204,6 @@ _EXTERIOR_STREAM = {
     'depth_size': (416, 234),
     'depth_every': 2,
     'depth_step_mm': 2,
-}
-
-droid = {
-    keys.WRIST_IMAGE: zed_m.override(**_DROID_STREAM),
-    keys.EXTERIOR_IMAGE: sideview_left.override(**_DROID_STREAM),
 }
 
 droid_3cam = {

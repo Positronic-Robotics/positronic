@@ -2,12 +2,6 @@
 
 ## [Unreleased]
 
-### Hardware
-- A three-camera DROID rig observes the depth of its two exterior cameras where `FRANKA_ZED_DEPTH_MODE` names a depth mode of the ZED SDK, such as `ultra`. Each exterior camera then sends depth in uint16 millimetres at 416x234, on every second frame, in 2 mm steps, under `depth.exterior` and `depth.exterior_2` (`keys.depth_of`). With the setting unset, no camera computes depth, as before. The plain USB video driver refuses a depth mode.
-
-### Inference
-- A server that takes depth names `encode_depth` in the client stack that it declares. The codec fits each uint16 depth image to the size that the server gives, by the depth nearest to the centre of each pixel and with 0 as padding, as `image_observation` fits an image of the same camera. It sends each image as a 16-bit PNG, which keeps each value. Its `meta` states the depth keys as needs: the client sends a depth image only to a server that names it, and a run with no depth stops with `UnmetNeeds` before the first call. `encode_png16` writes the PNG, and `positronic-model-server` goes to 0.3.24.
-
 ### Teleop
 - Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
 - The WebXR banner prints the pairing key only to a terminal. When the output is a pipe or a log, the URL ends in `#key=<key>`, and the banner names the key file or `pairing_key`.
@@ -26,8 +20,10 @@
 
 ### Inference
 - `RemotePolicy` sends an observation whose key starts with a prefix of `keys.ON_ASK_PREFIXES` only to a server whose needs name that key, in its metadata or in its declared client stack ([needs](../positronic/policy/docs/needs.md#the-check-in-a-run)). Every other server gets the observation without it. The list holds `keys.DEPTH_PREFIX`, so a depth image travels only on ask
+- A server that takes depth names `encode_depth` in the client stack that it declares. The codec fits each uint16 depth image to the size that the server gives, by the depth nearest to the centre of each pixel and with 0 as padding, as `image_observation` fits an image of the same camera. It sends each image as a 16-bit PNG, which keeps each value. Its `meta` states the depth keys as needs: the client sends a depth image only to a server that names it, and a run with no depth stops with `UnmetNeeds` before the first call. `encode_png16` writes the PNG, and `positronic-model-server` goes to 0.3.24.
 
 ### Hardware
+- A three-camera DROID rig observes the depth of its two exterior cameras where `FRANKA_ZED_DEPTH_MODE` names a depth mode of the ZED SDK, such as `ultra`. Each exterior camera then sends depth in uint16 millimetres at 416x234, on every second frame, in 2 mm steps, under `depth.exterior` and `depth.exterior_2` (`keys.depth_of`). With the setting unset, no camera computes depth, as before. The plain USB video driver refuses a depth mode.
 - The Trossen driver takes `base_pose`, the pose of the arm base in the world frame, as the YAM driver does. The `ee_pose` of its state and each Cartesian command are then in the world frame. The default, None, keeps the arm base frame. A workspace box keeps its own `base_pose`
 - The Trossen driver has a `setpoint` port, as the YAM driver has: the joints and the grip that the controller took last, with each state. It also has a `ready` call. The call answers once the arm is home and takes moves, and with an error while the link is down or a joint runs too fast
 - An open of the chain of a YAM arm moves the arm to its start pose only where each joint is within `parked_within_rad` (0.1 rad by default) of the parking pose. An arm that lies away from it, as after a fall, holds where it lies and reads `ERROR`. After the driver let the arm go with no park, as when its chain stops, the next open holds it this way whatever its pose. A call that opens the chain over such an arm gets the reason as its error. While an arm holds, only a `ready` or a `recover` call moves it, to the start pose: the driver drops each streamed command, answers each `sync_move` call with a fault, and starts no idle park and no park for `power_off`. A lift that stops short of the start pose leaves the arm held. At shutdown, the driver releases a held arm, or an arm that a lift moves, with its torque off, and does not park it. An arm whose start or park did not arrive gets no idle park until a `ready` or a `recover` call moves it.
