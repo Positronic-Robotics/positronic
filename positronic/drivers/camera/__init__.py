@@ -11,6 +11,8 @@ HANDOFF_TIME = 'camera.handoff'
 CAMERAS = 'cameras'
 # The 3x3 camera matrix of the image that a camera sends, in the meta of the camera.
 CAMERA_MATRIX = 'camera_matrix'
+# The distance between the two lenses of a stereo camera in metres, in the meta of the camera.
+BASELINE = 'baseline'
 
 
 def cameras_entry(cameras: Mapping[str, Any]) -> dict[str, Any]:

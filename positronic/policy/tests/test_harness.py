@@ -55,7 +55,7 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
+from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
@@ -2274,6 +2274,117 @@ def test_a_step_span_carries_the_age_of_each_camera_frame_in_two_parts(tmp_path)
     assert driver + keys.WRIST_IMAGE not in first.attrs
 
 
+LEFT, RIGHT = keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT
+STEREO_EMITS = [(LEFT, 1), (RIGHT, 1), None, (LEFT, 2), None, (RIGHT, 2), None, (RIGHT, 3), None, (LEFT, 3), None]
+
+
+class _ObservedEveryTenMs(Policy):
+    """Keep each observation, and ask for the next one 10 ms later."""
+
+    def __init__(self) -> None:
+        self.observations: list[Obs] = []
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        obs = yield
+        while True:
+            self.observations.append(obs)
+            obs = yield Step({}, runtime.time_ns + 10_000_000)
+
+
+def _grab(capture_ns: int) -> pimm.Time:
+    """The stamps of a camera image that the grab at ``capture_ns`` gave."""
+    return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: capture_ns + 1_000_000})
+
+
+def _stereo_steps(emits: list[tuple[str, int] | None], steps: int) -> tuple[list[tuple[int, int]], MemoryDataset]:
+    """The grabs of the left and the right view that each step gives the policy, and the record of the episode.
+    Before each step, emit the views of ``emits`` that come before the next ``None``; each view shows the number of
+    its grab."""
+    policy = _ObservedEveryTenMs()
+    with _episode_ports(observed=(keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT)) as h:
+        h.observation.emit(1)
+        h.caller(Rollout(Task('move', None), policy, h.dataset))
+        for step in range(steps):
+            while emits and (view := emits.pop(0)) is not None:
+                name, grab = view
+                h.device_observations[name].emit(np.full(1, grab), time=_grab(grab))
+            h.world.clock.advance_to_ns(step * 10_000_000)
+            next(h.loop)
+        h.world.request_stop()
+        list(h.loop)
+    views = [(int(obs[keys.EXTERIOR_IMAGE][0]), int(obs[keys.EXTERIOR_RIGHT][0])) for obs in policy.observations]
+    return views, h.dataset
+
+
+def _stereo_views(emits: list[tuple[str, int] | None], steps: int) -> list[tuple[int, int]]:
+    """The grabs of the left and the right view that each step of ``_stereo_steps`` gives the policy."""
+    return _stereo_steps(emits, steps)[0]
+
+
+def test_a_policy_gets_the_left_and_the_right_view_of_one_grab_and_the_newest_such_pair_while_the_views_differ():
+    assert _stereo_views(list(STEREO_EMITS), steps=5) == [(1, 1), (1, 1), (2, 2), (2, 2), (3, 3)]
+
+
+def test_a_policy_gets_no_stereo_views_before_the_left_and_the_right_view_of_one_grab():
+    emits = [(LEFT, 1), (RIGHT, 2), None, None, (LEFT, 2), None]
+    assert _stereo_views(emits, steps=3) == [(2, 2)]
+
+
+def test_the_record_gives_each_step_the_stereo_views_that_the_policy_got_at_that_step():
+    views, dataset = _stereo_steps(list(STEREO_EMITS), steps=5)
+    records = dataset.episodes[0].records
+
+    def recorded(name: str, step: int) -> int:
+        return int([data for signal, data, ts in records if signal == name and ts[HARNESS_STEP] <= step][-1][0])
+
+    assert [(recorded(LEFT, step), recorded(RIGHT, step)) for step in range(len(views))] == views
+
+
+def test_the_record_stamps_both_views_of_a_stereo_pair_on_the_harness_timeline_at_the_time_that_it_pairs_them():
+    _, dataset = _stereo_steps(list(STEREO_EMITS), steps=5)
+    records = dataset.episodes[0].records
+
+    def recorded(name: str, world_ns: int) -> int:
+        return int([data for signal, data, ts in records if signal == name and ts[HARNESS_WORLD] <= world_ns][-1][0])
+
+    stamps = sorted({ts[HARNESS_WORLD] for signal, _, ts in records if signal in (LEFT, RIGHT)})
+    # A reader of the record at any harness time, as a replay, finds the views of one grab.
+    assert [(recorded(LEFT, ns), recorded(RIGHT, ns)) for ns in stamps] == [(1, 1), (2, 2), (3, 3)]
+    assert stamps == [0, 20_000_000, 40_000_000]
+    # Each view keeps the capture time of its own grab.
+    assert all(ts[CAPTURE_TIME] == int(data[0]) for signal, data, ts in records if signal in (LEFT, RIGHT))
+
+
+def test_a_call_on_an_older_stereo_pair_carries_the_age_of_that_pair(tmp_path: Path):
+    class SubmitAtTheSecondStep(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            yield
+            yield Step({}, runtime.time_ns + 10_000_000)
+            runtime.submit(lambda: None)
+            while True:
+                yield Step({}, runtime.time_ns + 10_000_000)
+
+    with (
+        _episode_ports(observed=(LEFT, RIGHT)) as h,
+        telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-stereo-obs-age'),
+    ):
+        h.device_observations[RIGHT].emit(np.full(1, 1), time=_grab(1))
+        h.device_observations[LEFT].emit(np.full(1, 1), time=_grab(1))
+        h.observation.emit(1)
+        h.caller(Rollout(Task('move', None), SubmitAtTheSecondStep(), None))
+        next(h.loop)
+        h.world.clock.advance_to_ns(5_000_000)
+        h.device_observations[LEFT].emit(np.full(1, 2), time=_grab(2))
+        h.world.clock.advance_to_ns(10_000_000)
+        next(h.loop)
+        h.world.request_stop()
+        list(h.loop)
+    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
+    [submit] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
+    # The policy gets the pair of the first grab, whose views the cameras sent at 0 ms.
+    assert submit.attrs[telemetry_keys.ATTR_OBS_AGE_MS] == pytest.approx(10.0)
+
+
 def _frame_counts(episode) -> dict[str, Any]:
     return {k: v for k, v in episode.attrs.items() if k.startswith(('episode.frame_reads', 'episode.frames_driver'))}
 
@@ -3928,8 +4039,12 @@ def test_episode_statics_carry_the_meta_of_each_arm_keyed_by_its_joint_signal():
     assert static[roboarm_keys.GRAVITY_COMP_FACTOR] == {left: [1.0, 1.1, 1.4], right: [1.0, 1.2, 1.3]}
 
 
-def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_beside_its_meta():
-    first, last = ([[focal, 0.0, 656.0], [0.0, focal, 359.5], [0.0, 0.0, 1.0]] for focal in (531.5, 532.1))
+FIRST_MATRIX, LAST_MATRIX = ([[focal, 0.0, 656.0], [0.0, focal, 359.5], [0.0, 0.0, 1.0]] for focal in (531.5, 532.1))
+
+
+def _run_with_a_camera_opened_twice(policy: StubPolicy, dataset: MemoryDataset) -> Embodiment:
+    """Run one episode of ``policy`` on a rig whose exterior camera sends a camera matrix at each of two opens, and
+    whose wrist camera sends none. Return the embodiment."""
     cameras = {keys.EXTERIOR_IMAGE: {'driver': 'sdk'}, keys.WRIST_IMAGE: {'driver': 'sdk'}}
     with pimm.World(virtual_time=True) as world:
         device = Passive()
@@ -3948,7 +4063,6 @@ def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_b
             camera_meta_sources=open_meta,
             simulated=True,
         )
-        dataset = MemoryDataset()
         harness = Harness(embodiment)
         wire.wire_embodiment(world, harness, embodiment)
         caller = world.pair(harness.perform_task)
@@ -3956,9 +4070,9 @@ def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_b
         loop = world.start([harness, device])
         try:
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
-            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: first})
-            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: last})
-            answer = caller(Rollout(Task('move', None), FramedPolicy(RIG_FRAMES), dataset))
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: FIRST_MATRIX})
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: LAST_MATRIX})
+            answer = caller(Rollout(Task('move', None), policy, dataset))
             next(loop)
             done.emit({eval_keys.SUCCESS: True})
             while not answer.done():
@@ -3967,14 +4081,33 @@ def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_b
         finally:
             world.request_stop()
             list(loop)
+    return embodiment
+
+
+def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_beside_its_meta():
+    dataset = MemoryDataset()
+    embodiment = _run_with_a_camera_opened_twice(FramedPolicy(RIG_FRAMES), dataset)
     assert dataset.episodes[-1].static[CAMERAS] == {
-        keys.EXTERIOR_IMAGE: {'driver': 'sdk', CAMERA_MATRIX: last},
+        keys.EXTERIOR_IMAGE: {'driver': 'sdk', CAMERA_MATRIX: LAST_MATRIX},
         keys.WRIST_IMAGE: {'driver': 'sdk'},
     }
     assert embodiment.static_meta[CAMERAS] == {
         keys.EXTERIOR_IMAGE: {'driver': 'sdk'},
         keys.WRIST_IMAGE: {'driver': 'sdk'},
     }
+
+
+def test_the_policy_gets_the_meta_of_each_camera_under_its_camera_meta_key_and_the_episode_records_no_such_signal():
+    dataset, policy = MemoryDataset(), FramedPolicy(RIG_FRAMES)
+    _run_with_a_camera_opened_twice(policy, dataset)
+    observed = {
+        name: value for name, value in policy.observations[0].items() if name.startswith(keys.CAMERA_META_PREFIX)
+    }
+    assert observed == {
+        keys.camera_meta_of(keys.EXTERIOR_IMAGE): {'driver': 'sdk', CAMERA_MATRIX: LAST_MATRIX},
+        keys.camera_meta_of(keys.WRIST_IMAGE): {'driver': 'sdk'},
+    }
+    assert not any(name.startswith(keys.CAMERA_META_PREFIX) for name, _, _ in dataset.episodes[-1].records)
 
 
 def test_real_sleep_stops_at_episode_deadline(episode_harness):

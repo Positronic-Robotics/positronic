@@ -493,6 +493,16 @@ _ENDING_FAULTS: dict[FaultKind, dict[str, Any]] = {
 }
 
 
+@dataclass(frozen=True)
+class _StereoPair:
+    """The left and the right view of one grab of a stereo camera, as the policy gets them."""
+
+    values: dict[str, Any]
+    capture_ns: int
+    # The emission time of the left view, on the timeline of the policy runtime's clock.
+    frame_ns: int | None
+
+
 class Harness(pimm.ControlSystem):
     """Run episode lifecycles and emit each policy step's commands immediately.
 
@@ -544,6 +554,19 @@ class Harness(pimm.ControlSystem):
         self._ending_fault: DeviceFault | None = None
         # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
         self._frame_ns_by_signal: dict[str, int] = {}
+        # The capture time of the image in ``_obs_by_signal`` of each observation whose driver stamps one.
+        self._capture_ns_by_signal: dict[str, int] = {}
+        # The image key and the right view key of each stereo camera whose two views the embodiment observes.
+        self._stereo_views = tuple(
+            (name, keys.right_of(name))
+            for name in embodiment.observations
+            if name.startswith(keys.IMAGE_PREFIX) and keys.right_of(name) in embodiment.observations
+        )
+        self._stereo_names = {name for views in self._stereo_views for name in views}
+        # The newest left and right view of one grab of each stereo camera, by its image key
+        self._stereo_pairs: dict[str, _StereoPair] = {}
+        # The message and the values of each stereo view that the harness read and records when it pairs the view
+        self._unpaired: dict[str, tuple[pimm.Message, dict[str, Any]]] = {}
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
         # The count of the steps that the policy gave in this episode, which each sample has on ``HARNESS_STEP``. It
@@ -693,19 +716,9 @@ class Harness(pimm.ControlSystem):
         self._append({eval_keys.INSTRUCTION: instruction}, self._record_time())
         self._recorded_instruction = instruction
 
-    def _convert_and_record(
-        self,
-        name: str,
-        message: pimm.Message,
-        serializer: Serializer | None,
-        step_ms: dict[str, float] | None = None,
-        timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
+    def _convert(
+        self, name: str, message: pimm.Message, serializer: Serializer | None, step_ms: dict[str, float] | None
     ) -> dict[str, Any]:
-        stamp = message.time
-        if self._writer is not None and not message.updated:
-            assert self._clock is not None, 'an episode records only inside run'
-            # A held message arrived before this read, so it records at the read.
-            stamp = emission_time(self._clock)
         started_ns = time.perf_counter_ns()
         value = serializer(message.data) if serializer is not None else message.data
         values = {
@@ -715,13 +728,41 @@ class Harness(pimm.ControlSystem):
         }
         if step_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_CONVERT_MS_PREFIX + name] = (time.perf_counter_ns() - started_ns) / 1e6
-        if self._writer is not None:
-            for signal in values:
-                if signal.startswith(policy_keys.OUTPUT_PREFIX):
-                    raise ValueError(f'Signal {signal!r} uses the reserved policy output prefix')
-            world, wall = (RECEIVED_WORLD, RECEIVED_WALL) if RECEIVED_WORLD in stamp else (EMITTED_WORLD, EMITTED_WALL)
-            timestamps = pimm.Time(**message.time, **self._harness_coordinates(stamp[world], stamp[wall]))
-            self._append(values, timestamps, timing)
+        return values
+
+    def _record(
+        self,
+        message: pimm.Message,
+        values: dict[str, Any],
+        timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
+        at: pimm.Time | None = None,
+    ) -> None:
+        """Record ``values``, which the harness converted from ``message``, with the number of the current step. On the
+        harness timelines, the sample takes the time of ``message``, or ``at`` where it is given."""
+        if self._writer is None:
+            return
+        stamp = message.time if at is None else at
+        if at is None and not message.updated:
+            assert self._clock is not None, 'an episode records only inside run'
+            # A held message arrived before this read, so it records at the read.
+            stamp = emission_time(self._clock)
+        for signal in values:
+            if signal.startswith(policy_keys.OUTPUT_PREFIX):
+                raise ValueError(f'Signal {signal!r} uses the reserved policy output prefix')
+        world, wall = (RECEIVED_WORLD, RECEIVED_WALL) if RECEIVED_WORLD in stamp else (EMITTED_WORLD, EMITTED_WALL)
+        timestamps = pimm.Time(**message.time, **self._harness_coordinates(stamp[world], stamp[wall]))
+        self._append(values, timestamps, timing)
+
+    def _convert_and_record(
+        self,
+        name: str,
+        message: pimm.Message,
+        serializer: Serializer | None,
+        step_ms: dict[str, float] | None = None,
+        timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
+    ) -> dict[str, Any]:
+        values = self._convert(name, message, serializer, step_ms)
+        self._record(message, values, timing)
         return values
 
     def _time_frame(
@@ -747,6 +788,26 @@ class Harness(pimm.ControlSystem):
         if driver_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = driver_ms
 
+    def _pair(
+        self, image: str, right: str, timing: Callable[[], AbstractContextManager[object]] = _record_io_span
+    ) -> None:
+        """Keep the left and the right view of stereo camera ``image`` as its newest pair, and record them, where the
+        harness holds both views of a newer grab, by their capture times."""
+        capture_ns = self._capture_ns_by_signal.get(image)
+        if capture_ns is None or capture_ns != self._capture_ns_by_signal.get(right):
+            return
+        if (pair := self._stereo_pairs.get(image)) is not None and pair.capture_ns == capture_ns:
+            return
+        left_values, right_values = self._obs_by_signal[image], self._obs_by_signal[right]
+        assert isinstance(left_values, dict) and isinstance(right_values, dict), 'a view with a capture time has values'
+        # Both views take the pairing time on the harness timelines, so a reader of the record never mixes two grabs.
+        paired_at = None if self._clock is None else emission_time(self._clock)
+        for name in (image, right):
+            if (unpaired := self._unpaired.pop(name, None)) is not None:
+                self._record(*unpaired, timing, at=paired_at)
+        frame_ns = self._frame_ns_by_signal.get(image)
+        self._stereo_pairs[image] = _StereoPair(left_values | right_values, capture_ns, frame_ns)
+
     def _sample(
         self,
         step_ms: dict[str, float] | None = None,
@@ -764,6 +825,7 @@ class Harness(pimm.ControlSystem):
                 error = message.data if message is not None else None
                 self._obs_by_signal[name] = error
                 self._frame_ns_by_signal.pop(name, None)
+                self._capture_ns_by_signal.pop(name, None)
                 if self._ending_fault is None and isinstance(error, DeviceFault) and error.kind in _ENDING_FAULTS:
                     self._ending_fault = error
             else:
@@ -772,9 +834,19 @@ class Harness(pimm.ControlSystem):
                 if is_frame:
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
-                    self._obs_by_signal[name] = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    if name in self._stereo_names:
+                        self._obs_by_signal[name] = values = self._convert(name, message, obs.serializer, step_ms)
+                        self._unpaired[name] = (message, values)
+                    else:
+                        self._obs_by_signal[name] = self._convert_and_record(
+                            name, message, obs.serializer, step_ms, timing
+                        )
+                    if (capture_ns := message.time.get(CAPTURE_TIME)) is not None:
+                        self._capture_ns_by_signal[name] = capture_ns
                     if is_frame and emitted_ns is not None:
                         self._frame_ns_by_signal[name] = emitted_ns
+        for image, right in self._stereo_views:
+            self._pair(image, right, timing)
         if self._writer is not None:
             for name, receiver in self.privileged.items():
                 message = receiver.read()
@@ -813,6 +885,10 @@ class Harness(pimm.ControlSystem):
                 inputs.update(values)
         if not complete:
             return None
+        for image, _ in self._stereo_views:
+            if (pair := self._stereo_pairs.get(image)) is None:
+                return None
+            inputs.update(pair.values)
         for name in withheld_poses:
             inputs.pop(name, None)
         if self._instruction is not None:
@@ -821,7 +897,15 @@ class Harness(pimm.ControlSystem):
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         if (bounds := self._arm_statics().get(WORKSPACE_BOUNDS)) is not None:
             inputs[WORKSPACE_BOUNDS] = bounds
+        for image, meta in self._statics().get(CAMERAS, {}).items():
+            inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
+
+    def _oldest_frame_ns(self) -> int | None:
+        """The emission time of the oldest camera frame that the policy gets: for a stereo camera, that of its pair."""
+        frames: dict[str, int | None] = dict(self._frame_ns_by_signal)
+        frames.update({image: pair.frame_ns for image, pair in self._stereo_pairs.items()})
+        return min((ns for ns in frames.values() if ns is not None), default=None)
 
     def _step(
         self,
@@ -856,7 +940,7 @@ class Harness(pimm.ControlSystem):
                     return None
                 if due_ns is None:
                     check(needs, obs.keys(), helpers=())
-                runtime.start_tick(min(self._frame_ns_by_signal.values(), default=None))
+                runtime.start_tick(self._oldest_frame_ns())
                 started_at_ns = runtime.time_ns
                 try:
                     step = policy_run.send(obs)
@@ -958,6 +1042,9 @@ class Harness(pimm.ControlSystem):
             self._obs_by_signal.clear()
             self._ending_fault = None
             self._frame_ns_by_signal.clear()
+            self._capture_ns_by_signal.clear()
+            self._stereo_pairs.clear()
+            self._unpaired.clear()
             self._recorded_instruction = None
             self._step_number = 0
             self._record_wait = _RecordWait()

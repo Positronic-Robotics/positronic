@@ -137,12 +137,13 @@ def test_a_recorded_command_names_the_channel_it_unfolds_from():
     assert keys.command_channel(f'{keys.ROBOT_SETPOINT}{keys.JOINTS_SUFFIX}') is None
 
 
-def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_a_camera_or_its_depth():
+def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_a_camera_its_depth_or_its_right_view():
     assert keys.is_observation(keys.EE_POSE)
     assert keys.is_observation(f'{keys.arm_channel(keys.ROBOT_SETPOINT, keys.LEFT_ARM)}{keys.GRIP_SUFFIX}')
     assert keys.is_observation(keys.arm_channel(keys.GRIP, keys.RIGHT_ARM))
     assert keys.is_observation(keys.EXTERIOR_IMAGE_2)
     assert keys.is_observation(keys.EXTERIOR_DEPTH_2)
+    assert keys.is_observation(keys.EXTERIOR_RIGHT_2)
     assert not keys.is_observation(keys.TARGET_GRIP)
     assert not keys.is_observation(keys.TASK)
 
@@ -150,6 +151,16 @@ def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_a_camera_or_its_d
 def test_the_depth_key_of_a_camera_follows_its_image_key():
     assert keys.depth_of(keys.EXTERIOR_IMAGE) == keys.EXTERIOR_DEPTH
     assert keys.depth_of(keys.EXTERIOR_IMAGE_2) == keys.EXTERIOR_DEPTH_2
+
+
+def test_the_right_view_key_of_a_camera_follows_its_image_key():
+    assert keys.right_of(keys.EXTERIOR_IMAGE) == keys.EXTERIOR_RIGHT
+    assert keys.right_of(keys.EXTERIOR_IMAGE_2) == keys.EXTERIOR_RIGHT_2
+
+
+def test_the_right_view_of_a_camera_travels_on_ask():
+    assert keys.EXTERIOR_RIGHT.startswith(keys.ON_ASK_PREFIXES)
+    assert not keys.EXTERIOR_IMAGE.startswith(keys.ON_ASK_PREFIXES)
 
 
 def test_a_signal_of_a_named_arm_carries_the_arm_after_its_channel():
