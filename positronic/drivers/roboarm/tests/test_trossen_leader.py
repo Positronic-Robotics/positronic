@@ -70,7 +70,6 @@ class Bench:
 
 
 def test_a_leader_opens_its_controller_with_the_leader_end_effector(monkeypatch: pytest.MonkeyPatch):
-    """With the follower end effector the controller reads the gripper 5.9 mm low and refuses position mode."""
     monkeypatch.setattr(trossen_leader.trossen_arm, 'TrossenArmDriver', HandHeldArm)
 
     arm = trossen_leader._connect('192.168.1.3')

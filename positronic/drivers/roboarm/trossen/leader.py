@@ -1,15 +1,7 @@
 """Driver for a Trossen WidowX AI leader arm: an arm that a person moves by hand, read as joints and a grip.
 
-The controller holds the weight of the arm in ``external_effort`` mode with zero efforts, so every joint moves freely in
-the hand. The arm carries the leader end effector: with the follower end effector, the controller reads the gripper
-5.9 mm low and refuses position mode.
-
-The trigger is the gripper joint, which the controller reports in metres. The ``grip`` port carries it as a share of
-its travel where 1 is closed, as the follower driver does.
-
-The controller holds the arm only while its session is open, and in ``idle`` mode only at rest. So a run that stops
-parks the arm at rest before ``opened`` sets it idle. A link that drops ends the session and the arm falls. The driver
-then sends a ``DeviceFault`` on both ports, and the next ``sync_move`` call opens a new session.
+The arm carries the leader end effector: with the follower end effector, the controller reads the gripper 5.9 mm low
+and refuses position mode. A run that stops parks the arm at rest, where ``idle`` mode holds it up.
 """
 
 import logging
