@@ -29,17 +29,15 @@ from positronic import geom
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.libero.launcher import serve_libero
+from positronic.vendors.openpi import LIBERO_OSC_SCALE
 
 _ROTMAT = geom.Rotation.Representation.ROTATION_MATRIX
 _SETTLE_STEPS = 10  # let objects fall and settle after the scene loads, matching the openvla/openpi replay ritual
-# OSC_POSE maps a normalized [-1, 1] action to this per-step pose-delta range (robosuite osc_pose.json). The demo
-# actions are normalized, so un-normalizing by this is the forward conversion a policy adapter applies.
-_OUTPUT_MAX = np.array([0.05, 0.05, 0.05, 0.5, 0.5, 0.5])
 
 
 def _physical_delta(delta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Un-normalize an OSC ``delta`` ([-1, 1]) into the world-frame per-step pose delta ``(Δpos, Δrot matrix)``."""
-    physical = np.asarray(delta, dtype=float) * _OUTPUT_MAX
+    physical = np.asarray(delta, dtype=float) * LIBERO_OSC_SCALE
     delta_rot = np.asarray(geom.Rotation.from_rotvec(physical[3:]).to(_ROTMAT)).reshape(3, 3)
     return physical[:3], delta_rot
 
