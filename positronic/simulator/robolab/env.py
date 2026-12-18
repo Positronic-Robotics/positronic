@@ -549,6 +549,22 @@ class RobolabEnv(EnvProtocol):
             subtask[:] = [(info['status'], info['completed'], info['total'], info['score']) for info in infos]
         return subtask
 
+    def _conditions(self, slot: int) -> dict[str, bool]:
+        """Per condition of every subtask, whether it held for the slot at the last step that the credit observed.
+
+        Empty before the first step of the episode and for a task without subtasks.
+        """
+        if self._credit is None or not self._credit.observed(slot):
+            return {}
+        holding = self._credit.holding(slot)
+        conditions = {}
+        for number, subtask in enumerate(self._subtask_recorder.subtask_state_machines[slot].subtasks):
+            for group, chain in subtask.conditions.items():
+                prefix = f'.{keys.GT_STATE_CONDITIONS}.{number}.{group}'
+                for index, (condition, _score) in enumerate(chain):
+                    conditions[f'{prefix}.{index}.{subtask_credit.condition_name(condition)}'] = condition in holding
+        return conditions
+
     @telemetry.traced('gt_state')
     def _gt_state(self, slots: list[int], *, reset: bool) -> list[dict[str, Any]]:
         """The ``keys.GT_STATE`` entry of each slot of ``slots``: a flat dict from a recorded suffix to its value."""
@@ -599,22 +615,6 @@ class RobolabEnv(EnvProtocol):
                 name, _params = get_callable_info(condition)
                 progress[f'{prefix}.{group}.{index}.{name}'] = bool(condition_done)
         return progress
-
-    def _conditions(self, slot: int) -> dict[str, bool]:
-        """Per condition of every subtask, whether it held for the slot at the last step that the credit observed.
-
-        Empty before the first step of the episode and for a task without subtasks.
-        """
-        if self._credit is None or not self._credit.observed(slot):
-            return {}
-        holding = self._credit.holding(slot)
-        conditions = {}
-        for number, subtask in enumerate(self._subtask_recorder.subtask_state_machines[slot].subtasks):
-            for group, chain in subtask.conditions.items():
-                prefix = f'.{keys.GT_STATE_CONDITIONS}.{number}.{group}'
-                for index, (condition, _score) in enumerate(chain):
-                    conditions[f'{prefix}.{index}.{subtask_credit.condition_name(condition)}'] = condition in holding
-        return conditions
 
     def _observe(
         self, obs: dict[str, Any], subtask: np.ndarray, slots: list[int], *, reset: bool
