@@ -56,14 +56,14 @@ def scene() -> dict[str, Any]:
     return json.loads(next(line for line in reversed(result.stdout.splitlines()) if line.startswith('{')))
 
 
-def test_the_plate_has_the_rig_size_on_top_of_the_stand(scene):
+def test_the_plate_has_the_rig_size_on_top_of_the_stand(scene: dict[str, Any]) -> None:
     assert scene['plate_size'] == pytest.approx([*yam_spec.PLATE_SIZE, yam_spec.PLATE_THICKNESS])
     plate_z = _STAND_HEIGHT + yam_spec.PLATE_THICKNESS / 2
     assert scene['plate_center'] == pytest.approx([yam_spec.PLATE_CENTER_X, 0.0, plate_z])
     assert scene['stand_size'][2] == pytest.approx(_STAND_HEIGHT)
 
 
-def test_each_joint1_is_where_the_robolab_yam_has_it(scene):
+def test_each_joint1_is_where_the_robolab_yam_has_it(scene: dict[str, Any]) -> None:
     # The upstream arm model and the i2rt model differ in the joint1 height above the arm frame.
     # The joint1 axes must agree, as the two sims must agree with the rig.
     for side, y in ((yam_spec.LEFT, yam_spec.MOUNT_Y), (yam_spec.RIGHT, -yam_spec.MOUNT_Y)):
@@ -72,9 +72,9 @@ def test_each_joint1_is_where_the_robolab_yam_has_it(scene):
         assert scene['joint1'][side] == pytest.approx([mount[0], y, expected_z], abs=1e-6)
 
 
-def test_the_arms_at_their_initial_joints_do_not_touch_the_plate_or_the_stand(scene):
+def test_the_arms_at_their_initial_joints_do_not_touch_the_plate_or_the_stand(scene: dict[str, Any]) -> None:
     assert scene['arm_contacts'] == []
 
 
-def test_the_robot_view_has_both_arms_and_both_grippers(scene):
+def test_the_robot_view_has_both_arms_and_both_grippers(scene: dict[str, Any]) -> None:
     assert {'left_arm', 'right_arm', 'left_gripper', 'right_gripper'} <= set(scene['move_groups'])
