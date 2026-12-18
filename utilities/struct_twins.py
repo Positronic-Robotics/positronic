@@ -180,6 +180,25 @@ def _raw_class(node: ast.ClassDef, name: str, lines: list[str]) -> RawClass:
     return RawClass(name, node.lineno, bases, own, kind, members, nolint)
 
 
+def _word_lines(text: str, word: str) -> list[int]:
+    """The number of each line of `text` that holds `word`, in order. Each line of `text` ends with '\n'."""
+    found, line, at = [], 1, 0
+    while (hit := text.find(word, at)) >= 0:
+        line += text.count('\n', at, hit)
+        found.append(line)
+        at = hit + len(word)
+    return found
+
+
+def _spans_a_line(node: ast.AST, lines: list[int]) -> bool:
+    """Whether the statement `node` spans one of the sorted `lines`. A match case has no lines, so it spans all."""
+    first, last = getattr(node, 'lineno', None), getattr(node, 'end_lineno', None)
+    if first is None or last is None:
+        return True
+    at = bisect.bisect_left(lines, first)
+    return at < len(lines) and lines[at] <= last
+
+
 def classes_of(source: bytes, where: str) -> list[RawClass]:
     """Every class in `source`, nested ones too. A file that does not parse gives none and an error in the log."""
     if not HAS_CLASS.search(source):
@@ -203,25 +222,6 @@ def classes_of(source: bytes, where: str) -> list[RawClass]:
         statements = (child for name in STATEMENT_LISTS for child in getattr(node, name, ()))
         todo.extend((child, scope) for child in statements if _spans_a_line(child, marks))
     return sorted(found, key=lambda raw: raw.line)
-
-
-def _word_lines(text: str, word: str) -> list[int]:
-    """The number of each line of `text` that holds `word`, in order. Each line of `text` ends with '\n'."""
-    found, line, at = [], 1, 0
-    while (hit := text.find(word, at)) >= 0:
-        line += text.count('\n', at, hit)
-        found.append(line)
-        at = hit + len(word)
-    return found
-
-
-def _spans_a_line(node: ast.AST, lines: list[int]) -> bool:
-    """Whether the statement `node` spans one of the sorted `lines`. A match case has no lines, so it spans all."""
-    first, last = getattr(node, 'lineno', None), getattr(node, 'end_lineno', None)
-    if first is None or last is None:
-        return True
-    at = bisect.bisect_left(lines, first)
-    return at < len(lines) and lines[at] <= last
 
 
 def classes_in(root: Path, path: PurePosixPath) -> list[RawClass]:
