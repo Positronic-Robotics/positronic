@@ -262,17 +262,7 @@ def test_step_success_gate_blocks_presatisfied_step1_start_without_in_place_rese
 
     # Pre-satisfied from step 1 through step 20: never triggers an in-place reset and never succeeds.
     ended = [
-        bool(
-            reset_credit.step_success_gate(
-                credit,
-                tail,
-                np.array([True]),
-                zeros,
-                zeros,
-                np.array([step]),
-                reset_in_place_steps=success_tail.RESET_IN_PLACE_STEPS,
-            )[0]
-        )
+        bool(success_tail.step_success_gate(credit, tail, np.array([True]), zeros, zeros, np.array([step]))[0])
         for step in range(1, 21)
     ]
 
@@ -287,17 +277,7 @@ def test_step_success_gate_unblocks_presatisfied_start_after_it_fails_once_and_r
     trajectory = [True, True, True, False, False] + [True] * 20
 
     ended = [
-        bool(
-            reset_credit.step_success_gate(
-                credit,
-                tail,
-                np.array([holds]),
-                zeros,
-                zeros,
-                np.array([step]),
-                reset_in_place_steps=success_tail.RESET_IN_PLACE_STEPS,
-            )[0]
-        )
+        bool(success_tail.step_success_gate(credit, tail, np.array([holds]), zeros, zeros, np.array([step]))[0])
         for step, holds in enumerate(trajectory, start=1)
     ]
 
@@ -311,15 +291,7 @@ def test_step_success_gate_preserves_step2_artifact_reset_and_guards_fresh_attem
     zeros = np.array([False, False])
 
     def _step(fired: list[bool], steps: list[int]) -> list[bool]:
-        return reset_credit.step_success_gate(
-            credit,
-            tail,
-            np.array(fired),
-            zeros,
-            zeros,
-            np.array(steps),
-            reset_in_place_steps=success_tail.RESET_IN_PLACE_STEPS,
-        ).tolist()
+        return success_tail.step_success_gate(credit, tail, np.array(fired), zeros, zeros, np.array(steps)).tolist()
 
     # Step 1: neither clone holds.
     assert _step([False, False], [1, 1]) == [False, False]

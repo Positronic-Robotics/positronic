@@ -116,28 +116,3 @@ class SuccessCredit:
         self._started[first] = True
         self._blocked &= fired_bool
         return fired_bool & ~self._blocked
-
-
-def step_success_gate(
-    credit: SuccessCredit,
-    tail: Any,
-    fired: np.ndarray,
-    timed_out: np.ndarray,
-    faulted: np.ndarray,
-    episode_steps: np.ndarray,
-    *,
-    reset_in_place_steps: int,
-) -> np.ndarray:
-    """Compose ``SuccessCredit`` and ``SuccessTail`` for one RoboLab termination step.
-
-    ``SuccessCredit`` runs first so a pre-satisfied step-1 scene is blocked immediately instead of looping
-    in-place resets. If a clone that started non-satisfied fires a physics-artifact termination within
-    ``reset_in_place_steps``, ``SuccessTail`` lets RoboLab reset it in place and this helper clears its credit
-    so the fresh attempt is guarded from its own first step.
-    """
-    gated = credit.apply(fired)
-    ended = tail.step(gated, timed_out, faulted, episode_steps)
-    in_place = gated & (np.asarray(episode_steps) <= reset_in_place_steps)
-    if in_place.any():
-        credit.reset(np.flatnonzero(in_place).tolist())
-    return ended

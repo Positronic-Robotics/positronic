@@ -337,14 +337,13 @@ class RobolabEnv(EnvProtocol):
             fired = terminations.terminated.cpu().numpy().astype(bool, copy=True)
             # Capture RoboLab's pre-tail native termination before overwriting the buffer for the replay tail.
             self._native_terminated = fired
-            ended = reset_credit.step_success_gate(
+            ended = success_tail.step_success_gate(
                 self._success_credit,
                 self._success_tail,
                 fired,
                 terminations.time_outs.cpu().numpy(),
                 np.array([fault is not None for fault in self._arm_faults()]),
                 self._env.episode_length_buf.cpu().numpy(),
-                reset_in_place_steps=success_tail.RESET_IN_PLACE_STEPS,
             )
             terminations.terminated[:] = torch.as_tensor(ended, device=terminations.terminated.device)
             return terminations.dones
@@ -456,6 +455,16 @@ class RobolabEnv(EnvProtocol):
         active = set(self._env.active_env_ids)
         return [slot not in active for slot in range(self._num_envs)]
 
+    def _slot_vector(self, value: Any, dtype: Any) -> np.ndarray:
+        """Convert a per-clone tensor or array to a 1-D numpy vector of length ``_num_envs``."""
+        if value is None:
+            raise RuntimeError('expected a per-clone step signal, got None')
+        raw = value.detach().cpu() if hasattr(value, 'detach') else value
+        vec = np.asarray(raw, dtype=dtype).ravel()
+        if vec.size != self._num_envs:
+            raise RuntimeError(f'expected {self._num_envs} slot values, got {vec.size}')
+        return vec
+
     @telemetry.traced(telemetry.SPAN_ENV_STEP)
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         assert self._env is not None  # step is only served after a reset built the env
@@ -466,13 +475,11 @@ class RobolabEnv(EnvProtocol):
             self._kit_app.update()
         succeeded_earlier = self._success_tail.succeeded()
         self._native_terminated = None
-        obs, reward, term, trunc, _info = self._env.step(self._action(actions))
+        obs, reward, _term, trunc, _info = self._env.step(self._action(actions))
+        if self._native_terminated is None:
+            raise RuntimeError('RoboLab termination wrapper did not capture native termination for this step')
         rewards = self._slot_vector(reward, np.float64)
-        terms = (
-            self._slot_vector(self._native_terminated, bool)
-            if self._native_terminated is not None
-            else self._slot_vector(term, bool)
-        )
+        terms = self._slot_vector(self._native_terminated, bool)
         truncs = self._slot_vector(trunc, bool)
         now = success_tail.verdict_faults(self._arm_faults(), succeeded_earlier)
         self._faults = [first or fault for first, fault in zip(self._faults, now, strict=True)]
@@ -499,16 +506,6 @@ class RobolabEnv(EnvProtocol):
             ],
             protocol.FRAME_CONTROL_DT: self._control_dt,
         }
-
-    def _slot_vector(self, value: Any, dtype: Any) -> np.ndarray:
-        """Convert a per-clone tensor or array to a 1-D numpy vector of length ``_num_envs``."""
-        if value is None:
-            raise RuntimeError('expected a per-clone step signal, got None')
-        raw = value.detach().cpu() if hasattr(value, 'detach') else value
-        vec = np.asarray(raw, dtype=dtype).ravel()
-        if vec.size != self._num_envs:
-            raise RuntimeError(f'expected {self._num_envs} slot values, got {vec.size}')
-        return vec
 
     def _measured_q(self) -> torch.Tensor:
         """Every slot's measured arm joints, ``(num_envs, len(_joint_ids))``."""
