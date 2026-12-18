@@ -132,7 +132,7 @@ class OptimistModel(Model):
         if episode is None:
             walk = self._walk(obs[optimist.MODE], obs[optimist.TASK])
             chunk_s = self._executed / FPS
-            horizon_s = max(self._server.metadata.state_lags)
+            horizon_s = max(*self._server.metadata.state_lags, self._settle.window_s)
             episode = _Episode(walk, obs[optimist.ON_DONE], chunk_s, self._settle, horizon_s)
             self._episodes[session_id] = episode
         time_ns = obs[optimist.TIME_NS]

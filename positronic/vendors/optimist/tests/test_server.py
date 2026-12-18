@@ -624,3 +624,20 @@ def test_the_settle_timeout_is_a_setting_of_the_model(start_server):
 
     end_ns = asked * PERIOD_NS + round((CALL_SEC + 45 / 30 + 0.5) * 1e9)
     assert again == int(np.ceil(end_ns / PERIOD_NS))
+
+
+def test_a_settle_window_longer_than_the_history_sees_a_move_at_its_start(start_server):
+    stand_in = OptimistStandIn()
+    settle = Settle(window_s=3.0, timeout_s=10.0)
+    moved = geom.Transform3D(np.array([0.0, 0.0, 0.1])) * LEFT_POSE
+    with _model(stand_in, settle=settle) as model, _session(start_server, model) as session:
+        client = _Client(session)
+        client.until_reply()
+        asked = client.call - 1
+        # The left arm moves 10 cm at the next call and then stands still: 33 mm/s over 3 s, until that move is 3 s old.
+        changes = {keys.arm_signal(keys.EE_POSE, keys.LEFT_ARM): moved.as_vector(_QUAT)}
+        while client.step(**changes) is None:
+            pass
+        again = client.call - 1
+
+    assert again == asked + 1 + round(settle.window_s * server.SAMPLE_FPS)
