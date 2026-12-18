@@ -61,7 +61,12 @@ jobs:
             yam:
               - *dependencies
               - positronic/drivers/roboarm/**
+              - positronic/drivers/faults.py
+              - positronic/drivers/utils.py
               - positronic/assets/i2rt_yam/**
+              - positronic/cfg/hardware/roboarm.py
+              - positronic/cfg/embodiment.py
+              - positronic/cfg/eval/real/yam.py
 
   # Pull requests run Python 3.13 on Ubuntu split across two balanced shards, skipping the five YAM test files
   # (which `yam` and `yam-harness` run when roboarm files change). Pushes to main run the full matrix below.

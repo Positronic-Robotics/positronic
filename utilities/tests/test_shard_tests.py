@@ -17,7 +17,7 @@ def test_shards_partition_all_discovered_test_files():
 
 
 def test_discover_respects_pyproject_and_extra_ignores():
-    yam_ignored = ['positronic/drivers/roboarm/tests/test_yam.py']
+    yam_ignored = [Path('positronic/drivers/roboarm/tests/test_yam.py')]
     files = discover_test_files(ROOT, extra_ignores=yam_ignored)
     paths = {p.as_posix() for p in files}
     assert 'positronic/drivers/roboarm/tests/test_yam.py' not in paths

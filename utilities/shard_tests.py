@@ -22,7 +22,7 @@ def _is_ignored(rel: Path, ignored: Sequence[Path]) -> bool:
     return any(rel == ig or ig in rel.parents for ig in ignored)
 
 
-def discover_test_files(root: Path = ROOT, extra_ignores: Sequence[str] = ()) -> list[Path]:
+def discover_test_files(root: Path = ROOT, extra_ignores: Sequence[Path] = ()) -> list[Path]:
     """Return sorted relative paths of all test files selected by ``pyproject.toml``."""
     data = tomllib.loads((root / 'pyproject.toml').read_text())
     pytest_cfg = data['tool']['pytest']['ini_options']
@@ -41,8 +41,7 @@ def discover_test_files(root: Path = ROOT, extra_ignores: Sequence[str] = ()) ->
             ignored.append(Path(addopts[idx + 1]))
             idx += 1
         idx += 1
-    for opt in extra_ignores:
-        ignored.append(Path(opt))
+    ignored.extend(extra_ignores)
 
     found: set[Path] = set()
     for base in testpaths:
@@ -81,7 +80,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Run or list one balanced shard of pytest files.')
     parser.add_argument('--shards', type=int, required=True, help='Total number of shards.')
     parser.add_argument('--shard', type=int, required=True, help='Zero-based shard index.')
-    parser.add_argument('--ignore', action='append', default=[], help='Additional relative file or directory to skip.')
+    parser.add_argument(
+        '--ignore', action='append', type=Path, default=[], help='Additional relative file or directory to skip.'
+    )
     parser.add_argument('--list', action='store_true', help='Print selected files instead of running pytest.')
     parser.add_argument('pytest_args', nargs=argparse.REMAINDER, help='Arguments forwarded to pytest after `--`.')
     args = parser.parse_args(argv)
