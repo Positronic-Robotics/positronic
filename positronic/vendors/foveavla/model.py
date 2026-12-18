@@ -36,7 +36,8 @@ class FoveaVLAServer:
     """
 
     def __init__(self, root: Path, checkpoint: Path, port: int, mem_fraction: float):
-        self.root, self.checkpoint, self.port, self.mem_fraction = root, checkpoint, port, mem_fraction
+        # The child runs in the checkout and also names it as its project, so a relative root would resolve twice.
+        self.root, self.checkpoint, self.port, self.mem_fraction = root.absolute(), checkpoint, port, mem_fraction
         self._process: subprocess.Popen | None = None
 
     def start(self) -> None:
