@@ -409,9 +409,10 @@ def _solo_forwarded_args(config: pytest.Config) -> tuple[list[str], float]:
     if isinstance(per_test_timeout, int | float) and per_test_timeout > 0:
         args.append(f'--timeout={per_test_timeout}')
         hard_timeout = max(hard_timeout, 2.0 * float(per_test_timeout))
-    faulthandler_timeout = config.getini('faulthandler_timeout')
-    if faulthandler_timeout:
-        args.extend(['-o', f'faulthandler_timeout={faulthandler_timeout}'])
+    if config.pluginmanager.hasplugin('faulthandler'):
+        faulthandler_timeout = config.getini('faulthandler_timeout')
+        if faulthandler_timeout:
+            args.extend(['-o', f'faulthandler_timeout={faulthandler_timeout}'])
     return args, hard_timeout
 
 
@@ -452,12 +453,14 @@ def measure_alone(config: pytest.Config, path: str) -> float:
         except (OSError, ValueError, KeyError, TypeError) as error:
             tail = (child.stdout + child.stderr).strip().splitlines()[-1:]
             raise NoReadingAlone(f'exit {child.returncode}, {error}: {" ".join(tail)}') from error
-    if child.returncode != pytest.ExitCode.OK:
-        raise NoReadingAlone(f'exit {child.returncode}')
     if defects:
         raise NoReadingAlone('measurement defect in solo run')
     if any(phase[OUTCOME] not in ('passed', 'skipped') for phase in phases):
         raise NoReadingAlone('a test did not pass')
+    if child.returncode != pytest.ExitCode.OK:
+        tail = (child.stdout + child.stderr).strip().splitlines()[-1:]
+        suffix = f': {" ".join(tail)}' if tail else ''
+        raise NoReadingAlone(f'exit {child.returncode}{suffix}')
     if path not in files:
         raise NoReadingAlone('the run measured no test in it')
     return float(files[path])
