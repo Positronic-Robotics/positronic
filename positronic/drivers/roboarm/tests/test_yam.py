@@ -1180,15 +1180,15 @@ def _record_commands(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> list[tuple[fl
     return sent
 
 
-@pytest.mark.parametrize('ramped', [False, True], ids=['stream', 'ramp'])
+@pytest.mark.parametrize('refused', [False, True], ids=['stream', 'after_refused'])
 @pytest.mark.parametrize('motion', [yam.DEFAULT_MOTION, SLOW_SHOULDER_AND_ELBOW], ids=['default', 'slow'])
 def test_a_streamed_joint_target_turns_joints_2_and_3_at_their_speed_limit_at_most(
-    motion: Motion, ramped: bool, monkeypatch: pytest.MonkeyPatch
+    motion: Motion, refused: bool, monkeypatch: pytest.MonkeyPatch
 ):
     rig = Rig(park_after_idle_s=60.0, motion=motion)
     try:
         rig.raise_arm()
-        if ramped:
+        if refused:
             _refuse_a_command(rig)
         sent = _record_commands(rig, monkeypatch)
         rig.commands.push(command.JointPosition(FAR))
@@ -1371,13 +1371,13 @@ def test_a_followed_pose_on_a_chain_that_reports_no_joint_limits_sends_finite_jo
         start = YamKinematics().fk(RAISED)
         there = start.translation + np.array([0.0, 0.1, 0.0])
         asked = _stream_poses(rig, _line(start.translation, there, start.rotation, 0.5))
-        assert np.all(np.isfinite(asked)), 'the ramp sent joints that are not finite'
+        assert np.all(np.isfinite(asked)), 'the follow sent joints that are not finite'
     finally:
         rig.loop.close()
 
 
 def test_a_cartesian_target_that_needs_joint_4_below_minus_half_pi_reaches_the_chain():
-    rig = Rig(park_after_idle_s=60.0)  # no idle park before the ramped move ends
+    rig = Rig(park_after_idle_s=60.0)  # no idle park before the move ends
     try:
         rig.raise_arm()
         wrist_down = RAISED.copy()
