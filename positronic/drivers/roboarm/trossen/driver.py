@@ -19,7 +19,6 @@ second over TCP — so the arm can be heard from while nothing reaches it. The d
 itself once either half stops working, and resumes from wherever it finds the arm.
 """
 
-import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterator, Sequence
 from types import SimpleNamespace
@@ -40,6 +39,19 @@ from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
 from ..idle_park import IdleTimer
 from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
+from .controller import (
+    ARM_JOINTS,
+    ARRIVED_SHARE,
+    GRIPPER_JOINT,
+    HZ,
+    MOVE_TIMEOUT_S,
+    RECONNECT_TIMEOUT_S,
+    STALE_AFTER_S,
+    configure,
+    connect,
+    grip_of,
+    opened,
+)
 from .guard import TrossenGuard
 from .kinematics import TrossenKinematics
 from .pace import Pace
@@ -52,26 +64,13 @@ with vendor_import(
 
 logger = logging.getLogger(__name__)
 
-_ARM_JOINTS = 6
-_GRIPPER_JOINT = 6
-_HZ = 100
 # Goal time for a streamed setpoint: one tick, so the firmware interpolates linearly across the gap to the
 # next one. At or below 0.001 s it applies the goal as a step instead, and asks the servo for whatever
 # acceleration closes the distance at once.
-_STREAM_GOAL_TIME_S = 1.0 / _HZ
-_MOVE_TIMEOUT_S = 15.0  # the whole range of a joint at `pace.MOVE_SPEED`, and time to settle after it
+_STREAM_GOAL_TIME_S = 1.0 / HZ
 # How long the driver keeps trying to park the arm at rest on its way out, after a link that drops or a joint
 # that runs too fast cuts a travel short. Two whole travels, so one retry always has time to finish.
-_PARK_RETRY_S = 2 * _MOVE_TIMEOUT_S
-# The share of the following error the controller allows within which the arm counts as arrived. It holds
-# itself up with that error, so a tolerance tighter than the droop is one no move ever meets.
-_ARRIVED_SHARE = 0.5
-# How long the controller's clock may stand still before the link counts as down. Telemetry arrives at
-# over 200 Hz, so this is many missed frames, not a scheduling hiccup.
-_STALE_AFTER_S = 0.25
-_CONNECT_TIMEOUT_S = 20.0
-# A reconnect runs on the control loop, so its timeout is what the loop stands still for on a failed attempt.
-_RECONNECT_TIMEOUT_S = 1.0
+_PARK_RETRY_S = 2 * MOVE_TIMEOUT_S
 _RECONNECT_AFTER_S = 0.5  # how long the link stays down before a new session is worth opening
 _RECONNECT_EVERY_S = 2.0  # and how often another is tried while it stays down
 # How often a failure that stands is worth saying again. A tick rate of complaints buries every other line.
@@ -90,28 +89,12 @@ _MAX_STANDOFF_M = 0.08
 _MAX_STANDOFF_RAD = 0.4
 
 
-def _configure(driver: Any, ip: str, timeout_s: float) -> None:
-    """Open a session with the controller, clearing an error a previous one left behind."""
-    end_effector = trossen_arm.StandardEndEffector.wxai_v0_follower
-    driver.configure(trossen_arm.Model.wxai_v0, end_effector, ip, True, timeout_s)
+_END_EFFECTOR = trossen_arm.StandardEndEffector.wxai_v0_follower
 
 
 def _connect(ip: str) -> Any:
-    """Open the arm controller and take ownership of it.
-
-    A configuration that fails leaves a driver holding whatever it opened, and nobody else has the handle
-    yet, so it goes back here.
-    """
-    driver = trossen_arm.TrossenArmDriver()
-    try:
-        _configure(driver, ip, _CONNECT_TIMEOUT_S)
-    except BaseException:
-        # rules-allow: swallowed-error — the failure to configure is the one to report, and a session that
-        # never opened has nothing to say about closing
-        with contextlib.suppress(Exception):
-            driver.cleanup()
-        raise
-    return driver
+    """Open the controller of a follower arm and take ownership of it."""
+    return connect(ip, _END_EFFECTOR)
 
 
 class _Arm(DriverRun[command.CommandType]):
@@ -138,7 +121,7 @@ class _Arm(DriverRun[command.CommandType]):
         base_pose: geom.Transform3D,
         guard: TrossenGuard | None = None,
     ):
-        super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
+        super().__init__(sync_move, async_move, should_stop, clock, hz=HZ)
         self.fingers = fingers
         self._guard = guard
         self.driver = driver
@@ -150,20 +133,20 @@ class _Arm(DriverRun[command.CommandType]):
         self._sent: Setpoint | None = None  # None until the controller takes the first setpoint
         self.state = SixJointState()
         limits = driver.get_joint_limits()
-        self._q_lower = np.array([limits[i].position_min for i in range(_ARM_JOINTS)])
-        self._q_upper = np.array([limits[i].position_max for i in range(_ARM_JOINTS)])
+        self._q_lower = np.array([limits[i].position_min for i in range(ARM_JOINTS)])
+        self._q_upper = np.array([limits[i].position_max for i in range(ARM_JOINTS)])
         # The gripper joint's own travel, which grip is normalized against
-        self._grip_travel = float(limits[_GRIPPER_JOINT].position_max - limits[_GRIPPER_JOINT].position_min)
-        self._grip_closed = float(limits[_GRIPPER_JOINT].position_min)
-        self._grip_open = float(limits[_GRIPPER_JOINT].position_max)
+        self._grip_travel = float(limits[GRIPPER_JOINT].position_max - limits[GRIPPER_JOINT].position_min)
+        self._grip_closed = float(limits[GRIPPER_JOINT].position_min)
+        self._grip_open = float(limits[GRIPPER_JOINT].position_max)
         self._pace = Pace(
-            np.array([limits[i].velocity_max for i in range(_ARM_JOINTS)]),
-            float(limits[_GRIPPER_JOINT].velocity_max),
+            np.array([limits[i].velocity_max for i in range(ARM_JOINTS)]),
+            float(limits[GRIPPER_JOINT].velocity_max),
             self._grip_travel,
-            _HZ,
+            HZ,
         )
-        tolerance = np.array([limits[i].position_tolerance for i in range(_ARM_JOINTS)])
-        self._arrived_tol = float(np.min(tolerance) * _ARRIVED_SHARE)
+        tolerance = np.array([limits[i].position_tolerance for i in range(ARM_JOINTS)])
+        self._arrived_tol = float(np.min(tolerance) * ARRIVED_SHARE)
         # What a delta still owes: a delta is consumed once, and its travel takes more than the one step a
         # streamed pose is paced to
         self._travel_to: geom.Transform3D | None = None
@@ -228,13 +211,8 @@ class _Arm(DriverRun[command.CommandType]):
             self._down_since = now
 
     def _grip_of(self, output: Any) -> float:
-        """How closed the fingers are, from the joint position the controller reports.
-
-        The reading sits a little outside the joint range at either end, so it saturates to the 0..1 the
-        ``grip`` port carries.
-        """
-        travelled = (float(output.joint.gripper.position) - self._grip_closed) / self._grip_travel
-        return float(np.clip(1.0 - travelled, 0.0, 1.0))
+        """How closed the fingers are, from the joint position the controller reports."""
+        return grip_of(float(output.joint.gripper.position), self._grip_closed, self._grip_travel)
 
     def limit_violation(self) -> str:
         """What reads outside the range the controller reports for it, if anything.
@@ -314,7 +292,7 @@ class _Arm(DriverRun[command.CommandType]):
         stamp = int(self._output.header.timestamp)
         if stamp != self._stamp:
             self._stamp, self._stamp_at = stamp, now
-        self._stream_stale = now - self._stamp_at > _STALE_AFTER_S
+        self._stream_stale = now - self._stamp_at > STALE_AFTER_S
         self._note_link(now)
         dq = np.abs(np.asarray(self._output.joint.arm.velocities, dtype=np.float64))
         tripped = self._pace.tripped(dq)
@@ -612,7 +590,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._goal_time = self._pace.move_time(self.q, target)
         self._arm_unsent = True
         logger.info(f'The arm at {self.ip} travels to {what}, in {self._goal_time:.1f} s')
-        deadline = self.clock.now() + _MOVE_TIMEOUT_S
+        deadline = self.clock.now() + MOVE_TIMEOUT_S
         try:
             while at_teardown or not self.should_stop.value:
                 self.publish()  # a run says where the arm stands from its first tick, travel or no travel
@@ -653,7 +631,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._anchor = self._travel_to = None
             self._arm_unsent, self._receipt = True, receipt
             arrived = MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED
-            self.moves.accept(call, target, self._arrived_tol, self.clock.now(), _MOVE_TIMEOUT_S, arrived)
+            self.moves.accept(call, target, self._arrived_tol, self.clock.now(), MOVE_TIMEOUT_S, arrived)
 
     def _grip_metres(self, grip: float) -> float:
         """The gripper joint position that holds the fingers at ``grip``."""
@@ -720,7 +698,7 @@ class _Arm(DriverRun[command.CommandType]):
             except trossen_arm.RuntimeError as exc:
                 logger.error(f'The old session with the arm at {self.ip} did not close: {exc}')
             self.controlled = False  # the controller goes idle with the session it had
-            _configure(self.driver, self.ip, _RECONNECT_TIMEOUT_S)
+            configure(self.driver, self.ip, RECONNECT_TIMEOUT_S, _END_EFFECTOR)
             if self.moves.active:
                 # The new session holds the arm where it reads, and a move in flight refuses every request
                 # that would resend its target, so waiting out its deadline is all it could do.
@@ -804,28 +782,6 @@ class _Arm(DriverRun[command.CommandType]):
             self.setpoint_out.emit(self._sent)
 
 
-@contextlib.contextmanager
-def opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
-    """The arm, left idle and its handle given back however the run ends — including one that never starts."""
-    driver = connect(ip)
-    try:
-        yield driver
-    finally:
-        try:
-            driver.set_all_modes(trossen_arm.Mode.idle)
-        # rules-allow: swallowed-error — an arm that cannot be reached cannot be set idle either, and the
-        # handle still has to go back
-        except trossen_arm.RuntimeError as exc:
-            logger.error(f'The arm at {ip} was not set idle: {exc}')
-        finally:  # an arm that will not go idle still has a handle to give back
-            try:
-                driver.cleanup()
-            # rules-allow: swallowed-error — this runs in a `finally`, and a session that cannot be closed
-            # must not replace the reason the run is ending
-            except trossen_arm.RuntimeError as exc:
-                logger.error(f'The session with the arm at {ip} did not close: {exc}')
-
-
 class Robot(pimm.ControlSystem):
     """Drives one Trossen WidowX AI arm over Ethernet.
 
@@ -873,7 +829,7 @@ class Robot(pimm.ControlSystem):
         """
         self._ip = ip
         self._home_joints = np.asarray(home_joints, dtype=np.float64)
-        if self._home_joints.shape != (_ARM_JOINTS,) or not np.all(np.isfinite(self._home_joints)):
+        if self._home_joints.shape != (ARM_JOINTS,) or not np.all(np.isfinite(self._home_joints)):
             raise ValueError(f'home_joints {home_joints} are not six finite joints')
         # The run builds its own guard: `World.start` pickles a background control system, and a guard does not pickle
         self._guard = guard
@@ -1077,8 +1033,8 @@ class _FakeTrossen:
         if not self.frozen:
             self._servo()
             self._stamp += _FakeTrossen._TICK_US
-        arm = SimpleNamespace(positions=self._position[:_ARM_JOINTS].copy(), velocities=self._velocity[:6].copy())
-        gripper = SimpleNamespace(position=float(self._position[_GRIPPER_JOINT]))
+        arm = SimpleNamespace(positions=self._position[:ARM_JOINTS].copy(), velocities=self._velocity[:6].copy())
+        gripper = SimpleNamespace(position=float(self._position[GRIPPER_JOINT]))
         return SimpleNamespace(
             joint=SimpleNamespace(arm=arm, gripper=gripper), header=SimpleNamespace(timestamp=self._stamp)
         )
@@ -1100,8 +1056,8 @@ class _FakeTrossen:
             raise trossen_arm.RuntimeError(f'set_all_positions needs every joint in position mode, not {self.mode}')
         self.goals.append([float(v) for v in goal_positions])
         self.goal_times.append(float(goal_time))
-        self._arm_goal = np.asarray(self.goals[-1][:_ARM_JOINTS])
-        self._gripper_goal = self.goals[-1][_GRIPPER_JOINT]
+        self._arm_goal = np.asarray(self.goals[-1][:ARM_JOINTS])
+        self._gripper_goal = self.goals[-1][GRIPPER_JOINT]
 
     def set_arm_positions(self, goal_positions: Sequence[float], goal_time: float = 2.0, blocking: bool = True) -> None:
         if self.mode is not trossen_arm.Mode.position:
@@ -1127,14 +1083,14 @@ class _FakeTrossen:
         """
         goal = self._position.copy()
         if self.mode is trossen_arm.Mode.position and self._arm_goal is not None:
-            goal[:_ARM_JOINTS] = self._arm_goal
+            goal[:ARM_JOINTS] = self._arm_goal
         if self.gripper_mode is trossen_arm.Mode.position and self._gripper_goal is not None:
-            goal[_GRIPPER_JOINT] = self._gripper_goal
+            goal[GRIPPER_JOINT] = self._gripper_goal
         step = self._alpha * (goal - self._position)
         # Half of what each joint may do, which is the headroom a servo keeps when it is not faulting.
-        per_tick = np.array([limit.velocity_max for limit in _FakeTrossen._LIMITS]) / (2 * _HZ)
+        per_tick = np.array([limit.velocity_max for limit in _FakeTrossen._LIMITS]) / (2 * HZ)
         step = np.clip(step, -per_tick, per_tick)
-        self._velocity = step * _HZ
+        self._velocity = step * HZ
         self._position = self._position + step
 
     def cleanup(self, reboot_controller: bool = False) -> None:
@@ -1201,7 +1157,7 @@ if __name__ == '__main__':
         assert state.value.q[1] > -_ARRIVED_SLACK, state.value.q
 
         # A synchronous move the firmware plans, answered once the arm reads back at the target.
-        home = np.zeros(_ARM_JOINTS)
+        home = np.zeros(ARM_JOINTS)
         answer = sync_move(command.JointPosition(home))
         for _ in range(100):
             if answer.done():

@@ -11,6 +11,7 @@ from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import GRIP_TRAVEL_M, FakeArm
+from positronic.drivers.roboarm.trossen import controller as trossen_controller
 from positronic.drivers.roboarm.trossen import leader as trossen_leader
 from positronic.drivers.roboarm.trossen.pace import Pace
 from positronic.drivers.utils import MoveStatus
@@ -174,7 +175,7 @@ def test_a_move_that_does_not_arrive_in_time_raises_a_timeout_and_frees_the_arm(
 
     with pytest.raises(TimeoutError):
         answer.result()
-    assert bench.clock.now() >= trossen_leader._MOVE_TIMEOUT_S
+    assert bench.clock.now() >= trossen_controller.MOVE_TIMEOUT_S
     assert arm.mode is Mode.external_effort
 
 
@@ -203,7 +204,7 @@ def test_telemetry_that_stands_still_counts_as_a_dropped_link():
     bench.tick()
 
     arm.frozen = True
-    stall_ticks = round(trossen_leader._STALE_AFTER_S / TICK_S)
+    stall_ticks = round(trossen_controller.STALE_AFTER_S / TICK_S)
     bench.tick(stall_ticks - 2)
     assert not bench.faults(bench.joints), 'a stream that stalls for less than the limit counted as a dropped link'
     bench.tick(4)
