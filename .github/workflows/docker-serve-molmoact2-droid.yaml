@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: serve-molmoact2-droid-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   serve-image:

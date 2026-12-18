@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: serve-cosmos3-nano-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   serve-image:

@@ -32,7 +32,7 @@ permissions:
 
 concurrency:
   group: serve-flux3-action-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   serve-image:
