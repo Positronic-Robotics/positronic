@@ -2292,13 +2292,14 @@ def _grab(capture_ns: int) -> pimm.Time:
     return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: capture_ns + 1_000_000})
 
 
-def _stereo_views(emits: list[tuple[str, int]], steps: int) -> list[tuple[int, int]]:
-    """The grabs of the left and the right view that each step gives the policy. Before each step, emit the views
-    of ``emits`` that come before the next ``None``; each view shows the number of its grab."""
+def _stereo_steps(emits: list[tuple[str, int] | None], steps: int) -> tuple[list[tuple[int, int]], MemoryDataset]:
+    """The grabs of the left and the right view that each step gives the policy, and the record of the episode.
+    Before each step, emit the views of ``emits`` that come before the next ``None``; each view shows the number of
+    its grab."""
     policy = _ObservedEveryTenMs()
     with _episode_ports(observed=(keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT)) as h:
         h.observation.emit(1)
-        h.caller(Rollout(Task('move', None), policy, None))
+        h.caller(Rollout(Task('move', None), policy, h.dataset))
         for step in range(steps):
             while emits and (view := emits.pop(0)) is not None:
                 name, grab = view
@@ -2307,20 +2308,66 @@ def _stereo_views(emits: list[tuple[str, int]], steps: int) -> list[tuple[int, i
             next(h.loop)
         h.world.request_stop()
         list(h.loop)
-    return [(int(obs[keys.EXTERIOR_IMAGE][0]), int(obs[keys.EXTERIOR_RIGHT][0])) for obs in policy.observations]
+    views = [(int(obs[keys.EXTERIOR_IMAGE][0]), int(obs[keys.EXTERIOR_RIGHT][0])) for obs in policy.observations]
+    return views, h.dataset
+
+
+def _stereo_views(emits: list[tuple[str, int] | None], steps: int) -> list[tuple[int, int]]:
+    """The grabs of the left and the right view that each step of ``_stereo_steps`` gives the policy."""
+    return _stereo_steps(emits, steps)[0]
 
 
 LEFT, RIGHT = keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT
+STEREO_EMITS = [(LEFT, 1), (RIGHT, 1), None, (LEFT, 2), None, (RIGHT, 2), None, (RIGHT, 3), None, (LEFT, 3), None]
 
 
 def test_a_policy_gets_the_left_and_the_right_view_of_one_grab_and_the_newest_such_pair_while_the_views_differ():
-    emits = [(LEFT, 1), (RIGHT, 1), None, (LEFT, 2), None, (RIGHT, 2), None, (RIGHT, 3), None, (LEFT, 3), None]
-    assert _stereo_views(emits, steps=5) == [(1, 1), (1, 1), (2, 2), (2, 2), (3, 3)]
+    assert _stereo_views(list(STEREO_EMITS), steps=5) == [(1, 1), (1, 1), (2, 2), (2, 2), (3, 3)]
 
 
 def test_a_policy_gets_no_stereo_views_before_the_left_and_the_right_view_of_one_grab():
     emits = [(LEFT, 1), (RIGHT, 2), None, None, (LEFT, 2), None]
     assert _stereo_views(emits, steps=3) == [(2, 2)]
+
+
+def test_the_record_gives_each_step_the_stereo_views_that_the_policy_got_at_that_step():
+    views, dataset = _stereo_steps(list(STEREO_EMITS), steps=5)
+    records = dataset.episodes[0].records
+
+    def recorded(name: str, step: int) -> int:
+        return int([data for signal, data, ts in records if signal == name and ts[HARNESS_STEP] <= step][-1][0])
+
+    assert [(recorded(LEFT, step), recorded(RIGHT, step)) for step in range(len(views))] == views
+
+
+def test_a_call_on_an_older_stereo_pair_carries_the_age_of_that_pair(tmp_path: Path):
+    class SubmitAtTheSecondStep(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            yield
+            yield Step({}, runtime.time_ns + 10_000_000)
+            runtime.submit(lambda: None)
+            while True:
+                yield Step({}, runtime.time_ns + 10_000_000)
+
+    with (
+        _episode_ports(observed=(LEFT, RIGHT)) as h,
+        telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-stereo-obs-age'),
+    ):
+        h.device_observations[RIGHT].emit(np.full(1, 1), time=_grab(1))
+        h.device_observations[LEFT].emit(np.full(1, 1), time=_grab(1))
+        h.observation.emit(1)
+        h.caller(Rollout(Task('move', None), SubmitAtTheSecondStep(), None))
+        next(h.loop)
+        h.world.clock.advance_to_ns(5_000_000)
+        h.device_observations[LEFT].emit(np.full(1, 2), time=_grab(2))
+        h.world.clock.advance_to_ns(10_000_000)
+        next(h.loop)
+        h.world.request_stop()
+        list(h.loop)
+    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
+    [submit] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
+    # The policy gets the pair of the first grab, whose views the cameras sent at 0 ms.
+    assert submit.attrs[telemetry_keys.ATTR_OBS_AGE_MS] == pytest.approx(10.0)
 
 
 def _frame_counts(episode) -> dict[str, Any]:
