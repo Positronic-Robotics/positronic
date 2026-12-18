@@ -89,8 +89,8 @@ def _in_env_control_frame(cmd: Any, env_control_frame: geom.Transform3D, measure
 
     ``measured`` is the env's last measured pose in that frame, or None before the first observation.
     """
-    if cmd is None:
-        return None
+    if not isinstance(cmd, roboarm_command.CommandType):
+        return cmd
     moved = ik.change_frame(cmd, env_control_frame)
     if not isinstance(moved, roboarm_command.CartesianDelta) or np.allclose(moved.frame.as_matrix, np.eye(4)):
         return moved
