@@ -32,6 +32,7 @@ from positronic import keys
 from positronic.dataset import Dataset, Episode
 from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME
+from positronic.drivers.camera import CAMERAS
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import WORKSPACE_BOUNDS
@@ -147,6 +148,8 @@ class _Recording:
         }
         if (bounds := self.ep.static.get(WORKSPACE_BOUNDS)) is not None:
             obs[WORKSPACE_BOUNDS] = bounds
+        for image, meta in self.ep.static.get(CAMERAS, {}).items():
+            obs[keys.camera_meta_of(image)] = meta
         try:
             step = run.send(obs)
         except StopIteration as end:
