@@ -313,10 +313,6 @@ class RobolabEnv(EnvProtocol):
     def _robot_meta(self) -> dict[str, Any]:
         """The meta of the robot in the ``robot_meta`` of a reset."""
 
-    def _reset_meta(self) -> dict[str, Any]:
-        """The ``robot_meta`` of a reset: the meta of the robot, and the subtasks of the task."""
-        return {**self._robot_meta(), keys.SUBTASKS: [asdict(subtask) for subtask in self._subtasks]}
-
     @abstractmethod
     def _action(self, actions: dict[int, dict[str, Any]]) -> torch.Tensor:
         """The ``(num_envs, action values)`` action that the env steps, from each slot's wire action. It also updates
@@ -367,6 +363,10 @@ class RobolabEnv(EnvProtocol):
             return terminations.dones
 
         return tailed
+
+    def _reset_meta(self) -> dict[str, Any]:
+        """The ``robot_meta`` of a reset: the meta of the robot, and the subtasks of the task."""
+        return {**self._robot_meta(), keys.SUBTASKS: [asdict(subtask) for subtask in self._subtasks]}
 
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
