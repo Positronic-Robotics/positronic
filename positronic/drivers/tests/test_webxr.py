@@ -1049,23 +1049,24 @@ def test_the_controller_stream_logs_how_its_messages_came_on_each_path_each_5_s(
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
     clock = _ManualClock()
     stream = webxr._ControllerStream(served, clock)
+    CHANNEL, SOCKET = webxr._MessagePath.CHANNEL, webxr._MessagePath.SOCKET
     # The arrival time in s on the clock of the service, the path, and the page time in ms or None for a bad message
     messages = [
-        (0.00, 'socket', 0.0),
-        (0.05, 'socket', 50.0),
-        (0.10, 'channel', 100.0),
-        (0.30, 'channel', 150.0),
+        (0.00, SOCKET, 0.0),
+        (0.05, SOCKET, 50.0),
+        (0.10, CHANNEL, 100.0),
+        (0.30, CHANNEL, 150.0),
         # Not newer than the message of 150 ms, so the stream does not apply them
-        (0.31, 'channel', 120.0),
-        (0.32, 'socket', 140.0),
-        (0.33, 'channel', None),
-        (4.90, 'channel', 200.0),
-        (5.00, 'channel', 250.0),
-        (5.10, 'channel', 300.0),
+        (0.31, CHANNEL, 120.0),
+        (0.32, SOCKET, 140.0),
+        (0.33, CHANNEL, None),
+        (4.90, CHANNEL, 200.0),
+        (5.00, CHANNEL, 250.0),
+        (5.10, CHANNEL, 300.0),
     ]
     for received_s, path, sent_ms in messages:
         clock.now = received_s
-        if path == 'socket':
+        if path is SOCKET:
             stream.take_from_socket(json.loads(_sample(1.0, sent_ms)))
         else:
             stream.take_from_channel('not a controller message' if sent_ms is None else _sample(1.0, sent_ms))
