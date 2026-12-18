@@ -7,9 +7,9 @@ of the twin is that frame, so the table top and the plate bottom are at z 0.
 
 The objects copy the RoboLab models of ``robolab/yambox_tasks/objects.py``:
 
-- The bottle collider is the squeezed bottle: an octagon in section, 46 mm wide across the flats that the fingers
+- The bottle collider is an octagon in section, 60 mm wide across the flats that the fingers
   hold, with a thin foot under the lying bottle. The bottle frame has its axis along z from the base, and x down when
-  the bottle lies.
+  the bottle lies. Springs at each finger contact let the fingers squeeze the bottle.
 - The tote is the tapered grey tote of ``robolab/lab_tasks/layout.json``, with flat walls in place of the rounded
   corners. Its frame is at the bottom centre, x along the long side.
 """
@@ -49,8 +49,12 @@ BOTTLE_CAP_RADIUS = 0.0155
 BOTTLE_CAP_Z = (0.275, 0.320)
 BOTTLE_LENGTH = 0.32
 BOTTLE_MASS = 0.032
-# The fingers squeeze the real bottle to about 47 mm, so the collider is 46 mm wide across the flats.
-SQUEEZE_HALF_WIDTH = 0.023
+# The flat faces are 60 mm apart. The fingers squeeze the real bottle to about 47 mm.
+SQUEEZE_HALF_WIDTH = 0.030
+# Finger contact stiffness (N/m) and damping (N s/m). Negative solref values select MuJoCo's direct format.
+SQUEEZE_SPRING = (6000, 40)
+SQUEEZE_SOLIMP = (0.95, 0.95, 0.001, 0.5, 2.0)
+FLAT_SPAN = 0.7
 # The foot under the lying bottle (local +x is down) holds it upright to 37 deg of roll.
 FOOT_HALF_WIDTH = 0.035
 FOOT_HEIGHT = 0.010
@@ -112,7 +116,7 @@ class YamboxTwin:
         def ring(radius: float, z: float) -> np.ndarray:
             h, w = radius, min(radius, SQUEEZE_HALF_WIDTH)
             return np.array([
-                (sx * a, sy * b, z) for a, b in ((h, 0.6 * w), (0.7 * h, w)) for sx in (-1, 1) for sy in (-1, 1)
+                (sx * a, sy * b, z) for a, b in ((h, 0.6 * w), (FLAT_SPAN * h, w)) for sx in (-1, 1) for sy in (-1, 1)
             ])
 
         meshes = []
@@ -247,6 +251,29 @@ class YamboxTwin:
         if effort is not None:
             model.actuator_forcerange[i] = (-effort, effort)
 
+    @staticmethod
+    def _soften_squeeze(spec: mj.MjSpec, bottles: list[str]) -> None:
+        """Make each contact of a finger box with a bottle a spring of ``SQUEEZE_SPRING``."""
+        fingers = [g for g in spec.geoms if g.name.startswith(PREFIX) and g.name.endswith(('_pad', '_carriage'))]
+        finger_bodies = {g.parent.name for g in fingers}
+        solref = [-v for v in SQUEEZE_SPRING]
+        for bottle in bottles:
+            body = spec.body(bottle)
+            for finger_body in finger_bodies:
+                spec.add_exclude(bodyname1=finger_body, bodyname2=bottle)
+            # The visual geoms of a bottle have no name and do not collide, so they get no pair.
+            colliders = [g for g in body.geoms if g.contype or g.conaffinity]
+            for geom in colliders:
+                for finger in fingers:
+                    spec.add_pair(
+                        geomname1=finger.name,
+                        geomname2=geom.name,
+                        condim=3,
+                        friction=[OBJECT_FRICTION, OBJECT_FRICTION, 0.005, 0.0001, 0.0001],
+                        solref=solref,
+                        solimp=list(SQUEEZE_SOLIMP),
+                    )
+
     def __init__(self, layout: dict[str, Any], robot_config: yam_rig.RigYamRobotConfig, drives: Drives | None = None):
         """``drives`` None keeps the drives of the upstream arm model."""
         if layout['schema'] != LAYOUT_SCHEMA or layout['task'] != TASK:
@@ -287,6 +314,7 @@ class YamboxTwin:
                 raise ValueError(f'{TASK} has no object model {obj["model"]}')
         if not self.bottles or not self.tote:
             raise ValueError(f'a {TASK} layout needs bottles and the tote')
+        self._soften_squeeze(spec, self.bottles)
         self.model = spec.compile()
         self.data = mj.MjData(self.model)
         if drives is not None:
@@ -306,7 +334,10 @@ class YamboxTwin:
                     drives.finger_damping,
                     drives.finger_effort,
                 )
-        self.robot = yam_rig.RigYamRobot(self.data, robot_config)
+        # Replaying recorded joint targets calls for zero additional action noise.
+        replay_config = robot_config.model_copy(deep=True)
+        replay_config.action_noise_config.enabled = False
+        self.robot = yam_rig.RigYamRobot(self.data, replay_config)
         # The finger links of upstream's arm model: link_<left|right>_finger and the pad bodies under them.
         self._finger_bodies = {
             i

@@ -87,3 +87,15 @@ def test_replay_reads_both_arms_of_a_recorded_episode(
     assert len(result['grips']) == 2
     for _, left, measured_left, _, right, measured_right, _ in result['grips']:
         assert (left, measured_left, right, measured_right) == pytest.approx((0.2, 0.4, 0.3, 0.5))
+
+
+@pytest.mark.parametrize('layout', [p.stem for p in _LAYOUTS])
+def test_only_bottle_colliders_have_spring_contacts_with_both_hands(probe: dict[str, Any], layout: str) -> None:
+    pairs = probe[layout]['pairs']
+    for pair in pairs:
+        assert pair['collides']
+        assert pair['solref'] == pytest.approx([-6000, -40])
+    for bottle in ('bottle_1', 'bottle_2', 'bottle_3'):
+        fingers = {pair['finger'] for pair in pairs if pair['bottle'] == bottle}
+        for side in keys.BIMANUAL_ARMS:
+            assert any(side in name for name in fingers)
