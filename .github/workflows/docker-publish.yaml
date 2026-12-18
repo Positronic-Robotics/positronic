@@ -29,7 +29,7 @@ jobs:
             "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/node" \
             "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/go" \
             /usr/lib/jvm \
-            | xargs -0 -P 4 -n 1 sudo rm -rf
+            | sudo xargs -0 -P 4 -n 1 rm -rf --
           sudo docker system prune -af || true
           df -h
 

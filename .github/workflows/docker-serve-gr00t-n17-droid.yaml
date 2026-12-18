@@ -33,7 +33,7 @@ permissions:
 
 concurrency:
   group: serve-gr00t-n17-droid-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   serve-image:
