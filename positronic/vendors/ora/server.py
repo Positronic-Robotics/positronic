@@ -142,6 +142,13 @@ class _Episode:
         """
         seed = joints if self._tail is None else self._tail
         plan = self.kinematics.plan(actions, state, seed, self._previous)
+        logger.info(
+            'Ora chunk actions=%s anchor=%s seed=%s stationary=%s',
+            np.round(actions, 4).tolist(),
+            np.round(state, 4).tolist(),
+            np.round(seed, 4).tolist(),
+            list(plan.stationary),
+        )
         rows = plan.rows.copy()
         for arm, (arm_joints, still) in enumerate(zip(ARM_JOINTS, plan.stationary, strict=True)):
             if still:
