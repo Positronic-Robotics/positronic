@@ -32,7 +32,6 @@ from positronic.policy.base import Obs
 from positronic.policy.codecs import ResizeMode, TransformImages
 from positronic.policy.processors import (
     ConstantDuration,
-    EndOnField,
     InferenceSchedule,
     Periodic,
     RequestTiming,
@@ -332,7 +331,7 @@ def pipeline(rig: str, mode: str, top_crops: dict[Rig, codecs.CameraCrop]) -> Po
     the crop of the top camera of each rig, for example `--pipeline.top_crops.yam.scale=0.9`.
 
     The client sends a sample at `SAMPLE_FPS`, each frame at most at `UPLOAD_SIZE`, and plays each chunk at 30 Hz
-    after the last one. It ends the run on the row that ends it. The codec runs on this server.
+    after the last one. The codec runs on this server.
     """
     # The session query gives strings, which become their enums here.
     try:
@@ -342,7 +341,6 @@ def pipeline(rig: str, mode: str, top_crops: dict[Rig, codecs.CameraCrop]) -> Po
         raise ValueError(f'{error}; the rigs are {rigs}, the modes are {modes}') from None
     period_s = 1 / SAMPLE_FPS
     local = Sequential(
-        EndOnField(),
         TrajectoryPlayer(replan_on_error=True),
         Periodic(SAMPLE_FPS),
         InferenceSchedule(

@@ -17,7 +17,7 @@ from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_GRASP_SITE_FRAME, EEFrame
 from positronic.policy import keys as policy_keys
-from positronic.policy.codecs import AbsolutePositionAction, ChangeEEFrame, Codec, EndCommand
+from positronic.policy.codecs import AbsolutePositionAction, ChangeEEFrame, Codec
 from positronic.policy.codecs.metadata import ACTION
 from positronic.utils import check_rgb_frame
 from positronic.vendors import optimist
@@ -272,9 +272,8 @@ ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.INSTRUCTION}
 
 @cfn.config(mode=PromptMode.INSTRUCTION)
 def yam_bimanual(mode: PromptMode, rig: Rig, top_crop: CameraCrop):
-    """The codec of Optimist on the bimanual YAM of `rig`, in `mode`, which cuts `top_crop` of the top camera. A decoded
-    row that carries `policy_keys.END` ends the run."""
-    action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in keys.BIMANUAL_ARMS)) & EndCommand()
+    """The codec of Optimist on the bimanual YAM of `rig`, in `mode`, which cuts `top_crop` of the top camera."""
+    action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in keys.BIMANUAL_ARMS))
     observation = OptimistObservationCodec(mode, ON_DONE[rig], top_crop)
     data = codecs.compose(obs=observation, action=action, training_fps=FPS)
     return ChangeEEFrame(GRIPPER_FRAMES[rig], POSE_KEYS) | data
