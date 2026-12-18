@@ -262,22 +262,22 @@ DONE = {'done': True, 'trace': []}
 
 
 @dataclass(frozen=True)
-class Delayed:
-    """A broker reply that comes `delay_s` after the request."""
+class Held:
+    """A broker reply that the broker sends only after the test sets `release`."""
 
-    delay_s: float
     reply: dict[str, Any]
+    release: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass
 class BrokerStandIn:
     """A planner broker on a Unix socket. It answers each decision with the next of `decisions` and each checker
-    question with the next of `answers`, and records each request. A reply is a JSON object, a `Delayed` JSON object,
+    question with the next of `answers`, and records each request. A reply is a JSON object, a `Held` JSON object,
     or a number of seconds that the broker waits before it closes the connection with no reply. A request with no
     reply left gets an error reply."""
 
-    decisions: list[dict[str, Any] | Delayed | float]
-    answers: list[dict[str, Any] | Delayed | float] = field(default_factory=list)
+    decisions: list[dict[str, Any] | Held | float]
+    answers: list[dict[str, Any] | Held | float] = field(default_factory=list)
     requests: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -288,7 +288,7 @@ class BrokerStandIn:
     def checker_requests(self) -> list[dict[str, Any]]:
         return [request for request in self.requests if request.get('kind') == 'verify']
 
-    def _reply(self, request: dict[str, Any]) -> dict[str, Any] | Delayed | float:
+    def _reply(self, request: dict[str, Any]) -> dict[str, Any] | Held | float:
         kind = request.get('kind')
         if kind == 'settings':
             return {'settings': BROKER_LABEL, 'errors': []}
@@ -306,8 +306,8 @@ class BrokerStandIn:
                 if isinstance(reply, float | int):
                     time.sleep(reply)
                     return
-                if isinstance(reply, Delayed):
-                    time.sleep(reply.delay_s)
+                if isinstance(reply, Held):
+                    reply.release.wait()
                     reply = reply.reply
                 self.wfile.write(json.dumps(reply).encode() + b'\n')
 

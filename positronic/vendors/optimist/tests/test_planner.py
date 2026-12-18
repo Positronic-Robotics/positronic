@@ -17,7 +17,7 @@ from positronic.vendors.optimist import planner
 from positronic.vendors.optimist.codecs import Camera
 from positronic.vendors.optimist.planner import Broker, PlannerWalk
 from positronic.vendors.optimist.task_graph import Snapshot
-from positronic.vendors.optimist.tests.optimist_stand_in import DONE, BrokerStandIn, Delayed, policy, policy_until
+from positronic.vendors.optimist.tests.optimist_stand_in import DONE, BrokerStandIn, Held, policy, policy_until
 from positronic.vendors.optimist.wire import bimanual_state
 
 TASK = 'put the cup on the plate'
@@ -181,9 +181,11 @@ def test_a_decision_that_takes_longer_than_the_budget_holds_the_arms():
 
 
 def test_a_decision_past_the_budget_gives_its_prompt_at_the_next_call_with_no_second_decision():
-    stand_in = BrokerStandIn([Delayed(0.5, PLACE)])
+    decision = Held(PLACE)
+    stand_in = BrokerStandIn([decision])
     with _walk(stand_in, budget_s=0.3) as walk:
         held = walk.prompt(_now(1.5), played=False)
+        decision.release.set()
         prompt = walk.prompt(_now(1.55), played=False)
 
     assert held is None
