@@ -8,7 +8,7 @@ import numpy as np
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, OpenMetaSource, ZedDriver
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -58,7 +58,7 @@ DepthModeName = Literal['none', 'performance', 'quality', 'ultra', 'neural_light
 MAX_UINT16_DEPTH_M = np.iinfo(np.uint16).max / 1000
 
 
-class SLCamera(pimm.ControlSystem):
+class SLCamera(pimm.ControlSystem, OpenMetaSource):
     def __init__(
         self,
         serial_number: int | None = None,
@@ -117,6 +117,9 @@ class SLCamera(pimm.ControlSystem):
 
         self.depth_mask: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._depth_mask_adapter = None  # Lazy init
+
+        # The `CAMERA_MATRIX` that the SDK gives at each open of a stereo camera that sends the left or the right view
+        self.open_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Releases the camera, reboots it and opens it again, where the SDK reboots the model
@@ -264,9 +267,18 @@ class SLCamera(pimm.ControlSystem):
         self._camera = camera
         # `sl.CameraOne` does not implement `get_camera_information`
         if not self._mono:
-            self._model = camera.get_camera_information().camera_model
+            information = camera.get_camera_information()
+            self._model = information.camera_model
+            if self._view_name != 'side_by_side':
+                self.open_meta.emit({CAMERA_MATRIX: self._camera_matrix(information)})
         self._error = None
         self._near_black_since = None
+
+    def _camera_matrix(self, information: 'sl.CameraInformation') -> list[list[float]]:
+        """The camera matrix of the rectified image of the view, as the SDK calibrated it at this open."""
+        calibration = information.camera_configuration.calibration_parameters
+        lens = calibration.left_cam if self._view_name == 'left' else calibration.right_cam
+        return [[lens.fx, 0.0, lens.cx], [0.0, lens.fy, lens.cy], [0.0, 0.0, 1.0]]
 
     def _grab_until_not_torn(self, clock: pimm.Clock) -> GrabOutcome:
         outcome = self._grab_frame(clock)

@@ -161,7 +161,7 @@ def test_a_move_to_joints_that_are_no_target_is_refused_rather_than_applied():
 
         answer = move(roboarm_command.JointPosition(np.full(7, float('nan'))))
 
-        with pytest.raises(ValueError, match='not a joint target'):
+        with pytest.raises(ValueError, match='not a finite position of 7 joints'):
             _answered(scheduler, answer, _turns(sim, 1.0)).result()
         drive_scheduler(scheduler, steps=_turns(sim, 0.5))
         np.testing.assert_allclose(state.value.q, home, atol=sim._MOVE_TOL)

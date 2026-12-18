@@ -351,16 +351,31 @@ def test_the_controller_stream_closes_a_client_that_is_not_paired_with_code_1008
     assert [sample[webxr.RIGHT].translation[0] for _, sample in positions.emitted] == [1.0]
 
 
-def _banner_key(capsys) -> str:
+def _banner_key(capsys: pytest.CaptureFixture[str]) -> str:
     """The pairing key in the page URL of the last banner that a server printed."""
     *_, url = re.findall(r'>>> WEBXR interface available at: (\S+) <<<', capsys.readouterr().out)
     return url.split(f'#{webxr.PAIRING_FIELD}=')[1]
+
+
+@pytest.mark.parametrize('on_terminal', [True, False])
+def test_the_banner_shows_the_pairing_key_only_on_a_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], on_terminal: bool
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: on_terminal)
+    port = free_port()
+    with _served_webxr(webxr=WebXR(port=port, use_https=False)):
+        out = capsys.readouterr().out
+    key = (tmp_path / f'webxr_pairing_key_{port}').read_text()
+    assert (key in out) == on_terminal
+    assert (str(tmp_path / f'webxr_pairing_key_{port}') in out) != on_terminal
 
 
 def test_servers_on_one_port_with_no_pairing_key_serve_one_key_from_a_file_that_only_this_user_can_read(
     tmp_path, monkeypatch, capsys
 ):
     monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
     port = free_port()
     served_keys = []
     for _ in range(2):
@@ -856,7 +871,10 @@ def test_an_empty_pairing_key_is_refused():
         WebXR(port=0, pairing_key='')
 
 
-def test_the_banner_prints_the_page_url_with_the_pairing_key_in_its_fragment(capsys):
+def test_the_banner_prints_the_page_url_with_the_pairing_key_in_its_fragment_on_a_terminal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     with _served_webxr(webxr=served):
         pass
@@ -877,7 +895,8 @@ def test_the_banner_goes_out_at_once_when_the_output_is_a_pipe(monkeypatch):
         monkeypatch.undo()
         pipe.close()
         os.close(read_end)
-    assert f'#{webxr.PAIRING_FIELD}={_KEY} <<<' in out
+    assert f'#{webxr.PAIRING_FIELD}=<key> <<<' in out
+    assert _KEY not in out
 
 
 def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
