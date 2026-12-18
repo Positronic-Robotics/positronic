@@ -60,31 +60,68 @@ jobs:
               - utilities/check_model_server_package.py
             yam:
               - *dependencies
-              - positronic/drivers/roboarm/yam/**
-              - positronic/drivers/roboarm/models.py
-              - positronic/drivers/roboarm/tests/yam_harness.py
-              - positronic/drivers/roboarm/tests/menagerie_judge.py
-              - positronic/drivers/roboarm/tests/test_yam_harness.py
-              - positronic/drivers/roboarm/tests/test_yam_guard.py
-              - positronic/drivers/roboarm/tests/test_yam_clearance.py
-              - positronic/drivers/roboarm/tests/yam_pair_harness.py
-              - positronic/drivers/roboarm/tests/test_arm_to_arm.py
-              - positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
-              - positronic/drivers/roboarm/tests/menagerie_i2rt_yam/**
+              - positronic/drivers/roboarm/**
+              - positronic/drivers/faults.py
+              - positronic/drivers/utils.py
               - positronic/assets/i2rt_yam/**
+              - positronic/cfg/hardware/roboarm.py
+              - positronic/cfg/embodiment.py
+              - positronic/cfg/eval/real/yam.py
+
+  # Pull requests run Python 3.13 on Ubuntu split across two balanced shards, skipping the five YAM test files
+  # (which `yam` and `yam-harness` run when roboarm files change). Pushes to main run the full matrix below.
+  core-pr:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run tests (shard ${{ matrix.shard }}/2)
+        env:
+          PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
+        run: >-
+          uv run --locked python -m utilities.shard_tests --shards 2 --shard ${{ matrix.shard }}
+          --ignore positronic/drivers/roboarm/tests/test_yam.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_guard.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_harness.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_clearance.py
+          -- --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
+          --enforce-time-budget --time-budget-runner=github-ubuntu
+
+      - name: Run Dream adapter tests with the SDK
+        if: matrix.shard == 0
+        run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests/test_server.py
 
   core:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
+        runner: [github-ubuntu]
         python: ['3.11', '3.12', '3.13']
         include:
-          - {os: macos-latest, python: '3.13'}
+          - {os: macos-latest, runner: github-macos, python: '3.13'}
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -103,7 +140,9 @@ jobs:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         # A hung test fails at 300 s; at 240 s faulthandler dumps each stack, also when a hang blocks that signal.
         # The report lists the 30 slowest test phases of 30 s or more.
-        run: uv run pytest --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
+        run: >-
+          uv run pytest --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
+          --enforce-time-budget --time-budget-runner=${{ matrix.runner }}
 
       - name: Run Dream adapter tests with the SDK
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
@@ -242,7 +281,7 @@ jobs:
           uv venv --python ${{ matrix.python }} /tmp/evals-package
           uv pip install --python /tmp/evals-package --find-links /tmp/evals-wheels positronic-evals pytest
       - name: Run the package tests
-        run: /tmp/evals-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib evals/positronic_evals/tests
+        run: /tmp/evals-package/bin/python -I -m pytest --noconftest -p no:cacheprovider -c /dev/null --import-mode=importlib evals/positronic_evals/tests
 
   model-server-packaging:
     needs: changes
@@ -274,7 +313,7 @@ jobs:
       - name: Install test tools and run package tests
         run: |
           uv pip install --python /tmp/model-package pytest
-          /tmp/model-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib model_server/positronic_model_server/tests
+          /tmp/model-package/bin/python -I -m pytest --noconftest -p no:cacheprovider -c /dev/null --import-mode=importlib model_server/positronic_model_server/tests
 
   lerobot:
     needs: changes
@@ -395,7 +434,7 @@ jobs:
   yam:
     # The YAM driver reads private members of i2rt's chain; this job runs its tests against the pinned i2rt
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.yam == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -437,7 +476,17 @@ jobs:
       - name: Set up Python
         run: uv venv --python ${{ matrix.python }}
       - name: uv sync --locked succeeds on ${{ matrix.os }} (py${{ matrix.python }})
-        run: uv sync --locked
+        # The macOS runner can lose DNS for longer than the retries of uv last.
+        # Only a network error gets a new attempt, so a lock that does not resolve fails at once.
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if uv sync --locked 2>&1 | tee uv-sync.log; then exit 0; fi
+            grep -qE 'dns error|error sending request for url' uv-sync.log || exit 1
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "::warning::uv sync --locked got a network error on attempt $attempt. It tries again in 60 s."
+            sleep 60
+          done
 
   install-without-compiler:
     # The guides install with `uv tool install` on a machine that may have no C compiler and no X libraries.

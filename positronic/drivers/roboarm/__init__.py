@@ -160,6 +160,13 @@ class State(ABC):
         """The temperatures of the motors of the arm; None where its motors report none."""
         return None
 
+    # rules-allow: widened-contract — each arm whose gripper motor reports its torque reports it here; an arm with no
+    # such report has none, as ee_wrench
+    @property
+    def gripper_effort(self) -> float | None:
+        """The torque in Nm that the gripper motor reads, with the sign of its chain; None where it reports none."""
+        return None
+
 
 @dataclass(frozen=True)
 class Setpoint:

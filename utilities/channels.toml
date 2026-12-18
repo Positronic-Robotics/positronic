@@ -1,0 +1,2 @@
+# The channels whose keys only their codec reads. A channel joins in the change that gives it a codec and a
+# round-trip test. The format is in the docstring of `utilities/check_channel_reads.py`.

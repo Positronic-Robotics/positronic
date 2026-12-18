@@ -13,7 +13,14 @@ from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
-from positronic.simulator.molmo_spaces.adapter import SHOULDER_CAMERAS, WRIST_CAMERAS, MolmoAdapter, ShoulderSide
+from positronic.simulator.molmo_spaces.adapter import (
+    SHOULDER_CAMERAS,
+    WRIST_CAMERAS,
+    MolmoAdapter,
+    ShoulderSide,
+    benchmark_params,
+    trial_benchmark,
+)
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 
 FIXTURE = Path(__file__).parent / 'droid_obs.npz'
@@ -26,7 +33,12 @@ def _payload() -> dict:
 
 
 _BENCH = mapping.BenchmarkPath('molmospaces-bench-v1', 'procthor-10k', 'FrankaPickDroidMiniBench', 'pick_20251231')
-_BENCH_PARAMS = dict(zip(molmo_keys.BENCHMARK_DIMENSIONS, _BENCH, strict=True))
+_BENCH_PARAMS = {
+    molmo_keys.SUITE: 'molmospaces-bench-v1',
+    molmo_keys.SCENE_DATASET: 'procthor-10k',
+    molmo_keys.TASK_CONFIG: 'FrankaPickDroidMiniBench',
+    molmo_keys.BENCHMARK: 'pick_20251231',
+}
 
 
 def _trial(exterior_sides=_LEFT_FIRST, **settings) -> dict:
@@ -165,6 +177,11 @@ def test_terminal_reports_success_only_when_done():
     assert adapter.terminal(done_ok) == {eval_keys.SUCCESS: True}
     assert adapter.terminal(done_fail) == {eval_keys.SUCCESS: False}
     assert adapter.terminal(running) is None
+
+
+def test_the_trial_params_name_each_benchmark_component_under_its_own_key():
+    assert benchmark_params(_BENCH) == _BENCH_PARAMS
+    assert trial_benchmark(_BENCH_PARAMS) == _BENCH
 
 
 def test_task_params_name_an_episode_the_way_the_reset_token_reads_it():

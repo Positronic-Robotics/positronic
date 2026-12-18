@@ -412,20 +412,26 @@ class MolmoSpacesEnv(EnvProtocol):
         if arm.refusal is not None:
             logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {arm.refusal}')
         gripper = np.array([self._hook.grip_actuator(wire[protocol.TARGET_GRIP])], dtype=np.float32)
-        obs, rewards, _term, _trunc, infos = self._task.step({
+        obs, rewards, term, trunc, infos = self._task.step({
             mapping.MOLMO_ARM_GROUP: arm.q,
             mapping.MOLMO_GRIPPER_GROUP: gripper,
         })
         if self._judge is None:
             raise RuntimeError('a MolmoSpaces env steps only after a reset')
         judged = self._judge.step(infos[0])
-        metrics = self._task_metrics(rewards, infos, judged.metrics)
+        reward = float(np.asarray(rewards).ravel()[0])
+        terminated = bool(np.asarray(term).ravel()[0])
+        truncated = bool(np.asarray(trunc).ravel()[0])
+        metrics = self._task_metrics(rewards, infos, judged.metrics, terminated=terminated, truncated=truncated)
         return {
             protocol.SLOTS: [
                 {
                     protocol.FRAME_OBS: self._observe(obs[0], metrics, arm_error=arm.refusal is not None),
                     protocol.FRAME_DONE: judged.done,
                     protocol.FRAME_SUCCESS: judged.success,
+                    protocol.FRAME_REWARD: reward,
+                    protocol.FRAME_TERMINATED: terminated,
+                    protocol.FRAME_TRUNCATED: truncated,
                 }
             ],
             protocol.FRAME_CONTROL_DT: self._control_dt,
@@ -456,9 +462,22 @@ class MolmoSpacesEnv(EnvProtocol):
         return None if solution is None else solution[mapping.MOLMO_ARM_GROUP]
 
     @staticmethod
-    def _task_metrics(rewards: np.ndarray, infos: list[dict[str, Any]], judged: dict[str, Any]) -> dict[str, Any]:
-        """The first environment's reward and info entries, and the metrics of the success profile, as signals."""
-        return protocol.numeric_signals({**infos[0], mapping.TASK_METRIC_REWARD: rewards[0], **judged})
+    def _task_metrics(
+        rewards: np.ndarray,
+        infos: list[dict[str, Any]],
+        judged: dict[str, Any],
+        *,
+        terminated: bool | None = None,
+        truncated: bool | None = None,
+    ) -> dict[str, Any]:
+        """The first environment's reward, native termination/cutoff flags, info entries and judge metrics."""
+        flags: dict[str, Any] = {}
+        if terminated is not None:
+            flags[mapping.TASK_METRIC_TERMINATED] = terminated
+        if truncated is not None:
+            flags[mapping.TASK_METRIC_TRUNCATED] = truncated
+        reward_value = np.asarray(rewards).ravel()[0]
+        return protocol.numeric_signals({**infos[0], mapping.TASK_METRIC_REWARD: reward_value, **flags, **judged})
 
     def _observe(self, env_obs: dict[str, Any], metrics: dict[str, Any], *, arm_error: bool) -> dict[str, Any]:
         """Raw observations, including the grasp-site pose in the arm base frame."""

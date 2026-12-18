@@ -19,7 +19,6 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
-from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
 CASES = int(os.environ.get('YAM_HARNESS_CASES', '8'))
 # The grip point of the bundled YAM model (``GRIPPER_SITE``) in the ``link_6`` frame of the Menagerie model
@@ -114,9 +113,9 @@ def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, ju
     assert set(verdict.nearest) == {side.name for side in harness.RIGHT_ARM_SIDES}
 
 
-# The speed and acceleration caps of a streamed target
-JOINT_SPEED_CAP_RAD_S = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S
-JOINT_ACCEL_CAP_RAD_S2 = DEFAULT_STREAM.max_joint_accel_rad_s2
+# The highest joint speed and acceleration limit of the arm
+JOINT_SPEED_CAP_RAD_S = float(np.max(yam.DEFAULT_MOTION.speed))
+JOINT_ACCEL_CAP_RAD_S2 = float(np.max(yam.DEFAULT_MOTION.accel))
 # A joint takes at least 0.25 s from rest to the speed cap
 JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
 REFUSED_FROM_S = 2.0
@@ -253,7 +252,7 @@ def test_a_random_stream_with_no_refused_or_cut_target_steps_as_a_stream_with_no
     harness.run_case(_random_ticks(harness.random_case(seed, weights=CLEAN_WEIGHTS)), base_pose=harness.RIGHT_MOUNT)
     assert steps
     for step in steps:
-        np.testing.assert_array_equal(step.taken, _unramped_step(step))
+        np.testing.assert_allclose(step.taken, _unramped_step(step), rtol=0.0, atol=1e-12)
 
 
 # The return into reach of joint targets, of a pose target, and of a turn

@@ -43,10 +43,12 @@ jobs:
       # The image is about 13 GB unpacked, and the build holds the uv downloads too.
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/lib/jvm /usr/local/.ghcup \
+          printf '%s\0' \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/lib/jvm /usr/local/.ghcup \
             /usr/share/swift /usr/local/share/powershell /usr/local/share/boost /usr/local/share/chromium \
             /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google /opt/pipx /usr/lib/google-cloud-sdk \
-            /usr/share/miniconda "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
+            /usr/share/miniconda "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" \
+            | sudo xargs -0 -P 4 -n 1 rm -rf --
           docker system prune -af --volumes > /dev/null
           df -h /
 
