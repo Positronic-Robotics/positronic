@@ -16,6 +16,7 @@ import numpy as np
 import pimm
 from positronic import geom, keys
 from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm import ik
 from positronic.simulator.env_server import protocol
 
 
@@ -88,21 +89,16 @@ def _in_env_control_frame(cmd: Any, env_control_frame: geom.Transform3D, measure
 
     ``measured`` is the env's last measured pose in that frame, or None before the first observation.
     """
-    match cmd:
-        case roboarm_command.CartesianPosition(pose, mode):
-            return roboarm_command.CartesianPosition(pose=pose * env_control_frame, mode=mode)
-        case roboarm_command.CartesianDelta(delta, frame, mode):
-            env_frame = env_control_frame.inv * frame
-            if np.allclose(env_frame.as_matrix, np.eye(4)):
-                return roboarm_command.CartesianDelta(delta, env_frame, mode)
-            # The wire carries a delta only at the env frame, so compose it here at the pose the env measured.
-            # The env moves only when stepped, so that pose is where the arm is when the command applies.
-            if measured is None:
-                raise ValueError('a CartesianDelta outside the env control frame needs a measured pose first')
-            target = cmd.apply(measured * env_control_frame.inv)
-            return roboarm_command.CartesianPosition(pose=target * env_control_frame, mode=mode)
-        case _:
-            return cmd
+    if cmd is None:
+        return None
+    moved = ik.change_frame(cmd, env_control_frame)
+    if not isinstance(moved, roboarm_command.CartesianDelta) or np.allclose(moved.frame.as_matrix, np.eye(4)):
+        return moved
+    # The wire carries a delta only at the env frame, so compose it here at the pose the env measured.
+    # The env moves only when stepped, so that pose is where the arm is when the command applies.
+    if measured is None:
+        raise ValueError('a CartesianDelta outside the env control frame needs a measured pose first')
+    return roboarm_command.CartesianPosition(pose=moved.apply(measured), mode=moved.mode)
 
 
 def _wire_command(cmd: Any) -> dict[str, Any]:
