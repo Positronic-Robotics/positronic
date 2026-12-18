@@ -1,13 +1,14 @@
 """The inference server: serves a policy pipeline (see ``positronic.offboard.spec``) over the offboard protocol."""
 
 import asyncio
+import contextvars
 import hmac
 import logging
 import math
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from importlib.metadata import version as _pkg_version
@@ -116,8 +117,8 @@ class PolicyServer:
         self.idle_timeout_min = idle_timeout_min
         self._active_sessions = 0
         self._last_activity = time.monotonic()
-        # Backend calls run in a worker thread, so the event loop keeps servicing other connections, but are
-        # serialized here: sessions may share one backend client, which concurrent calls would corrupt.
+        # Each session runs its backend calls on a thread of its own, so the event loop keeps servicing other
+        # connections. A model whose sessions share state, such as one backend client, serializes them here.
         self._infer_lock = asyncio.Lock()
 
         # Set while ``serve`` runs; ``shutdown`` reaches the loop from another thread.
@@ -170,12 +171,20 @@ class PolicyServer:
         # Python object to import.
         return self._pipeline_cfg.override_data(**params).instantiate()
 
+    @staticmethod
+    async def _in_thread(executor: Executor, function: Callable[..., Any], /, *args: Any) -> Any:
+        """``asyncio.to_thread`` on ``executor``: the call runs in the caller's context, so its telemetry spans nest."""
+        context = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(executor, partial(context.run, function, *args))
+
     async def _answer_observations(
         self,
         conn: server_wire.ServerConnection,
         infer: Callable[[Obs], Any],
         usage: Callable[[], dict[str, Any] | None],
         session_id: str,
+        lock: asyncio.Lock,
+        calls: Executor,
     ) -> None:
         """Answer observations until the client ends this session or disconnects. Each answer carries the
         ``usage`` that the model states after its call, if any."""
@@ -194,10 +203,10 @@ class PolicyServer:
                 # Plain acquire, not the keepalive helper: the client is awaiting a ``result`` and would
                 # mis-parse a ``waiting`` message. Its ``infer_timeout`` bounds the wait.
                 with timing.phase(protocol.TIMING_QUEUED):
-                    await self._infer_lock.acquire()
+                    await lock.acquire()
                 try:
                     with timing.phase(protocol.TIMING_INFER):
-                        work = asyncio.create_task(asyncio.to_thread(timing.infer, infer, raw_obs))
+                        work = asyncio.create_task(self._in_thread(calls, timing.infer, infer, raw_obs))
                         try:
                             actions = await asyncio.shield(work)
                         except asyncio.CancelledError:
@@ -205,7 +214,7 @@ class PolicyServer:
                             await work
                             raise
                 finally:
-                    self._infer_lock.release()
+                    lock.release()
                 spent = usage()
                 answer = {protocol.RESULT: actions, protocol.TIMING: timing.report()}
                 if spent is not None:
@@ -237,6 +246,9 @@ class PolicyServer:
                 policy_keys.COMPRESS_IMAGES: pipeline.compress_images,
                 policy_keys.POSITRONIC_VERSION: _pkg_version('positronic'),
             }
+            # A model with independent sessions locks each session alone, so no session waits for another.
+            lock = asyncio.Lock() if model.independent_sessions else self._infer_lock
+            calls = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f'session-{session_id[:8]}')
             infer = partial(model, session_id=session_id)
             infer = telemetry.traced(protocol.MODEL_CALL)(infer)
             if pipeline.codec is not None:
@@ -250,11 +262,14 @@ class PolicyServer:
                         protocol.SESSION_ID: session_id,
                     })
                 )
-                await self._answer_observations(conn, infer, partial(model.usage, session_id), session_id)
+                await self._answer_observations(conn, infer, partial(model.usage, session_id), session_id, lock, calls)
             finally:
-                # Serialize access to model state until the model hands off its independent cleanup.
-                async with self._infer_lock:
-                    cleanup = await asyncio.to_thread(model.end_session, session_id)
+                try:
+                    # Serialize access to model state until the model hands off its independent cleanup.
+                    async with lock:
+                        cleanup = await self._in_thread(calls, model.end_session, session_id)
+                finally:
+                    calls.shutdown(wait=False)
                 if isinstance(cleanup, Future):
                     await asyncio.shield(asyncio.wrap_future(cleanup))
             await conn.send(serialise({protocol.SESSION_ID: session_id, protocol.END_SESSION: True}))
