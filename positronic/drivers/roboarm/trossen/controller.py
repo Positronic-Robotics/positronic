@@ -29,7 +29,7 @@ MOVE_TIMEOUT_S = 15.0  # the whole range of a joint at `pace.MOVE_SPEED`, and ti
 # itself up with that error, so a tolerance tighter than the droop is one no move ever meets.
 ARRIVED_SHARE = 0.5
 # How long the controller's clock may stand still before the link counts as down. Telemetry arrives at
-# over 200 Hz, so this is many missed frames, not a scheduling hiccup.
+# over 200 Hz, so this is over 50 missed frames.
 STALE_AFTER_S = 0.25
 CONNECT_TIMEOUT_S = 20.0
 # A reconnect runs on the control loop, so its timeout is what the loop stands still for on a failed attempt.
