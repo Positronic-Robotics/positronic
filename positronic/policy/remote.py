@@ -33,13 +33,14 @@ from positronic.offboard.client import (
     server_compute_ms,
 )
 from positronic.policy import keys as policy_keys
+from positronic.utils.lazy import OverlayMapping
 
-from .base import Policy, PolicyRun, Processor, Runtime, Step
+from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
 from .compatibility import from_v1_spec
 from .executor import ExecutionRuntime, report_server_time
-from .needs import joined_needs_entry
+from .needs import Needs, joined_needs_entry, stated_needs
 from .sequential import Sequential
 from .spec import from_spec
 
@@ -259,7 +260,8 @@ class RemotePolicy(Policy):
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
-    the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. A
+    the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. The
+    declared stack gets an observation of ``keys.ON_ASK_PREFIXES`` only where those needs name it. A
     server that states usage gives the totals of its latest answer as ``USAGE``. Each call records the series of
     ``policy_keys.CallLog`` with ``runtime.record``. ``wait_for_server`` waits for the server without a session.
     """
@@ -322,6 +324,12 @@ class RemotePolicy(Policy):
             raise ValueError('The client stack cannot supply server metadata')
         return stack
 
+    @staticmethod
+    def _without_unasked(obs: Obs, asked: Needs) -> Obs:
+        """``obs`` without each observation of ``keys.ON_ASK_PREFIXES`` that ``asked`` does not name."""
+        unasked = [name for name in obs if name.startswith(keys.ON_ASK_PREFIXES) and name not in asked.observations]
+        return OverlayMapping(obs, remove=unasked) if unasked else obs
+
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
@@ -339,6 +347,7 @@ class RemotePolicy(Policy):
                 # each server.
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
                 needs = joined_needs_entry(server_meta, stack_meta)
+                asked = stated_needs(needs)
                 stack_meta.pop(policy_keys.NEEDS, None)
                 client_meta = self._client_metadata(stack_meta, session.protocol_version)
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
@@ -369,7 +378,7 @@ class RemotePolicy(Policy):
             obs = yield
             while True:
                 try:
-                    step = run.send(obs)
+                    step = run.send(self._without_unasked(obs, asked))
                     if isinstance(step, Step):
                         self._require_robot_commands(step)
                 except StopIteration as end:
