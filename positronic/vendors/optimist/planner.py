@@ -26,19 +26,6 @@ logger = logging.getLogger(__name__)
 # Optimist's client tells the planner and the checker that each picture is the window of the policy's crop
 # (`link.CROPPED_NOTE`).
 CROPPED_NOTE = "Each camera's picture is cropped to the part of it the robot's policy sees."
-# What the checker reads about the three pictures of a check with no camera named
-# (`config.DEFAULT_CAMERA_DESCRIPTIONS['all']` of Optimist).
-ALL_CAMERAS = (
-    'The pictures show a two-armed robot now, from three cameras: the top camera, the left wrist camera and the right '
-    "wrist camera. The robot's left arm is on the left of the top camera's picture."
-)
-# The name of the top picture of the previous chunk call.
-PREVIOUS_TOP = 'previous_top'
-ARM_NAMES = ('left arm', 'right arm')
-# An arm that moves less than this is still, and an opening that changes less than this is no gripper change
-# (`latent_prompt_controller.motion_summary` of Optimist).
-STILL_M = 0.015
-GRIPPER_CHANGE = 0.15
 
 
 class BrokerError(RuntimeError):
@@ -151,6 +138,9 @@ class Command(BaseModel):
     fail_if: str | None = None
 
 
+ARM_NAMES = ('left arm', 'right arm')
+
+
 def arm_states(poses: np.ndarray) -> list[dict[str, Any]]:
     """The grasp point and the opening of each arm in `poses`, as Optimist's client reports them to the planner."""
     rows = np.asarray(poses, dtype=np.float64).reshape(-1, ARM_STATE_WIDTH)
@@ -158,6 +148,12 @@ def arm_states(poses: np.ndarray) -> list[dict[str, Any]]:
         {'name': name, 'position_m': row[:3].tolist(), 'gripper_opening': float(np.clip(row[7], 0.0, 1.0))}
         for name, row in zip(ARM_NAMES, rows, strict=True)
     ]
+
+
+# An arm that moves less than this is still, and an opening that changes less than this is no gripper change
+# (`latent_prompt_controller.motion_summary` of Optimist).
+STILL_M = 0.015
+GRIPPER_CHANGE = 0.15
 
 
 def motion_text(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> str:
@@ -178,6 +174,16 @@ def motion_text(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> st
             words.append('gripper opened')
         parts.append(f'{start["name"]}: {", ".join(words) if words else "still"}')
     return '; '.join(parts)
+
+
+# What the checker reads about the three pictures of a check with no camera named
+# (`config.DEFAULT_CAMERA_DESCRIPTIONS['all']` of Optimist).
+ALL_CAMERAS = (
+    'The pictures show a two-armed robot now, from three cameras: the top camera, the left wrist camera and the right '
+    "wrist camera. The robot's left arm is on the left of the top camera's picture."
+)
+# The name of the top picture of the previous chunk call.
+PREVIOUS_TOP = 'previous_top'
 
 
 class PlannerWalk(Walk):
