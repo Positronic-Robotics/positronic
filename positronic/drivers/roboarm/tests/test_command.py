@@ -71,7 +71,7 @@ def test_a_joint_target_that_is_not_finite_joints_of_the_arm_is_refused(position
 
 
 @pytest.mark.parametrize('delta', [np.array(0.1), np.array([0.1]), np.zeros(4)])
-def test_a_joint_delta_that_does_not_name_every_joint_is_refused(delta):
+def test_a_joint_delta_that_does_not_name_every_joint_is_refused(delta: np.ndarray):
     with pytest.raises(ValueError, match='does not name every joint'):
         _joint_target(command.JointDelta(delta))
 
@@ -99,7 +99,7 @@ def test_a_pose_target_composes_a_delta_on_the_start_and_names_no_pose_for_joint
         command.CartesianDelta(geom.Transform3D(np.array([np.inf, 0.0, 0.0]))),
     ],
 )
-def test_a_pose_that_is_not_finite_is_refused_before_the_ik(cmd):
+def test_a_pose_that_is_not_finite_is_refused_before_the_ik(cmd: command.CommandType):
     def unsolved(pose: geom.Transform3D) -> NoReturn:
         raise AssertionError('the IK ran')
 
