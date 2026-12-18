@@ -1,7 +1,7 @@
 import dataclasses
 import math
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
 
@@ -101,7 +101,7 @@ def zed_from_env(
     depth_size: tuple[int, int] | None = None,
     depth_every: int = 1,
     depth_step_mm: int = 1,
-    **kwargs,
+    **kwargs: Any,
 ):
     """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
     that `FRANKA_ZED_DRIVER_ENV` names. With the USB video driver, the variable `camera_matrix_env` can set the

@@ -5078,14 +5078,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 60,
-                    "endColumn": 66,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 14,
                     "endColumn": 20,
                     "lineCount": 1
