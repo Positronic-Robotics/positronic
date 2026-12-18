@@ -26,7 +26,7 @@ def discover_test_files(root: Path = ROOT, extra_ignores: Sequence[Path] = ()) -
     """Return sorted relative paths of all test files selected by ``pyproject.toml``."""
     data = tomllib.loads((root / 'pyproject.toml').read_text())
     pytest_cfg = data['tool']['pytest']['ini_options']
-    testpaths: list[str] = list(pytest_cfg.get('testpaths', ['.']))
+    testpaths: list[Path] = [Path(entry) for entry in pytest_cfg.get('testpaths', ['.'])]
     patterns: list[str] = list(pytest_cfg.get('python_files', ['test_*.py', '*_test.py']))
     raw_addopts = pytest_cfg.get('addopts', [])
     addopts: list[str] = shlex.split(raw_addopts) if isinstance(raw_addopts, str) else list(raw_addopts)
