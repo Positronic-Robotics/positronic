@@ -510,6 +510,18 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
     def _depth_mode(self):
         return getattr(sl.DEPTH_MODE, self._depth_mode_name.upper())
 
+    def _right_view(self, camera: 'sl.Camera') -> np.ndarray | None:
+        """The rectified right view of the grabbed frame in RGB at `right_size`, or None where the SDK gives none."""
+        right = sl.Mat()
+        size = sl.Resolution(0, 0) if self._right_size is None else sl.Resolution(*self._right_size)
+        if (result := camera.retrieve_image(right, sl.VIEW.RIGHT, sl.MEM.CPU, size)) != sl.ERROR_CODE.SUCCESS:
+            # The frame drops, so a reader gets no left view without its right view, and the next grab tries again
+            logger.error(
+                'Camera %s gave no right view of a frame: %s. It sends neither view.', self._serial_number, result
+            )
+            return None
+        return right.get_data()[:, :, [2, 1, 0]]
+
     def _grab_frame(self, clock: pimm.Clock) -> GrabOutcome:
         """Grab and send one frame. Hold the error when the grab fails or the images stay near-black, and drop a torn
         frame."""
@@ -555,7 +567,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         # Note: For side-by-side, we emit the full (H, W*2, 3) image
         # Consumer is responsible for splitting if needed
         # The right view goes first, so a reader that sees a left view finds the right view of its frame
-        if self.right_frame.num_bound > 0 and self._view_name == 'left':
+        if self.right_frame.num_bound > 0:
             right = self._right_view(camera)
             if right is None:
                 return GrabOutcome.NO_IMAGE
@@ -568,14 +580,6 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         if runtime.enable_depth:
             self._emit_depth(camera, capture_ns)
         return GrabOutcome.SENT
-
-    def _right_view(self, camera: 'sl.Camera') -> np.ndarray | None:
-        """The rectified right view of the grabbed frame in RGB at `right_size`, or None where the SDK gives none."""
-        right = sl.Mat()
-        size = sl.Resolution(0, 0) if self._right_size is None else sl.Resolution(*self._right_size)
-        if camera.retrieve_image(right, sl.VIEW.RIGHT, sl.MEM.CPU, size) != sl.ERROR_CODE.SUCCESS:
-            return None
-        return right.get_data()[:, :, [2, 1, 0]]
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         fps_counter = pimm.utils.RateCounter('Camera')
@@ -597,6 +601,12 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             raise RuntimeError(
                 'depth_mask channel is connected but depth_mask parameter is False. '
                 'Set depth_mask=True to enable depth mask output.'
+            )
+
+        if self.right_frame.num_bound > 0 and (self._mono or self._view_name != 'left'):
+            raise RuntimeError(
+                f'right_frame channel is connected, and the camera has view={self._view_name!r}, mono={self._mono}. '
+                'Connect it only to a stereo camera with view="left".'
             )
 
         yield from self._open_or_hold(should_stop)

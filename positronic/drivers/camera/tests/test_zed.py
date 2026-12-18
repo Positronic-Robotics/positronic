@@ -3,6 +3,7 @@
 import enum
 import importlib.util
 import inspect
+import logging
 import sys
 import types
 import typing
@@ -1210,15 +1211,38 @@ def test_each_frame_sends_its_right_view_first_with_the_capture_time_of_its_left
     assert [t[CAPTURE_TIME] for t, _ in rights.emitted] == [t[CAPTURE_TIME] for t, _ in frames.emitted]
 
 
-def test_a_frame_whose_right_view_the_sdk_does_not_give_sends_neither_view(zed_module: types.ModuleType):
+def test_a_frame_whose_right_view_the_sdk_does_not_give_sends_neither_view_and_logs_the_sdk_error(
+    zed_module: types.ModuleType, caplog: pytest.LogCaptureFixture
+):
     clock, frames, rights = MockClock(), RecordingEmitter(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
     sdk.right_fails = True
     camera = _camera(zed_module, sdk, frames)
     camera.right_frame._bind(rights, clock=clock)
-    _drive(camera.run(StopFlag(), clock), clock, until=0.5)
+    with caplog.at_level(logging.ERROR, logger=zed_module.__name__):
+        _drive(camera.run(StopFlag(), clock), clock, until=0.5)
 
     assert sdk.grab_times and not frames.emitted and not rights.emitted
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and all(str(SERIAL) in message and str(ErrorCode.FAILURE) in message for message in errors)
+
+
+@pytest.mark.parametrize(
+    'settings',
+    [{'view': 'right'}, {'view': 'side_by_side'}, {'mono': True}],
+    ids=['right_view', 'side_by_side', 'mono'],
+)
+def test_a_right_channel_on_a_camera_that_sends_no_left_view_of_a_stereo_pair_raises_before_it_opens(
+    zed_module: types.ModuleType, settings: dict[str, typing.Any]
+):
+    clock = MockClock()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    camera = _camera(zed_module, sdk, RecordingEmitter(), **settings)
+    camera.right_frame._bind(RecordingEmitter(), clock=clock)
+
+    with pytest.raises(RuntimeError, match='right_frame'):
+        next(camera.run(StopFlag(), clock))
+    assert not sdk.grab_times
 
 
 def test_a_camera_with_no_right_channel_connected_retrieves_no_right_view(zed_module: types.ModuleType):
