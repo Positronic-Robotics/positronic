@@ -1624,13 +1624,9 @@ version = "3.2.4"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/91/85/7574c9cd44b69a27210444b6650f6477f56c75fee1b70d7672d3e4166167/cython-3.2.4.tar.gz", hash = "sha256:84226ecd313b233da27dc2eb3601b4f222b8209c3a7216d8733b031da1dc64e6", size = 3280291, upload-time = "2026-01-04T14:14:14.473Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/55/b0/706cf830eddd831666208af1b3058c2e0758ae157590909c1f634b53bed9/cython-3.2.4-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:67922c9de058a0bfb72d2e75222c52d09395614108c68a76d9800f150296ddb3", size = 3243841, upload-time = "2026-01-04T14:15:02.066Z" },
     { url = "https://files.pythonhosted.org/packages/ac/25/58893afd4ef45f79e3d4db82742fa4ff874b936d67a83c92939053920ccd/cython-3.2.4-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b362819d155fff1482575e804e43e3a8825332d32baa15245f4642022664a3f4", size = 3378083, upload-time = "2026-01-04T14:15:04.248Z" },
-    { url = "https://files.pythonhosted.org/packages/03/1c/46e34b08bea19a1cdd1e938a4c123e6299241074642db9d81983cef95e9f/cython-3.2.4-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:869487ea41d004f8b92171f42271fbfadb1ec03bede3158705d16cd570d6b891", size = 3226757, upload-time = "2026-01-04T14:15:10.812Z" },
     { url = "https://files.pythonhosted.org/packages/12/33/3298a44d201c45bcf0d769659725ae70e9c6c42adf8032f6d89c8241098d/cython-3.2.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:55b6c44cd30821f0b25220ceba6fe636ede48981d2a41b9bbfe3c7902ce44ea7", size = 3388969, upload-time = "2026-01-04T14:15:12.45Z" },
-    { url = "https://files.pythonhosted.org/packages/71/bb/8f28c39c342621047fea349a82fac712a5e2b37546d2f737bbde48d5143d/cython-3.2.4-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:03893c88299a2c868bb741ba6513357acd104e7c42265809fd58dce1456a36fc", size = 3213148, upload-time = "2026-01-04T14:15:18.804Z" },
     { url = "https://files.pythonhosted.org/packages/7a/d2/16fa02f129ed2b627e88d9d9ebd5ade3eeb66392ae5ba85b259d2d52b047/cython-3.2.4-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f81eda419b5ada7b197bbc3c5f4494090e3884521ffd75a3876c93fbf66c9ca8", size = 3375764, upload-time = "2026-01-04T14:15:20.817Z" },
-    { url = "https://files.pythonhosted.org/packages/fa/39/60317957dbef179572398253f29d28f75f94ab82d6d39ea3237fb6c89268/cython-3.2.4-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:e71efb20048358a6b8ec604a0532961c50c067b5e63e345e2e359fff72feaee8", size = 2994408, upload-time = "2026-01-04T14:15:45.422Z" },
     { url = "https://files.pythonhosted.org/packages/b1/97/10b50c38313c37b1300325e2e53f48ea9a2c078a85c0c9572057135e31d5/cython-3.2.4-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:e65e4773021f8dc8532010b4fbebe782c77f9a0817e93886e518c93bd6a44e9d", size = 3115628, upload-time = "2026-01-04T14:15:51.323Z" },
     { url = "https://files.pythonhosted.org/packages/ff/fa/d3c15189f7c52aaefbaea76fb012119b04b9013f4bf446cb4eb4c26c4e6b/cython-3.2.4-py3-none-any.whl", hash = "sha256:732fc93bc33ae4b14f6afaca663b916c2fdd5dcbfad7114e17fb2434eeaea45c", size = 1257078, upload-time = "2026-01-04T14:14:12.373Z" },
 ]
@@ -5668,7 +5664,7 @@ dreamzero = [
 ]
 franka = [
     { name = "positronic-franka", marker = "sys_platform == 'linux'" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux'" },
+    { name = "shared-kinematics" },
 ]
 hardware = [
     { name = "feetech-servo-sdk" },
@@ -5681,9 +5677,9 @@ hardware = [
     { name = "pyzed", version = "5.0", source = { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp311-cp311-linux_x86_64.whl" }, marker = "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "pyzed", version = "5.0", source = { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp312-cp312-linux_x86_64.whl" }, marker = "python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "pyzed", version = "5.0", source = { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp313-cp313-linux_x86_64.whl" }, marker = "python_full_version >= '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "pyzed", version = "5.4", source = { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp311-cp311-linux_aarch64.whl" }, marker = "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
-    { name = "pyzed", version = "5.4", source = { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp312-cp312-linux_aarch64.whl" }, marker = "python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
-    { name = "pyzed", version = "5.4", source = { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp313-cp313-linux_aarch64.whl" }, marker = "python_full_version >= '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "pyzed", version = "5.6", source = { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp311-cp311-linux_aarch64.whl" }, marker = "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "pyzed", version = "5.6", source = { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp312-cp312-linux_aarch64.whl" }, marker = "python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "pyzed", version = "5.6", source = { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp313-cp313-linux_aarch64.whl" }, marker = "python_full_version >= '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux'" },
 ]
 lance = [
     { name = "pylance" },
@@ -5740,12 +5736,12 @@ telemetry = [
     { name = "opentelemetry-sdk" },
 ]
 trossen = [
-    { name = "shared-kinematics", marker = "sys_platform == 'linux'" },
+    { name = "shared-kinematics" },
     { name = "trossen-arm" },
 ]
 yam = [
     { name = "i2rt" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux'" },
+    { name = "shared-kinematics" },
 ]
 
 [package.dev-dependencies]
@@ -5765,7 +5761,7 @@ dev = [
     { name = "pytest-xdist" },
     { name = "rerun-sdk" },
     { name = "ruff" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux'" },
+    { name = "shared-kinematics" },
 ]
 
 [package.metadata]
@@ -5811,7 +5807,7 @@ requires-dist = [
     { name = "positronic", extras = ["llm"], marker = "extra == 'llm-openai'" },
     { name = "positronic-eval-vocabulary", editable = "vocabulary" },
     { name = "positronic-evals", editable = "evals" },
-    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.16" },
+    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.19" },
     { name = "positronic-model-server", extras = ["websocket", "grpc"], editable = "model_server" },
     { name = "positronic-platform-client", editable = "client" },
     { name = "positronic-wire", extras = ["websocket", "grpc"], editable = "wire" },
@@ -5829,9 +5825,9 @@ requires-dist = [
     { name = "pyserial", marker = "extra == 'hardware'" },
     { name = "pyturbojpeg", specifier = "<2" },
     { name = "pyyaml" },
-    { name = "pyzed", marker = "python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp312-cp312-linux_aarch64.whl" },
-    { name = "pyzed", marker = "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp311-cp311-linux_aarch64.whl" },
-    { name = "pyzed", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp313-cp313-linux_aarch64.whl" },
+    { name = "pyzed", marker = "python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp312-cp312-linux_aarch64.whl" },
+    { name = "pyzed", marker = "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp311-cp311-linux_aarch64.whl" },
+    { name = "pyzed", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp313-cp313-linux_aarch64.whl" },
     { name = "pyzed", marker = "python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp312-cp312-linux_x86_64.whl" },
     { name = "pyzed", marker = "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp311-cp311-linux_x86_64.whl" },
     { name = "pyzed", marker = "python_full_version >= '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'hardware'", url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp313-cp313-linux_x86_64.whl" },
@@ -5841,9 +5837,9 @@ requires-dist = [
     { name = "ruckig" },
     { name = "scipy" },
     { name = "sentencepiece", marker = "extra == 'molmoact2'" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.1.8" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'trossen'", specifier = ">=0.1.8" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'yam'", specifier = ">=0.1.8" },
+    { name = "shared-kinematics", marker = "extra == 'franka'", specifier = ">=0.1.9" },
+    { name = "shared-kinematics", marker = "extra == 'trossen'", specifier = ">=0.1.9" },
+    { name = "shared-kinematics", marker = "extra == 'yam'", specifier = ">=0.1.9" },
     { name = "starlette", specifier = ">=1.0.0" },
     { name = "timm", marker = "extra == 'lerobot-0-3-3'" },
     { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'lerobot'", index = "https://download.pytorch.org/whl/cu128" },
@@ -5880,7 +5876,7 @@ dev = [
     { name = "pytest-xdist" },
     { name = "rerun-sdk", extras = ["notebook"] },
     { name = "ruff" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux'", specifier = ">=0.1.8" },
+    { name = "shared-kinematics", specifier = ">=0.1.9" },
 ]
 
 [[package]]
@@ -5907,14 +5903,14 @@ requires-dist = [
 
 [[package]]
 name = "positronic-franka"
-version = "0.12.16"
+version = "0.12.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/60/67/c534f9c87b3290481929eba1f4a308f92cdec26e160728d8d017b0c407a0/positronic_franka-0.12.16.tar.gz", hash = "sha256:8aee858b3589d10ba6f21531645a3b436f9579240b07bbe5ed15afb68f6058e2", size = 1934361, upload-time = "2026-12-17T12:42:01.34Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/48/2c2621cbbb56226ec367aee78427381b4d78c97ee9e37216611559804d7a/positronic_franka-0.12.19.tar.gz", hash = "sha256:fb165f37b4e8c829da9023dab51dfc55def745c712f8f55f81a8e63e9ffae584", size = 1943211, upload-time = "2026-12-18T14:38:46.284Z" }
 
 [[package]]
 name = "positronic-model-server"
@@ -6864,24 +6860,22 @@ provides-extras = ["sample"]
 
 [[package]]
 name = "pyzed"
-version = "5.4"
-source = { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp311-cp311-linux_aarch64.whl" }
+version = "5.6"
+source = { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp311-cp311-linux_aarch64.whl" }
 resolution-markers = [
     "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'",
 ]
 dependencies = [
-    { name = "cython" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
 ]
 wheels = [
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp311-cp311-linux_aarch64.whl", hash = "sha256:dd232b196f7b638937293c0cbe90ce938edaecb2467b38fcf3fcb8f7ef2d6283" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp311-cp311-linux_aarch64.whl", hash = "sha256:6e10df2651b600b356e11636f41837fca8d30d5368e45bb89b718afff273b643" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "cython", specifier = ">=3.0.0" },
-    { name = "numpy", specifier = ">=2.0,<3.0" },
+    { name = "numpy", specifier = ">=1.23,<3.0" },
     { name = "opencv-python", marker = "extra == 'sample'" },
     { name = "pyopengl", marker = "extra == 'sample'" },
 ]
@@ -6889,24 +6883,22 @@ provides-extras = ["sample"]
 
 [[package]]
 name = "pyzed"
-version = "5.4"
-source = { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp312-cp312-linux_aarch64.whl" }
+version = "5.6"
+source = { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp312-cp312-linux_aarch64.whl" }
 resolution-markers = [
     "python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
 ]
 dependencies = [
-    { name = "cython" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
 ]
 wheels = [
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp312-cp312-linux_aarch64.whl", hash = "sha256:9b13a2d9097328e8a4d0fe2fdf03c82b6ea8be095235e6e7eee8e996fd4aa301" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp312-cp312-linux_aarch64.whl", hash = "sha256:54dd3b7cdd15b2d00e71c6d41fcdc3f1e1cb680f85e6680eae52b1eeffdccb65" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "cython", specifier = ">=3.0.0" },
-    { name = "numpy", specifier = ">=2.0,<3.0" },
+    { name = "numpy", specifier = ">=1.25,<3.0" },
     { name = "opencv-python", marker = "extra == 'sample'" },
     { name = "pyopengl", marker = "extra == 'sample'" },
 ]
@@ -6914,24 +6906,22 @@ provides-extras = ["sample"]
 
 [[package]]
 name = "pyzed"
-version = "5.4"
-source = { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp313-cp313-linux_aarch64.whl" }
+version = "5.6"
+source = { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp313-cp313-linux_aarch64.whl" }
 resolution-markers = [
     "python_full_version >= '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux'",
 ]
 dependencies = [
-    { name = "cython" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
 ]
 wheels = [
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp313-cp313-linux_aarch64.whl", hash = "sha256:0134fb5d05c16fc461761bfacdbda6719d49a1de1d4ff1c29945b393e5e3e829" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp313-cp313-linux_aarch64.whl", hash = "sha256:b00aa2a09a971c2f7d6df8b838928c10713d6c42006b05730353dc9c87c69a0e" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "cython", specifier = ">=3.0.0" },
-    { name = "numpy", specifier = ">=2.0,<3.0" },
+    { name = "numpy", specifier = ">=1.25,<3.0" },
     { name = "opencv-python", marker = "extra == 'sample'" },
     { name = "pyopengl", marker = "extra == 'sample'" },
 ]
@@ -7719,21 +7709,27 @@ wheels = [
 
 [[package]]
 name = "shared-kinematics"
-version = "0.1.8"
+version = "0.1.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ff/e3/f0f21534ce3acf912679d2b6810dfbe12eefa45ff983a54820cd6bca29ba/shared_kinematics-0.1.8.tar.gz", hash = "sha256:1da40e8f485f5296b9cdaa5228933ddc1991a2f230eea5889024e7d2aef85795", size = 3015449, upload-time = "2026-12-15T20:32:08.061Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/11/b2/14810c05fb067d5bfae68f089766267e3d7590d4078f82d8acfcd7b9fe14/shared_kinematics-0.1.9.tar.gz", hash = "sha256:38de057e15e0261bb1a39c7bdb14120bc30395a7feb7163075e878bef1b2db9d", size = 3044825, upload-time = "2026-12-16T23:36:58.075Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/67/81/d2ab2bd38577ef4de53901dd853aafe5099a5d80cbf02222f86f69537af8/shared_kinematics-0.1.8-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9f7d00224f84e55c6cbbf85739ed095a2c72d855a3db64008c8e3de22d066ed6", size = 507413, upload-time = "2026-12-15T20:31:59.717Z" },
-    { url = "https://files.pythonhosted.org/packages/8a/6a/1205b97d5b473b8d92763d7d1e00cf144f72821671befd331f2bd227ad78/shared_kinematics-0.1.8-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:df5b335ccc9d7d47cfaa92910ba78ed0baa334cc9159b9fb477afcc3b33b337a", size = 551669, upload-time = "2026-12-15T20:32:01.119Z" },
-    { url = "https://files.pythonhosted.org/packages/34/b2/dff898d14c8ca72388321336e0c4f60ef816d97a584a6d8341de5d6b271a/shared_kinematics-0.1.8-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:809d6f7bc4ae7ee67568b2d7bc70b14c38ca09bccad8bf37664e428d45353d5f", size = 509391, upload-time = "2026-12-15T20:32:02.487Z" },
-    { url = "https://files.pythonhosted.org/packages/e9/6c/b982b57ed56523524524fc70e58a21487ee08be004ef48a5e4c553ed4f0a/shared_kinematics-0.1.8-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:488c0889f10cf208cb5c7298e2cfb6422dcc9baf8699902661e3a4e0b999edd9", size = 556416, upload-time = "2026-12-15T20:32:03.777Z" },
-    { url = "https://files.pythonhosted.org/packages/2b/2a/835e864748b45389800b3bd71a517b9faa8b37ff537dd4a2c805ba313366/shared_kinematics-0.1.8-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:37fe372d823c9792e19559ad1f8018e8bb47c62c697a99acfdd4744799f16fb3", size = 509555, upload-time = "2026-12-15T20:32:05.011Z" },
-    { url = "https://files.pythonhosted.org/packages/6d/48/5c8eb255d819177c3e04d22ac7e64aa61c5f73e81005776ba2e26d4ca538/shared_kinematics-0.1.8-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:29748b837c38f53acb3eeeb428958db51b916eeafdb0c26334f30bde67d562e7", size = 556424, upload-time = "2026-12-15T20:32:06.315Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/ac/16d6a7760a2406977aa670ebf3eddbcdd6c2e6678f767462fc7ee7db4a5a/shared_kinematics-0.1.9-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:bf071e812e3de5567d6ccab0df8add1fbeb3a6453e12df1a0f5d3c57fcebc59b", size = 502529, upload-time = "2026-12-16T23:36:39.647Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/2f/68ff4244e62585b1a1e6a522037b4a2a7a6f01bd87ce3f28c61b5fa959cf/shared_kinematics-0.1.9-cp311-cp311-macosx_11_0_x86_64.whl", hash = "sha256:fafb84bb98efb0941ba1009fa401255c421328ef6f675baeb5e618e161386a1b", size = 547609, upload-time = "2026-12-16T23:36:41.27Z" },
+    { url = "https://files.pythonhosted.org/packages/11/13/e9b8262d5783cfb2a0be73d8dffbf7d6e34229be60994e09ae56e2a89599/shared_kinematics-0.1.9-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1ea7bb43443091107a29926630c4bdc9ebd28517175f844998322530257d08cc", size = 567664, upload-time = "2026-12-16T23:36:42.626Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/bd/e1790f1b563602aa17cf5b39df53ed96f85038b9eb395716b4dbf8887127/shared_kinematics-0.1.9-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ee0c6b54a63cf1cd1cf0cd2f6be5dc89138f8e5e7785d0f6405aa8cc429ac5d1", size = 619984, upload-time = "2026-12-16T23:36:44.268Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/3c/76be1b99cbfdde6ed071031bb087c10ad93c4276ce5b79b7589aef8218d3/shared_kinematics-0.1.9-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:7d402283d25e628b75870ee233faf21e7d3de2931d5ba0a881131f4acf550d85", size = 505883, upload-time = "2026-12-16T23:36:45.848Z" },
+    { url = "https://files.pythonhosted.org/packages/76/05/0d134db8904556edf170981f5d6e0d05b4f36782a79fabb64eb50c189209/shared_kinematics-0.1.9-cp312-cp312-macosx_11_0_x86_64.whl", hash = "sha256:d886578f377eb550f2c00cdcc3b7c5a7fb84671ccc5060ec6b5fed0fb991a50d", size = 556077, upload-time = "2026-12-16T23:36:47.566Z" },
+    { url = "https://files.pythonhosted.org/packages/af/aa/62fe104cbca84d1096fb430abd4b2d545f925ecaffb082e843db6e01f104/shared_kinematics-0.1.9-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f582fd614e1d69890d0b7cf2cec7a1a172d16e94eca151a5efc5db0d9d60e5fa", size = 570777, upload-time = "2026-12-16T23:36:49.004Z" },
+    { url = "https://files.pythonhosted.org/packages/83/4f/241ba2f5d8d103c0682230dce2053fddc227ee5e2ac0f0070c9c50db4bf1/shared_kinematics-0.1.9-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8402d7c2147e4220d2143a3d7837a483217fcdd648dc2deda3951234a6663fd6", size = 626054, upload-time = "2026-12-16T23:36:50.664Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/60/47f4e1f1d0e1a5dbc8b052ca19ff218c80223147b80690cde7e1fb32a28e/shared_kinematics-0.1.9-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:86be02c8ab5b1a62cab8d2bf540780aeb92b169c891be3149693455762ab6b51", size = 505896, upload-time = "2026-12-16T23:36:51.929Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/43/d614caf4ce60ad538be084d8f5259bbdb1ac1a3cd492849ff2d47290fb8a/shared_kinematics-0.1.9-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:50931b184fa36b53c400eaa828e0969fd015d25fc470776598a2dad65669e3b4", size = 556138, upload-time = "2026-12-16T23:36:53.538Z" },
+    { url = "https://files.pythonhosted.org/packages/95/5f/03de55cc903e89973c84859ac170cdf937f37d1eaad8e7698375e16cd75e/shared_kinematics-0.1.9-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:343bb339568c79b01553ba8315ef49e8a6191aad7c73f276102845f42e0874a6", size = 570919, upload-time = "2026-12-16T23:36:54.886Z" },
+    { url = "https://files.pythonhosted.org/packages/87/0c/efa479aa1f8850a897ce26ffbb5f4a11d4ca34b494eadf6f8eb83d1f323f/shared_kinematics-0.1.9-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0ad574e458b7d1e5a4f013a6e017ed7f4bc5e31c929fbff15dfd9b1e39f7c7aa", size = 625942, upload-time = "2026-12-16T23:36:56.637Z" },
 ]
 
 [[package]]

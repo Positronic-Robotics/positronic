@@ -9,10 +9,10 @@ import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import cameras_entry
+from positronic.drivers.camera import camera_meta_sources, cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
-from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, robot_static_meta
+from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, mount_vector, robot_static_meta
 from positronic.eval import keys as eval_keys
 
 if TYPE_CHECKING:
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from positronic import geom
     from positronic.drivers.roboarm.guard import Guard
+    from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
@@ -52,6 +53,7 @@ def droid(robot_arm, gripper, cameras):
         static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid', **cameras_entry(cameras)},
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
+        camera_meta_sources=camera_meta_sources(cameras),
         ready_handlers={
             eval_keys.ARM: robot_arm.ready,
             eval_keys.GRIPPER: gripper.ready,
@@ -94,11 +96,12 @@ def yam(robot_arm, cameras):
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
         static_meta={
             **ROBOT_STATIC_META,
-            eval_keys.MOUNTS: {keys.JOINTS: robot_arm.base_pose.translation.tolist()},
+            eval_keys.MOUNTS: {keys.JOINTS: mount_vector(robot_arm.base_pose)},
             **cameras_entry(cameras),
         },
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
+        camera_meta_sources=camera_meta_sources(cameras),
         ready_handlers={eval_keys.ARM: robot_arm.ready, **{name: cam.ready for name, cam in cameras.items()}},
         control_systems=(*cameras.values(), robot_arm),
         simulated=False,
@@ -162,7 +165,7 @@ def bimanual(
     joint_signals = {side: keys.arm_signal(keys.JOINTS, side) for side in sides}
     static_meta = {
         **robot_static_meta(sides),
-        eval_keys.MOUNTS: {signal: arms[side].base_pose.translation.tolist() for side, signal in joint_signals.items()},
+        eval_keys.MOUNTS: {signal: mount_vector(arms[side].base_pose) for side, signal in joint_signals.items()},
         **cameras_entry(cameras),
     }
     return Embodiment(
@@ -177,6 +180,7 @@ def bimanual(
         # Both drivers emit the identical model; record one copy.
         meta_source=arms[keys.LEFT_ARM].robot_meta,
         arm_meta_sources={signal: arms[side].arm_meta for side, signal in joint_signals.items()},
+        camera_meta_sources=camera_meta_sources(cameras),
         ready_handlers={
             **{keys.arm_channel(eval_keys.ARM, side): arms[side].ready for side in sides},
             **{name: cam.ready for name, cam in cameras.items()},
@@ -246,6 +250,7 @@ def trossen(left_ip: str, right_ip: str, mounts: dict[str, list[float]], guard: 
     },
     gripper_force_cap_n=None,
     stream=positronic.cfg.hardware.roboarm.yam_stream,
+    motion=positronic.cfg.hardware.roboarm.yam_motion,
     obstacles=positronic.cfg.hardware.roboarm.yam_obstacles,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.zed_x_top.override(resolution='svga', fps=30),
@@ -260,6 +265,7 @@ def yam_bimanual(
     compensation: dict[str, 'Compensation'],
     gripper_force_cap_n: float | None,
     stream: 'StreamTuning',
+    motion: 'Motion',
     obstacles: 'Obstacles',
     cameras,
     park_after_idle_s: float | None,
@@ -273,8 +279,9 @@ def yam_bimanual(
     Each arm is mounted at ``mounts[side]``. ``compensation[side]`` is the gravity model and the friction that i2rt
     adds to the PD of that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]``
     is how the gripper of that arm closes on an object (see ``yam.Robot``). ``stream`` is how a streamed target moves
-    each arm, and ``obstacles`` what each move of each arm keeps clear of. ``box[side]`` is the workspace box of that
-    arm in the world frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
+    each arm, ``motion`` the speed, acceleration and jerk limit of each joint of each arm, and ``obstacles`` what each
+    move of each arm keeps clear of. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no
+    guard. Each arm's meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -290,6 +297,7 @@ def yam_bimanual(
             grasp_tuning=grasp_tuning[side],
             gripper_force_cap_n=gripper_force_cap_n,
             stream=stream,
+            motion=motion,
             obstacles=obstacles,
             box=box[side],
         )

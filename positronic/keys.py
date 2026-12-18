@@ -23,6 +23,8 @@ GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
+# The torque in Nm that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it.
+GRIPPER_EFFORT_SUFFIX = '.gripper_effort'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 
@@ -141,3 +143,6 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 # An upright view from the wrist, and a view from the right side of the hand.
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
+DEPTH_PREFIX = 'depth.'
+# The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
+ON_ASK_PREFIXES = (DEPTH_PREFIX,)

@@ -1,5 +1,6 @@
 import dataclasses
 import hashlib
+import importlib.util
 import logging
 import sys
 import threading
@@ -1043,8 +1044,9 @@ def _bounded_hold(world, arm: FakeArm, *keys: str, **kwargs) -> MoveHold:
     return holds.emitted[0][1]
 
 
-# `shared-kinematics` ships wheels for Linux only
-needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
+needs_arm_model = pytest.mark.skipif(
+    importlib.util.find_spec('shared_kinematics') is None, reason='the guard model needs shared-kinematics'
+)
 
 
 def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
@@ -1061,7 +1063,7 @@ def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
 
 
 def test_a_bounded_move_held_by_the_box_needs_no_shared_kinematics(world, monkeypatch):
-    """`shared-kinematics` ships wheels for Linux only, so a driver on another platform holds moves without it."""
+    """A hold by the box alone builds no arm model, so it needs no `shared-kinematics`."""
     monkeypatch.setitem(sys.modules, 'shared_kinematics', None)
 
     hold = _bounded_hold(world, FakeArm(PARK, polls_to_reach=1), BoxSide.DESK.value, guard=GUARD)

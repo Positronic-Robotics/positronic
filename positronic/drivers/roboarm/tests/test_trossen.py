@@ -7,7 +7,8 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic import geom
+from positronic import geom, keys
+from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.ik import frame_transform
@@ -15,6 +16,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_trossen_mode
 from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
+from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -457,7 +459,7 @@ def test_a_setpoint_never_asks_a_joint_for_more_than_it_may_travel_in_a_tick():
         next(loop)
 
     per_tick = np.array([limit.velocity_max for limit in arm.get_joint_limits()[:ARM]])
-    per_tick = per_tick * trossen_driver._COMMANDED_SHARE / trossen_driver._HZ
+    per_tick = per_tick * trossen_pace.COMMANDED_SHARE / trossen_driver._HZ
     steps = np.abs(np.diff(np.array([goal[:ARM] for goal in arm.goals]), axis=0))
     assert np.all(steps <= per_tick + 1e-9), steps.max(axis=0)
 
@@ -1070,6 +1072,17 @@ def test_a_cartesian_delta_composes_onto_the_pose_the_joints_put_the_arm_at():
     np.testing.assert_allclose(_ee(states).translation, started + np.array([0.0, 0.01, 0.0]), atol=2e-3)
 
 
+def test_an_arm_records_its_state_with_no_motor_temperatures():
+    _, states, loop = _driven(FakeArm([*JOGGED, 0.0]))  # the fingers closed
+
+    next(loop)
+
+    state = states.emitted[-1][1]
+    recorded = Serializers.robot_state(state)
+    assert keys.MOTOR_TEMP_MOS_SUFFIX not in recorded and keys.MOTOR_TEMP_ROTOR_SUFFIX not in recorded
+    np.testing.assert_allclose(state.q, JOGGED, atol=1e-6)
+
+
 # An arm base in the world frame: off the origin, and a quarter turn about z
 MOUNT = geom.Transform3D(np.array([0.3, 0.305, 0.3]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.pi / 2])))
 
@@ -1406,7 +1419,7 @@ def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
 
 def _speed_cap_rad_s() -> np.ndarray:
     limits = FakeArm().get_joint_limits()[:ARM]
-    return np.array([limit.velocity_max for limit in limits]) * trossen_driver._COMMANDED_SHARE
+    return np.array([limit.velocity_max for limit in limits]) * trossen_pace.COMMANDED_SHARE
 
 
 def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint_return):

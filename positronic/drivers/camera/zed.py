@@ -1,18 +1,23 @@
 import logging
+import os
 from collections.abc import Generator, Iterator
 from enum import Enum, auto
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import numpy as np
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, OpenMetaSource, ZedDriver
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.utils import RecoveryOutcome
+
+# With no calibration file of a camera on the host, the SDK downloads the factory calibration before it reads the
+# calibration that the camera stores. A value set in the environment wins.
+os.environ.setdefault('ZED_SDK_CALIB_PREFER_DOWNLOAD', '1')
 
 with vendor_import('pyzed', 'ZED camera support', platforms=('linux',)):
     import pyzed.sl as sl
@@ -53,7 +58,12 @@ def is_near_black(bgra: np.ndarray) -> bool:
     return bool(bgra[::8, ::8, :3].mean() < NEAR_BLACK_MEAN_LEVEL)
 
 
-class SLCamera(pimm.ControlSystem):
+# The depth modes of the ZED SDK (`sl.DEPTH_MODE`), by lower-case name.
+DepthModeName = Literal['none', 'performance', 'quality', 'ultra', 'neural_light', 'neural', 'neural_plus']
+MAX_UINT16_DEPTH_M = np.iinfo(np.uint16).max / 1000
+
+
+class SLCamera(pimm.ControlSystem, OpenMetaSource):
     def __init__(
         self,
         serial_number: int | None = None,
@@ -62,8 +72,11 @@ class SLCamera(pimm.ControlSystem):
         resolution: Literal[
             'hd4k', 'qhdplus', 'hd2k', 'hd1080', 'hd1200', 'hd1536', 'hd720', 'svga', 'vga', 'auto'
         ] = 'auto',
-        depth_mode: Literal['none', 'near', 'far', 'high', 'ultra'] = 'none',
+        depth_mode: DepthModeName = 'none',
         max_depth: float = 10,
+        depth_size: tuple[int, int] | None = None,
+        depth_every: int = 1,
+        depth_step_mm: int = 1,
         depth_mask: bool = False,
         image_enhancement: bool = False,
         mono: bool = False,
@@ -75,15 +88,34 @@ class SLCamera(pimm.ControlSystem):
             fps: (int) Frames per second
             view: (sl.VIEW) View to use
             resolution: (sl.RESOLUTION) Resolution to use
-            depth_mode: (sl.DEPTH_MODE) Depth mode to use
+            depth_mode: (sl.DEPTH_MODE) Depth mode to use, by its lower-case name
             coordinate_units: (sl.UNIT) Coordinate units to use
-            max_depth: (float) Maximum depth to use. Depth NaNs and +Inf will be set to this distance.
-                        -Inf will be set to 0. All values above this will be set to max_depth.
+            max_depth: (float) The farthest depth in metres, at most 65.535. The ``depth`` channel sends uint16
+                        millimetres: a farther depth and +Inf read max_depth, and NaN (no depth) and -Inf read 0.
+            depth_size: (width, height) of the ``depth`` and ``depth_mask`` images. The SDK resizes them on the GPU.
+                        None keeps the camera resolution.
+            depth_every: The SDK computes depth on every Nth frame only, and the depth channels send those frames.
+            depth_step_mm: The ``depth`` channel rounds each depth to a multiple of this step, so the error is at most
+                        half the step. A measured depth reads at least one step, so 0 means only no depth. At most
+                        max_depth in millimetres.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
         """
         super().__init__()
+        if depth_mode not in get_args(DepthModeName):
+            raise ValueError(f'depth_mode is {depth_mode!r}. Set it to one of {", ".join(get_args(DepthModeName))}.')
+        if not 0 < max_depth <= MAX_UINT16_DEPTH_M:
+            raise ValueError(f'max_depth is {max_depth} m. Set it above 0 and at most {MAX_UINT16_DEPTH_M} m.')
+        if depth_size is not None and min(depth_size) < 1:
+            raise ValueError(f'depth_size is {depth_size}. Set a width and a height of at least 1 pixel.')
+        if depth_every < 1 or depth_step_mm < 1:
+            raise ValueError(f'depth_every is {depth_every}, depth_step_mm is {depth_step_mm}. Set each to 1 or more.')
+        if depth_step_mm > round(max_depth * 1000):
+            raise ValueError(
+                f'depth_step_mm is {depth_step_mm}, more than max_depth ({max_depth} m). '
+                f'Set it to at most {round(max_depth * 1000)}.'
+            )
         # IMPORTANT: This control system may be spawned under multiprocessing "spawn".
         # Keep only plain-Python config on self so the instance is picklable; construct
         # pyzed objects inside `run()`.
@@ -97,6 +129,11 @@ class SLCamera(pimm.ControlSystem):
         self._mono = mono
 
         self.max_depth = max_depth
+        self._depth_size = depth_size
+        self._depth_every = depth_every
+        self._depth_step_mm = depth_step_mm
+        # The grabs of this driver, to pick the frames that get depth
+        self._grabs = 0
 
         # Main frame channel (always present)
         self.frame: pimm.SignalEmitter = pimm.ControlSystemEmitter(self)
@@ -108,6 +145,9 @@ class SLCamera(pimm.ControlSystem):
 
         self.depth_mask: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._depth_mask_adapter = None  # Lazy init
+
+        # The `CAMERA_MATRIX` that the SDK gives at each open of a stereo camera that sends the left or the right view
+        self.open_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Releases the camera, reboots it and opens it again, where the SDK reboots the model
@@ -138,6 +178,9 @@ class SLCamera(pimm.ControlSystem):
             'mono': self._mono,
             'depth_mode': self._depth_mode_name,
             'max_depth': self.max_depth,
+            'depth_size': None if self._depth_size is None else list(self._depth_size),
+            'depth_every': self._depth_every,
+            'depth_step_mm': self._depth_step_mm,
             'depth_mask': self._depth_mask_requested,
         }
 
@@ -255,9 +298,18 @@ class SLCamera(pimm.ControlSystem):
         self._camera = camera
         # `sl.CameraOne` does not implement `get_camera_information`
         if not self._mono:
-            self._model = camera.get_camera_information().camera_model
+            information = camera.get_camera_information()
+            self._model = information.camera_model
+            if self._view_name != 'side_by_side':
+                self.open_meta.emit({CAMERA_MATRIX: self._camera_matrix(information)})
         self._error = None
         self._near_black_since = None
+
+    def _camera_matrix(self, information: 'sl.CameraInformation') -> list[list[float]]:
+        """The camera matrix of the rectified image of the view, as the SDK calibrated it at this open."""
+        calibration = information.camera_configuration.calibration_parameters
+        lens = calibration.left_cam if self._view_name == 'left' else calibration.right_cam
+        return [[lens.fx, 0.0, lens.cx], [0.0, lens.fy, lens.cy], [0.0, 0.0, 1.0]]
 
     def _grab_until_not_torn(self, clock: pimm.Clock) -> GrabOutcome:
         outcome = self._grab_frame(clock)
@@ -405,9 +457,24 @@ class SLCamera(pimm.ControlSystem):
         self._last_handoff_ns = handoff_ns
         return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: handoff_ns})
 
+    @staticmethod
+    def depth_millimetres(depth: np.ndarray, max_depth: float, step_mm: int = 1) -> np.ndarray:
+        """The SDK's depth in metres as uint16 millimetres, rounded to a multiple of ``step_mm`` and at most
+        ``max_depth``.
+
+        NaN (no depth) and -inf (nearer than the range) read 0. A measured depth reads at least ``step_mm``. +inf
+        (past the range) and a depth at or past ``max_depth`` read ``max_depth``.
+        """
+        max_mm = round(max_depth * 1000)
+        clipped = np.nan_to_num(depth, nan=0, posinf=max_depth, neginf=0).clip(0, max_depth)
+        rounded = np.rint(clipped * (1000 / step_mm)) * step_mm
+        measured = np.where(clipped > 0, np.clip(rounded, step_mm, max_mm), 0)
+        return np.where(clipped >= max_depth, max_mm, measured).astype(np.uint16)
+
     def _emit_depth(self, zed, capture_ns: int) -> None:
         depth = sl.Mat()
-        if zed.retrieve_measure(depth, sl.MEASURE.DEPTH) != sl.ERROR_CODE.SUCCESS:
+        size = sl.Resolution(0, 0) if self._depth_size is None else sl.Resolution(*self._depth_size)
+        if zed.retrieve_measure(depth, sl.MEASURE.DEPTH, sl.MEM.CPU, size) != sl.ERROR_CODE.SUCCESS:
             return
         depth_data = depth.get_data()
 
@@ -423,11 +490,8 @@ class SLCamera(pimm.ControlSystem):
 
         # Process and emit depth if connected
         if self.depth.num_bound > 0:
-            depth_data = np.nan_to_num(depth_data, copy=False, nan=self.max_depth, posinf=self.max_depth, neginf=0)
-            depth_data = depth_data.clip(max=self.max_depth) / self.max_depth * 255
-            depth_uint8 = depth_data.astype(np.uint8)[..., np.newaxis]
-
-            self._depth_adapter = NumpySMAdapter.lazy_init(depth_uint8, self._depth_adapter)
+            millimetres = SLCamera.depth_millimetres(depth_data, self.max_depth, self._depth_step_mm)
+            self._depth_adapter = NumpySMAdapter.lazy_init(millimetres, self._depth_adapter)
             self.depth.emit(self._depth_adapter, time=self._frame_time(zed, capture_ns))
 
     @property
@@ -443,7 +507,14 @@ class SLCamera(pimm.ControlSystem):
         frame."""
         camera = self._camera
         assert camera is not None, 'a camera that holds no error is open'
-        result = camera.grab()
+        depth_bound = self.depth.num_bound > 0 or self.depth_mask.num_bound > 0
+        runtime = sl.RuntimeParameters()
+        runtime.enable_depth = (
+            self._depth_mode != sl.DEPTH_MODE.NONE and depth_bound and self._grabs % self._depth_every == 0
+        )
+        self._grabs += 1
+        # `sl.CameraOne.grab` takes no runtime parameters
+        result = camera.grab() if self._mono else camera.grab(runtime)
         if result != sl.ERROR_CODE.SUCCESS:
             self._hold(DeviceFault(f'Camera {self._serial_number} is lost: {result}', FaultKind.CAMERA))
             return GrabOutcome.LOST
@@ -479,8 +550,7 @@ class SLCamera(pimm.ControlSystem):
         self.frame.emit(self._frame_adapter, time=self._frame_time(camera, capture_ns))
         self._frame_at = clock.now()
 
-        # Only retrieve depth data if depth is enabled and at least one depth channel is connected
-        if self._depth_mode != sl.DEPTH_MODE.NONE and (self.depth.num_bound > 0 or self.depth_mask.num_bound > 0):
+        if runtime.enable_depth:
             self._emit_depth(camera, capture_ns)
         return GrabOutcome.SENT
 
@@ -494,9 +564,10 @@ class SLCamera(pimm.ControlSystem):
 
         # Runtime validation: check if depth channels are connected but not enabled
         if self.depth.num_bound > 0 and self._depth_mode == sl.DEPTH_MODE.NONE:
+            modes = ', '.join(mode for mode in get_args(DepthModeName) if mode != 'none')
             raise RuntimeError(
                 'depth channel is connected but depth_mode is "none". '
-                'Set depth_mode to "near", "far", "high", or "ultra" to enable depth.'
+                f'Set depth_mode to one of {modes} to enable depth.'
             )
 
         if self.depth_mask.num_bound > 0 and not depth_mask_enabled:

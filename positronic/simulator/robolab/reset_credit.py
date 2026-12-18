@@ -5,8 +5,10 @@ one that holds, and credits every condition up to it. So a condition that the re
 action: ``object_dropped`` holds while the gripper touches no object, and some scenes start an object in its goal
 (``orange_02`` on the plate of ``fruits_out_of_basket.usda``). ``ResetCredit`` gates the conditions of a task's
 subtasks: a condition that holds at the first step of an episode counts only after it has failed once in that
-episode. Its ``observe`` runs once per step, before the chain machine. The success terms of a task are other
-conditions, which it does not gate.
+episode. Its ``observe`` runs once per step, before the chain machine.
+
+``SuccessCredit`` applies the same rule to the task's final success signal: a clone whose first surviving step
+already satisfies the goal cannot score final success until the condition fails once.
 
 This module must work in RoboLab's isolated interpreter without Positronic installed.
 """
@@ -82,3 +84,35 @@ class ResetCredit:
         if not self._started[env_id]:
             raise RuntimeError(f'clone {env_id} read a condition before ResetCredit.observe read its first step')
         return condition.holds(env, env_id) and condition not in self._held[env_id]
+
+
+class SuccessCredit:
+    """Per scene clone, whether the task's final success condition held at the first step of its episode.
+
+    A clone whose first step already satisfies the goal stays blocked from final success until the condition fails
+    once in that episode.
+    """
+
+    def __init__(self, num_envs: int):
+        self._started = np.zeros(num_envs, dtype=bool)
+        self._blocked = np.zeros(num_envs, dtype=bool)
+
+    def reset(self, slots: Iterable[int] | None = None) -> None:
+        """Start the success credit of ``slots``, or of every clone, again."""
+        if slots is None:
+            self._started[:] = False
+            self._blocked[:] = False
+            return
+        for slot in slots:
+            index = int(slot)
+            self._started[index] = False
+            self._blocked[index] = False
+
+    def apply(self, fired: np.ndarray) -> np.ndarray:
+        """Filter per-clone final success flags ``fired`` through the reset-credit guard."""
+        fired_bool = np.asarray(fired, dtype=bool)
+        first = ~self._started
+        self._blocked[first] = fired_bool[first]
+        self._started[first] = True
+        self._blocked &= fired_bool
+        return fired_bool & ~self._blocked

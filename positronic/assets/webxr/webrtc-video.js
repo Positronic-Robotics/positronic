@@ -3,7 +3,7 @@
 // each connection. A data channel carries the timing of the frames, so the page measures the age of each frame and the
 // stalls, and reports them to the service, which logs them (`positronic.drivers.webrtc`). Each connection also opens
 // the channel of `controllerChannel` (`ControllerChannel` of core.js), so the controller messages take the path of the
-// video
+// video while the channel is open
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
@@ -216,13 +216,20 @@ class FrameTiming {
   async report() {
     const stats = await this.connection.getStats();
     let inbound = null;
-    let pair = null;
+    let transport = null;
+    const pairs = new Map();
+    const candidates = new Map();
     const codecs = new Map();
     stats.forEach((entry) => {
       if (entry.type === 'inbound-rtp' && entry.kind === 'video') inbound = entry;
-      if (entry.type === 'candidate-pair' && entry.nominated && entry.state === 'succeeded') pair = entry;
+      if (entry.type === 'transport') transport = entry;
+      if (entry.type === 'candidate-pair') pairs.set(entry.id, entry);
+      if (entry.type === 'local-candidate') candidates.set(entry.id, entry);
       if (entry.type === 'codec') codecs.set(entry.id, entry.mimeType);
     });
+    // A connection can hold several nominated pairs: the one that the transport selected carries the media
+    const pair = pairs.get(transport?.selectedCandidatePairId);
+    const local = candidates.get(pair?.localCandidateId);
     const report = {
       seconds: (performance.now() - this.since) / 1000,
       frames: this.frames,
@@ -231,7 +238,11 @@ class FrameTiming {
       packets_lost: inbound?.packetsLost ?? 0,
       nacks: inbound?.nackCount ?? 0,
       plis: inbound?.pliCount ?? 0,
+      keyframes: inbound?.keyFramesDecoded ?? 0,
+      freezes: inbound?.freezeCount ?? 0,
+      freeze_ms: (inbound?.totalFreezesDuration ?? 0) * 1000,
       rtt_ms: pair?.currentRoundTripTime === undefined ? null : pair.currentRoundTripTime * 1000,
+      path: local === undefined ? null : [local.candidateType, local.relayProtocol].filter(Boolean).join(' '),
       codec: codecs.get(inbound?.codecId) ?? null,
     };
     this.startReport();

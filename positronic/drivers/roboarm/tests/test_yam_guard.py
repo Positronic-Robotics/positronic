@@ -2,6 +2,7 @@
 independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
 """
 
+import dataclasses
 from collections.abc import Generator
 
 import numpy as np
@@ -15,6 +16,7 @@ from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, SetpointRest, Side, bounds_hash
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
@@ -23,7 +25,6 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
-from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 from positronic.drivers.utils import MoveStatus
 
 pytest.importorskip('shared_kinematics')
@@ -197,7 +198,7 @@ def _at_rest(world: pimm.World, **robot_kwargs) -> harness._Run:
     return run
 
 
-def _last_state(run: harness._Run) -> yam.YamState:
+def _last_state(run: harness._Run) -> SixJointState:
     return run.states.emitted[-1][1]
 
 
@@ -340,11 +341,17 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
 
 
+# The joint motion limits with an acceleration limit on each joint, and that limit
+CAPPED_MOTION = dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(6, 12.0))
+MAX_JOINT_ACCEL = float(np.max(CAPPED_MOTION.accel))
+
+
 def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
     case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
-    motion = harness.commanded_motion(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
     assert np.max(motion.speed_rad_s) > 1.0
-    assert np.max(motion.accel_rad_s2) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+    assert np.max(motion.accel_rad_s2) <= MAX_JOINT_ACCEL * (1 + 1e-6)
 
 
 def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_within_the_acceleration_cap(monkeypatch):
@@ -359,13 +366,13 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
 
     monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
     away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
-    motion = harness.commanded_motion(
-        harness.run_case(_one_step(away, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0
-    )
+    case = _one_step(away, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
     assert len(held) == held_steps
     stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
     hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once
-    assert np.max(motion.accel_rad_s2[hold + 1 :]) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+    assert np.max(motion.accel_rad_s2[hold + 1 :]) <= MAX_JOINT_ACCEL * (1 + 1e-6)
     assert np.max(motion.speed_rad_s[hold:]) > 1.0
 
 
@@ -376,7 +383,7 @@ class _Operator(pimm.ControlSystem):
     HOLD_S = 5.0
 
     def __init__(self):
-        self.state = pimm.ControlSystemReceiver[yam.YamState](self)
+        self.state = pimm.ControlSystemReceiver[SixJointState](self)
         self.grip = pimm.ControlSystemReceiver[float](self)
         self.commands = pimm.ControlSystemEmitter[command.CommandType](self)
         self.came_up = False

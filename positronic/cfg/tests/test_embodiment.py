@@ -31,7 +31,7 @@ from positronic.drivers.roboarm.command import (
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
-from positronic.eval import Embodiment, rig_config_meta
+from positronic.eval import Embodiment, mount_vector, rig_config_meta
 from positronic.eval import keys as eval_keys
 
 
@@ -57,6 +57,7 @@ def test_the_fake_droid_builds_without_the_vendor_packages():
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP, *camera.droid}
     assert set(built.ready_handlers) == {eval_keys.ARM, eval_keys.GRIPPER, *camera.droid}
     assert set(built.arm_meta_sources) == {keys.JOINTS}
+    assert set(built.camera_meta_sources) == set(camera.droid)
 
 
 def test_the_droid_names_its_robot_in_the_statics():
@@ -75,6 +76,7 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
     }
     assert set(fake.ready_handlers) == set(real.ready_handlers)
     assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
+    assert set(fake.camera_meta_sources) == set(real.camera_meta_sources) == set(camera.droid)
     assert set(fake.static_meta[CAMERAS]) == set(real.static_meta[CAMERAS])
 
 
@@ -120,6 +122,7 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_
     monkeypatch.delenv(camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV, raising=False)
     monkeypatch.setattr(zed_uvc, 'calibration_file', lambda serial, directory: ZED_FIXTURES / f'SN{serial}.conf')
     built = embodiment.droid.override(robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake).instantiate()
+    assert built.camera_meta_sources == {}
 
     with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
         for name, value in built.static_meta.items():
@@ -248,7 +251,10 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
             'robot_command.left.pose',
             'robot_command.right.pose',
         ],
-        'mounts': {'robot_state.left.q': [0.30, 0.305, 0.3015], 'robot_state.right.q': [0.30, -0.305, 0.3015]},
+        'mounts': {
+            'robot_state.left.q': [0.30, 0.305, 0.3015, 1.0, 0.0, 0.0, 0.0],
+            'robot_state.right.q': [0.30, -0.305, 0.3015, 1.0, 0.0, 0.0, 0.0],
+        },
         roboarm_keys.EE_FRAMES: dict.fromkeys(
             [
                 'robot_state.left.ee_pose',
@@ -264,6 +270,18 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.arm_meta_sources == {'robot_state.left.q': left.arm_meta, 'robot_state.right.q': right.arm_meta}
     assert built.control_systems == (top, left, right)
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
+
+
+def test_bimanual_records_the_rotation_of_each_arm_base():
+    facing = geom.Transform3D(np.array([0.6, 0.0, 0.3]), geom.Rotation.from_quat([0.0, 0.0, 0.0, 1.0]))
+    arms = {keys.LEFT_ARM: MagicMock(base_pose=geom.Transform3D.identity), keys.RIGHT_ARM: MagicMock(base_pose=facing)}
+
+    built = embodiment.bimanual('bimanual', arms, {})
+
+    assert built.static_meta[eval_keys.MOUNTS] == {
+        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): [0.6, 0.0, 0.3, 0.0, 0.0, 0.0, 1.0],
+    }
 
 
 def test_bimanual_refuses_arms_that_are_not_the_two_sides():
@@ -287,9 +305,10 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
 
     arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
     assert [arm.base_pose.translation.tolist() for arm in arms] == [[0.30, 0.305, 0.30], [0.30, -0.305, 0.30]]
+    left, right = arms
     assert built.static_meta[eval_keys.MOUNTS] == {
-        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): [0.30, 0.305, 0.30],
-        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): [0.30, -0.305, 0.30],
+        keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): mount_vector(left.base_pose),
+        keys.arm_signal(keys.JOINTS, keys.RIGHT_ARM): mount_vector(right.base_pose),
     }
     for name, (_, serial) in TROSSEN_D405_SERIALS.items():
         source = built.observations[name].source.owner
@@ -330,6 +349,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
             stream=MagicMock(),
+            motion=MagicMock(),
             obstacles=MagicMock(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(

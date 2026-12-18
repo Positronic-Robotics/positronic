@@ -89,6 +89,42 @@ def test_the_launcher_command_serves_its_port_and_starts_each_env_server_with_it
     assert command[command.index('--hook-root') + 1] == str(tmp_path)
 
 
+def test_the_launcher_command_starts_each_env_server_with_the_script_of_the_robot_it_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(launcher, 'ensure_molmo_venv', lambda: Path(sys.executable))
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(Popen=lambda command, env: commands.append(command)))
+    monkeypatch.setattr(launcher, 'HookRouter', _Router)
+    monkeypatch.setattr(_Router, 'made', [])
+    monkeypatch.setattr(sys, 'argv', ['launcher', '--port', '8765', '--robot', 'yam'])
+
+    launcher.main()
+
+    (router,) = _Router.made
+    router.spawn('localhost', 8766)
+    (command,) = commands
+    assert Path(command[1]).name == 'yam_env.py'
+
+
+def test_a_served_router_names_its_robot_and_refuses_an_unknown_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(Popen=lambda command: commands.append(command)))
+
+    launcher._spawn_router(launcher.Robot.YAM, None, 'localhost', 8765)
+    monkeypatch.setattr(sys, 'argv', ['launcher', '--port', '8765', '--robot', 'franka'])
+    with pytest.raises(SystemExit) as exc:
+        launcher.main()
+    assert exc.value.code == 2
+
+    (command,) = commands
+    assert command[command.index('--robot') + 1] == 'yam'
+
+
 def test_a_launched_server_routes_by_hook_file_and_starts_no_env_server_for_a_refused_one(tmp_path, monkeypatch):
     monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
     hook = tmp_path / 'outside' / 'droid_hook.py'

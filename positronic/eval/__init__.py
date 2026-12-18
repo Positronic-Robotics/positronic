@@ -10,6 +10,7 @@ from configuronic.config import INSTANTIATE_PREFIX
 from pydantic_core import to_jsonable_python
 
 import pimm
+from positronic import geom
 from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
@@ -34,6 +35,23 @@ ROBOT_STATIC_META = robot_static_meta(ONE_ARM)
 
 # The meta of an arm that publishes no model: no pose signal has a frame, so its rig runs joint-only policies only.
 NO_MODEL_ROBOT_META = {eval_keys.POSE_SIGNALS: [], EE_FRAMES: {}}
+
+_QUAT = geom.Rotation.Representation.QUAT
+
+
+def mount_vector(base_pose: geom.Transform3D) -> list[float]:
+    """``base_pose`` as a ``MOUNTS`` value: ``[tx, ty, tz, qw, qx, qy, qz]``."""
+    return base_pose.as_vector(_QUAT).tolist()
+
+
+def mount_pose(mount: Sequence[float]) -> geom.Transform3D:
+    """The arm base pose of a ``MOUNTS`` value. A value of three numbers is a position with no rotation."""
+    vector = np.asarray(mount, dtype=np.float64)
+    if vector.shape == (3,):
+        return geom.Transform3D(vector)
+    if vector.shape != (3 + _QUAT.size,):
+        raise ValueError(f'A mount is [tx, ty, tz] or [tx, ty, tz, qw, qx, qy, qz], got {list(mount)}')
+    return geom.Transform3D.from_vector(vector, _QUAT)
 
 
 def only_keep_written_signals(static: dict[str, Any], written: set[str]) -> dict[str, Any]:
@@ -113,6 +131,8 @@ class Embodiment:
     meta_source: pimm.ControlSystemEmitter | None
     # One emitter per arm, keyed by its joint signal; statics carry each key as ``{key: {joint signal: value}}``.
     arm_meta_sources: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
+    # One emitter per camera that sends meta at each open, keyed by its image signal; statics merge it into ``cameras``.
+    camera_meta_sources: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
     # One handler per device that can hold an error, called with no argument before each episode and before
     # ``prepare_handlers``. A handler named like an observation is also called between episodes while that observation
     # carries a ``pimm.SignalError``. A device answers once it gives valid data, or with the error it cannot clear.

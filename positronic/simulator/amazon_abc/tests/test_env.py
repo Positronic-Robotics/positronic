@@ -10,7 +10,9 @@ import mujoco
 import numpy as np
 import pytest
 
+from positronic import geom
 from positronic.eval import keys as eval_keys
+from positronic.eval import mount_pose
 from positronic.simulator.amazon_abc import mapping
 from positronic.simulator.amazon_abc.adapter import CAMERAS, AbcAdapter
 from positronic.simulator.env_server import protocol
@@ -51,6 +53,8 @@ class _FakeScene:
         self.terminate_on_success = False
         self.max_episode_steps: int | None = None
         self.task: str | None = None
+        self.reward = 0.0
+        self.terminated: bool | None = None
         self.truncated = False
         # None stands for a task that ships no evaluator, which ABC reports as no metrics at all.
         self.task_eval: dict[str, Any] | None = {mapping.ABC_EVAL_EVER_SUCCESS: False}
@@ -85,9 +89,14 @@ class _FakeScene:
         self.actions.append(action)
         # ABC's own step: it ends a trial at its first success when the server asks it to.
         if self.task_eval is None or self.drops_step_metrics:
-            return self._obs(), 0.0, False, self.truncated, {}
-        terminated = self.terminate_on_success and self.task_eval[mapping.ABC_EVAL_EVER_SUCCESS]
-        return self._obs(), 0.0, terminated, self.truncated, {mapping.ABC_INFO_TASK_EVAL: self.task_eval}
+            terminated = bool(self.terminated) if self.terminated is not None else False
+            return self._obs(), self.reward, terminated, self.truncated, {}
+        terminated = (
+            self.terminated
+            if self.terminated is not None
+            else (self.terminate_on_success and self.task_eval[mapping.ABC_EVAL_EVER_SUCCESS])
+        )
+        return self._obs(), self.reward, terminated, self.truncated, {mapping.ABC_INFO_TASK_EVAL: self.task_eval}
 
     def close(self) -> None:
         pass
@@ -225,7 +234,20 @@ def test_each_mount_is_where_the_bundled_yam_model_stands_under_its_abc_arm(env)
     # The fake scene's arm bases stand at y = +-0.3 on the world axes.
     for arm, y in (('left', 0.3), ('right', -0.3)):
         signal = protocol.arm_channel(protocol.ROBOT_STATE, arm) + protocol.JOINTS_SUFFIX
-        np.testing.assert_allclose(mounts[signal], np.array([0.0, y, 0.0]) + mapping.BUNDLED_YAM_BASE, atol=1e-12)
+        assert mount_pose(mounts[signal]) == geom.Transform3D(np.array([0.0, y, 0.0]) + mapping.BUNDLED_YAM_BASE)
+
+
+def test_each_mount_carries_the_rotation_of_its_abc_arm_base(env, scene):
+    # A quarter turn about x also turns the offset of the bundled base, which is along z.
+    quarter_turn = [np.cos(np.pi / 4), np.sin(np.pi / 4), 0.0, 0.0]
+    scene.model.body_quat[scene.model.body('right_base').id] = quarter_turn
+
+    mounts = env.reset(_TOKEN)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+
+    base_body = geom.Transform3D(np.array([0.0, -0.3, 0.0]), geom.Rotation.from_quat(quarter_turn))
+    bundled_base = base_body * geom.Transform3D(np.array(mapping.BUNDLED_YAM_BASE))
+    right = protocol.arm_channel(protocol.ROBOT_STATE, 'right') + protocol.JOINTS_SUFFIX
+    assert mount_pose(mounts[right]) == bundled_base
 
 
 def test_the_zed_x_view_turns_each_wrist_camera_from_abcs_pose_and_keeps_it_on_its_body(env, scene):
@@ -302,7 +324,14 @@ def test_a_step_ends_the_trial_and_gives_its_verdict_as_abcs_own_eval_does(
 
     assert set(frame) == {protocol.SLOTS, protocol.FRAME_CONTROL_DT}
     (slot,) = frame[protocol.SLOTS]
-    assert set(slot) == {protocol.FRAME_OBS, protocol.FRAME_DONE, protocol.FRAME_SUCCESS}
+    assert set(slot) == {
+        protocol.FRAME_OBS,
+        protocol.FRAME_DONE,
+        protocol.FRAME_SUCCESS,
+        protocol.FRAME_REWARD,
+        protocol.FRAME_TERMINATED,
+        protocol.FRAME_TRUNCATED,
+    }
     assert (slot[protocol.FRAME_DONE], slot[protocol.FRAME_SUCCESS]) == (done, success)
 
 
@@ -580,3 +609,65 @@ def test_a_grip_target_that_is_not_finite_holds_the_grippers_measured_width(env,
     left, right = np.split(scene.actions[-1], len(mapping.ARMS))
     # i2rt's aperture: the grip target 0.0 of the right arm is a fully open gripper.
     assert (left[-1], right[-1]) == (pytest.approx(0.6), pytest.approx(1.0))
+
+
+def test_a_step_preserves_native_reward_terminated_and_truncated_separately_from_verdict(
+    env: Any, scene: _FakeScene
+) -> None:
+    env.reset(_TOKEN)
+    scene.reward = 0.75
+    scene.terminated = True
+    scene.truncated = False
+    scene.task_eval = {_EVER_SUCCESS: False}
+
+    (slot,) = env.step({0: _hold_both()})[protocol.SLOTS]
+
+    assert slot[protocol.FRAME_REWARD] == pytest.approx(0.75)
+    assert slot[protocol.FRAME_TERMINATED] is True
+    assert slot[protocol.FRAME_TRUNCATED] is False
+    recorded = slot[protocol.FRAME_OBS][mapping.OBS_TASK_EVAL]
+    assert '.reward' not in recorded
+    assert recorded[f'.{mapping.TASK_EVAL_NATIVE_REWARD}'] == pytest.approx(0.75)
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TERMINATED}']) is True
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TRUNCATED}']) is False
+
+
+def test_a_step_keeps_the_task_evaluators_own_reward_separate_from_native_step_reward(
+    env: Any, scene: _FakeScene
+) -> None:
+    env.reset(_TOKEN)
+    scene.reward = 0.25
+    scene.terminated = False
+    scene.truncated = True
+    scene.task_eval = {_EVER_SUCCESS: False, 'reward': 1.5}
+
+    (slot,) = env.step({0: _hold_both()})[protocol.SLOTS]
+
+    assert slot[protocol.FRAME_REWARD] == pytest.approx(0.25)
+    assert slot[protocol.FRAME_TERMINATED] is False
+    assert slot[protocol.FRAME_TRUNCATED] is True
+    recorded = slot[protocol.FRAME_OBS][mapping.OBS_TASK_EVAL]
+    assert recorded['.reward'] == pytest.approx(1.5)
+    assert recorded[f'.{mapping.TASK_EVAL_NATIVE_REWARD}'] == pytest.approx(0.25)
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TERMINATED}']) is False
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TRUNCATED}']) is True
+
+
+def test_an_unscored_task_records_native_step_signals_without_synthesizing_task_eval_reward(
+    env: Any, scene: _FakeScene
+) -> None:
+    scene.task_eval = None
+    env.reset(_TOKEN)
+    scene.reward = -0.1
+    scene.terminated = False
+    scene.truncated = True
+
+    (slot,) = env.step({0: _hold_both()})[protocol.SLOTS]
+
+    assert slot[protocol.FRAME_REWARD] == pytest.approx(-0.1)
+    assert slot[protocol.FRAME_TERMINATED] is False
+    assert slot[protocol.FRAME_TRUNCATED] is True
+    recorded = slot[protocol.FRAME_OBS][mapping.OBS_TASK_EVAL]
+    assert '.reward' not in recorded
+    assert recorded[f'.{mapping.TASK_EVAL_NATIVE_REWARD}'] == pytest.approx(-0.1)
+    assert bool(recorded[f'.{mapping.TASK_EVAL_NATIVE_TRUNCATED}']) is True

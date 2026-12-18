@@ -7,6 +7,7 @@ from positronic import geom
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _driven, _homed
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
+from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.tests.testing_coutils import ManualCommandReceiver
 
@@ -35,7 +36,7 @@ def _streamed(path: list[geom.Transform3D]) -> tuple[np.ndarray, np.ndarray]:
 
 def _step_cap() -> np.ndarray:
     limits = FakeArm().get_joint_limits()
-    return np.array([limits[i].velocity_max for i in range(ARM)]) * trossen_driver._COMMANDED_SHARE / trossen_driver._HZ
+    return np.array([limits[i].velocity_max for i in range(ARM)]) * trossen_pace.COMMANDED_SHARE / trossen_driver._HZ
 
 
 def _assert_smooth_and_near(path: list[geom.Transform3D]) -> None:

@@ -1,3 +1,4 @@
+import logging
 import struct
 from collections import deque
 from collections.abc import Iterator, Sequence
@@ -22,6 +23,8 @@ from positronic.utils import check_rgb_frame
 from .signal import EncodeThread, IndicesLike, Kind, Signal, SignalMeta, SignalWriter
 from .time import Time, TimeBounds
 from .vector import SIGNAL_VERSION, SIGNAL_VERSION_KEY, ParquetTimeIndex, parquet_write_options, timestamp_table
+
+logger = logging.getLogger(__name__)
 
 
 class VideoEncoderSession(Protocol):
@@ -86,6 +89,8 @@ class LibavEncoder:
     codec: str = 'h264'
     # Encoder options as (name, value) pairs, e.g. x264 ``preset``/``tune``; empty keeps the codec defaults.
     options: tuple[tuple[str, str], ...] = ()
+    # The pixel format that the codec takes. ``h264_qsv`` takes ``nv12``.
+    pix_fmt: str = 'yuv420p'
 
     def ensure_available(self) -> None:
         if av.Codec(self.codec, 'w').type != 'video':
@@ -94,7 +99,7 @@ class LibavEncoder:
         context = av.CodecContext.create(self.codec, 'w')
         assert isinstance(context, VideoCodecContext)
         context.width = context.height = _PROBE_FRAME_SIDE
-        context.pix_fmt = 'yuv420p'
+        context.pix_fmt = self.pix_fmt
         context.time_base = Fraction(1, 30)
         context.options = dict(self.options)
         try:
@@ -113,7 +118,7 @@ class LibavEncoder:
             raise ValueError(f"'{self.codec}' is not a video codec")
         stream.width = width
         stream.height = height
-        stream.pix_fmt = 'yuv420p'
+        stream.pix_fmt = self.pix_fmt
         stream.gop_size = gop
         try:
             stream.codec_context.open()
@@ -125,6 +130,17 @@ class LibavEncoder:
 
 # libx264 at its default preset
 DEFAULT_VIDEO_ENCODER = LibavEncoder()
+
+
+def preferred_or_fallback(preferred: VideoEncoder, fallback: VideoEncoder) -> VideoEncoder:
+    """``preferred`` when this host can run it, else ``fallback``."""
+    try:
+        preferred.ensure_available()
+    except (RuntimeError, ValueError) as e:
+        # Both encoders write the same video signal. Only the cost of the encode changes.
+        logger.error('%r cannot run on this host, so %r writes the video: %s', preferred, fallback, e)
+        return fallback
+    return preferred
 
 
 class FrameSize(NamedTuple):

@@ -101,9 +101,9 @@ hardware = [
 # The Franka arm, apart from `hardware`, because `positronic-franka` ships no wheel: it builds against a
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
-    "positronic-franka>=0.12.16; sys_platform == 'linux'",
-    # The arm model that a guard of the arm needs. Its wheels are for Linux only.
-    "shared-kinematics>=0.1.8; sys_platform == 'linux'",
+    "positronic-franka>=0.12.19; sys_platform == 'linux'",
+    # The arm model that a guard of the arm needs.
+    "shared-kinematics>=0.1.9",
 ]
 # The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
 # needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
@@ -138,14 +138,14 @@ lance = [
 ]
 yam = [
     "i2rt",  # i2rt YAM arm: joint-space position-PD + gravity-comp over CAN; not on PyPI, see [tool.uv.sources]
-    # The arm model that the YAM guard needs. Its wheels are for Linux only.
-    "shared-kinematics>=0.1.8; sys_platform == 'linux'",
+    # The arm model that the YAM guard needs, and the joint stream of the YAM driver.
+    "shared-kinematics>=0.1.9",
 ]
 trossen = [
     # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
     "trossen-arm>=1.11,<1.12",
-    # The arm model that the Trossen guard needs. Its wheels are for Linux only.
-    "shared-kinematics>=0.1.8; sys_platform == 'linux'",
+    # The arm model that the Trossen guard needs.
+    "shared-kinematics>=0.1.9",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
@@ -189,7 +189,7 @@ dev = [
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
     "positronic[scenes]",  # the type check reads the scene builder's imports
-    "shared-kinematics>=0.1.8; sys_platform == 'linux'",  # the guard tests build the arm models
+    "shared-kinematics>=0.1.9",  # the guard tests build the arm models
 ]
 
 [tool.uv.workspace]
@@ -247,14 +247,14 @@ positronic-eval-vocabulary = { workspace = true }
 positronic-evals = { workspace = true }
 # ZED SDK ships one ABI-specific wheel per CPython version; pick by interpreter.
 # `pyzed` links against the ZED SDK installed on the machine, so the wheel version must equal that SDK version.
-# The Jetson stations run JetPack 7 (L4T 39), which SDK 5.0 has no build for, so aarch64 takes SDK 5.4.
+# The Jetson stations run JetPack 7 (L4T 39), which SDK 5.0 has no build for, so aarch64 takes SDK 5.6.
 pyzed = [
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp311-cp311-linux_x86_64.whl", marker = "python_full_version < '3.12' and platform_machine == 'x86_64'" },
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp312-cp312-linux_x86_64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'x86_64'" },
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp313-cp313-linux_x86_64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'x86_64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp311-cp311-linux_aarch64.whl", marker = "python_full_version < '3.12' and platform_machine == 'aarch64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp312-cp312-linux_aarch64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'aarch64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp313-cp313-linux_aarch64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp311-cp311-linux_aarch64.whl", marker = "python_full_version < '3.12' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp312-cp312-linux_aarch64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp313-cp313-linux_aarch64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64'" },
 ]
 openpi-client = { git = "https://github.com/Positronic-Robotics/openpi.git", rev = "main-positronic", subdirectory = "packages/openpi-client" }
 i2rt = { git = "https://github.com/i2rt-robotics/i2rt.git", rev = "5d47b358bafb30c65e397f2ece506550a0db4594" }
@@ -352,6 +352,8 @@ skip-magic-trailing-comma = true
 # Grandfathered ratchet: every error present when this landed is captured in
 # .basedpyright/baseline.json; only NEW errors fail. Modules are strictened incrementally.
 typeCheckingMode = "standard"
+# Off in "standard".
+reportMissingParameterType = "error"
 pythonVersion = "3.11"
 include = ["client", "evals", "model_server", "pimm", "positronic", "wire"]
 # mujoco ships no `.pyi` and re-exports from binary extension modules, so its whole API reads as
@@ -410,3 +412,31 @@ positronic = [
   "simulator/molmo_spaces/molmo_overrides.txt",
   "simulator/amazon_abc/abc_constraints.txt",
 ]
+
+[tool.time_budget]
+# utilities/time_budget.py enforces these processor-time caps when pytest runs with `--enforce-time-budget`.
+# A passing run re-measures each breaching file once alone; that solo reading decides the file cap.
+# Lower a number as a file gets faster; raising a cap requires review.
+max_file_cpu_seconds = 12
+max_total_cpu_seconds = 700
+
+# Scale every cap by the factor of the runner named with `--time-budget-runner`.
+# GitHub Ubuntu runners vary by ~1.65x across hosts (607s to 998s total CPU observed on PR #1872).
+[tool.time_budget.runner_factor]
+github-ubuntu = 2.25
+github-macos = 2.25
+
+# Legacy files above `max_file_cpu_seconds`, sized from GitHub Actions `ubuntu-latest` CPU readings
+# (607s total across 257 files; heaviest unpinned file `pimm/tests/test_world.py` at 9.4s).
+# Lower each pin as the file gets faster; remove it once it falls below the default cap.
+[tool.time_budget.file_allowance]
+"positronic/drivers/roboarm/tests/test_yam.py" = 160
+"positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py" = 115
+"positronic/dataset_viewer/tests/test_static_export.py" = 52
+"positronic/drivers/roboarm/tests/test_yam_guard.py" = 34
+"positronic/drivers/roboarm/tests/test_yam_harness.py" = 32
+"positronic/drivers/roboarm/tests/test_cron.py" = 30
+"positronic/cli/tests/test_fresh_install.py" = 28
+"positronic/tests/test_inference.py" = 20
+"positronic/cli/eval/tests/test_run_on_the_rig.py" = 20
+"positronic/teleop/tests/test_service.py" = 18

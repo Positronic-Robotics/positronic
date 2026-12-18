@@ -32,13 +32,15 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
-from .. import GuardReport, RobotStatus, Setpoint, State, command
+from .. import RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
-from ..guard import BOUNDS_AT_REST_S, Guard, GuardSlots, SetpointRest, WorkspaceBox
+from ..arm_state import SixJointState
+from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
 from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
 from .kinematics import TrossenKinematics
+from .pace import Pace
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -55,11 +57,7 @@ _HZ = 100
 # next one. At or below 0.001 s it applies the goal as a step instead, and asks the servo for whatever
 # acceleration closes the distance at once.
 _STREAM_GOAL_TIME_S = 1.0 / _HZ
-# What a move somebody waits on travels at. Above 0.2 s of goal time the firmware plans the whole move as a
-# quintic, which starts and stops the arm gently — so a move hands it the time and lets it do that.
-_MOVE_SPEED = 0.6  # rad/s
-_MIN_MOVE_TIME_S = 1.0
-_MOVE_TIMEOUT_S = 15.0  # the whole range of a joint at that speed, and time to settle after it
+_MOVE_TIMEOUT_S = 15.0  # the whole range of a joint at `pace.MOVE_SPEED`, and time to settle after it
 # How long the driver keeps trying to park the arm at rest on its way out, after a link that drops or a joint
 # that runs too fast cuts a travel short. Two whole travels, so one retry always has time to finish.
 _PARK_RETRY_S = 2 * _MOVE_TIMEOUT_S
@@ -79,12 +77,6 @@ _COMPLAIN_EVERY_S = 5.0
 # A fault the controller latches is not cleared by opening another session, so the attempts back off rather
 # than stall the loop every couple of seconds for as long as the arm stays down.
 _RECONNECT_MAX_S = 30.0
-# The share of a joint's own velocity limit at which the driver stops driving. Past its limit the controller
-# faults and drops the arm to idle, so the driver stands down before it gets there.
-_VELOCITY_HEADROOM = 0.8
-# The share of a joint's velocity limit a streamed setpoint may ask for. Teleoperation is paced by the hand
-# it follows, so this only bounds what one wild target can ask for.
-_COMMANDED_SHARE = 0.1
 # How far a streamed Cartesian target may move in one tick. At the tick rate this allows 1.5 m/s, which is
 # faster than a hand moves, so it does not shape teleoperation.
 _MAX_STEP_M = 0.015
@@ -94,52 +86,6 @@ _MAX_STEP_RAD = 0.08
 # target drags. Wide enough for the droop, and narrow enough that a target cannot run away from an arm.
 _MAX_STANDOFF_M = 0.08
 _MAX_STANDOFF_RAD = 0.4
-
-
-class TrossenState(State, pimm.shared_memory.NumpySMAdapter):
-    Q_OFFSET = 0
-    DQ_OFFSET = Q_OFFSET + _ARM_JOINTS
-    EE_POSE_OFFSET = DQ_OFFSET + _ARM_JOINTS
-    STATUS_OFFSET = EE_POSE_OFFSET + 7
-    GUARD = GuardSlots(STATUS_OFFSET + 1, _ARM_JOINTS)
-    TOTAL = GUARD.end
-
-    def __init__(self):
-        super().__init__(shape=(TrossenState.TOTAL,), dtype=np.dtype(np.float32))
-
-    def instantiation_params(self) -> tuple[Any, ...]:
-        return ()
-
-    @property
-    def q(self) -> np.ndarray:
-        return self.array[TrossenState.Q_OFFSET : TrossenState.Q_OFFSET + _ARM_JOINTS].copy()
-
-    @property
-    def dq(self) -> np.ndarray:
-        return self.array[TrossenState.DQ_OFFSET : TrossenState.DQ_OFFSET + _ARM_JOINTS].copy()
-
-    @property
-    def ee_pose(self) -> geom.Transform3D:
-        pose = self.array[TrossenState.EE_POSE_OFFSET : TrossenState.EE_POSE_OFFSET + 7].copy()
-        return geom.Transform3D(pose[:3], geom.Rotation.from_quat(pose[3:7]))
-
-    @property
-    def status(self) -> RobotStatus:
-        return RobotStatus(int(self.array[TrossenState.STATUS_OFFSET]))
-
-    @property
-    def guard(self) -> GuardReport | None:
-        return TrossenState.GUARD.read(self.array)
-
-    def encode(
-        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, guard: GuardReport | None
-    ) -> None:
-        self.array[TrossenState.Q_OFFSET : TrossenState.Q_OFFSET + _ARM_JOINTS] = q
-        self.array[TrossenState.DQ_OFFSET : TrossenState.DQ_OFFSET + _ARM_JOINTS] = dq
-        self.array[TrossenState.EE_POSE_OFFSET : TrossenState.EE_POSE_OFFSET + 3] = ee_pose.translation
-        self.array[TrossenState.EE_POSE_OFFSET + 3 : TrossenState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
-        self.array[TrossenState.STATUS_OFFSET] = status.value
-        TrossenState.GUARD.write(self.array, guard)
 
 
 def _configure(driver: Any, ip: str, timeout_s: float) -> None:
@@ -182,7 +128,7 @@ class _Arm(DriverRun[command.CommandType]):
         sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         fingers: Moves[float],
-        out: pimm.SignalEmitter[TrossenState],
+        out: pimm.SignalEmitter[SixJointState],
         grip_out: pimm.SignalEmitter[float],
         setpoint_out: pimm.SignalEmitter[Setpoint],
         should_stop: pimm.SignalReceiver,
@@ -200,7 +146,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.setpoint_out = setpoint_out
         self._base_pose = base_pose
         self._sent: Setpoint | None = None  # None until the controller takes the first setpoint
-        self.state = TrossenState()
+        self.state = SixJointState()
         limits = driver.get_joint_limits()
         self._q_lower = np.array([limits[i].position_min for i in range(_ARM_JOINTS)])
         self._q_upper = np.array([limits[i].position_max for i in range(_ARM_JOINTS)])
@@ -208,13 +154,12 @@ class _Arm(DriverRun[command.CommandType]):
         self._grip_travel = float(limits[_GRIPPER_JOINT].position_max - limits[_GRIPPER_JOINT].position_min)
         self._grip_closed = float(limits[_GRIPPER_JOINT].position_min)
         self._grip_open = float(limits[_GRIPPER_JOINT].position_max)
-        # What the fingers may travel in a tick, as a share of the range grip is normalized against. The
-        # whole range asked for at once is metres a second past the limit, which is what faults a joint.
-        grip_speed = float(limits[_GRIPPER_JOINT].velocity_max) * _VELOCITY_HEADROOM
-        self._grip_step_max = grip_speed / _HZ / self._grip_travel
-        self._dq_limit = np.array([limits[i].velocity_max for i in range(_ARM_JOINTS)])
-        self._dq_max = self._dq_limit * _VELOCITY_HEADROOM
-        self._step_max = self._dq_limit * _COMMANDED_SHARE / _HZ  # what a streamed setpoint may move in a tick
+        self._pace = Pace(
+            np.array([limits[i].velocity_max for i in range(_ARM_JOINTS)]),
+            float(limits[_GRIPPER_JOINT].velocity_max),
+            self._grip_travel,
+            _HZ,
+        )
         tolerance = np.array([limits[i].position_tolerance for i in range(_ARM_JOINTS)])
         self._arrived_tol = float(np.min(tolerance) * _ARRIVED_SHARE)
         # What a delta still owes: a delta is consumed once, and its travel takes more than the one step a
@@ -368,9 +313,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._stream_stale = now - self._stamp_at > _STALE_AFTER_S
         self._note_link(now)
         dq = np.abs(np.asarray(self._output.joint.arm.velocities, dtype=np.float64))
-        was_overspeed, self.overspeed = self.overspeed, bool(np.any(dq > self._dq_max))
+        tripped = self._pace.tripped(dq)
+        was_overspeed, self.overspeed = self.overspeed, bool(tripped)
         if self.overspeed and not was_overspeed:
-            fastest = int(np.argmax(dq / self._dq_max))
+            fastest = tripped[0]
             self.complain(f'Joint {fastest} of the arm at {self.ip} runs at {dq[fastest]:.2f} rad/s; standing down')
 
     @property
@@ -403,20 +349,14 @@ class _Arm(DriverRun[command.CommandType]):
         A move the firmware is planning owns the setpoint until it arrives: it is making its own trajectory
         there, and a setpoint moved under it would be a new move every tick.
         """
-        grip_step = float(np.clip(self._grip_wanted - self._grip_target, -self._grip_step_max, self._grip_step_max))
-        if grip_step:
-            self._grip_target, self._grip_unsent = self._grip_target + grip_step, True
+        grip = self._pace.grip_step(self._grip_target, self._grip_wanted)
+        if grip != self._grip_target:
+            self._grip_target, self._grip_unsent = grip, True
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
-        step = np.clip(self._wanted - self._target, -self._step_max, self._step_max)
-        if not np.any(step):
-            return
-        target = self._target + step
-        if self._guard is not None:  # the guard stops or slows the step, and keeps its direction
-            target = self._guard.step(self._target, self.q, target, 1.0 / _HZ)
-            if np.array_equal(target, self._target):
-                return
-        self._target, self._arm_unsent = target, True
+        target = self._pace.stream_step(self._target, self.q, self._wanted, self._guard)
+        if not np.array_equal(target, self._target):
+            self._target, self._arm_unsent = target, True
 
     @property
     def asked_pose(self) -> geom.Transform3D:
@@ -487,30 +427,20 @@ class _Arm(DriverRun[command.CommandType]):
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its joints
         # are position-servoed, so `PositionControl` names the law already running.
         command.require_native_mode(cmd, 'Trossen')
-        match cmd:
-            # A streamed delta adds to the last command, not to the joints read back: the arm settles below
-            # its command under gravity, so a delta added to the reading lowers the command by the sag each
-            # tick and walks the arm down while the operator holds still (the exception `JointDelta` states).
+        # A streamed delta adds to the last command, not to the joints read back: the arm settles below
+        # its command under gravity, so a delta added to the reading lowers the command by the sag each
+        # tick and walks the arm down while the operator holds still (the exception `JointDelta` states).
+        target = command.joint_target(
+            cmd,
+            len(TROSSEN_JOINT_NAMES),
+            start_q=lambda: self._target if streamed else self.q,
+            start_pose=lambda: self.asked_pose if streamed else self.ee_pose,
+            ik=lambda pose: self._ik(pose, streamed=streamed),
+        )
+        if isinstance(cmd, command.JointPosition | command.JointDelta):
             # A joint-space target moves the arm off whatever pose a Cartesian stream last asked for, so
             # the anchor the next Cartesian step measures from is where those joints put the end effector.
-            case command.JointPosition(positions):
-                target, self._anchor = np.asarray(positions, dtype=np.float64), None
-            case command.JointDelta(velocities=delta):
-                step = np.asarray(delta, dtype=np.float64)
-                if step.shape != (len(TROSSEN_JOINT_NAMES),):  # one number would broadcast across every joint
-                    raise ValueError(f'{cmd} moves {step.size} joints, not {len(TROSSEN_JOINT_NAMES)}')
-                target = (self._target if streamed else self.q) + step
-                self._anchor = None
-            case command.CartesianPosition(pose):
-                target = self._ik(pose, streamed=streamed)
-            case command.CartesianDelta() as delta_cmd:
-                from_pose = self.asked_pose if streamed else self.ee_pose
-                target = self._ik(delta_cmd.apply(from_pose), streamed=streamed)
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
-        # A shorter target broadcasts across the limits and moves every joint; a NaN clips to itself.
-        if target.shape != (len(TROSSEN_JOINT_NAMES),) or not np.all(np.isfinite(target)):
-            raise ValueError(f'{cmd} asks the arm for {target}, and not for {len(TROSSEN_JOINT_NAMES)} finite joints')
+            self._anchor = None
         clipped = np.clip(target, self._q_lower, self._q_upper)
         # The nearest joints the arm can hold are still worth moving to -- a leader pushed past the
         # follower's range should carry it as far as the range goes -- but the operator hears about it.
@@ -659,7 +589,7 @@ class _Arm(DriverRun[command.CommandType]):
         arrived = MoveStatus.ARRIVED if np.array_equal(target, joints) else MoveStatus.BOUNDED
         self._target = self._wanted = target
         self._anchor = self._travel_to = None
-        self._goal_time = max(_MIN_MOVE_TIME_S, float(np.max(np.abs(target - self.q))) / _MOVE_SPEED)
+        self._goal_time = self._pace.move_time(self.q, target)
         self._arm_unsent = True
         logger.info(f'The arm at {self.ip} travels to {what}, in {self._goal_time:.1f} s')
         deadline = self.clock.now() + _MOVE_TIMEOUT_S
@@ -696,12 +626,11 @@ class _Arm(DriverRun[command.CommandType]):
         with pimm.calls.raise_to(call):
             asked = self._target_of(command.in_base_frame(call.request, self._base_pose), streamed=False)
             target = self._guarded(asked)
-            travel = float(np.max(np.abs(target - self.q)))
+            self._goal_time = self._pace.move_time(self.q, target)
             self._target = self._wanted = target
             # The arm ends this move where the plan puts it, so that is what the next Cartesian step
             # measures from, and nothing is owed the rest of a travel the move interrupted.
             self._anchor = self._travel_to = None
-            self._goal_time = max(_MIN_MOVE_TIME_S, travel / _MOVE_SPEED)
             self._arm_unsent, self._receipt = True, receipt
             arrived = MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED
             self.moves.accept(call, target, self._arrived_tol, self.clock.now(), _MOVE_TIMEOUT_S, arrived)
@@ -920,7 +849,7 @@ class Robot(pimm.ControlSystem):
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
         self.sync_grip = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
-        self.state = pimm.ControlSystemEmitter[TrossenState](self)
+        self.state = pimm.ControlSystemEmitter[SixJointState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
         # The joints and the grip that the controller took last, with each state the run publishes
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)

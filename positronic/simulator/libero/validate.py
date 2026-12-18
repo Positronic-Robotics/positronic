@@ -125,17 +125,22 @@ def _check_serve(env: LiberoEnv, token: dict) -> None:
 
 def _check_grip(env: LiberoEnv, token: dict) -> None:
     """Drive the gripper to both stops and assert the observed ``grip`` reaches the [0, 1] closure extremes —
-    the open command (0) settles near 0, the closed command (1) near 1."""
+    the open command (0) settles near 0, the closed command (1) near 1. A grip that is not finite between them keeps
+    the gripper open."""
     out = _reset(env, token)
     for _ in range(40):
         out = _step(env, protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.0))
     opened = out[protocol.FRAME_OBS][protocol.OBS_GRIP]
     assert opened < 0.05, f'open grip {opened}'
+    for _ in range(10):
+        out = _step(env, protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, float('nan')))
+    kept = out[protocol.FRAME_OBS][protocol.OBS_GRIP]
+    assert kept < 0.05, f'grip {kept} after 10 grips that are not finite'
     for _ in range(40):
         out = _step(env, protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 1.0))
     closed = out[protocol.FRAME_OBS][protocol.OBS_GRIP]
     assert closed > 0.95, f'closed grip {closed}'
-    print('  grip normalization: OK (open < 0.05, closed > 0.95)')
+    print('  grip normalization: OK (open < 0.05, kept open on a grip that is not finite, closed > 0.95)')
 
 
 def _check_action_inverse(env: LiberoEnv, token: dict, ctype: str, key: str, goal_payload, atol: float = _ATOL) -> None:

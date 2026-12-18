@@ -30,7 +30,7 @@ from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import Episode, EpisodeWriter
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAMERA_MATRIX, CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm import RobotStatus
@@ -3926,6 +3926,55 @@ def test_episode_statics_carry_the_meta_of_each_arm_keyed_by_its_joint_signal():
             list(loop)
     static = dataset.episodes[-1].static
     assert static[roboarm_keys.GRAVITY_COMP_FACTOR] == {left: [1.0, 1.1, 1.4], right: [1.0, 1.2, 1.3]}
+
+
+def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_beside_its_meta():
+    first, last = ([[focal, 0.0, 656.0], [0.0, focal, 359.5], [0.0, 0.0, 1.0]] for focal in (531.5, 532.1))
+    cameras = {keys.EXTERIOR_IMAGE: {'driver': 'sdk'}, keys.WRIST_IMAGE: {'driver': 'sdk'}}
+    with pimm.World(virtual_time=True) as world:
+        device = Passive()
+        state_out = pimm.ControlSystemEmitter(device)
+        open_meta = {name: pimm.ControlSystemEmitter(device) for name in cameras}
+        embodiment = Embodiment(
+            descriptor='robot',
+            observations={keys.ROBOT_STATE: Observation(state_out, Serializers.robot_state)},
+            commands={
+                keys.ROBOT_COMMAND: Command(pimm.FakeReceiver(device), Serializers.robot_command),
+                keys.TARGET_GRIP: Command(pimm.FakeReceiver(device), None),
+            },
+            prepare_handlers={},
+            static_meta={**ROBOT_STATIC_META, CAMERAS: cameras},
+            meta_source=None,
+            camera_meta_sources=open_meta,
+            simulated=True,
+        )
+        dataset = MemoryDataset()
+        harness = Harness(embodiment)
+        wire.wire_embodiment(world, harness, embodiment)
+        caller = world.pair(harness.perform_task)
+        done = world.pair(harness.done)
+        loop = world.start([harness, device])
+        try:
+            state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: first})
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: last})
+            answer = caller(Rollout(Task('move', None), FramedPolicy(RIG_FRAMES), dataset))
+            next(loop)
+            done.emit({eval_keys.SUCCESS: True})
+            while not answer.done():
+                next(loop)
+            assert answer.result()[eval_keys.TERMINATED] is True
+        finally:
+            world.request_stop()
+            list(loop)
+    assert dataset.episodes[-1].static[CAMERAS] == {
+        keys.EXTERIOR_IMAGE: {'driver': 'sdk', CAMERA_MATRIX: last},
+        keys.WRIST_IMAGE: {'driver': 'sdk'},
+    }
+    assert embodiment.static_meta[CAMERAS] == {
+        keys.EXTERIOR_IMAGE: {'driver': 'sdk'},
+        keys.WRIST_IMAGE: {'driver': 'sdk'},
+    }
 
 
 def test_real_sleep_stops_at_episode_deadline(episode_harness):
