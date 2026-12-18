@@ -28,8 +28,8 @@ import numpy as np
 from positronic import geom
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
+from positronic.simulator.libero.keys import OSC_SCALE
 from positronic.simulator.libero.launcher import serve_libero
-from positronic.vendors.openpi import LIBERO_OSC_SCALE
 
 _ROTMAT = geom.Rotation.Representation.ROTATION_MATRIX
 _SETTLE_STEPS = 10  # let objects fall and settle after the scene loads, matching the openvla/openpi replay ritual
@@ -37,7 +37,7 @@ _SETTLE_STEPS = 10  # let objects fall and settle after the scene loads, matchin
 
 def _physical_delta(delta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Un-normalize an OSC ``delta`` ([-1, 1]) into the world-frame per-step pose delta ``(Δpos, Δrot matrix)``."""
-    physical = np.asarray(delta, dtype=float) * LIBERO_OSC_SCALE
+    physical = np.asarray(delta, dtype=float) * OSC_SCALE
     delta_rot = np.asarray(geom.Rotation.from_rotvec(physical[3:]).to(_ROTMAT)).reshape(3, 3)
     return physical[:3], delta_rot
 
