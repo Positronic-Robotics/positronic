@@ -16,8 +16,13 @@ See [Model Selection Guide](../../../docs/model-selection.md) for comparison.
 | **Inference** | Consumer GPU (4GB+) | RTX 3060, 4060, or similar |
 | **Development** | CPU acceptable | For testing (slower inference) |
 
-Training reads the videos of a dataset with `torchcodec`, which loads the FFmpeg libraries of the host, versions 4
-to 7. On Ubuntu, install the `ffmpeg` package.
+On Linux aarch64, the `lerobot_0_3_3` extra installs the CUDA 13.0 build of `torch` 2.9.1 and `torchvision` 0.24.1.
+A GPU there needs a driver that supports CUDA 13.0, such as the driver of JetPack 7.
+
+LeRobot installs `torchcodec` on Linux x86_64 and macOS arm64, and training reads the videos of a dataset with it.
+`torchcodec` loads the FFmpeg libraries of the host, versions 4 to 7. On Ubuntu, install the `ffmpeg` package.
+Where LeRobot installs no `torchcodec`, such as on Linux aarch64, training reads the videos with PyAV. The PyAV wheels
+include FFmpeg.
 
 ## Quick Start
 
