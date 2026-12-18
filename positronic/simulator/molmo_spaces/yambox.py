@@ -11,7 +11,6 @@ Usage: ``python -m positronic.simulator.molmo_spaces.yambox <episode dir> <layou
 import argparse
 import json
 import subprocess
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from pathlib import Path
@@ -22,6 +21,7 @@ from eval_vocabulary.timeline import EMITTED_WORLD
 
 from positronic import keys
 from positronic.simulator.molmo_spaces import launcher
+from positronic.simulator.molmo_spaces.yam_layout import rig_fields
 from positronic.simulator.robolab import yam_spec
 
 LAYOUTS_DIR = Path(__file__).resolve().parents[2] / 'assets' / 'yambox_layouts'
@@ -56,26 +56,6 @@ RIG_DRIVES = {
 }
 # None keeps the drives of the upstream MolmoSpaces arm model.
 DRIVES = {DriveMode.UPSTREAM: None, DriveMode.RIG: RIG_DRIVES}
-
-
-def _joint2_above_base_frame() -> float:
-    pos, _, _ = yam_spec.UrdfChain(ET.parse(yam_spec.I2RT_URDF).getroot(), 'link2').kinematics([0.0, 0.0])
-    return float(pos[2])
-
-
-def rig_fields(stand_height: float) -> dict[str, Any]:
-    """The rig fields of ``RigYamRobotConfig``, with the plate bottom ``stand_height`` above the floor."""
-    return {
-        'mount_y': yam_spec.MOUNT_Y,
-        'plate_size': yam_spec.PLATE_SIZE,
-        'plate_thickness': yam_spec.PLATE_THICKNESS,
-        'plate_center_x': yam_spec.PLATE_CENTER_X,
-        'joint2_above_plate_top': _joint2_above_base_frame() - yam_spec.BASE_UNDER_PLATE_TOP,
-        'stand_x': yam_spec.STAND_X,
-        'stand_y': yam_spec.STAND_Y,
-        'stand_height': stand_height,
-        'finger_boxes': yam_spec.FINGER_BOXES,
-    }
 
 
 def replay(episode: Path, layout: Path, source: JointSource, drives: DriveMode, seed: int | None) -> dict[str, Any]:
