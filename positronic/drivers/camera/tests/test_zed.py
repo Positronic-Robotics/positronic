@@ -282,6 +282,13 @@ class DroppingSdk:
         return ErrorCode.INVALID_FUNCTION_CALL
 
 
+# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
+ZERO_FILL_BGRA = (0, 135, 0, 255)
+
+
+RIGHT_VIEW = 'right'
+
+
 # The principal points of the rectified left and right lens that `FakeCamera` gives
 LEFT_CX, RIGHT_CX, CY = 656.0, 640.0, 359.5
 
@@ -290,13 +297,6 @@ def _lens(opens: int, cx: float) -> types.SimpleNamespace:
     """The rectified lens of the SDK at its open number ``opens``: each open adds 0.25 px to the focal length."""
     focal = 532.0 + 0.25 * opens
     return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
-
-
-# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
-ZERO_FILL_BGRA = (0, 135, 0, 255)
-
-
-RIGHT_VIEW = 'right'
 
 
 def _right_scene(scene: np.ndarray) -> np.ndarray:
