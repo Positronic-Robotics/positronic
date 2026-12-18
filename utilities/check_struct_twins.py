@@ -1,7 +1,8 @@
 """Fail a change that makes a struct a near-copy of another struct, in this tree or in another tree.
 
 A pair passes when one struct carries `# NOLINT(dup_struct): <reason>` with the name of the other, or when the list
-names it as a twin that waits for clean-up. The list only shrinks.
+names it as a twin that waits for clean-up. The list only shrinks, and the change that adds the list lists only
+the pairs that match at its base.
 
 Usage, in a git checkout:
   check_struct_twins.py --base REF [--direct] [--tree PATH[@REV]]... [--list FILE]   # the pairs the range creates
@@ -98,18 +99,27 @@ def new_pairs(now: dict[Ref, Struct], then: dict[Ref, Struct], weight: dict[str,
 
 
 STALE = 'no longer matches; remove its entry'
+NOT_AT_BASE = 'does not match at the base; the change that adds the list lists only the pairs of the base'
 
 
-def check(trees: list[Tree], listed: list[frozenset[Ref]], added: list[frozenset[Ref]], list_name: str) -> int:
+def check(
+    trees: list[Tree],
+    listed: list[frozenset[Ref]],
+    added: list[frozenset[Ref]],
+    first: list[frozenset[Ref]],
+    list_name: str,
+) -> int:
     """Report each new pair, each entry that the change adds, and each entry whose pair the change makes unmatched.
 
-    Only a change that adds, removes or alters a class can make a pair, so only then are the trees read whole.
+    `first` holds the entries of a list that the change adds: each of them must match at the base. Only a change that
+    adds, removes or alters a class, or that adds the list, can make a pair or list one, so only then are the trees
+    read whole.
     """
     by_tree = {tree.name: tree for tree in trees}
     # An entry of a tree that this run does not read is not judged.
     judged = [refs for refs in listed if all(ref.tree in by_tree for ref in refs)]
     lines = [entry_line(list_name, refs, 'is new here; the list only shrinks') for refs in added]
-    if not any(tree.touched() for tree in trees):
+    if not first and not any(tree.touched() for tree in trees):
         for refs in judged:
             if not all(ref.name in {raw.name for raw in by_tree[ref.tree].classes(ref.path)} for ref in refs):
                 lines.append(entry_line(list_name, refs, STALE))
@@ -135,6 +145,10 @@ def check(trees: list[Tree], listed: list[frozenset[Ref]], added: list[frozenset
                 f'::warning title={RULE}::{where}:{s.line}: {pair}. '
                 f'Neither struct is in {subject}, so {owners} must mark or fix the pair.'
             )
+    for refs in (refs for refs in judged if refs in first):
+        a, b = (then.get(ref) for ref in sorted(refs))
+        if a is None or b is None or score(a, b, weight)[0] < MIN_SCORE:
+            lines.append(entry_line(list_name, refs, NOT_AT_BASE))
     for refs in judged:
         a, b = (now.get(ref) for ref in sorted(refs))
         # Like a new pair, a listed pair is scored again only where the change alters one of its structs.
@@ -156,15 +170,21 @@ def report(lines: list[str]) -> int:
     return 1 if lines else 0
 
 
-def list_entries(listing: Path, rev: str | None, cwd: Path) -> tuple[list[frozenset[Ref]], list[frozenset[Ref]]]:
-    """The pairs of the list, and those that the change adds. A list of another checkout adds none."""
+def list_entries(
+    listing: Path, rev: str | None, cwd: Path
+) -> tuple[list[frozenset[Ref]], list[frozenset[Ref]], list[frozenset[Ref]]]:
+    """The pairs of the list, those that the change adds to it, and all of them where the change adds the list.
+
+    A list of another checkout adds none."""
     listed = twins(listing.read_text(), listing.name) if listing.exists() else []
     if rev is None or not listing.is_relative_to(cwd.resolve()):
-        return listed, []
+        return listed, [], []
     path = PurePosixPath(listing.relative_to(cwd.resolve()))
     blob = files_at(rev, [path], cwd).get(path)
-    then = listed if blob is None else twins(blob.decode(), listing.name)  # the change that adds the list adds none
-    return listed, [refs for refs in listed if refs not in then]
+    if blob is None:
+        return listed, [], listed
+    then = twins(blob.decode(), listing.name)
+    return listed, [refs for refs in listed if refs not in then], []
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -183,8 +203,8 @@ def main(argv: list[str] | None = None) -> int:
         root, _, since = spec.partition('@')
         trees.append(Tree(Path(root), since or None, changed_files(since, True, Path(root)) if since else []))
     listing = args.list.resolve() if args.list else None
-    listed, added = list_entries(listing, rev, cwd) if listing else ([], [])
-    return check(trees, listed, added, listing.name if listing else '')
+    listed, added, first = list_entries(listing, rev, cwd) if listing else ([], [], [])
+    return check(trees, listed, added, first, listing.name if listing else '')
 
 
 if __name__ == '__main__':

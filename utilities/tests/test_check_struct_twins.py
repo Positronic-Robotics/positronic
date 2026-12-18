@@ -363,6 +363,16 @@ def test_the_change_that_adds_the_list_adds_no_entry(tmp_path: Path, run: Run):
     assert run(repo, '--base', base, listing=repo / 'lists' / 'struct_twins.toml') == (0, '')
 
 
+def test_the_list_that_a_change_adds_takes_no_pair_that_the_base_lacks(tmp_path: Path, run: Run):
+    repo = _repo(tmp_path / 'app', 'app')
+    entry = '[[pair]]\nstructs = ["app:pkg/arm.py:Arm", "app:pkg/hand.py:Hand"]\nreason = "clean-up"\n'
+    base = _commit(repo, {'pkg/arm.py': ARM, 'pkg/order.py': OTHER})
+    _commit(repo, {'pkg/hand.py': HAND, 'lists/struct_twins.toml': entry})
+    status, out = run(repo, '--base', base, listing=repo / 'lists' / 'struct_twins.toml')
+    assert status == 1
+    assert "the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand'] does not match at the base" in out
+
+
 def test_a_change_that_deletes_a_listed_struct_finds_the_stale_entry(tmp_path: Path, run: Run):
     repo = _repo(tmp_path / 'app', 'app')
     (tmp_path / 'struct_twins.toml').write_text(
