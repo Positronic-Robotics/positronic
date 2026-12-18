@@ -106,6 +106,14 @@ def test_a_file_with_carriage_return_line_ends_gives_its_classes(newline: str):
     assert [(raw.name, raw.line, raw.nolint) for raw in found] == [('Outer', 1, 'not Inner'), ('Outer.Inner', 2, None)]
 
 
+@pytest.mark.parametrize(
+    'source',
+    [b'# a comment\rclass A:\r    x: int\r', b'\xef\xbb\xbfclass A:\n    x: int\n', b'class\\\n  A:\n    x: int\n'],
+)
+def test_a_class_is_found_after_each_line_end_a_byte_order_mark_and_a_line_continuation(source: bytes):
+    assert [raw.name for raw in struct_twins.classes_of(source, 'm.py')] == ['A']
+
+
 NESTED = (
     'class Outer:\n    def method(self):\n        return 2\n    class Inner:\n        a: int\n'
     'def build():\n    if True:\n        try:\n            pass\n        except ValueError:\n'

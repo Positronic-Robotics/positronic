@@ -44,7 +44,7 @@ class Kind(enum.Enum):
 
 
 STATEMENT_LISTS = ('body', 'orelse', 'finalbody', 'handlers', 'cases')
-HAS_CLASS = re.compile(rb'^[ \t]*class[ \t]', re.MULTILINE)
+HAS_CLASS = re.compile(rb'\bclass\b')  # a class statement holds the word, whatever its line ends and bytes before it
 NOLINT = re.compile(r'#\s*NOLINT\(dup_struct\):?(.*)')
 WORKERS = 4  # the most processes that read a tree: a shared host keeps its other cores
 FILES_PER_WORKER = 64  # a process for fewer files costs more than it saves
