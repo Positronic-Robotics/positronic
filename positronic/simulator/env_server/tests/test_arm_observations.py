@@ -62,6 +62,16 @@ def test_a_grip_arm_whose_raw_observation_has_no_grip_raises():
         arm_observations(raw, keys.BIMANUAL_ARMS, keys.BIMANUAL_ARMS, _measure)
 
 
+def test_an_arm_whose_env_reports_an_arm_error_is_in_error():
+    raw = {**_raw_arm('left', 6, 0.0), **_raw_arm('right', 6, 0.0)}
+    raw[keys.arm_channel(protocol.OBS_ARM_ERROR, 'left')] = True
+
+    obs = arm_observations(raw, keys.BIMANUAL_ARMS, keys.BIMANUAL_ARMS, _measure)
+
+    assert obs['robot_state.left'].status is RobotStatus.ERROR
+    assert obs['robot_state.right'].status is RobotStatus.AVAILABLE
+
+
 def test_the_pose_is_the_env_pose_at_the_grip_site_that_measure_gives():
     obs = arm_observations(_raw_arm(None, 6, 0.0), keys.ONE_ARM, keys.ONE_ARM, _measure)
 
