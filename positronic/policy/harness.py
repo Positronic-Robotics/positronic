@@ -399,16 +399,6 @@ class _RecordWait:
 
 
 @dataclass(frozen=True)
-class _StereoPair:
-    """The left and the right view of one grab of a stereo camera, as the policy gets them."""
-
-    values: dict[str, Any]
-    capture_ns: int
-    # The emission time of the left view, on the timeline of the policy runtime's clock.
-    frame_ns: int | None
-
-
-@dataclass(frozen=True)
 class _PolicyEnded:
     """What a policy run returned, and the episode time at which it returned."""
 
@@ -501,6 +491,16 @@ _ENDING_FAULTS: dict[FaultKind, dict[str, Any]] = {
         eval_keys.FAULT: FaultKind.OVERHEAT.value,
     },
 }
+
+
+@dataclass(frozen=True)
+class _StereoPair:
+    """The left and the right view of one grab of a stereo camera, as the policy gets them."""
+
+    values: dict[str, Any]
+    capture_ns: int
+    # The emission time of the left view, on the timeline of the policy runtime's clock.
+    frame_ns: int | None
 
 
 class Harness(pimm.ControlSystem):
@@ -716,18 +716,6 @@ class Harness(pimm.ControlSystem):
         self._append({eval_keys.INSTRUCTION: instruction}, self._record_time())
         self._recorded_instruction = instruction
 
-    def _convert_and_record(
-        self,
-        name: str,
-        message: pimm.Message,
-        serializer: Serializer | None,
-        step_ms: dict[str, float] | None = None,
-        timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
-    ) -> dict[str, Any]:
-        values = self._convert(name, message, serializer, step_ms)
-        self._record(message, values, timing)
-        return values
-
     def _convert(
         self, name: str, message: pimm.Message, serializer: Serializer | None, step_ms: dict[str, float] | None
     ) -> dict[str, Any]:
@@ -747,12 +735,14 @@ class Harness(pimm.ControlSystem):
         message: pimm.Message,
         values: dict[str, Any],
         timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
+        at: pimm.Time | None = None,
     ) -> None:
-        """Record ``values``, which the harness converted from ``message``, with the number of the current step."""
+        """Record ``values``, which the harness converted from ``message``, with the number of the current step. On the
+        harness timelines, the sample takes the time of ``message``, or ``at`` where it is given."""
         if self._writer is None:
             return
-        stamp = message.time
-        if not message.updated:
+        stamp = message.time if at is None else at
+        if at is None and not message.updated:
             assert self._clock is not None, 'an episode records only inside run'
             # A held message arrived before this read, so it records at the read.
             stamp = emission_time(self._clock)
@@ -762,6 +752,18 @@ class Harness(pimm.ControlSystem):
         world, wall = (RECEIVED_WORLD, RECEIVED_WALL) if RECEIVED_WORLD in stamp else (EMITTED_WORLD, EMITTED_WALL)
         timestamps = pimm.Time(**message.time, **self._harness_coordinates(stamp[world], stamp[wall]))
         self._append(values, timestamps, timing)
+
+    def _convert_and_record(
+        self,
+        name: str,
+        message: pimm.Message,
+        serializer: Serializer | None,
+        step_ms: dict[str, float] | None = None,
+        timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
+    ) -> dict[str, Any]:
+        values = self._convert(name, message, serializer, step_ms)
+        self._record(message, values, timing)
+        return values
 
     def _time_frame(
         self, name: str, stamps: pimm.Time, emitted_ns: int | None, step_ms: dict[str, float] | None
@@ -785,6 +787,26 @@ class Harness(pimm.ControlSystem):
             self._telemetry.frame_read(wait_ms)
         if driver_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = driver_ms
+
+    def _pair(
+        self, image: str, right: str, timing: Callable[[], AbstractContextManager[object]] = _record_io_span
+    ) -> None:
+        """Keep the left and the right view of stereo camera ``image`` as its newest pair, and record them, where the
+        harness holds both views of a newer grab, by their capture times."""
+        capture_ns = self._capture_ns_by_signal.get(image)
+        if capture_ns is None or capture_ns != self._capture_ns_by_signal.get(right):
+            return
+        if (pair := self._stereo_pairs.get(image)) is not None and pair.capture_ns == capture_ns:
+            return
+        left_values, right_values = self._obs_by_signal[image], self._obs_by_signal[right]
+        assert isinstance(left_values, dict) and isinstance(right_values, dict), 'a view with a capture time has values'
+        # Both views take the pairing time on the harness timelines, so a reader of the record never mixes two grabs.
+        paired_at = None if self._clock is None else emission_time(self._clock)
+        for name in (image, right):
+            if (unpaired := self._unpaired.pop(name, None)) is not None:
+                self._record(*unpaired, timing, at=paired_at)
+        frame_ns = self._frame_ns_by_signal.get(image)
+        self._stereo_pairs[image] = _StereoPair(left_values | right_values, capture_ns, frame_ns)
 
     def _sample(
         self,
@@ -878,24 +900,6 @@ class Harness(pimm.ControlSystem):
         for image, meta in self._statics().get(CAMERAS, {}).items():
             inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
-
-    def _pair(
-        self, image: str, right: str, timing: Callable[[], AbstractContextManager[object]] = _record_io_span
-    ) -> None:
-        """Keep the left and the right view of stereo camera ``image`` as its newest pair, and record them, where the
-        harness holds both views of a newer grab, by their capture times."""
-        capture_ns = self._capture_ns_by_signal.get(image)
-        if capture_ns is None or capture_ns != self._capture_ns_by_signal.get(right):
-            return
-        if (pair := self._stereo_pairs.get(image)) is not None and pair.capture_ns == capture_ns:
-            return
-        left_values, right_values = self._obs_by_signal[image], self._obs_by_signal[right]
-        assert isinstance(left_values, dict) and isinstance(right_values, dict), 'a view with a capture time has values'
-        for name in (image, right):
-            if (unpaired := self._unpaired.pop(name, None)) is not None:
-                self._record(*unpaired, timing)
-        frame_ns = self._frame_ns_by_signal.get(image)
-        self._stereo_pairs[image] = _StereoPair(left_values | right_values, capture_ns, frame_ns)
 
     def _oldest_frame_ns(self) -> int | None:
         """The emission time of the oldest camera frame that the policy gets: for a stereo camera, that of its pair."""
