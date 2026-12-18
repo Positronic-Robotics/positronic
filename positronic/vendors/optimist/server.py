@@ -237,7 +237,7 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
     checker_model=cfn.Config(CheckerModel),
     checker_timeout_s=60.0,
     planner_socket=None,
-    planner_budget_s=150.0,
+    call_budget_s=170.0,
     planner_retry_s=2.0,
     max_chunks=5,
     settle=cfn.Config(Settle),
@@ -251,7 +251,7 @@ def optimist_model(
     checker_model: CheckerModel,
     checker_timeout_s: float,
     planner_socket: str | None,
-    planner_budget_s: float,
+    call_budget_s: float,
     planner_retry_s: float,
     max_chunks: int,
     settle: Settle,
@@ -262,13 +262,18 @@ def optimist_model(
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir`, asks the checker
     model `checker_model` at `checker_url` with its answer settings, and waits `checker_timeout_s` for each answer.
     With `planner_socket`, the server also runs the planner mode: it asks Optimist's planner broker on that Unix
-    socket. The broker requests of one chunk call take at most `planner_budget_s`, which stays under the client's call
-    timeout of 180 s. After a failed request, the arms hold `planner_retry_s`. A loop that plays `max_chunks` chunks
-    with no yes ends.
+    socket. One chunk call takes at most `call_budget_s`, under the client's call timeout of 180 s: the broker requests
+    take what the Optimist reply timeout leaves of it. After a failed request, the arms hold `planner_retry_s`. A loop
+    that plays `max_chunks` chunks with no yes ends.
     `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. The load
     reads the graphs, waits for each server, asks the checker one question, reads the settings of the broker, then
     sends Optimist one request, which compiles its model.
     """
+    planner_budget_s = call_budget_s - timeouts.reply_s
+    if planner_socket is not None and planner_budget_s <= 0:
+        raise ValueError(
+            f'call_budget_s ({call_budget_s}) leaves no time for the planner after the Optimist reply timeout'
+        )
     graphs = None if graphs_dir is None else load_task_graphs(Path(graphs_dir))
     optimist_down = (OSError, TimeoutError, WebSocketException, OptimistError)
     _wait_for(lambda: server_metadata(url, timeouts.open_s), optimist_down, f'The Optimist server at {url}')

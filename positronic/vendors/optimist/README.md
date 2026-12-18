@@ -98,8 +98,9 @@ each grasp point, and one line on how each arm moved since the last chunk call. 
   a checker failure, `--model.max_chunks` chunks, or a chunk that the client cuts short, the planner decides again;
 - `Done`: the episode ends, and the rig's answer after the end applies (below).
 
-The decision blocks the chunk call, and the arms hold their last targets while the planner thinks. The broker requests
-of one chunk call take at most `--model.planner_budget_s` (150 s), under the client's call timeout of 180 s. When a
+The decision blocks the chunk call, and the arms hold their last targets while the planner thinks. One chunk call takes
+at most `--model.call_budget_s` (170 s), under the client's call timeout of 180 s. The broker requests of the call take
+what the Optimist reply timeout (`--model.timeouts.reply_s`, 60 s) leaves of it: 110 s by default. When a
 request fails or takes longer, the call answers no chunk, so the arms hold. A decision that takes longer goes on in the
 broker. The next call waits for its reply on the same connection and sends no new decision, so the broker never runs
 two decisions of one episode at once. After a failed request, the adapter asks again `--model.planner_retry_s` (2 s)

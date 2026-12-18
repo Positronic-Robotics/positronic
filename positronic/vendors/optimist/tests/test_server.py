@@ -713,6 +713,12 @@ def test_a_server_with_no_planner_refuses_the_planner_mode(start_server):
             _Client(session).step()
 
 
+def test_a_call_budget_with_no_time_left_for_the_planner_fails_the_load(tmp_path):
+    with pytest.raises(ValueError, match='call_budget_s'):
+        with _model(OptimistStandIn(), planner_socket=str(tmp_path / 'none.sock'), call_budget_s=60.0):
+            pass
+
+
 def test_a_broker_that_does_not_answer_fails_the_load(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'WARMUP_DEADLINE_S', 0.1)
     with pytest.raises(RuntimeError, match='did not become ready'):
