@@ -91,7 +91,7 @@ jobs:
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         run: >-
-          uv run python -m utilities.shard_tests --shards 2 --shard ${{ matrix.shard }}
+          uv run --locked python -m utilities.shard_tests --shards 2 --shard ${{ matrix.shard }}
           --ignore positronic/drivers/roboarm/tests/test_yam.py
           --ignore positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
           --ignore positronic/drivers/roboarm/tests/test_yam_guard.py

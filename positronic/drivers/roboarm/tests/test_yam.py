@@ -2644,9 +2644,11 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
         # A face reaches past the cover of its points only between them, where an edge of an obstacle can meet it
         allowed = 0.0025 if name in FINGERTIP_BODIES else 0.0045
         radius = shape.cover_m + allowed
+        checked_mesh = False
         for g in meshes:
             if model.geom_type[g] != mj.mjtGeom.mjGEOM_MESH:
                 continue
+            checked_mesh = True
             mesh = model.geom_dataid[g]
             vertices = (
                 model.mesh_vert[model.mesh_vertadr[mesh] :][: model.mesh_vertnum[mesh]]
@@ -2657,6 +2659,7 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
             assert _mesh_faces_covered(vertices, faces, points, radius, 0.004), (
                 f'a mesh face of {name} is out of the cover of its points'
             )
+        assert checked_mesh, f'no mesh geom found for {name}'
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():

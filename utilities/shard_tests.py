@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -27,12 +28,19 @@ def discover_test_files(root: Path = ROOT, extra_ignores: Sequence[str] = ()) ->
     pytest_cfg = data['tool']['pytest']['ini_options']
     testpaths: list[str] = list(pytest_cfg.get('testpaths', ['.']))
     patterns: list[str] = list(pytest_cfg.get('python_files', ['test_*.py', '*_test.py']))
-    addopts: list[str] = list(pytest_cfg.get('addopts', []))
+    raw_addopts = pytest_cfg.get('addopts', [])
+    addopts: list[str] = shlex.split(raw_addopts) if isinstance(raw_addopts, str) else list(raw_addopts)
 
     ignored: list[Path] = []
-    for opt in addopts:
+    idx = 0
+    while idx < len(addopts):
+        opt = addopts[idx]
         if opt.startswith('--ignore='):
             ignored.append(Path(opt.removeprefix('--ignore=')))
+        elif opt == '--ignore' and idx + 1 < len(addopts):
+            ignored.append(Path(addopts[idx + 1]))
+            idx += 1
+        idx += 1
     for opt in extra_ignores:
         ignored.append(Path(opt))
 
@@ -83,6 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.list:
         for path in selected:
             print(path.as_posix())
+        return 0
+    if not selected:
         return 0
 
     pytest_args = list(args.pytest_args)
