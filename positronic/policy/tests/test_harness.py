@@ -3928,8 +3928,12 @@ def test_episode_statics_carry_the_meta_of_each_arm_keyed_by_its_joint_signal():
     assert static[roboarm_keys.GRAVITY_COMP_FACTOR] == {left: [1.0, 1.1, 1.4], right: [1.0, 1.2, 1.3]}
 
 
-def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_beside_its_meta():
-    first, last = ([[focal, 0.0, 656.0], [0.0, focal, 359.5], [0.0, 0.0, 1.0]] for focal in (531.5, 532.1))
+FIRST_MATRIX, LAST_MATRIX = ([[focal, 0.0, 656.0], [0.0, focal, 359.5], [0.0, 0.0, 1.0]] for focal in (531.5, 532.1))
+
+
+def _run_with_a_camera_opened_twice(policy: StubPolicy, dataset: MemoryDataset) -> Embodiment:
+    """Run one episode of ``policy`` on a rig whose exterior camera sends a camera matrix at each of two opens, and
+    whose wrist camera sends none. Return the embodiment."""
     cameras = {keys.EXTERIOR_IMAGE: {'driver': 'sdk'}, keys.WRIST_IMAGE: {'driver': 'sdk'}}
     with pimm.World(virtual_time=True) as world:
         device = Passive()
@@ -3948,7 +3952,6 @@ def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_b
             camera_meta_sources=open_meta,
             simulated=True,
         )
-        dataset = MemoryDataset()
         harness = Harness(embodiment)
         wire.wire_embodiment(world, harness, embodiment)
         caller = world.pair(harness.perform_task)
@@ -3956,9 +3959,9 @@ def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_b
         loop = world.start([harness, device])
         try:
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
-            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: first})
-            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: last})
-            answer = caller(Rollout(Task('move', None), FramedPolicy(RIG_FRAMES), dataset))
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: FIRST_MATRIX})
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: LAST_MATRIX})
+            answer = caller(Rollout(Task('move', None), policy, dataset))
             next(loop)
             done.emit({eval_keys.SUCCESS: True})
             while not answer.done():
@@ -3967,14 +3970,33 @@ def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_b
         finally:
             world.request_stop()
             list(loop)
+    return embodiment
+
+
+def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_beside_its_meta():
+    dataset = MemoryDataset()
+    embodiment = _run_with_a_camera_opened_twice(FramedPolicy(RIG_FRAMES), dataset)
     assert dataset.episodes[-1].static[CAMERAS] == {
-        keys.EXTERIOR_IMAGE: {'driver': 'sdk', CAMERA_MATRIX: last},
+        keys.EXTERIOR_IMAGE: {'driver': 'sdk', CAMERA_MATRIX: LAST_MATRIX},
         keys.WRIST_IMAGE: {'driver': 'sdk'},
     }
     assert embodiment.static_meta[CAMERAS] == {
         keys.EXTERIOR_IMAGE: {'driver': 'sdk'},
         keys.WRIST_IMAGE: {'driver': 'sdk'},
     }
+
+
+def test_the_policy_gets_the_meta_of_each_camera_under_its_camera_meta_key_and_the_episode_records_no_such_signal():
+    dataset, policy = MemoryDataset(), FramedPolicy(RIG_FRAMES)
+    _run_with_a_camera_opened_twice(policy, dataset)
+    observed = {
+        name: value for name, value in policy.observations[0].items() if name.startswith(keys.CAMERA_META_PREFIX)
+    }
+    assert observed == {
+        keys.camera_meta_of(keys.EXTERIOR_IMAGE): {'driver': 'sdk', CAMERA_MATRIX: LAST_MATRIX},
+        keys.camera_meta_of(keys.WRIST_IMAGE): {'driver': 'sdk'},
+    }
+    assert not any(name.startswith(keys.CAMERA_META_PREFIX) for name, _, _ in dataset.episodes[-1].records)
 
 
 def test_real_sleep_stops_at_episode_deadline(episode_harness):

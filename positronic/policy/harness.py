@@ -821,6 +821,8 @@ class Harness(pimm.ControlSystem):
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         if (bounds := self._arm_statics().get(WORKSPACE_BOUNDS)) is not None:
             inputs[WORKSPACE_BOUNDS] = bounds
+        for image, meta in self._statics().get(CAMERAS, {}).items():
+            inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
 
     def _step(

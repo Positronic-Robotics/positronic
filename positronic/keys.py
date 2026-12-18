@@ -152,11 +152,19 @@ DEPTH_PREFIX = 'depth.'
 RIGHT_PREFIX = 'right.'
 EXTERIOR_RIGHT = f'{RIGHT_PREFIX}exterior'
 EXTERIOR_RIGHT_2 = f'{RIGHT_PREFIX}exterior_2'
+# The prefix of the meta of a camera, which the harness gives a policy under the name of the camera's image key.
+CAMERA_META_PREFIX = 'camera_meta.'
 # The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
-ON_ASK_PREFIXES = (DEPTH_PREFIX, RIGHT_PREFIX)
+ON_ASK_PREFIXES = (DEPTH_PREFIX, RIGHT_PREFIX, CAMERA_META_PREFIX)
 
 
 def right_of(image: str) -> str:
     """The key of the right view of the stereo camera whose image key is ``image``: ``image.exterior`` gives
     ``right.exterior``."""
     return RIGHT_PREFIX + image.removeprefix(IMAGE_PREFIX)
+
+
+def camera_meta_of(image: str) -> str:
+    """The key of the meta of the camera whose image key is ``image``: ``image.exterior`` gives
+    ``camera_meta.exterior``."""
+    return CAMERA_META_PREFIX + image.removeprefix(IMAGE_PREFIX)
