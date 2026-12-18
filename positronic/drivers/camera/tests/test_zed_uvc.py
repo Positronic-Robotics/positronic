@@ -15,7 +15,6 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock
-from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
 from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
 from positronic.drivers.camera.zed_calibration import (
@@ -483,7 +482,7 @@ def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]
         images = [(stamp, data) for stamp, data in frames.emitted if not isinstance(data, pimm.SignalError)]
         if images:
             stamp, data = images[0]
-            return stamp, Serializers.camera_images(data)
+            return stamp, data.array
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
         assert clock.now() < 1.0, 'no image in 1 s'
