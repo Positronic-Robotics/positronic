@@ -82,9 +82,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
+        runner: [github-ubuntu]
         python: ['3.11', '3.12', '3.13']
         include:
-          - {os: macos-latest, python: '3.13'}
+          - {os: macos-latest, runner: github-macos, python: '3.13'}
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -105,8 +106,7 @@ jobs:
         # The report lists the 30 slowest test phases of 30 s or more.
         run: >-
           uv run pytest --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
-          --enforce-time-budget
-          --time-budget-runner=${{ matrix.os == 'macos-latest' && 'github-macos' || 'github-ubuntu' }}
+          --enforce-time-budget --time-budget-runner=${{ matrix.runner }}
 
       - name: Run Dream adapter tests with the SDK
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
@@ -245,7 +245,7 @@ jobs:
           uv venv --python ${{ matrix.python }} /tmp/evals-package
           uv pip install --python /tmp/evals-package --find-links /tmp/evals-wheels positronic-evals pytest
       - name: Run the package tests
-        run: /tmp/evals-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib evals/positronic_evals/tests
+        run: /tmp/evals-package/bin/python -I -m pytest --noconftest -p no:cacheprovider -c /dev/null --import-mode=importlib evals/positronic_evals/tests
 
   model-server-packaging:
     needs: changes
@@ -277,7 +277,7 @@ jobs:
       - name: Install test tools and run package tests
         run: |
           uv pip install --python /tmp/model-package pytest
-          /tmp/model-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib model_server/positronic_model_server/tests
+          /tmp/model-package/bin/python -I -m pytest --noconftest -p no:cacheprovider -c /dev/null --import-mode=importlib model_server/positronic_model_server/tests
 
   lerobot:
     needs: changes

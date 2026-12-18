@@ -1,14 +1,13 @@
 """Enforce processor-time caps from ``pyproject.toml`` ``[tool.time_budget]``.
 
-``max_file_cpu_seconds`` caps one test file's processor time (user + system, reaped children included), and
-``max_total_cpu_seconds`` caps the whole run as the sum across files. ``file_allowance`` pins slow legacy files
-above the default cap so regressions in other files fail immediately while pinned files ratchet down over time.
-``runner_factor`` scales every cap for a runner named with ``--time-budget-runner``.
+``max_file_cpu_seconds`` caps each test file's processor time (user, system, and reaped children).
+``max_total_cpu_seconds`` caps the sum across all files in the run.
+``file_allowance`` pins slow files above the default cap so other files fail on regressions.
+``runner_factor`` scales every cap for the runner named by ``--time-budget-runner``.
 
-When ``--enforce-time-budget`` is passed, a file that exceeds its cap is re-measured once alone in a single
-process (``-n 0``) to separate runner contention from a real slowdown; that solo reading decides the file's cap,
-while the total keeps the first reading. With ``--time-budget-warn-only``, cap breaches in a passing run emit
-GitHub Actions warnings instead of failing the run; measurement defects always fail.
+With ``--enforce-time-budget``, a passing run re-measures each breaching file once alone.
+That solo reading decides the file cap, while the total cap keeps the first reading.
+With ``--time-budget-warn-only``, cap breaches emit GitHub Actions warnings; measurement defects still fail.
 """
 
 from __future__ import annotations
@@ -39,7 +38,6 @@ MAX_FILE_CPU_SECONDS = 'max_file_cpu_seconds'
 MAX_TOTAL_CPU_SECONDS = 'max_total_cpu_seconds'
 ALLOWANCE = 'file_allowance'
 RUNNER_FACTOR = 'runner_factor'
-_REQUIRED_FIELDS = (MAX_FILE_CPU_SECONDS, MAX_TOTAL_CPU_SECONDS)
 
 CPU_SECONDS = 'cpu_seconds'
 WALL_SECONDS = 'wall_seconds'
@@ -52,28 +50,21 @@ DEFECTS = 'defects'
 BREACHES = 'breaches'
 EXIT_CODE = 'exit_code'
 ALONE = 'alone_cpu_seconds'
-OVER_CAP = 'these files spend more processor time than one file may'
 
 TOLERATED = (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED)
 
 
-def github_warning(problem: str) -> str:
-    """Format ``problem`` as a GitHub Actions warning annotation."""
-    escaped = problem.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-    return f'::warning title=Test time budget::{escaped}'
-
-
 class BudgetError(Exception):
-    """Raised when ``[tool.time_budget]`` or CLI options are malformed."""
+    """Malformed ``[tool.time_budget]`` table or CLI option."""
 
 
 class NoReadingAlone(Exception):
-    """Raised when re-measuring a breaching file alone produces no valid reading."""
+    """Re-measuring a breaching file alone produced no valid reading."""
 
 
 @dataclass(frozen=True)
 class Budget:
-    """Per-file and total processor-time limits."""
+    """Per-file and total processor-time caps."""
 
     max_file_cpu_seconds: float
     max_total_cpu_seconds: float
@@ -109,12 +100,20 @@ def load(pyproject: Path) -> Budget | None:
     """Read ``[tool.time_budget]`` from ``pyproject``, or return ``None`` if absent."""
     if not pyproject.exists():
         return None
-    table: Any = tomllib.loads(pyproject.read_text()).get('tool', {}).get('time_budget')
+    tool: Any = tomllib.loads(pyproject.read_text(encoding='utf-8')).get('tool', {})
+    if not isinstance(tool, dict):
+        raise BudgetError('[tool] must be a table')
+    table: Any = tool.get('time_budget')
     if table is None:
         return None
     if not isinstance(table, dict):
         raise BudgetError('[tool.time_budget] must be a table')
-    values: dict[str, Any] = {name: _positive_number(name, table.get(name)) for name in _REQUIRED_FIELDS}
+    allowed_fields = frozenset({MAX_FILE_CPU_SECONDS, MAX_TOTAL_CPU_SECONDS, ALLOWANCE, RUNNER_FACTOR})
+    unknown = sorted(set(table) - allowed_fields)
+    if unknown:
+        raise BudgetError(f'[tool.time_budget] has unknown field(s): {", ".join(unknown)}')
+    required_fields = (MAX_FILE_CPU_SECONDS, MAX_TOTAL_CPU_SECONDS)
+    values: dict[str, Any] = {name: _positive_number(name, table.get(name)) for name in required_fields}
     allowance = table.get(ALLOWANCE, {})
     if not isinstance(allowance, dict):
         raise BudgetError(f'[tool.time_budget] {ALLOWANCE} must be a table')
@@ -143,25 +142,21 @@ def exceeds_limit(seconds: float, limit: float) -> bool:
 
 
 def over_cap(
-    by_file: Mapping[str, float], max_file_cpu_seconds: float, allowance: Mapping[str, float] | None = None
+    by_file: Mapping[str, float],
+    max_file_cpu_seconds: float,
+    allowance: Mapping[str, float] | None = None,
+    *,
+    total: float | None = None,
 ) -> list[Breach]:
     """Return all files exceeding their processor-time cap, heaviest first."""
-    total = sum(by_file.values())
+    denominator = sum(by_file.values()) if total is None else total
     caps = allowance or {}
     breaches = [
-        Breach(path, seconds, seconds / total if total > 0 else 0.0, caps.get(path, max_file_cpu_seconds))
+        Breach(path, seconds, seconds / denominator if denominator > 0 else 0.0, caps.get(path, max_file_cpu_seconds))
         for path, seconds in by_file.items()
         if exceeds_limit(seconds, caps.get(path, max_file_cpu_seconds))
     ]
     return sorted(breaches, key=lambda b: b.seconds, reverse=True)
-
-
-def _seconds(value: float) -> str:
-    return f'{value:.1f}s'
-
-
-def _percent(value: float) -> str:
-    return f'{value * 100:.1f}%'
 
 
 class CpuMeter:
@@ -193,7 +188,7 @@ class CpuMeter:
 RULE = (
     f'Rule: no test file spends more processor time than [tool.time_budget] {MAX_FILE_CPU_SECONDS} '
     f'(or its pin in {ALLOWANCE}), and the run spends no more than {MAX_TOTAL_CPU_SECONDS}. '
-    'A file over its cap runs again alone once, and that solo reading decides its cap.'
+    'A passing run re-measures each breaching file once alone; that solo reading decides the file cap.'
 )
 FIX = (
     'Fix: speed up or split each named file. Lower pins in [tool.time_budget] as files get faster; '
@@ -204,6 +199,7 @@ FIX = (
 class TimeBudget:
     """Aggregate per-file processor time on the controller and fail or warn on cap breaches."""
 
+    TOP_REPORTED = 15
     HEAVIEST_REPORTED = 5
 
     def __init__(
@@ -224,6 +220,19 @@ class TimeBudget:
         self._session: pytest.Session | None = None
         self._warn_only = warn_only
 
+    @staticmethod
+    def _seconds(value: float) -> str:
+        return f'{value:.1f}s'
+
+    @staticmethod
+    def _percent(value: float) -> str:
+        return f'{value * 100:.1f}%'
+
+    @staticmethod
+    def _github_warning(problem: str) -> str:
+        escaped = problem.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+        return f'::warning title=Test time budget::{escaped}'
+
     @property
     def by_file(self) -> dict[str, float]:
         return dict(self._by_file)
@@ -243,7 +252,9 @@ class TimeBudget:
 
     def _breaches(self) -> list[Breach]:
         judged = self.by_file | self._alone
-        return over_cap(judged, self._budget.max_file_cpu_seconds, self._budget.file_allowance)
+        return over_cap(
+            judged, self._budget.max_file_cpu_seconds, self._budget.file_allowance, total=sum(self._by_file.values())
+        )
 
     def remeasure_breaches(self) -> None:
         if self._measure_alone is None:
@@ -269,28 +280,32 @@ class TimeBudget:
         total = sum(self._by_file.values())
         if exceeds_limit(total, self._budget.max_total_cpu_seconds):
             found.append(
-                f'the run spent {_seconds(total)} of processor time, over '
-                f'{_seconds(self._budget.max_total_cpu_seconds)} in pyproject.toml [tool.time_budget] '
+                f'the run spent {self._seconds(total)} of processor time, over '
+                f'{self._seconds(self._budget.max_total_cpu_seconds)} in pyproject.toml [tool.time_budget] '
                 f'{MAX_TOTAL_CPU_SECONDS}.'
             )
         breaches = self._breaches()
         if breaches:
-            cap = _seconds(self._budget.max_file_cpu_seconds)
+            cap = self._seconds(self._budget.max_file_cpu_seconds)
             lines = '\n'.join(
-                f'      {b.path}  {self._readings(b.path)}  {_percent(b.share)}  (cap {_seconds(b.allowed_seconds)})'
+                f'      {b.path}  {self._readings(b.path)}  {self._percent(b.share)}  '
+                f'(cap {self._seconds(b.allowed_seconds)})'
                 for b in breaches
             )
-            found.append(f'{OVER_CAP} ({cap} each, unless [tool.time_budget] {ALLOWANCE} pins them higher):\n{lines}')
+            found.append(
+                f'these files spend more processor time than one file may '
+                f'({cap} each, unless [tool.time_budget] {ALLOWANCE} pins them higher):\n{lines}'
+            )
         return found
 
     def problems(self) -> list[str]:
         return self.defects() + self.breach_problems()
 
     def _readings(self, path: str) -> str:
-        first = _seconds(self._by_file[path])
+        first = self._seconds(self._by_file[path])
         if path in self._no_reading_alone:
             return f'{first}, no reading alone ({self._no_reading_alone[path]})'
-        return f'{first}, {_seconds(self._alone[path])} alone' if path in self._alone else first
+        return f'{first}, {self._seconds(self._alone[path])} alone' if path in self._alone else first
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         cpu = getattr(report, CPU_SECONDS, None)
@@ -307,15 +322,17 @@ class TimeBudget:
             return
         self.record(report.nodeid, cpu)
 
-    def _warns(self) -> bool:
+    def _should_warn(self) -> bool:
         passed = self._session is not None and self._session.exitstatus in TOLERATED
         return self._warn_only and passed and not self.defects()
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         self._session = session
-        if exitstatus in (*TOLERATED, pytest.ExitCode.TESTS_FAILED):
-            self.remeasure_breaches()
-        if exitstatus not in TOLERATED or not self.problems():
+        # Only re-measure when all tests passed; failing or timed-out files must not re-run.
+        if session.exitstatus not in TOLERATED:
+            return
+        self.remeasure_breaches()
+        if not self.problems():
             return
         if self._warn_only and not self.defects():
             return
@@ -340,27 +357,27 @@ class TimeBudget:
                 + '\n'
             )
         heaviest = sorted(self.by_file.items(), key=lambda item: item[1], reverse=True)
-        terminalreporter.write_sep('=', 'processor time by file (top 15)')
-        for path, seconds in heaviest[:15]:
+        terminalreporter.write_sep('=', f'processor time by file (top {self.TOP_REPORTED})')
+        for path, seconds in heaviest[: self.TOP_REPORTED]:
             terminalreporter.write_line(f'{path} {seconds:.3f}s (cap {self._budget.cap_for(path):.1f}s)')
         terminalreporter.write_line(f'total {sum(self.by_file.values()):.3f}s across {len(self.by_file)} files')
         for path, cpu in sorted(self._alone.items()):
             terminalreporter.write_line(
-                f'run again alone after breach: {path} {_seconds(self._by_file[path])}, '
-                f'then {_seconds(cpu)} (cap {_seconds(self._budget.cap_for(path))})'
+                f'run again alone after breach: {path} {self._seconds(self._by_file[path])}, '
+                f'then {self._seconds(cpu)} (cap {self._seconds(self._budget.cap_for(path))})'
             )
         problems = self.problems()
         if not problems:
             total = sum(self._by_file.values())
-            headroom = f'{_seconds(total)} of {_seconds(self._budget.max_total_cpu_seconds)}'
-            worst = ', '.join(f'{path} {_seconds(cpu)}' for path, cpu in heaviest[: self.HEAVIEST_REPORTED])
-            cap = _seconds(self._budget.max_file_cpu_seconds)
+            headroom = f'{self._seconds(total)} of {self._seconds(self._budget.max_total_cpu_seconds)}'
+            worst = ', '.join(f'{path} {self._seconds(cpu)}' for path, cpu in heaviest[: self.HEAVIEST_REPORTED])
+            cap = self._seconds(self._budget.max_file_cpu_seconds)
             terminalreporter.write_line(f'time budget: {headroom} processor time; heaviest files (cap {cap}): {worst}')
             return
-        if self._warns():
+        if self._should_warn():
             terminalreporter.write_sep('=', 'test time budget: warning (all tests passed)', yellow=True)
             for problem in problems:
-                terminalreporter.write_line(github_warning(problem))
+                terminalreporter.write_line(self._github_warning(problem))
         else:
             terminalreporter.write_sep('=', 'test time budget', red=True)
             for problem in problems:
@@ -377,10 +394,32 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(WARN_ONLY, action='store_true', help='Emit warnings for cap breaches when all tests pass.')
 
 
+def _solo_forwarded_args(config: pytest.Config) -> tuple[list[str], float]:
+    args: list[str] = []
+    if config.pluginmanager.hasplugin('xdist'):
+        args.extend(['-n', '0'])
+    markexpr = getattr(config.option, 'markexpr', None)
+    if isinstance(markexpr, str):
+        args.extend(['-m', markexpr])
+    keyword = getattr(config.option, 'keyword', None)
+    if isinstance(keyword, str) and keyword:
+        args.extend(['-k', keyword])
+    per_test_timeout = getattr(config.option, 'timeout', None)
+    hard_timeout = 600.0
+    if isinstance(per_test_timeout, int | float) and per_test_timeout > 0:
+        args.append(f'--timeout={per_test_timeout}')
+        hard_timeout = max(hard_timeout, 2.0 * float(per_test_timeout))
+    faulthandler_timeout = config.getini('faulthandler_timeout')
+    if faulthandler_timeout:
+        args.extend(['-o', f'faulthandler_timeout={faulthandler_timeout}'])
+    return args, hard_timeout
+
+
 def measure_alone(config: pytest.Config, path: str) -> float:
-    """Measure ``path`` alone in a single worker process (``-n 0``)."""
+    """Measure ``path`` alone in one process."""
     loaded_by_name = config.pluginmanager.is_registered(sys.modules[__name__])
     plugin = ['-p', __name__] if loaded_by_name else []
+    forwarded, hard_timeout = _solo_forwarded_args(config)
     with tempfile.TemporaryDirectory(prefix='time-budget-alone-') as scratch:
         report = Path(scratch) / 'alone.json'
         cmd = [
@@ -390,26 +429,38 @@ def measure_alone(config: pytest.Config, path: str) -> float:
             *plugin,
             '-p',
             'no:cacheprovider',
-            '-n',
-            '0',
+            *forwarded,
             '-q',
             '--no-header',
             ENFORCE,
             FIRST_READING_ONLY,
+            WARN_ONLY,
             f'{REPORT}={report}',
             path,
         ]
-        child = subprocess.run(cmd, cwd=config.rootpath, capture_output=True, text=True, check=False)
         try:
-            measured = json.loads(report.read_text())
-        except (OSError, ValueError) as error:
+            child = subprocess.run(
+                cmd, cwd=config.rootpath, capture_output=True, text=True, check=False, timeout=hard_timeout
+            )
+        except subprocess.TimeoutExpired as error:
+            raise NoReadingAlone(f'timed out after {hard_timeout:.0f}s') from error
+        try:
+            measured = json.loads(report.read_text(encoding='utf-8'))
+            phases = measured[PHASES]
+            files = measured[FILES]
+            defects = measured[DEFECTS]
+        except (OSError, ValueError, KeyError, TypeError) as error:
             tail = (child.stdout + child.stderr).strip().splitlines()[-1:]
             raise NoReadingAlone(f'exit {child.returncode}, {error}: {" ".join(tail)}') from error
-    if any(phase[OUTCOME] not in ('passed', 'skipped') for phase in measured[PHASES]):
+    if child.returncode != pytest.ExitCode.OK:
+        raise NoReadingAlone(f'exit {child.returncode}')
+    if defects:
+        raise NoReadingAlone('measurement defect in solo run')
+    if any(phase[OUTCOME] not in ('passed', 'skipped') for phase in phases):
         raise NoReadingAlone('a test did not pass')
-    if path not in measured[FILES]:
+    if path not in files:
         raise NoReadingAlone('the run measured no test in it')
-    return float(measured[FILES][path])
+    return float(files[path])
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -420,12 +471,15 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def _configure(config: pytest.Config) -> None:
-    budget = load(config.rootpath / 'pyproject.toml')
     if not config.getoption(ENFORCE):
-        for flag in (REPORT, RUNNER, FIRST_READING_ONLY, WARN_ONLY):
+        for flag in (REPORT, RUNNER):
+            if config.getoption(flag) is not None:
+                raise BudgetError(f'{flag} requires {ENFORCE}')
+        for flag in (FIRST_READING_ONLY, WARN_ONLY):
             if config.getoption(flag):
                 raise BudgetError(f'{flag} requires {ENFORCE}')
         return
+    budget = load(config.rootpath / 'pyproject.toml')
     if budget is None:
         raise BudgetError(f'{ENFORCE} was passed but pyproject.toml declares no [tool.time_budget]')
     budget = budget.for_runner(cast(str | None, config.getoption(RUNNER)))

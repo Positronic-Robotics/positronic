@@ -415,34 +415,27 @@ positronic = [
 
 [tool.time_budget]
 # utilities/time_budget.py enforces these processor-time caps when pytest runs with `--enforce-time-budget`.
-# A file over its cap runs again alone once (`-n 0`), and that solo reading decides its cap.
-# Ratchet: lower a number as a file gets faster; raising a cap requires review.
-max_file_cpu_seconds = 15
-max_total_cpu_seconds = 1900
+# A passing run re-measures each breaching file once alone; that solo reading decides the file cap.
+# Lower a number as a file gets faster; raising a cap requires review.
+max_file_cpu_seconds = 12
+max_total_cpu_seconds = 700
 
-# Every cap is multiplied by the factor of the runner named with `--time-budget-runner`.
+# Scale every cap by the factor of the runner named with `--time-budget-runner`.
 [tool.time_budget.runner_factor]
-github-ubuntu = 2.0
-github-macos = 2.5
+github-ubuntu = 1.5
+github-macos = 2.0
 
-# Legacy files above `max_file_cpu_seconds`, pinned at ~1.35x their baseline CPU reading on a 48-core Linux host
-# with `OPENBLAS_NUM_THREADS=1`. Lower each pin as the file gets faster; remove it once it sits below the default cap.
+# Legacy files above `max_file_cpu_seconds`, sized from GitHub Actions `ubuntu-latest` CPU readings
+# (607s total across 257 files; heaviest unpinned file `pimm/tests/test_world.py` at 9.4s).
+# Lower each pin as the file gets faster; remove it once it falls below the default cap.
 [tool.time_budget.file_allowance]
-"positronic/drivers/roboarm/tests/test_yam.py" = 600
-"positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py" = 300
-"positronic/cli/tests/test_fresh_install.py" = 145
-"positronic/drivers/roboarm/tests/test_cron.py" = 88
-"positronic/dataset_viewer/tests/test_static_export.py" = 75
-"positronic/drivers/roboarm/tests/test_yam_harness.py" = 73
-"positronic/drivers/roboarm/tests/test_yam_guard.py" = 66
-"positronic/cli/eval/tests/test_run_on_the_rig.py" = 43
-"positronic/tests/test_inference.py" = 42
-"positronic/teleop/tests/test_service.py" = 39
-"positronic/simulator/robolab/tests/test_pose_ik.py" = 29
-"pimm/tests/test_world.py" = 25
-"positronic/drivers/roboarm/tests/test_yam_clearance.py" = 24
-"positronic/drivers/camera/tests/test_zed_uvc_fit.py" = 22
-"positronic/drivers/tests/test_webxr.py" = 20
-"positronic/drivers/roboarm/tests/test_arm_to_arm.py" = 20
-"positronic/tests/test_inference_integration.py" = 19
-"positronic/simulator/mujoco/tests/test_sim.py" = 19
+"positronic/drivers/roboarm/tests/test_yam.py" = 160
+"positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py" = 115
+"positronic/dataset_viewer/tests/test_static_export.py" = 52
+"positronic/drivers/roboarm/tests/test_yam_guard.py" = 34
+"positronic/drivers/roboarm/tests/test_yam_harness.py" = 32
+"positronic/drivers/roboarm/tests/test_cron.py" = 30
+"positronic/cli/tests/test_fresh_install.py" = 28
+"positronic/tests/test_inference.py" = 20
+"positronic/cli/eval/tests/test_run_on_the_rig.py" = 20
+"positronic/teleop/tests/test_service.py" = 18
