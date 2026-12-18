@@ -2274,6 +2274,10 @@ def test_a_step_span_carries_the_age_of_each_camera_frame_in_two_parts(tmp_path)
     assert driver + keys.WRIST_IMAGE not in first.attrs
 
 
+LEFT, RIGHT = keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT
+STEREO_EMITS = [(LEFT, 1), (RIGHT, 1), None, (LEFT, 2), None, (RIGHT, 2), None, (RIGHT, 3), None, (LEFT, 3), None]
+
+
 class _ObservedEveryTenMs(Policy):
     """Keep each observation, and ask for the next one 10 ms later."""
 
@@ -2315,10 +2319,6 @@ def _stereo_steps(emits: list[tuple[str, int] | None], steps: int) -> tuple[list
 def _stereo_views(emits: list[tuple[str, int] | None], steps: int) -> list[tuple[int, int]]:
     """The grabs of the left and the right view that each step of ``_stereo_steps`` gives the policy."""
     return _stereo_steps(emits, steps)[0]
-
-
-LEFT, RIGHT = keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT
-STEREO_EMITS = [(LEFT, 1), (RIGHT, 1), None, (LEFT, 2), None, (RIGHT, 2), None, (RIGHT, 3), None, (LEFT, 3), None]
 
 
 def test_a_policy_gets_the_left_and_the_right_view_of_one_grab_and_the_newest_such_pair_while_the_views_differ():
