@@ -1,7 +1,10 @@
 """MolmoSpaces trial parameter keys."""
 
-# Order matches mapping.BenchmarkPath.
-BENCHMARK_DIMENSIONS = ('molmo.suite', 'molmo.scene_dataset', 'molmo.task_config', 'molmo.benchmark')
+# The trial params that name the benchmark, one per component of ``mapping.BenchmarkPath``.
+SUITE = 'molmo.suite'
+SCENE_DATASET = 'molmo.scene_dataset'
+TASK_CONFIG = 'molmo.task_config'
+BENCHMARK = 'molmo.benchmark'
 EPISODE_INDEX = 'molmo.episode_index'
 TASK_HORIZON = 'molmo.task_horizon'  # Simulator horizon in seconds.
 # The horizon in seconds that replaces the horizon of the benchmark. It is absent when the benchmark sets it.
