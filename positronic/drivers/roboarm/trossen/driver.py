@@ -442,30 +442,24 @@ class _Arm(DriverRun[command.CommandType]):
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its joints
         # are position-servoed, so `PositionControl` names the law already running.
         command.require_native_mode(cmd, 'Trossen')
-        match cmd:
-            # A streamed delta adds to the last command, not to the joints read back: the arm settles below
-            # its command under gravity, so a delta added to the reading lowers the command by the sag each
-            # tick and walks the arm down while the operator holds still (the exception `JointDelta` states).
+        joints = len(TROSSEN_JOINT_NAMES)
+        if isinstance(cmd, command.JointDelta) and np.shape(cmd.velocities) != (joints,):
+            # one number would broadcast across every joint
+            raise ValueError(f'{cmd} moves {np.size(cmd.velocities)} joints, not {joints}')
+        if isinstance(cmd, command.JointPosition | command.JointDelta):
             # A joint-space target moves the arm off whatever pose a Cartesian stream last asked for, so
             # the anchor the next Cartesian step measures from is where those joints put the end effector.
-            case command.JointPosition(positions):
-                target, self._anchor = np.asarray(positions, dtype=np.float64), None
-            case command.JointDelta(velocities=delta):
-                step = np.asarray(delta, dtype=np.float64)
-                if step.shape != (len(TROSSEN_JOINT_NAMES),):  # one number would broadcast across every joint
-                    raise ValueError(f'{cmd} moves {step.size} joints, not {len(TROSSEN_JOINT_NAMES)}')
-                target = (self._target if streamed else self.q) + step
-                self._anchor = None
-            case command.CartesianPosition(pose):
-                target = self._ik(pose, streamed=streamed)
-            case command.CartesianDelta() as delta_cmd:
-                from_pose = self.asked_pose if streamed else self.ee_pose
-                target = self._ik(delta_cmd.apply(from_pose), streamed=streamed)
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
-        # A shorter target broadcasts across the limits and moves every joint; a NaN clips to itself.
-        if target.shape != (len(TROSSEN_JOINT_NAMES),) or not np.all(np.isfinite(target)):
-            raise ValueError(f'{cmd} asks the arm for {target}, and not for {len(TROSSEN_JOINT_NAMES)} finite joints')
+            self._anchor = None
+        # A streamed delta adds to the last command, not to the joints read back: the arm settles below
+        # its command under gravity, so a delta added to the reading lowers the command by the sag each
+        # tick and walks the arm down while the operator holds still (the exception `JointDelta` states).
+        target = command.joint_target(
+            cmd,
+            joints,
+            start_q=lambda: self._target if streamed else self.q,
+            start_pose=lambda: self.asked_pose if streamed else self.ee_pose,
+            ik=lambda pose: self._ik(pose, streamed=streamed),
+        )
         clipped = np.clip(target, self._q_lower, self._q_upper)
         # The nearest joints the arm can hold are still worth moving to -- a leader pushed past the
         # follower's range should carry it as far as the range goes -- but the operator hears about it.
