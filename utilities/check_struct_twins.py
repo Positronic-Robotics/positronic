@@ -105,6 +105,18 @@ TOUCHED = 'covers a struct that the change alters; remove the entry, and use one
 DROPPED = 'leaves the list, but it still matches; use one type or mark the pair'
 
 
+def entry_line(list_name: str, refs: frozenset[Ref], what: str) -> str:
+    return f'{list_name}: {RULE}: the pair {[str(ref) for ref in sorted(refs)]} {what}'
+
+
+def report(lines: list[str]) -> int:
+    for line in lines:
+        print(line)
+    if lines:
+        print(f'\n{len(lines)} finding(s).')
+    return 1 if lines else 0
+
+
 def check(trees: list[Tree], listed: list[frozenset[Ref]], base: list[frozenset[Ref]] | None, list_name: str) -> int:
     """Report each new pair, and each entry that the change adds, that covers a struct the change alters, or that
     leaves the list while its pair still matches.
@@ -164,18 +176,6 @@ def check(trees: list[Tree], listed: list[frozenset[Ref]], base: list[frozenset[
         if matches(refs, now) and not marked(a, b):
             lines.append(entry_line(list_name, refs, DROPPED))
     return report(lines)
-
-
-def entry_line(list_name: str, refs: frozenset[Ref], what: str) -> str:
-    return f'{list_name}: {RULE}: the pair {[str(ref) for ref in sorted(refs)]} {what}'
-
-
-def report(lines: list[str]) -> int:
-    for line in lines:
-        print(line)
-    if lines:
-        print(f'\n{len(lines)} finding(s).')
-    return 1 if lines else 0
 
 
 def list_entries(listing: Path, rev: str | None, cwd: Path) -> tuple[list[frozenset[Ref]], list[frozenset[Ref]] | None]:
