@@ -55,7 +55,7 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
+from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
@@ -2272,6 +2272,55 @@ def test_a_step_span_carries_the_age_of_each_camera_frame_in_two_parts(tmp_path)
     assert first.attrs[driver + keys.EXTERIOR_IMAGE] == second.attrs[driver + keys.EXTERIOR_IMAGE] == 21.0
     # A driver that stamps no capture time gives no driver part.
     assert driver + keys.WRIST_IMAGE not in first.attrs
+
+
+class _ObservedEveryTenMs(Policy):
+    """Keep each observation, and ask for the next one 10 ms later."""
+
+    def __init__(self) -> None:
+        self.observations: list[Obs] = []
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        obs = yield
+        while True:
+            self.observations.append(obs)
+            obs = yield Step({}, runtime.time_ns + 10_000_000)
+
+
+def _grab(capture_ns: int) -> pimm.Time:
+    """The stamps of a camera image that the grab at ``capture_ns`` gave."""
+    return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: capture_ns + 1_000_000})
+
+
+def _stereo_views(emits: list[tuple[str, int]], steps: int) -> list[tuple[int, int]]:
+    """The grabs of the left and the right view that each step gives the policy. Before each step, emit the views
+    of ``emits`` that come before the next ``None``; each view shows the number of its grab."""
+    policy = _ObservedEveryTenMs()
+    with _episode_ports(observed=(keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT)) as h:
+        h.observation.emit(1)
+        h.caller(Rollout(Task('move', None), policy, None))
+        for step in range(steps):
+            while emits and (view := emits.pop(0)) is not None:
+                name, grab = view
+                h.device_observations[name].emit(np.full(1, grab), time=_grab(grab))
+            h.world.clock.advance_to_ns(step * 10_000_000)
+            next(h.loop)
+        h.world.request_stop()
+        list(h.loop)
+    return [(int(obs[keys.EXTERIOR_IMAGE][0]), int(obs[keys.EXTERIOR_RIGHT][0])) for obs in policy.observations]
+
+
+LEFT, RIGHT = keys.EXTERIOR_IMAGE, keys.EXTERIOR_RIGHT
+
+
+def test_a_policy_gets_the_left_and_the_right_view_of_one_grab_and_the_newest_such_pair_while_the_views_differ():
+    emits = [(LEFT, 1), (RIGHT, 1), None, (LEFT, 2), None, (RIGHT, 2), None, (RIGHT, 3), None, (LEFT, 3), None]
+    assert _stereo_views(emits, steps=5) == [(1, 1), (1, 1), (2, 2), (2, 2), (3, 3)]
+
+
+def test_a_policy_gets_no_stereo_views_before_the_left_and_the_right_view_of_one_grab():
+    emits = [(LEFT, 1), (RIGHT, 2), None, None, (LEFT, 2), None]
+    assert _stereo_views(emits, steps=3) == [(2, 2)]
 
 
 def _frame_counts(episode) -> dict[str, Any]:

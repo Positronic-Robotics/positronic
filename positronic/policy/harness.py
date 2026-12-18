@@ -544,6 +544,16 @@ class Harness(pimm.ControlSystem):
         self._ending_fault: DeviceFault | None = None
         # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
         self._frame_ns_by_signal: dict[str, int] = {}
+        # The capture time of the image in ``_obs_by_signal`` of each observation whose driver stamps one.
+        self._capture_ns_by_signal: dict[str, int] = {}
+        # The image key and the right view key of each stereo camera whose two views the embodiment observes.
+        self._stereo_views = tuple(
+            (name, keys.right_of(name))
+            for name in embodiment.observations
+            if name.startswith(keys.IMAGE_PREFIX) and keys.right_of(name) in embodiment.observations
+        )
+        # The newest left and right view of one grab of each stereo camera, by its image key
+        self._stereo_pairs: dict[str, dict[str, Any]] = {}
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
         # The count of the steps that the policy gave in this episode, which each sample has on ``HARNESS_STEP``. It
@@ -764,6 +774,7 @@ class Harness(pimm.ControlSystem):
                 error = message.data if message is not None else None
                 self._obs_by_signal[name] = error
                 self._frame_ns_by_signal.pop(name, None)
+                self._capture_ns_by_signal.pop(name, None)
                 if self._ending_fault is None and isinstance(error, DeviceFault) and error.kind in _ENDING_FAULTS:
                     self._ending_fault = error
             else:
@@ -773,6 +784,8 @@ class Harness(pimm.ControlSystem):
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
                     self._obs_by_signal[name] = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    if (capture_ns := message.time.get(CAPTURE_TIME)) is not None:
+                        self._capture_ns_by_signal[name] = capture_ns
                     if is_frame and emitted_ns is not None:
                         self._frame_ns_by_signal[name] = emitted_ns
         if self._writer is not None:
@@ -813,6 +826,10 @@ class Harness(pimm.ControlSystem):
                 inputs.update(values)
         if not complete:
             return None
+        for image, right in self._stereo_views:
+            if (pair := self._stereo_pair(image, right)) is None:
+                return None
+            inputs.update(pair)
         for name in withheld_poses:
             inputs.pop(name, None)
         if self._instruction is not None:
@@ -824,6 +841,16 @@ class Harness(pimm.ControlSystem):
         for image, meta in self._statics().get(CAMERAS, {}).items():
             inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
+
+    def _stereo_pair(self, image: str, right: str) -> dict[str, Any] | None:
+        """The left and the right view of the newest grab of stereo camera ``image`` that the harness read both views
+        of, by their capture times. None before the first such grab."""
+        capture_ns = self._capture_ns_by_signal.get(image)
+        left_values, right_values = self._obs_by_signal[image], self._obs_by_signal[right]
+        if capture_ns is not None and capture_ns == self._capture_ns_by_signal.get(right):
+            assert isinstance(left_values, dict) and isinstance(right_values, dict), 'a complete read holds values'
+            self._stereo_pairs[image] = left_values | right_values
+        return self._stereo_pairs.get(image)
 
     def _step(
         self,
@@ -960,6 +987,8 @@ class Harness(pimm.ControlSystem):
             self._obs_by_signal.clear()
             self._ending_fault = None
             self._frame_ns_by_signal.clear()
+            self._capture_ns_by_signal.clear()
+            self._stereo_pairs.clear()
             self._recorded_instruction = None
             self._step_number = 0
             self._record_wait = _RecordWait()
