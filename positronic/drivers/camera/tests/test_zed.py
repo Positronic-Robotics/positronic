@@ -59,12 +59,6 @@ class FakeSdk:
         return self.reboot_result
 
 
-@pytest.fixture
-def zed_module(monkeypatch):
-    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
-    return _load_with_fake_sdk(monkeypatch)
-
-
 def _load_with_fake_sdk(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load `zed.py` under a private name against a fake `pyzed`, so no other test sees the fake."""
     sl = types.ModuleType('pyzed.sl')
@@ -77,6 +71,12 @@ def _load_with_fake_sdk(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'device_open_lock', nullcontext)
     return module
+
+
+@pytest.fixture
+def zed_module(monkeypatch):
+    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
+    return _load_with_fake_sdk(monkeypatch)
 
 
 def _bind(module, sdk: FakeSdk) -> None:
