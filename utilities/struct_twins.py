@@ -14,6 +14,7 @@ import multiprocessing
 import os
 import re
 import subprocess
+import sys
 import tokenize
 from collections import Counter
 from collections.abc import Iterable
@@ -245,15 +246,20 @@ def read_classes(
     """The classes of each of `paths` in the work tree at `root`, read in `workers` processes.
 
     By default, a process reads each 64 files, with no more processes than 4 and the cores that this one may use. One
-    process reads them where `workers` is below 2 or the system cannot fork. A forked process has the modules of this
-    one, also a module that was imported from a path that has left `sys.path` since."""
+    process reads them where `workers` is below 2. Each other process is a new interpreter, which this one does not
+    fork: it imports this module from the directory of its package, also where the caller has left that directory."""
     if workers is None:
         workers = min(WORKERS, cores(), len(paths) // FILES_PER_WORKER)
-    if workers < 2 or 'fork' not in multiprocessing.get_all_start_methods():
+    if workers < 2:
         return dict(zip(paths, _classes_in_each(root, paths), strict=True))
     chunks = [paths[i::workers] for i in range(workers)]  # interleaved, so that each takes a share of the large files
-    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context('fork')) as pool:
-        parts = list(pool.map(_classes_in_each, [root] * workers, chunks))
+    package_root = str(Path(__file__).resolve().parents[1])
+    sys.path.insert(0, package_root)  # a new interpreter starts with the `sys.path` of this one
+    try:
+        with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context('spawn')) as pool:
+            parts = list(pool.map(_classes_in_each, [root] * workers, chunks))
+    finally:
+        sys.path.remove(package_root)
     return {
         path: found for chunk, part in zip(chunks, parts, strict=True) for path, found in zip(chunk, part, strict=True)
     }

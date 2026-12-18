@@ -1,5 +1,8 @@
+import errno
 import logging
+import os
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -131,17 +134,47 @@ def test_a_class_is_found_in_each_statement_list_with_each_line_end(newline: str
     assert [raw.line for raw in found] == [1, 4, 11, 16, 21]
 
 
-def test_the_classes_read_in_several_processes_are_those_read_in_one(tmp_path: Path):
+def _parallel_tree(root: Path) -> tuple[Path, list[PurePosixPath]]:
+    """A repository of nine modules, one that does not parse, and the paths of all of them and of a missing one."""
     files = {f'pkg/m{i}.py': NESTED if i % 2 else ARM.replace('Arm', f'Arm{i}') for i in range(9)}
     files['pkg/broken.py'] = 'class Broken(:\n'
-    repo = _repo(tmp_path / 'app')
+    repo = _repo(root / 'app')
     _commit(repo, files)
-    paths = [PurePosixPath(path) for path in [*files, 'pkg/gone.py']]
+    return repo, [PurePosixPath(path) for path in [*files, 'pkg/gone.py']]
+
+
+def test_the_classes_read_in_several_processes_are_those_read_in_one(tmp_path: Path):
+    repo, paths = _parallel_tree(tmp_path)
     one = struct_twins.read_classes(repo, paths, workers=1)
     assert struct_twins.read_classes(repo, paths, workers=3) == one
     assert list(one) == paths
     assert [raw.name for raw in one[PurePosixPath('pkg/m1.py')]] == NESTED_NAMES
     assert one[PurePosixPath('pkg/gone.py')] == one[PurePosixPath('pkg/broken.py')] == []
+
+
+def test_the_classes_are_read_in_several_processes_where_this_process_cannot_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo, paths = _parallel_tree(tmp_path)
+    one = struct_twins.read_classes(repo, paths, workers=1)
+
+    def fork() -> int:
+        raise OSError(errno.ENOMEM, 'Cannot allocate memory')
+
+    monkeypatch.setattr(os, 'fork', fork)
+    assert struct_twins.read_classes(repo, paths, workers=2) == one
+
+
+def test_a_caller_that_imported_the_module_from_a_path_it_left_reads_in_several_processes(tmp_path: Path):
+    repo, paths = _parallel_tree(tmp_path)
+    root = str(Path(struct_twins.__file__).resolve().parents[1])
+    script = (
+        f'import sys\nsys.path.insert(0, {root!r})\nfrom utilities import struct_twins\nsys.path.remove({root!r})\n'
+        f'from pathlib import Path, PurePosixPath\npaths = [PurePosixPath(p) for p in {[str(p) for p in paths]!r}]\n'
+        f'one = struct_twins.read_classes(Path({str(repo)!r}), paths, workers=1)\n'
+        f'assert struct_twins.read_classes(Path({str(repo)!r}), paths, workers=2) == one\n'
+    )
+    subprocess.run([sys.executable, '-I', '-c', script], cwd=tmp_path, check=True, timeout=60)
 
 
 def test_an_enum_member_with_an_annotation_is_a_member():
