@@ -131,6 +131,16 @@ def test_time_budget_warn_only_keeps_ok_exit_for_breach_but_fails_on_defect():
     plugin.pytest_sessionfinish(session2, pytest.ExitCode.OK)  # pyright: ignore[reportArgumentType]
     assert session2.exitstatus == pytest.ExitCode.TESTS_FAILED
 
+    def fail_alone(_path: str) -> float:
+        raise time_budget.NoReadingAlone('timed out')
+
+    plugin_solo = time_budget.TimeBudget(budget, measure_alone=fail_alone, warn_only=True)
+    plugin_solo.record('a/test_slow.py::test_one', 15.0)
+    session3 = SimpleNamespace(exitstatus=pytest.ExitCode.OK)
+    plugin_solo.pytest_sessionfinish(session3, pytest.ExitCode.OK)  # pyright: ignore[reportArgumentType]
+    assert session3.exitstatus == pytest.ExitCode.TESTS_FAILED
+    assert plugin_solo.defects()
+
 
 def test_repo_pyproject_time_budget_loads_and_pins_existing_files():
     root = Path(__file__).resolve().parents[2]

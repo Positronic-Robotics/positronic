@@ -268,12 +268,17 @@ class TimeBudget:
                 self._no_reading_alone[breach.path] = str(reason)
 
     def defects(self) -> list[str]:
-        if not self._unmeasured:
-            return []
-        sample = ', '.join(sorted(self._unmeasured)[:3])
-        return [
-            f'{len(self._unmeasured)} file(s) reported no processor time, so the per-file cap judged nothing: {sample}.'
-        ]
+        found: list[str] = []
+        if self._unmeasured:
+            sample = ', '.join(sorted(self._unmeasured)[:3])
+            found.append(
+                f'{len(self._unmeasured)} file(s) reported no processor time, '
+                f'so the per-file cap judged nothing: {sample}.'
+            )
+        if self._no_reading_alone:
+            sample = ', '.join(f'{path} ({reason})' for path, reason in sorted(self._no_reading_alone.items())[:3])
+            found.append(f'{len(self._no_reading_alone)} breaching file(s) failed solo re-measurement: {sample}.')
+        return found
 
     def breach_problems(self) -> list[str]:
         found: list[str] = []
