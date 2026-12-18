@@ -305,6 +305,20 @@ def test_the_history_sweep_moves_the_grippers_back_and_forward_along_their_appro
     assert not sent['observation/state_history_is_pad'].any()
 
 
+@pytest.mark.parametrize('query, left_grip', [('', 0.5), ('grasp=model', 0.5), ('grasp=full_close', 1.0)])
+def test_with_the_full_close_grasp_a_close_below_full_is_a_full_close(start_server, query, left_grip):
+    # The stand-in commands the grips of the state: a half close on the left, a grip under the close limit on the right.
+    grips = {keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.5, keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 0.05}
+    with _model(OptimistStandIn()) as model, _session(start_server, model, query) as session:
+        client = _Client(session)
+        while (chunk := client.step(**grips)) is None:
+            pass
+
+    for row in chunk:
+        assert row[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(left_grip)
+        assert row[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(0.05)
+
+
 def test_the_next_chunk_waits_until_the_last_one_plays_and_the_arms_settle(start_server):
     stand_in = OptimistStandIn()
     with _model(stand_in) as model, _session(start_server, model) as session:
@@ -677,9 +691,10 @@ def test_a_server_with_no_graphs_refuses_the_task_graph_mode(start_server):
             _Client(session).step()
 
 
-def test_a_session_query_with_an_unknown_mode_is_refused(start_server):
+@pytest.mark.parametrize('query', ['mode=planner', 'grasp=firm'])
+def test_a_session_query_with_an_unknown_setting_is_refused(start_server, query):
     with _model(OptimistStandIn()) as model, pytest.raises(RuntimeError, match='Server error'):
-        with _session(start_server, model, 'mode=planner') as session:
+        with _session(start_server, model, query) as session:
             _Client(session).step()
 
 

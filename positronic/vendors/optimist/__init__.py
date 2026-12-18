@@ -18,5 +18,6 @@ FINISHED_CALLS = 'optimist.finished_calls'
 REPLAN = 'optimist.replan'
 MODE = 'optimist.mode'
 ON_DONE = 'optimist.on_done'
+GRASP = 'optimist.grasp'
 # The tasks that the server has a task graph for, in its meta.
 TASK_GRAPHS = 'optimist.task_graphs'

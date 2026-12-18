@@ -60,7 +60,7 @@ The [codec](codecs.py) runs on the server:
 | --- | --- |
 | Views | `image.exterior`, `image.wrist_left`, `image.wrist_right` → top, left wrist, right wrist. Each frame is resized to 360 rows at its own aspect, cut to a window of the tile's aspect, and resized to a 192x256 tile. Each wrist window holds 95 % of the view, low toward the gripper, as Optimist's client cuts it. The top window is a setting of each rig (below). The three tiles make one 192x768 composite |
 | State | Per arm, left first: the grasp-point position, the xyzw quaternion of Optimist's gripper axes, and the opening |
-| Gripper | Optimist reads 1 as open; Positronic's grip is 1 for closed. The codec flips it both ways |
+| Gripper | Optimist reads 1 as open; Positronic's grip is 1 for closed. The codec flips it both ways. The session's grasp can change the grip of each command (below) |
 | Frame | Optimist's gripper axes are x on the approach axis, y on the jaw axis. In the `gripper` site, z is the approach axis and x the jaw axis. The codec states the `gripper` site with that rotation in `ee_frames`. The origin is the grasp point of the rig's gripper: the `gripper` site of the crank gripper on `abc_sim`, and the wrist axis of the linear gripper on `yam` |
 | Action | 90 rows of 20 values: per arm the position, the Rot6D (the first two columns) and the opening → per row, one `CartesianPosition` and one grip target per arm |
 
@@ -86,6 +86,14 @@ targets the `planner`, because it runs no planner model.
 
 The load reads the graphs before it waits for the servers. A missing directory, a directory with no graph, or a file
 that is not a valid graph stops the load with an error that names the directory or the file.
+
+## Grasp
+
+A session picks how its commands close the grippers with the `grasp` query parameter, for example `?grasp=full_close`.
+
+- `model` (default): each command has the grip that Optimist commands.
+- `full_close`: each command with a grip of 0.1 or more has a grip of 1, a full close. Optimist often commands a
+  partial close. The rig's own force cap still limits the squeeze.
 
 ## Rigs
 

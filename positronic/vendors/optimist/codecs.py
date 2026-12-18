@@ -173,6 +173,19 @@ class OnDone(StrEnum):
     INSTRUCTION = 'instruction'
 
 
+class Grasp(StrEnum):
+    """How the commands of a session close the grippers."""
+
+    # The grip that the model commands.
+    MODEL = 'model'
+    # A full close for each grip from `FULL_CLOSE_FROM` up. The rig's own force cap limits the squeeze.
+    FULL_CLOSE = 'full_close'
+
+
+# A grip from this value up is a close command. A grip under it keeps the gripper almost open.
+FULL_CLOSE_FROM = 0.1
+
+
 def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:
     """Optimist's state of the gripper poses in `inputs`. Its opening is 1 for open, where positronic's grip is 1 for
     closed."""
@@ -194,15 +207,18 @@ def _action(pose: geom.Transform3D, grip: float) -> np.ndarray:
     return np.append(pose.as_vector(_QUAT), grip)
 
 
-def commands(actions: np.ndarray) -> list[dict[str, np.ndarray]]:
-    """Per row of Optimist's actions, the action of each arm for `AbsolutePositionAction`."""
+def commands(actions: np.ndarray, grasp: Grasp) -> list[dict[str, np.ndarray]]:
+    """Per row of Optimist's actions, the action of each arm for `AbsolutePositionAction`, with the grips of `grasp`."""
     rows = []
     for row in actions:
         row_commands = {}
         for arm, (position, rot6d, opening) in _ACTION_COLUMNS.items():
             # Positronic's Rot6D holds the first two rows, so it reads Optimist's columns as the inverse rotation.
             pose = geom.Transform3D(row[position], geom.Rotation.from_rot6d(row[rot6d]).inv)
-            row_commands[keys.arm_channel(ACTION, arm)] = _action(pose, 1.0 - float(np.clip(row[opening], 0.0, 1.0)))
+            grip = 1.0 - float(np.clip(row[opening], 0.0, 1.0))
+            if grasp is Grasp.FULL_CLOSE and grip >= FULL_CLOSE_FROM:
+                grip = 1.0
+            row_commands[keys.arm_channel(ACTION, arm)] = _action(pose, grip)
         rows.append(row_commands)
     return rows
 
@@ -229,12 +245,13 @@ class OptimistObservationCodec(Codec):
 
     The sample holds the composite of the three views, the window of each camera for the checker, the gripper poses,
     the task, and the timing that the client stack adds to each call: the sample time, the call id and the finished
-    calls. `mode` and `on_done` go with each sample.
+    calls. `mode`, `on_done` and `grasp` go with each sample.
     """
 
-    def __init__(self, mode: PromptMode, on_done: OnDone, top_crop: CameraCrop):
+    def __init__(self, mode: PromptMode, on_done: OnDone, grasp: Grasp, top_crop: CameraCrop):
         self._mode = mode
         self._on_done = on_done
+        self._grasp = grasp
         self._crops = {Camera.TOP: top_crop, Camera.LEFT_WRIST: WRIST_CROP, Camera.RIGHT_WRIST: WRIST_CROP}
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
@@ -258,11 +275,16 @@ class OptimistObservationCodec(Codec):
             optimist.REPLAN: bool(inputs.get(policy_keys.REPLAN_NOW, False)),
             optimist.MODE: self._mode,
             optimist.ON_DONE: self._on_done,
+            optimist.GRASP: self._grasp,
         }
 
     @property
     def meta(self) -> dict[str, Any]:
-        return {optimist.MODE: self._mode.value, optimist.ON_DONE: self._on_done.value}
+        return {
+            optimist.MODE: self._mode.value,
+            optimist.ON_DONE: self._on_done.value,
+            optimist.GRASP: self._grasp.value,
+        }
 
 
 # What each rig does after the task graph is done. On the YAM rig the walk often runs out of steps with time left, so
@@ -270,10 +292,11 @@ class OptimistObservationCodec(Codec):
 ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.INSTRUCTION}
 
 
-@cfn.config(mode=PromptMode.INSTRUCTION)
-def yam_bimanual(mode: PromptMode, rig: Rig, top_crop: CameraCrop):
-    """The codec of Optimist on the bimanual YAM of `rig`, in `mode`, which cuts `top_crop` of the top camera."""
+@cfn.config(mode=PromptMode.INSTRUCTION, grasp=Grasp.MODEL)
+def yam_bimanual(mode: PromptMode, rig: Rig, grasp: Grasp, top_crop: CameraCrop):
+    """The codec of Optimist on the bimanual YAM of `rig`, in `mode`, with the grips of `grasp`, which cuts `top_crop`
+    of the top camera."""
     action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in keys.BIMANUAL_ARMS))
-    observation = OptimistObservationCodec(mode, ON_DONE[rig], top_crop)
+    observation = OptimistObservationCodec(mode, ON_DONE[rig], grasp, top_crop)
     data = codecs.compose(obs=observation, action=action, training_fps=FPS)
     return ChangeEEFrame(GRIPPER_FRAMES[rig], POSE_KEYS) | data

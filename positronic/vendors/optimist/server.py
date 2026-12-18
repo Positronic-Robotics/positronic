@@ -2,7 +2,7 @@
 
 This server reaches Optimist's own policy server at a URL. In the task-graph mode it reads the task graphs from a
 directory and asks a checker model at a URL. Each session is one episode. A session can name a rig other than the
-default of its command, and a prompt mode, for example `?rig=yam&mode=task_graph`.
+default of its command, a prompt mode and a grasp, for example `?rig=yam&mode=task_graph&grasp=full_close`.
 
 Usage, with Optimist's policy server on port 8000
   python -m positronic.vendors.optimist.server abc_sim --model.url=ws://127.0.0.1:8000 \
@@ -40,7 +40,7 @@ from positronic.policy.processors import (
 )
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
-from positronic.vendors.optimist.codecs import OnDone, PromptMode, Rig
+from positronic.vendors.optimist.codecs import Grasp, OnDone, PromptMode, Rig
 from positronic.vendors.optimist.episode import (
     HISTORY_SECONDS,
     NS,
@@ -206,7 +206,7 @@ class OptimistModel(Model):
         actions = self._server.infer(request(current, episode.history, history_ns, lags_s, prompt))
         episode.clock.asked(obs[optimist.CALL_ID], time_ns, self._executed / FPS)
         episode.unchecked = True
-        return codecs.commands(actions[: self._executed])
+        return codecs.commands(actions[: self._executed], obs[optimist.GRASP])
 
     def _sweep_move(self, episode: _Episode, current: Sample, call_id: int) -> list[dict[str, Any]] | None:
         """The next move of the history sweep when it is due: back, then forward again. The history starts again with
@@ -325,20 +325,23 @@ def optimist_model(
         raise
 
 
-@cfn.config(rig=Rig.ABC_SIM.value, mode=PromptMode.INSTRUCTION.value, top_crops=codecs.TOP_CROPS)
-def pipeline(rig: str, mode: str, top_crops: dict[Rig, codecs.CameraCrop]) -> PolicyDeployment:
-    """The Optimist deployment of `rig`, in the prompt `mode`, which a session sets in its URL query. `top_crops` holds
-    the crop of the top camera of each rig, for example `--pipeline.top_crops.yam.scale=0.9`.
+@cfn.config(
+    rig=Rig.ABC_SIM.value, mode=PromptMode.INSTRUCTION.value, grasp=Grasp.MODEL.value, top_crops=codecs.TOP_CROPS
+)
+def pipeline(rig: str, mode: str, grasp: str, top_crops: dict[Rig, codecs.CameraCrop]) -> PolicyDeployment:
+    """The Optimist deployment of `rig`, in the prompt `mode`, with the grips of `grasp`, which a session sets in its
+    URL query. `top_crops` holds the crop of the top camera of each rig, for example
+    `--pipeline.top_crops.yam.scale=0.9`.
 
     The client sends a sample at `SAMPLE_FPS`, each frame at most at `UPLOAD_SIZE`, and plays each chunk at 30 Hz
     after the last one. The codec runs on this server.
     """
     # The session query gives strings, which become their enums here.
     try:
-        rig_name, prompt_mode = Rig(rig), PromptMode(mode)
+        rig_name, prompt_mode, grasp_kind = Rig(rig), PromptMode(mode), Grasp(grasp)
     except ValueError as error:
-        rigs, modes = [r.value for r in Rig], [m.value for m in PromptMode]
-        raise ValueError(f'{error}; the rigs are {rigs}, the modes are {modes}') from None
+        rigs, modes, grasps = [r.value for r in Rig], [m.value for m in PromptMode], [g.value for g in Grasp]
+        raise ValueError(f'{error}; the rigs are {rigs}, the modes are {modes}, the grasps are {grasps}') from None
     period_s = 1 / SAMPLE_FPS
     local = Sequential(
         TrajectoryPlayer(replan_on_error=True),
@@ -351,7 +354,9 @@ def pipeline(rig: str, mode: str, top_crops: dict[Rig, codecs.CameraCrop]) -> Po
         ),
         TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND),
     )
-    codec = codecs.yam_bimanual.override(mode=prompt_mode, rig=rig_name, top_crop=top_crops[rig_name]).instantiate()
+    codec = codecs.yam_bimanual.override(
+        mode=prompt_mode, rig=rig_name, grasp=grasp_kind, top_crop=top_crops[rig_name]
+    ).instantiate()
     return PolicyDeployment(local, codec)
 
 

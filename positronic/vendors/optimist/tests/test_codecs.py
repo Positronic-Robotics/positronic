@@ -10,7 +10,7 @@ from positronic.policy import keys as policy_keys
 from positronic.utils import package_assets_path
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
-from positronic.vendors.optimist.codecs import Camera, OnDone, PromptMode, Rig
+from positronic.vendors.optimist.codecs import Camera, Grasp, OnDone, PromptMode, Rig
 from positronic.vendors.optimist.tests.optimist_stand_in import chunk_of
 
 TASK = 'put the plastic bottles in the bin'
@@ -43,8 +43,8 @@ def _obs(**changes) -> dict:
     return {**obs, **changes}
 
 
-def _codec(mode: PromptMode = PromptMode.INSTRUCTION, rig: Rig = Rig.ABC_SIM):
-    return codecs.yam_bimanual.override(mode=mode, rig=rig, top_crop=codecs.TOP_CROPS[rig]).instantiate()
+def _codec(mode: PromptMode = PromptMode.INSTRUCTION, rig: Rig = Rig.ABC_SIM, grasp: Grasp = Grasp.MODEL):
+    return codecs.yam_bimanual.override(mode=mode, rig=rig, grasp=grasp, top_crop=codecs.TOP_CROPS[rig]).instantiate()
 
 
 def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
@@ -189,7 +189,7 @@ def test_a_chunk_of_the_observed_poses_decodes_to_the_observed_poses_and_grips()
     codec = _codec()
     poses = codec.encode(_obs())[optimist.POSES]
 
-    first, *_ = codec.decode(codecs.commands(chunk_of(poses)[:1]))
+    first, *_ = codec.decode(codecs.commands(chunk_of(poses)[:1], Grasp.MODEL))
 
     left, right = (first[keys.arm_channel(keys.ROBOT_COMMAND, arm)] for arm in keys.BIMANUAL_ARMS)
     assert isinstance(left, command.CartesianPosition) and isinstance(right, command.CartesianPosition)
@@ -209,7 +209,7 @@ def test_the_codec_states_the_frame_of_each_pose_at_the_gripper_site():
 
 
 def test_the_sample_carries_the_timing_of_the_client_stack_and_the_settings_of_the_session():
-    encoded = _codec(PromptMode.TASK_GRAPH, Rig.YAM).encode(_obs(**{policy_keys.REPLAN_NOW: True}))
+    encoded = _codec(PromptMode.TASK_GRAPH, Rig.YAM, Grasp.FULL_CLOSE).encode(_obs(**{policy_keys.REPLAN_NOW: True}))
 
     assert encoded[optimist.TIME_NS] == 5_000_000_000
     assert encoded[optimist.CALL_ID] == 7
@@ -217,5 +217,6 @@ def test_the_sample_carries_the_timing_of_the_client_stack_and_the_settings_of_t
     assert encoded[optimist.REPLAN] is True
     assert encoded[optimist.MODE] is PromptMode.TASK_GRAPH
     assert encoded[optimist.ON_DONE] is OnDone.INSTRUCTION
+    assert encoded[optimist.GRASP] is Grasp.FULL_CLOSE
     assert encoded[optimist.TASK] == TASK
     assert list(encoded[optimist.FRAMES]) == list(Camera)
