@@ -1,17 +1,16 @@
-"""Print where ``yam_rig.RigYamRobot`` puts the arms, the plate and the stand in an empty scene.
+"""Print the positions of the YAM arms, finger boxes and cameras in an empty scene.
 
-Runs in the MolmoSpaces interpreter with the launcher's subprocess environment. The first argument is the JSON of the
-``RigYamRobotConfig`` rig fields, and the second the JSON list of arm joint sets. Prints one JSON object with the world
-positions at the initial joint positions, and the pose of each wrist link at each joint set.
+The MolmoSpaces interpreter reads a JSON list of joint sets and prints one object with all the measured poses.
 """
 
 import json
 import sys
 
-# env.py installs the CGL stub before loading MolmoSpaces; import it before any other molmo_spaces import.
-import env  # noqa: F401
 import mujoco
 import numpy as np
+
+# env.py installs the CGL stub before loading MolmoSpaces; import it before any other molmo_spaces import.
+import yam_env
 import yam_rig
 
 _SCENE_XML = '<mujoco><worldbody><geom name="floor" type="plane" size="3 3 0.1"/></worldbody></mujoco>'
@@ -19,7 +18,7 @@ _PREFIX = 'robot_0/'
 
 
 def main() -> None:
-    config = yam_rig.RigYamRobotConfig(**json.loads(sys.argv[1]))
+    config = yam_env.rig_robot_config()
     spec = mujoco.MjSpec.from_string(_SCENE_XML)
     yam_rig.RigYamRobot.add_robot_to_scene(config, spec, prefix=_PREFIX, pos=[0.0, 0.0], quat=[1.0, 0.0, 0.0, 0.0])
     model = spec.compile()
@@ -42,7 +41,8 @@ def main() -> None:
         and arm_body_ids & {int(model.geom_bodyid[g]) for g in contact.geom}
     ]
     wrists = []
-    for arm_joints in json.loads(sys.argv[2]):
+    cameras = []
+    for arm_joints in json.loads(sys.argv[1]):
         pose = {}
         for side in sides:
             for i, value in enumerate(arm_joints):
@@ -60,6 +60,15 @@ def main() -> None:
             }
             pose[side] = {'pos': body.xpos.tolist(), 'rot': rot.tolist(), 'finger_boxes': boxes}
         wrists.append(pose)
+        mujoco.mj_forward(model, data)
+        cameras.append({
+            name: {
+                'pos': data.camera(f'{_PREFIX}{name}').xpos.tolist(),
+                'rot': data.camera(f'{_PREFIX}{name}').xmat.reshape(3, 3).tolist(),
+                'fovy': float(model.camera(f'{_PREFIX}{name}').fovy[0]),
+            }
+            for name in config.cameras
+        })
     print(
         json.dumps({
             'joint1': joints,
@@ -70,6 +79,7 @@ def main() -> None:
             'arm_contacts': arm_contacts,
             'move_groups': sorted(robot.robot_view.move_group_ids()),
             'wrists': wrists,
+            'cameras': cameras,
         })
     )
 

@@ -16,10 +16,13 @@ Frames:
   turns by ``_WRIST_TURN`` from the i2rt link6 frame.
 """
 
+import math
+from enum import StrEnum
 from typing import Any
 
 import mujoco as mj
 import numpy as np
+from pydantic import BaseModel, Field
 
 # MolmoSpaces is available only in the server's isolated interpreter.
 from molmo_spaces.configs.robot_configs import (  # pyright: ignore[reportMissingImports]
@@ -40,6 +43,18 @@ _PAD_BODIES = (('lf_down', 1.0), ('rf_down', -1.0))
 _WRIST_TURN = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
 _PLATE_RGBA = (0.75, 0.75, 0.78, 1.0)
 _STAND_RGBA = (0.3, 0.2, 0.1, 1.0)
+
+
+def quat_wxyz(rotation: np.ndarray) -> np.ndarray:
+    quat = np.zeros(4)
+    mj.mju_mat2Quat(quat, np.ascontiguousarray(rotation, dtype=np.float64).reshape(9))
+    return quat
+
+
+class CameraParent(StrEnum):
+    PLATE = 'base_plate'
+    LEFT_WRIST = 'left_link6'
+    RIGHT_WRIST = 'right_link6'
 
 
 class RigYamRobot(BimanualYamRobot):
@@ -123,8 +138,42 @@ class RigYamRobot(BimanualYamRobot):
                 plate_top + robot_config.joint2_above_plate_top - joint2_height,
             ]
         cls._put_i2rt_fingers(robot_spec, robot_config.finger_boxes)
+        for name, camera in robot_config.cameras.items():
+            parent, pos, quat = cls._camera_mount(camera, stand_height)
+            fovy = math.degrees(2.0 * math.atan(camera.vertical_aperture / (2.0 * camera.focal_length)))
+            if parent is None:  # The attach below prefixes only the names of the robot model.
+                robot_body.add_camera(name=f'{prefix}{name}', pos=pos, quat=quat, fovy=fovy)
+            else:
+                robot_spec.body(parent).add_camera(name=name, pos=pos, quat=quat, fovy=fovy)
         robot_root = robot_spec.body(cls.robot_model_root_name())
         robot_body.add_frame().attach_body(robot_root, prefix, '')
+
+    @staticmethod
+    def _camera_mount(camera: 'RigCamera', stand_height: float) -> tuple[str | None, list[float], list[float]]:
+        """The body of upstream's model that carries ``camera``, None for the robot body, and its pose in that body."""
+        pos, quat = np.asarray(camera.pos, dtype=np.float64), np.asarray(camera.rot_wxyz, dtype=np.float64)
+        if camera.parent is CameraParent.PLATE:
+            return None, (pos + [0.0, 0.0, stand_height]).tolist(), quat.tolist()
+        side = LEFT if camera.parent is CameraParent.LEFT_WRIST else RIGHT
+        rotation = np.zeros(9)
+        mj.mju_quat2Mat(rotation, quat)
+        return (
+            _WRIST_BODY.format(side=side),
+            (_WRIST_TURN @ pos).tolist(),
+            quat_wxyz(_WRIST_TURN @ rotation.reshape(3, 3)).tolist(),
+        )
+
+
+class RigCamera(BaseModel):
+    """A pinhole camera of ``yam_spec.CAMERAS``: its parent, its pose there, and its lens. Axes: x right, y up, look
+    along -z, as in MuJoCo."""
+
+    parent: CameraParent
+    pos: tuple[float, float, float]
+    rot_wxyz: tuple[float, float, float, float]
+    focal_length: float
+    vertical_aperture: float
+    """In the unit of ``focal_length``."""
 
 
 class RigYamRobotConfig(BimanualYamRobotConfig):
@@ -150,3 +199,5 @@ class RigYamRobotConfig(BimanualYamRobotConfig):
     finger_boxes: dict[str, dict[str, Any]]
     """The collision boxes of the i2rt tip_left finger in the i2rt link6 frame at the closed fingers: each a
     ``center`` and a ``size``. The other finger is the mirror in y."""
+    cameras: dict[str, RigCamera] = Field(default_factory=dict)
+    """Only the benchmark server renders cameras. The replay twin needs no images."""
