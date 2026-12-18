@@ -179,14 +179,27 @@ class AbcEnv(EnvProtocol):
 
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         (action,) = actions.values()  # ABC runs one scene per server, so this server serves one slot
-        obs, _reward, _terminated, truncated, info = self._env.step(self._joint_action(action))
+        obs, reward, terminated, truncated, info = self._env.step(self._joint_action(action))
         task_eval = self._step_task_eval(info)
+        step_reward, step_terminated, step_truncated = float(reward), bool(terminated), bool(truncated)
+        # Keep ``task_eval.reward`` owned solely by ABC's task evaluator (unscored tasks omit it, and ABC's
+        # labeler reads it). Record the native step reward, termination, and truncation under separate keys
+        # without overwriting evaluator metrics.
+        recorded_eval = {
+            mapping.TASK_EVAL_NATIVE_REWARD: step_reward,
+            mapping.TASK_EVAL_NATIVE_TERMINATED: step_terminated,
+            mapping.TASK_EVAL_NATIVE_TRUNCATED: step_truncated,
+            **task_eval,
+        }
         return {
             protocol.SLOTS: [
                 {
-                    protocol.FRAME_OBS: self._observe(obs, task_eval),
-                    protocol.FRAME_DONE: bool(truncated or self._trial_over(task_eval)),
+                    protocol.FRAME_OBS: self._observe(obs, recorded_eval),
+                    protocol.FRAME_DONE: bool(step_truncated or self._trial_over(task_eval)),
                     protocol.FRAME_SUCCESS: self._ever_success(task_eval),
+                    protocol.FRAME_REWARD: step_reward,
+                    protocol.FRAME_TERMINATED: step_terminated,
+                    protocol.FRAME_TRUNCATED: step_truncated,
                     **self._advance_goal(obs),
                 }
             ],
