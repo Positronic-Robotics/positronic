@@ -73,6 +73,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         depth_every: int = 1,
         depth_step_mm: int = 1,
         depth_mask: bool = False,
+        right_size: tuple[int, int] | None = None,
         image_enhancement: bool = False,
         mono: bool = False,
     ):
@@ -94,6 +95,9 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
                         half the step. A measured depth reads at least one step, so 0 means only no depth. At most
                         max_depth in millimetres.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
+            right_size: (width, height) of the rectified right view that the ``right_frame`` channel sends before the
+                        left view of each frame, with the same capture time. The SDK resizes it on the GPU. None keeps
+                        the camera resolution. A frame whose right view the SDK does not give sends neither view.
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
         """
@@ -106,6 +110,10 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             raise ValueError(f'depth_size is {depth_size}. Set a width and a height of at least 1 pixel.')
         if depth_every < 1 or depth_step_mm < 1:
             raise ValueError(f'depth_every is {depth_every}, depth_step_mm is {depth_step_mm}. Set each to 1 or more.')
+        if right_size is not None and min(right_size) < 1:
+            raise ValueError(f'right_size is {right_size}. Set a width and a height of at least 1 pixel.')
+        if right_size is not None and (view != 'left' or mono):
+            raise ValueError(f'right_size needs a stereo camera that sends the left view, not {view!r}.')
         if depth_step_mm > round(max_depth * 1000):
             raise ValueError(
                 f'depth_step_mm is {depth_step_mm}, more than max_depth ({max_depth} m). '
@@ -127,12 +135,16 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         self._depth_size = depth_size
         self._depth_every = depth_every
         self._depth_step_mm = depth_step_mm
+        self._right_size = right_size
         # The grabs of this driver, to pick the frames that get depth
         self._grabs = 0
 
         # Main frame channel (always present)
         self.frame: pimm.SignalEmitter = pimm.ControlSystemEmitter(self)
         self._frame_adapter = None  # Lazy init
+        # The rectified right view of a stereo camera that sends the left view, in RGB, before the left view
+        self.right_frame: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
+        self._right_adapter = None
 
         # Depth channels (always available for connection, but checked at runtime)
         self.depth: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
@@ -178,6 +190,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             'depth_every': self._depth_every,
             'depth_step_mm': self._depth_step_mm,
             'depth_mask': self._depth_mask_requested,
+            'right_size': None if self._right_size is None else list(self._right_size),
         }
 
     DEVICE_LIST_POLL_SEC = 0.5
@@ -280,7 +293,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         """Keep ``error`` until a ready call repairs the camera, and send it on every channel in place of data."""
         logger.error('Camera %s holds an error until it is asked to be ready: %s', self._serial_number, error)
         self._error = error
-        for emitter in (self.frame, self.depth, self.depth_mask):
+        for emitter in (self.frame, self.right_frame, self.depth, self.depth_mask):
             emitter.emit(error)
         return error
 
@@ -501,6 +514,18 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
     def _depth_mode(self):
         return getattr(sl.DEPTH_MODE, self._depth_mode_name.upper())
 
+    def _right_view(self, camera: 'sl.Camera') -> np.ndarray | None:
+        """The rectified right view of the grabbed frame in RGB at `right_size`, or None where the SDK gives none."""
+        right = sl.Mat()
+        size = sl.Resolution(0, 0) if self._right_size is None else sl.Resolution(*self._right_size)
+        if (result := camera.retrieve_image(right, sl.VIEW.RIGHT, sl.MEM.CPU, size)) != sl.ERROR_CODE.SUCCESS:
+            # The frame drops, so a reader gets no left view without its right view, and the next grab tries again
+            logger.error(
+                'Camera %s gave no right view of a frame: %s. It sends neither view.', self._serial_number, result
+            )
+            return None
+        return right.get_data()[:, :, [2, 1, 0]]
+
     def _grab_frame(self, clock: pimm.Clock) -> GrabOutcome:
         """Grab and send one frame. Hold the error when the grab fails or the images stay near-black, and drop a torn
         frame."""
@@ -545,6 +570,13 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         # Emit main frame (either single view or side-by-side)
         # Note: For side-by-side, we emit the full (H, W*2, 3) image
         # Consumer is responsible for splitting if needed
+        # The right view goes first, so a reader that sees a left view finds the right view of its frame
+        if self.right_frame.num_bound > 0:
+            right = self._right_view(camera)
+            if right is None:
+                return GrabOutcome.NO_IMAGE
+            self._right_adapter = NumpySMAdapter.lazy_init(right, self._right_adapter)
+            self.right_frame.emit(self._right_adapter, time=self._frame_time(camera, capture_ns))
         self._frame_adapter = NumpySMAdapter.lazy_init(np_image, self._frame_adapter)
         self.frame.emit(self._frame_adapter, time=self._frame_time(camera, capture_ns))
         self._frame_at = clock.now()
@@ -573,6 +605,12 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             raise RuntimeError(
                 'depth_mask channel is connected but depth_mask parameter is False. '
                 'Set depth_mask=True to enable depth mask output.'
+            )
+
+        if self.right_frame.num_bound > 0 and (self._mono or self._view_name != 'left'):
+            raise RuntimeError(
+                f'right_frame channel is connected, and the camera has view={self._view_name!r}, mono={self._mono}. '
+                'Connect it only to a stereo camera with view="left".'
             )
 
         yield from self._open_or_hold(should_stop)
