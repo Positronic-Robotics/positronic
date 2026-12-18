@@ -437,7 +437,17 @@ jobs:
       - name: Set up Python
         run: uv venv --python ${{ matrix.python }}
       - name: uv sync --locked succeeds on ${{ matrix.os }} (py${{ matrix.python }})
-        run: uv sync --locked
+        # The macOS runner can lose DNS for longer than the retries of uv last.
+        # Only a network error gets a new attempt, so a lock that does not resolve fails at once.
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if uv sync --locked 2>&1 | tee uv-sync.log; then exit 0; fi
+            grep -qE 'dns error|error sending request for url' uv-sync.log || exit 1
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "::warning::uv sync --locked got a network error on attempt $attempt. It tries again in 60 s."
+            sleep 60
+          done
 
   install-without-compiler:
     # The guides install with `uv tool install` on a machine that may have no C compiler and no X libraries.

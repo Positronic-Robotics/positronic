@@ -31,7 +31,7 @@ from rerun.blueprint.datatypes import TextLogColumn, TextLogColumnKind
 from rerun.urdf import UrdfTree
 
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
-from positronic import keys
+from positronic import geom, keys
 from positronic.dataset.dataset import Dataset
 from positronic.dataset.episode import Episode
 from positronic.dataset.local_dataset import LocalDataset
@@ -43,6 +43,7 @@ from positronic.drivers.camera import CAPTURE_TIME
 from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.eval import keys as eval_keys
+from positronic.eval import mount_pose
 from positronic.policy import keys as policy_keys
 from positronic.utils.rerun_compat import flatten_numeric, log_series_styles
 
@@ -1151,7 +1152,12 @@ def _log_urdf_robot(
         tree = UrdfTree.from_file_path(str(urdf_path), entity_path_prefix=prefix)
 
     # An unattached root link frame shares no space with the poses, and the loader leaves it that way.
-    root = rr.Transform3D(translation=mount or np.zeros(3), child_frame=tree.root_link().name)
+    base = geom.Transform3D.identity if mount is None else mount_pose(mount)
+    root = rr.Transform3D(
+        translation=base.translation,
+        quaternion=rr.Quaternion(xyzw=base.rotation.as_quat_xyzw),
+        child_frame=tree.root_link().name,
+    )
     rr.log(prefix, root, static=True, recording=rec)
     yield from drainer.drain()
 

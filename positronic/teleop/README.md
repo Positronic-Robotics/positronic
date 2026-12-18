@@ -48,9 +48,13 @@ that PC opens the page. The address above is for a service that runs on the same
 address.
 
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
-name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
+name. The URL has the pairing key only when the output is a terminal. A service log keeps its output, so there the
+banner names the key file in place of the key. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
-from the headset in.
+from the headset in. The headset page sends its controller data on a data channel of the video connection, so the data
+takes the path of the video. The channel does not send a lost sample again: the next sample replaces it. Until the video
+connects, the headset page sends no controller data. The phone page has no video, and sends its controller data on the
+socket of the page.
 
 With no STUN or TURN server, the headset must reach an address of the laptop, as on a LAN or a VPN.
 `--webxr.ice_servers_file=<file>` gives the servers. The file is a JSON list in the form of `iceServers` in the browser:
@@ -121,8 +125,13 @@ A real rig uses wall time.
 5. Hold **B** for Complete or hold the stick for Give up.
 
 The headset shows the selected source. The rig can hold a command at a switch.
-Loss of a required controller pose or its buttons fails the trial, even while the model drives.
+The headset sends a missing pose when WebXR marks a grip position as emulated.
+If the service sees a required pose or its buttons missing, it fails the trial even while the model drives.
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
+The headset counts each loss of a controller, and sends the count in each later sample.
+So a loss fails the trial also when its sample does not reach the service.
+A Ready press in the sample that shows a new loss does nothing. Press B again.
+A gap with no samples is not a counted loss. WebXR can also leave an estimate unmarked.
 Each new takeover session waits for Ready, including a reconnect.
 
 ### Record operator terms
@@ -296,10 +305,17 @@ Conversion for training picks its own keys from the recording.
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a
   session asks for frames at most `video_fps` times a second, so the target of the robot updates at most that often.
 - `positronic teleop` sends the headset video at up to 30 frames per second, as one WebRTC video track.
-  `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate follows the estimate of the headset
-  browser, so a slow Wi-Fi lowers the quality.
+  `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate starts at 2 Mbps and follows the
+  estimate of the headset browser between 1 and 3 Mbps, so a slow Wi-Fi lowers the quality.
+  `--webxr.video_start_bitrate`, `--webxr.video_min_bitrate` and `--webxr.video_max_bitrate` change these bit rates,
+  in bits per second.
 - Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
-  to the page, and the stalls (`Video over WebRTC: ...`).
+  to the page, and the stalls (`Video over WebRTC: ...`). The same line gives the counts since the connect (lost
+  packets, keyframes, freezes) and the RTT and the path (`host`, `srflx` or `relay udp`) of the selected candidate
+  pair.
+- The service logs each start of the H264 encoder with its target bit rate (`The video encoder starts with a
+  keyframe at ...`). The encoder starts again, with a keyframe, when the bit rate moves by half of its rate or more.
+  A smaller move keeps the rate of the encoder.
 
 ## Collect demonstrations in MuJoCo
 
@@ -431,7 +447,8 @@ Ready, turns control on, and moves the hand on a circle of 5 cm for 20 s. Then i
 `--rate_hz`, `--trial_sec`, `--radius` and `--circle_sec` change the samples and the motion. When the service runs
 with `--webxr.video_fps`, give the scripted headset the same `--view_fps`. The scripted headset holds each button until
 the page shows the effect of the press. Then it releases the button for at least `--min_hold_sec` (0.2 s): raise it on a
-loaded machine. A press of Ready that the page does not show within 1 s is released and pressed again. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
+loaded machine. A press that the page does not show within `--response_sec` (1 s) is released and pressed again. Raise
+`--response_sec` on a loaded machine too. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
 self-signed certificate of the page.
 
 For a single-arm [takeover](#take-over-from-a-model), start the scripted headset while the assigned trial waits
@@ -441,10 +458,11 @@ the script exits. Use `--trials=1 --handoffs=2` for two corrections in one trial
 Configure DAgger on the run itself. On hardware, use the rig owner's approved motion settings and keep a supervisor
 at the stop through the return motion.
 
-The script presses Ready and waits up to `--model_sec` (5 s) for all camera feeds. It leaves the model selected for
+The script presses Ready and waits for all camera feeds: 2 s for the first image of each camera, and `--response_sec`
+for the page to show it. It leaves the model selected for
 `--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
-circle for `--trial_sec`, then A selects the model again. The script sends each press once. A missing acknowledgement,
-lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
+circle for `--trial_sec`, then A selects the model again. The script sends each press once. A press that the page
+does not show within `--response_sec`, lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
 a new press that could approve a request or ready another trial. The service sets the hold duration.
 A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.
 Check `policy.control.source` and measured motion to confirm which corrections reached the arm.

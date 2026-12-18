@@ -143,7 +143,7 @@ _AT_RESET = {
     ('task', 'ungated'),
     [('BananasOutOfBinTask', 1.0), ('FruitsOrangesOnPlateTask', 0.5), ('RubiksCubeRightOfBowlTask', 1 / 3)],
 )
-def test_a_reset_with_no_action_scores_no_subtask_credit(task, ungated):
+def test_a_reset_with_no_action_scores_no_subtask_credit(task: str, ungated: float) -> None:
     make, at_reset = _AT_RESET[task]
     world = _World(set(at_reset))
     assert _first_step_score(make(), world) == pytest.approx(ungated)

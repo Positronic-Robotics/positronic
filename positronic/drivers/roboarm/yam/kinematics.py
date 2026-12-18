@@ -74,7 +74,7 @@ class YamKinematics(MjcfKinematics):
         """The check that keeps the points of ``clear_shapes`` clear of ``obstacles``, with the arm base at ``base`` in
         the world frame. Each body of the model is a link of its chain, with open fingers."""
         hint = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
-        with vendor_import('shared_kinematics', 'the YAM obstacle check', hint=hint, platforms=('linux',)):
+        with vendor_import('shared_kinematics', 'the YAM obstacle check', hint=hint):
             from shared_kinematics import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
                 Chain,
                 Link,

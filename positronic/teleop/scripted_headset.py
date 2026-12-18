@@ -1,8 +1,8 @@
 """A scripted headset: it does the trials of ``positronic teleop`` with no person, for a timing run.
 
-It connects to the page of the service as the headset does. It sends a sample of the right controller at the rate of a
-headset, and reads the phase of the trial from the page state. In each trial it presses Ready, turns control on, moves
-the hand on a circle, and holds B for Complete. Start it beside the service and a run with ``--timing=True``:
+It sends a sample of the right controller at the rate of a headset on ``/ws``, as the phone page does, and reads the
+phase of the trial from the page state. In each trial it presses Ready, turns control on, moves the hand on a circle,
+and holds B for Complete. Start it beside the service and a run with ``--timing=True``:
 
     uv run --locked python -m positronic.teleop.scripted_headset --page='https://127.0.0.1:5005/#key=<key>' --trials=3
 
@@ -38,7 +38,7 @@ from positronic.drivers.webxr import (
 from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 from .command import PageState
-from .service import Button, Phase
+from .service import Button, Phase, TeleopService
 
 logger = logging.getLogger(__name__)
 
@@ -207,18 +207,15 @@ def _press_until(
             return state
 
 
-def _trial(page: _Page, hand: _Hand, trial_sec: float, stale_limit: float) -> None:
-    # A press that the page does not show within this time is released and pressed again. It is above the stale limit
-    # of the WebXR driver, so a press that the service counts shows on the page before the next press.
-    again_after = 2 * stale_limit
+def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> None:
     page.until(lambda state: state.phase is Phase.READY_WAIT)
     # A trial that ends at once after Ready, for example by a short timeout, can end before this poll sees it run.
-    ready = _press_until(page, hand, Button.B, lambda state: state.phase is not Phase.READY_WAIT, again_after)
+    ready = _press_until(page, hand, Button.B, lambda state: state.phase is not Phase.READY_WAIT, response_sec)
     if ready.phase is not Phase.RUNNING:
         logger.warning('The trial ended before the scripted headset saw it run')
         return
     clutch = _press_until(
-        page, hand, Button.A, lambda state: state.control or state.phase is not Phase.RUNNING, again_after
+        page, hand, Button.A, lambda state: state.control or state.phase is not Phase.RUNNING, response_sec
     )
     if clutch.phase is not Phase.RUNNING or not clutch.control:
         logger.warning('The trial ended before the scripted headset turned control on')
@@ -237,15 +234,15 @@ def _trial(page: _Page, hand: _Hand, trial_sec: float, stale_limit: float) -> No
 class _Takeover:
     """One assigned trial. Send each press once. A late second press would undo the first."""
 
-    def __init__(self, page: _Page, hand: _Hand, stale_limit: float):
+    def __init__(self, page: _Page, hand: _Hand, response_sec: float):
         self._page = page
         self._hand = hand
-        self._timeout = max(2 * stale_limit, 2 * hand.hold_sec)
+        self._response_sec = max(response_sec, 2 * hand.hold_sec)
 
     def _press(self, button: Button, seen: Callable[[PageState], bool]) -> None:
         self._hand.buttons = _buttons(button)
         try:
-            state = self._page.until(seen, within=self._timeout)
+            state = self._page.until(seen, within=self._response_sec)
         finally:
             self._hand.buttons = _buttons()
         if state is None:
@@ -262,14 +259,16 @@ class _Takeover:
 
         self._hand.hold_complete()
         try:
-            if self._page.until(ended, within=hold_sec + self._timeout) is None:
+            if self._page.until(ended, within=hold_sec + self._response_sec) is None:
                 raise TimeoutError('The trial did not end during the completion hold')
         finally:
             self._hand.buttons = _buttons()
         logger.warning('Trial stopped. Completion unconfirmed. Check the recorded policy end, sources and verdict.')
 
     def run(self, count: int, model_sec: float, trial_sec: float) -> None:
-        ready = self._page.until(lambda state: state.phase is Phase.READY_WAIT and state.tracked, within=self._timeout)
+        ready = self._page.until(
+            lambda state: state.phase is Phase.READY_WAIT and state.tracked, within=self._response_sec
+        )
         if ready is None:
             raise TimeoutError('Start the scripted handoffs while the station waits for Ready')
         if ready.takeover is None or ready.hold_sec is None:
@@ -288,10 +287,10 @@ class _Takeover:
             return state.control == operator
 
         def hold(operator: bool, seconds: float) -> None:
-            # Monitor for the full interval. The last read still gets a full response budget.
+            # Monitor for the full interval. The last read still gets the full response time.
             until = time.monotonic() + seconds
             while True:
-                if not selected(self._page.state(self._timeout), operator):
+                if not selected(self._page.state(self._response_sec), operator):
                     raise RuntimeError('Control changed during a scripted interval')
                 remaining = until - time.monotonic()
                 if remaining <= 0:
@@ -299,12 +298,14 @@ class _Takeover:
                 time.sleep(min(_STATE_POLL_SEC, remaining))
 
         self._press(Button.B, lambda state: state.phase is not Phase.READY_WAIT)
-        if self._page.until(has_views, within=model_sec) is None:
+        # A takeover feed counts as live for FEED_SEC after an image, so the first image gets as long. The page then
+        # shows it within the response time.
+        if self._page.until(has_views, within=TeleopService.FEED_SEC + self._response_sec) is None:
             raise TimeoutError('The trial did not show all camera feeds')
         for _ in range(count):
             hold(False, model_sec)
             self._press(Button.A, lambda state: selected(state, True))
-            if not selected(self._page.state(self._timeout), True):
+            if not selected(self._page.state(self._response_sec), True):
                 raise RuntimeError('Control returned to the model before the hand moved')
             self._hand.motion = (time.monotonic(), trial_sec)
             hold(True, trial_sec)
@@ -320,7 +321,7 @@ _WEBSOCKET_SCHEMES = {'http': 'ws', 'https': 'wss'}
 @cfn.config(
     rate_hz=72.0,
     view_fps=30.0,
-    stale_limit=0.5,
+    response_sec=1.0,
     min_hold_sec=0.2,
     trial_sec=20.0,
     radius=0.05,
@@ -333,7 +334,7 @@ def drive(
     trials: int,
     rate_hz: float,
     view_fps: float,
-    stale_limit: float,
+    response_sec: float,
     min_hold_sec: float,
     trial_sec: float,
     radius: float,
@@ -343,10 +344,13 @@ def drive(
 ) -> None:
     """Do ``trials`` trials on the page of ``positronic teleop`` at the URL ``page``, which has the pairing key in its
     fragment. Each trial moves the hand for ``trial_sec`` on a circle of ``radius``, once each ``circle_sec``.
-    ``view_fps`` is the ``--webxr.video_fps`` of the service, and ``stale_limit`` is its ``--webxr.stale_limit``.
+    ``view_fps`` is the ``--webxr.video_fps`` of the service. ``response_sec`` is the longest time that the page takes
+    to show the effect of a press. Keep it above twice the ``--webxr.stale_limit`` of the service, so a press that the
+    service counts shows before the next press. A loaded machine needs a longer one.
     ``min_hold_sec`` is the shortest release of a button after a press; a loaded machine needs a longer one.
     With ``handoffs`` above zero, start at Ready. Allow ``model_sec`` for the model before each takeover and
-    after the last handback, and the operator drives for ``trial_sec`` in each takeover.
+    after the last handback, and the operator drives for ``trial_sec`` in each takeover. The first model interval starts
+    when the page shows all camera feeds.
 
     The page of the service has a self-signed certificate, so the scripted headset does not check it.
     """
@@ -358,7 +362,7 @@ def drive(
     for name, value in (
         ('rate_hz', rate_hz),
         ('view_fps', view_fps),
-        ('stale_limit', stale_limit),
+        ('response_sec', response_sec),
         ('min_hold_sec', min_hold_sec),
         ('trial_sec', trial_sec),
         ('circle_sec', circle_sec),
@@ -388,9 +392,9 @@ def drive(
         for trial in range(trials):
             view = _Page(client, hand, strict=bool(handoffs))
             if handoffs:
-                _Takeover(view, hand, stale_limit).run(handoffs, model_sec, trial_sec)
+                _Takeover(view, hand, response_sec).run(handoffs, model_sec, trial_sec)
             else:
-                _trial(view, hand, trial_sec, stale_limit)
+                _trial(view, hand, trial_sec, response_sec)
                 logger.info('The scripted headset did trial %d of %d', trial + 1, trials)
 
 

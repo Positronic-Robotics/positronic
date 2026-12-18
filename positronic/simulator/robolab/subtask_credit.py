@@ -2,8 +2,8 @@
 condition that holds at the reset of an episode counts only after it fails once. ``SubtaskSpec`` describes a subtask
 as RoboLab scores it.
 
-``SubtaskCredit.observe`` must run once per step, before RoboLab's chain machine steps. Success terms are not gated.
-This module runs in RoboLab's isolated interpreter, so it imports nothing from Positronic.
+``SubtaskCredit.observe`` must run once per step, before RoboLab's chain machine steps. ``reset_credit.SuccessCredit``
+gates the success terms. This module runs in RoboLab's isolated interpreter, so it imports nothing from Positronic.
 """
 
 from collections.abc import Callable, Iterable

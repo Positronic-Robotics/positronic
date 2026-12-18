@@ -434,6 +434,8 @@ class TeleopService:
         # The level and the line of each log of a change under `_changed`. `_locked` writes them after the release
         self._log_lines: list[tuple[int, str]] = []
         self._sample = _Sample(0, {}, {})
+        # The loss count of each controller in the last sample that tracks it
+        self._losses: dict[str, int] = {}
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
         self._tracked_at_ns: int | None = None
         self._phase = Phase.IDLE
@@ -570,21 +572,12 @@ class TeleopService:
         tracked = {
             name: state for name, state in buttons.items() if state is not None and len(state.values) > max(Button)
         }
-        with self._changed:  # the events, the filters and the sample change as one; two controllers bound the work
+        with self._locked():  # the events, the filters and the sample change as one; two controllers bound the work
+            # A loss count that grew shows a loss of tracking in a sample that did not reach the service
+            lost = {name for name, state in tracked.items() if state.losses > self._losses.get(name, state.losses)}
+            self._losses.update((name, state.losses) for name, state in tracked.items())
             if self._takeover and self._phase is not Phase.ENDED:
-                # Check raw samples before the hand filter can reuse a pose. A later sample must not hide a loss.
-                stale = self._newest_sample() is None
-                for controller, arm in self._takeover.items():
-                    pose = poses.get(controller)
-                    state = tracked.get(controller)
-                    if (
-                        pose is None
-                        or not np.isfinite(pose.as_vector(QUAT)).all()
-                        or (state is not None and not np.isfinite(state.values).all())
-                    ):
-                        tracked.pop(controller, None)
-                    if self._ready is ReadyAnswer.READY and (controller not in tracked or stale):
-                        self._connection_lost.add(arm)
+                self._check_takeover_controllers(poses, tracked, lost)
             if tracked:
                 self._tracked_at_ns = now_ns
             for controller, button_map in self._buttons.items():
@@ -600,6 +593,7 @@ class TeleopService:
                         if (
                             self._newest_sample() is None
                             or not required <= tracked.keys() & self._sample.buttons.keys()
+                            or required & lost
                         ):
                             continue
                     self._ready = answer
@@ -619,6 +613,30 @@ class TeleopService:
                     button_map.observe(state, now_ns)
             self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), self._clutched, now_ns), tracked)
             self._changed.notify_all()
+
+    def _check_takeover_controllers(
+        self, poses: Mapping[str, geom.Transform3D | None], tracked: dict[str, ControllerButtons], lost: Collection[str]
+    ) -> None:
+        """Drop from ``tracked`` each required controller whose pose or buttons are missing or not finite. After Ready,
+        latch the loss of the arm of each required controller that is missing or in ``lost``. Hold the lock."""
+        # Check raw samples before the hand filter can reuse a pose. A later sample must not hide a loss.
+        stale = self._newest_sample() is None
+        for controller, arm in self._takeover.items():
+            pose = poses.get(controller)
+            state = tracked.get(controller)
+            if (
+                pose is None
+                or not np.isfinite(pose.as_vector(QUAT)).all()
+                or (state is not None and not np.isfinite(state.values).all())
+            ):
+                tracked.pop(controller, None)
+            if self._ready is ReadyAnswer.READY and (controller not in tracked or stale or controller in lost):
+                if controller in lost and arm not in self._connection_lost:
+                    self._log(
+                        f'The headset counted a loss of tracking of the {controller} controller in a sample that did '
+                        'not reach the service'
+                    )
+                self._connection_lost.add(arm)
 
     def _filtered(
         self,

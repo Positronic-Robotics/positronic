@@ -5,7 +5,7 @@ Arrays use raw bytes, ``dtype.str``, and shape for compatibility between numpy v
 """
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import Enum
 from typing import Any, cast
 
@@ -58,6 +58,11 @@ def arm_channel(channel: str, arm: str) -> str:
     return f'{channel}.{arm}'
 
 
+def mount(position: Iterable[float], rotation_wxyz: Iterable[float]) -> list[float]:
+    """An arm base pose as a ``MOUNTS`` value: ``position``, then ``rotation_wxyz``."""
+    return [float(v) for v in (*position, *rotation_wxyz)]
+
+
 COMMAND_TYPE = 'type'
 COMMAND_POSE = 'pose'  # CARTESIAN — an absolute pose, [t(3), R(9)]
 COMMAND_DELTA = 'delta'  # CARTESIAN_DELTA — a relative pose, same encoding
@@ -72,6 +77,11 @@ FRAME_ROBOT_META = 'robot_meta'
 FRAME_CONTROL_DT = 'control_dt'
 FRAME_DONE = 'done'
 FRAME_SUCCESS = 'success'
+# Optional native step signals from the underlying simulator, kept separate from ``FRAME_DONE`` and
+# ``FRAME_SUCCESS`` so training can distinguish a terminal state from a time-limit cutoff.
+FRAME_REWARD = 'reward'
+FRAME_TERMINATED = 'terminated'
+FRAME_TRUNCATED = 'truncated'
 # A simulator that supplies the instruction sets this on reset and on each subsequent change.
 FRAME_GOAL = 'goal'
 # Whether the environment reports an arm error in this observation.

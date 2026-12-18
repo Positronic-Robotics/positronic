@@ -21,7 +21,7 @@ from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import EpisodeWriter
 from positronic.dataset.serializers import Serializer, expand_suffixed
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
@@ -569,6 +569,7 @@ class Harness(pimm.ControlSystem):
         self.between_episodes = pimm.ControlSystemEmitter[bool](self)
         self.robot_meta_in = pimm.DefaultingReceiver(self, default={})
         self.arm_meta_in = pimm.ReceiverDict(self, names=embodiment.arm_meta_sources)
+        self.camera_meta_in = pimm.ReceiverDict(self, names=embodiment.camera_meta_sources)
         self.instruction = pimm.ControlSystemReceiver[str](self)
         self.done = pimm.DefaultingReceiver[dict](self, default={})
 
@@ -616,7 +617,17 @@ class Harness(pimm.ControlSystem):
         yield from self._wait(should_stop, pimm.calls.all_of([self.prepare[name](arg) for name, arg in args.items()]))
 
     def _statics(self) -> dict[str, Any]:
-        return self._embodiment.static_meta | self._static_meta | self.robot_meta_in.value | self._arm_statics()
+        statics = self._embodiment.static_meta | self._static_meta | self.robot_meta_in.value | self._arm_statics()
+        if opened := self._camera_statics():
+            cameras = statics.get(CAMERAS, {})
+            statics[CAMERAS] = cameras | {name: cameras.get(name, {}) | meta for name, meta in opened.items()}
+        return statics
+
+    def _camera_statics(self) -> dict[str, dict[str, Any]]:
+        """The meta that each camera emitted at its last open, keyed by its image signal."""
+        return {
+            name: msg.data for name, receiver in self.camera_meta_in.items() if (msg := receiver.read()) is not None
+        }
 
     def _arm_statics(self) -> dict[str, dict[str, Any]]:
         """The meta that each arm has emitted, in the shape ``Embodiment.arm_meta_sources`` states."""
