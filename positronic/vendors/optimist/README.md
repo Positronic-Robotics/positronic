@@ -36,10 +36,15 @@ since the last sample. The arms hold while a chunk call runs, so that time is no
 request shows the last 1.5 s in which the arms moved. The current composite and poses of a request are those of the
 latest sample.
 
+Before the first chunk, the adapter moves both grippers 5 cm back along their approach axes, and then forward again,
+each move over 1.5 s (`--model.sweep`). Optimist's YAM rig does the same, so that the history of the first request
+shows the arms move. The history starts again with the forward move. Each move waits until the last one plays and the
+arms settle. `--model.sweep=None` turns the sweep off; then the first request reads 1.5 s of still arms.
+
 Most calls only add a sample to the history of the session and answer no chunk. A call asks Optimist for a chunk when
 the next chunk is due, as Optimist's own client asks:
 
-- the first chunk, when the history holds 1.5 s;
+- the first chunk, when the history holds 1.5 s and the sweep is done;
 - each later chunk, after the client plays the last one and the grasp points of both arms move slower than 2 cm/s,
   or 2 s after the chunk;
 - at once, when the client drops its plan (`replan_now`).

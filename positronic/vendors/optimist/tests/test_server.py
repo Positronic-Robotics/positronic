@@ -21,7 +21,7 @@ from positronic.policy import keys as policy_keys
 from positronic.vendors import optimist
 from positronic.vendors.optimist import TASK_GRAPHS, codecs, server, wire
 from positronic.vendors.optimist.codecs import Camera, Rig
-from positronic.vendors.optimist.episode import HISTORY_SECONDS, Settle, frame_offsets_s
+from positronic.vendors.optimist.episode import HISTORY_SECONDS, HistorySweep, Settle, frame_offsets_s
 from positronic.vendors.optimist.task_graph import CheckerError
 from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, Timeouts, server_metadata
@@ -45,8 +45,9 @@ def _frame(red: int) -> np.ndarray:
 
 @contextmanager
 def _model(stand_in: OptimistStandIn, **settings) -> Iterator[server.OptimistModel]:
+    """The model on `stand_in` with `settings`, and with no history sweep unless `settings` gives one."""
     with stand_in.serve() as url:
-        model = server.optimist_model(url=url, **settings)
+        model = server.optimist_model(url=url, **{'sweep': None, **settings})
         try:
             yield model
         finally:
@@ -260,6 +261,48 @@ def test_a_chunk_plays_its_first_45_actions_as_pose_commands(start_server):
         np.testing.assert_allclose(right.translation, RIGHT_POSE.translation, atol=1e-6)
         assert row[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(0.0)
         assert row[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(1.0)
+
+
+def _pose_commands(row: dict[str, Any]) -> list[geom.Transform3D]:
+    return [row[keys.arm_channel(keys.ROBOT_COMMAND, arm)].pose for arm in keys.BIMANUAL_ARMS]
+
+
+def test_the_history_sweep_moves_the_grippers_back_and_forward_along_their_approach_before_the_first_chunk(
+    start_server,
+):
+    stand_in = OptimistStandIn()
+    with _model(stand_in, sweep=HistorySweep()) as model, _session(start_server, model) as session:
+        client = _Client(session)
+        back = client.step()
+        back_end_ns = round((CALL_SEC + 1.5) * 1e9)
+        forward = client.until_reply()
+        forward_call = client.call - 1
+        chunk = client.until_reply()
+        asked = client.call - 1
+
+    assert len(back) == len(forward) == 46
+    # The `gripper` site's z axis is the approach axis of the ABC sim's gripper. The test client's arms stand still,
+    # so the forward move starts where the back move started.
+    for move, sign in ((back, -1), (forward, 1)):
+        for index in (0, 45):
+            for pose, start in zip(_pose_commands(move[index]), (LEFT_POSE, RIGHT_POSE), strict=True):
+                approach = start.rotation.as_rotation_matrix[:, 2]
+                expected = start.translation + sign * index / 45 * 0.05 * approach
+                np.testing.assert_allclose(pose.translation, expected, atol=1e-6)
+                np.testing.assert_allclose(
+                    pose.rotation.as_rotation_matrix, start.rotation.as_rotation_matrix, atol=1e-6
+                )
+        assert move[-1][keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(0.0)
+        assert move[-1][keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(1.0)
+    # Each move plays 1.5 s, and the next one waits until the arms settle.
+    assert forward_call == int(np.ceil(back_end_ns / PERIOD_NS))
+    forward_end_ns = forward_call * PERIOD_NS + round((CALL_SEC + 1.5) * 1e9)
+    assert asked == int(np.ceil(forward_end_ns / PERIOD_NS))
+    assert len(chunk) == 45
+    # The history of the first request starts with the forward move.
+    (sent,) = _session_requests(stand_in)
+    assert min(int(composite[0, 0, 0]) for composite in sent['observation/history/composite_rgb']) > forward_call
+    assert not sent['observation/state_history_is_pad'].any()
 
 
 def test_the_next_chunk_waits_until_the_last_one_plays_and_the_arms_settle(start_server):

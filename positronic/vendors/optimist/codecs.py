@@ -21,7 +21,7 @@ from positronic.policy.codecs import AbsolutePositionAction, ChangeEEFrame, Code
 from positronic.policy.codecs.metadata import ACTION
 from positronic.utils import check_rgb_frame
 from positronic.vendors import optimist
-from positronic.vendors.optimist.wire import FPS, bimanual_state
+from positronic.vendors.optimist.wire import FPS, arm_states, bimanual_state
 
 _QUAT = geom.Rotation.Representation.QUAT
 
@@ -189,19 +189,40 @@ def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:
 _ACTION_COLUMNS = {keys.LEFT_ARM: (slice(0, 3), slice(6, 12), 18), keys.RIGHT_ARM: (slice(3, 6), slice(12, 18), 19)}
 
 
+def _action(pose: geom.Transform3D, grip: float) -> np.ndarray:
+    """The action of one arm for `AbsolutePositionAction`: the pose as a translation and a wxyz quaternion, then the
+    grip (1 = closed)."""
+    return np.append(pose.as_vector(_QUAT), grip)
+
+
 def commands(actions: np.ndarray) -> list[dict[str, np.ndarray]]:
-    """Per row of Optimist's actions, the action of each arm for `AbsolutePositionAction`: the pose as a translation
-    and a wxyz quaternion, then the grip (1 = closed)."""
+    """Per row of Optimist's actions, the action of each arm for `AbsolutePositionAction`."""
     rows = []
     for row in actions:
         row_commands = {}
         for arm, (position, rot6d, opening) in _ACTION_COLUMNS.items():
             # Positronic's Rot6D holds the first two rows, so it reads Optimist's columns as the inverse rotation.
             pose = geom.Transform3D(row[position], geom.Rotation.from_rot6d(row[rot6d]).inv)
-            grip = 1.0 - float(np.clip(row[opening], 0.0, 1.0))
-            row_commands[keys.arm_channel(ACTION, arm)] = np.append(pose.as_vector(_QUAT), grip)
+            row_commands[keys.arm_channel(ACTION, arm)] = _action(pose, 1.0 - float(np.clip(row[opening], 0.0, 1.0)))
         rows.append(row_commands)
     return rows
+
+
+def approach_sweep(state: np.ndarray, distance_m: float, rows: int) -> list[dict[str, np.ndarray]]:
+    """`rows` actions per arm that move both grippers of `state` by `distance_m` along their approach axes, in even
+    steps, with the rotations and the openings of `state`. Row 0 is `state` (`state_bridge.approach_sweep` of
+    Optimist)."""
+    arms = dict(zip(keys.BIMANUAL_ARMS, arm_states(state), strict=True))
+    sweep = []
+    for fraction in np.linspace(0.0, 1.0, rows):
+        row_commands = {}
+        for arm, (pose, opening) in arms.items():
+            # The x axis of Optimist's gripper axes is the approach axis.
+            approach = pose.rotation.as_rotation_matrix[:, 0]
+            moved = geom.Transform3D(pose.translation + fraction * distance_m * approach, pose.rotation)
+            row_commands[keys.arm_channel(ACTION, arm)] = _action(moved, 1.0 - opening)
+        sweep.append(row_commands)
+    return sweep
 
 
 class OptimistObservationCodec(Codec):

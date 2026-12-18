@@ -49,6 +49,7 @@ from positronic.vendors.optimist.episode import (
     ChunkClock,
     History,
     HistoryClock,
+    HistorySweep,
     Sample,
     Settle,
     request,
@@ -86,15 +87,19 @@ UPLOAD_SIZE = (640, 480)
 
 
 class _Episode:
-    """One session: its samples, its history, when its next chunk is due, and the walk of its task graph in that
-    mode."""
+    """One session: its samples, its history, when its next chunk is due, the distances of the sweep moves that are
+    left, and the walk of its task graph in that mode."""
 
-    def __init__(self, walk: GraphWalk | None, on_done: OnDone, settle: Settle, horizon_s: float):
+    def __init__(
+        self, walk: GraphWalk | None, on_done: OnDone, settle: Settle, horizon_s: float, sweep_moves: list[float]
+    ):
         # The samples on the client's clock, which tell when the arms settle.
         self.live = History(settle.window_s)
+        self._horizon_s = horizon_s
         self.history = History(horizon_s)
         self.history_clock = HistoryClock(settle.speed_m_s)
         self.clock = ChunkClock(settle)
+        self.sweep_moves = sweep_moves
         self.walk = walk
         self.on_done = on_done
         # Whether the walk's step played a chunk that the checker has not seen.
@@ -105,6 +110,10 @@ class _Episode:
         self.live.push(sample)
         if self.history_clock.advance(sample, self.clock, self.history.covers(self.history_clock.time_ns)):
             self.history.push(Sample(self.history_clock.time_ns, sample.composite, sample.poses))
+
+    def restart_history(self) -> None:
+        """Forget the history, so that the next request reads only the samples from now on."""
+        self.history = History(self._horizon_s)
 
     @property
     def done(self) -> bool:
@@ -124,18 +133,27 @@ class _Episode:
 class OptimistModel(Model):
     """Optimist's policy server, and in the task-graph mode the task graphs and the checker.
 
-    Each call adds its sample to the history of its session. When the next chunk is due, the call asks Optimist for a
-    chunk and answers its first `executed_actions` rows. Every other call answers `None`, so the client plays on.
+    Each call adds its sample to the history of its session. With a `sweep`, the first calls of a session answer the
+    moves of the sweep, each when it is due. When the next chunk is due, the call asks Optimist for a chunk and
+    answers its first `executed_actions` rows. Every other call answers `None`, so the client plays on.
     In the task-graph mode, the call first asks the checker about the step of the last chunk. After the graph is done,
     each call answers as the `on_done` of the session says.
     """
 
-    def __init__(self, server: OptimistServer, executed_actions: int, task_graphs: TaskGraphs | None, settle: Settle):
+    def __init__(
+        self,
+        server: OptimistServer,
+        executed_actions: int,
+        task_graphs: TaskGraphs | None,
+        settle: Settle,
+        sweep: HistorySweep | None,
+    ):
         if not 0 < executed_actions <= ACTION_SHAPE[0]:
             raise ValueError(f'executed_actions must be from 1 to {ACTION_SHAPE[0]}, got {executed_actions}')
         self._server = server
         self._executed = executed_actions
         self._settle = settle
+        self._sweep = sweep
         self._task_graphs = task_graphs
         self._episodes: dict[str, _Episode] = {}
 
@@ -151,7 +169,8 @@ class OptimistModel(Model):
         if episode is None:
             walk = self._walk(obs[optimist.MODE], obs[optimist.TASK])
             horizon_s = max(self._server.metadata.state_lags)
-            episode = _Episode(walk, obs[optimist.ON_DONE], self._settle, horizon_s)
+            sweep_moves = [] if self._sweep is None else [-self._sweep.distance_m, self._sweep.distance_m]
+            episode = _Episode(walk, obs[optimist.ON_DONE], self._settle, horizon_s, sweep_moves)
             self._episodes[session_id] = episode
         time_ns = obs[optimist.TIME_NS]
         if obs[optimist.REPLAN]:
@@ -164,6 +183,8 @@ class OptimistModel(Model):
         episode.add(current)
         if episode.done:
             return episode.after_done()
+        if episode.sweep_moves:
+            return self._sweep_move(episode, current, obs[optimist.CALL_ID])
         history_ns = episode.history_clock.time_ns
         if not (episode.history.covers(history_ns) and episode.clock.due(time_ns, episode.live)):
             return None
@@ -178,6 +199,18 @@ class OptimistModel(Model):
         episode.clock.asked(obs[optimist.CALL_ID], time_ns, self._executed / FPS)
         episode.unchecked = True
         return codecs.commands(actions[: self._executed])
+
+    def _sweep_move(self, episode: _Episode, current: Sample, call_id: int) -> list[dict[str, Any]] | None:
+        """The next move of the history sweep when it is due: back, then forward again. The history starts again with
+        each move, so the first request reads the forward move."""
+        if not episode.clock.due(current.time_ns, episode.live):
+            return None
+        assert self._sweep is not None, 'Only a sweep has moves'
+        distance_m = episode.sweep_moves.pop(0)
+        episode.clock.asked(call_id, current.time_ns, self._sweep.seconds)
+        episode.restart_history()
+        logger.info('History sweep: %+.3f m along the approach axes', distance_m)
+        return codecs.approach_sweep(current.poses, distance_m, self._sweep.rows)
 
     def end_session(self, session_id: str) -> None:
         self._episodes.pop(session_id, None)
@@ -238,6 +271,7 @@ def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...
     checker_timeout_s=60.0,
     max_chunks=5,
     settle=cfn.Config(Settle),
+    sweep=cfn.Config(HistorySweep),
     timeouts=cfn.Config(Timeouts),
 )
 def optimist_model(
@@ -249,6 +283,7 @@ def optimist_model(
     checker_timeout_s: float,
     max_chunks: int,
     settle: Settle,
+    sweep: HistorySweep | None,
     timeouts: Timeouts,
 ) -> OptimistModel:
     """Optimist's policy server at `url` (`ws://<host>:<port>`), which plays `executed_actions` of each chunk of 90.
@@ -256,7 +291,8 @@ def optimist_model(
     With `graphs_dir`, the server also runs the task-graph mode: it reads the graphs of `graphs_dir`, asks the checker
     model `checker_model` at `checker_url` with its answer settings, and waits `checker_timeout_s` for each answer. A
     step that plays `max_chunks` chunks with no yes ends its loop.
-    `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. The load
+    `settle` says when the arms count as settled after a chunk, and `timeouts` how long the transport waits. `sweep`
+    moves the grippers before the first chunk of each session; `--model.sweep=None` turns it off. The load
     reads the graphs, waits for each server, asks the checker one question, then sends Optimist one request, which
     compiles its model.
     """
@@ -273,7 +309,7 @@ def optimist_model(
             run_with_progress(checker.warm, 'Warming up the checker')
         warm = warm_request(server.metadata)
         run_with_progress(lambda: server.warm(warm), 'Warming up Optimist')
-        return OptimistModel(server, executed_actions, task_graphs, settle)
+        return OptimistModel(server, executed_actions, task_graphs, settle, sweep)
     except BaseException:
         server.close()
         if task_graphs is not None:

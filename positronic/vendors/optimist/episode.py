@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from positronic.vendors.optimist.wire import HISTORY_CONTRACT_VERSION, Field, grasp_points, state_between
+from positronic.vendors.optimist.wire import FPS, HISTORY_CONTRACT_VERSION, Field, grasp_points, state_between
 
 HISTORY_FRAMES = 16
 HISTORY_SECONDS = 1.5
@@ -217,6 +217,21 @@ class HistoryClock:
             return False
         self.time_ns += sample.time_ns - since_ns
         return True
+
+
+@dataclass(frozen=True)
+class HistorySweep:
+    """The move of both grippers before the first chunk, so that the history of the first request shows the arms move.
+    The grippers go back by `distance_m` along their approach axes, and then forward again, each move over `seconds`.
+    The defaults are those of Optimist's YAM rig (`rigs/yam_example.json`, `--history-sweep-s`)."""
+
+    seconds: float = 1.5
+    distance_m: float = 0.05
+
+    @property
+    def rows(self) -> int:
+        """The rows of each move at 30 Hz, from the start pose to the end pose."""
+        return round(self.seconds * FPS) + 1
 
 
 def request(current: Sample, history: History, time_ns: int, lags_s: Sequence[float], prompt: str) -> dict:
