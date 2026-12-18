@@ -185,6 +185,8 @@ def classes_of(source: bytes, where: str) -> list[RawClass]:
         # The other files are still checked: the interpreter and the tests refuse this file on their own.
         logger.error('%s: %s: not checked: the file does not parse: %s', where, RULE, error)
         return []
+    if '\r' in text:  # the parser also ends a line at '\r\n' and at '\r'
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
     lines, found, todo = text.split('\n'), [], [(tree, '')]
     while todo:  # a class statement sits only in a statement list, so expressions are not walked
         node, scope = todo.pop()

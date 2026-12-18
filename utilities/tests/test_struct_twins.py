@@ -99,6 +99,13 @@ def test_two_nested_classes_with_one_name_are_two_classes():
     }
 
 
+@pytest.mark.parametrize('newline', ['\r\n', '\r'])
+def test_a_file_with_carriage_return_line_ends_gives_its_classes(newline: str):
+    source = 'class Outer:  # NOLINT(dup_struct): not Inner\n    class Inner:\n        a: int\n'
+    found = struct_twins.classes_of(source.replace('\n', newline).encode(), 'm.py')
+    assert [(raw.name, raw.line, raw.nolint) for raw in found] == [('Outer', 1, 'not Inner'), ('Outer.Inner', 2, None)]
+
+
 def test_an_enum_member_with_an_annotation_is_a_member():
     source = 'import enum\nclass Mode(enum.Enum):\n    ON: int = 1\n    OFF: int = 2\n    _ignore_: list\n'
     assert _structs(source) == {'Mode': {'on', 'off'}}
