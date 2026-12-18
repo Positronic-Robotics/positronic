@@ -220,7 +220,7 @@ def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is():
         command.CartesianPosition(geom.Transform3D(translation=np.array([0.1, np.nan, 0.1]))),
     ],
 )
-def test_a_streamed_command_that_names_no_joint_target_is_not_a_setpoint(refused):
+def test_a_streamed_command_that_names_no_joint_target_is_not_a_setpoint(refused: command.CommandType):
     bus = FakeBus()
     driver, _, loop = _driven(bus)
     commands = ManualCommandReceiver()
