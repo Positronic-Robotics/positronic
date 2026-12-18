@@ -58,6 +58,8 @@ jobs:
       run: |
         python3 utilities/check_channel_reads.py \
           --registry utilities/channels.toml --list utilities/channel_reads.json --base "$BASE_SHA"
+    - name: Check that a new struct does not copy the fields of another struct
+      run: python3 -m utilities.check_struct_twins --base "$BASE_SHA"
     - name: Check tests location
       run: |
         CHANGED_PY_FILES=$(git diff --name-only --diff-filter=d $BASE_SHA ${{ github.sha }} | grep -E "\.py$" || true)
