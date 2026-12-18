@@ -737,10 +737,14 @@ class WebXR(pimm.ControlSystem):
                 raise ValueError(f'{path} is empty. Remove it, use another port, or give pairing_key')
             return key
 
+    @staticmethod
+    def _pairing_key_path(port: int) -> Path:
+        return Path(tempfile.gettempdir(), f'webxr_pairing_key_{port}')
+
     @classmethod
     def _get_or_create_pairing_key(cls, port: int) -> str:
         """The pairing key in the key file of ``port``. Make the file with a new key when it is missing."""
-        path = Path(tempfile.gettempdir(), f'webxr_pairing_key_{port}')
+        path = cls._pairing_key_path(port)
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
@@ -770,18 +774,22 @@ class WebXR(pimm.ControlSystem):
         self.server_thread.start()
 
         primary_host = utils.resolve_host_ip()
-        url = _build_access_url(primary_host, self.port, self.use_https) + f'#{PAIRING_FIELD}={quote(key, safe="")}'
+        # A service log keeps what goes to a pipe, so only a terminal gets the key
+        on_terminal = sys.stdout.isatty()
+        shown_key = quote(key, safe='') if on_terminal else '<key>'
+        url = _build_access_url(primary_host, self.port, self.use_https) + f'#{PAIRING_FIELD}={shown_key}'
+        source = self._pairing_key_path(self.port) if self.pairing_key is None else 'pairing_key'
         banner = '=' * 80
         addresses = ', '.join(f'{name} {address}' for name, address in utils.interface_ipv4_addresses())
-        # A pipe holds the output in a buffer until it is full, so the banner goes out at once
-        print(
+        lines = [
             banner,
             f' >>> WEBXR interface available at: {url} <<<',
             f'     The addresses of this machine: {addresses or "none"}. Use the one that the phone can reach.',
-            banner,
-            sep='\n',
-            flush=True,
-        )
+        ]
+        if not on_terminal:
+            lines.append(f'     This output is not a terminal, so the key is not shown. The key is in {source}.')
+        # A pipe holds the output in a buffer until it is full, so the banner goes out at once
+        print(*lines, banner, sep='\n', flush=True)
 
         while not should_stop.value:
             yield pimm.Sleep(0.1)
