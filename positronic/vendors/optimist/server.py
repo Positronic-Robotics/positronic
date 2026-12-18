@@ -43,7 +43,16 @@ from positronic.policy.processors import (
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
 from positronic.vendors.optimist.codecs import OnDone, PromptMode, Rig
-from positronic.vendors.optimist.episode import HISTORY_SECONDS, NS, ChunkClock, History, Sample, Settle, request
+from positronic.vendors.optimist.episode import (
+    HISTORY_SECONDS,
+    NS,
+    ChunkClock,
+    History,
+    HistoryClock,
+    Sample,
+    Settle,
+    request,
+)
 from positronic.vendors.optimist.task_graph import (
     Checker,
     CheckerError,
@@ -77,15 +86,25 @@ UPLOAD_SIZE = (640, 480)
 
 
 class _Episode:
-    """One session: its history, when its next chunk is due, and the walk of its task graph in that mode."""
+    """One session: its samples, its history, when its next chunk is due, and the walk of its task graph in that
+    mode."""
 
-    def __init__(self, walk: GraphWalk | None, on_done: OnDone, chunk_s: float, settle: Settle, horizon_s: float):
+    def __init__(self, walk: GraphWalk | None, on_done: OnDone, settle: Settle, horizon_s: float):
+        # The samples on the client's clock, which tell when the arms settle.
+        self.live = History(settle.window_s)
         self.history = History(horizon_s)
-        self.clock = ChunkClock(chunk_s, settle)
+        self.history_clock = HistoryClock(settle.speed_m_s)
+        self.clock = ChunkClock(settle)
         self.walk = walk
         self.on_done = on_done
         # Whether the walk's step played a chunk that the checker has not seen.
         self.unchecked = False
+
+    def add(self, sample: Sample) -> None:
+        """Add `sample` to the live samples, and to the history while the history clock moves."""
+        self.live.push(sample)
+        if self.history_clock.advance(sample, self.clock, self.history.covers(self.history_clock.time_ns)):
+            self.history.push(Sample(self.history_clock.time_ns, sample.composite, sample.poses))
 
     @property
     def done(self) -> bool:
@@ -131,21 +150,22 @@ class OptimistModel(Model):
         episode = self._episodes.get(session_id)
         if episode is None:
             walk = self._walk(obs[optimist.MODE], obs[optimist.TASK])
-            chunk_s = self._executed / FPS
-            horizon_s = max(*self._server.metadata.state_lags, self._settle.window_s)
-            episode = _Episode(walk, obs[optimist.ON_DONE], chunk_s, self._settle, horizon_s)
+            horizon_s = max(self._server.metadata.state_lags)
+            episode = _Episode(walk, obs[optimist.ON_DONE], self._settle, horizon_s)
             self._episodes[session_id] = episode
         time_ns = obs[optimist.TIME_NS]
-        episode.history.push(Sample(time_ns, obs[optimist.COMPOSITE], obs[optimist.POSES]))
         if obs[optimist.REPLAN]:
             episode.clock.drop()
             if episode.walk is not None and episode.unchecked:
                 episode.walk.cut_short()
                 episode.unchecked = False
         episode.clock.finished(obs[optimist.FINISHED_CALLS])
+        current = Sample(time_ns, obs[optimist.COMPOSITE], obs[optimist.POSES])
+        episode.add(current)
         if episode.done:
             return episode.after_done()
-        if not (episode.history.covers(time_ns) and episode.clock.due(time_ns, episode.history)):
+        history_ns = episode.history_clock.time_ns
+        if not (episode.history.covers(history_ns) and episode.clock.due(time_ns, episode.live)):
             return None
         if episode.walk is not None and episode.unchecked:
             episode.walk.after_chunk(obs[optimist.FRAMES])
@@ -153,8 +173,9 @@ class OptimistModel(Model):
             if episode.done:
                 return episode.after_done()
         prompt = episode.prompt(obs[optimist.TASK])
-        actions = self._server.infer(request(episode.history, self._server.metadata.state_lags, prompt))
-        episode.clock.asked(obs[optimist.CALL_ID], time_ns)
+        lags_s = self._server.metadata.state_lags
+        actions = self._server.infer(request(current, episode.history, history_ns, lags_s, prompt))
+        episode.clock.asked(obs[optimist.CALL_ID], time_ns, self._executed / FPS)
         episode.unchecked = True
         return codecs.commands(actions[: self._executed])
 
@@ -187,7 +208,7 @@ def warm_request(metadata: ServerMetadata) -> dict[str, Any]:
     # Two samples, so the history reaches back far enough.
     for time_s in (0.0, 2 * max(HISTORY_SECONDS, *metadata.state_lags)):
         history.push(Sample(round(time_s * NS), composite, PLACEHOLDER_STATE))
-    return request(history, metadata.state_lags, WARM_PROMPT)
+    return request(history.latest, history, history.latest.time_ns, metadata.state_lags, WARM_PROMPT)
 
 
 def _wait_for(probe: Callable[[], object], not_ready: tuple[type[Exception], ...], what: str) -> None:

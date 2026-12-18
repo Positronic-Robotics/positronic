@@ -3,6 +3,9 @@
 Optimist reads 16 composites over the last 1.5 s and the gripper poses at fixed lags. The client stack sends a sample
 at a fixed rate, and most calls only add a sample to the history. A call asks Optimist for a chunk after the client
 plays the last chunk and the arms settle, as Optimist's own client does (`apps/planner_harness/rig_client`).
+
+The history runs on its own clock, which stops while the arms are parked (`HistoryClock`). So the history of a request
+shows the last 1.5 s in which the arms moved, and the request's current sample is the latest one.
 """
 
 from collections import deque
@@ -38,6 +41,12 @@ class Sample:
     time_ns: int
     composite: np.ndarray
     poses: np.ndarray
+
+
+def speed(earlier: Sample, later: Sample) -> float:
+    """The higher grasp-point speed of the two arms from `earlier` to `later`, in m/s."""
+    seconds = (later.time_ns - earlier.time_ns) / NS
+    return float(np.linalg.norm(grasp_points(later.poses) - grasp_points(earlier.poses), axis=1).max()) / seconds
 
 
 class History:
@@ -110,11 +119,9 @@ class History:
         """The higher grasp-point speed of the two arms, in m/s, over the last `window_s` before `time_ns`; an infinite
         speed with no earlier sample."""
         (then,) = self._nearest(time_ns - to_ns([window_s]))
-        now = self.latest
-        if then.time_ns >= now.time_ns:
+        if then.time_ns >= self.latest.time_ns:
             return np.inf
-        seconds = (now.time_ns - then.time_ns) / NS
-        return float(np.linalg.norm(grasp_points(now.poses) - grasp_points(then.poses), axis=1).max()) / seconds
+        return speed(then, self.latest)
 
 
 @dataclass(frozen=True)
@@ -135,46 +142,91 @@ class ChunkClock:
     chunk is due at once.
     """
 
-    def __init__(self, chunk_s: float, settle: Settle):
-        self._chunk_ns = round(chunk_s * NS)
+    def __init__(self, settle: Settle):
         self._settle = settle
-        # The call that asked for the last chunk and its time, until the client reports how long that call took.
-        self._asked: tuple[int, int] | None = None
-        self._end_ns: int | None = None
+        # The call that asked for the last chunk, its time and the seconds of the chunk, until the client reports how
+        # long that call took.
+        self._asked: tuple[int, int, float] | None = None
+        # The start and the end of the last chunk.
+        self._played: tuple[int, int] | None = None
 
-    def asked(self, call_id: int, time_ns: int) -> None:
-        self._asked, self._end_ns = (call_id, time_ns), None
+    def asked(self, call_id: int, time_ns: int, chunk_s: float) -> None:
+        self._asked, self._played = (call_id, time_ns, chunk_s), None
 
     def finished(self, calls: dict[int, float]) -> None:
         """Read the seconds that the finished `calls` took, by call id."""
         if self._asked is not None and self._asked[0] in calls:
-            call_id, asked_ns = self._asked
-            self._end_ns = asked_ns + round(calls[call_id] * NS) + self._chunk_ns
+            call_id, asked_ns, chunk_s = self._asked
+            start_ns = asked_ns + round(calls[call_id] * NS)
+            self._played = start_ns, start_ns + round(chunk_s * NS)
             self._asked = None
 
     def drop(self) -> None:
         """Forget the last chunk: the client dropped its plan."""
-        self._asked = self._end_ns = None
+        self._asked = self._played = None
 
-    def due(self, time_ns: int, history: History) -> bool:
+    @property
+    def start_ns(self) -> int | None:
+        """The start of the last chunk, once the client reports it."""
+        return None if self._played is None else self._played[0]
+
+    def playing(self, time_ns: int) -> bool:
+        return self._played is not None and self._played[0] <= time_ns < self._played[1]
+
+    def due(self, time_ns: int, live: History) -> bool:
+        """Whether the next chunk is due at `time_ns`. `live` holds the samples on the client's clock."""
         if self._asked is not None:
             return False
-        if self._end_ns is None:
+        if self._played is None:
             return True
-        if time_ns < self._end_ns:
+        end_ns = self._played[1]
+        if time_ns < end_ns:
             return False
-        timed_out = time_ns >= self._end_ns + round(self._settle.timeout_s * NS)
-        return timed_out or history.speed(time_ns, self._settle.window_s) < self._settle.speed_m_s
+        timed_out = time_ns >= end_ns + round(self._settle.timeout_s * NS)
+        return timed_out or live.speed(time_ns, self._settle.window_s) < self._settle.speed_m_s
 
 
-def request(history: History, lags_s: Sequence[float], prompt: str) -> dict:
-    """Optimist's request for the latest sample of `history`, with the history that the server's contract asks for."""
-    now = history.latest
-    poses, is_pad = history.poses(now.time_ns, lags_s)
+class HistoryClock:
+    """The time of the history of one episode, as Optimist's own client keeps it (`client.RigClient._advance_history`).
+
+    The clock follows the client's clock. It stops while the arms are parked and the history covers its window: no
+    chunk plays, and both grasp points move at most at the settle speed since the last sample. The arms hold while a
+    chunk call runs, so that time is parked too.
+    """
+
+    def __init__(self, settle_speed_m_s: float):
+        self._settle_speed = settle_speed_m_s
+        self.time_ns = 0
+        self._last: Sample | None = None
+
+    def advance(self, sample: Sample, chunks: ChunkClock, covered: bool) -> bool:
+        """Follow the client's clock to `sample`, and tell whether the time of the history moved. `covered` tells
+        whether the history covers its window."""
+        last, self._last = self._last, sample
+        if last is None:
+            self.time_ns = sample.time_ns
+            return True
+        since_ns = last.time_ns
+        if covered:
+            # No sample comes while a chunk call runs.
+            if chunks.start_ns is not None and since_ns < chunks.start_ns <= sample.time_ns:
+                since_ns = chunks.start_ns
+            if not chunks.playing(since_ns) and speed(last, sample) <= self._settle_speed:
+                return False
+        if sample.time_ns <= since_ns:
+            return False
+        self.time_ns += sample.time_ns - since_ns
+        return True
+
+
+def request(current: Sample, history: History, time_ns: int, lags_s: Sequence[float], prompt: str) -> dict:
+    """Optimist's request for the `current` sample, with the history at `time_ns` that the server's contract asks
+    for."""
+    poses, is_pad = history.poses(time_ns, lags_s)
     return {
-        Field.COMPOSITE: now.composite,
-        Field.HISTORY_COMPOSITE: history.composites(now.time_ns),
-        Field.STATE: now.poses,
+        Field.COMPOSITE: current.composite,
+        Field.HISTORY_COMPOSITE: history.composites(time_ns),
+        Field.STATE: current.poses,
         Field.STATE_HISTORY: poses,
         Field.STATE_HISTORY_LAGS: np.asarray(lags_s, dtype=np.float64),
         Field.STATE_HISTORY_IS_PAD: is_pad,

@@ -30,6 +30,12 @@ here. The client asks for a sample every 1/20 s, but the samples are not always 
 So on the ABC sim a composite can be 50 ms or more from its time. On a real rig the samples are 50 ms apart, except
 while a chunk call runs.
 
+The history runs on its own clock, as in Optimist's own client. The clock follows the client's clock, but it stops
+while the arms are parked and the history covers 1.5 s: no chunk plays, and both grasp points move at most 2 cm/s
+since the last sample. The arms hold while a chunk call runs, so that time is not in the history. So the history of a
+request shows the last 1.5 s in which the arms moved. The current composite and poses of a request are those of the
+latest sample.
+
 Most calls only add a sample to the history of the session and answer no chunk. A call asks Optimist for a chunk when
 the next chunk is due, as Optimist's own client asks:
 

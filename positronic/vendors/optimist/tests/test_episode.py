@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from positronic import geom
-from positronic.vendors.optimist.episode import HISTORY_SECONDS, History, Sample
+from positronic.vendors.optimist.episode import HISTORY_SECONDS, ChunkClock, History, HistoryClock, Sample, Settle
 from positronic.vendors.optimist.wire import bimanual_state
 
 # A start on the clock of a client that counts nanoseconds since the epoch.
@@ -122,3 +122,56 @@ def test_the_oldest_composite_reads_the_nearest_sample_across_a_long_gap():
 
     # The oldest offset is 1.5 s before now, at 0.5 s: 0.4 s after the sample at 0.1 s, 0.5 s before the one at 1.0 s.
     assert composites[0, 0, 0, 0] == 1
+
+
+def _at(time_s: float, height_m: float = 0.0) -> Sample:
+    """A sample at `time_s` after `START_NS`, with both grasp points at `height_m`."""
+    return Sample(START_NS + round(time_s * 1e9), COMPOSITE, _state([0.0, 0.0, height_m], 0.0, 1.0))
+
+
+def _history_times(samples: list[Sample], chunks: ChunkClock) -> list[float | None]:
+    """The history time of each sample, in seconds after `START_NS`, or `None` for a sample that the history clock
+    does not add. The history covers its window from 1.5 s of history time."""
+    clock = HistoryClock(Settle().speed_m_s)
+    times = []
+    for sample in samples:
+        covered = clock.time_ns - START_NS >= round(HISTORY_SECONDS * 1e9)
+        moved = clock.advance(sample, chunks, covered)
+        times.append(round((clock.time_ns - START_NS) / 1e9, 6) if moved else None)
+    return times
+
+
+def test_the_history_clock_stops_while_the_arms_are_parked_and_the_history_covers_its_window():
+    samples = [_at(0.05 * index) for index in range(40)]
+
+    times = _history_times(samples, ChunkClock(Settle()))
+
+    # Still arms and no chunk: the clock runs until the history covers 1.5 s, and then stops.
+    assert times[:31] == [round(0.05 * index, 6) for index in range(31)]
+    assert times[31:] == [None] * 9
+
+
+def test_the_history_clock_runs_while_the_arms_move():
+    # 2 mm per 50 ms is 40 mm/s, faster than the settle speed of 20 mm/s.
+    samples = [_at(0.05 * index, 0.002 * index) for index in range(40)]
+
+    times = _history_times(samples, ChunkClock(Settle()))
+
+    assert times == [round(0.05 * index, 6) for index in range(40)]
+
+
+def test_the_history_clock_runs_while_a_chunk_plays_and_skips_the_chunk_call():
+    chunks = ChunkClock(Settle())
+    # A chunk call at 1.5 s takes 1 s, and its chunk plays from 2.5 s to 4 s. No sample comes while the call runs.
+    chunks.asked(call_id=1, time_ns=START_NS + 1_500_000_000, chunk_s=1.5)
+    chunks.finished({1: 1.0})
+    samples = [_at(0.05 * index) for index in range(31)] + [_at(2.5 + 0.05 * index) for index in range(34)]
+
+    times = _history_times(samples, chunks)
+
+    assert times[:31] == [round(0.05 * index, 6) for index in range(31)]
+    # The sample at the start of the chunk adds no history time, and the history runs on while the chunk plays.
+    assert times[31] is None
+    assert times[32:62] == [round(1.5 + 0.05 * index, 6) for index in range(1, 31)]
+    # The chunk ended at 4 s, and the arms stand still.
+    assert times[62:] == [None] * 3

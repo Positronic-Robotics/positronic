@@ -55,14 +55,25 @@ def _model(stand_in: OptimistStandIn, **settings) -> Iterator[server.OptimistMod
 
 class _Client:
     """A client stack in short: one sample each `period_ns`, and the time that each answered call took in the next
-    call. `lift_m` moves `arm` up by that much at each call, so the arms never settle."""
+    call. `lift_m` moves `arm` up by that much at each call, so the arms never settle. With `call_s`, each answered
+    call takes `call_s`, and the next sample comes that much later; otherwise each call reports `CALL_SEC`, and the
+    samples stay on the grid."""
 
-    def __init__(self, session, lift_m: float = 0.0, arm: str = keys.LEFT_ARM, period_ns: int = PERIOD_NS):
+    def __init__(
+        self,
+        session,
+        lift_m: float = 0.0,
+        arm: str = keys.LEFT_ARM,
+        period_ns: int = PERIOD_NS,
+        call_s: float | None = None,
+    ):
         self._session = session
         self._lift_m = lift_m
         self._arm = arm
         self._period_ns = period_ns
+        self._call_s = call_s
         self.call = 0
+        self.time_ns = 0
         self._finished: list[dict[str, Any]] = []
 
     def obs(self, **changes) -> dict[str, Any]:
@@ -77,7 +88,7 @@ class _Client:
             keys.WRIST_LEFT_IMAGE: _frame(0),
             keys.WRIST_RIGHT_IMAGE: _frame(0),
             keys.TASK: TASK,
-            policy_keys.OBS_TIME_NS: self.call * self._period_ns,
+            policy_keys.OBS_TIME_NS: self.time_ns,
             policy_keys.CALL_ID: self.call,
             policy_keys.CALL_TIMINGS: self._finished,
         }
@@ -85,8 +96,12 @@ class _Client:
 
     def step(self, **changes) -> Any:
         reply = self._session.infer(self.obs(**changes))
-        self._finished = [] if reply is None else [{policy_keys.CALL_ID: self.call, policy_keys.ELAPSED_SEC: CALL_SEC}]
+        call_s = CALL_SEC if self._call_s is None else self._call_s
+        self._finished = [] if reply is None else [{policy_keys.CALL_ID: self.call, policy_keys.ELAPSED_SEC: call_s}]
         self.call += 1
+        self.time_ns += self._period_ns
+        if reply is not None and self._call_s is not None:
+            self.time_ns += round(self._call_s * 1e9) - self._period_ns
         return reply
 
     def until_reply(self, limit: int = 200) -> Any:
@@ -160,6 +175,31 @@ def test_the_history_holds_the_sample_nearest_each_offset_and_ties_go_to_the_ear
     history = sent['observation/history/composite_rgb']
     assert [int(composite[0, 0, 0]) for composite in history] == expected
     assert sent['observation/composite_rgb'][0, 0, 0] == FIRST_CHUNK_CALL
+
+
+def test_the_history_of_a_request_skips_the_hold_while_the_last_chunk_call_ran(start_server):
+    # The arms stand still. Each chunk plays 0.5 s, and each chunk call takes 1 s, with no sample while it runs.
+    stand_in = OptimistStandIn()
+    with _model(stand_in, executed_actions=15) as model, _session(start_server, model) as session:
+        client = _Client(session, call_s=1.0)
+        client.until_reply()
+        client.until_reply()
+        asked = client.call - 1
+
+    sent = _session_requests(stand_in)[-1]
+    # The history time stops at the first request at 1.5 s, while its call runs. It runs on from the start of the chunk
+    # at 2.5 s, with no sample at that start, and the samples while the chunk plays come every 50 ms.
+    calls = [*range(FIRST_CHUNK_CALL + 1), *range(FIRST_CHUNK_CALL + 2, asked + 1)]
+    history_s = [0.05 * call if call <= FIRST_CHUNK_CALL else 0.05 * (call - 1) for call in calls]
+    now_s = history_s[-1]
+    expected = []
+    for query in now_s + frame_offsets_s():
+        distances = np.round(np.abs(np.asarray(history_s) - query), 9)
+        expected.append(calls[int(np.flatnonzero(distances == distances.min())[0])])
+    history = sent['observation/history/composite_rgb']
+    assert [int(composite[0, 0, 0]) for composite in history] == expected
+    assert FIRST_CHUNK_CALL + 1 not in expected
+    assert sent['observation/composite_rgb'][0, 0, 0] == asked
 
 
 def test_each_state_history_row_holds_the_sample_at_its_lag_oldest_first(start_server):
