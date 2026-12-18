@@ -6,6 +6,7 @@
 - Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
 - The WebXR banner prints the pairing key only to a terminal. When the output is a pipe or a log, the URL ends in `#key=<key>`, and the banner names the key file or `pairing_key`.
 - `--response_sec` of the scripted headset is the longest time that the page takes to show a press, 1 s by default. It replaces `--stale_limit`. Raise it on a loaded machine.
+- While controller messages of the headset come, the WebXR service logs at INFO each 5 s how they came: the count on the data channel and on `/ws`, the count that it applied, the gap between the applied messages on the service clock, and their interval on the page clock. It also logs when the controller channel of each video connection opens and closes.
 
 ### Platform client
 - `trossen` is a bimanual Trossen WidowX AI. `RigShape.is_real_robot` tells a real robot from a simulator. A private plan with `dagger: true` takes every real robot, `trossen` too, and refuses a simulator ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.67
