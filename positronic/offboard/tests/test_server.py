@@ -953,34 +953,39 @@ def test_the_model_is_built_once_and_serves_every_session(make_mock_model):
         serving.join(timeout=10.0)
 
 
-class _CountingModel(Model):
-    """Holds each call until a second call is in or a moment passes, and counts the most calls that were in at once."""
+class _GatedModel(Model):
+    """Holds each call until the test releases it, and counts the most calls that were in at once."""
 
     def __init__(self):
-        self._guard = threading.Lock()
+        self._entered = threading.Condition()
         self._in = 0
-        self._second_in = threading.Event()
         self.most_at_once = 0
+        self.release = threading.Event()
 
     def __call__(self, obs: Obs, *, session_id: str):
-        with self._guard:
+        with self._entered:
             self._in += 1
             self.most_at_once = max(self.most_at_once, self._in)
-            if self._in == 2:
-                self._second_in.set()
-        self._second_in.wait(timeout=_A_MOMENT_IDLE)
-        with self._guard:
-            self._in -= 1
+            self._entered.notify_all()
+        try:
+            assert self.release.wait(timeout=10.0), 'the test did not release the call'
+        finally:
+            with self._entered:
+                self._in -= 1
         return [{'a': 1.0}]
 
+    def reaches(self, calls_at_once: int, timeout: float) -> bool:
+        with self._entered:
+            return self._entered.wait_for(lambda: self.most_at_once >= calls_at_once, timeout)
 
-class _IndependentCountingModel(_CountingModel):
+
+class _IndependentGatedModel(_GatedModel):
     independent_sessions = True
 
 
-@pytest.mark.parametrize(('model_type', 'most_at_once'), [(_CountingModel, 1), (_IndependentCountingModel, 2)])
+@pytest.mark.parametrize(('model_type', 'most_at_once'), [(_GatedModel, 1), (_IndependentGatedModel, 2)])
 def test_only_a_model_with_independent_sessions_runs_the_calls_of_two_sessions_at_once(
-    start_server: StartServer, model_type: type[_CountingModel], most_at_once: int
+    start_server: StartServer, model_type: type[_GatedModel], most_at_once: int
 ):
     model = model_type()
     host, port, *_ = start_server(model, _fps_pipe())
@@ -990,12 +995,17 @@ def test_only_a_model_with_independent_sessions_runs_the_calls_of_two_sessions_a
     sessions = [client.new_session(), client.new_session()]
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            answers = list(pool.map(lambda session: session.infer({}), sessions))
+            calls = [pool.submit(session.infer, {}) for session in sessions]
+            try:
+                assert model.reaches(most_at_once, timeout=10.0)
+                assert not model.reaches(most_at_once + 1, timeout=_A_MOMENT_IDLE)
+            finally:
+                model.release.set()
+            answers = [call.result(timeout=10.0) for call in calls]
     finally:
         for session in sessions:
             session.close()
     assert answers == [[{'a': 1.0}], [{'a': 1.0}]]
-    assert model.most_at_once == most_at_once
 
 
 def test_unknown_session_param_rejected(param_server):

@@ -83,12 +83,6 @@ class _ServedTiming:
             return function(obs)
 
 
-async def _in_thread(executor: Executor, function: Callable[..., Any], /, *args: Any) -> Any:
-    """``asyncio.to_thread`` on ``executor``: the call runs in the caller's context, so its telemetry spans nest."""
-    context = contextvars.copy_context()
-    return await asyncio.get_running_loop().run_in_executor(executor, partial(context.run, function, *args))
-
-
 def _error_text(error: Exception) -> str:
     """The error a client reads: the type names an exception whose text is empty, such as a bare ``TimeoutError``."""
     return f'{type(error).__name__}: {error}'
@@ -177,6 +171,12 @@ class PolicyServer:
         # Python object to import.
         return self._pipeline_cfg.override_data(**params).instantiate()
 
+    @staticmethod
+    async def _in_thread(executor: Executor, function: Callable[..., Any], /, *args: Any) -> Any:
+        """``asyncio.to_thread`` on ``executor``: the call runs in the caller's context, so its telemetry spans nest."""
+        context = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(executor, partial(context.run, function, *args))
+
     async def _answer_observations(
         self,
         conn: server_wire.ServerConnection,
@@ -206,7 +206,7 @@ class PolicyServer:
                     await lock.acquire()
                 try:
                     with timing.phase(protocol.TIMING_INFER):
-                        work = asyncio.create_task(_in_thread(calls, timing.infer, infer, raw_obs))
+                        work = asyncio.create_task(self._in_thread(calls, timing.infer, infer, raw_obs))
                         try:
                             actions = await asyncio.shield(work)
                         except asyncio.CancelledError:
@@ -267,7 +267,7 @@ class PolicyServer:
                 try:
                     # Serialize access to model state until the model hands off its independent cleanup.
                     async with lock:
-                        cleanup = await _in_thread(calls, model.end_session, session_id)
+                        cleanup = await self._in_thread(calls, model.end_session, session_id)
                 finally:
                     calls.shutdown(wait=False)
                 if isinstance(cleanup, Future):
