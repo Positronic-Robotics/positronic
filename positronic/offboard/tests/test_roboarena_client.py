@@ -1,6 +1,7 @@
 """The roboarena client, driven against a fake connection."""
 
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,7 +25,7 @@ def _client(connection) -> roboarena.RoboarenaClient:
 _ANNOUNCEMENT = serialize({'resolution': [180, 320]})
 
 
-def _dialing(*connections):
+def _dialing(*connections: MagicMock):
     """The roboarena wire, patched to open each of ``connections`` in turn. Each one announces a config first."""
     for connection in connections:
         connection.recv.side_effect = [_ANNOUNCEMENT, *connection.recv.side_effect]
@@ -397,12 +398,12 @@ def test_a_server_that_answers_gives_the_next_forbidden_refusals_their_full_atte
     assert not any(isinstance(result, wire.ConnectRefused) for result in results)
 
 
-def _wire_sends(tmp_path) -> list:
+def _wire_sends(tmp_path: Path) -> list[telemetry.SpanRec]:
     spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
     return sorted((s for s in spans if s.name == telemetry_keys.SPAN_WIRE_SEND), key=lambda s: s.start_ns)
 
 
-def _connection_marks(send) -> tuple:
+def _connection_marks(send: telemetry.SpanRec) -> tuple:
     return (
         send.attrs[telemetry_keys.ATTR_WIRE_NEW_CONNECTION],
         send.attrs.get(telemetry_keys.ATTR_WIRE_ENDPOINT),
@@ -410,7 +411,7 @@ def _connection_marks(send) -> tuple:
     )
 
 
-def test_each_inference_records_its_send_and_its_wait_for_the_answer(tmp_path):
+def test_each_inference_records_its_send_and_its_wait_for_the_answer(tmp_path: Path):
     answer = serialize([0.0] * 8)
     connection = MagicMock(**{'recv.side_effect': [answer]})
     client = roboarena.RoboarenaClient('policy-server.example', 8000)
@@ -424,7 +425,7 @@ def test_each_inference_records_its_send_and_its_wait_for_the_answer(tmp_path):
     assert send.end_ns == recv.start_ns
 
 
-def test_only_the_first_send_on_a_roboarena_connection_carries_the_dialed_endpoint_and_connect_time(tmp_path):
+def test_only_the_first_send_on_a_roboarena_connection_carries_the_dialed_endpoint_and_connect_time(tmp_path: Path):
     answer = serialize([0.0] * 8)
     first = MagicMock(**{'recv.side_effect': [answer, answer]})
     second = MagicMock(**{'recv.side_effect': [answer]})
