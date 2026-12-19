@@ -81,7 +81,7 @@ class AbcEnv(EnvProtocol):
         self._key: tuple[Any, ...] | None = None
         self._env: Any = None
         self._arms: list[_Arm] = []
-        self._last_reported_apertures = np.zeros(0)
+        self._measured_grips = np.zeros(0)
         self._scored = False
         self._goal: str | None = None
 
@@ -244,7 +244,7 @@ class AbcEnv(EnvProtocol):
                 logger.warning(f'{kind} command not applied, the {arm.name} arm holds: {targets.refusal}')
             joints = targets.q
             grip = action[protocol.arm_channel(protocol.TARGET_GRIP, arm.name)]
-            opening = aperture.flip_grip(grip) if np.isfinite(grip) else self._last_reported_apertures[index]
+            opening = aperture.flip_grip(arm_action.applied_grip(grip, self._measured_grips[index]))
             per_arm.append(np.append(joints, opening))
         return np.concatenate(per_arm).astype(np.float32)
 
@@ -301,7 +301,7 @@ class AbcEnv(EnvProtocol):
     def _observe(self, obs: dict[str, Any], task_eval: dict[str, Any]) -> dict[str, Any]:
         self._sync_sites()
         per_arm = np.asarray(obs[mapping.ABC_OBS_STATE]).reshape(len(self._arms), mapping.ARM_JOINTS + 1)
-        self._last_reported_apertures = per_arm[:, -1]
+        self._measured_grips = np.array([aperture.flip_grip(opening) for opening in per_arm[:, -1]])
         payload: dict[str, Any] = {
             mapping.OBS_SIM_STATE: mujoco_state.integration_state(self._env.model, self._env.data),
             mapping.OBS_TASK_EVAL: protocol.numeric_signals(task_eval),
@@ -317,7 +317,7 @@ class AbcEnv(EnvProtocol):
                 ),
                 protocol.arm_channel(protocol.OBS_EEF_POS, arm.name): pos.astype(np.float32),
                 protocol.arm_channel(protocol.OBS_EEF_QUAT, arm.name): quat.astype(np.float32),
-                protocol.arm_channel(protocol.OBS_GRIP, arm.name): np.float32(aperture.flip_grip(per_arm[index, -1])),
+                protocol.arm_channel(protocol.OBS_GRIP, arm.name): np.float32(self._measured_grips[index]),
             })
         payload.update({name: np.ascontiguousarray(frame) for name, frame in obs[mapping.ABC_OBS_IMAGES].items()})
         return payload

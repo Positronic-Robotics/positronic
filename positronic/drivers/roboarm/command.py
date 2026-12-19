@@ -167,6 +167,8 @@ class CartesianDelta:
 
 
 CommandType = CartesianPosition | JointPosition | JointDelta | CartesianDelta
+# A command that moves the arm from where it is: it names no target that a later step can hold.
+DeltaCommand = JointDelta | CartesianDelta
 
 
 def in_base_frame(cmd: CommandType, base_pose: geom.Transform3D) -> CommandType:
