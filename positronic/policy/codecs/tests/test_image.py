@@ -185,7 +185,7 @@ def test_image_observations_support_different_camera_sizes_and_no_images():
     encoded = codec.encode({'a': frame, 'b': frame})
     assert encoded['front'].shape == (6, 8, 3)
     assert encoded['wrist'].shape == (4, 4, 3)
-    assert codec.meta == {}
+    assert codec.meta == needs_entry(Needs(observations=('a', 'b')))
     empty = image_observation(images={})
     assert empty.encode({'unused': 1}) == {}
     assert empty.meta == {}
