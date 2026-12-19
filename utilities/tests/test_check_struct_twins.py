@@ -261,6 +261,32 @@ def test_a_base_that_moves_to_another_file_keeps_its_subclass_unchanged(tmp_path
     assert run(repo, '--base', base) == (0, '')
 
 
+def test_a_listed_subclass_of_a_struct_in_a_renamed_file_is_not_altered(tmp_path: Path, run: Run):
+    repo = _repo(tmp_path / 'app', 'app')
+    stamp = 'class Stamp(BaseModel):\n    pose: list\n    grip: float\n'
+    child = 'from pkg.{module} import Stamp\nclass Child(Stamp):\n    force: float\n'
+    twin = 'class Twin(BaseModel):\n    pose: list\n    grip: float\n    force: float\n'
+    entry = '[[pair]]\nstructs = ["app:pkg/child.py:Child", "app:pkg/twin.py:Twin"]\nreason = "clean-up"\n'
+    files = {'pkg/old.py': stamp, 'pkg/child.py': child.format(module='old'), 'pkg/twin.py': twin}
+    base = _commit(repo, {**files, 'lists/struct_twins.toml': entry})
+    _commit(repo, {'pkg/old.py': None, 'pkg/new.py': stamp, 'pkg/child.py': child.format(module='new')})
+    assert run(repo, '--base', base, listing=repo / 'lists' / 'struct_twins.toml') == (0, '')
+
+
+@pytest.mark.parametrize(
+    ('hand', 'status'), [(HAND, 0), (HAND.replace('grip: float', 'force: float'), 1)], ids=['same', 'altered']
+)
+def test_a_file_that_the_change_renames_keeps_the_pairs_of_the_base_and_no_other(
+    tmp_path: Path, run: Run, hand: str, status: int
+):
+    repo = _repo(tmp_path / 'app', 'app')
+    base = _commit(repo, {'pkg/arm.py': ARM, 'pkg/hand.py': hand, 'pkg/order.py': OTHER})
+    _commit(repo, {'pkg/hand.py': None, 'pkg/moved.py': HAND})
+    found, out = run(repo, '--base', base)
+    assert found == status
+    assert ('pkg/moved.py:5: struct-twin: Hand has the fields of app:pkg/arm.py:5 Arm' in out) == (status == 1)
+
+
 def test_a_listed_pair_is_not_a_finding_and_a_stale_entry_is(tmp_path: Path, run: Run):
     repo = _repo(tmp_path / 'app', 'app')
     base = _commit(repo, {'pkg/arm.py': ARM, 'pkg/hand.py': HAND, 'pkg/order.py': OTHER})
@@ -422,6 +448,20 @@ def test_a_change_that_deletes_a_listed_struct_finds_the_stale_entry(tmp_path: P
     status, out = run(repo, '--base', base)
     assert status == 1
     assert "the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand'] no longer matches" in out
+
+
+def test_a_listed_pair_moves_with_the_file_that_the_change_renames(tmp_path: Path, run: Run):
+    repo, base = _listed_pair(tmp_path)
+    listing = repo / 'lists' / 'struct_twins.toml'
+    _commit(repo, {'pkg/hand.py': None, 'pkg/moved.py': HAND})
+    status, out = run(repo, '--base', base, listing=listing)
+    assert status == 1
+    assert (
+        "the pair ['app:pkg/arm.py:Arm', 'app:pkg/hand.py:Hand'] names a file that the change renames to pkg/moved.py"
+    ) in out
+    assert 'Hand has the fields of' not in out
+    _commit(repo, {'lists/struct_twins.toml': PAIR_ENTRY.replace('pkg/hand.py', 'pkg/moved.py')})
+    assert run(repo, '--base', base, listing=listing) == (0, '')
 
 
 def test_a_change_to_no_class_reads_no_other_file(
