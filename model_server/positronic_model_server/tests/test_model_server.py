@@ -6,7 +6,6 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
@@ -668,27 +667,6 @@ def test_the_session_purpose_reaches_only_the_preparation_of_its_own_session(sta
         running.session(headers=headers).close()
     assert probe.purposes == [wire.WARM_UP_PURPOSE, None, 'other']
     assert probe.session_purpose is None
-
-
-def test_the_session_query_reaches_only_the_preparation_of_its_own_session_as_the_client_wrote_it(
-    start: Callable[..., Running],
-):
-    class QueryProbe(Probe):
-        def __init__(self):
-            super().__init__()
-            self.parameters['prompt'] = 'none'
-            self.queries: list[tuple[tuple[str, str], ...] | None] = []
-
-        def prepare_session(self, params: dict[str, Any]) -> Session:
-            self.queries.append(self.session_query)
-            return super().prepare_session(params)
-
-    probe = QueryProbe()
-    running = start(probe)
-    for query in ('prompt=%22true%22&scale=2', 'prompt=true', ''):
-        running.session(query).close()
-    assert probe.queries == [(('prompt', '"true"'), ('scale', '2')), (('prompt', 'true'),), ()]
-    assert probe.session_query is None
 
 
 def test_a_model_that_ignores_the_session_purpose_opens_a_normal_session_for_a_warm_up(start):

@@ -98,11 +98,6 @@ gives `preparation_cancelled`: for one preparation only, and `None` outside a pr
 use for it ignores it, and a server that does not read the header opens a normal session. The header is not a
 session parameter, so the parameter rule does not apply to it.
 
-The server gives the query of the session to the model as `Model.session_query`: the `(name, text)` pairs as the
-client sent them, in the client's order, after the server accepted them. It holds for one preparation only, and is
-`None` outside a preparation. A model that passes the query to another parser, which reads a name by its presence or
-its text, uses it. A model that has no use for it ignores it.
-
 The server sends `waiting` messages during preparation, including while another session holds the
 model. It then sends `ready` with a session ID, protocol v3, the pipeline description and metadata:
 
