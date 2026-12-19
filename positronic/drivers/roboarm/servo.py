@@ -40,14 +40,16 @@ class Reach:
 @dataclass(frozen=True)
 class ServoModel:
     """What an arm adapter gives the servo. ``model`` has the arm joints only, in the order of the driver, each with the
-    range that the driver sends. A step covers the time since the joints sent, up to ``max_catch_up_s``. A later tick
-    is a stall: the arm held the joints sent, so the plan starts again from rest there."""
+    range that the driver sends. A step covers the time since the joints sent, up to ``max_step_s``: a late tick does
+    not catch up. A tick later than ``stall_after_s`` is a stall: the arm held the joints sent, so the plan starts again
+    from rest there."""
 
     model: mj.MjModel
     site: str
     motion: Motion
     reach: Reach
-    max_catch_up_s: float
+    max_step_s: float
+    stall_after_s: float
 
     @property
     def lower(self) -> np.ndarray:
@@ -100,7 +102,7 @@ class Limit(enum.Flag):
 @dataclass(frozen=True)
 class ServoOutput:
     """The joints to send, their speed and acceleration, the joint goal, the limits of this tick, and the time in s
-    since the joints sent that the step covers."""
+    of the plan that the step covers."""
 
     q: np.ndarray
     dq: np.ndarray
@@ -309,10 +311,10 @@ class Servo:
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
-        if now - sent.at > (catch_up := self.arm.max_catch_up_s):
+        if now - sent.at > self.arm.stall_after_s:
             rest = np.zeros(self._dofs)
-            sent = self._sent = _Sent(sent.q, rest, rest, now - catch_up)
-        dt = now - sent.at
+            sent = self._sent = _Sent(sent.q, rest, rest, sent.at)
+        dt = min(now - sent.at, self.arm.max_step_s)
         if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
             limits = Limit.HELD
         else:
@@ -346,5 +348,5 @@ class Servo:
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
-        dq, ddq = self._state_at(sent, out.q, out.dq, out.ddq, q, now - sent.at)
+        dq, ddq = self._state_at(sent, out.q, out.dq, out.ddq, q, out.elapsed)
         self._sent = _Sent(q.copy(), dq, ddq, now)
