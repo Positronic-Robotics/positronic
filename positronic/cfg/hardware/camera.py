@@ -54,6 +54,8 @@ FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_LEFT_ZED_CAMERA_MATRIX'
 FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_RIGHT_ZED_CAMERA_MATRIX'
 # The ZED SDK depth mode of the two exterior cameras, as `SLCamera` names it. Unset is `none`.
 FRANKA_ZED_DEPTH_MODE_ENV = 'FRANKA_ZED_DEPTH_MODE'
+# 1 makes the two exterior cameras also send their rectified right view. Unset, or 0, sends none.
+FRANKA_ZED_RIGHT_VIEW_ENV = 'FRANKA_ZED_RIGHT_VIEW'
 
 
 def _serial_from_env(serial_env: str, serial_name: str) -> str:
@@ -101,12 +103,14 @@ def zed_from_env(
     depth_size: tuple[int, int] | None = None,
     depth_every: int = 1,
     depth_step_mm: int = 1,
+    right_size: tuple[int, int] | None = None,
     **kwargs: Any,
 ):
     """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
     that `FRANKA_ZED_DRIVER_ENV` names. With the USB video driver, the variable `camera_matrix_env` can set the
     camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`.
-    The depth settings are those of `SLCamera`. The USB video driver computes no depth, so it takes only `none`."""
+    The depth settings and `right_size` are those of `SLCamera`. The USB video driver computes no depth and sends no
+    right view, so it takes only `none` and no right size."""
 
     def uvc_camera(
         serial: int,
@@ -148,6 +152,11 @@ def zed_from_env(
                 f'The depth mode is {depth_mode!r}, and the plain USB video driver of a ZED computes no depth. '
                 f'Unset {FRANKA_ZED_DEPTH_MODE_ENV}, or unset {FRANKA_ZED_DRIVER_ENV} for the ZED SDK.'
             )
+        if right_size is not None:
+            raise RuntimeError(
+                f'The right view size is {right_size}, and the plain USB video driver of a ZED sends no right view. '
+                f'Unset {FRANKA_ZED_RIGHT_VIEW_ENV}, or unset {FRANKA_ZED_DRIVER_ENV} for the ZED SDK.'
+            )
         return uvc_camera(serial, camera_matrix, **kwargs)
     if camera_matrix is not None:
         raise RuntimeError(
@@ -162,6 +171,7 @@ def zed_from_env(
         depth_size=depth_size,
         depth_every=depth_every,
         depth_step_mm=depth_step_mm,
+        right_size=right_size,
         **kwargs,
     )
 
@@ -178,6 +188,18 @@ def franka_depth_cameras() -> tuple[str, ...]:
     """The image keys of the exterior cameras whose depth a three-camera DROID rig observes: both where
     `FRANKA_ZED_DEPTH_MODE_ENV` names a depth mode, none where it is unset."""
     return () if _franka_depth_mode() == 'none' else (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+
+
+def _franka_right_size() -> tuple[int, int] | None:
+    value = os.environ.get(FRANKA_ZED_RIGHT_VIEW_ENV, '0')
+    if value not in ('0', '1'):
+        raise RuntimeError(
+            f'{FRANKA_ZED_RIGHT_VIEW_ENV} is {value!r}. Set it to 1 for the right view, or to 0 or unset for none.'
+        )
+    return (640, 360) if value == '1' else None
+
+
+franka_right_size = cfn.Config(_franka_right_size)
 
 
 zed_m = zed_from_env.override(
@@ -197,13 +219,15 @@ droid = {
     keys.EXTERIOR_IMAGE: sideview_left.override(**_DROID_STREAM),
 }
 
-# An exterior camera sends depth in the rig's depth mode at 416x234, on every second frame, in 2 mm steps.
+# An exterior camera sends depth in the rig's depth mode at 416x234, on every second frame, in 2 mm steps. Where the
+# rig turns it on, each frame also holds the right view of its grab at 640x360.
 _EXTERIOR_STREAM = {
     **_DROID_STREAM,
     'depth_mode': franka_depth_mode,
     'depth_size': (416, 234),
     'depth_every': 2,
     'depth_step_mm': 2,
+    'right_size': franka_right_size,
 }
 
 droid_3cam = {
