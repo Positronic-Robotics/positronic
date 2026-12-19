@@ -195,7 +195,10 @@ class InferenceSession:
 
             if status is protocol.ServerStatus.READY:
                 if protocol.PROTOCOL_VERSION not in response:
-                    raise RuntimeError(
+                    # `positronic.policy` imports this module.
+                    from positronic.policy.codecs import PolicyCommandError  # noqa: PLC0415
+
+                    raise PolicyCommandError(
                         'The server announces no protocol version, so it speaks protocol v1, which this client does '
                         'not support. Rebuild the server on positronic >= 0.3.0.'
                     )

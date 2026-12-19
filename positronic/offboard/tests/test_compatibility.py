@@ -24,7 +24,7 @@ from positronic.offboard.spec import PolicyDeployment
 from positronic.offboard.tests.conftest import StartServer
 from positronic.policy import PolicyEnd, spec
 from positronic.policy.base import Answer, Step
-from positronic.policy.codecs import Codec, ResizeMode, TransformImages
+from positronic.policy.codecs import Codec, PolicyCommandError, ResizeMode, TransformImages
 from positronic.policy.compatibility import PauseOnUnavailable
 from positronic.policy.executor import Executor
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -141,7 +141,7 @@ def test_a_server_that_announces_no_protocol_version_fails_once_with_the_rebuild
 ):
     ready = {protocol.STATUS: protocol.ServerStatus.READY, protocol.META: {}}
     model, dial, sessions = _serve_scripted_sessions(start_server, make_mock_model, monkeypatch, transport, ready)
-    with pytest.raises(RuntimeError, match=r'speaks protocol v1.*Rebuild the server on positronic >= 0\.3\.0'):
+    with pytest.raises(PolicyCommandError, match=r'speaks protocol v1.*Rebuild the server on positronic >= 0\.3\.0'):
         InferenceClient(*dial).new_session()
     assert len(sessions) == 1
     model.assert_not_called()
