@@ -1,6 +1,10 @@
-"""The claims of two arms never overlap: proposals at once, lost, late and reordered messages, a stop, a restart."""
+"""The claims of two arms never overlap: proposals at once, lost, late and reordered messages, a stop, a restart.
+
+``ARM_TO_ARM_SEEDS`` sets the count of random runs of two arms (default 5); the nightly YAM harness job runs 40.
+"""
 
 import dataclasses
+import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -9,6 +13,7 @@ import pytest
 from positronic.drivers.roboarm.yam.arm_to_arm import ArmToArm, Claim, Grant, ProposalOutcome, lies_inside, overlap
 
 RADIUS = 0.05
+SEEDS = int(os.environ.get('ARM_TO_ARM_SEEDS', '5'))
 
 
 def capsule(a, b=None, radius: float = RADIUS) -> np.ndarray:
@@ -283,7 +288,7 @@ def _run_two_arms(seed: int, arm_type: type[ArmToArm] = ArmToArm) -> None:
             assert all(arm.guard.holds(capsule(arm.at)) for arm in arms)
 
 
-@pytest.mark.parametrize('seed', range(40))
+@pytest.mark.parametrize('seed', range(SEEDS))
 def test_the_claims_of_two_arms_never_overlap(seed):
     _run_two_arms(seed)
 
