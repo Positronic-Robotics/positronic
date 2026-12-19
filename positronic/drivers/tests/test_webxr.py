@@ -1027,6 +1027,62 @@ def test_the_controller_stream_emits_the_losses_that_each_connection_counted_and
     assert _losses_emitted(world, connections) == [0, 1, None, 3, 3, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6]
 
 
+class _ManualClock:
+    """A monotonic clock in seconds that the test sets."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _arrival_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [message for message in caplog.messages if message.startswith('Controller messages:')]
+
+
+def test_the_controller_stream_logs_how_its_messages_came_on_each_path_each_5_s(
+    world: pimm.World, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.INFO, logger=webxr.__name__)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    clock = _ManualClock()
+    stream = webxr._ControllerStream(served, clock)
+    CHANNEL, SOCKET = webxr._MessagePath.CHANNEL, webxr._MessagePath.SOCKET
+    # The arrival time in s on the clock of the service, the path, and the page time in ms or None for a bad message
+    messages = [
+        (0.00, SOCKET, 0.0),
+        (0.05, SOCKET, 50.0),
+        (0.10, CHANNEL, 100.0),
+        (0.30, CHANNEL, 150.0),
+        # Not newer than the message of 150 ms, so the stream does not apply them
+        (0.31, CHANNEL, 120.0),
+        (0.32, SOCKET, 140.0),
+        (0.33, CHANNEL, None),
+        (4.90, CHANNEL, 200.0),
+        (5.00, CHANNEL, 250.0),
+        (5.10, CHANNEL, 300.0),
+    ]
+    for received_s, path, sent_ms in messages:
+        clock.now = received_s
+        if path is SOCKET:
+            stream.take_from_socket(json.loads(_sample(1.0, sent_ms)))
+        else:
+            stream.take_from_channel('not a controller message' if sent_ms is None else _sample(1.0, sent_ms))
+    assert _arrival_lines(caplog) == [
+        'Controller messages: 9 in 5.0 s, 6 on the channel, 3 on /ws, 6 applied; '
+        'gap between applied 100/3720/4600 ms (median/95th/max); page interval 50/50/50 ms (median/95th/max)'
+    ]
+    clock.now = 10.0
+    stream.take_from_channel(_sample(1.0, 410.0))
+    assert _arrival_lines(caplog)[1:] == [
+        'Controller messages: 2 in 5.0 s, 2 on the channel, 0 on /ws, 2 applied; '
+        'gap between applied 2500/4660/4900 ms (median/95th/max); page interval 80/107/110 ms (median/95th/max)'
+    ]
+
+
 @pytest.mark.parametrize('limit', [0.0, -0.5, float('inf'), float('nan')])
 def test_a_stale_limit_that_is_not_finite_and_positive_is_refused(limit):
     with pytest.raises(ValueError, match='stale_limit must be finite and positive'):
@@ -1364,6 +1420,31 @@ async def test_the_controller_channel_answers_each_message_with_the_buzz_counts_
         {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: 3, webxr.RIGHT: 1}},
         {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: 4, webxr.RIGHT: 1}},
     ]
+
+
+@pytest.mark.asyncio
+async def test_the_service_logs_once_when_the_controller_channel_of_a_connection_opens_and_once_when_it_closes(
+    world: pimm.World, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.INFO, logger=webrtc.__name__)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    opened = f'The data channel {webxr.CONTROLLER_CHANNEL!r} of the video connection 1 of the page is open'
+    closed = f'The data channel {webxr.CONTROLLER_CHANNEL!r} of the video connection 1 of the page is closed'
+    with _served_webxr(webxr=served) as base:
+        async with _page_peer(base) as (_track, _timing, controllers):
+            await _open(controllers)
+            deadline = time.monotonic() + 10
+            while opened not in caplog.messages:
+                assert time.monotonic() < deadline, 'the service never logged the open of the channel'
+                await asyncio.sleep(0.01)
+        await _service_closed_the_video_connection(caplog)
+        deadline = time.monotonic() + 10
+        while closed not in caplog.messages:
+            assert time.monotonic() < deadline, 'the service never logged the close of the channel'
+            await asyncio.sleep(0.01)
+    assert (caplog.messages.count(opened), caplog.messages.count(closed)) == (1, 1)
 
 
 @pytest.mark.asyncio
