@@ -172,18 +172,6 @@ export class WebXRVideoPlayer {
         this.videoMaterial.uniforms.clearBlack.value = this.mode === PANEL_MODE.CLEAR_BLACK ? 1.0 : 0.0;
     }
 
-    // Show `text` in a notice over the plane, or no notice for null
-    showNotice(text) {
-        if (!this.videoGroup || text === this.noticeText) return;
-        this.noticeText = text;
-        if (this.notice === null) {
-            this.notice = WebXRVideoPlayer.#noticeMesh();
-            this.videoGroup.add(this.notice);
-        }
-        this.notice.visible = text !== null;
-        if (text !== null) WebXRVideoPlayer.#drawNotice(this.notice.material.map, text);
-    }
-
     // A plane in front of the video plane, with a canvas of 800 px a meter
     static #noticeMesh() {
         const [width, height, pxPerM] = [1.4, 0.35, 800];
@@ -220,6 +208,18 @@ export class WebXRVideoPlayer {
         context.textBaseline = 'middle';
         lines.forEach((line, index) => context.fillText(line, paddingPx, top + (index + 0.5) * lineHeight));
         texture.needsUpdate = true;
+    }
+
+    // Show `text` in a notice over the plane, or no notice for null
+    showNotice(text) {
+        if (!this.videoGroup || text === this.noticeText) return;
+        this.noticeText = text;
+        if (this.notice === null) {
+            this.notice = WebXRVideoPlayer.#noticeMesh();
+            this.videoGroup.add(this.notice);
+        }
+        this.notice.visible = text !== null;
+        if (text !== null) WebXRVideoPlayer.#drawNotice(this.notice.material.map, text);
     }
 
     // The next mode in PANEL_CYCLE: on black, on black with no task, with black clear, hidden, and on black again.
