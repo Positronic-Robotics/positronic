@@ -65,6 +65,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('metadata', 1): _args(required=('values',)),
     ('observation_codec', 1): _args(required=('state', 'images'), optional=('task_field',)),
     ('pack_fields', 1): _args(optional=('encode_layout', 'decode_layout', 'unsqueeze_dims', 'squeeze_dims')),
+    ('pass_observation', 1): _args(),
     ('pack_observation_fields', 1): _args(required=('layout',), optional=('unsqueeze_dims',)),
     ('periodic', 1): _args(required=('fps',), optional=('obs_time_key',)),
     ('rename_observation_fields', 1): _args(required=('mapping',)),
@@ -78,6 +79,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('trajectory_player', 1): _args(optional=('plan_key', 'record_stats', 'replan_on_error')),
     ('transform_images', 1): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths')),
     ('transform_images', 2): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths')),
+    ('transform_images', 3): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths', 'crop')),
     ('unpack_action_chunk', 1): _args(required=('fields',), optional=('squeeze_dims',)),
 }
 

@@ -14,7 +14,7 @@ from .base import Codec, PolicyCommandError
 from .end import EndCommand
 from .geometry import ChangeEEFrame, ConvertPose
 from .gripper import BinarizeGripInference, BinarizeGripTraining, FlipGrip
-from .image import EncodeImages, EncodeVideo, JpegEncoder, Resample, ResizeMode, TransformImages
+from .image import CropBox, EncodeImages, EncodeVideo, JpegEncoder, Resample, ResizeMode, TransformImages
 from .metadata import (
     ACTION,
     GR00T_MODALITY,
@@ -29,6 +29,7 @@ from .observation import (
     TASK_FIELD,
     ChangesOnly,
     PackFields,
+    PassObservation,
     RenameObservationFields,
     SelectObservationFields,
     StateObservationCodec,

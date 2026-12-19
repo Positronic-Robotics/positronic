@@ -21,6 +21,7 @@ from positronic.policy.codecs import (
     EndCommand,
     FlipGrip,
     Metadata,
+    Resample,
     TransformImages,
 )
 from positronic.policy.codecs.action import (
@@ -36,6 +37,7 @@ from positronic.policy.codecs.geometry import ConvertPose
 from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
+    PassObservation,
     RenameObservationFields,
     SelectObservationFields,
     StateObservationCodec,
@@ -83,6 +85,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         ObservationCodecV1,
         StateObservationCodec,
         SelectObservationFields,
+        PassObservation,
         ChangesOnly,
         PackFields,
         RenameObservationFields,
@@ -120,9 +123,14 @@ COMPONENTS[HoldLatestCommands.WIRE_NAME][HoldLatestCommands.ASYNC_VERSION] = Ver
 COMPONENTS[EncodeImages.WIRE_NAME][EncodeImages.PILLOW_VERSION] = Version(
     lambda paths=None, quality=DEFAULT_JPEG_QUALITY: EncodeImages(paths, quality)
 )
-# Version 1 resamples with `bilinear` or `area`.
-COMPONENTS[TransformImages.WIRE_NAME][TransformImages.BILINEAR_OR_AREA_VERSION] = Version(
-    TransformImages.from_spec_args
+# Versions 1 and 2 have no `crop` argument.
+COMPONENTS[TransformImages.WIRE_NAME] |= dict.fromkeys(
+    (TransformImages.BILINEAR_OR_AREA_VERSION, TransformImages.LINEAR_VERSION),
+    Version(
+        lambda width, height, mode, resample=Resample.BILINEAR.value, paths=None: TransformImages.from_spec_args(
+            width=width, height=height, mode=mode, resample=resample, paths=paths
+        )
+    ),
 )
 
 

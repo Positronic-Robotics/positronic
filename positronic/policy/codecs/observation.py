@@ -45,6 +45,22 @@ class SelectObservationFields(Codec):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
 
 
+class PassObservation(Codec):
+    """Pass every input field through as it is; contribute no decoded commands. Training columns pass through."""
+
+    WIRE_NAME = 'pass_observation'
+
+    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        return dict(data)
+
+    @property
+    def training_encoder(self) -> EpisodeTransform:
+        return Identity()
+
+    def to_spec(self):
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
+
+
 FieldComparator = Callable[[Any, Any], bool]
 _FIELD_COMPARATORS: dict[str, FieldComparator] = {'eq': operator.eq, 'array_equal': np.array_equal}
 

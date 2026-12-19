@@ -65,8 +65,8 @@ class Model(ABC):
     resolved values, validates their model-specific meaning and returns only once that session is warm.
     A preparation that waits for an event outside the server, such as a person, watches
     ``preparation_cancelled`` and raises ``PreparationCancelled`` when it is set. A preparation that
-    raises must release any resources it acquired before returning a session. ``session_purpose`` holds
-    only during ``prepare_session``, and a model that has no use for it ignores it.
+    raises must release any resources it acquired before returning a session. ``session_purpose`` and
+    ``session_query`` hold only during ``prepare_session``, and a model that has no use for them ignores them.
     """
 
     def __init__(self, *, parameters: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None):
@@ -74,6 +74,7 @@ class Model(ABC):
         self.metadata = {} if metadata is None else metadata
         self._preparation_cancelled = threading.Event()
         self._session_purpose: str | None = None
+        self._session_query: tuple[tuple[str, str], ...] | None = None
 
     @property
     def preparation_cancelled(self) -> threading.Event:
@@ -86,6 +87,12 @@ class Model(ABC):
         """The session purpose of the session that ``prepare_session`` prepares. ``None`` when the client named none,
         and outside a preparation."""
         return self._session_purpose
+
+    @property
+    def session_query(self) -> tuple[tuple[str, str], ...] | None:
+        """The query items of the session that ``prepare_session`` prepares, as ``(name, text)`` pairs in the client's
+        order, after the server accepted them. ``None`` outside a preparation."""
+        return self._session_query
 
     @abstractmethod
     def prepare_session(self, params: dict[str, Any], /, *args: Any, **kwargs: Any) -> Session:
@@ -254,7 +261,8 @@ class ModelServer:
         model = self._model
         assert model is not None
         opening = await self._receive_arguments(conn)
-        requested = spec.parse_params(conn.query_params)
+        query = tuple(conn.query_params)
+        requested = spec.parse_params(query)
         params = spec.resolve_params(model.parameters, requested)
         session: Session | None = None
         cancelled = threading.Event()
@@ -271,13 +279,14 @@ class ModelServer:
                         pass
                     case _:
                         raise ValueError('Expected session arguments as an args array and a kwargs map')
-            # Preparations run one at a time on the worker, so the event and the purpose are this preparation's for its
-            # whole call.
+            # Preparations run one at a time on the worker, so the event, the purpose and the query are this
+            # preparation's for its whole call.
             model._preparation_cancelled, model._session_purpose = cancelled, conn.session_purpose
+            model._session_query = query
             try:
                 session = model.prepare_session(json.loads(json.dumps(params, allow_nan=False)), *args, **kwargs)
             finally:
-                model._session_purpose = None
+                model._session_purpose = model._session_query = None
             spec.validate(session.client_stack)
 
         received = asyncio.create_task(conn.receive())
