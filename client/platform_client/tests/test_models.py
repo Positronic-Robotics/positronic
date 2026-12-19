@@ -30,6 +30,7 @@ from platform_client.enums import (
     CameraVantage,
     EndpointKind,
     ErrorCode,
+    Executor,
     KeyStatus,
     OnExhausted,
     Placement,
@@ -77,6 +78,7 @@ from platform_client.responses import (
     REPLAY_FIELD,
     REPORT_FIELD,
     STATUS_FIELD,
+    SUMMARY_FIELD,
     ArtifactEntry,
     ArtifactListResponse,
     ArtifactRefs,
@@ -87,6 +89,7 @@ from platform_client.responses import (
     BoardSummary,
     CancelledSubmissionView,
     CancelResponse,
+    Change,
     DataBackedReplayLink,
     EndpointOutcome,
     EpisodeCounts,
@@ -102,6 +105,7 @@ from platform_client.responses import (
     RegisterResponse,
     ReplayLink,
     ReportLink,
+    ReportVersion,
     ResolvedEndpoint,
     ResolvedPlan,
     ResolvedTask,
@@ -112,6 +116,7 @@ from platform_client.responses import (
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
+    Success,
     WorkOSSettings,
 )
 from platform_client.tasks import TaskRef
@@ -239,6 +244,21 @@ RESOLVED_TASK = ResolvedTask(
 )
 RESOLVED = ResolvedPlan(rig_shape=RigShape.franka, episodes_total=3, tasks=[RESOLVED_TASK])
 
+
+# A finished rig plan whose report compares it with an earlier plan.
+REPORTED_ROW = SubmissionListRow(
+    id=SUB,
+    user_id=USER,
+    status=SubmissionStatus.finished,
+    received_at=AT,
+    kind=Executor.rig,
+    success=Success(succeeded=3, judged=4, provisional=False),
+    change=Change(reference=SubmissionId(0x0E), alias='base', received_at=AT, points=8.5),
+    report=ReportLink(url='https://reports.example/r/token/report.html'),
+    replay=ReplayLink(url='https://replays.example/r/token/'),
+    report_versions=[ReportVersion(delivered_at=AT, current=True)],
+)
+
 MODELS: list[BaseModel] = [
     Scores(),
     SCORES,
@@ -294,9 +314,22 @@ MODELS: list[BaseModel] = [
             SubmissionListRow(
                 id=SUB, user_id=USER, status=SubmissionStatus.finished, received_at=AT, started_at=AT, ended_at=AT
             ),
+            REPORTED_ROW,
         ]
     ),
     PendingSubmissionView(id=SUB, alias='demo', received_at=AT, queued_at=AT, queue_position=1),
+    PendingSubmissionView(
+        id=SUB,
+        received_at=AT,
+        queued_at=AT,
+        queue_position=1,
+        summary=SubmissionListRow(id=SUB, user_id=USER, status=SubmissionStatus.pending, received_at=AT),
+    ),
+    FinishedSubmissionView(
+        id=SUB,
+        evals=[EvalView(status=SubmissionStatus.finished, artifacts=ArtifactRefs(result=RESULT_URL))],
+        summary=REPORTED_ROW,
+    ),
     PendingSubmissionView(id=SUB, received_at=AT, queued_at=AT, queue_position=1, resolved=RESOLVED),
     RunningSubmissionView(id=SUB, running_since=AT, stage='evaluating', stage_detail='task 2/10'),
     ErroredSubmissionView(id=SUB, reason_code=ReasonCode.policy_oom, reason='policy ran out of memory'),
@@ -577,6 +610,64 @@ def test_a_listed_row_reads_its_run_times_from_the_wire():
     assert row.ended_at is None
 
 
+def test_a_listed_row_reads_what_runs_it_its_success_and_its_change_from_the_wire():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'running',
+        'received_at': '2026-08-13T10:00:00Z',
+        'kind': 'rig',
+        'success': {'succeeded': 3, 'judged': 4, 'provisional': True},
+        'change': {'reference': '0e', 'alias': None, 'received_at': '2026-08-12T10:00:00Z', 'points': -12.5},
+        'report_versions': [{'delivered_at': '2026-08-13T12:00:00Z', 'current': True}],
+    })
+    assert row.kind is Executor.rig
+    assert row.success == Success(succeeded=3, judged=4, provisional=True)
+    assert row.change == Change(
+        reference=SubmissionId(0x0E), alias=None, received_at=datetime(2026, 8, 12, 10, tzinfo=UTC), points=-12.5
+    )
+    assert row.report_versions == [ReportVersion(delivered_at=datetime(2026, 8, 13, 12, tzinfo=UTC), current=True)]
+
+
+def test_a_listed_row_from_a_platform_that_sends_no_success_has_none():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'finished',
+        'received_at': '2026-08-13T10:00:00Z',
+    })
+    assert (row.kind, row.reason, row.success, row.change, row.report, row.replay) == (None,) * 6
+    assert row.report_versions == []
+
+
+def test_a_success_rate_is_the_share_of_the_judged_episodes_and_absent_with_none():
+    assert Success(succeeded=3, judged=4, provisional=False).rate == 0.75
+    assert Success(succeeded=0, judged=0, provisional=True).rate is None
+
+
+def test_a_view_reads_its_row_of_the_list_from_the_wire():
+    view = SUBMISSION_VIEWS.validate_python({
+        'id': '1f',
+        'status': 'blocked',
+        'reason': 'the rig is not ready',
+        'summary': {
+            'id': '1f',
+            'user_id': 'a0',
+            'status': 'blocked',
+            'received_at': '2026-08-13T10:00:00Z',
+            'kind': 'rig',
+            'reason': 'the rig is not ready',
+        },
+    })
+    assert view.summary is not None
+    assert (view.summary.kind, view.summary.reason) == (Executor.rig, 'the rig is not ready')
+
+
+def test_a_view_from_a_platform_that_sends_no_summary_has_none():
+    view = SUBMISSION_VIEWS.validate_python({'id': '1f', 'status': 'blocked'})
+    assert view.summary is None
+
+
 def test_a_listed_row_that_has_not_started_has_no_run_times():
     row = SubmissionListRow.model_validate({
         'id': '1f',
@@ -749,8 +840,9 @@ def test_the_status_slug_selects_the_view_variant(payload: dict, expected: type[
 def test_the_published_field_names_are_ones_every_variant_declares(variant: type[BaseModel]):
     # `positronic eval status` prints these two on its header line and excludes them from the body
     # by these names, so a name that outlived its field would print it twice. It prints the one entry
-    # of `evals` in place of the list, by the names of the list and of the entry's eval.
-    assert {ID_FIELD, STATUS_FIELD, EVALS_FIELD} <= set(variant.model_fields)
+    # of `evals` in place of the list, by the names of the list and of the entry's eval. It prints the success and
+    # the change of `summary` as plain lines, so it excludes that field by its name too.
+    assert {ID_FIELD, STATUS_FIELD, EVALS_FIELD, SUMMARY_FIELD} <= set(variant.model_fields)
     assert {EVAL_FIELD, STATUS_FIELD} <= set(EvalView.model_fields)
 
 

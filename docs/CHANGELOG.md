@@ -9,6 +9,7 @@
 
 ### Platform client
 - `trossen` is a bimanual Trossen WidowX AI. `RigShape.is_real_robot` tells a real robot from a simulator. A private plan with `dagger: true` takes every real robot, `trossen` too, and refuses a simulator ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.67
+- Each row of `submissions.list` carries `kind`, `success`, `change`, `reason`, `report`, `replay` and `report_versions`, and each view of `submissions.get` carries its row in `summary` ([Check a request](../client/README.md#check-a-request)). `positronic eval list` and `positronic eval status` print the success and the change. Each field is absent in an answer from a platform that does not send it. `positronic-platform-client` goes to 0.47.68
 
 ### Datasets
 - The `mounts` static of an episode holds the full pose of each arm base: `[tx, ty, tz, qw, qx, qy, qz]`. `positronic.eval.mount_pose` reads a mount, and reads a mount of three values as a position with no rotation. The dataset viewer turns each robot model by the rotation of its base. A viewer of an earlier release draws the robot model of an episode with a seven-value mount at the origin.
