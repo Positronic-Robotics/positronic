@@ -117,20 +117,11 @@ class YamKinematics(MjcfKinematics):
             for body, shape in zip(self._clear_body_ids, self.clear_shapes, strict=True)
         ]
         points += [
-            LinkPoints(model.body(part.link).id, *self._axis_points(part), obstacles.link_clearance_m)
+            LinkPoints(model.body(part.link).id, *part.axis_points(ATTACHMENT_SPACING_M), obstacles.link_clearance_m)
             for part in attachments
         ]
         boxes = [Obstacle(np.array(box.lower), np.array(box.upper)) for box in obstacles.boxes]
         return ObstacleCheck(Chain(links), points, boxes, base.as_matrix)
-
-    @staticmethod
-    def _axis_points(part: Attachment) -> tuple[np.ndarray, np.ndarray]:
-        """Points on the axis of the capsule of ``part``, n x 3, no farther apart than ``ATTACHMENT_SPACING_M``, and the
-        cover of each: the radius, grown so that the points cover the capsule between them."""
-        a, b = np.asarray(part.a, dtype=np.float64), np.asarray(part.b, dtype=np.float64)
-        length = float(np.linalg.norm(b - a))
-        count = int(np.ceil(length / ATTACHMENT_SPACING_M)) + 1
-        return np.linspace(a, b, count), np.full(count, np.hypot(part.radius, length / max(count - 1, 1) / 2))
 
     def _mesh_points(self) -> tuple[ClearShape, ...]:
         """The points of each of ``CLEAR_BODIES`` in the frame of its body at open fingers, the fingertip points at

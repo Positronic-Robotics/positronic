@@ -92,6 +92,14 @@ class Attachment:
     self_clearance: float | None = None
     pairs_with: tuple[str, ...] | None = None
 
+    def axis_points(self, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+        """Points on ``a``-``b``, n x 3, no farther apart than ``spacing``, m, and the cover of each: the radius, grown
+        so that the points cover the part between them."""
+        a, b = np.asarray(self.a, dtype=np.float64), np.asarray(self.b, dtype=np.float64)
+        length = float(np.linalg.norm(b - a))
+        count = int(np.ceil(length / spacing)) + 1
+        return np.linspace(a, b, count), np.full(count, np.hypot(self.radius, length / max(count - 1, 1) / 2))
+
 
 @dataclass(frozen=True)
 class Guard:
