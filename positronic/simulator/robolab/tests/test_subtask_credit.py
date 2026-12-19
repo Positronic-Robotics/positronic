@@ -4,12 +4,14 @@ The chains copy the subtasks of three RoboLab v0.3.3 benchmark tasks as RoboLab 
 (``Subtask.__post_init__``), with the conditions that hold in the reset scene of each.
 """
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from typing import Any
 
 import numpy as np
 import pytest
+from pydantic import TypeAdapter
 
 from positronic.simulator.robolab import subtask_credit
 
@@ -43,10 +45,13 @@ def object_right_of(env: _World, env_id: int, object: str) -> bool:
 
 @dataclass
 class _Subtask:
-    """The fields of RoboLab's ``Subtask`` that ``SubtaskCredit`` and the chain machine read."""
+    """The fields of RoboLab's ``Subtask`` that ``SubtaskCredit``, ``SubtaskSpec`` and the chain machine read."""
 
     conditions: dict[str, list[tuple[Any, float]]]
     logical: str = 'all'
+    name: str = 'unnamed_subtask'
+    score: float = 1.0
+    K: int | None = None
 
 
 def _bananas_out_of_bin() -> _Subtask:
@@ -349,3 +354,97 @@ def test_a_condition_that_answers_for_every_clone_counts_for_the_clone_asked():
     second = [gated(env=world, env_id=env_id) for env_id in (0, 1)]
 
     assert (first, second) == ([False, False], [False, True])
+
+
+def test_a_condition_records_whether_it_holds_now_while_its_chain_keeps_it_done():
+    subtask = _fruits_oranges_on_plate()
+    credit = subtask_credit.SubtaskCredit(1, [subtask])
+    chains, world = _Chains(subtask), _World()
+    grabbed, on_top = (condition for condition, _score in subtask.conditions['orange_01'])
+    for holds in (set(), {('object_grabbed', 'orange_01')}, {('object_on_top', 'orange_01')}):
+        world.holds = holds
+        credit.observe(world)
+        chains.step(world)
+
+    assert chains.position['orange_01'] == 2  # RoboLab counts both conditions done
+    assert [condition in credit.holding(0) for condition in (grabbed, on_top)] == [False, True]
+
+
+def test_observe_reads_every_condition_of_every_subtask_at_each_step():
+    first, second = _fruits_oranges_on_plate(), _rubiks_cube_right_of_bowl('any')
+    credit = subtask_credit.SubtaskCredit(1, [first, second])
+    world = _World()
+    right_of = second.conditions['group2'][0][0]
+
+    credit.observe(world)
+    world.holds = {('object_right_of', 'rubiks_cube')}  # while the chain machine steps the first subtask alone
+    credit.observe(world)
+
+    assert credit.holding(0) == {right_of}
+
+
+def test_the_chain_machine_reads_the_value_that_observe_read_and_runs_no_condition_again():
+    calls = []
+
+    def object_grabbed(env: _World, env_id: int) -> bool:
+        calls.append(env_id)
+        return bool(env.holds)
+
+    subtask = _Subtask({'cube': [(object_grabbed, 1.0)]})
+    credit = subtask_credit.SubtaskCredit(2, [subtask])
+    gated = subtask.conditions['cube'][0][0]
+    world = _World()
+    credit.observe(world)
+    world.holds = {('object_grabbed', 'cube')}
+    credit.observe(world)
+
+    assert [gated(env=world, env_id=env_id) for env_id in (0, 1)] == [True, True]
+    assert calls == [0, 1, 0, 1]
+
+
+def test_a_clone_holds_no_condition_until_observe_reads_the_first_step_of_its_episode():
+    subtask = _rubiks_cube_right_of_bowl()
+    credit = subtask_credit.SubtaskCredit(2, [subtask])
+    world = _World({('object_dropped', 'rubiks_cube')})
+    before = [credit.observed(0), credit.holding(0)]
+    credit.observe(world)
+
+    credit.reset([1])
+
+    assert before == [False, frozenset()]
+    assert [credit.observed(env_id) for env_id in (0, 1)] == [True, False]
+    assert [len(credit.holding(env_id)) for env_id in (0, 1)] == [1, 0]
+
+
+def test_a_spec_describes_an_all_list_and_an_any_list_of_conditions_in_order():
+    names = ('object_grabbed', 'object_right_of', 'object_dropped')
+    chains = tuple(
+        subtask_credit.ChainSpec(f'group{i}', (subtask_credit.ConditionSpec(name, 1.0),))
+        for i, name in enumerate(names, start=1)
+    )
+
+    specs = [subtask_credit.SubtaskSpec.of(_rubiks_cube_right_of_bowl(logical)) for logical in ('all', 'any')]
+
+    assert specs == [
+        subtask_credit.SubtaskSpec('unnamed_subtask', 1.0, logical, None, chains) for logical in ('all', 'any')
+    ]
+
+
+def test_a_spec_names_the_conditions_of_a_gated_subtask_as_robolab_does():
+    subtask = _bananas_out_of_bin()
+    ungated = subtask_credit.SubtaskSpec.of(subtask)
+    subtask_credit.SubtaskCredit(1, [subtask])
+
+    assert subtask_credit.SubtaskSpec.of(subtask) == ungated
+    assert [c.name for c in ungated.chains[0].conditions] == ['object_grabbed', 'object_outside_of', 'object_dropped']
+
+
+def test_a_spec_round_trips_through_the_json_of_the_episode_statics():
+    choose = _Subtask(
+        {b: [(partial(object_grabbed, object=b), 1.0)] for b in ('bagel_01', 'bagel_02')}, 'choose', 'pick', 0.5, 1
+    )
+    specs = [subtask_credit.SubtaskSpec.of(subtask) for subtask in (_fruits_oranges_on_plate(), choose)]
+
+    loaded = TypeAdapter(list[subtask_credit.SubtaskSpec]).validate_json(json.dumps([asdict(s) for s in specs]))
+
+    assert loaded == specs

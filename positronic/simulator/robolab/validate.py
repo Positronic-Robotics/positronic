@@ -56,10 +56,15 @@ def step(env: RobolabEnv, action: dict) -> dict:
 
 
 def check_gt_state(env: RobolabEnv, obs: dict, *, reset: bool) -> None:
-    """The ``gt_state`` of one frame: every object's pose and contact flag, and bool progress."""
+    """The ``gt_state`` of one frame: every object's pose and contact flag, bool progress, and a bool for each
+    condition of every subtask on a frame after a step."""
     state = dict(obs[keys.GT_STATE])
     objects = f'.{keys.GT_STATE_OBJECTS}.'
     progress = f'.{keys.GT_STATE_PROGRESS}.'
+    conditions = {key: state.pop(key) for key in list(state) if key.startswith(f'.{keys.GT_STATE_CONDITIONS}.')}
+    expected = 0 if reset else sum(len(chain.conditions) for subtask in env._subtasks for chain in subtask.chains)
+    assert len(conditions) == expected, f'gt_state holds {len(conditions)} conditions, not {expected}'
+    assert all(isinstance(held, bool) for held in conditions.values()), f'conditions {conditions!r}'
     for name in env._objects:
         pose = state.pop(f'{objects}{name}.{keys.GT_STATE_POSE}')
         assert isinstance(pose, np.ndarray) and pose.shape == (7,) and pose.dtype == np.float32, f'{name} pose {pose!r}'
