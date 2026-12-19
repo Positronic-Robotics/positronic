@@ -25,9 +25,10 @@ if TYPE_CHECKING:
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
 YAM_NOMINAL_JOINTS = [0.0, 1.047, 1.047, 0.0, 0.0, 0.0]
 SO101_NOMINAL_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0]
-# Mid-range on every joint, with the gripper at [0.50, 0, 0.23] in the arm base frame. The Trossen rests on the lower
-# limit of joints 1 and 2, where half the directions have no IK solution.
-TROSSEN_NOMINAL_JOINTS = [0.0, 1.571, 1.178, 0.0, 0.0, 0.0]
+# The gripper 0.25 m ahead of the arm base and 0.17 m above it, pointing forward and 34 deg down. Two arms that face
+# each other 0.88 m apart keep their fingertips 0.38 m apart. The Trossen rests on the lower limit of joints 1 and 2,
+# where half the directions have no IK solution.
+TROSSEN_NOMINAL_JOINTS = [0.0, 0.6, 0.6, -0.6, 0.0, 0.0]
 # How far, per joint, a start pose drawn around the Franka's nominal may sit from it.
 FRANKA_JOINTS_SPREAD = [0.03, 0.05, 0.08, 0.08, 0.10, 0.10, 0.10]
 # The law that DROID-pretrained checkpoints run under: the joint gains and the Cartesian damping of DROID's Franka,
