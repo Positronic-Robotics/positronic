@@ -17,7 +17,7 @@ from positronic import keys
 from positronic.cfg.codecs import image_observation
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
-from positronic.dataset.transforms.image import transform_frame
+from positronic.dataset.transforms.image import CropBox, transform_frame
 from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy import spec, training
@@ -561,6 +561,42 @@ class TestTransformImages:
         codec = TransformImages(64, 48, resample=Resample.AREA, mode=ResizeMode.BOUND)
         expected = codec.encode({'cam': np.ascontiguousarray(image)})['cam']
         np.testing.assert_array_equal(codec.encode({'cam': image})['cam'], expected)
+
+    @pytest.mark.parametrize('mode', list(ResizeMode))
+    def test_a_crop_cuts_each_frame_and_each_frame_of_a_stack_to_its_box_before_the_resize(self, mode: ResizeMode):
+        box = CropBox(0.25, 0.1, 0.9, 1.0)
+        frames = np.stack([self._textured(480, 640), self._textured(480, 640)[::-1]])
+        other = self._textured(480, 640)
+        codec = TransformImages(64, 48, mode=mode, crop=box, paths=[['stack'], ['cam']])
+
+        encoded = codec.encode({'cam': frames[0], 'stack': frames, 'other': other})
+
+        expected = [transform_frame(box.crop(frame), 64, 48, mode=mode) for frame in frames]
+        np.testing.assert_array_equal(encoded['cam'], expected[0], strict=True)
+        np.testing.assert_array_equal(encoded['stack'], np.stack(expected), strict=True)
+        assert encoded['other'] is other
+
+    @pytest.mark.parametrize('resample', list(Resample))
+    def test_a_crop_publishes_version_3_and_survives_a_wire_round_trip(self, resample: Resample):
+        codec = TransformImages(64, 48, mode=ResizeMode.PAD, resample=resample, crop=CropBox(0.25, 0.0, 0.75, 1.0))
+        description = json.loads(json.dumps(codec.to_spec()))
+        assert description[VERSION] == 3
+        assert description[ARGS]['crop'] == [0.25, 0.0, 0.75, 1.0]
+
+        restored = spec.from_spec(description)
+
+        assert isinstance(restored, TransformImages)
+        assert restored.to_spec() == description
+        frame = self._textured(480, 640)
+        np.testing.assert_array_equal(restored.encode({'cam': frame})['cam'], codec.encode({'cam': frame})['cam'])
+
+    @pytest.mark.parametrize('version', [1, 2])
+    def test_a_crop_in_a_spec_of_version_1_or_2_is_refused(self, version: int):
+        description = component(
+            TransformImages.WIRE_NAME, version=version, width=64, height=48, mode='pad', crop=[0.0, 0.0, 0.5, 1.0]
+        )
+        with pytest.raises(TypeError, match='crop'):
+            spec.from_spec(description)
 
     @pytest.mark.parametrize('declared', _STACKS.values(), ids=_STACKS.keys())
     def test_each_call_gets_the_frames_that_encode_gives_for_its_input(self, declared: dict):

@@ -13,10 +13,13 @@ from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
-from positronic.policy.codecs import LEROBOT_FEATURES
+from positronic.drivers.roboarm.command import CartesianPosition
+from positronic.geom import Rotation
+from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsolutePositionAction, Codec
 from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
+    PassObservation,
     RenameObservationFields,
     StateObservationCodec,
     bimanual_joints_state,
@@ -411,6 +414,46 @@ def test_observation_renaming_preserves_training_and_native_results():
 
     assert codec.training_encoder(episode) is episode
     assert codec.decode(result) is result
+
+
+@pytest.mark.parametrize('optional', [{}, {'optional': True}])
+def test_a_passed_observation_beside_an_action_decode_sends_every_field_and_decodes_only_the_action(
+    optional: dict[str, bool],
+):
+    matrix = Rotation.Representation.ROTATION_MATRIX
+    action = AbsolutePositionAction(rotation_rep=matrix)
+    codec = from_spec(json.loads(json.dumps((PassObservation() & action).to_spec())))
+    assert isinstance(codec, Codec)
+    inputs = {
+        'image': np.zeros((2, 3, 3), dtype=np.uint8),
+        'state': np.array([0.1, 0.2], dtype=np.float32),
+        obs_keys.TASK: 'pick',
+        **optional,
+    }
+
+    encoded = codec.encode(inputs)
+
+    assert encoded.keys() == inputs.keys()
+    assert all(encoded[name] is value for name, value in inputs.items())
+    rotation = Rotation.from_euler([0.1, -0.2, 0.3]).as_rotation_matrix.reshape(-1)
+    rows = [{ACTION: np.array([0.4, 0.0, 0.3, *rotation, grip], dtype=np.float32)} for grip in (0.0, 1.0)]
+    decoded, alone = codec.decode(rows), action.decode(rows)
+    assert [row.keys() for row in decoded] == [row.keys() for row in alone]
+    for row, expected in zip(decoded, alone, strict=True):
+        command = row[obs_keys.ROBOT_COMMAND]
+        assert isinstance(command, CartesianPosition)
+        np.testing.assert_array_equal(
+            command.pose.as_vector(matrix), expected[obs_keys.ROBOT_COMMAND].pose.as_vector(matrix), strict=True
+        )
+        assert row[obs_keys.TARGET_GRIP] == expected[obs_keys.TARGET_GRIP]
+
+
+def test_a_passed_observation_keeps_training_columns_and_contributes_no_commands():
+    codec = PassObservation()
+    episode = EpisodeContainer({'state': DummySignal([100], [[1]])}, meta={'label': 'test'})
+
+    assert codec.training_encoder(episode) is episode
+    assert codec.decode([{ACTION: np.zeros(13)}, {}]) == [{}, {}]
 
 
 def test_observation_encode_images_and_state_shapes():
