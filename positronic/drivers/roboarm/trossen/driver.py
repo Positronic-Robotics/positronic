@@ -913,6 +913,35 @@ class Robot(pimm.ControlSystem):
             meta = None if guard is None else guard.bounds_meta
             call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
 
+    def _serve(self, arm: _Arm, guard: TrossenGuard | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
+        """Take the arm to the pose a run opens at, then drive it each tick until the run stops."""
+        yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
+        for call in self.set_bounds.incoming():
+            call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
+
+        while not should_stop.value:
+            arm.read()
+            for call in self.set_bounds.incoming():
+                self._set_bounds(arm, guard, call)
+            for call in self.ready.incoming():
+                if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
+                    yield from arm.going_home(self._home_joints, once=True)
+                self._ready(arm, call)
+            if arm.link_down:
+                arm.recover()  # get the arm back first, so the state that goes out says where it is
+                arm.settle()
+            elif not arm.controlled:  # the arm was too fast to take when the session opened
+                arm.take_control()
+            elif arm.overspeed:  # a joint past its limit faults the controller and drops the arm
+                arm.stand_down()
+                arm.settle()
+            else:
+                arm.drive()
+            arm.publish()
+            arm.moves.answer()
+            arm.fingers.answer()
+            yield arm.limiter.wait()
+
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         with _opened(self._connect, self._ip) as driver:
             fingers = Moves[float](self.sync_grip, self.target_grip)
@@ -945,35 +974,6 @@ class Robot(pimm.ControlSystem):
                 yield from arm.parking()
                 if fault is not None:
                     raise fault
-
-    def _serve(self, arm: _Arm, guard: TrossenGuard | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
-        """Take the arm to the pose a run opens at, then drive it each tick until the run stops."""
-        yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
-        for call in self.set_bounds.incoming():
-            call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
-
-        while not should_stop.value:
-            arm.read()
-            for call in self.set_bounds.incoming():
-                self._set_bounds(arm, guard, call)
-            for call in self.ready.incoming():
-                if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
-                    yield from arm.going_home(self._home_joints, once=True)
-                self._ready(arm, call)
-            if arm.link_down:
-                arm.recover()  # get the arm back first, so the state that goes out says where it is
-                arm.settle()
-            elif not arm.controlled:  # the arm was too fast to take when the session opened
-                arm.take_control()
-            elif arm.overspeed:  # a joint past its limit faults the controller and drops the arm
-                arm.stand_down()
-                arm.settle()
-            else:
-                arm.drive()
-            arm.publish()
-            arm.moves.answer()
-            arm.fingers.answer()
-            yield arm.limiter.wait()
 
 
 class _FakeTrossen:
