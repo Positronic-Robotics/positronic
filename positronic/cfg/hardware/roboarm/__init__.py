@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
+    from positronic.drivers.roboarm.trossen import heat as trossen_heat
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
@@ -235,6 +236,15 @@ def yam_heat_limits(**fields: float) -> 'HeatLimits':
     """The motor temperatures at which a YAM arm stops and opens again: the YAM levels with ``fields`` of
     ``HeatLimits`` replaced."""
     from positronic.drivers.roboarm.yam.heat import DEFAULT_HEAT_LIMITS
+
+    return dataclasses.replace(DEFAULT_HEAT_LIMITS, **fields)
+
+
+@cfn.config()
+def trossen_heat_limits(**fields: float) -> 'trossen_heat.HeatLimits':
+    """The motor temperatures at which a Trossen arm stops and opens again: the Trossen levels with ``fields`` of
+    ``HeatLimits`` replaced."""
+    from positronic.drivers.roboarm.trossen.heat import DEFAULT_HEAT_LIMITS
 
     return dataclasses.replace(DEFAULT_HEAT_LIMITS, **fields)
 

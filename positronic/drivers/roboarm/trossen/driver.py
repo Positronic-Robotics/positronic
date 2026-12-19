@@ -23,23 +23,34 @@ import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterator, Sequence
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 
 import pimm
 from positronic import geom
 from positronic.drivers import vendor_import
-from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
+from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.utils import (
+    CommandReceipt,
+    DriverRun,
+    Moves,
+    MoveStatus,
+    RecoveryAsReady,
+    RecoveryOutcome,
+    grip_setpoint,
+)
 
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
+from ..heat import hold_off
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
+from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import TrossenKinematics
 from .pace import Pace
 
@@ -697,8 +708,9 @@ class _Arm(DriverRun[command.CommandType]):
         """How long the setpoint sent rests; below 0 while a planned move runs to it."""
         return self._rest.seconds(self.clock.now())
 
-    def recover(self) -> None:
-        """Open a new session once the link has been down long enough, and no more often than that again.
+    def recover(self, *, take: bool = True) -> None:
+        """Open a new session once the link has been down long enough, and no more often than that again. With
+        ``take`` false, the new session leaves the arm idle and only reads it.
 
         A session does not survive the link dropping and the vendor driver does not open another, so the
         arm stays out of reach until this does it. The attempt runs on the control loop, which stands still
@@ -729,7 +741,10 @@ class _Arm(DriverRun[command.CommandType]):
             # The new session starts with the link up; taking control says if either half is still down
             self._stream_stale = self._command_dead = False
             self._stamp_at = now
-            self.take_control()
+            if take:
+                self.take_control()
+            else:
+                self.read()
         # rules-allow: swallowed-error — an arm still out of reach reads ERROR; the next attempt tries again
         except trossen_arm.RuntimeError as exc:
             self.complain(f'The arm at {self.ip} did not take a new session: {exc}')
@@ -783,6 +798,33 @@ class _Arm(DriverRun[command.CommandType]):
         self._goal_time, self._arm_unsent = _STREAM_GOAL_TIME_S, True
         self.write()
 
+    @property
+    def temperatures(self) -> MotorTemperatures:
+        """The temperatures of the motors as the controller last reported them."""
+        motors = self._output.joint.all
+        return MotorTemperatures(
+            mos=np.asarray(motors.driver_temperatures, dtype=np.float64),  # a driver's MOSFET stage
+            rotor=np.asarray(motors.rotor_temperatures, dtype=np.float64),
+        )
+
+    def keep_link(self) -> None:
+        """Read the arm, and open a new session once the link has been down long enough. The new session takes
+        control only of an arm that was under control: an idle arm stays idle."""
+        self.read()
+        if self.link_down:
+            self.recover(take=self.controlled)
+
+    def let_go(self) -> None:
+        """Set the arm idle, with its motors off: the controller holds it only at rest."""
+        self.controlled = False
+        try:
+            self.driver.set_all_modes(trossen_arm.Mode.idle)
+        # rules-allow: swallowed-error — an arm that does not take idle holds where it stands, and reads ERROR
+        except trossen_arm.RuntimeError as exc:
+            self.complain(f'The arm at {self.ip} did not go idle: {exc}')
+            self._command_dead = True
+            self._note_link(self.clock.now())
+
     def publish(self) -> None:
         """Ship the arm as the controller last reported it, arm and fingers."""
         if self.link_down or self.overspeed or self.moves.errored:  # out of reach, running away, or not
@@ -796,12 +838,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is not None:
             self._guard.record_depth(self.q)
         report = None if self._guard is None else self._guard.report
-        motors = self._output.joint.all
-        temperatures = MotorTemperatures(
-            mos=np.asarray(motors.driver_temperatures, dtype=np.float64),  # a driver's MOSFET stage
-            rotor=np.asarray(motors.rotor_temperatures, dtype=np.float64),
-        )
-        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, temperatures)
+        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, self.temperatures)
         self.out.emit(self.state)
         self.grip_out.emit(self._grip_of(self._output))
         if self._sent is not None:
@@ -842,6 +879,9 @@ class Robot(ParkingArm):
     A run that stops or fails parks the arm at rest before it sets the arm idle, as ``ParkingArm`` states. An arm that
     no command reaches for ``park_after_idle_s`` parks at rest too, so that an end of the run with no park leaves it
     idle where the controller holds it.
+
+    A motor at a stop level of ``heat_limits`` parks the arm at rest and sets it idle to cool, with an ``OVERHEAT``
+    fault on the state. ``power_off`` does the same with no fault.
     """
 
     def __init__(
@@ -852,6 +892,7 @@ class Robot(ParkingArm):
         base_pose: geom.Transform3D | None = None,
         guard: Guard | None = None,
         park_after_idle_s: float | None = 60.0,
+        heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         connect: Callable[[str], Any] = _connect,
     ) -> None:
         """
@@ -869,6 +910,9 @@ class Robot(ParkingArm):
             ``idle_park_on`` turns on. The arm stays in position mode at rest, and parks once until the next command.
             None disables idle parking; the driver still parks on shutdown. An arm whose travel home or park did not
             arrive gets no idle park until a ``ready`` call takes it home.
+        :param heat_limits: The motor temperatures at which the driver parks the arm at rest and sets it idle, and opens
+            it again. A ready or a recover call waits ``recheck_s`` after the stop, and takes the arm home once each
+            motor reads below ``resume_c``.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
@@ -880,6 +924,7 @@ class Robot(ParkingArm):
         if guard is not None:
             TrossenGuard(guard)  # refuses a box that the arm at rest breaks here, not in the run
         self._connect = connect
+        self._heat_limits = heat_limits
         self._base_pose = base_pose if base_pose is not None else geom.Transform3D.identity
         super().__init__(park_after_idle_s)
 
@@ -897,6 +942,12 @@ class Robot(ParkingArm):
         # too fast, also on the way home. After a travel home that stops short, each call travels home again and fails
         # until it arrives
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
+        # Answered as a ready call, with CLEARED for no error
+        self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
+        # While True, the driver parks the arm at rest and sets it idle, as for an overheat but with no fault. It sends
+        # no state, refuses each move and keeps each ready or recover call. Once False, it takes the arm home and
+        # answers those calls. An arm that does not reach rest holds where it stopped.
+        self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
 
@@ -917,8 +968,81 @@ class Robot(ParkingArm):
                 raise RuntimeError(f'the arm at {self._ip} stopped short of the pose it opens at')
             call.set_result(None)
 
+    def _asked(self) -> list[pimm.calls.Call[None, None]]:
+        """The ready calls and the recover calls that wait, each to be answered as a ready call."""
+        return [*self.ready.incoming(), *(RecoveryAsReady(call) for call in self.recover.incoming())]
+
     def _answer_ready(self, arm: _Arm) -> None:
-        for call in self.ready.incoming():
+        for call in self._asked():
+            self._ready(arm, call)
+
+    def _emit_error(self, error: DeviceFault) -> None:
+        # The Message types do not name the SignalError that any message can carry.
+        self.state.emit(cast(SixJointState, error))
+        self.grip.emit(cast(float, error))
+
+    def _overheat(self, reason: str) -> DeviceFault:
+        """The ``OVERHEAT`` fault for ``reason``, logged."""
+        error = DeviceFault(f'The arm at {self._ip} parks and goes idle to cool: {reason}', FaultKind.OVERHEAT)
+        logger.error(error)
+        return error
+
+    def _cool(self, arm: _Arm, hot: str | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
+        """Park the arm at rest and set it idle while a motor is ``hot``, or while ``power_off`` is on where ``hot`` is
+        None, and hold it off as ``hold_off`` does. Then take the arm home and answer the calls that wait.
+
+        A hot arm opens on a call ``recheck_s`` after the stop, once each motor reads below ``resume_c``. A call that
+        finds a motor at or above it gets the fault, and the next call waits ``recheck_s`` again. An arm that reads
+        at or above ``resume_c`` when ``power_off`` turns off cools as a hot arm does. While the link is down, a new
+        session reads the arm and leaves it idle, and each call gets the link error.
+        """
+        error = None if hot is None else self._overheat(hot)
+        refusal = error or RuntimeError(f'the arm at {self._ip} is idle at rest while its power_off input is on')
+        arm.moves.fail(refusal)
+        arm.fingers.fail(refusal)
+        if (yield from arm.idle_parking()) is MoveStatus.ARRIVED:
+            arm.let_go()
+        else:
+            logger.error(f'The arm at {self._ip} did not reach rest, so it holds where it stopped to cool')
+        asked: list[pimm.calls.Call[None, None]] = []
+        cool_until = None
+        if error is not None:  # after the park, whose travel sends the state
+            self._emit_error(error)
+            cool_until = arm.clock.now() + self._heat_limits.recheck_s
+        while True:
+            asked = yield from hold_off(
+                refusal,
+                asked,
+                moves=(arm.moves, arm.fingers),
+                set_bounds=self.set_bounds,
+                calls=self._asked,
+                power_off=self.power_off,
+                should_stop=should_stop,
+                clock=arm.clock,
+                limiter=arm.limiter,
+                cool_until=cool_until,
+                wait_for_call=error is not None,
+                tick=arm.keep_link,
+            )
+            if should_stop.value:
+                return
+            if arm.link_down:  # the last reading is stale until a new session answers
+                lost = ConnectionError(f'the link to the arm at {self._ip} is down while it cools')
+                for call in asked:
+                    call.set_exception(lost)
+                asked = []
+                yield arm.limiter.wait()
+                continue
+            temperatures = arm.temperatures
+            if (warm := self._heat_limits.open_refusal(temperatures.mos, temperatures.rotor)) is None:
+                break
+            error = refusal = self._overheat(warm)
+            self._emit_error(error)
+            for call in asked:
+                call.set_exception(error)
+            asked, cool_until = [], arm.clock.now() + self._heat_limits.recheck_s
+        yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
+        for call in asked:
             self._ready(arm, call)
 
     def _emit_arm_meta(self, guard: TrossenGuard | None) -> None:
@@ -947,8 +1071,15 @@ class Robot(ParkingArm):
 
     def _serve(self, arm: _Arm, guard: TrossenGuard | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
         """Take the arm to the pose a run opens at, then drive it each tick until the run stops, and park it at rest
-        after a time with no command."""
-        yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
+        after a time with no command. Park it at rest and set it idle to cool while a motor is hot, or while
+        ``power_off`` is on."""
+        temperatures = arm.temperatures
+        if (warm := self._heat_limits.open_refusal(temperatures.mos, temperatures.rotor)) is not None:
+            yield from self._cool(arm, warm, should_stop)
+        elif self.power_off.value:
+            yield from self._cool(arm, None, should_stop)
+        else:
+            yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
         for call in self.set_bounds.incoming():
             call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
         missed = not arm.at_home  # a travel the driver chose stopped short, so no idle park moves the arm
@@ -957,7 +1088,7 @@ class Robot(ParkingArm):
             arm.read()
             for call in self.set_bounds.incoming():
                 self._set_bounds(arm, guard, call)
-            for call in self.ready.incoming():
+            for call in self._asked():
                 if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
                     yield from arm.going_home(self._home_joints, once=True)
                     missed = not arm.at_home
@@ -970,6 +1101,14 @@ class Robot(ParkingArm):
             elif arm.overspeed:  # a joint past its limit faults the controller and drops the arm
                 arm.stand_down()
                 arm.settle()
+            elif self.power_off.value:
+                yield from self._cool(arm, None, should_stop)
+                missed = not arm.at_home
+                continue
+            elif (hot := self._heat_limits.stop_reason(arm.temperatures.mos, arm.temperatures.rotor)) is not None:
+                yield from self._cool(arm, hot, should_stop)
+                missed = not arm.at_home
+                continue
             else:
                 arm.drive()
                 if not self.idle_park_on.value:

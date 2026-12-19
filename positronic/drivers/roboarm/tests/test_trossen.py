@@ -10,6 +10,7 @@ import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom, keys
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.ik import frame_transform
@@ -19,7 +20,7 @@ from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
-from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned
+from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned, MoveStatus, RecoveryOutcome
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 GRIP_SPEED_M_S = 0.25  # what the controller reports the finger drive may do
@@ -1214,6 +1215,229 @@ def test_an_arm_records_the_rotor_and_driver_temperature_of_each_motor():
     np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_ROTOR_SUFFIX], arm.rotor_temperatures)
     np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_MOS_SUFFIX], arm.driver_temperatures)
     np.testing.assert_allclose(state.q, JOGGED, atol=1e-6)
+
+
+RECHECK_S = 60.0  # how long a hot Trossen arm cools before a ready call reads its motors again, by default
+IDLE = trossen_driver.trossen_arm.Mode.idle
+POSITION = trossen_driver.trossen_arm.Mode.position
+
+
+def _heat(arm: FakeArm, celsius: float) -> None:
+    """Warm the rotor of the joint_3 motor to ``celsius``, with each other reading at 30 C."""
+    arm.rotor_temperatures = np.full(7, 30.0)
+    arm.rotor_temperatures[3] = celsius
+
+
+def _callers(world: pimm.World, driver: trossen_driver.Robot):
+    ready = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, ready, driver.ready)
+    move = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
+    wire_call(world, move, driver.sync_move)
+    return ready, move
+
+
+def test_a_motor_at_its_stop_level_parks_the_arm_at_rest_and_sets_it_idle_with_an_overheat_fault():
+    arm = FakeArm()
+    _, states, loop = _driven(arm)
+    _homed(loop)
+
+    _heat(arm, 80.0)
+    _settle(loop)
+
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is IDLE
+    fault = states.emitted[-1][1]
+    assert isinstance(fault, DeviceFault) and fault.kind is FaultKind.OVERHEAT
+    assert 'the joint_3 motor reads rotor 80 C, at or above its stop level 80 C' in str(fault)
+
+
+def test_a_hot_arm_refuses_each_move_and_a_ready_call_takes_it_home_once_each_motor_reads_below_the_resume_level(
+    world: pimm.World,
+):
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    ready, move = _callers(world, driver)
+    _homed(loop)
+    _heat(arm, 80.0)
+    _settle(loop)
+
+    refused = move(command.JointPosition(JOGGED))
+    _answered(loop, refused)
+    with pytest.raises(DeviceFault):
+        refused.result()
+
+    _heat(arm, 61.0)
+    early = ready(None)
+    _settle(loop)
+    assert not early.done()  # the motors cool for RECHECK_S before a call reads them
+    clock.advance(RECHECK_S)
+    _answered(loop, early)
+    with pytest.raises(DeviceFault, match='the resume level 60 C'):
+        early.result()
+    assert arm.mode is IDLE
+
+    _heat(arm, 59.0)
+    clock.advance(RECHECK_S)
+    home = ready(None)
+    _answered(loop, home, ticks=1000)
+    home.result()
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    assert arm.mode is POSITION
+
+
+def test_an_arm_that_opens_warm_cools_idle_at_rest_before_a_ready_call_takes_it_home(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    _heat(arm, 65.0)
+    driver, _, loop = _driven(arm, clock)
+    ready, _ = _callers(world, driver)
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is IDLE
+
+    _heat(arm, 40.0)
+    clock.advance(RECHECK_S)
+    home = ready(None)
+    _answered(loop, home, ticks=1000)
+    home.result()
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_power_off_sets_the_arm_idle_at_rest_with_no_fault_and_takes_it_home_once_off(world: pimm.World):
+    arm = FakeArm()
+    driver, states, loop = _driven(arm)
+    _, move = _callers(world, driver)
+    switch = ManualCommandReceiver()
+    driver.power_off._bind(switch)
+    _homed(loop)
+
+    switch.push(True)
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is IDLE
+    refused = move(command.JointPosition(JOGGED))
+    _answered(loop, refused)
+    with pytest.raises(RuntimeError, match='power_off'):
+        refused.result()
+    assert not any(isinstance(state, DeviceFault) for _, state in states.emitted)
+
+    switch.push(False)
+    _settle(loop, 1000)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    assert arm.mode is POSITION
+
+
+def test_a_run_that_stops_while_the_arm_cools_refuses_each_waiting_call_and_leaves_the_arm_idle_at_rest(
+    world: pimm.World,
+):
+    arm, stop = FakeArm(), StopFlag()
+    driver, _, loop = _driven(arm, stop=stop)
+    ready, _ = _callers(world, driver)
+    _homed(loop)
+    _heat(arm, 80.0)
+    _settle(loop)
+    waiting = ready(None)
+    _settle(loop, 5)
+
+    stop.stopped = True
+    _drain(loop)
+
+    with pytest.raises(DeviceFault):
+        waiting.result()
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is IDLE
+
+
+def test_a_run_that_opens_with_power_off_on_keeps_the_arm_idle_at_rest():
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    switch = ManualCommandReceiver()
+    driver.power_off._bind(switch)
+    switch.push(True)
+
+    farthest = 0.0
+    for _ in range(400):
+        next(loop)
+        farthest = max(farthest, float(np.max(np.abs(_joints(arm)))))
+
+    assert farthest < 0.1
+    assert arm.mode is IDLE
+
+
+def test_an_arm_still_warm_when_power_off_turns_off_cools_at_rest_with_an_overheat_fault():
+    arm = FakeArm()
+    driver, states, loop = _driven(arm)
+    switch = ManualCommandReceiver()
+    driver.power_off._bind(switch)
+    _homed(loop)
+    switch.push(True)
+    _settle(loop)
+
+    _heat(arm, 65.0)
+    switch.push(False)
+    _settle(loop)
+
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is IDLE
+    fault = states.emitted[-1][1]
+    assert isinstance(fault, DeviceFault) and fault.kind is FaultKind.OVERHEAT
+
+
+class _LosesItsSession(FakeArm):
+    """A controller whose telemetry, once its link drops, repeats the last reading until a new session opens."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last: object | None = None
+
+    def drop(self) -> None:
+        self._last = super().get_robot_output()
+
+    def get_robot_output(self) -> object:
+        return self._last if self._last is not None else super().get_robot_output()
+
+    def configure(
+        self, model: object, end_effector: object, serv_ip: str, clear_error: bool, timeout: float = 20.0
+    ) -> None:
+        super().configure(model, end_effector, serv_ip, clear_error, timeout)
+        self._last = None
+
+
+def test_a_link_that_drops_while_the_arm_cools_gets_a_new_session_that_reads_the_motors_and_leaves_the_arm_idle(
+    world: pimm.World,
+):
+    arm, clock = _LosesItsSession(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    ready, _ = _callers(world, driver)
+    _homed(loop)
+    _heat(arm, 80.0)
+    _settle(loop)
+
+    arm.drop()
+    _heat(arm, 40.0)
+    for _ in range(3):  # the reading goes stale, the link reads down, and a new session is due
+        clock.advance(1.0)
+        _settle(loop, 5)
+    assert arm.sessions == 2
+    assert arm.mode is not POSITION
+
+    clock.advance(RECHECK_S)
+    home = ready(None)
+    _answered(loop, home, ticks=1000)
+    home.result()
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_a_recover_call_on_an_arm_with_no_fault_answers_cleared_once_the_arm_is_home(world: pimm.World):
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    recover = pimm.calls.ControlSystemCaller[None, RecoveryOutcome](driver)
+    wire_call(world, recover, driver.recover)
+
+    cleared = recover(None)
+    _answered(loop, cleared, ticks=1000)
+
+    assert cleared.result() is RecoveryOutcome.CLEARED
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
 
 
 # An arm base in the world frame: off the origin, and a quarter turn about z

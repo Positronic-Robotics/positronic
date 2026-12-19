@@ -45,6 +45,23 @@ class RecoveryOutcome(Enum):
     NOT_CLEARED = auto()
 
 
+class RecoveryAsReady(pimm.calls.Call[None, None]):
+    """A recover call that a driver answers as a ready call: an answer with no error is ``CLEARED``."""
+
+    def __init__(self, call: pimm.calls.Call[None, RecoveryOutcome]):
+        self._call = call
+
+    @property
+    def request(self) -> None:
+        return None
+
+    def set_result(self, value: None) -> None:
+        self._call.set_result(RecoveryOutcome.CLEARED)
+
+    def set_exception(self, exc: BaseException) -> None:
+        self._call.set_exception(exc)
+
+
 class RecoveryStep(Enum):
     """The step a recover call is at. The answer to the call says how it ended."""
 
