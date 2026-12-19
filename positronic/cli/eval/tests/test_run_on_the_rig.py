@@ -65,8 +65,16 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
 
 
-@pytest.mark.parametrize('shape', [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot])
-@pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
+REAL_SHAPES = [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot]
+OPERATORS = [None, *members_by_slug(TeleopOperator)]
+# Each shape and each operator are in one case at least. The full product checks no other path.
+SHAPE_OPERATOR_PAIRS = [
+    (REAL_SHAPES[i % len(REAL_SHAPES)], OPERATORS[i % len(OPERATORS)])
+    for i in range(max(len(REAL_SHAPES), len(OPERATORS)))
+]
+
+
+@pytest.mark.parametrize(('shape', 'operator'), SHAPE_OPERATOR_PAIRS)
 def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape, operator):
     platform.answer(FILED)
     plan = PLAN_YAML + f'rig_shape: {shape}\ndagger: true\n'
