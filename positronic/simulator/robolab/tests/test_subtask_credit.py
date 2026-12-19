@@ -112,31 +112,19 @@ class _Chains:
         return sum(sum(s for _c, s in chains[g][: self.position[g]]) for g in chains) / len(chains)
 
 
-def _first_step_score(subtask: _Subtask, world: _World) -> float:
-    """The score of a ``logical='all'`` subtask after the first step of RoboLab's chain machine."""
-    chains = _Chains(subtask)
-    chains.step(world)
-    return chains.score
-
-
-def _scores(subtask: _Subtask, steps: list[set[tuple[str, str]]]) -> list[float]:
-    """The score of ``subtask`` after each step of an episode, with its conditions gated; ``steps`` hold the world."""
-    credit = subtask_credit.SubtaskCredit(1, [subtask])
-    chains, world, scores = _Chains(subtask), _World(), []
-    for holds in steps:
-        world.holds = holds
-        credit.observe(world)
-        chains.step(world)
-        scores.append(chains.score)
-    return scores
-
-
 # The conditions that each reset scene satisfies: the gripper touches no object, and orange_02 starts on the plate.
 _AT_RESET = {
     'BananasOutOfBinTask': (_bananas_out_of_bin, {('object_dropped', 'banana_02'), ('object_dropped', 'banana_04')}),
     'FruitsOrangesOnPlateTask': (_fruits_oranges_on_plate, {('object_on_top', 'orange_02')}),
     'RubiksCubeRightOfBowlTask': (_rubiks_cube_right_of_bowl, {('object_dropped', 'rubiks_cube')}),
 }
+
+
+def _first_step_score(subtask: _Subtask, world: _World) -> float:
+    """The score of a ``logical='all'`` subtask after the first step of RoboLab's chain machine."""
+    chains = _Chains(subtask)
+    chains.step(world)
+    return chains.score
 
 
 @pytest.mark.parametrize(
@@ -213,6 +201,18 @@ def test_a_later_subtask_condition_that_fails_while_an_earlier_subtask_runs_coun
     credit.observe(world)
 
     assert dropped(env=world, env_id=0)
+
+
+def _scores(subtask: _Subtask, steps: list[set[tuple[str, str]]]) -> list[float]:
+    """The score of ``subtask`` after each step of an episode, with its conditions gated; ``steps`` hold the world."""
+    credit = subtask_credit.SubtaskCredit(1, [subtask])
+    chains, world, scores = _Chains(subtask), _World(), []
+    for holds in steps:
+        world.holds = holds
+        credit.observe(world)
+        chains.step(world)
+        scores.append(chains.score)
+    return scores
 
 
 def test_a_banana_dropped_back_in_the_bin_earns_no_credit_past_grabbed():
