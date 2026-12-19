@@ -3,12 +3,13 @@ import dataclasses
 import functools
 import logging
 import os
+import re
 import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future, wait
-from enum import StrEnum
+from enum import IntEnum, StrEnum, unique
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -102,6 +103,23 @@ def _read_desk_credentials() -> tuple[str, str]:
     return login, password
 
 
+@unique
+class FrankaFault(IntEnum):
+    """A fault that a Franka arm holds: an error flag of libfranka by its name, or a reflex with no flag."""
+
+    # A fault that names no flag of this enum. The driver log keeps its text.
+    INVALID = 0
+    EMPTY_REFLEX = 1
+    JOINT_REFLEX = 2
+    CARTESIAN_REFLEX = 3
+    JOINT_POSITION_LIMITS_VIOLATION = 4
+    JOINT_VELOCITY_VIOLATION = 5
+    SELF_COLLISION_AVOIDANCE_VIOLATION = 6
+    POWER_LIMIT_VIOLATION = 7
+    TAU_J_RANGE_VIOLATION = 8
+    COMMUNICATION_CONSTRAINTS_VIOLATION = 9
+
+
 class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 7
@@ -110,7 +128,9 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
     GUARD = GuardSlots(STATUS_OFFSET + 1, 7)
     JOINT_BRAKE = JointBrakeSlots(GUARD.end, 7)
-    TOTAL = JOINT_BRAKE.end
+    # One slot per ``FrankaFault``: float32 holds each count below 2**24.
+    FAULT_COUNTS_OFFSET = JOINT_BRAKE.end
+    TOTAL = FAULT_COUNTS_OFFSET + len(FrankaFault)
 
     def __init__(self):
         super().__init__(shape=(FrankaState.TOTAL,), dtype=np.float32)
@@ -147,8 +167,16 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def joint_brake(self) -> JointBrakeReport:
         return FrankaState.JOINT_BRAKE.read(self.array)
 
-    def encode(self, state: pf.State, status: RobotStatus, joint_range: 'sk.JointSpeedLimits'):
-        """Write ``state`` with ``status``. The margin of each joint is to the nearer limit of ``joint_range``."""
+    @property
+    def fault_counts(self) -> np.ndarray:
+        """Per ``FrankaFault``, by its value, how many readings raised it since the connection to the arm."""
+        return self.array[FrankaState.FAULT_COUNTS_OFFSET : FrankaState.TOTAL].astype(np.int64)
+
+    def encode(
+        self, state: pf.State, status: RobotStatus, joint_range: 'sk.JointSpeedLimits', fault_counts: np.ndarray
+    ):
+        """Write ``state`` with ``status`` and ``fault_counts``. The margin of each joint is to the nearer limit of
+        ``joint_range``."""
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
         gripper = _gripper_pose(state.flange_pose)
@@ -159,6 +187,7 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         margin = range_margin(np.asarray(state.q), np.asarray(joint_range.lower), np.asarray(joint_range.upper))
         brake = JointBrakeReport(state.reference_braked_ticks, state.reference_band_clamps, margin)
         FrankaState.JOINT_BRAKE.write(self.array, brake)
+        self.array[FrankaState.FAULT_COUNTS_OFFSET : FrankaState.TOTAL] = fault_counts
 
     def _encode_guard(self, state: pf.State) -> None:
         """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
@@ -505,6 +534,9 @@ class _Arm(DriverRun[command.CommandType]):
         self._lowest_target = np.array([float(c.attrib['soft_lower_limit']) for c in soft_limits]) + margin
         self._highest_target = np.array([float(c.attrib['soft_upper_limit']) for c in soft_limits]) - margin
         self._clamps = 0
+        # Per ``FrankaFault``, the readings that raised it since the connection, and the faults of the last reading.
+        self._fault_counts = np.zeros(len(FrankaFault), dtype=np.int64)
+        self._held_faults: frozenset[FrankaFault] = frozenset()
 
     def __enter__(self) -> '_Arm':
         return self
@@ -532,6 +564,8 @@ class _Arm(DriverRun[command.CommandType]):
         """Drive the arm over ``robot``, a handle already configured."""
         self._robot, self.disconnect_cause = robot, None
         self._holds_committed_target = False
+        self._fault_counts[:] = 0
+        self._held_faults = frozenset()
 
     def disconnect(self, cause: Exception) -> None:
         """Drive the arm no more, for ``cause``, and stream the error that says so."""
@@ -544,12 +578,36 @@ class _Arm(DriverRun[command.CommandType]):
         if self._robot is not None:
             self._robot.stop()
 
+    # The libfranka name of each error flag in ``FrankaFault``, in lower case:
+    # libfranka writes ``tau_J_range_violation``.
+    _FAULT_BY_FLAG = {
+        fault.name.lower(): fault
+        for fault in FrankaFault
+        if fault not in (FrankaFault.INVALID, FrankaFault.EMPTY_REFLEX)
+    }
+
+    @staticmethod
+    def _faults(st: pf.State) -> frozenset[FrankaFault]:
+        """The faults that the arm holds in ``st``. libfranka lists its error flags in brackets, as
+        ``["cartesian_reflex", "joint_reflex"]``; a fault with no flag of ``FrankaFault`` is ``INVALID``."""
+        if (fault := _arm_fault(st)) is None:
+            return frozenset()
+        if fault == EMPTY_REFLEX:
+            return frozenset({FrankaFault.EMPTY_REFLEX})
+        flags = re.findall(r'[A-Za-z][A-Za-z0-9_]*', ' '.join(re.findall(r'\[[^\]]*\]', fault)))
+        faults = frozenset(_Arm._FAULT_BY_FLAG.get(flag.lower(), FrankaFault.INVALID) for flag in flags)
+        return faults or frozenset({FrankaFault.INVALID})
+
     def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
         """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
         if status is None:
             faulted = self.moves.errored or _arm_fault(st) is not None
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
-        self.state.encode(st, status, self._joint_speed_limits)
+        faults = self._faults(st)
+        for fault in faults - self._held_faults:
+            self._fault_counts[fault] += 1
+        self._held_faults = faults
+        self.state.encode(st, status, self._joint_speed_limits, self._fault_counts)
         self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
         self.emit_state()
 

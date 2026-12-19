@@ -173,6 +173,13 @@ class State(ABC):
         """The report of the joint range brake of the arm; None where the arm has no such brake."""
         return None
 
+    # rules-allow: widened-contract — each arm that names its faults counts them here; an arm that names none has no
+    # counts, as ee_wrench
+    @property
+    def fault_counts(self) -> np.ndarray | None:
+        """Per fault that the arm names, how many readings raised it; None where the arm names no fault."""
+        return None
+
     # rules-allow: widened-contract — each arm whose motors report a temperature reports it here; an arm with no such
     # report has none, as ee_wrench
     @property

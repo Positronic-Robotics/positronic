@@ -30,6 +30,7 @@ class FakeRobotState(State):
         ee_wrench: np.ndarray | None = None,
         guard: GuardReport | None = None,
         joint_brake: JointBrakeReport | None = None,
+        fault_counts: np.ndarray | None = None,
     ) -> None:
         self._q = q
         self._dq = dq
@@ -38,6 +39,7 @@ class FakeRobotState(State):
         self._ee_wrench = ee_wrench
         self._guard = guard
         self._joint_brake = joint_brake
+        self._fault_counts = fault_counts
 
     @property
     def q(self) -> np.ndarray:
@@ -66,6 +68,10 @@ class FakeRobotState(State):
     @property
     def joint_brake(self) -> JointBrakeReport | None:
         return self._joint_brake
+
+    @property
+    def fault_counts(self) -> np.ndarray | None:
+        return self._fault_counts
 
 
 def make_robot_state(translation, joints, status: RobotStatus = RobotStatus.AVAILABLE) -> FakeRobotState:

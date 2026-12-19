@@ -66,6 +66,8 @@ class Serializers:
                 keys.JOINT_BRAKE_CLAMPS_SUFFIX: brake.clamps,
                 keys.JOINT_BRAKE_MARGIN_SUFFIX: brake.margin,
             }
+        if (counts := state.fault_counts) is not None:
+            entries[keys.FAULT_COUNTS_SUFFIX] = counts
         if (temperatures := state.motor_temperatures) is not None:
             entries |= {keys.MOTOR_TEMP_MOS_SUFFIX: temperatures.mos, keys.MOTOR_TEMP_ROTOR_SUFFIX: temperatures.rotor}
         if (effort := state.gripper_effort) is not None:

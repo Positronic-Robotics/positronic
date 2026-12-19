@@ -25,6 +25,8 @@ GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
 JOINT_BRAKE_TICKS_SUFFIX = '.joint_brake.braked_ticks'
 JOINT_BRAKE_CLAMPS_SUFFIX = '.joint_brake.clamps'
 JOINT_BRAKE_MARGIN_SUFFIX = '.joint_brake.margin'
+# Per fault that an arm names, how many readings raised it since the connection to the arm.
+FAULT_COUNTS_SUFFIX = '.fault_counts'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
