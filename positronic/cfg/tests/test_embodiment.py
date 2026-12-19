@@ -339,6 +339,16 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
 
 
+def test_the_trossen_arms_park_when_idle_only_between_episodes(monkeypatch: pytest.MonkeyPatch):
+    for serial_env, serial in TROSSEN_D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
+
+    built = embodiment.trossen.instantiate()
+
+    left, right = (system for system in built.control_systems if isinstance(system, trossen_driver.Robot))
+    assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
+
+
 def test_a_point_ahead_of_each_trossen_arm_lies_between_the_arms():
     """The arms face each other across the table, so the point 0.2 m ahead of each arm base is 0.2 m in from it."""
     built = embodiment.trossen.override(cameras={}).instantiate()
