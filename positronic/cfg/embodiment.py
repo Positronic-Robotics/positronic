@@ -11,6 +11,7 @@ from positronic import keys
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import camera_meta_sources, cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.guard import Guard
 from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
 from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, mount_vector, robot_static_meta
 from positronic.eval import keys as eval_keys
@@ -19,7 +20,6 @@ if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic import geom
-    from positronic.drivers.roboarm.guard import Guard
     from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
@@ -202,7 +202,7 @@ def bimanual(
     left_ip='192.168.1.4',
     right_ip='192.168.1.5',
     mounts={keys.LEFT_ARM: [0.30, 0.305, 0.30], keys.RIGHT_ARM: [0.30, -0.305, 0.30]},
-    guard={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
+    guard={keys.LEFT_ARM: cfn.Config(Guard), keys.RIGHT_ARM: cfn.Config(Guard)},
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
         keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
@@ -210,7 +210,13 @@ def bimanual(
         keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.trossen_d405_wrist_right,
     },
 )
-def trossen(left_ip: str, right_ip: str, mounts: dict[str, list[float]], guard: dict[str, 'Guard | None'], cameras):
+def trossen(
+    left_ip: str,
+    right_ip: str,
+    mounts: dict[str, list[float]],
+    guard: dict[str, Guard | None],
+    cameras: Mapping[str, Any],
+):
     """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
 
     Each arm is mounted at ``mounts[side]``, and ``guard[side]`` is its workspace guard (see ``trossen.Robot``).
