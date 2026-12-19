@@ -18,6 +18,7 @@ import numpy as np
 from positronic_model_server.serialization import check_int_range, serialize
 from positronic_wire import roboarena as roboarena_wire
 
+from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
@@ -110,10 +111,6 @@ def local_stack(config: Mapping[str, Any]) -> Sequential:
 # carries holds the chunk: servers differ on the key.
 ACTIONS_FIELDS = ('actions', 'action')
 
-# How many values one action in `JOINT_POSITION_SPACE` carries: seven joints and a gripper. A row of another
-# width is read by the codec as joints anyway, and the arm executes it.
-JOINT_POSITION_WIDTH = 8
-
 
 class RoboarenaEndpoint:
     """The inference function one episode submits: an observation in, the chunk the server answers.
@@ -186,10 +183,10 @@ class RoboarenaEndpoint:
         chunk = self._chunk(self._answer(obs))
         # One action, or a chunk of them. The codec decodes one row at a time either way.
         rows = chunk[np.newaxis, :] if chunk.ndim == 1 else chunk
-        if rows.ndim != 2 or rows.shape[-1] != JOINT_POSITION_WIDTH:
+        if rows.ndim != 2 or rows.shape[-1] != FRANKA_JOINTS_GRIP_WIDTH:
             raise ValueError(
                 f'the roboarena server answered a chunk of shape {rows.shape} this codec cannot decode. One '
-                f'{JOINT_POSITION_SPACE!r} action is {JOINT_POSITION_WIDTH} values, and a row of another width '
+                f'{JOINT_POSITION_SPACE!r} action is {FRANKA_JOINTS_GRIP_WIDTH} values, and a row of another width '
                 'reaches the arm as joint positions'
             )
         if rows.dtype.kind not in 'fiu' or not np.isfinite(rows).all():

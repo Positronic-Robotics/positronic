@@ -84,14 +84,7 @@ joints_ik_sim = joints_ik.override(**{'action.solver': 'lm'})
 
 droid = codecs.compose.override(obs=droid_obs, action=codecs.droid_execution.override(action=codecs.joint_delta_action))
 
-# DROID jointpos checkpoints return absolute joint positions and a gripper channel.
-droid_jointpos = codecs.compose.override(
-    obs=droid_obs,
-    action=codecs.droid_execution.override(
-        action=codecs.absolute_joints_action.override(tgt_joints_key=keys.JOINTS, tgt_grip_key=keys.GRIP)
-    ),
-    binarize_grip=(keys.GRIP,),
-)
+droid_jointpos = codecs.compose.override(obs=droid_obs, action=codecs.droid_jointpos_action, binarize_grip=(keys.GRIP,))
 
 
 # Constants pi05_libero's training distribution requires that the env's wire observation does not carry
