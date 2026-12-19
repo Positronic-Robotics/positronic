@@ -189,7 +189,8 @@ While a trial waits for Ready, the service shows a dialog with a sound on the sc
 comes also when the window is not open, and the service closes it when the wait ends. On macOS the service uses
 `osascript` and `afplay`, and the dialog is in the centre of the screen. On Linux it uses `zenity` on `DISPLAY`, and
 plays the sound with `paplay`. The window manager puts the dialog, for example in the top left corner.
-`--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off.
+`--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off. A session with the session
+parameter `remote` shows no dialog and plays no sound, because its teleoperator is away from that screen.
 
 A run can open a warm-up session before its episodes, with the session header `positronic-session-purpose: warm-up`.
 A warm-up session starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
@@ -503,6 +504,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
 | `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
+| `remote` | the teleoperator is away from the computer of the service, so the dialog of the trial and of the heads-up does not show there | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
 | `stereo_camera` | the camera of `cameras` that the headset shows in stereo, or `None` for no stereo (see [Cameras](#cameras)) | `None` |

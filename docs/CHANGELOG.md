@@ -25,6 +25,7 @@ Client 0.47.70 reads the success of each run, and its change against the plan th
 - The WebXR banner prints the pairing key only to a terminal. When the output is a pipe or a log, the URL ends in `#key=<key>`, and the banner names the key file or `pairing_key`.
 - `--response_sec` of the scripted headset is the longest time that the page takes to show a press, 1 s by default. It replaces `--stale_limit`. Raise it on a loaded machine.
 - While controller messages of the headset come, the WebXR service logs at INFO each 5 s how they came: the count on the data channel and on `/ws`, the count that it applied, the gap between the applied messages on the service clock, and their interval on the page clock. It also logs when the controller channel of each video connection opens and closes.
+- The session parameter `remote` says that the teleoperator is away from the computer of the teleop service. A remote session shows no dialog and plays no sound on that computer, in the wait for Ready and in the heads-up of a warm-up. A service of an earlier release refuses the parameter.
 
 ### Platform client
 - `positronic eval run --policy-image` needs `--org` and `--eval`: a run of a policy image is a private run of an organization. Without either, the command stops before it sends a request. Until now, with no `--org` it filed a `nebius_competition` run, and with no `--eval` it ran the eval that the competition leaderboards rank. The platform refuses a `nebius_competition` run

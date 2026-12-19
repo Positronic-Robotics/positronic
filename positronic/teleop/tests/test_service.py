@@ -1313,6 +1313,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(hand_cutoff_hz=0)
     with pytest.raises(TypeError, match='warm_up'):
         session_query(warm_up=True)
+    with pytest.raises(ValueError, match='remote must be a boolean'):
+        session_query(remote='true')
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
         'operator_position=null&cameras=%5B%22image.wrist%22%5D'
     )
@@ -5114,19 +5116,40 @@ def _service_notice(service: TeleopService) -> tuple[_RecordingNotice, Callable[
 
 def test_each_warm_up_shows_the_notice_again(service):
     notice, poll = _service_notice(service)
-    service.start_heads_up()
+    service.start_heads_up(protocol.SessionParams())
     poll()
-    service.start_heads_up()
+    service.start_heads_up(protocol.SessionParams())
     poll()
     assert notice.calls == ['show A teleop episode comes', 'hide', 'show A teleop episode comes']
 
 
 def test_a_heads_up_that_stays_shows_the_notice_once(service):
     notice, poll = _service_notice(service)
-    service.start_heads_up()
+    service.start_heads_up(protocol.SessionParams())
     for _ in range(3):
         poll()
     assert notice.calls == ['show A teleop episode comes']
+
+
+def test_a_remote_session_shows_no_notice_and_the_next_session_at_the_station_shows_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    notice, poll = _service_notice(service)
+    warm_up = connect(socket_path, 'remote=true', headers={wire.SESSION_PURPOSE_HEADER: wire.WARM_UP_PURPOSE})
+    warm_up.wait_open()
+    poll()
+    warm_up.session.close()
+    connect(socket_path, 'remote=true')
+    _until_phase(service, Phase.READY_WAIT)
+    poll()
+    assert notice.calls == [], 'a remote teleoperator is away from the screen of the service'
+    service.cancel_ready_wait()
+    _until_cleared(service)
+    connect(socket_path)
+    _until_phase(service, Phase.READY_WAIT)
+    poll()
+    assert notice.calls == ['show Press Ready']
+    service.cancel_ready_wait()
 
 
 def test_the_notice_hides_the_heads_up_when_it_expires():
