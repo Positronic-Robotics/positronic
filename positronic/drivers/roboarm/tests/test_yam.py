@@ -36,6 +36,7 @@ from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.arm_state import SixJointState
+from positronic.drivers.roboarm.guard import Attachment
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
 from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS, IK_POS_TOL
 from positronic.drivers.roboarm.models import (
@@ -124,6 +125,7 @@ I2RT_GRAVITY_COMP = [1.0, 1.1, 1.1, 1.2, 1.0, 1.0]  # i2rt's own factors for the
 I2RT_COULOMB_FRICTION = [0.3, 0.3, 0.3, 0.06, 0.06, 0.06]  # i2rt's own Coulomb friction for the YAM arm, in Nm
 # The arm meta of a chain that runs that compensation, and of one that runs i2rt's own
 STATION_ARM_META = {
+    roboarm_keys.ATTACHMENTS: [],
     roboarm_keys.GRAVITY_COMP_FACTOR: [*STATION_GRAVITY_COMP, 1.0],
     roboarm_keys.EE_MASS: STATION_EE_MASS,
     roboarm_keys.USE_COULOMB_FRICTION: True,
@@ -131,6 +133,7 @@ STATION_ARM_META = {
     roboarm_keys.COULOMB_FRICTION_FADE: None,
 }
 I2RT_ARM_META = {
+    roboarm_keys.ATTACHMENTS: [],
     roboarm_keys.GRAVITY_COMP_FACTOR: [*I2RT_GRAVITY_COMP, 1.0],
     roboarm_keys.EE_MASS: None,
     roboarm_keys.USE_COULOMB_FRICTION: False,
@@ -299,6 +302,7 @@ class Rig:
         obstacles=NO_OBSTACLES,
         base_pose=None,
         driver: yam.Robot | None = None,
+        attachments: tuple[Attachment, ...] = (),
     ):
         if obstacles.boxes:
             pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
@@ -342,6 +346,7 @@ class Rig:
             stream=stream,
             motion=motion,
             obstacles=obstacles,
+            attachments=attachments,
             base_pose=base_pose,
         )
         self.clock = MockClock()
@@ -2240,9 +2245,14 @@ def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_num
     _, asked = _fast_moves_near_the_yambox_table()
     compiled, gaps, cut = YamKinematics.obstacle_check, [], []
 
-    def reference_check(kinematics: YamKinematics, obstacles: Obstacles, base: geom.Transform3D):
+    def reference_check(
+        kinematics: YamKinematics,
+        obstacles: Obstacles,
+        base: geom.Transform3D,
+        attachments: tuple[Attachment, ...] = (),
+    ):
         scene = ref.Scene(kinematics, obstacles, base)
-        return ref.ReferenceCheck(compiled(kinematics, obstacles, base), scene, gaps, cut)
+        return ref.ReferenceCheck(compiled(kinematics, obstacles, base, attachments), scene, gaps, cut)
 
     def reference_stream(arm: yam._Arm):
         check = arm._obstacle_check
@@ -2289,8 +2299,13 @@ def test_a_joint_stream_that_an_obstacle_held_speeds_up_again_within_the_acceler
     sk = pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
     compiled, checks = YamKinematics.obstacle_check, []
 
-    def holding_check(kinematics: YamKinematics, obstacles: Obstacles, base: geom.Transform3D):
-        checks.append(_HoldingCheck(compiled(kinematics, obstacles, base)))
+    def holding_check(
+        kinematics: YamKinematics,
+        obstacles: Obstacles,
+        base: geom.Transform3D,
+        attachments: tuple[Attachment, ...] = (),
+    ):
+        checks.append(_HoldingCheck(compiled(kinematics, obstacles, base, attachments)))
         return checks[-1]
 
     def reference_stream(arm: yam._Arm):
@@ -2341,6 +2356,29 @@ def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_o
             answer.result()
     tips, links = _gaps(_asked(rig))
     assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
+    rig.loop.close()
+
+
+# At ``CAMERA_DOWN`` the wrist camera is the lowest part of the arm. It reaches into ``UNDER_THE_CAMERA``, and each
+# other part keeps more than its clearance from it.
+CAMERA_DOWN = np.array([0.0, 1.45, 0.48, -0.95, -1.47, 1.67])
+UNDER_THE_CAMERA = Box((0.05, -0.4, -0.3), (0.7, 0.4, 0.0175))
+WRIST_CAMERA = (roboarm_cfg.YAM_WRIST_CAMERA, roboarm_cfg.YAM_WRIST_CAMERA_BRACKET)
+
+
+@pytest.mark.parametrize('attachments', [(), WRIST_CAMERA])
+def test_a_blocking_move_that_puts_only_the_wrist_camera_in_an_obstacle_is_refused_for_the_camera(
+    world: pimm.World, attachments: tuple[Attachment, ...]
+):
+    rig = Rig(park_after_idle_s=60.0, obstacles=Obstacles((UNDER_THE_CAMERA,)), attachments=attachments)
+    rig.ready()
+    answer = _sync_caller(world, rig)(command.JointPosition(CAMERA_DOWN))
+    _until_answered(rig, answer)
+    if attachments:
+        with pytest.raises(ValueError, match='puts the arm in an obstacle'):
+            answer.result()
+    else:
+        assert answer.result() is MoveStatus.ARRIVED
     rig.loop.close()
 
 
@@ -5317,7 +5355,11 @@ def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
         pytest.param(
             embodiment_cfg.yam_bimanual_yambox.override(cameras={}),
             [f'{keys.ROBOT_STATE}.{side}{keys.JOINTS_SUFFIX}' for side in keys.BIMANUAL_ARMS],
-            {**STATION_ARM_META, roboarm_keys.COULOMB_FRICTION_FADE: STATION_FADE_META},
+            {
+                **STATION_ARM_META,
+                roboarm_keys.COULOMB_FRICTION_FADE: STATION_FADE_META,
+                roboarm_keys.ATTACHMENTS: json.loads(json.dumps([dataclasses.asdict(part) for part in WRIST_CAMERA])),
+            },
             marks=NEEDS_SHARED_KINEMATICS,
         ),
         (embodiment_cfg.yam, [keys.JOINTS], I2RT_ARM_META),
@@ -7398,7 +7440,11 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
     del reported[yam._USE_COULOMB_FRICTION], reported[yam._COULOMB_FRICTION]
     monkeypatch.setattr(rig.vendor, 'get_robot_info', lambda: reported)
     rig.ready()
-    assert _last(rig.arm_metas) == {roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7, roboarm_keys.EE_MASS: None}
+    assert _last(rig.arm_metas) == {
+        roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7,
+        roboarm_keys.EE_MASS: None,
+        roboarm_keys.ATTACHMENTS: [],
+    }
 
 
 def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:

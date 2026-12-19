@@ -15,7 +15,7 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, runtime_checkable
@@ -42,7 +42,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import BOUNDS_AT_REST_S, SetpointRest
+from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..motion import Motion
@@ -541,6 +541,7 @@ class _Arm(DriverRun[command.CommandType]):
         stream: StreamTuning,
         motion: Motion,
         obstacles: Obstacles,
+        attachments: Sequence[Attachment],
         guard: YamGuard | None,
         arm_to_arm: ArmToArmGuard | None,
         heat_limits: HeatLimits,
@@ -574,7 +575,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._stream = stream
         self._motion = motion
         self._obstacles = obstacles
-        self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose) if obstacles.boxes else None
+        self._attachments = attachments
+        self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose, attachments) if obstacles.boxes else None
         self._follow: _Follow | None = None  # None while no stream of world poses runs
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
         self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
@@ -607,12 +609,14 @@ class _Arm(DriverRun[command.CommandType]):
         """Emit the settings that the chain reports it runs this arm with, and the ``ee_mass`` it was opened with, which
         it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
         tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
-        and no gripper force limit, and reports neither. A guard with a box adds the box."""
+        and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear, and
+        a guard with a box adds the box."""
         self._reported_force_cap_n = self._force_cap_n
         info = self._robot_info
         meta = {
             roboarm_keys.GRAVITY_COMP_FACTOR: np.asarray(info[_GRAVITY_COMP_FACTOR], np.float64).tolist(),
             roboarm_keys.EE_MASS: self._ee_mass,
+            roboarm_keys.ATTACHMENTS: [asdict(part) for part in self._attachments],
         }
         if _LIMIT_GRIPPER_EFFORT in info:
             meta[roboarm_keys.GRIPPER_FORCE_CAP] = self._reported_force_cap_n
@@ -1730,6 +1734,7 @@ class Robot(pimm.ControlSystem):
         stream: StreamTuning = DEFAULT_STREAM,
         motion: Motion = DEFAULT_MOTION,
         obstacles: Obstacles = NO_OBSTACLES,
+        attachments: Sequence[Attachment] = (),
         box: 'sk.Box | None' = None,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
@@ -1764,6 +1769,9 @@ class Robot(pimm.ControlSystem):
             speed and the acceleration limit: a joint target, a followed pose, a turn to another posture and the servo.
             The servo keeps the jerk limit too. A blocking move and a park move at the speed of their settle tuning.
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
+        :param attachments: The rigid parts fixed to the arm that its model does not hold, such as a wrist camera. The
+            obstacles, the box, the self-collision clip and the claims of a shared space keep them clear, as they keep
+            the arm.
         :param box: The sides of the work space in the world frame at the start; a ``set_bounds`` call gives another.
             The guard keeps each command inside them, and the links clear of each other. The arm meta carries the box.
             None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances. A
@@ -1805,14 +1813,15 @@ class Robot(pimm.ControlSystem):
         self._stream = stream
         self._motion = motion
         self._obstacles = obstacles
+        self._attachments = tuple(attachments)
         self._shared_space = shared_space
         self._heat_limits = heat_limits
         guarded = box is not None or shared_space is not None
         # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
         # pickles a background control system, and a guard does not pickle
         self._guard_box = (box or yam_box([])) if guarded else None
-        if self._guard_box is not None:
-            YamGuard(self._guard_box, self._base_pose)  # refuses a bad box here, not in the background process
+        if self._guard_box is not None:  # refuses a bad box or attachment here, not in the background process
+            YamGuard(self._guard_box, self._base_pose, self._attachments)
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
         self._bounds_off = False  # a set_bounds call with no box turned `_guard_box` off, until a box or a `_hold`
 
@@ -1897,7 +1906,7 @@ class Robot(pimm.ControlSystem):
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
         # Built before the chain opens, so nothing can raise between enabling the motors and the protected region.
         kinematics, state = YamKinematics(), SixJointState()
-        self._guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose)
+        self._guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose, self._attachments)
         meta = bundled_yam_model()
         asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
@@ -1985,6 +1994,7 @@ class Robot(pimm.ControlSystem):
                 self._stream,
                 self._motion,
                 self._obstacles,
+                self._attachments,
                 guard,
                 self._arm_to_arm(guard, clock),
                 self._heat_limits,
@@ -2120,7 +2130,7 @@ class Robot(pimm.ControlSystem):
             return
         box = yam_box([]) if box is None else box
         if self._guard is None:
-            self._guard = YamGuard(box, self._base_pose)
+            self._guard = YamGuard(box, self._base_pose, self._attachments)
         else:
             self._guard.set_box(box)
 

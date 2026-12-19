@@ -58,9 +58,17 @@ fingertip. The default `link_clearance_m` of 10 mm holds that. The other way, th
 flat face by more than the clearance: a fingertip stops 3.5 mm on average and up to 6 mm farther from the table top.
 A negative `fingertip_clearance_m` brings the fingertips nearer.
 
-The points are only on the meshes of the arm model: its links, its gripper and its fingertips. A wrist camera and its
-bracket are not in the model, so nothing keeps them clear of the obstacles. Where a wrist camera leads the gripper
-toward the table or a wall, it can touch first.
+The points are on the meshes of the arm model, its links, its gripper and its fingertips, and on the `attachments` of
+the driver. An attachment is a rigid part fixed to a link that the model does not hold, such as a wrist camera. Its
+shape is a capsule, and its points are on the axis of the capsule, no farther apart than 10 mm. Each point covers the
+capsule near it, and keeps `link_clearance_m` from each obstacle. The box and the self-collision clip of the guard check
+the same capsules.
+
+`yam_bimanual` gives each arm its ZED X One wrist camera and the bracket of the camera: `YAM_WRIST_CAMERA` and
+`YAM_WRIST_CAMERA_BRACKET` in `positronic/cfg/hardware/roboarm/__init__.py`. The camera is on the -x side of the
+gripper housing, behind the fingers. The capsules come from recorded views, to about 10 mm. They keep clear of the
+base and of links 1 and 2 only, because the capsules of links 3 and 4 overlap them in poses that the arm takes.
+`yam_bimanual_yambox_d405` has no attachments: nobody measured its D405 mount, so nothing keeps that camera clear.
 
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
