@@ -29,6 +29,7 @@ from positronic.drivers.roboarm.command import (
     PositionControl,
     in_base_frame,
 )
+from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS, bundled_trossen_model
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
@@ -360,6 +361,35 @@ def test_each_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_gripper
             arm = task.prepare_args[keys.arm_channel(eval_keys.ARM, side)]
             np.testing.assert_array_equal(arm.positions, roboarm.TROSSEN_NOMINAL_JOINTS)
             assert task.prepare_args[keys.arm_channel(eval_keys.GRIPPER, side)] == 0.0
+
+
+def test_the_trossen_arms_keep_apart_on_their_travels_from_rest_to_the_nominal_pose():
+    """Each arm travels in a straight joint line, and the two travels can run out of step, so every point of one travel
+    is checked against every point of the other."""
+    sk = pytest.importorskip('shared_kinematics')
+    model = sk.load_arm(
+        bundled_trossen_model()[roboarm_keys.URDF],
+        sk.arm_table('wxai'),
+        sk.gripper_table('wxai_v0_follower'),
+        [],
+        gripper_self_pairs=True,
+    )
+    built = embodiment.trossen.override(cameras={}).instantiate()
+    left, right = (
+        sk.guard(sk.ArmModel(model.chain, model.bodies, model.self_collision, arm.base_pose.as_matrix), None)
+        for arm in built.control_systems
+        if isinstance(arm, trossen_driver.Robot)
+    )
+    rest, nominal = TROSSEN_REST_JOINTS, np.asarray(roboarm.TROSSEN_NOMINAL_JOINTS)
+    travel = [rest + s * (nominal - rest) for s in np.linspace(0.0, 1.0, 11)]
+
+    gap = min(
+        other.clearance
+        for q_left in travel
+        for q_right in travel
+        for other in left.distances(q_left, [right.capsules_at(q_right)]).others
+    )
+    assert gap >= 0.10
 
 
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
