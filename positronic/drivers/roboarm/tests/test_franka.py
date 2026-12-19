@@ -2615,7 +2615,10 @@ def test_a_guard_report_of_a_side_that_is_no_box_side_is_refused():
 
     with pytest.raises(ValueError, match='ceiling'):
         franka.FrankaState().encode(
-            state, RobotStatus.AVAILABLE, _driver(FakeArm(PARK), manage_desk=False)._joint_speed_limits
+            state,
+            RobotStatus.AVAILABLE,
+            _driver(FakeArm(PARK), manage_desk=False)._joint_speed_limits,
+            np.zeros(len(franka.FrankaFault)),
         )
 
 
@@ -2646,6 +2649,54 @@ def test_the_arm_state_carries_the_report_of_the_joint_range_brake():
     np.testing.assert_array_equal(report.clamps, [0, 0, 0, 1, 0, 0, 0])
     assert report.margin[3] == pytest.approx(0.002, abs=1e-6)
     assert report.margin[0] == pytest.approx(FR3_J1_RANGE_UPPER, abs=1e-6)
+
+
+def _fault_counts(arm: FakeArm, readings: list[tuple[int, str]]) -> np.ndarray:
+    """The fault counts in the state that the arm publishes after each reading of ``readings``: the error flag and the
+    error text that the arm reports in it."""
+    driver = _driver(arm, manage_desk=False)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    published = _arm(driver, clock)
+    for arm.error, arm.error_message in readings:
+        published.publish(published.robot.state())
+    return states.emitted[-1][1].fault_counts
+
+
+def test_the_arm_state_counts_each_fault_once_per_reading_that_raises_it():
+    counts = _fault_counts(
+        FakeArm(PARK),
+        [
+            (1, '["cartesian_reflex"]'),
+            (1, '["cartesian_reflex"]'),  # the same fault, held
+            (0, ''),
+            (1, '["cartesian_reflex", "joint_position_limits_violation", "tau_J_range_violation"]'),
+        ],
+    )
+
+    assert counts[franka.FrankaFault.CARTESIAN_REFLEX] == 2
+    assert counts[franka.FrankaFault.JOINT_POSITION_LIMITS_VIOLATION] == 1
+    assert counts[franka.FrankaFault.TAU_J_RANGE_VIOLATION] == 1
+    assert counts.sum() == 4
+
+
+def test_the_arm_state_counts_a_fault_that_names_no_known_flag_as_invalid():
+    counts = _fault_counts(
+        FakeArm(PARK), [(1, '["base_acceleration_invalid_reading"]'), (0, ''), (1, 'no robot state')]
+    )
+
+    assert counts[franka.FrankaFault.INVALID] == 2
+    assert counts.sum() == 2
+
+
+def test_the_arm_state_counts_a_reflex_with_no_error_flag():
+    arm = FakeArm(PARK)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+
+    counts = _fault_counts(arm, [(0, '')])
+
+    assert counts[franka.FrankaFault.EMPTY_REFLEX] == 1
 
 
 def test_the_arm_state_carries_braked_ticks_past_the_integers_that_float32_holds():

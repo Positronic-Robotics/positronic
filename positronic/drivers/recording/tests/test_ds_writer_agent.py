@@ -534,6 +534,16 @@ def test_robot_state_serializer_records_the_report_of_the_joint_range_brake_per_
     np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.JOINT_BRAKE_MARGIN_SUFFIX}'][0], margin)
 
 
+def test_robot_state_serializer_records_the_fault_counts_of_an_arm_that_counts_them(world: pimm.World):
+    pose = geom.Transform3D(translation=np.zeros(3), rotation=geom.Rotation.identity)
+    counts = np.array([0, 0, 0, 2, 1])
+    state = FakeRobotState(np.zeros(7), np.zeros(7), pose, RobotStatus.ERROR, fault_counts=counts)
+
+    by_name = _record_robot_states(world, state)
+
+    np.testing.assert_array_equal(by_name[f'{keys.ROBOT_STATE}{keys.FAULT_COUNTS_SUFFIX}'][0], counts)
+
+
 def test_robot_state_serializer_records_no_committed_target_before_the_first_move(world):
     pose = geom.Transform3D(translation=np.zeros(3), rotation=geom.Rotation.identity)
     guard = GuardReport(
