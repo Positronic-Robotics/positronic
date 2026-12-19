@@ -120,12 +120,6 @@ class FrankaFault(IntEnum):
     COMMUNICATION_CONSTRAINTS_VIOLATION = 9
 
 
-# The libfranka name of each error flag in ``FrankaFault``, in lower case: libfranka writes ``tau_J_range_violation``.
-_FAULT_BY_FLAG = {
-    fault.name.lower(): fault for fault in FrankaFault if fault not in (FrankaFault.INVALID, FrankaFault.EMPTY_REFLEX)
-}
-
-
 class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 7
@@ -437,6 +431,12 @@ class _SafeInputs:
 
 # The fault of an arm that a reflex holds in Reflex with no error flag.
 EMPTY_REFLEX = 'The arm is in Reflex mode with an empty reflex list'
+
+
+# The libfranka name of each error flag in ``FrankaFault``, in lower case: libfranka writes ``tau_J_range_violation``.
+_FAULT_BY_FLAG = {
+    fault.name.lower(): fault for fault in FrankaFault if fault not in (FrankaFault.INVALID, FrankaFault.EMPTY_REFLEX)
+}
 
 
 def _faults(st: pf.State) -> frozenset[FrankaFault]:
