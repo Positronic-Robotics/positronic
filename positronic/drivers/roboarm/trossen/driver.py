@@ -241,8 +241,8 @@ class _Arm(DriverRun[command.CommandType]):
     def limit_violation(self) -> str:
         """What reads outside the range the controller faults outside of, if anything.
 
-        That range is the one the controller reports for the joint, padded by the position tolerance it reports. A
-        reading within the padding, as of fingers closed a shade below zero, takes position mode.
+        The controller pads the range it reports for a joint by the position tolerance it reports. A reading within
+        the padding, as of fingers closed a shade below zero, takes position mode.
         """
         readings = [*self._output.joint.arm.positions, self._output.joint.gripper.position]
         for i, (value, lower, upper) in enumerate(zip(readings, self._fault_lower, self._fault_upper, strict=True)):

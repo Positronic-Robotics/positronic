@@ -47,7 +47,7 @@ class Pace:
         self._hz = hz
         self._trip = velocity_max * VELOCITY_HEADROOM
         self._step_max = velocity_max * COMMANDED_SHARE / hz
-        # The whole finger travel asked for at once is metres a second past the limit, which is what faults a joint
+        # The whole finger travel asked for at once is metres a second past the limit, and that faults a joint
         limits = sk.RateLimits(
             max_speed=[grip_velocity_max * VELOCITY_HEADROOM],
             max_accel=[np.inf],
