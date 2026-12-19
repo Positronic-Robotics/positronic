@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from positronic.drivers.roboarm.guard import Attachment
     from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
+    from positronic.drivers.roboarm.trossen import heat as trossen_heat
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
@@ -220,6 +221,7 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
         keys.RIGHT_ARM: [0.35, -0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)],
     },
     guard={keys.LEFT_ARM: cfn.Config(Guard), keys.RIGHT_ARM: cfn.Config(Guard)},
+    heat_limits=positronic.cfg.hardware.roboarm.trossen_heat_limits,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
         keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
@@ -232,12 +234,14 @@ def trossen(
     right_ip: str,
     mounts: dict[str, list[float]],
     guard: dict[str, Guard | None],
+    heat_limits: 'trossen_heat.HeatLimits',
     cameras: Mapping[str, Any],
 ):
     """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
 
     The base of each arm stands at ``mounts[side]``, a mount as ``mount_pose`` reads it, and ``guard[side]`` is its
-    workspace guard (see ``trossen.Robot``).
+    workspace guard (see ``trossen.Robot``). ``heat_limits`` are the motor temperatures at which each arm stops, and
+    opens again.
     """
     from positronic.drivers.roboarm.trossen import driver as trossen_driver
 
@@ -247,6 +251,7 @@ def trossen(
             positronic.cfg.hardware.roboarm.TROSSEN_NOMINAL_JOINTS,
             base_pose=mount_pose(mounts[side]),
             guard=guard[side],
+            heat_limits=heat_limits,
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }
