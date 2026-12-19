@@ -52,6 +52,17 @@ class SessionOpeningCancelled(Exception):
     """The caller discarded the opening before receiving the session. The last refused attempt is the cause."""
 
 
+class PolicyServerError(RuntimeError):
+    """The policy server answered a request with an error. ``answer`` holds the server's text."""
+
+    def __init__(self, answer: str):
+        super().__init__(answer)
+        self.answer = answer
+
+    def __str__(self) -> str:
+        return f'Server error: {self.answer}'
+
+
 # What ``wire_timing`` reports: the send, and the wait that follows it. The link and the receiver
 # cost the two minus ``served_ms``, because the server's own span sits inside the second one.
 SEND_MS = 'send_ms'
@@ -187,7 +198,7 @@ class InferenceSession:
                     f'Server may have crashed or model loading is taking too long without progress updates.'
                 ) from None
             if protocol.ERROR in response:
-                raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
+                raise PolicyServerError(str(response[protocol.ERROR]))
             try:
                 status = protocol.ServerStatus(response.get(protocol.STATUS))
             except ValueError:
@@ -206,7 +217,7 @@ class InferenceSession:
                     deserialise(raw) if response[protocol.PROTOCOL_VERSION] == protocol.ProtocolVersion.V2 else response
                 )
             if status is protocol.ServerStatus.ERROR:
-                raise RuntimeError('Server error: Unknown error')
+                raise PolicyServerError('Unknown error')
 
             message = response.get(legacy_protocol.MESSAGE, status)
             logger.info(f'Server status: [{status}] {message}')
@@ -399,7 +410,7 @@ class InferenceSession:
             if response.get(protocol.STATUS) == protocol.ServerStatus.ERROR:
                 self._closed = True
                 self._conn.close()
-            raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
+            raise PolicyServerError(str(response[protocol.ERROR]))
 
         if (usage := response.get(legacy_protocol.USAGE)) is not None:
             self._usage = usage
@@ -436,7 +447,7 @@ class InferenceSession:
                 serialization.deserialise(raw) if self._protocol is protocol.ProtocolVersion.V3 else deserialise(raw)
             )
             if protocol.ERROR in response:
-                raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
+                raise PolicyServerError(str(response[protocol.ERROR]))
             if response != message:
                 raise RuntimeError(f'Unexpected end-session response: {response}')
         finally:

@@ -78,8 +78,9 @@ class Attachment:
     """A rigid part fixed to an arm link that the arm model does not hold, for example a wrist camera.
 
     The part is the segment ``a``-``b`` grown by ``radius``, m, in the axes of the URDF link ``link``. The guard keeps
-    it inside the box with the margin, and ``self_clearance``, m, from each arm link two or more joints away. None
-    keeps the clearance of the arm's own link pairs.
+    it inside the box with the margin, and ``self_clearance``, m, from the self-collision groups ``pairs_with``. A
+    ``pairs_with`` of None takes each arm link two or more joints away, and a ``self_clearance`` of None the clearance
+    of the arm's own link pairs.
     """
 
     name: str
@@ -89,6 +90,15 @@ class Attachment:
     b: tuple[float, float, float]
     radius: float
     self_clearance: float | None = None
+    pairs_with: tuple[str, ...] | None = None
+
+    def axis_points(self, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+        """Points on ``a``-``b``, n x 3, no farther apart than ``spacing``, m, and the cover of each: the radius, grown
+        so that the points cover the part between them."""
+        a, b = np.asarray(self.a, dtype=np.float64), np.asarray(self.b, dtype=np.float64)
+        length = float(np.linalg.norm(b - a))
+        count = int(np.ceil(length / spacing)) + 1
+        return np.linspace(a, b, count), np.full(count, np.hypot(self.radius, length / max(count - 1, 1) / 2))
 
 
 @dataclass(frozen=True)
@@ -126,11 +136,11 @@ def shared_box(box: WorkspaceBox) -> 'sk.Box':
     )
 
 
-def shared_attachments(guard: Guard) -> list['sk.Attachment']:
-    """The ``attachments`` of ``guard`` as the attachments of ``shared_kinematics``."""
+def shared_attachments(attachments: Iterable[Attachment]) -> list['sk.Attachment']:
+    """``attachments`` as the attachments of ``shared_kinematics``."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return [sk.Attachment.model_validate(a, from_attributes=True) for a in guard.attachments]
+    return [sk.Attachment.model_validate(a, from_attributes=True) for a in attachments]
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:

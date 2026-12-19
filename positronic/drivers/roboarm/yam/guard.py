@@ -13,7 +13,7 @@ from positronic.drivers import vendor_import
 from positronic.drivers.roboarm import BoxSide
 from positronic.drivers.roboarm import keys as roboarm_keys
 
-from ..guard import ArmGuard
+from ..guard import ArmGuard, Attachment, shared_attachments
 from ..models import bundled_yam_model
 from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
 
@@ -48,15 +48,16 @@ class YamGuard(ArmGuard):
     """Keeps the commands of one YAM arm inside ``box`` and its links clear of each other. With a side in ``box``, it
     keeps the ``GuardReport`` since it took the box.
 
-    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver. A side
-    whose name is not a ``BoxSide`` raises ValueError.
+    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
+    ``attachments`` join the box, the self pairs and the claims. A side whose name is not a ``BoxSide`` raises
+    ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
     _CLAIM_SPACING_M = 0.02
     _CLAIM_SAMPLES = 16
 
-    def __init__(self, box: 'sk.Box', base_pose: geom.Transform3D):
+    def __init__(self, box: 'sk.Box', base_pose: geom.Transform3D, attachments: Sequence[Attachment] = ()):
         super().__init__()
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
@@ -68,6 +69,7 @@ class YamGuard(ArmGuard):
             bundled_yam_model()[roboarm_keys.URDF],
             sk.arm_table(_ARM_TABLE),
             sk.gripper_table(_GRIPPER_TABLE),
+            shared_attachments(attachments),
             base_pose=pose,
             gripper_self_pairs=True,
         )
@@ -90,12 +92,12 @@ class YamGuard(ArmGuard):
     def swept(self, segments: Sequence[Segment], grow_m: float) -> np.ndarray:
         """Capsules that hold each part of the arm over each straight joint move of ``segments``, grown by ``grow_m``,
         in the ``arm_to_arm`` rows."""
-        rows = [
-            [*c.a, *c.b, c.radius + grow_m]
-            for q_from, q_to in segments
-            for c in self._sweeps.swept_capsules(q_from, q_to)
-        ]
-        return np.array(rows, dtype=np.float64).reshape(-1, 7)
+        capsules = [c for q_from, q_to in segments for c in self._sweeps.swept_capsules(q_from, q_to)]
+        rows = np.empty((len(capsules), 7))
+        rows[:, :3] = np.reshape([c.a for c in capsules], (-1, 3))
+        rows[:, 3:6] = np.reshape([c.b for c in capsules], (-1, 3))
+        rows[:, 6] = [c.radius + grow_m for c in capsules]
+        return rows
 
 
 @dataclass(frozen=True)

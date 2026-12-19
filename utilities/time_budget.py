@@ -167,6 +167,7 @@ class Usage:
     """Processor seconds and context switches of this process and its reaped children."""
 
     cpu_seconds: float
+    # The macOS kernel counts most waits as involuntary switches, so the split holds on Linux only.
     voluntary_switches: int
     involuntary_switches: int
 

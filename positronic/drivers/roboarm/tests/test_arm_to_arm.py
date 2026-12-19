@@ -6,7 +6,15 @@ from dataclasses import dataclass, field
 import numpy as np
 import pytest
 
-from positronic.drivers.roboarm.yam.arm_to_arm import ArmToArm, Claim, Grant, ProposalOutcome, lies_inside, overlap
+from positronic.drivers.roboarm.yam.arm_to_arm import (
+    ArmToArm,
+    Claim,
+    Grant,
+    ProposalOutcome,
+    lies_inside,
+    overlap,
+    touching,
+)
 
 RADIUS = 0.05
 
@@ -89,6 +97,42 @@ def test_a_point_a_micron_off_the_axis_of_a_capsule_of_the_same_radius_lies_outs
         normal = np.cross(b - a, rng.normal(size=3))
         off_axis = a + rng.uniform(0.0, 1.0) * (b - a) + 1e-6 * scale * normal / np.linalg.norm(normal)
         assert not lies_inside(capsule(off_axis, radius=0.05 * scale), capsule(a, b, radius=0.05 * scale)), (a, b)
+
+
+def _capsule_set(rng: np.random.Generator, count: int, scale: float) -> np.ndarray:
+    """Capsules of mixed lengths and radii, packed close so that some touch and some do not."""
+    a = scale * rng.uniform(-0.3, 0.3, (count, 3))
+    b = a + scale * rng.uniform(-0.15, 0.15, (count, 3))
+    b[::5] = a[::5]  # a point
+    return np.column_stack([a, b, scale * rng.uniform(0.005, 0.05, count)])
+
+
+@pytest.mark.parametrize('scale', [1.0, 1e-3, 1e3], ids=['1 m', '1 mm', '1 km'])
+def test_a_capsule_of_a_set_touches_the_other_set_where_it_overlaps_one_of_its_capsules(scale: float):
+    rng = np.random.default_rng(4)
+    for _ in range(10):
+        first, second = _capsule_set(rng, 40, scale), _capsule_set(rng, 30, scale) + scale * np.array([0.3] * 6 + [0.0])
+        each = [any(overlap(one[None], other[None]) for other in second) for one in first]
+        assert 0 < sum(each) < len(first)
+        np.testing.assert_array_equal(touching(first, second), each)
+
+
+@pytest.mark.parametrize('scale', [1.0, 1e-3, 1e3], ids=['1 m', '1 mm', '1 km'])
+def test_a_set_of_capsules_lies_inside_another_set_where_each_capsule_lies_inside_one_of_it(scale: float):
+    rng = np.random.default_rng(5)
+    inside = 0
+    for _ in range(40):
+        outer = _capsule_set(rng, 60, scale)
+        # Capsules about the axes of some outer capsules: some lie inside one, and some stick out
+        along = outer[rng.integers(len(outer), size=2)]
+        ends = [along[:, :3] + rng.uniform(0.0, 1.0, (2, 1)) * (along[:, 3:6] - along[:, :3]) for _ in range(2)]
+        inner = np.column_stack([*ends, scale * np.full(2, 0.003)])
+        inner[:, :6] += scale * rng.normal(0.0, 0.005, (2, 6))
+        assert lies_inside(outer, outer) and lies_inside(outer[::-3], outer)
+        each = all(any(lies_inside(one[None], other[None]) for other in outer) for one in inner)
+        assert lies_inside(inner, outer) == each
+        inside += each
+    assert 0 < inside < 40
 
 
 def _pair(left_at=(-1.0, 0.0, 0.0), right_at=(1.0, 0.0, 0.0)) -> tuple[ArmToArm, ArmToArm]:

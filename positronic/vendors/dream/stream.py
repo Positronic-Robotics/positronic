@@ -13,13 +13,18 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
+from positronic.policy.needs import observations_entry
 from positronic.policy.processors import DelayEstimate, TrajectoryMerge
 from positronic.utils import check_finite_nonnegative, check_positive_int
 from positronic.vendors import dream
 
+# The cameras that the stream uploads, in order.
+CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
+
 
 class DreamStream(Policy):
-    """Upload the cameras in order and keep one runtime call outstanding until its actions arrive."""
+    """Upload the cameras in order and keep one runtime call outstanding until its actions arrive. ``meta`` states
+    the cameras as needs."""
 
     WIRE_NAME = 'dream_stream'
 
@@ -37,10 +42,10 @@ class DreamStream(Policy):
         }
 
     def meta(self) -> dict:
-        return {policy_keys.ACTION_FPS: dream.FPS}
+        return {policy_keys.ACTION_FPS: dream.FPS, **observations_entry(CAMERAS)}
 
     def run(self, runtime: Runtime, infer: Callable[[Obs], list[dict] | None]) -> PolicyRun:
-        paths = [[name] for name in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)]
+        paths = [[name] for name in CAMERAS]
         encode = TransformImages(*dream.UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=paths) | EncodeVideo(
             paths, bitrate=self._bitrate, fps=dream.VIDEO_FPS
         )

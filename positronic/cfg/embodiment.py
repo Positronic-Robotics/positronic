@@ -29,10 +29,12 @@ if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic import geom
+    from positronic.drivers.roboarm.guard import Attachment
     from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
+    from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 
@@ -137,21 +139,18 @@ class BimanualArm(Protocol):
     ready: pimm.calls.ControlSystemHandler
 
     @property
+    def idle_park_on(self) -> pimm.ControlSystemReceiver[bool]: ...
+
+    @property
     def base_pose(self) -> 'geom.Transform3D': ...
 
 
-def bimanual(
-    descriptor: str,
-    arms: Mapping[str, BimanualArm],
-    cameras: Mapping[str, Any],
-    idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = (),
-) -> Embodiment:
+def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[str, Any]) -> Embodiment:
     """Two real arms, keyed by the sides of ``keys.BIMANUAL_ARMS``, and ``cameras``, as one embodiment.
 
     Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states. Each arm
     places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the world frame the training data
-    uses, and static_meta records that mount. ``idle_park_inputs`` are the inputs of the arms that park after a time
-    with no command.
+    uses, and static_meta records that mount. Each arm parks after a time with no command only between episodes.
     """
     if set(arms) != set(keys.BIMANUAL_ARMS):
         raise ValueError(f'bimanual wires the arms {list(keys.BIMANUAL_ARMS)}, got {list(arms)}')
@@ -201,7 +200,7 @@ def bimanual(
         # A Protocol cannot also name the pimm.ControlSystem base class of each arm driver.
         control_systems=(*cameras.values(), *(cast(pimm.ControlSystem, arms[side]) for side in sides)),
         simulated=False,
-        idle_park_inputs=idle_park_inputs,
+        idle_park_inputs=tuple(arms[side].idle_park_on for side in sides),
     )
 
 
@@ -265,6 +264,7 @@ def trossen(
     },
     grasp_tuning={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     box={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
+    heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
     # of the i2rt model is 9.5mm below the base frame of the sim arm.
@@ -277,6 +277,10 @@ def trossen(
     stream=positronic.cfg.hardware.roboarm.yam_stream,
     motion=positronic.cfg.hardware.roboarm.yam_motion,
     obstacles=positronic.cfg.hardware.roboarm.yam_obstacles,
+    attachments=(
+        positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA,
+        positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA_BRACKET,
+    ),
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.zed_x_top.override(resolution='svga', fps=30),
         keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.zed_x_one_left.override(resolution='svga', fps=30),
@@ -292,12 +296,14 @@ def yam_bimanual(
     stream: 'StreamTuning',
     motion: 'Motion',
     obstacles: 'Obstacles',
+    attachments: tuple['Attachment', ...],
     cameras,
     park_after_idle_s: float | None,
     park_tuning: dict[str, 'SettleTuning'],
     move_tuning: dict[str, 'SettleTuning'],
     grasp_tuning: dict[str, 'GraspTuning | None'],
     box: dict[str, 'sk.Box | None'],
+    heat_limits: 'HeatLimits',
 ):
     """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
 
@@ -305,8 +311,10 @@ def yam_bimanual(
     adds to the PD of that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]``
     is how the gripper of that arm closes on an object (see ``yam.Robot``). ``stream`` is how a streamed target moves
     each arm, ``motion`` the speed, acceleration and jerk limit of each joint of each arm, and ``obstacles`` what each
-    move of each arm keeps clear of. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no
-    guard. Each arm's meta carries the settings that its chain reports.
+    move of each arm keeps clear of. ``attachments`` are the parts fixed to the wrist of each arm, such as its wrist
+    camera. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no guard.
+    ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
+    settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -324,11 +332,13 @@ def yam_bimanual(
             stream=stream,
             motion=motion,
             obstacles=obstacles,
+            attachments=attachments,
             box=box[side],
+            heat_limits=heat_limits,
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
-    return bimanual('yam_bimanual', arms, cameras, idle_park_inputs=tuple(arm.idle_park_on for arm in arms.values()))
+    return bimanual('yam_bimanual', arms, cameras)
 
 
 # The yambox station. Its CAN chains carry the names udev gives the two adapters, because `can0` and `can1`
@@ -340,22 +350,7 @@ yam_bimanual_yambox = yam_bimanual.override(
     # 0.30.
     # The sim scene's plate is 0.011, so only z differs from the default: it is 0.008 lower.
     mounts={keys.LEFT_ARM: [0.30, 0.305, 0.2935], keys.RIGHT_ARM: [0.30, -0.305, 0.2935]},
-    # A fit to live data over all poses of this station gives the mass of the end effector and the gravity factors,
-    # except joint 2: its factor 0.96 is below the fit, so that the arm sags into the friction that holds it high on
-    # a descent to the desk. Each friction value is below the static friction measured on its joint. The friction
-    # fades out at rest: the sign of the speed noise flips it there, and the arms rattle.
-    compensation=dict.fromkeys(
-        keys.BIMANUAL_ARMS,
-        positronic.cfg.hardware.roboarm.yam_compensation.override(
-            gravity_comp_factor=[1.0, 0.96, 1.041, 0.994, 0.944, 1.0],
-            ee_mass=0.925,
-            use_coulomb_friction=True,
-            coulomb_friction=[0.0, 0.85, 1.0, 0.04, 0.07, 0.0],
-            coulomb_friction_fade=positronic.cfg.hardware.roboarm.yam_friction_fade.override(
-                zero_below_rad_s=0.01, full_from_rad_s=0.02
-            ),
-        ),
-    ),
+    compensation=dict.fromkeys(keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yambox_compensation),
     grasp_tuning=dict.fromkeys(keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yam_grasp_tuning),
     gripper_force_cap_n=20.0,
     obstacles=positronic.cfg.hardware.roboarm.yambox_obstacles,
@@ -368,15 +363,22 @@ yam_bimanual_yambox = yam_bimanual.override(
     },
 )
 
-# The yambox station with a RealSense D405 in place of each ZED camera.
-# TODO: fit `compensation` again with the D405s on the wrists. It holds the fit of the ZED X One wrists, and the
-# wrist camera and its mount are part of the end-effector mass.
+# The yambox station with a RealSense D405 in place of each ZED camera, on I2RT's D405 bracket on each wrist.
+# The `ee_mass` of each arm is the yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg).
 yam_bimanual_yambox_d405 = yam_bimanual_yambox.override(
+    compensation=dict.fromkeys(
+        keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yambox_compensation.override(ee_mass=0.928)
+    ),
+    attachments=(
+        positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA,
+        positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA_BRACKET,
+        positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA_BRACKET_BASE,
+    ),
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yam_d405_top,
         keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_left,
         keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_right,
-    }
+    },
 )
 
 
