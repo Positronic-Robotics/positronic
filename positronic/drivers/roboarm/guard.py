@@ -7,7 +7,7 @@ import numpy as np
 
 from positronic import geom
 
-from . import BoxSide, GuardReport
+from . import BoxSide, GuardReport, JointBrakeReport
 from . import keys as roboarm_keys
 
 if TYPE_CHECKING:
@@ -311,12 +311,12 @@ class ArmGuard:
 COUNT_BASE = 2**24
 
 
-def put_count(array: np.ndarray, offset: int, count: int) -> None:
+def _put_count(array: np.ndarray, offset: int, count: int) -> None:
     """Write ``count`` to the two slots of ``array`` from ``offset``."""
     array[offset : offset + 2] = divmod(count, COUNT_BASE)
 
 
-def count_at(array: np.ndarray, offset: int) -> int:
+def _count_at(array: np.ndarray, offset: int) -> int:
     """The count in the two slots of ``array`` from ``offset``."""
     high, low = array[offset : offset + 2]
     return int(high) * COUNT_BASE + int(low)
@@ -358,8 +358,8 @@ class GuardSlots:
             return
         array[self.offset] = 1.0
         for i, side in enumerate(BoxSide):
-            put_count(array, self._bindings + 2 * i, report.bindings[side])
-        put_count(array, self._self_bindings, report.self_bindings)
+            _put_count(array, self._bindings + 2 * i, report.bindings[side])
+        _put_count(array, self._self_bindings, report.self_bindings)
         array[self._deepest : self._committed_target] = [report.deepest[side] for side in BoxSide]
         target = report.committed_target
         array[self._committed_target : self.end] = np.nan if target is None else target
@@ -371,8 +371,48 @@ class GuardSlots:
         deepest = array[self._deepest : self._committed_target]
         target = array[self._committed_target : self.end].copy()
         return GuardReport(
-            bindings={side: count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
-            self_bindings=count_at(array, self._self_bindings),
+            bindings={side: _count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
+            self_bindings=_count_at(array, self._self_bindings),
             deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
             committed_target=None if np.isnan(target).any() else target,
         )
+
+
+@dataclass(frozen=True)
+class JointBrakeSlots:
+    """The slots of a ``JointBrakeReport`` in the float32 array of an arm state, from ``offset``, for an arm of
+    ``joints`` joints: the braked ticks and the clamps of each joint, two slots a count, then the margin of each
+    joint."""
+
+    offset: int
+    joints: int
+
+    @property
+    def _clamps(self) -> int:
+        return self.offset + 2 * self.joints
+
+    @property
+    def _margin(self) -> int:
+        return self._clamps + 2 * self.joints
+
+    @property
+    def end(self) -> int:
+        return self._margin + self.joints
+
+    def write(self, array: np.ndarray, report: JointBrakeReport) -> None:
+        for j in range(self.joints):
+            _put_count(array, self.offset + 2 * j, int(report.braked_ticks[j]))
+            _put_count(array, self._clamps + 2 * j, int(report.clamps[j]))
+        array[self._margin : self.end] = report.margin
+
+    def read(self, array: np.ndarray) -> JointBrakeReport:
+        return JointBrakeReport(
+            braked_ticks=np.array([_count_at(array, self.offset + 2 * j) for j in range(self.joints)], dtype=np.int64),
+            clamps=np.array([_count_at(array, self._clamps + 2 * j) for j in range(self.joints)], dtype=np.int64),
+            margin=array[self._margin : self.end].copy(),
+        )
+
+
+def range_margin(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """The distance of each joint in ``q`` to the nearer limit of its range from ``lower`` to ``upper``."""
+    return np.minimum(q - lower, upper - q)

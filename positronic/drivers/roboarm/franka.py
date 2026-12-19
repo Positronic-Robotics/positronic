@@ -35,9 +35,9 @@ from . import BoxSide, GuardReport, JointBrakeReport, MoveHold, RobotStatus, Sel
 from .guard import (
     Guard,
     GuardSlots,
+    JointBrakeSlots,
     WorkspaceBox,
-    count_at,
-    put_count,
+    range_margin,
     shared_attachments,
     shared_box,
     workspace_bounds_meta,
@@ -102,41 +102,6 @@ def _read_desk_credentials() -> tuple[str, str]:
     return login, password
 
 
-@dataclasses.dataclass(frozen=True)
-class JointBrakeSlots:
-    """The slots of a ``JointBrakeReport`` in the float32 array of an arm state, from ``offset``, for an arm of
-    ``joints`` joints: the braked ticks and the clamps of each joint, two slots a count, then the margin of each
-    joint."""
-
-    offset: int
-    joints: int
-
-    @property
-    def _clamps(self) -> int:
-        return self.offset + 2 * self.joints
-
-    @property
-    def _margin(self) -> int:
-        return self._clamps + 2 * self.joints
-
-    @property
-    def end(self) -> int:
-        return self._margin + self.joints
-
-    def write(self, array: np.ndarray, report: JointBrakeReport) -> None:
-        for j in range(self.joints):
-            put_count(array, self.offset + 2 * j, int(report.braked_ticks[j]))
-            put_count(array, self._clamps + 2 * j, int(report.clamps[j]))
-        array[self._margin : self.end] = report.margin
-
-    def read(self, array: np.ndarray) -> JointBrakeReport:
-        return JointBrakeReport(
-            braked_ticks=np.array([count_at(array, self.offset + 2 * j) for j in range(self.joints)], dtype=np.int64),
-            clamps=np.array([count_at(array, self._clamps + 2 * j) for j in range(self.joints)], dtype=np.int64),
-            margin=array[self._margin : self.end].copy(),
-        )
-
-
 class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 7
@@ -191,8 +156,7 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
         self._encode_guard(state)
-        q = np.asarray(state.q)
-        margin = np.minimum(q - np.asarray(joint_range.lower), np.asarray(joint_range.upper) - q)
+        margin = range_margin(np.asarray(state.q), np.asarray(joint_range.lower), np.asarray(joint_range.upper))
         brake = JointBrakeReport(state.reference_braked_ticks, state.reference_band_clamps, margin)
         FrankaState.JOINT_BRAKE.write(self.array, brake)
 

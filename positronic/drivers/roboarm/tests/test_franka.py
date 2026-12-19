@@ -34,9 +34,6 @@ JOGGED = PARK + np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 # Joint 4's upper soft limit in the bundled FR3 model, and the highest target the driver sends it.
 J4_UPPER = -0.1518
 J4_HIGHEST = J4_UPPER - franka._Arm._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD
-# The upper ends of the joint 1 and joint 4 ranges of the FR3 joint speed curve.
-FR3_J1_RANGE_UPPER = 2.7501
-FR3_J4_RANGE_UPPER = -0.1458
 
 
 def _park_with_j4(j4: float) -> np.ndarray:
@@ -2631,6 +2628,11 @@ def _published_state(fake: FakeArm) -> franka.FrankaState:
     arm = _arm(driver, clock)
     arm.publish(arm.robot.state())
     return states.emitted[-1][1]
+
+
+# The upper ends of the joint 1 and joint 4 ranges of the FR3 joint speed curve.
+FR3_J1_RANGE_UPPER = 2.7501
+FR3_J4_RANGE_UPPER = -0.1458
 
 
 def test_the_arm_state_carries_the_report_of_the_joint_range_brake():
