@@ -6,6 +6,7 @@ a camera it does not state then loses that camera as soon as another codec of it
 
 import importlib
 import importlib.util
+import inspect
 import pkgutil
 from collections.abc import Iterator, Mapping
 from typing import Any
@@ -29,20 +30,21 @@ def _codec_modules() -> Iterator[str]:
             yield f'positronic.vendors.{vendor.name}.codecs'
 
 
+def _binds(config: cfn.Config) -> bool:
+    """Whether ``config`` gives each required argument of its target."""
+    try:
+        inspect.signature(config.target).bind(*config.args, **config.kwargs)
+    except TypeError:
+        return False
+    return True
+
+
 def _presets() -> dict[str, cfn.Config]:
     """Each module-level config of a codec module that builds a codec with no argument, by its dotted name."""
     presets = {}
     for module_name in _codec_modules():
         for name, value in vars(importlib.import_module(module_name)).items():
-            if not isinstance(value, cfn.Config):
-                continue
-            try:
-                built = value.instantiate()
-            except TypeError as error:
-                if 'missing' in str(error):
-                    continue
-                raise
-            if isinstance(built, Codec):
+            if isinstance(value, cfn.Config) and _binds(value) and isinstance(value.instantiate(), Codec):
                 presets[f'{module_name}.{name}'] = value
     return presets
 
