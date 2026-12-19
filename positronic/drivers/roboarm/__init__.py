@@ -62,6 +62,19 @@ class GuardReport:
 
 
 @dataclass(frozen=True)
+class JointBrakeReport:
+    """What the joint range brake of an arm reports. The brake slows the reference of a joint near a limit of its
+    range, so that the joint stops at the limit. Counts run from the connection to the arm."""
+
+    # Per joint, the control ticks in which the brake slowed the reference
+    braked_ticks: np.ndarray
+    # Per joint, the targets that the brake moved inside the range where it can stop the joint
+    clamps: np.ndarray
+    # Per joint, the distance in rad from the measured position to the nearer limit of the range
+    margin: np.ndarray
+
+
+@dataclass(frozen=True)
 class MotorTemperatures:
     """The temperatures in C of the motors of an arm, in the order of its joints, then its gripper motor where the
     gripper shares the chain of the arm."""
@@ -153,6 +166,13 @@ class State(ABC):
         """The report of the guard while the arm holds a workspace box; None with no box."""
         return None
 
+    # rules-allow: widened-contract — each arm with a joint range brake reports it here; an arm without one has none,
+    # as ee_wrench
+    @property
+    def joint_brake(self) -> JointBrakeReport | None:
+        """The report of the joint range brake of the arm; None where the arm has no such brake."""
+        return None
+
     # rules-allow: widened-contract — each arm whose motors report a temperature reports it here; an arm with no such
     # report has none, as ee_wrench
     @property
@@ -181,6 +201,7 @@ class Setpoint:
 __all__ = [
     'BoxSide',
     'GuardReport',
+    'JointBrakeReport',
     'MotorTemperatures',
     'MoveHold',
     'RobotStatus',

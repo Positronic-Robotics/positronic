@@ -31,8 +31,17 @@ from positronic.drivers.utils import (
     log_failure,
 )
 
-from . import BoxSide, GuardReport, MoveHold, RobotStatus, SelfPairDistance, State, command
-from .guard import Guard, GuardSlots, WorkspaceBox, shared_attachments, shared_box, workspace_bounds_meta
+from . import BoxSide, GuardReport, JointBrakeReport, MoveHold, RobotStatus, SelfPairDistance, State, command
+from .guard import (
+    Guard,
+    GuardSlots,
+    JointBrakeSlots,
+    WorkspaceBox,
+    range_margin,
+    shared_attachments,
+    shared_box,
+    workspace_bounds_meta,
+)
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -100,7 +109,8 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     EE_WRENCH_OFFSET = EE_POSE_OFFSET + 7
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
     GUARD = GuardSlots(STATUS_OFFSET + 1, 7)
-    TOTAL = GUARD.end
+    JOINT_BRAKE = JointBrakeSlots(GUARD.end, 7)
+    TOTAL = JOINT_BRAKE.end
 
     def __init__(self):
         super().__init__(shape=(FrankaState.TOTAL,), dtype=np.float32)
@@ -133,7 +143,12 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def guard(self) -> GuardReport | None:
         return FrankaState.GUARD.read(self.array)
 
-    def encode(self, state: pf.State, status: RobotStatus):
+    @property
+    def joint_brake(self) -> JointBrakeReport:
+        return FrankaState.JOINT_BRAKE.read(self.array)
+
+    def encode(self, state: pf.State, status: RobotStatus, joint_range: 'sk.JointSpeedLimits'):
+        """Write ``state`` with ``status``. The margin of each joint is to the nearer limit of ``joint_range``."""
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
         gripper = _gripper_pose(state.flange_pose)
@@ -141,6 +156,9 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
         self._encode_guard(state)
+        margin = range_margin(np.asarray(state.q), np.asarray(joint_range.lower), np.asarray(joint_range.upper))
+        brake = JointBrakeReport(state.reference_braked_ticks, state.reference_band_clamps, margin)
+        FrankaState.JOINT_BRAKE.write(self.array, brake)
 
     def _encode_guard(self, state: pf.State) -> None:
         """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
@@ -437,7 +455,7 @@ class _Arm(DriverRun[command.CommandType]):
         safe_inputs: _SafeInputs,
         max_reference_speed: float,
         max_gripper_point_speed: float | None,
-        max_joint_speed: np.ndarray,
+        joint_speed_limits: 'sk.JointSpeedLimits',
         holds: pimm.SignalEmitter[MoveHold],
         kinematics_guard: 'Callable[[], sk.Guard] | None',
         at_rest_joint_speed: float,
@@ -464,8 +482,9 @@ class _Arm(DriverRun[command.CommandType]):
         self.safe_inputs = safe_inputs
         self._max_reference_speed = max_reference_speed
         self._max_gripper_point_speed = max_gripper_point_speed
-        # The joint speed limits, rad/s, that the dynamics factor scales
-        self._max_joint_speed = max_joint_speed
+        # The FR3 joint speed curve: the joint range, and the speed limits, rad/s, that the dynamics factor scales
+        self._joint_speed_limits = joint_speed_limits
+        self._max_joint_speed = np.asarray(joint_speed_limits.max_speed, dtype=np.float64)
         self._refusals = 0
         self._refused = False
         self._quiet_at = 0.0
@@ -530,7 +549,7 @@ class _Arm(DriverRun[command.CommandType]):
         if status is None:
             faulted = self.moves.errored or _arm_fault(st) is not None
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
-        self.state.encode(st, status)
+        self.state.encode(st, status, self._joint_speed_limits)
         self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
         self.emit_state()
 
@@ -1381,7 +1400,7 @@ class Robot(pimm.ControlSystem):
             safe_inputs,
             self._max_reference_speed,
             self._max_gripper_point_speed,
-            np.asarray(self._joint_speed_limits.max_speed, dtype=np.float64),
+            self._joint_speed_limits,
             self.move_holds,
             None if self._guard is None else functools.cache(functools.partial(self._kinematics_guard, self._guard)),
             self._at_rest_joint_speed,

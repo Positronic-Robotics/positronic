@@ -20,6 +20,11 @@ GUARD_BINDINGS_SUFFIX = '.guard.bindings'
 GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
 GUARD_DEEPEST_SUFFIX = '.guard.deepest'
 GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
+# The report of an arm's joint range brake, per joint: the control ticks that it slowed the reference, the targets
+# that it clamped, and the distance to the nearer limit of the range.
+JOINT_BRAKE_TICKS_SUFFIX = '.joint_brake.braked_ticks'
+JOINT_BRAKE_CLAMPS_SUFFIX = '.joint_brake.clamps'
+JOINT_BRAKE_MARGIN_SUFFIX = '.joint_brake.margin'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
