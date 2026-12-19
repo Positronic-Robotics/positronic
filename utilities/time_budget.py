@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,8 @@ RUNNER_FACTOR = 'runner_factor'
 
 CPU_SECONDS = 'cpu_seconds'
 WALL_SECONDS = 'wall_seconds'
+CTX_VOLUNTARY = 'ctx_voluntary'
+CTX_INVOLUNTARY = 'ctx_involuntary'
 NODEID = 'nodeid'
 PHASE = 'phase'
 OUTCOME = 'outcome'
@@ -159,19 +162,41 @@ def over_cap(
     return sorted(breaches, key=lambda b: b.seconds, reverse=True)
 
 
-class CpuMeter:
-    """Attach per-phase processor time onto each ``TestReport`` inside the process executing the test."""
+@dataclass(frozen=True)
+class Usage:
+    """Processor seconds and context switches of this process and its reaped children."""
 
-    MARK = '_time_budget_cpu_mark'
+    cpu_seconds: float
+    ctx_voluntary: int
+    ctx_involuntary: int
 
-    @staticmethod
-    def cpu_seconds() -> float:
+    @classmethod
+    def now(cls) -> Usage:
         spent = os.times()
-        return spent.user + spent.system + spent.children_user + spent.children_system
+        own = resource.getrusage(resource.RUSAGE_SELF)
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return cls(
+            cpu_seconds=spent.user + spent.system + spent.children_user + spent.children_system,
+            ctx_voluntary=own.ru_nvcsw + children.ru_nvcsw,
+            ctx_involuntary=own.ru_nivcsw + children.ru_nivcsw,
+        )
+
+    def __sub__(self, earlier: Usage) -> Usage:
+        return Usage(
+            cpu_seconds=self.cpu_seconds - earlier.cpu_seconds,
+            ctx_voluntary=self.ctx_voluntary - earlier.ctx_voluntary,
+            ctx_involuntary=self.ctx_involuntary - earlier.ctx_involuntary,
+        )
+
+
+class UsageMeter:
+    """Attach per-phase processor time and context switches onto each ``TestReport`` in the process of the test."""
+
+    MARK = '_time_budget_usage_mark'
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Any:
-        setattr(item, self.MARK, self.cpu_seconds())
+        setattr(item, self.MARK, Usage.now())
         yield
 
     @pytest.hookimpl(hookwrapper=True)
@@ -180,8 +205,12 @@ class CpuMeter:
         mark = getattr(item, self.MARK, None)
         if mark is None:
             return
-        now = self.cpu_seconds()
-        setattr(outcome.get_result(), CPU_SECONDS, now - mark)
+        now = Usage.now()
+        spent = now - mark
+        report = outcome.get_result()
+        setattr(report, CPU_SECONDS, spent.cpu_seconds)
+        setattr(report, CTX_VOLUNTARY, spent.ctx_voluntary)
+        setattr(report, CTX_INVOLUNTARY, spent.ctx_involuntary)
         setattr(item, self.MARK, now)
 
 
@@ -320,6 +349,8 @@ class TimeBudget:
                 PHASE: report.when,
                 CPU_SECONDS: cpu,
                 WALL_SECONDS: report.duration,
+                CTX_VOLUNTARY: getattr(report, CTX_VOLUNTARY, None),
+                CTX_INVOLUNTARY: getattr(report, CTX_INVOLUNTARY, None),
                 OUTCOME: report.outcome,
             })
         if cpu is None:
@@ -491,7 +522,7 @@ def _configure(config: pytest.Config) -> None:
     if budget is None:
         raise BudgetError(f'{ENFORCE} was passed but pyproject.toml declares no [tool.time_budget]')
     budget = budget.for_runner(cast(str | None, config.getoption(RUNNER)))
-    config.pluginmanager.register(CpuMeter(), 'time-budget-cpu-meter')
+    config.pluginmanager.register(UsageMeter(), 'time-budget-usage-meter')
     if hasattr(config, 'workerinput'):
         return
     alone = None if config.getoption(FIRST_READING_ONLY) else partial(measure_alone, config)
