@@ -32,6 +32,7 @@ from positronic.drivers.roboarm.command import (
 from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS, bundled_trossen_model
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
+from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.tests import vendor_stubs
 from positronic.eval import Embodiment, mount_vector, rig_config_meta
 from positronic.eval import keys as eval_keys
@@ -287,6 +288,23 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
 
 
+def test_each_yam_arm_stops_at_the_heat_limits_of_its_config(monkeypatch: pytest.MonkeyPatch):
+    limits: dict[str, yam_heat.HeatLimits] = {}
+
+    def robot(channel: str, *, heat_limits: yam_heat.HeatLimits, **_: object) -> MagicMock:
+        limits[channel] = heat_limits
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    hotter = {'heat_limits.rotor_stop_c': 85.0, 'heat_limits.resume_c': 55.0}
+    embodiment.yam_bimanual.override(cameras={}, **hotter).instantiate()
+    roboarm.yam.override(channel='can2', **hotter).instantiate()
+
+    expected = yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=55.0)
+    assert limits == {'can0': expected, 'can1': expected, 'can2': expected}
+    assert roboarm.yam_heat_limits.instantiate() == yam_heat.DEFAULT_HEAT_LIMITS
+
+
 def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
     arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
 
@@ -428,6 +446,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
+            heat_limits=MagicMock(),
             stream=MagicMock(),
             motion=MagicMock(),
             obstacles=MagicMock(),
