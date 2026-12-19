@@ -7512,7 +7512,7 @@ def test_a_yambox_with_a_d405_on_the_left_wrist_gives_the_left_chain_the_mass_of
         left_channel='can-left', right_channel='can-right'
     )
     asked = _asked_by_channel(monkeypatch, rig)
-    # The D405 (0.058 kg) replaces the ZED X One GS (0.055 kg); its bracket stands for the ZED X One bracket.
+    # The yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg); the two brackets count as equal.
     assert asked['can-left']['ee_mass'] == pytest.approx(STATION_EE_MASS - 0.055 + 0.058)
     assert asked['can-right']['ee_mass'] == STATION_EE_MASS
     for side in asked.values():

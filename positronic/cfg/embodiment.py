@@ -370,10 +370,8 @@ yam_bimanual_yambox_d405 = yam_bimanual_yambox.override(
     },
 )
 
-# The yambox station with a RealSense D405 on I2RT's D405 bracket in place of the ZED X One on the left wrist.
-# The left end-effector mass is the yambox fit plus the D405 (0.058 kg) less the ZED X One GS (0.055 kg). The two
-# brackets count as equal: the ZED X One bracket has no measured mass.
-# TODO: fit the compensation of the left arm again with the D405 on its wrist.
+# The yambox station with a RealSense D405 on I2RT's D405 bracket on the left wrist.
+# TODO: fit the left arm again. Its `ee_mass` is the yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg).
 yam_bimanual_yambox_d405_left_wrist = yam_bimanual_yambox.override(
     compensation={
         keys.LEFT_ARM: positronic.cfg.hardware.roboarm.yambox_compensation.override(ee_mass=0.928),
