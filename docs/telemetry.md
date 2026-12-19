@@ -110,7 +110,7 @@ The span names are the contract:
 | Span | Parent | Attributes | Measures |
 |---|---|---|---|
 | `eval.pass` | root | `run.id`, policy name | one eval sweep (its wall is `W_pass`) |
-| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms`, `episode.waypoints.hold_sum_ms`, `episode.waypoints.hold_max_ms` | one rollout's wall |
+| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms`, `episode.waypoints.hold_sum_ms`, `episode.waypoints.hold_max_ms`, `episode.process.<name>.rss_b`, `episode.process.<name>.cpu_s`, `episode.process.<name>.threads` | one rollout's wall |
 | `reset` | `episode` | — | scene reset (the harness readying the rig + the producer publishing what it drew) |
 | `env.step` | `episode` | — | the client-observed env step (materialisation included) |
 | `materialize` | `env.step` | — | client-side observation assembly (shared-memory image alloc + camera copies) |
@@ -234,6 +234,19 @@ reads and whose driver stamps a capture time, `episode.frames_driver_ge_<N>ms` c
 or more, for N in 10, 20, 50, 100 and 200, and `episode.frames_driver_sum_ms` is the sum of the driver times. Each
 frame counts once per episode, by its `camera.capture` stamp. A frame that the recording or the idle device check
 reads first also counts. The harness computes these values at each level, and no count reads a `harness.step` span.
+
+### Reading process usage
+
+At its end, the `episode` span carries the usage of the harness process and of each of its multiprocessing children.
+`<name>` is the multiprocessing name of the process: `MainProcess` for a harness in the main process, the name that
+`pimm.World` gives a background process, and `<manager class>-<n>` for a multiprocessing manager. The `<n>` counts the
+children that the process started before the manager, so a query matches a manager key by its prefix. `rss_b` is the
+resident memory in bytes, `cpu_s` is the processor time (user and system) in seconds since the process started, and
+`threads` is the thread count. Each value is a reading at the episode end, so the change from one episode to the next
+shows what grows in a long-lived process. The harness reads `/proc` once per episode, outside the step loop. A box
+without `/proc`, a process that ended before the read, and a read that fails give no attribute for that process.
+A recorded span keeps up to `telemetry.SPAN_ATTRIBUTE_LIMIT` (1024) attributes. Past that count it drops its oldest
+attribute for each new one, so the default OTel limit of 128 does not apply.
 
 ### Reading the network time of a call
 

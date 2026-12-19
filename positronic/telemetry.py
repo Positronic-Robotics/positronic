@@ -83,6 +83,8 @@ _MISSING_EXTRA = (
 TELEMETRY_SUBDIR = 'telemetry'
 # The level that a bound process records at, by its name in lower case. A process that a run spawns inherits it.
 ENV_TELEMETRY_LEVEL = 'POSITRONIC_TELEMETRY_LEVEL'
+# The attribute count that a recorded span keeps.
+SPAN_ATTRIBUTE_LIMIT = 1024
 # A span file compressed as one zstd frame.
 COMPRESSED_SPANS_SUFFIX = f'{SPANS_SUFFIX}.zst'
 
@@ -211,7 +213,7 @@ def _bind_to(path: Path, process: str, run_id: str, level: Level) -> Generator['
     try:  # the OTel SDK and its file exporter ship in the optional `telemetry` extra
         from opentelemetry.exporter.otlp.json.file import FileSpanExporter  # noqa: PLC0415
         from opentelemetry.sdk.resources import Resource  # noqa: PLC0415
-        from opentelemetry.sdk.trace import TracerProvider  # noqa: PLC0415
+        from opentelemetry.sdk.trace import SpanLimits, TracerProvider  # noqa: PLC0415
         from opentelemetry.sdk.trace.export import BatchSpanProcessor  # noqa: PLC0415
         from opentelemetry.sdk.trace.sampling import ALWAYS_ON  # noqa: PLC0415
     except ImportError as error:
@@ -227,7 +229,11 @@ def _bind_to(path: Path, process: str, run_id: str, level: Level) -> Generator['
     # `always_off` or ratio setting would silence this provider too — the sidecar comes back empty or partial
     # and the report reads a timed run as untimed. What this provider records goes to its own file and nowhere
     # else, so there is nothing for a sampling budget to protect.
-    provider = TracerProvider(resource=resource, sampler=ALWAYS_ON)
+    # At its full count a span evicts its oldest attribute for each new one, with no error. The SDK default of 128 is
+    # too small for an `episode` span: it carries each trial parameter, each scalar of the policy metadata, and three
+    # values for each process of the tree.
+    limits = SpanLimits(max_span_attributes=SPAN_ATTRIBUTE_LIMIT)
+    provider = TracerProvider(resource=resource, sampler=ALWAYS_ON, span_limits=limits)
 
     # A killed predecessor can leave a truncated final line; seal it so the appending exporter starts a fresh
     # line — otherwise read_spans merges the first new record into the fragment and skips both.
@@ -691,6 +697,30 @@ class _TegraGpu:
                 GPU_PROC_UTIL_PCT: None,
             }
         ]
+
+
+class ProcessUsage(NamedTuple):
+    """The resident memory, the processor time (user and system) and the thread count of one process."""
+
+    rss_b: int
+    cpu_s: float
+    threads: int
+
+
+def process_usage(pid: int) -> ProcessUsage | None:
+    """The usage of process ``pid`` from ``/proc/<pid>/stat``, or None when the process is gone or the box has no
+    procfs. A stat line that does not parse raises ``ValueError`` or ``IndexError``."""
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # The command name sits in parentheses and can hold both a space and a ')', so the fields start after the last ')'.
+    # Field 3 of proc_pid_stat(5) is at index 0.
+    fields = stat[stat.rindex(')') + 1 :].split()
+    utime, stime, threads, rss_pages = int(fields[11]), int(fields[12]), int(fields[17]), int(fields[21])
+    return ProcessUsage(
+        rss_b=rss_pages * os.sysconf('SC_PAGE_SIZE'), cpu_s=(utime + stime) / os.sysconf('SC_CLK_TCK'), threads=threads
+    )
 
 
 class StatsSampler:
