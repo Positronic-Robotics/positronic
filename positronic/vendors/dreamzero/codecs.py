@@ -14,7 +14,7 @@ from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
 from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.ik import DLSIKSolver, DLSIKSolverWithLimits, LMIKSolver
+from positronic.drivers.roboarm.ik import SOLVERS
 from positronic.policy.codecs import (
     ACTION,
     GR00T_MODALITY,
@@ -238,8 +238,7 @@ joints_traj = codecs.compose.override(obs=dreamzero_obs, action=_traj_action, tr
 @cfn.config(solver='dls_limits')
 def _ik_dreamzero_action(solver: str):
     """IK signal derivation composed with DreamZero action codec."""
-    solver_map = {'lm': LMIKSolver, 'dls': DLSIKSolver, 'dls_limits': DLSIKSolverWithLimits}
-    ik = IKJointsAction(solver_cls=solver_map[solver])
+    ik = IKJointsAction(solver_cls=SOLVERS[solver])
     return ik | DreamZeroActionCodec(tgt_joints_key=keys.TARGET_JOINTS, tgt_grip_key=keys.TARGET_GRIP)
 
 

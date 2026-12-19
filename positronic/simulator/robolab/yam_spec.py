@@ -795,8 +795,7 @@ def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray, statio
     root = np.asarray(station.root_in_world, dtype=np.float64)
     values, new_grips, refused = [], [], []
     for i, side in enumerate(SIDES):
-        grip = float(wire[protocol.arm_channel(protocol.TARGET_GRIP, side)])
-        grip = grip if math.isfinite(grip) else float(grips[i])
+        grip = arm_action.applied_grip(wire[protocol.arm_channel(protocol.TARGET_GRIP, side)], float(grips[i]))
         joints, chain = np.asarray(measured[i], dtype=np.float64), chains[side]
         command = wire[protocol.arm_channel(protocol.ROBOT_COMMAND, side)]
         targets = arm_action.arm_targets(

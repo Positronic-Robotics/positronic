@@ -1,4 +1,5 @@
 import logging
+import os
 from collections.abc import Generator, Iterator
 from enum import Enum, auto
 from typing import Any, Literal, get_args
@@ -13,6 +14,10 @@ from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.utils import RecoveryOutcome
+
+# With no calibration file of a camera on the host, the SDK downloads the factory calibration before it reads the
+# calibration that the camera stores. A value set in the environment wins.
+os.environ.setdefault('ZED_SDK_CALIB_PREFER_DOWNLOAD', '1')
 
 with vendor_import('pyzed', 'ZED camera support', platforms=('linux',)):
     import pyzed.sl as sl

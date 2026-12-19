@@ -23,6 +23,7 @@ from platform_client.policy_container import WARMUP_DEADLINE_S
 
 from pimm.logging import init_logging
 from positronic import keys
+from positronic.drivers.roboarm.models import BIMANUAL_YAM_JOINTS_GRIP_WIDTH
 from positronic.offboard.roboarena import RoboarenaClient
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
@@ -74,7 +75,7 @@ class AbcDitModel(Model):
             state = np.asarray(request[abc_dit.STATE], dtype=np.float32)
             request[abc_dit.ACTION_PREFIX] = np.tile(state, (length, 1)) if played is None else played[-length:]
         request[abc_dit.NOISE] = self._noise.standard_normal(
-            (codecs.CHUNK_LENGTH, codecs.BIMANUAL_SIZE), dtype=np.float32
+            (codecs.CHUNK_LENGTH, BIMANUAL_YAM_JOINTS_GRIP_WIDTH), dtype=np.float32
         )
         actions = np.asarray(self._client.infer(request)[abc_dit.ACTIONS])
         if actions.ndim != 2:
@@ -110,7 +111,7 @@ def _warm_observation() -> dict[str, Any]:
     view = np.zeros((3, height, width), dtype=np.uint8)
     cameras = (abc_dit.TOP_CAMERA, abc_dit.LEFT_CAMERA, abc_dit.RIGHT_CAMERA)
     return {
-        abc_dit.STATE: np.zeros(codecs.BIMANUAL_SIZE, dtype=np.float32),
+        abc_dit.STATE: np.zeros(BIMANUAL_YAM_JOINTS_GRIP_WIDTH, dtype=np.float32),
         abc_dit.IMAGES: dict.fromkeys(cameras, view),
         abc_dit.PROMPT: '',
     }

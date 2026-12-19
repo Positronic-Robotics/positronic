@@ -101,7 +101,7 @@ hardware = [
 # The Franka arm, apart from `hardware`, because `positronic-franka` ships no wheel: it builds against a
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
-    "positronic-franka>=0.12.18; sys_platform == 'linux'",
+    "positronic-franka>=0.12.20; sys_platform == 'linux'",
     # The arm model that a guard of the arm needs.
     "shared-kinematics>=0.1.9",
 ]
@@ -247,14 +247,14 @@ positronic-eval-vocabulary = { workspace = true }
 positronic-evals = { workspace = true }
 # ZED SDK ships one ABI-specific wheel per CPython version; pick by interpreter.
 # `pyzed` links against the ZED SDK installed on the machine, so the wheel version must equal that SDK version.
-# The Jetson stations run JetPack 7 (L4T 39), which SDK 5.0 has no build for, so aarch64 takes SDK 5.4.
+# The Jetson stations run JetPack 7 (L4T 39), which SDK 5.0 has no build for, so aarch64 takes SDK 5.6.
 pyzed = [
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp311-cp311-linux_x86_64.whl", marker = "python_full_version < '3.12' and platform_machine == 'x86_64'" },
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp312-cp312-linux_x86_64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'x86_64'" },
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp313-cp313-linux_x86_64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'x86_64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp311-cp311-linux_aarch64.whl", marker = "python_full_version < '3.12' and platform_machine == 'aarch64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp312-cp312-linux_aarch64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'aarch64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp313-cp313-linux_aarch64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp311-cp311-linux_aarch64.whl", marker = "python_full_version < '3.12' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp312-cp312-linux_aarch64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp313-cp313-linux_aarch64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64'" },
 ]
 openpi-client = { git = "https://github.com/Positronic-Robotics/openpi.git", rev = "main-positronic", subdirectory = "packages/openpi-client" }
 i2rt = { git = "https://github.com/i2rt-robotics/i2rt.git", rev = "5d47b358bafb30c65e397f2ece506550a0db4594" }
