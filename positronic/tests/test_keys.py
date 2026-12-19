@@ -137,13 +137,19 @@ def test_a_recorded_command_names_the_channel_it_unfolds_from():
     assert keys.command_channel(f'{keys.ROBOT_SETPOINT}{keys.JOINTS_SUFFIX}') is None
 
 
-def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_or_a_camera():
+def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_a_camera_or_its_depth():
     assert keys.is_observation(keys.EE_POSE)
     assert keys.is_observation(f'{keys.arm_channel(keys.ROBOT_SETPOINT, keys.LEFT_ARM)}{keys.GRIP_SUFFIX}')
     assert keys.is_observation(keys.arm_channel(keys.GRIP, keys.RIGHT_ARM))
     assert keys.is_observation(keys.EXTERIOR_IMAGE_2)
+    assert keys.is_observation(keys.EXTERIOR_DEPTH_2)
     assert not keys.is_observation(keys.TARGET_GRIP)
     assert not keys.is_observation(keys.TASK)
+
+
+def test_the_depth_key_of_a_camera_follows_its_image_key():
+    assert keys.depth_of(keys.EXTERIOR_IMAGE) == keys.EXTERIOR_DEPTH
+    assert keys.depth_of(keys.EXTERIOR_IMAGE_2) == keys.EXTERIOR_DEPTH_2
 
 
 def test_a_signal_of_a_named_arm_carries_the_arm_after_its_channel():
