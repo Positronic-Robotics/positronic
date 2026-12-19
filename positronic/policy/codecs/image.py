@@ -392,9 +392,10 @@ class TransformImages(Codec):
 def image_observation(images: dict[str, tuple[str, tuple[int, int]]], resample: Resample = Resample.BILINEAR) -> Codec:
     """Select camera fields and resize each image with padding. One transform resizes the cameras of one size.
     ``meta`` states the cameras as needs."""
-    cameras = Needs(observations=tuple(dict.fromkeys(source for source, _ in images.values())))
-    fields = SelectObservationFields({name: source for name, (source, _) in images.items()})
-    result = Metadata(needs_entry(cameras)) | fields
+    cameras = tuple(dict.fromkeys(source for source, _ in images.values()))
+    result: Codec = SelectObservationFields({name: source for name, (source, _) in images.items()})
+    if cameras:
+        result = Metadata(needs_entry(Needs(observations=cameras))) | result
     paths_by_size: dict[tuple[int, int], list[list[str | int]]] = defaultdict(list)
     for name, (_, (width, height)) in images.items():
         paths_by_size[width, height].append([name])
