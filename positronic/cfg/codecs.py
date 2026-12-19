@@ -173,13 +173,12 @@ traj_ee_action = absolute_pos_action.override(tgt_ee_pose_key=keys.EE_POSE, tgt_
 )
 def ik_joints_action(solver, tgt_ee_pose_key, tgt_grip_key, current_q_key, num_joints):
     """Joint-space action codec that reconstructs target joints from EE targets via IK."""
-    from positronic.drivers.roboarm.ik import DLSIKSolver, DLSIKSolverWithLimits, LMIKSolver
+    from positronic.drivers.roboarm.ik import SOLVERS
     from positronic.policy.codecs.action import AbsoluteJointsAction, IKJointsAction
 
     tgt_joints_key = keys.TARGET_JOINTS
-    solver_map = {'lm': LMIKSolver, 'dls': DLSIKSolver, 'dls_limits': DLSIKSolverWithLimits}
     ik = IKJointsAction(
-        solver_cls=solver_map[solver],
+        solver_cls=SOLVERS[solver],
         tgt_ee_pose_key=tgt_ee_pose_key,
         current_q_key=current_q_key,
         tgt_joints_key=tgt_joints_key,

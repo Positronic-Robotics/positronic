@@ -520,6 +520,10 @@ class DLSIKSolverWithLimits(_SolverBase):
         return q
 
 
+# The IK solver that a codec config names.
+SOLVERS = {'lm': LMIKSolver, 'dls': DLSIKSolver, 'dls_limits': DLSIKSolverWithLimits}
+
+
 def ik_joints_from_episode(episode, solver_cls, tgt_ee_pose_key, current_q_key):
     """Episode -> Signal. Computes target joints from EE targets via IK.
 
