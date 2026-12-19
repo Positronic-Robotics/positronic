@@ -7,7 +7,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm import command
 from positronic.policy.codecs import BinarizeGripInference, Codec, FlipGrip
-from positronic.policy.needs import Needs, needs_entry
+from positronic.policy.needs import observations_entry
 from positronic.utils import check_finite_positive
 from positronic.vendors.galaxea import protocol
 
@@ -38,7 +38,7 @@ class DroidCodec(Codec):
 
     @property
     def meta(self) -> dict:
-        return needs_entry(Needs(observations=tuple(dict.fromkeys(self._cameras.values()))))
+        return observations_entry(self._cameras.values())
 
     @staticmethod
     def _vector(value, size: int, name: str) -> np.ndarray:
