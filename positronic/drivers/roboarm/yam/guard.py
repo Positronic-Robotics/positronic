@@ -90,12 +90,12 @@ class YamGuard(ArmGuard):
     def swept(self, segments: Sequence[Segment], grow_m: float) -> np.ndarray:
         """Capsules that hold each part of the arm over each straight joint move of ``segments``, grown by ``grow_m``,
         in the ``arm_to_arm`` rows."""
-        rows = [
-            [*c.a, *c.b, c.radius + grow_m]
-            for q_from, q_to in segments
-            for c in self._sweeps.swept_capsules(q_from, q_to)
-        ]
-        return np.array(rows, dtype=np.float64).reshape(-1, 7)
+        capsules = [c for q_from, q_to in segments for c in self._sweeps.swept_capsules(q_from, q_to)]
+        rows = np.empty((len(capsules), 7))
+        rows[:, :3] = np.reshape([c.a for c in capsules], (-1, 3))
+        rows[:, 3:6] = np.reshape([c.b for c in capsules], (-1, 3))
+        rows[:, 6] = [c.radius + grow_m for c in capsules]
+        return rows
 
 
 @dataclass(frozen=True)
