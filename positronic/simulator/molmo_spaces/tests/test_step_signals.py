@@ -95,7 +95,11 @@ def _make_step_env(molmo_env_module: Any, *, rewards: Any, term: Any, trunc: Any
             return _MoveGroup()
 
     class _Task:
+        def __init__(self) -> None:
+            self.actions: list[dict[str, Any]] = []
+
         def step(self, action: dict[str, Any]) -> tuple[Any, Any, Any, Any, Any]:
+            self.actions.append(action)
             obs = [{mapping.MOLMO_OBS_QPOS: {mapping.MOLMO_GRIPPER_GROUP: np.array([0.0], dtype=np.float32)}}]
             return obs, rewards, term, trunc, [{'distance': 0.05}]
 
@@ -117,6 +121,7 @@ def _make_step_env(molmo_env_module: Any, *, rewards: Any, term: Any, trunc: Any
     env._hook = _Hook()
     env._camera_names = []
     env._control_dt = 0.05
+    env._grip = 0.0
     return env
 
 
@@ -151,6 +156,16 @@ def test_molmo_step_preserves_native_reward_terminated_and_truncated_alongside_j
     assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(expected_reward)
     assert bool(metrics[f'.{mapping.TASK_METRIC_TERMINATED}']) is expected_term
     assert bool(metrics[f'.{mapping.TASK_METRIC_TRUNCATED}']) is expected_trunc
+
+
+def test_molmo_step_keeps_the_last_grip_when_the_wire_grip_is_not_finite(molmo_env_module: Any) -> None:
+    env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False)
+    hold = {protocol.COMMAND_TYPE: protocol.HOLD}
+
+    env.step({0: protocol.single_arm_action(hold, 1.0)})
+    env.step({0: protocol.single_arm_action(hold, float('nan'))})
+
+    assert env._task.actions[-1][mapping.MOLMO_GRIPPER_GROUP].tolist() == [1.0]
 
 
 def test_molmo_reset_task_metrics_omits_step_end_flags_and_handles_scalar_reward(molmo_env_module: Any) -> None:

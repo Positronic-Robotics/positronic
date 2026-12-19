@@ -1766,7 +1766,9 @@ class Robot(pimm.ControlSystem):
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
         :param box: The sides of the work space in the world frame at the start; a ``set_bounds`` call gives another.
             The guard keeps each command inside them, and the links clear of each other. The arm meta carries the box.
-            None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances.
+            None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances. A
+            ``set_bounds`` call with no box turns the box off until the next box, or until a fault or ``power_off``
+            closes the chain: the open after it guards the arm with the last box again.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1806,11 +1808,13 @@ class Robot(pimm.ControlSystem):
         self._shared_space = shared_space
         self._heat_limits = heat_limits
         guarded = box is not None or shared_space is not None
-        # The run builds the guard: `World.start` pickles a background control system, and a guard does not pickle
+        # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
+        # pickles a background control system, and a guard does not pickle
         self._guard_box = (box or yam_box([])) if guarded else None
         if self._guard_box is not None:
             YamGuard(self._guard_box, self._base_pose)  # refuses a bad box here, not in the background process
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
+        self._bounds_off = False  # a set_bounds call with no box turned `_guard_box` off, until a box or a `_hold`
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -2075,6 +2079,9 @@ class Robot(pimm.ControlSystem):
         they cool. After an error, wait for a call too. Where the world stops first, answer them with the refusal and
         return none.
         """
+        if self._bounds_off:  # the open after the hold moves the arm, and no set_bounds call can reach it first
+            self._take_box(self._guard_box)
+            self._bounds_off = False
         refusal = error if error is not None else RuntimeError(_POWERED_OFF)
         limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
         refused = (
@@ -2125,6 +2132,9 @@ class Robot(pimm.ControlSystem):
             if serving.parking is not None or arm.rest_s() < BOUNDS_AT_REST_S:
                 raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
             self._take_box(call.request)
+            if call.request is not None:
+                self._guard_box = call.request
+            self._bounds_off = call.request is None
             arm.take_guard(self._guard)
             meta = None if self._guard is None else self._guard.bounds_meta
             call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])

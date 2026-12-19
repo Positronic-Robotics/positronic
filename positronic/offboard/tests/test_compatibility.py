@@ -240,10 +240,17 @@ def test_v1_ticks_that_send_nothing_encode_no_image(controlled_runtime, monkeypa
         run.close()
 
 
-def test_v1_codec_above_a_layer_still_encodes_on_every_tick(controlled_runtime, monkeypatch):
+def test_v1_codec_above_a_layer_checks_every_tick_and_transforms_for_the_call(
+    controlled_runtime: tuple[Executor, list[int], list], monkeypatch: pytest.MonkeyPatch
+):
     runtime, now, calls = controlled_runtime
-    encoded = []
-    monkeypatch.setattr(TransformImages, 'encode', lambda self, data: encoded.append(data) or data)
+    transformed = []
+    transform_frames = TransformImages.transform_frames
+    monkeypatch.setattr(
+        TransformImages,
+        'transform_frames',
+        lambda self, frames: transformed.append(len(frames)) or transform_frames(self, frames),
+    )
     stack = from_v1_spec(
         {
             'seq': [
@@ -260,7 +267,13 @@ def test_v1_codec_above_a_layer_still_encodes_on_every_tick(controlled_runtime, 
         for _ in range(3):
             now[0] += 5_000_000
             run.send({'image': np.zeros((4, 4, 3), np.uint8)})
-        assert len(calls) == 1 and len(encoded) == 3
+        assert len(calls) == 1 and transformed == []
+        future, obs, function = calls[0]
+        future.set_result(function(obs))
+        assert transformed == [1]
+        now[0] += 5_000_000
+        with pytest.raises(ValueError, match='Expected HWC'):
+            run.send({'image': np.zeros((0, 4, 3), np.uint8)})
     finally:
         run.close()
 
