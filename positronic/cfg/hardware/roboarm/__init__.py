@@ -51,11 +51,8 @@ DROID_WRIST_CAMERA = Attachment(
     radius=0.023,
     self_clearance=0.005,
 )
-# The ZED X One GS wrist camera of a YAM arm and its printed bracket, as capsules on link6. The camera sits on the -x
-# side of the gripper housing, behind the fingers, and looks along (0.6, 0, -0.8) toward the fingertips. Its capsule
-# holds the 31 x 31 x 52.6 mm camera of the datasheet and the FAKRA plug at its back. The bracket capsule joins the
-# camera to the housing. The places come from recorded views, to about 10 mm. The capsules of links 3 and 4 overlap
-# them in poses that the arm takes, so they keep clear of the base and of links 1 and 2 only.
+# The ZED X One GS wrist camera of a YAM arm and its bracket, placed from recorded views to about 10 mm.
+# Links 3 and 4 overlap them in poses that the arm takes, so they pair with the base and links 1 and 2 only.
 YAM_WRIST_CAMERA = Attachment(
     name='wrist_camera',
     mount_type='zed_x_one_gs',
