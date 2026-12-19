@@ -11,7 +11,7 @@ stands, is what keeps the joints continuous.
 
 The gripper is the 7th joint, a prismatic finger drive the controller reports in meters. positronic
 speaks a normalized grip where 1 is closed, so grip converts against the travel the arm reports for that
-joint instead of a constant.
+joint instead of a constant. An open stops short of the upper limit of that joint, where ``Pace`` brakes it.
 
 A link that drops takes the controller's TCP session with it, and the vendor driver does not open a new
 one. Telemetry and commands travel separately — the controller streams the first over UDP and takes the
@@ -151,16 +151,18 @@ class _Arm(DriverRun[command.CommandType]):
         limits = driver.get_joint_limits()
         self._q_lower = np.array([limits[i].position_min for i in range(_ARM_JOINTS)])
         self._q_upper = np.array([limits[i].position_max for i in range(_ARM_JOINTS)])
-        # The gripper joint's own travel, which grip is normalized against
-        self._grip_travel = float(limits[_GRIPPER_JOINT].position_max - limits[_GRIPPER_JOINT].position_min)
-        self._grip_closed = float(limits[_GRIPPER_JOINT].position_min)
-        self._grip_open = float(limits[_GRIPPER_JOINT].position_max)
+        # The controller faults on a reading outside the range of a joint padded by its position tolerance
+        self._fault_lower = np.array([limit.position_min - limit.position_tolerance for limit in limits])
+        self._fault_upper = np.array([limit.position_max + limit.position_tolerance for limit in limits])
         self._pace = Pace(
             np.array([limits[i].velocity_max for i in range(_ARM_JOINTS)]),
             float(limits[_GRIPPER_JOINT].velocity_max),
-            self._grip_travel,
+            float(limits[_GRIPPER_JOINT].position_max),
             _HZ,
         )
+        # The finger travel that grip is normalized against
+        self._grip_closed = float(limits[_GRIPPER_JOINT].position_min)
+        self._grip_travel = self._pace.grip_open - self._grip_closed
         tolerance = np.array([limits[i].position_tolerance for i in range(_ARM_JOINTS)])
         self._arrived_tol = float(np.min(tolerance) * _ARRIVED_SHARE)
         # What a delta still owes: a delta is consumed once, and its travel takes more than the one step a
@@ -182,7 +184,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._rest.sent(self._target, clock.now())
         self._goal_time = _STREAM_GOAL_TIME_S
         self._anchor: geom.Transform3D | None = None  # the pose last asked for, which the next steps on from
-        self._grip_target = self._grip_wanted = self._grip_of(self._output)
+        self._grip_wanted = self._grip_at(self._output.joint.gripper.position)
+        self._finger_target = self._grip_metres(self._grip_wanted)  # the finger joint position sent, in m
         self._arm_unsent, self._grip_unsent = False, False
         # The receipt of the command that asked for the arm setpoint, until the controller takes it
         self._receipt: CommandReceipt | None = None
@@ -226,27 +229,24 @@ class _Arm(DriverRun[command.CommandType]):
         elif self._down_since is None:
             self._down_since = now
 
-    def _grip_of(self, output: Any) -> float:
-        """How closed the fingers are, from the joint position the controller reports.
+    def _grip_at(self, metres: float) -> float:
+        """How closed the fingers are at the finger joint position ``metres``.
 
-        The reading sits a little outside the joint range at either end, so it saturates to the 0..1 the
-        ``grip`` port carries.
+        A reading sits a little outside the travel at either end, so it saturates to the 0..1 the ``grip`` port
+        carries.
         """
-        travelled = (float(output.joint.gripper.position) - self._grip_closed) / self._grip_travel
+        travelled = (float(metres) - self._grip_closed) / self._grip_travel
         return float(np.clip(1.0 - travelled, 0.0, 1.0))
 
     def limit_violation(self) -> str:
-        """What reads outside the range the controller reports for it, if anything.
+        """What reads outside the range the controller faults outside of, if anything.
 
-        The controller takes a margin past what it reports — a gripper reading a millimetre below its zero
-        is driven without complaint — but far enough past, and entering position mode faults it and drops
-        the arm, whatever it is then told to do. How much further is not something the SDK says, so this
-        only says what it sees, next to the fault it may explain.
+        That range is the one the controller reports for the joint, padded by the position tolerance it reports. A
+        reading within the padding, as of fingers closed a shade below zero, takes position mode.
         """
         readings = [*self._output.joint.arm.positions, self._output.joint.gripper.position]
-        limits = [*zip(self._q_lower, self._q_upper, strict=True), (self._grip_closed, self._grip_open)]
-        for i, (value, (lower, upper)) in enumerate(zip(readings, limits, strict=True)):
-            if not lower <= value <= upper:
+        for i, (value, lower, upper) in enumerate(zip(readings, self._fault_lower, self._fault_upper, strict=True)):
+            if not lower < value < upper:
                 return f'joint {i} reads {value:.4f}, outside [{lower:.4f}, {upper:.4f}]'
         return ''
 
@@ -266,10 +266,11 @@ class _Arm(DriverRun[command.CommandType]):
             self.complain(f'The arm at {self.ip} runs too fast to take control of; waiting for it to slow')
             return
         if outside := self.limit_violation():
-            self.complain(f'The arm at {self.ip} may refuse position mode: {outside}')
+            self.complain(f'The controller of the arm at {self.ip} faults on its joint limits: {outside}')
         self._target = self._wanted = self.q
         self._goal_time = _STREAM_GOAL_TIME_S
-        self._grip_target = self._grip_wanted = self._grip_of(self._output)
+        self._grip_wanted = self._grip_at(self._output.joint.gripper.position)
+        self._finger_target = self._grip_metres(self._grip_wanted)
         try:
             self.driver.set_all_modes(trossen_arm.Mode.position)
         # rules-allow: swallowed-error — a link that refuses the mode change reads ERROR, and a new session
@@ -335,7 +336,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Judge a move and a grip in flight against what the controller reports."""
         now = self.clock.now()
         if self.fingers.active:
-            grip = self._grip_of(self._output)
+            grip = self._grip_at(self._output.joint.gripper.position)
             if self.fingers.settle(grip, now) is MoveStatus.GAVE_UP:
                 self._grip_wanted, self._grip_unsent = grip, True  # as `grip_setpoint` hands a grip that gave up
         if not self.moves.active:
@@ -352,9 +353,9 @@ class _Arm(DriverRun[command.CommandType]):
         A move the firmware is planning owns the setpoint until it arrives: it is making its own trajectory
         there, and a setpoint moved under it would be a new move every tick.
         """
-        grip = self._pace.grip_step(self._grip_target, self._grip_wanted)
-        if grip != self._grip_target:
-            self._grip_target, self._grip_unsent = grip, True
+        finger = self._pace.finger_step(self._finger_target, self._grip_metres(self._grip_wanted))
+        if finger != self._finger_target:
+            self._finger_target, self._grip_unsent = finger, True
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
         target = self._pace.stream_step(self._target, self.q, self._wanted, self._guard)
@@ -664,11 +665,10 @@ class _Arm(DriverRun[command.CommandType]):
         All seven joints are in position mode, which ``set_all_positions`` requires; the fingers take their
         own call where the arm is already being held where it is asked to be.
         """
-        grip_m = self._grip_metres(self._grip_target)
         if move_arm:
-            self.driver.set_all_positions([*setpoint, grip_m], self._goal_time, False)
+            self.driver.set_all_positions([*setpoint, self._finger_target], self._goal_time, False)
         else:
-            self.driver.set_gripper_position(grip_m, _STREAM_GOAL_TIME_S, False)
+            self.driver.set_gripper_position(self._finger_target, _STREAM_GOAL_TIME_S, False)
 
     def write(self) -> None:
         """Put the setpoint on the link, if anything has asked for one since it was last written."""
@@ -689,7 +689,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._receipt.applied()
                 self._receipt = None
             self._arm_unsent, self._grip_unsent = False, False
-            self._sent = Setpoint(self._target.copy(), self._grip_target, from_servo=False)
+            self._sent = Setpoint(self._target.copy(), self._grip_at(self._finger_target), from_servo=False)
             self._command_dead = False
         self._note_link(self.clock.now())
 
@@ -747,7 +747,8 @@ class _Arm(DriverRun[command.CommandType]):
         """Take this tick's requests for the arm and the fingers, and put the setpoint they ask for on the link. A
         request, or a move that runs, starts the idle time again."""
         # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
-        if (grip := grip_setpoint(self.fingers, self._grip_of(self._output), self.clock.now())) is not None:
+        reading = self._grip_at(self._output.joint.gripper.position)
+        if (grip := grip_setpoint(self.fingers, reading, self.clock.now())) is not None:
             self._grip_wanted, self._grip_unsent = grip, True
         self.settle()
         asked = self.moves.next_request()
@@ -803,7 +804,7 @@ class _Arm(DriverRun[command.CommandType]):
         )
         self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, temperatures)
         self.out.emit(self.state)
-        self.grip_out.emit(self._grip_of(self._output))
+        self.grip_out.emit(self._grip_at(self._output.joint.gripper.position))
         if self._sent is not None:
             self.setpoint_out.emit(self._sent)
 
@@ -1150,8 +1151,8 @@ if __name__ == '__main__':
         # Grip round-trip: polarity inverted on the way out (goal) and on the way back (reading).
         target_grip.emit(0.0)
         pump(0.5)
-        if fake is not None:  # grip 0 open -> the joint at the far end of its travel
-            assert abs(fake.gripper_goals[-1] - 0.04) < 1e-6, fake.gripper_goals[-1]
+        if fake is not None:  # grip 0 open -> the joint a millimetre short of the far end of its travel
+            assert abs(fake.gripper_goals[-1] - 0.039) < 1e-6, fake.gripper_goals[-1]
         assert abs(grip.value) < 0.02, grip.value
         target_grip.emit(1.0)
         pump(0.5)
