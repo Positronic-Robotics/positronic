@@ -379,7 +379,7 @@ class GuardSlots:
 
 
 @dataclass(frozen=True)
-class JointBrakeSlots:
+class JointBrakeSlots:  # NOLINT(dup_struct): the layout of a JointBrakeReport, where GuardSlots lays out a GuardReport
     """The slots of a ``JointBrakeReport`` in the float32 array of an arm state, from ``offset``, for an arm of
     ``joints`` joints: the braked ticks and the clamps of each joint, two slots a count, then the margin of each
     joint."""
