@@ -1201,14 +1201,18 @@ def test_a_cartesian_delta_composes_onto_the_pose_the_joints_put_the_arm_at():
     np.testing.assert_allclose(_ee(states).translation, started + np.array([0.0, 0.01, 0.0]), atol=2e-3)
 
 
-def test_an_arm_records_its_state_with_no_motor_temperatures():
-    _, states, loop = _driven(FakeArm([*JOGGED, 0.0]))  # the fingers closed
+def test_an_arm_records_the_rotor_and_driver_temperature_of_each_motor():
+    arm = FakeArm([*JOGGED, 0.0])  # the fingers closed
+    arm.rotor_temperatures = np.arange(30.0, 37.0)
+    arm.driver_temperatures = np.arange(40.0, 47.0)
+    _, states, loop = _driven(arm)
 
     next(loop)
 
     state = states.emitted[-1][1]
     recorded = Serializers.robot_state(state)
-    assert keys.MOTOR_TEMP_MOS_SUFFIX not in recorded and keys.MOTOR_TEMP_ROTOR_SUFFIX not in recorded
+    np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_ROTOR_SUFFIX], arm.rotor_temperatures)
+    np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_MOS_SUFFIX], arm.driver_temperatures)
     np.testing.assert_allclose(state.q, JOGGED, atol=1e-6)
 
 

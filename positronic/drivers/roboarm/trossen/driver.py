@@ -32,7 +32,7 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
-from .. import RobotStatus, Setpoint, command
+from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
@@ -796,7 +796,12 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is not None:
             self._guard.record_depth(self.q)
         report = None if self._guard is None else self._guard.report
-        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report)
+        motors = self._output.joint.all
+        temperatures = MotorTemperatures(
+            mos=np.asarray(motors.driver_temperatures, dtype=np.float64),  # a driver's MOSFET stage
+            rotor=np.asarray(motors.rotor_temperatures, dtype=np.float64),
+        )
+        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, temperatures)
         self.out.emit(self.state)
         self.grip_out.emit(self._grip_of(self._output))
         if self._sent is not None:
@@ -1039,6 +1044,8 @@ class _FakeTrossen:
         self._velocity = np.zeros(7)
         self._stamp = 0
         self.frozen = False  # the controller stops being heard from, as a dropped link leaves it
+        self.rotor_temperatures = np.full(7, 30.0)
+        self.driver_temperatures = np.full(7, 30.0)
         self.sessions = 1
         self.mode: Any = None
         self.goals: list[list[float]] = []
@@ -1061,8 +1068,11 @@ class _FakeTrossen:
             self._stamp += _FakeTrossen._TICK_US
         arm = SimpleNamespace(positions=self._position[:_ARM_JOINTS].copy(), velocities=self._velocity[:6].copy())
         gripper = SimpleNamespace(position=float(self._position[_GRIPPER_JOINT]))
+        motors = SimpleNamespace(
+            rotor_temperatures=self.rotor_temperatures.copy(), driver_temperatures=self.driver_temperatures.copy()
+        )
         return SimpleNamespace(
-            joint=SimpleNamespace(arm=arm, gripper=gripper), header=SimpleNamespace(timestamp=self._stamp)
+            joint=SimpleNamespace(all=motors, arm=arm, gripper=gripper), header=SimpleNamespace(timestamp=self._stamp)
         )
 
     def set_all_modes(self, mode: Any) -> None:
