@@ -138,21 +138,18 @@ class BimanualArm(Protocol):
     ready: pimm.calls.ControlSystemHandler
 
     @property
+    def idle_park_on(self) -> pimm.ControlSystemReceiver[bool]: ...
+
+    @property
     def base_pose(self) -> 'geom.Transform3D': ...
 
 
-def bimanual(
-    descriptor: str,
-    arms: Mapping[str, BimanualArm],
-    cameras: Mapping[str, Any],
-    idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = (),
-) -> Embodiment:
+def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[str, Any]) -> Embodiment:
     """Two real arms, keyed by the sides of ``keys.BIMANUAL_ARMS``, and ``cameras``, as one embodiment.
 
     Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states. Each arm
     places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the world frame the training data
-    uses, and static_meta records that mount. ``idle_park_inputs`` are the inputs of the arms that park after a time
-    with no command.
+    uses, and static_meta records that mount. Each arm parks after a time with no command only between episodes.
     """
     if set(arms) != set(keys.BIMANUAL_ARMS):
         raise ValueError(f'bimanual wires the arms {list(keys.BIMANUAL_ARMS)}, got {list(arms)}')
@@ -202,7 +199,7 @@ def bimanual(
         # A Protocol cannot also name the pimm.ControlSystem base class of each arm driver.
         control_systems=(*cameras.values(), *(cast(pimm.ControlSystem, arms[side]) for side in sides)),
         simulated=False,
-        idle_park_inputs=idle_park_inputs,
+        idle_park_inputs=tuple(arms[side].idle_park_on for side in sides),
     )
 
 
@@ -249,7 +246,7 @@ def trossen(
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }
-    return bimanual('trossen', arms, cameras, idle_park_inputs=tuple(arm.idle_park_on for arm in arms.values()))
+    return bimanual('trossen', arms, cameras)
 
 
 @cfn.config(
@@ -336,7 +333,7 @@ def yam_bimanual(
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
-    return bimanual('yam_bimanual', arms, cameras, idle_park_inputs=tuple(arm.idle_park_on for arm in arms.values()))
+    return bimanual('yam_bimanual', arms, cameras)
 
 
 # The yambox station. Its CAN chains carry the names udev gives the two adapters, because `can0` and `can1`
