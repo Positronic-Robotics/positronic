@@ -18,7 +18,13 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from positronic import geom, keys
-from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
+from positronic.drivers.roboarm.command import (
+    CartesianDelta,
+    CartesianPosition,
+    DeltaCommand,
+    JointDelta,
+    JointPosition,
+)
 from positronic.policy import control
 from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
 from positronic.policy.needs import stated_needs
@@ -138,7 +144,7 @@ class _Hold:
         """Put each absolute command of ``commands`` in ``targets``. A delta command moves the arm once, so its channel
         has no known target after it. A channel that ``commands`` leaves out keeps its target."""
         for channel, command in commands.items():
-            if isinstance(command, (CartesianDelta, JointDelta)):
+            if isinstance(command, DeltaCommand):
                 targets.pop(channel, None)
             else:
                 targets[channel] = command

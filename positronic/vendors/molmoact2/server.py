@@ -4,6 +4,7 @@ import configuronic as cfn
 
 from pimm.logging import init_logging
 from positronic import keys
+from positronic.drivers.roboarm.models import BIMANUAL_YAM_JOINTS_GRIP_WIDTH, FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import warmup
 from positronic.offboard.spec import Model, PolicyDeployment
@@ -11,12 +12,7 @@ from positronic.policy import Codec, Sequential
 from positronic.policy.codecs import ResizeMode, TransformImages
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.vendors.molmoact2 import codecs as molmoact2_codecs
-from positronic.vendors.molmoact2.policy import (
-    BIMANUAL_YAM_STATE_DIM,
-    DROID_STATE_DIM,
-    MolmoAct2Model,
-    warm_observation,
-)
+from positronic.vendors.molmoact2.policy import MolmoAct2Model, warm_observation
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +25,7 @@ BIMANUAL_YAM_HF_REPO = 'allenai/MolmoAct2-BimanualYAM'
     device_map='auto',
     norm_tag='franka_droid',
     num_steps=10,
-    state_dim=DROID_STATE_DIM,
+    state_dim=FRANKA_JOINTS_GRIP_WIDTH,
     arms=keys.ONE_ARM,
 )
 def molmoact2_model(
@@ -62,7 +58,7 @@ yam_bimanual = pipeline.override(codec=molmoact2_codecs.yam_bimanual, fps=30.0, 
 yam_bimanual_model = molmoact2_model.override(
     hf_repo=BIMANUAL_YAM_HF_REPO,
     norm_tag='yam_dual_molmoact2',
-    state_dim=BIMANUAL_YAM_STATE_DIM,
+    state_dim=BIMANUAL_YAM_JOINTS_GRIP_WIDTH,
     arms=keys.BIMANUAL_ARMS,
 )
 
