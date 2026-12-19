@@ -11,13 +11,6 @@ const PANEL_CYCLE = [PANEL_MODE.ON_BLACK, PANEL_MODE.NO_TASK, PANEL_MODE.CLEAR_B
 // The plane stands this far from the head, and its width spans this angle at the head
 const PANEL_DISTANCE_M = 2;
 const PANEL_WIDTH_DEG = 50;
-// The notice over the plane: dark text on yellow, as the notices of the page. It stands in front of the plane
-const NOTICE_WIDTH_M = 1.4;
-const NOTICE_HEIGHT_M = 0.35;
-const NOTICE_OFFSET_M = 0.01;
-const NOTICE_PX_PER_M = 800;
-const NOTICE_FONT_PX = 48;
-const NOTICE_PADDING_PX = 40;
 
 export class WebXRVideoPlayer {
     // The width and the height in meters of the plane for a video of `aspect` (width over height)
@@ -185,42 +178,47 @@ export class WebXRVideoPlayer {
         this.noticeText = text;
         if (this.notice === null) {
             this.notice = WebXRVideoPlayer.#noticeMesh();
-            this.notice.position.z = NOTICE_OFFSET_M;
             this.videoGroup.add(this.notice);
         }
         this.notice.visible = text !== null;
         if (text !== null) WebXRVideoPlayer.#drawNotice(this.notice.material.map, text);
     }
 
+    // A plane in front of the video plane, with a canvas of 800 px a meter
     static #noticeMesh() {
+        const [width, height, pxPerM] = [1.4, 0.35, 800];
         const canvas = document.createElement('canvas');
-        canvas.width = Math.round(NOTICE_WIDTH_M * NOTICE_PX_PER_M);
-        canvas.height = Math.round(NOTICE_HEIGHT_M * NOTICE_PX_PER_M);
+        canvas.width = Math.round(width * pxPerM);
+        canvas.height = Math.round(height * pxPerM);
         const material = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(canvas) });
-        return new THREE.Mesh(new THREE.PlaneGeometry(NOTICE_WIDTH_M, NOTICE_HEIGHT_M), material);
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
+        mesh.position.z = 0.01;
+        return mesh;
     }
 
-    // Draw `text` on the canvas of `texture`, with a line break before each word that does not fit
+    // Draw `text` on the canvas of `texture`: dark text on yellow, as the notices of the page, with a line break before
+    // each word that does not fit
     static #drawNotice(texture, text) {
+        const [fontPx, paddingPx] = [48, 40];
         const canvas = texture.image;
         const context = canvas.getContext('2d');
         context.fillStyle = '#fff1c2';
         context.fillRect(0, 0, canvas.width, canvas.height);
-        context.font = `600 ${NOTICE_FONT_PX}px system-ui, sans-serif`;
+        context.font = `600 ${fontPx}px system-ui, sans-serif`;
         const lines = [];
         for (const word of text.trim().split(/\s+/)) {
             const line = lines.length ? `${lines.at(-1)} ${word}` : word;
-            if (lines.length && context.measureText(line).width <= canvas.width - 2 * NOTICE_PADDING_PX) {
+            if (lines.length && context.measureText(line).width <= canvas.width - 2 * paddingPx) {
                 lines[lines.length - 1] = line;
             } else {
                 lines.push(word);
             }
         }
-        const lineHeight = NOTICE_FONT_PX * 1.3;
+        const lineHeight = fontPx * 1.3;
         const top = (canvas.height - lines.length * lineHeight) / 2;
         context.fillStyle = '#5c3d00';
         context.textBaseline = 'middle';
-        lines.forEach((line, index) => context.fillText(line, NOTICE_PADDING_PX, top + (index + 0.5) * lineHeight));
+        lines.forEach((line, index) => context.fillText(line, paddingPx, top + (index + 0.5) * lineHeight));
         texture.needsUpdate = true;
     }
 
