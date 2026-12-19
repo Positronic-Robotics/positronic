@@ -4,6 +4,7 @@ independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``ya
 
 import dataclasses
 from collections.abc import Generator
+from typing import Any
 
 import numpy as np
 import pytest
@@ -17,7 +18,7 @@ from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.arm_state import SixJointState
-from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, SetpointRest, Side, bounds_hash
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, Attachment, SetpointRest, Side, bounds_hash
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
@@ -27,7 +28,7 @@ from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, Y
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 
-pytest.importorskip('shared_kinematics')
+sk = pytest.importorskip('shared_kinematics')
 
 BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
 ACROSS = command.JointPosition(np.array([1.2, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns toward the other arm
@@ -133,6 +134,50 @@ def test_the_arm_meta_carries_the_box_of_the_guard_with_its_sides_in_the_order_o
             },
         ],
     }
+
+
+WRIST_CAMERA = (roboarm_cfg.YAM_WRIST_CAMERA, roboarm_cfg.YAM_WRIST_CAMERA_BRACKET)
+# The wrist camera is the lowest part of the arm here, 27 mm over the desk top, and the other parts 60 mm or more.
+CAMERA_DOWN = np.array([0.0, 1.45, 0.48, -0.95, -1.47, 1.67])
+# A desk 20 mm over ``harness.DESK_Z``: at ``CAMERA_DOWN`` the wrist camera is past its floor, and no other part is
+RAISED_DESK = yam.yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 1.0), d=-(harness.DESK_Z + 0.02))])
+
+
+@pytest.mark.parametrize('attachments', [(), WRIST_CAMERA])
+def test_a_side_that_only_the_wrist_camera_reaches_binds_the_move_of_an_arm_that_carries_it(
+    attachments: tuple[Attachment, ...],
+):
+    case = _one_step(command.JointPosition(CAMERA_DOWN), harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=RAISED_DESK, attachments=attachments)
+    assert trace.guard is not None
+    assert (trace.guard.bindings[BoxSide.DESK] > 0) == bool(attachments)
+
+
+def test_the_arm_meta_names_the_attachments_of_the_arm():
+    case = _one_step(ACROSS, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, attachments=WRIST_CAMERA)
+    assert trace.arm_meta is not None
+    assert trace.arm_meta[roboarm_keys.ATTACHMENTS] == [dataclasses.asdict(part) for part in WRIST_CAMERA]
+
+
+# A recorded pose of the yambox station: the wrist bent 87 deg, where the capsule of link 4 overlaps the wrist camera
+WRIST_BENT = np.array([0.22, 1.65, 0.72, 0.47, 1.51, 0.18])
+
+
+@pytest.mark.parametrize(
+    'q_from, q_to',
+    [
+        (np.zeros(6), np.array(roboarm_cfg.YAM_NOMINAL_JOINTS)),
+        (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), np.zeros(6)),
+        (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), WRIST_BENT),
+    ],
+)
+def test_the_wrist_camera_adds_no_bind_to_a_move_between_the_park_the_start_pose_and_a_bent_wrist(
+    q_from: np.ndarray, q_to: np.ndarray
+):
+    bare = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT)
+    with_camera = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, WRIST_CAMERA)
+    np.testing.assert_allclose(with_camera.commit(q_from, q_to), bare.commit(q_from, q_to), rtol=0.0, atol=1e-4)
 
 
 def test_a_guard_with_no_side_gives_no_box_for_the_arm_meta():
@@ -527,6 +572,28 @@ def test_the_yam_configs_give_no_arm_a_box_by_default(monkeypatch):
     _bimanual(embodiment_cfg.yam_bimanual, 'pair').instantiate()
     _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
     assert boxes == dict.fromkeys(['single', 'pair-left', 'pair-right', 'yambox-left', 'yambox-right'])
+
+
+def test_the_bimanual_yam_configs_give_each_arm_its_wrist_camera_and_the_d405_station_none(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    given, build = {}, yam.Robot
+
+    def recording(channel: str, **kwargs: Any):
+        given[channel] = kwargs['attachments']
+        return build(channel, **kwargs)
+
+    monkeypatch.setattr(yam, 'Robot', recording)
+    roboarm_cfg.yam.override(channel='single').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox_d405, 'd405').instantiate()
+    assert given == {
+        'single': (),
+        'yambox-left': WRIST_CAMERA,
+        'yambox-right': WRIST_CAMERA,
+        'd405-left': (),
+        'd405-right': (),
+    }
 
 
 def test_a_yam_box_config_with_a_side_that_is_no_box_side_raises():
