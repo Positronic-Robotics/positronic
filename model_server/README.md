@@ -171,6 +171,10 @@ description = sequence(
 )
 ```
 
+Each entry of `sequence` wraps the entries after it. Declare an image codec such as `restrict_image_size` after
+`inference_schedule`, as here, so that it runs once for each call
+([Images](../positronic/policy/codecs/README.md#images)).
+
 `component` accepts a name and JSON-compatible keyword arguments. By default it writes `version="latest"`,
 which selects the client's latest supported version. This can change after a client upgrade;
 pass `version=2`, for example, to pin a specific version. Legacy descriptions without a version mean v1.

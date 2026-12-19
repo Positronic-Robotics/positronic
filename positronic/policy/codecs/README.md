@@ -204,6 +204,14 @@ Each filter keeps the pixel centres: a point at `(u, v)` of a `w x h` image goes
 `(w' / w * (u + 0.5) - 0.5, h' / h * (v + 0.5) - 0.5)` of the `w' x h'` image, before any `PAD` padding.
 [The `cameras` static](../../drivers/camera/README.md) applies this to a camera matrix.
 
+Declare `TransformImages` and `restrict_image_size` inside the inference schedule: after `inference_schedule` in
+`seq`. There the codec transforms the frames once for each call that the schedule submits, in that call and off the
+control loop. Outside the schedule, the codec checks its image selections at each step of the control loop. It
+transforms the images at the first read of a field that holds an image, once for each input. Above
+`inference_schedule` with no `periodic` between them, that read comes in the submitted call. Above `periodic`, it
+comes on the control loop at each sample, also at a sample that goes to no call. The model gets the same image values
+in each place.
+
 `IKJointsAction` requires Python construction; it does not provide a JSON component description.
 
 The [metadata module](metadata.py) also provides `lerobot_vector`, `lerobot_image` and
