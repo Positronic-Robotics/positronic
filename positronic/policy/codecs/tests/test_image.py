@@ -539,6 +539,15 @@ class TestTransformImages:
             mode=ResizeMode.BOUND,
         )
         assert rebuilt.to_spec() == expected.to_spec()
+
+    @pytest.mark.parametrize('resample', [None, *Resample])
+    def test_a_server_spec_encodes_as_its_filter(self, resample: Resample | None):
+        args = {} if resample is None else {'resample': resample.value}
+        rebuilt = spec.from_spec(component('restrict_image_size', version=LATEST, **args))
+        assert isinstance(rebuilt, TransformImages)
+        expected = TransformImages(
+            640, 640, resample=Resample.BILINEAR if resample is None else resample, mode=ResizeMode.BOUND
+        )
         frame = self._textured(720, 960)
         np.testing.assert_array_equal(rebuilt.encode({'cam': frame})['cam'], expected.encode({'cam': frame})['cam'])
 
