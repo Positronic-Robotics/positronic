@@ -206,6 +206,25 @@ def test_end_to_end_enforces_cap_across_xdist_and_remeasures_alone(tmp_path: Pat
     assert '::warning title=Test time budget::' in warn_result.stdout
 
 
+def test_report_counts_the_context_switches_of_each_phase_across_xdist(tmp_path: Path):
+    (tmp_path / 'pyproject.toml').write_text(
+        '[tool.time_budget]\nmax_file_cpu_seconds = 10\nmax_total_cpu_seconds = 10\n'
+    )
+    (tmp_path / 'test_wait.py').write_text(
+        'import time\ndef test_sleeps():\n    for _ in range(20):\n        time.sleep(0.001)\n'
+    )
+    report = tmp_path / 'report.json'
+    result = _run_enforced_pytest(tmp_path, report, workers='2')
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+    phases = json.loads(report.read_text())[time_budget.PHASES]
+    assert [phase[time_budget.PHASE] for phase in phases] == ['setup', 'call', 'teardown']
+    for phase in phases:
+        assert phase[time_budget.VOLUNTARY_SWITCHES] >= 0
+        assert phase[time_budget.INVOLUNTARY_SWITCHES] >= 0
+    call = phases[1]
+    assert call[time_budget.VOLUNTARY_SWITCHES] >= 20
+
+
 def test_configure_rejects_subflags_without_enforce_and_missing_table(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[2]
     env = dict(os.environ)
