@@ -34,6 +34,9 @@ JOGGED = PARK + np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 # Joint 4's upper soft limit in the bundled FR3 model, and the highest target the driver sends it.
 J4_UPPER = -0.1518
 J4_HIGHEST = J4_UPPER - franka._Arm._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD
+# The upper ends of the joint 1 and joint 4 ranges of the FR3 joint speed curve.
+FR3_J1_RANGE_UPPER = 2.7501
+FR3_J4_RANGE_UPPER = -0.1458
 
 
 def _park_with_j4(j4: float) -> np.ndarray:
@@ -123,6 +126,8 @@ class _ArmState:
     deepest: dict[str, float] = field(default_factory=dict)
     committed_target: np.ndarray | None = None
     robot_mode: _MemberFromCpp = field(default_factory=lambda: _MemberFromCpp(franka.pf.RobotMode.Idle))
+    reference_braked_ticks: np.ndarray = field(default_factory=lambda: np.zeros(7, dtype=np.int64))
+    reference_band_clamps: np.ndarray = field(default_factory=lambda: np.zeros(7, dtype=np.int64))
 
 
 class _SideKind(Enum):
@@ -214,6 +219,9 @@ class FakeArm:
         self.bindings: dict[str, int] = {}
         self.deepest: dict[str, float] = {}
         self.committed_target: np.ndarray | None = None
+        # What the joint range brake reports in each state.
+        self.reference_braked_ticks = np.zeros(7, dtype=np.int64)
+        self.reference_band_clamps = np.zeros(7, dtype=np.int64)
         self.ik_targets: list[np.ndarray] = []
         # The joint speeds every state reports, and what only the forward kinematics raises.
         self.dq = np.zeros(7)
@@ -247,6 +255,8 @@ class FakeArm:
             dict(self.deepest),
             self.committed_target,
             _MemberFromCpp(self.robot_mode),
+            self.reference_braked_ticks.copy(),
+            self.reference_band_clamps.copy(),
         )
 
     def goal(self) -> _Goal:
@@ -2607,7 +2617,40 @@ def test_a_guard_report_of_a_side_that_is_no_box_side_is_refused():
     state.bounds_enabled, state.bindings = True, {'ceiling': 1}
 
     with pytest.raises(ValueError, match='ceiling'):
-        franka.FrankaState().encode(state, RobotStatus.AVAILABLE)
+        franka.FrankaState().encode(
+            state, RobotStatus.AVAILABLE, _driver(FakeArm(PARK), manage_desk=False)._joint_speed_limits
+        )
+
+
+def _published_state(fake: FakeArm) -> franka.FrankaState:
+    """The state that the arm of a driver over ``fake`` publishes from one reading, with no move before it."""
+    driver = _driver(fake, manage_desk=False)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    arm = _arm(driver, clock)
+    arm.publish(arm.robot.state())
+    return states.emitted[-1][1]
+
+
+def test_the_arm_state_carries_the_report_of_the_joint_range_brake():
+    arm = FakeArm(_park_with_j4(FR3_J4_RANGE_UPPER - 0.002))
+    arm.reference_braked_ticks = np.array([0, 0, 0, 120, 0, 0, 0])
+    arm.reference_band_clamps = np.array([0, 0, 0, 1, 0, 0, 0])
+
+    report = _published_state(arm).joint_brake
+
+    np.testing.assert_array_equal(report.braked_ticks, [0, 0, 0, 120, 0, 0, 0])
+    np.testing.assert_array_equal(report.clamps, [0, 0, 0, 1, 0, 0, 0])
+    assert report.margin[3] == pytest.approx(0.002, abs=1e-6)
+    assert report.margin[0] == pytest.approx(FR3_J1_RANGE_UPPER, abs=1e-6)
+
+
+def test_the_arm_state_carries_braked_ticks_past_the_integers_that_float32_holds():
+    arm = FakeArm(PARK)
+    arm.reference_braked_ticks = np.array([0, 0, 0, 2**24 + 1, 0, 0, 0])
+
+    assert _last_state(arm).joint_brake.braked_ticks[3] == 2**24 + 1
 
 
 def test_the_arm_state_carries_the_release_instruction_once_while_the_emergency_stop_is_pressed(desk):

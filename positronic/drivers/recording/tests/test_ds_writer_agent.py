@@ -14,7 +14,7 @@ from positronic.dataset.dataset import DatasetFactory
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.recording.ds_writer_agent import DsWriterAgent, DsWriterCommand
-from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus
+from positronic.drivers.roboarm import BoxSide, GuardReport, JointBrakeReport, RobotStatus
 from positronic.drivers.roboarm import command as rcmd
 from positronic.drivers.roboarm.tests.fakes import FakeRobotState
 from positronic.tests.testing_coutils import run_scripted_agent
@@ -518,6 +518,20 @@ def test_robot_state_serializer_records_the_report_of_the_guard_in_the_order_of_
     assert by_name[f'{keys.ROBOT_STATE}{keys.GUARD_SELF_BINDINGS_SUFFIX}'] == [2]
     np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_DEEPEST_SUFFIX}'][0], [0, 0, 0.004, 0, 0])
     np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_COMMITTED_TARGET_SUFFIX}'][0], target)
+
+
+def test_robot_state_serializer_records_the_report_of_the_joint_range_brake_per_joint(world: pimm.World):
+    pose = geom.Transform3D(translation=np.zeros(3), rotation=geom.Rotation.identity)
+    ticks, clamps = np.array([0, 0, 0, 120, 0, 0, 0]), np.array([0, 0, 0, 1, 0, 0, 0])
+    margin = np.array([1.2, 0.9, 1.5, 0.004, 1.1, 0.8, 1.3])
+    brake = JointBrakeReport(braked_ticks=ticks, clamps=clamps, margin=margin)
+    state = FakeRobotState(np.zeros(7), np.zeros(7), pose, RobotStatus.AVAILABLE, joint_brake=brake)
+
+    by_name = _record_robot_states(world, state)
+
+    np.testing.assert_array_equal(by_name[f'{keys.ROBOT_STATE}{keys.JOINT_BRAKE_TICKS_SUFFIX}'][0], ticks)
+    np.testing.assert_array_equal(by_name[f'{keys.ROBOT_STATE}{keys.JOINT_BRAKE_CLAMPS_SUFFIX}'][0], clamps)
+    np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.JOINT_BRAKE_MARGIN_SUFFIX}'][0], margin)
 
 
 def test_robot_state_serializer_records_no_committed_target_before_the_first_move(world):
