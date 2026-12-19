@@ -212,6 +212,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._stamp = int(self._output.header.timestamp)
         self._stamp_at = clock.now()
         self.overspeed = False
+        self.fault: DeviceFault | None = None  # the overheat the arm stopped on, which its state carries from then on
         self._complaint = ''
         self._complained_at = -_COMPLAIN_EVERY_S
 
@@ -820,7 +821,13 @@ class _Arm(DriverRun[command.CommandType]):
         )
 
     def publish(self) -> None:
-        """Ship the arm as the controller last reported it, arm and fingers."""
+        """Ship the arm as the controller last reported it, arm and fingers; or ``fault``, where the arm stopped on
+        one."""
+        if self.fault is not None:
+            # The Message types do not name the SignalError that any message can carry.
+            self.out.emit(cast(SixJointState, self.fault))
+            self.grip_out.emit(cast(float, self.fault))
+            return
         if self.link_down or self.overspeed or self.moves.errored:  # out of reach, running away, or not
             # where the driver put it
             status = RobotStatus.ERROR
@@ -973,11 +980,6 @@ class Robot(ParkingArm):
         for call in self._asked():
             self._ready(arm, call)
 
-    def _emit_error(self, error: DeviceFault) -> None:
-        # The Message types do not name the SignalError that any message can carry.
-        self.state.emit(cast(SixJointState, error))
-        self.grip.emit(cast(float, error))
-
     def _overheat(self, reason: str) -> DeviceFault:
         """The ``OVERHEAT`` fault for ``reason``, logged."""
         error = DeviceFault(f'The arm at {self._ip} parks and goes idle to cool: {reason}', FaultKind.OVERHEAT)
@@ -1044,14 +1046,14 @@ class Robot(ParkingArm):
                     arm=f'The driver of the arm at {self._ip}',
                 )
                 end.raise_fault()
-                if not isinstance(end.kept, DeviceFault):
-                    return None
-                self._emit_error(end.kept)  # last, so that the fault is the state the arm stays at
-                return end.kept
+                arm.publish()  # last, so that the state the arm stays at goes out
+                return end.kept if isinstance(end.kept, DeviceFault) else None
 
     def _park(self, arm: _Arm, kept: Exception | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
         """Park the arm at rest. Where the park for an overheat or for ``power_off`` stops short of rest, hold the arm
-        where it stopped until the run stops, then park it again: idle away from rest, the arm falls."""
+        where it stopped until the run stops, then park it again: idle away from rest, the arm falls. From here on,
+        the state of an arm that stops hot is its fault."""
+        arm.fault = kept if isinstance(kept, DeviceFault) else None
         if (yield from arm.parking()) is MoveStatus.ARRIVED or (kept is None and not self.power_off.value):
             return
         logger.error(f'The arm at {self._ip} did not reach rest, so it holds where it stopped until the run stops')

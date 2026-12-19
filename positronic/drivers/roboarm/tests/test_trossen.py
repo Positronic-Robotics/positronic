@@ -1559,6 +1559,37 @@ def test_a_stop_condition_in_any_move_turns_the_arm_back_to_rest_and_sets_it_idl
     assert arm.mode is IDLE
 
 
+@pytest.mark.parametrize('park_stops_short', [False, True], ids=['park arrives', 'park stops short'])
+def test_each_state_from_an_overheat_to_the_reopen_carries_the_overheat_fault(
+    world: pimm.World, park_stops_short: bool
+):
+    arm, clock = FakeArm(), MockClock()
+    driver, states, loop = _driven(arm, clock)
+    ready, _ = _callers(world, driver)
+    switch = ManualCommandReceiver()
+    driver.power_off._bind(switch)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    commands.push(command.JointPosition(FAR))
+    _settle(loop, 15)
+    arm.blocked = park_stops_short
+    before = len(states.emitted)
+
+    _heat(arm, 80.0)
+    _settle(loop)  # the park, or the hold where it stopped
+    clock.advance(RECHECK_S / 2)
+    _settle(loop)  # the cool-down
+    switch.push(True)
+    _settle(loop)  # the power_off hold
+    switch.push(False)
+    _settle(loop)
+
+    after = [state for _, state in states.emitted[before:]]
+    assert after
+    assert all(isinstance(state, DeviceFault) and state.kind is FaultKind.OVERHEAT for state in after)
+
+
 def test_a_recover_call_on_an_arm_with_no_fault_answers_cleared_once_the_arm_is_home(world: pimm.World):
     arm = FakeArm()
     driver, _, loop = _driven(arm)
