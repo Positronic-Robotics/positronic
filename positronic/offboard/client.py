@@ -118,7 +118,7 @@ class InferenceSession:
         ready = self._handshake(ready_by)
         self._protocol = resolve_version(
             {**legacy_protocol.VERSIONS, protocol.ProtocolVersion.V3.value: Version(protocol.ProtocolVersion.V3)},
-            ready.get(protocol.PROTOCOL_VERSION, 1),
+            ready[protocol.PROTOCOL_VERSION],
             'policy protocol',
         )
         self._metadata = ready[protocol.META]
@@ -128,7 +128,7 @@ class InferenceSession:
             self._infer_timeout = min(infer_timeout, limit)
             self._reopen = None
         self._max_in_flight = check_positive_int(ready.get(protocol.MAX_IN_FLIGHT, 1), protocol.MAX_IN_FLIGHT)
-        self._session_id = None if self._protocol is protocol.ProtocolVersion.V1 else ready[protocol.SESSION_ID]
+        self._session_id = ready[protocol.SESSION_ID]
         self._usage: dict[str, Any] | None = None
         self._closed = False
         self._closing = False
@@ -194,7 +194,17 @@ class InferenceSession:
                 raise RuntimeError(f'Unexpected server response: {response}') from None
 
             if status is protocol.ServerStatus.READY:
-                return deserialise(raw) if response.get(protocol.PROTOCOL_VERSION, 1) in (1, 2) else response
+                if protocol.PROTOCOL_VERSION not in response:
+                    # `positronic.policy` imports this module.
+                    from positronic.policy.codecs import PolicyCommandError  # noqa: PLC0415
+
+                    raise PolicyCommandError(
+                        'The server announces no protocol version, so it speaks protocol v1, which this client does '
+                        'not support. Rebuild the server on positronic >= 0.3.0.'
+                    )
+                return (
+                    deserialise(raw) if response[protocol.PROTOCOL_VERSION] == protocol.ProtocolVersion.V2 else response
+                )
             if status is protocol.ServerStatus.ERROR:
                 raise RuntimeError('Server error: Unknown error')
 
@@ -208,7 +218,7 @@ class InferenceSession:
         return self._protocol
 
     @property
-    def session_id(self) -> str | None:
+    def session_id(self) -> str:
         return self._session_id
 
     @property
@@ -295,12 +305,7 @@ class InferenceSession:
 
     def _round_trip(self, obs: dict[str, Any]) -> Reply:
         self.served_timing = self.wire_timing = {}
-        request = (
-            obs
-            if self._protocol is protocol.ProtocolVersion.V1
-            else {protocol.SESSION_ID: self._session_id, protocol.OBSERVATION: obs}
-        )
-        serialised = self.serialise(request)
+        serialised = self.serialise({protocol.SESSION_ID: self._session_id, protocol.OBSERVATION: obs})
         logger.debug('Size of serialised obs: %1.f KiB', len(serialised) / 1024)
         send_attrs: dict[str, Any] = {telemetry_keys.ATTR_WIRE_BYTES: len(serialised)}
         send_started = time.time_ns()
@@ -419,8 +424,6 @@ class InferenceSession:
     def _end_session(self, close_by: float | None = None) -> None:
         """End a session with no pending calls. Bound both the acknowledgement and transport close by ``close_by``."""
         try:
-            if self._protocol is protocol.ProtocolVersion.V1:
-                return
             message = {protocol.SESSION_ID: self._session_id, protocol.END_SESSION: True}
             deadline = time.monotonic() + self._infer_timeout
             if close_by is not None:

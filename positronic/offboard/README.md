@@ -17,7 +17,7 @@ the same order. The client side of each wire, and the facts both ends share, shi
 `positronic-wire` distribution ([wire/README.md](../../wire/README.md)). The server transports,
 shared message fields, pipeline descriptions and neutral value serialization live in
 [`positronic-model-server`](../../model_server/README.md). Robot-command encoding and protocol
-v1/v2 support remain in `positronic.offboard.protocol`.
+v2 support remain in `positronic.offboard.protocol`.
 
 | Wire                       | `--policy.wire`                                   | Where it answers                                                  |
 | -------------------------- | ------------------------------------------------- | ----------------------------------------------------------------- |
@@ -225,11 +225,11 @@ This metadata tells the client:
 
 #### Compatibility and deprecation
 
-Protocol and component versions are independent positive integers. Missing versions mean **v1**.
+Protocol and component versions are independent positive integers. A server must announce protocol
+v2 or later as `protocol_version` in its ready message. A component with no `version` means its **v1**.
 The client reads the handshake before sending requests; it never probes an old server with new
-messages. Protocol v1 sends observations directly and ends a session by disconnecting. Protocol v2
-uses the session-ID envelope and explicit end-session acknowledgement described below. The URL's
-`/api/v1` prefix identifies the route; it does not select the inference-message protocol.
+messages. Protocol v2 uses the session-ID envelope and explicit end-session acknowledgement described
+below. The URL's `/api/v1` prefix identifies the route; it does not select the inference-message protocol.
 
 Each component leaf declares its own `version`. `seq` and `par` belong to the protocol grammar.
 The client preserves the behavior of the requested version, translating older configurations when needed.
@@ -238,11 +238,9 @@ Published `chunked_schedule` v2/v3 and `rtc_schedule` v1 include playback, inclu
 Unsupported versions fail with supported-version information.
 `positronic_version` identifies the server build for diagnostics, not compatibility selection.
 
-The client runs a protocol v1 server's stack on the current processors with its own chunked schedule.
-It rejects a v1 stack declaring `rtc_schedule`; RTC requires protocol v2 or later. `positronic.offboard.server`
-serves v2, including its optional server codec. `positronic_model_server.server` serves v3: the same
-session envelopes carry native model results without robot-command interpretation. Its full codec
-pipeline runs on the client, and image compression is explicitly selected by client components.
+`positronic.offboard.server` serves v2, including its optional server codec. `positronic_model_server.server`
+serves v3: the same session envelopes carry native model results without robot-command interpretation. Its
+full codec pipeline runs on the client, and image compression is explicitly selected by client components.
 See [the lightweight server contract](../../model_server/README.md) for readiness, parameters and cleanup.
 
 Published versions have three states in the protocol and component registries:
@@ -255,8 +253,8 @@ Published versions have three states in the protocol and component registries:
   and removal date so the error explains how to migrate. Removal cannot precede the announced date.
 
 Dates never disable an installed client. Reaching the earliest removal date leaves a deprecated
-version working until an upgrade installs a release that explicitly removes it. No v1 version is
-currently deprecated.
+version working until an upgrade installs a release that explicitly removes it. No protocol or
+component version is currently deprecated.
 
 To evolve a component, add a `Version(factory)` under a new integer in `COMPONENTS` and set the
 emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Its input includes

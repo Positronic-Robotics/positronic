@@ -1338,7 +1338,7 @@ def test_the_client_stack_carries_the_waiting_help_request_to_the_service_and_th
 @pytest.mark.parametrize('arms', list(protocol.Arms))
 def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the_target_of_each_arm(arms):
     client_stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), arms=arms))
-    stack = declared_stack({server_keys.LOCAL_STACK: client_stack}, ProtocolVersion.V3)
+    stack = declared_stack({server_keys.LOCAL_STACK: client_stack})
     frames = ee_frames(stack.meta())
     for arm in arms.value:
         pose = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
