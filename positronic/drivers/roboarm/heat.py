@@ -1,15 +1,21 @@
 """The heat guard that the arm drivers share: the motor temperatures at which a driver stops an arm, and opens it
-again. Each driver gives the temperatures of its motors."""
+again, and the hold of an arm while its motors cool. Each driver gives the temperatures of its motors."""
 
+import logging
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import ClassVar, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import numpy as np
 
+import pimm
+from positronic.drivers.utils import Moves
+
 from . import MotorTemperatures
+
+logger = logging.getLogger(__name__)
 
 
 class Sensor(IntEnum):
@@ -106,3 +112,49 @@ class HeatLimits:
         """Why the arm does not open: the first motor at or above ``resume_c``, with its reading. None where each motor
         reads below it."""
         return self._first_at(mos, rotor, Heat.WARM)
+
+
+def hold_off(
+    refusal: BaseException,
+    asked: list[pimm.calls.Call[None, None]],
+    *,
+    moves: Sequence[Moves[Any]],
+    set_bounds: pimm.calls.ControlSystemHandler[Any, Any],
+    calls: Callable[[], list[pimm.calls.Call[None, None]]],
+    power_off: pimm.SignalReceiver[bool],
+    should_stop: pimm.SignalReceiver,
+    clock: pimm.Clock,
+    limiter: pimm.RateLimiter,
+    cool_until: float | None,
+    wait_for_call: bool,
+    tick: Callable[[], BaseException | None] = lambda: None,
+) -> Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]]:
+    """Hold an arm off while its motors cool or ``power_off`` is on: answer each move of ``moves`` and each
+    ``set_bounds`` call with ``refusal``, and keep ``asked`` and each ready or recover call that ``calls`` returns.
+
+    ``tick`` runs first on each tick, and a refusal that it returns takes the place of ``refusal``. Return the calls
+    once ``power_off`` is off and ``cool_until`` has passed; with ``wait_for_call``, once a call waits too. Where the
+    world stops first, answer them with the refusal and return none.
+    """
+    while not should_stop.value:
+        if (changed := tick()) is not None:
+            refusal = changed
+        for each in moves:
+            while isinstance(move := each.next_request(), pimm.calls.Call):
+                move.set_exception(refusal)
+        for call in set_bounds.incoming():
+            call.set_exception(refusal)
+        if taken := calls():
+            asked = [*asked, *taken]
+            if cool_until is not None and clock.now() < cool_until:
+                logger.warning(
+                    f'A ready call waits {cool_until - clock.now():.0f} s with the motors off, then the driver '
+                    'reads their temperatures'
+                )
+        cooled = cool_until is None or clock.now() >= cool_until
+        if not power_off.value and cooled and (asked or not wait_for_call):
+            return asked
+        yield limiter.wait()
+    for call in asked:
+        call.set_exception(refusal)
+    return []
