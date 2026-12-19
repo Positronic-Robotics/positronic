@@ -42456,22 +42456,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 60,
-                    "endColumn": 78,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 80,
-                    "endColumn": 91,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 54,
                     "endColumn": 72,
                     "lineCount": 1

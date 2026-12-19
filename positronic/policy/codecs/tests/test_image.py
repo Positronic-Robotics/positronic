@@ -21,7 +21,7 @@ from positronic.dataset.transforms.image import transform_frame
 from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy import spec, training
-from positronic.policy.base import Policy, Processor, Step
+from positronic.policy.base import Policy, Processor, Runtime, Step
 from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
@@ -365,7 +365,7 @@ def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
     runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
     calls = []
 
-    def infer(obs):
+    def infer(obs: dict) -> list[dict]:
         calls.append(dict(obs))
         return [{'value': 1}] * 8
 
@@ -563,7 +563,7 @@ class TestTransformImages:
         np.testing.assert_array_equal(codec.encode({'cam': image})['cam'], expected)
 
     @pytest.mark.parametrize('declared', _STACKS.values(), ids=_STACKS.keys())
-    def test_each_call_gets_the_frames_that_encode_gives_for_its_input(self, declared):
+    def test_each_call_gets_the_frames_that_encode_gives_for_its_input(self, declared: dict):
         inputs, calls = _drive(declared, steps=30)
         codec = TransformImages(320, 180, mode=ResizeMode.BOUND)
         assert calls
@@ -573,7 +573,9 @@ class TestTransformImages:
                 np.testing.assert_array_equal(call[camera], expected[camera], strict=True)
 
     @pytest.mark.parametrize('stack', ['shrink_above_a_sampler', 'shrink_above_a_schedule'])
-    def test_a_shrink_above_the_schedule_transforms_the_frames_once_for_each_call(self, stack, monkeypatch):
+    def test_a_shrink_above_the_schedule_transforms_the_frames_once_for_each_call(
+        self, stack: str, monkeypatch: pytest.MonkeyPatch
+    ):
         transformed = []
         transform_frames = TransformImages.transform_frames
         monkeypatch.setattr(
@@ -585,11 +587,13 @@ class TestTransformImages:
         assert 0 < len(calls) < len(inputs)
         assert transformed == [len(_CAMERAS)] * len(calls)
 
-    def test_around_a_run_frames_transform_at_the_first_read_and_fail_at_their_step(self, monkeypatch):
+    def test_around_a_run_frames_transform_at_the_first_read_and_fail_at_their_step(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         class ReadNamed(Policy):
             """Command the fields that each input holds, and the values of the fields that it names under ``read``."""
 
-            def run(self, runtime):
+            def run(self, runtime: Runtime):
                 obs = yield
                 while True:
                     held = [name for name in ('left', 'right', 'state') if name in obs]

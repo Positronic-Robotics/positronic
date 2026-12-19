@@ -240,7 +240,9 @@ def test_v1_ticks_that_send_nothing_encode_no_image(controlled_runtime, monkeypa
         run.close()
 
 
-def test_v1_codec_above_a_layer_checks_every_tick_and_transforms_for_the_call(controlled_runtime, monkeypatch):
+def test_v1_codec_above_a_layer_checks_every_tick_and_transforms_for_the_call(
+    controlled_runtime: tuple[Executor, list[int], list], monkeypatch: pytest.MonkeyPatch
+):
     runtime, now, calls = controlled_runtime
     transformed = []
     transform_frames = TransformImages.transform_frames
