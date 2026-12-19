@@ -3,6 +3,7 @@
 The driver solves FK/IK here, so its joint order and control frame must match the YAM sim's.
 """
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -13,6 +14,7 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.utils import package_assets_path
 
+from ..guard import Attachment
 from ..mjcf_kinematics import MjcfKinematics
 from ..models import YAM_JOINT_NAMES, YAM_MJCF_PATH
 from ..obstacles import Obstacles
@@ -25,8 +27,6 @@ if TYPE_CHECKING:
 # the middle of the cell, and covers the others. The fingers are open, the widest they go. A face reaches past the
 # cover of its points by 4.5 mm at most on a link and 2.5 mm on a fingertip, where an edge of an obstacle meets it
 # between its points.
-# shortcut: a wrist camera and its bracket are not in the model, so nothing keeps them clear. Add their shape here once
-# their mount on the rig is measured.
 CLEAR_BODIES = {
     'link1': 0.01,
     'link2': 0.01,
@@ -38,6 +38,8 @@ CLEAR_BODIES = {
     'tip_right': 0.006,
 }
 FINGERTIP_BODIES = ('tip_left', 'tip_right')
+# The points on the axis of the capsule of an attachment are no farther apart than this
+ATTACHMENT_SPACING_M = 0.01
 FINGER_JOINT_NAMES = ('joint7', 'joint8')
 # The fingertip points stand at this many openings of the fingers, from closed to open, so that an obstacle between the
 # open fingers is not where the fingers close. Between two openings, the gap to a flat face is at least the smaller gap
@@ -70,9 +72,12 @@ class YamKinematics(MjcfKinematics):
             YamKinematics._clear_shapes = self._mesh_points()
         self.clear_shapes = YamKinematics._clear_shapes
 
-    def obstacle_check(self, obstacles: Obstacles, base: geom.Transform3D) -> 'ObstacleCheck':
-        """The check that keeps the points of ``clear_shapes`` clear of ``obstacles``, with the arm base at ``base`` in
-        the world frame. Each body of the model is a link of its chain, with open fingers."""
+    def obstacle_check(
+        self, obstacles: Obstacles, base: geom.Transform3D, attachments: Sequence[Attachment] = ()
+    ) -> 'ObstacleCheck':
+        """The check that keeps the points of ``clear_shapes`` and of ``attachments`` clear of ``obstacles``, with the
+        arm base at ``base`` in the world frame. Each body of the model is a link of its chain, with open fingers. An
+        attachment keeps the link clearance."""
         hint = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
         with vendor_import('shared_kinematics', 'the YAM obstacle check', hint=hint):
             from shared_kinematics import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
@@ -111,8 +116,21 @@ class YamKinematics(MjcfKinematics):
             )
             for body, shape in zip(self._clear_body_ids, self.clear_shapes, strict=True)
         ]
+        points += [
+            LinkPoints(model.body(part.link).id, *self._axis_points(part), obstacles.link_clearance_m)
+            for part in attachments
+        ]
         boxes = [Obstacle(np.array(box.lower), np.array(box.upper)) for box in obstacles.boxes]
         return ObstacleCheck(Chain(links), points, boxes, base.as_matrix)
+
+    @staticmethod
+    def _axis_points(part: Attachment) -> tuple[np.ndarray, np.ndarray]:
+        """Points on the axis of the capsule of ``part``, n x 3, no farther apart than ``ATTACHMENT_SPACING_M``, and the
+        cover of each: the radius, grown so that the points cover the capsule between them."""
+        a, b = np.asarray(part.a, dtype=np.float64), np.asarray(part.b, dtype=np.float64)
+        length = float(np.linalg.norm(b - a))
+        count = int(np.ceil(length / ATTACHMENT_SPACING_M)) + 1
+        return np.linspace(a, b, count), np.full(count, np.hypot(part.radius, length / max(count - 1, 1) / 2))
 
     def _mesh_points(self) -> tuple[ClearShape, ...]:
         """The points of each of ``CLEAR_BODIES`` in the frame of its body at open fingers, the fingertip points at

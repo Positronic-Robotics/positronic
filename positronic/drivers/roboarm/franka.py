@@ -1327,7 +1327,7 @@ class Robot(pimm.ControlSystem):
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
             sk.gripper_table('robotiq_2f85'),
-            shared_attachments(guard),
+            shared_attachments(guard.attachments),
             gripper_self_pairs=True,
         )
 

@@ -413,6 +413,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             stream=MagicMock(),
             motion=MagicMock(),
             obstacles=MagicMock(),
+            attachments=(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(
             '192.168.1.4',

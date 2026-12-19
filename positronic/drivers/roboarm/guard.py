@@ -78,8 +78,9 @@ class Attachment:
     """A rigid part fixed to an arm link that the arm model does not hold, for example a wrist camera.
 
     The part is the segment ``a``-``b`` grown by ``radius``, m, in the axes of the URDF link ``link``. The guard keeps
-    it inside the box with the margin, and ``self_clearance``, m, from each arm link two or more joints away. None
-    keeps the clearance of the arm's own link pairs.
+    it inside the box with the margin, and ``self_clearance``, m, from the self-collision groups ``pairs_with``. A
+    ``pairs_with`` of None takes each arm link two or more joints away, and a ``self_clearance`` of None the clearance
+    of the arm's own link pairs.
     """
 
     name: str
@@ -89,6 +90,7 @@ class Attachment:
     b: tuple[float, float, float]
     radius: float
     self_clearance: float | None = None
+    pairs_with: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -126,11 +128,11 @@ def shared_box(box: WorkspaceBox) -> 'sk.Box':
     )
 
 
-def shared_attachments(guard: Guard) -> list['sk.Attachment']:
-    """The ``attachments`` of ``guard`` as the attachments of ``shared_kinematics``."""
+def shared_attachments(attachments: Iterable[Attachment]) -> list['sk.Attachment']:
+    """``attachments`` as the attachments of ``shared_kinematics``."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return [sk.Attachment.model_validate(a, from_attributes=True) for a in guard.attachments]
+    return [sk.Attachment.model_validate(a, from_attributes=True) for a in attachments]
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
