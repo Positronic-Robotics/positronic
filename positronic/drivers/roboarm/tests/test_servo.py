@@ -62,7 +62,7 @@ def _servo(
 def _sent_from(servo: Servo, sent: np.ndarray, speed: np.ndarray, accel: np.ndarray, goal: np.ndarray) -> None:
     """Start ``servo`` with the IK state at ``goal`` and the sent state at ``sent``, ``speed`` and ``accel``."""
     servo.start(goal, 0.0)
-    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD, TICK_S), 0.0)
+    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD, TICK_S, False), 0.0)
 
 
 def test_a_joint_that_cannot_stop_inside_its_range_stops_at_its_limit_and_goes_on_within_the_motion_limits():
@@ -335,7 +335,7 @@ def test_a_late_tick_steps_one_tick_of_the_plan_on_at_its_speed():
     late = 0.335  # the tick comes 35 ms after the last send
     servo.aim(target, late)
     out = servo.step(late)
-    assert abs(out.elapsed - TICK_S) < 1e-12
+    assert abs(out.elapsed - TICK_S) < 1e-12 and not out.stalled
     assert np.max(np.abs(out.q - moving.q)) <= SPEED * TICK_S + 1e-12
     assert np.max(np.abs(out.dq - moving.dq)) <= ACCEL * TICK_S + 1e-9, 'the plan did not go on at its speed'
 
@@ -348,7 +348,7 @@ def test_a_tick_later_than_the_stall_time_plans_one_tick_again_from_rest_at_the_
     late = 0.5  # the loop stalls for 200 ms
     servo.aim(target, late)
     out = servo.step(late)
-    assert abs(out.elapsed - TICK_S) < 1e-12
+    assert abs(out.elapsed - TICK_S) < 1e-12 and out.stalled
     assert np.max(np.abs(out.q - moving.q)) <= 0.5 * ACCEL * TICK_S**2 + 1e-12
 
 

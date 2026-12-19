@@ -894,9 +894,7 @@ class _Arm(DriverRun[command.CommandType]):
             return guarded
 
         out = servo.step(now, guard)
-        # A step after a stall starts from rest, as the servo plans it
-        stalled = now - self._sent_at > servo.arm.stall_after_s
-        speeds = np.zeros(len(YAM_JOINT_NAMES)) if stalled else self._stream_speeds
+        speeds = np.zeros(len(YAM_JOINT_NAMES)) if out.stalled else self._stream_speeds
         step = self._servo_kept(sent, out.q - sent, speeds, out.elapsed) if out.elapsed > 0 else np.zeros_like(sent)
         self._command(sent + step, grip, receipt, out.goal, from_servo=True)
         taken = cast(Setpoint, self._setpoint).q
