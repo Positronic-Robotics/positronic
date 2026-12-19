@@ -1508,6 +1508,36 @@ def test_an_arm_reading_within_the_tolerance_past_a_joint_range_takes_control_wi
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+class FingerLog(FakeArm):
+    """Records every finger joint position the driver sends, in order."""
+
+    def __init__(self, position: np.ndarray | None = None):
+        super().__init__(position)
+        self.fingers: list[float] = []
+
+    def set_all_positions(self, goal_positions: list[float], goal_time: float = 2.0, blocking: bool = True) -> None:
+        super().set_all_positions(goal_positions, goal_time, blocking)
+        self.fingers.append(float(goal_positions[-1]))
+
+    def set_gripper_position(self, goal_position: float, goal_time: float = 2.0, blocking: bool = True) -> None:
+        super().set_gripper_position(goal_position, goal_time, blocking)
+        self.fingers.append(float(goal_position))
+
+
+def test_fingers_that_read_past_the_open_end_at_connect_come_back_at_their_pace():
+    """A reconnect after an open that overshoots reads the fingers past where an open lands, and a jump back in one
+    tick runs them past their speed limit."""
+    reading = GRIP_TRAVEL_M + 0.0034
+    arm = FingerLog(position=np.append(np.zeros(6), reading))
+
+    _, _, loop = _driven(arm)
+    _homed(loop)
+
+    sent = np.array([reading, *arm.fingers])
+    assert np.abs(np.diff(sent)).max() * trossen_driver._HZ <= GRIP_SPEED_M_S
+    assert sent[-1] == pytest.approx(GRIP_OPEN_M)
+
+
 def test_an_arm_reading_past_a_joint_range_and_its_tolerance_says_so_and_is_driven_anyway(
     caplog: pytest.LogCaptureFixture,
 ):
