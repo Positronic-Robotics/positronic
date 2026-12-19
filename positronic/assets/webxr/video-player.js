@@ -47,6 +47,9 @@ export class WebXRVideoPlayer {
         this.videoMaterial = null;
         this.videoPlane = null;
         this.videoGroup = null;
+        // The notice over the plane and the text that it shows, or null for no notice
+        this.notice = null;
+        this.noticeText = null;
         this.video = null;
         this.rtc = null;
         this.scene = null;
@@ -162,10 +165,61 @@ export class WebXRVideoPlayer {
         if (head) this.update(head.transform);
     }
 
+    // A hidden plane keeps its group, so the notice shows in each mode
     applyMode() {
         if (!this.videoGroup) return;
-        this.videoGroup.visible = this.mode !== PANEL_MODE.HIDDEN;
+        this.videoPlane.visible = this.mode !== PANEL_MODE.HIDDEN;
         this.videoMaterial.uniforms.clearBlack.value = this.mode === PANEL_MODE.CLEAR_BLACK ? 1.0 : 0.0;
+    }
+
+    // A plane in front of the video plane, with a canvas of 800 px a meter
+    static #noticeMesh() {
+        const [width, height, pxPerM] = [1.4, 0.35, 800];
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(width * pxPerM);
+        canvas.height = Math.round(height * pxPerM);
+        const material = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(canvas) });
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
+        mesh.position.z = 0.01;
+        return mesh;
+    }
+
+    // Draw `text` on the canvas of `texture`: dark text on yellow, as the notices of the page, with a line break before
+    // each word that does not fit
+    static #drawNotice(texture, text) {
+        const [fontPx, paddingPx] = [48, 40];
+        const canvas = texture.image;
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#fff1c2';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.font = `600 ${fontPx}px system-ui, sans-serif`;
+        const lines = [];
+        for (const word of text.trim().split(/\s+/)) {
+            const line = lines.length ? `${lines.at(-1)} ${word}` : word;
+            if (lines.length && context.measureText(line).width <= canvas.width - 2 * paddingPx) {
+                lines[lines.length - 1] = line;
+            } else {
+                lines.push(word);
+            }
+        }
+        const lineHeight = fontPx * 1.3;
+        const top = (canvas.height - lines.length * lineHeight) / 2;
+        context.fillStyle = '#5c3d00';
+        context.textBaseline = 'middle';
+        lines.forEach((line, index) => context.fillText(line, paddingPx, top + (index + 0.5) * lineHeight));
+        texture.needsUpdate = true;
+    }
+
+    // Show `text` in a notice over the plane, or no notice for null
+    showNotice(text) {
+        if (!this.videoGroup || text === this.noticeText) return;
+        this.noticeText = text;
+        if (this.notice === null) {
+            this.notice = WebXRVideoPlayer.#noticeMesh();
+            this.videoGroup.add(this.notice);
+        }
+        this.notice.visible = text !== null;
+        if (text !== null) WebXRVideoPlayer.#drawNotice(this.notice.material.map, text);
     }
 
     // The next mode in PANEL_CYCLE: on black, on black with no task, with black clear, hidden, and on black again.

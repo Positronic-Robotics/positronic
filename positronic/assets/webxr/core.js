@@ -318,5 +318,11 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
   }
 
   // return handles for optional external use
-  return { get scene() { return scene; }, get camera() { return camera; }, get renderer() { return renderer; } };
+  return {
+    get scene() { return scene; },
+    get camera() { return camera; },
+    get renderer() { return renderer; },
+    // The server answers the socket while it is open, and after it refused the key of the socket
+    get serverAnswers() { return notPaired || websocket.readyState === WebSocket.OPEN; },
+  };
 }
