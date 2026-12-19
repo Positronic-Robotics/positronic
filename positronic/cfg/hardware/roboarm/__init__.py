@@ -340,7 +340,7 @@ yambox_obstacles = yam_obstacles.override(
 # A fit to live data over all poses of the yambox station gives the mass of the end effector and the gravity factors,
 # except joint 2: its factor 0.96 is below the fit, so that the arm sags into the friction that holds it high on a
 # descent to the desk. Each friction value is below the static friction measured on its joint. The friction fades out
-# at rest: the sign of the speed noise flips it there, and the arms rattle. The arms carry ZED X One wrist cameras.
+# at rest: the sign of the speed noise flips it there, and the arms rattle. The fit is with ZED X One wrist cameras.
 yambox_compensation = yam_compensation.override(
     gravity_comp_factor=[1.0, 0.96, 1.041, 0.994, 0.944, 1.0],
     ee_mass=0.925,
