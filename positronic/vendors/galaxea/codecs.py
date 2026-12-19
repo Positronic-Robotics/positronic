@@ -7,6 +7,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm import command
 from positronic.policy.codecs import BinarizeGripInference, Codec, FlipGrip
+from positronic.policy.needs import Needs, needs_entry
 from positronic.utils import check_finite_positive
 from positronic.vendors.galaxea import protocol
 
@@ -17,7 +18,8 @@ class DroidCodec(Codec):
     The grip passes through as it comes, under ``keys.GRIP``: ``droid`` composes ``FlipGrip``, which flips that key
     to Galaxea's aperture (1 = open).
     An absent gripper prediction emits no gripper command, preserving the driver's last target.
-    Arm predictions are required. The upstream processor owns resizing and normalization.
+    Arm predictions are required. The upstream processor owns resizing and normalization. ``meta`` states the cameras
+    as needs.
     """
 
     def __init__(
@@ -33,6 +35,10 @@ class DroidCodec(Codec):
         self._joint_key = joint_key
         self._task_key = task_key
         self.fps = fps
+
+    @property
+    def meta(self) -> dict:
+        return needs_entry(Needs(observations=tuple(dict.fromkeys(self._cameras.values()))))
 
     @staticmethod
     def _vector(value, size: int, name: str) -> np.ndarray:

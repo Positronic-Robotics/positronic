@@ -18,9 +18,11 @@ from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.gui.video_stream import AnnexBEncoder
 from positronic.policy.base import Obs, ProcessorRun
+from positronic.policy.needs import Needs, needs_entry
 from positronic.utils import check_positive_int
 
 from .base import Codec
+from .metadata import Metadata
 from .observation import SelectObservationFields
 
 # One pool for all image codecs: a new pool for each call costs about 2 ms of thread starts on a loaded Jetson.
@@ -388,8 +390,11 @@ class TransformImages(Codec):
 
 
 def image_observation(images: dict[str, tuple[str, tuple[int, int]]], resample: Resample = Resample.BILINEAR) -> Codec:
-    """Select camera fields and resize each image with padding. One transform resizes the cameras of one size."""
-    result = SelectObservationFields({name: source for name, (source, _) in images.items()})
+    """Select camera fields and resize each image with padding. One transform resizes the cameras of one size.
+    ``meta`` states the cameras as needs."""
+    cameras = Needs(observations=tuple(dict.fromkeys(source for source, _ in images.values())))
+    fields = SelectObservationFields({name: source for name, (source, _) in images.items()})
+    result = Metadata(needs_entry(cameras)) | fields
     paths_by_size: dict[tuple[int, int], list[list[str | int]]] = defaultdict(list)
     for name, (_, (width, height)) in images.items():
         paths_by_size[width, height].append([name])
