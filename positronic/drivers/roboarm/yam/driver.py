@@ -504,8 +504,8 @@ class _Arm(DriverRun[command.CommandType]):
     _TURNED_RAD = 1e-6
     # A turn that an obstacle stops this near its goal ends there: its fold goes back to where the turn started
     _FOLD_AFTER_RAD = 0.2
-    # A target out of reach is logged at most this often
-    _WARN_EVERY_S = 5.0
+    # A target out of reach, and a hold of a blocked shutdown that keeps failing, are logged at most this often
+    _LOG_EVERY_S = 5.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
@@ -1061,7 +1061,7 @@ class _Arm(DriverRun[command.CommandType]):
             follow.turn = _Turn(answer, sent, target, now, (now, sent, answer))
             follow.missing_since, follow.out_of_reach = None, False
             return answer
-        if now - self._warned_at >= self._WARN_EVERY_S:
+        if now - self._warned_at >= self._LOG_EVERY_S:
             where = 'out of reach' if answer is None else 'reached only in a posture that costs more to turn to'
             logger.warning(
                 f'{target} is {where}; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
@@ -1524,8 +1524,12 @@ class _Arm(DriverRun[command.CommandType]):
                 return
             self.moves.errored = True
             logger.exception('Could not verify parking; keeping the arm powered')
+        yield from self._block_shutdown(hold_target)
 
+    def _block_shutdown(self, hold_target: tuple[np.ndarray, float] | None) -> Generator[pimm.Command, None, None]:
+        """Hold the unparked arm at ``hold_target``, or where it stopped, until the control loop of the chain stops."""
         logger.critical('Parking failed; arm still powered. Shutdown blocked: operator assistance required.')
+        failures, logged_at = 0, -np.inf
         while True:
             try:
                 if hold_target is None:
@@ -1534,11 +1538,19 @@ class _Arm(DriverRun[command.CommandType]):
                 self.command_target(q, grip)
                 self.publish(self.observations())
             # rules-allow: swallowed-error — a failed hold keeps the shutdown blocked, unless the loop stopped
-            except Exception:
+            except Exception as exc:
                 if self._loop_stopped():
                     self._let_go_unparked()
                     return
-                logger.exception('Could not hold the arm; shutdown remains blocked')
+                failures += 1
+                if failures == 1:
+                    logger.exception('Could not hold the arm; shutdown remains blocked')
+                    logged_at = self.clock.now()
+                elif self.clock.now() - logged_at >= self._LOG_EVERY_S:
+                    logger.error(
+                        f'Could not hold the arm; shutdown remains blocked. {failures} holds failed, the last: {exc!r}'
+                    )
+                    logged_at = self.clock.now()
             yield self.limiter.wait()
 
     def _reserved(
