@@ -97,9 +97,9 @@ def command_channel(signal: str) -> str | None:
 
 def is_observation(name: str) -> bool:
     """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip, a camera or the
-    depth of a camera."""
+    depth or the right view of a camera."""
     return (
-        name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX, DEPTH_PREFIX))
+        name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX, DEPTH_PREFIX, RIGHT_PREFIX))
         or name.partition('.')[0] == GRIP
     )
 
@@ -148,8 +148,14 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
 DEPTH_PREFIX = 'depth.'
+# The prefix of the rectified right view of a stereo camera, whose image key names its left view.
+RIGHT_PREFIX = 'right.'
+EXTERIOR_RIGHT = f'{RIGHT_PREFIX}exterior'
+EXTERIOR_RIGHT_2 = f'{RIGHT_PREFIX}exterior_2'
+# The prefix of the meta of a camera, which the harness gives a policy under the name of the camera's image key.
+CAMERA_META_PREFIX = 'camera_meta.'
 # The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
-ON_ASK_PREFIXES = (DEPTH_PREFIX,)
+ON_ASK_PREFIXES = (DEPTH_PREFIX, RIGHT_PREFIX, CAMERA_META_PREFIX)
 EXTERIOR_DEPTH = f'{DEPTH_PREFIX}exterior'
 EXTERIOR_DEPTH_2 = f'{DEPTH_PREFIX}exterior_2'
 
@@ -157,3 +163,15 @@ EXTERIOR_DEPTH_2 = f'{DEPTH_PREFIX}exterior_2'
 def depth_of(image: str) -> str:
     """The depth key of the camera whose image key is ``image``: ``image.exterior`` gives ``depth.exterior``."""
     return DEPTH_PREFIX + image.removeprefix(IMAGE_PREFIX)
+
+
+def right_of(image: str) -> str:
+    """The key of the right view of the stereo camera whose image key is ``image``: ``image.exterior`` gives
+    ``right.exterior``."""
+    return RIGHT_PREFIX + image.removeprefix(IMAGE_PREFIX)
+
+
+def camera_meta_of(image: str) -> str:
+    """The key of the meta of the camera whose image key is ``image``: ``image.exterior`` gives
+    ``camera_meta.exterior``."""
+    return CAMERA_META_PREFIX + image.removeprefix(IMAGE_PREFIX)
