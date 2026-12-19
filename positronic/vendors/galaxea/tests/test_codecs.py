@@ -3,6 +3,7 @@ import pytest
 
 from positronic import keys
 from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
+from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.policy.needs import stated_needs
 from positronic.vendors.galaxea import codecs, protocol
 
@@ -119,3 +120,7 @@ def test_full_chunk_uses_droid_control_mode(observation):
         assert action[keys.ROBOT_COMMAND].mode == DROID_IMPEDANCE
         assert action[keys.TARGET_GRIP] == pytest.approx(1.0 if 1 - i / 31 > 0.8 else 1 - i / 31, abs=1e-7)
     assert codec.encode(observation)[protocol.FREQUENCY] == 10
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)
