@@ -11,7 +11,7 @@ class HeatLimits(heat.HeatLimits):  # NOLINT(dup_struct): a subclass of heat.Hea
     again.
 
     Each motor reads the temperature of its rotor, and of its driver, which is the MOSFET stage (``mos``). Past a limit
-    of its own, the controller sets the arm idle with ``joint_overheated``, and an idle arm away from rest falls.
+    of its own, the controller sets the arm idle with ``joint_overheated``.
     Trossen does not publish that limit, so these levels are a conservative guess that a test on the arm must check.
     """
 
