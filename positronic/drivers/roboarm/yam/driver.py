@@ -33,6 +33,7 @@ from positronic.drivers.utils import (
     MoveAbandoned,
     Moves,
     MoveStatus,
+    RecoveryAsReady,
     RecoveryOutcome,
     grip_setpoint,
     log_failure,
@@ -43,7 +44,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
-from ..heat import hold_off
+from ..heat import hold_off, open_between_holds
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
@@ -1909,19 +1910,15 @@ class Robot(ParkingArm):
         kinematics, state = YamKinematics(), SixJointState()
         self._guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose, self._attachments)
         meta = bundled_yam_model()
-        asked: list[pimm.calls.Call[None, None]] = []
-        while not should_stop.value:
-            if self.power_off.value:
-                asked = yield from self._hold(None, asked, should_stop, clock)
-                continue
-            lost = yield from self._drive_chain(kinematics, state, self._guard, meta, asked, should_stop, clock)
-            asked = []
-            if lost is not None:
-                hot = lost.error.kind is FaultKind.OVERHEAT
-                cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
-                asked = yield from self._hold(
-                    lost.error, asked, should_stop, clock, cool_until=cool_until, diagnosis=lost.diagnosis
-                )
+        yield from open_between_holds(
+            lambda asked: self._drive_chain(kinematics, state, self._guard, meta, asked, should_stop, clock),
+            lambda lost, asked, cool_until: self._hold(lost, asked, should_stop, clock, cool_until),
+            lambda lost: lost.error,
+            recheck_s=self._heat_limits.recheck_s,
+            power_off=self.power_off,
+            should_stop=should_stop,
+            clock=clock,
+        )
 
     def _arm_to_arm(self, guard: YamGuard | None, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain; each run counts from a later time."""
@@ -2071,39 +2068,21 @@ class Robot(ParkingArm):
         self.state.emit(cast(SixJointState, error))
         self.grip.emit(cast(float, error))
 
-    class _Recovery(pimm.calls.Call[None, None]):
-        """A recover call that the driver answers as a ready call: an answer with no error is ``CLEARED``."""
-
-        def __init__(self, call: pimm.calls.Call[None, RecoveryOutcome]):
-            self._call = call
-
-        @property
-        def request(self) -> None:
-            return None
-
-        def set_result(self, value: None) -> None:
-            self._call.set_result(RecoveryOutcome.CLEARED)
-
-        def set_exception(self, exc: BaseException) -> None:
-            self._call.set_exception(exc)
-
     def _recoveries(self) -> list[pimm.calls.Call[None, None]]:
         """The recover calls that wait, each to be answered as a ready call."""
-        return [self._Recovery(call) for call in self.recover.incoming()]
+        return [RecoveryAsReady(call) for call in self.recover.incoming()]
 
     def _hold(
         self,
-        error: DeviceFault | None,
+        lost: _Lost | None,
         asked: list[pimm.calls.Call[None, None]],
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
-        *,
-        cool_until: float | None = None,
-        diagnosis: chain_log.StopDiagnosis | None = None,
+        cool_until: float | None,
     ) -> Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]]:
-        """Keep the chain closed. Answer every move with ``error``, which is on the state and the grip already, or with
-        ``_POWERED_OFF`` where there is no error. Keep ``asked`` and each ready or recover call. Once the ``diagnosis``
-        of a stop of the motors gives its kind, put an error with that kind in place of ``error``.
+        """Keep the chain closed. Answer every move with the error of ``lost``, which is on the state and the grip
+        already, or with ``_POWERED_OFF`` where there is no error. Keep ``asked`` and each ready or recover call. Once
+        the diagnosis of a stop of the motors gives its kind, put an error with that kind in place of the error.
 
         Return those calls once ``power_off`` is off and ``cool_until`` has passed, so that hot motors stay off while
         they cool. After an error, wait for a call too. Where the world stops first, answer them with the refusal and
@@ -2112,6 +2091,7 @@ class Robot(ParkingArm):
         if self._bounds_off:  # the open after the hold moves the arm, and no set_bounds call can reach it first
             self._take_box(self._guard_box)
             self._bounds_off = False
+        error, diagnosis = (None, None) if lost is None else lost
         refusal = error if error is not None else RuntimeError(_POWERED_OFF)
 
         def diagnosed() -> DeviceFault | None:
