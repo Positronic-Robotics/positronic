@@ -1,7 +1,17 @@
-"""The parks at rest that the YAM and Trossen drivers share: on shutdown, and when nobody commands the arm."""
+"""The parks at rest that the YAM and Trossen drivers share: on shutdown, after a fault, and when nobody commands the
+arm."""
+
+import logging
+from collections.abc import Callable, Generator, Iterator
+from dataclasses import dataclass
+from typing import Generic, TypeVar
 
 import pimm
 from positronic.utils import check_finite_positive
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar('T')
 
 
 class IdleTimer:
@@ -45,3 +55,42 @@ class ParkingArm(pimm.ControlSystem):
         self._park_after_idle_s = park_after_idle_s
         # On until a message says otherwise; the park on shutdown does not read it
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
+
+
+@dataclass(frozen=True)
+class RunEnd(Generic[T]):
+    """How a run of an arm ended, once the arm is parked."""
+
+    kept: T | None  # what the driver kept of a fault, or None
+    fault: Exception | None  # a fault to raise again; None for a run that ended or a kept fault
+
+    def raise_fault(self) -> None:
+        if self.fault is not None:
+            raise self.fault
+
+
+def serve_then_park(
+    serve: Iterator[pimm.Command],
+    park: Callable[[T | None], Iterator[pimm.Command]],
+    keep: Callable[[Exception], T | None] = lambda exc: None,
+    *,
+    arm: str,
+) -> Generator[pimm.Command, None, RunEnd[T]]:
+    """Run ``serve``, then park the arm by the route of its driver, also after a fault in ``serve``.
+
+    ``keep`` takes the fault and returns what the driver keeps of it, which goes to ``park``. A fault it keeps nothing
+    of is logged under the name ``arm`` and comes back in the ``RunEnd``, so that the driver raises it again where its
+    arm is released. An interrupt is no fault: it passes with no park.
+    """
+    kept: T | None = None
+    fault: Exception | None = None
+    # rules-allow: swallowed-error — a fault comes back in the RunEnd, which the driver raises once the arm is parked
+    try:
+        yield from serve
+    except Exception as exc:
+        kept = keep(exc)
+        if kept is None:
+            fault = exc
+            logger.exception(f'{arm} failed during the run; parking the arm before it lets go')
+    yield from park(kept)
+    return RunEnd(kept, fault)

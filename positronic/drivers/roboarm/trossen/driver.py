@@ -36,7 +36,7 @@ from .. import RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
-from ..idle_park import IdleTimer, ParkingArm
+from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
@@ -997,17 +997,14 @@ class Robot(ParkingArm):
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
                 self._emit_arm_meta(guard)
-                fault: Exception | None = None
-                try:
-                    yield from self._serve(arm, guard, should_stop)
-                except Exception as exc:
-                    fault = exc
-                    logger.exception(f'The driver of the arm at {self._ip} failed; parking the arm before it goes idle')
                 # The controller holds the arm only at rest; `_opened` sets it idle, and idle anywhere else
                 # is an arm that falls.
-                yield from arm.parking()
-                if fault is not None:
-                    raise fault
+                end = yield from serve_then_park(
+                    self._serve(arm, guard, should_stop),
+                    lambda _: arm.parking(),
+                    arm=f'The driver of the arm at {self._ip}',
+                )
+                end.raise_fault()
 
 
 class _FakeTrossen:
