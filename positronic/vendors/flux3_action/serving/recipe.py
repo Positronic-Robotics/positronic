@@ -46,9 +46,13 @@ def inference(image_mappings: dict[str, str], *, rtc: bool = False) -> dict:
         ),
         *context,
     )
+    # The RoboLab client that FLUX 3 Action's server is written for closes the gripper above 0.5 and opens it at or
+    # below.
+    binarized = component('binarize_grip_inference')
     if not rtc:
-        return sequence(encoded, component('split_action_chunk'))
+        return sequence(binarized, encoded, component('split_action_chunk'))
     return sequence(
+        binarized,
         encoded,
         component('split_action_chunk'),
         component(

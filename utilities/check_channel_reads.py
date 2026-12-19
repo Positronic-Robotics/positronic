@@ -83,6 +83,7 @@ class Owner(NamedTuple):
     name: str
 
 
+# NOLINT(dup_struct): an import by module file, None for the module itself; KeyRef is a registry key by module name.
 class Binding(NamedTuple):
     module: PurePosixPath
     name: str | None  # the constant that the import names; None where it names the module

@@ -509,9 +509,11 @@ class _Arm(DriverRun[command.CommandType]):
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
     _GUARD_ROUNDING_RAD = 1e-9
-    # A ramped step, a step of a blocking move, and a step with no acceleration cap that the obstacles check cover the
-    # real time since the last joints sent, up to this, so that a late tick keeps the speed of the move
+    # A servo step and a step of a blocking move cover the real time since the last joints sent, up to this, so that a
+    # late tick keeps the speed of the move. A streamed step after a longer gap starts from rest
     _MAX_CATCH_UP_S = 0.04
+    # A streamed step covers the time since the last joints sent up to this: a late tick does not catch up
+    _MAX_STEP_S = 1 / _CONTROL_HZ
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
 
@@ -577,10 +579,6 @@ class _Arm(DriverRun[command.CommandType]):
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
         self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
         self._warned_at = -np.inf  # when a target out of reach was last logged
-        # Whether the stream keeps the acceleration cap, from a refused or cut target or a held step until it settles
-        self._ramping = False
-        # Whether the last step sent was a ramped one
-        self._ramped = False
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
         self.meta_out = meta_out
@@ -716,7 +714,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._sent_at = sent_at
         self._follow = None
         # A move, a hold and a park end at rest
-        self._ramping, self._ramped, self._joint_stream = False, False, None
+        self._joint_stream = None
 
     def rest_s(self) -> float:
         """How long the joints sent rest; 0 before the first send."""
@@ -778,6 +776,20 @@ class _Arm(DriverRun[command.CommandType]):
         rate = self._obstacles.approach_rate_per_s * self._since_sent()
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, low, high, True)
 
+    def _rate_limits(self, speed: np.ndarray, accel: np.ndarray | float, max_dt: float) -> 'sk.RateLimits':
+        """The ``speed`` and ``accel`` cap of each joint inside the joint range, for ``max_dt`` s of a step at most."""
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        lower, upper = self._joint_range
+        each = np.ones(len(YAM_JOINT_NAMES))
+        return sk.RateLimits(max_speed=speed * each, max_accel=accel * each, lower=lower, upper=upper, max_dt=max_dt)
+
+    def _stream_limits(self, top: float | None) -> 'sk.RateLimits':
+        """The caps of a streamed step: the speed and the acceleration limit of each joint, and the speed cap ``top``
+        where it is given, for ``_MAX_STEP_S`` at most."""
+        speed = self._motion.speed if top is None else np.minimum(self._motion.speed, top)
+        return self._rate_limits(speed, self._motion.accel, self._MAX_STEP_S)
+
     @functools.cached_property
     def _guarded_stream(self) -> 'sk.GuardedStream':
         """The joint stream of the arm, which keeps each step clear of the obstacles. A tick later than
@@ -787,7 +799,7 @@ class _Arm(DriverRun[command.CommandType]):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         check = self._obstacle_check
         obstacles = None if check is None else sk.StreamObstacles(check, self._obstacles.approach_rate_per_s)
-        stream = sk.JointStream(self._straight_limits(), rest_after=self._MAX_CATCH_UP_S)
+        stream = sk.JointStream(self._stream_limits(None), rest_after=self._MAX_CATCH_UP_S)
         return sk.GuardedStream(stream, None, obstacles)
 
     def _stream_from(self, q: np.ndarray, at: float, speeds: np.ndarray) -> 'sk.GuardedStream':
@@ -795,18 +807,6 @@ class _Arm(DriverRun[command.CommandType]):
         stream = self._guarded_stream
         stream.reset(q, at, speeds)
         return stream
-
-    def _straight_limits(self) -> 'sk.RateLimits':
-        """The caps of a streamed step outside a ramp: the speed limit of each joint, for one control tick at most."""
-        return self._rate_limits(self._motion.speed, np.inf, 1 / _CONTROL_HZ)
-
-    def _rate_limits(self, speed: np.ndarray, accel: np.ndarray | float, max_dt: float) -> 'sk.RateLimits':
-        """The ``speed`` and ``accel`` cap of each joint inside the joint range, for ``max_dt`` s of a step at most."""
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-        lower, upper = self._joint_range
-        each = np.ones(len(YAM_JOINT_NAMES))
-        return sk.RateLimits(max_speed=speed * each, max_accel=accel * each, lower=lower, upper=upper, max_dt=max_dt)
 
     @property
     def _stream_speeds(self) -> np.ndarray:
@@ -818,66 +818,32 @@ class _Arm(DriverRun[command.CommandType]):
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
         return self._obstacle_check is not None and self._obstacle_check.least_gap(q) < -self._BLOCKED_M
 
-    def _ramp_limits(self, top: float | None) -> 'sk.RateLimits':
-        """The caps of a ramped step and of a servo step: the speed limit of each joint, and the speed cap ``top``
-        where it is given, and the acceleration limit of each joint, for ``_MAX_CATCH_UP_S`` at most."""
-        speed = self._motion.speed if top is None else np.minimum(self._motion.speed, top)
-        return self._rate_limits(speed, self._motion.accel, self._MAX_CATCH_UP_S)
-
     def command_step_toward(
         self, target: np.ndarray, grip: float, receipt: CommandReceipt | None = None, top: float | None = None
     ) -> None:
-        """Command the grip, and the joints toward ``target`` as far as the speed limit of each joint, and the speed cap
-        ``top`` where it is given, allows since the last joints sent, counting at most one tick: a late tick does not
-        catch up. In a ramp, the acceleration limit of each joint holds as well until a step lands on its target at a
-        speed that can stop in one control tick, and a late tick catches up ``_MAX_CATCH_UP_S`` at most. A refused or
-        cut target, a held step and a followed pose start a ramp. A ramp starts at the speed of the last step, as low
-        as it must be to stop on ``target``. A tick later than the catch-up counts as a hold: the chain kept the
-        joints, so the ramp starts again from rest. ``receipt`` is of the command that asked for ``target``."""
+        """Command the grip, and the joints toward ``target`` within the speed and the acceleration limit of each joint,
+        and the speed cap ``top`` where it is given, over the time since the last joints sent: ``_MAX_STEP_S`` at most,
+        so a late tick does not catch up. A tick later than ``_MAX_CATCH_UP_S`` counts as a hold: the chain kept the
+        joints, so the stream starts again from rest. ``receipt`` is of the command that asked for ``target``."""
         if self._setpoint is None:
             raise RuntimeError('the chain has received no joints to step from')
         now = self.clock.now()
-        sent, ramping, stream = self._setpoint.q, self._ramping, self._joint_stream
+        sent, stream = self._setpoint.q, self._joint_stream
         if stream is None:
             stream = self._stream_from(sent, self._sent_at, np.zeros(len(YAM_JOINT_NAMES)))
-        elapsed = now - self._sent_at
-        # The time that a ramped step counts, which a stall makes shorter than the time it took
-        dt = min(elapsed, self._MAX_CATCH_UP_S)
-        joints, cut = sent, False  # the stream takes a step only once time has passed
-        if elapsed > 0:
-            limits = self._straight_limits()
-            if ramping:
-                speeds = np.zeros(len(YAM_JOINT_NAMES)) if elapsed > dt else np.asarray(stream.speeds)
-                fastest = float(np.max(np.abs(speeds)))
-                if not self._ramped and fastest > 0:
-                    from shared_kinematics import RateLimiter  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-                    accel = float(np.min(self._motion.accel))  # the farthest joint stops at the least limit
-                    stop = float(RateLimiter.stop_speed(float(np.max(np.abs(target - sent))), dt, accel))
-                    stream.reset(sent, self._sent_at, speeds * min(1.0, stop / fastest))
-                limits = self._ramp_limits(top)
-            stream.set_limits(limits)
+        moved = now > self._sent_at  # the stream takes a step only once time has passed
+        joints, cut = sent, False
+        if moved:
+            stream.set_limits(self._stream_limits(top))
             tick = stream.tick(target, sent if self._obstacle_check is None else self._read_joints(), now)
             joints, cut = np.asarray(tick.step.q), tick.obstacle_cut
-        if ramping and not cut and np.allclose(joints, target, rtol=0.0, atol=self._LANDING_ROUNDING_RAD):
+        if not cut and np.allclose(joints, target, rtol=0.0, atol=self._LANDING_ROUNDING_RAD):
             joints = target
         self._command(joints, grip, receipt, target)
         self._sent_at = now  # the next step covers the time from this one, also when this one took long to compute
-        taken = cast(Setpoint, self._setpoint).q
-        if not ramping and elapsed > 1 / _CONTROL_HZ:
-            # A late step with no acceleration cap keeps its mean speed over the time it covered for a ramp after it
-            stream.reset(taken, now, (taken - sent) / dt)
-        elif elapsed > 0:
-            stream.commit(taken)
+        if moved:
+            stream.commit(cast(Setpoint, self._setpoint).q)
         self._joint_stream = stream
-        settled = (
-            np.array_equal(taken, target)
-            and not np.array_equal(sent, target)
-            and np.all(np.abs(self._stream_speeds) <= self._motion.accel / _CONTROL_HZ)
-        )
-        # A step that the obstacles cut to the joints sent is held as well as one that a later stage holds
-        held = np.array_equal(taken, sent) and (cut or not np.array_equal(joints, sent))
-        self._ramping, self._ramped = held or (ramping and not settled), ramping
 
     @property
     def _servo_streaming(self) -> bool:
@@ -890,12 +856,13 @@ class _Arm(DriverRun[command.CommandType]):
         return Servo(model, self._stream.servo)
 
     def _servo_kept(self, sent: np.ndarray, step: np.ndarray, speeds: np.ndarray, elapsed: float) -> np.ndarray:
-        """The servo ``step`` from ``sent`` at the joint ``speeds``, of ``elapsed`` s, within the caps of a ramped
-        stream step, kept clear of the obstacles as a stream step is. The plan keeps the acceleration cap at each
-        instant, but a mean speed over a short tick after a long one can change by more than the cap allows."""
+        """The servo ``step`` from ``sent`` at the joint ``speeds``, of ``elapsed`` s, within the speed and the
+        acceleration limit of each joint for ``_MAX_CATCH_UP_S`` at most, kept clear of the obstacles as a stream step
+        is. The plan keeps the acceleration cap at each instant, but a mean speed over a short tick after a long one can
+        change by more than the cap allows."""
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        limiter = sk.RateLimiter(self._ramp_limits(None))
+        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_CATCH_UP_S))
         bounds = limiter.step_bounds(sent, speeds, elapsed)
         step = np.clip(step, bounds.least, bounds.most)
         if self._obstacle_check is None:
@@ -930,7 +897,7 @@ class _Arm(DriverRun[command.CommandType]):
         servo.record_sent(taken, out, now)
         speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else speeds
         self._joint_stream = self._stream_from(taken, now, speeds)
-        self._ramping, self._ramped, self._sent_at = True, True, now
+        self._sent_at = now
 
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
@@ -984,8 +951,6 @@ class _Arm(DriverRun[command.CommandType]):
         asked = np.clip(joints, *self._joint_range)
         joints = self._guarded(sent, asked, count=not follow.cut_counted)
         follow.cut_counted |= not np.array_equal(joints, asked)
-        # A followed pose steps under the acceleration cap: a follow and a turn can ask for a far step at any tick
-        self._ramping = True
         top = None if follow.turn is None else self._stream.turn_speed_rad_s
         self.command_step_toward(joints, grip, receipt, top)
         self._follow = follow
@@ -1293,22 +1258,15 @@ class _Arm(DriverRun[command.CommandType]):
 
     def streamed_goal(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray | geom.Transform3D:
         """The goal of a streamed command: joints, guarded, or an arm-base pose that ``step_toward`` follows. Reject
-        one that is not a finite joint position or a finite pose. The stream ramps after a goal that it rejects or a
-        joint target that the guard cuts, as the next goal can lie far away."""
-        try:
-            command.require_native_mode(cmd, 'YAM')
-            cmd = command.in_base_frame(cmd, self._base_pose)
-            pose = command.pose_target(cmd, lambda: self._kin.fk(q))
-            if pose is not None:
-                self._check_reach(pose)
-                return pose.copy()  # the driver keeps the pose it checked, whatever the sender does with its own
-            asked = np.clip(self.to_joints(cmd, q), *self._joint_range)
-        except Exception:
-            self._ramping = True
-            raise
-        target = self._guarded(q, asked)
-        self._ramping |= not np.array_equal(target, asked)
-        return target
+        one that is not a finite joint position or a finite pose."""
+        command.require_native_mode(cmd, 'YAM')
+        cmd = command.in_base_frame(cmd, self._base_pose)
+        pose = command.pose_target(cmd, lambda: self._kin.fk(q))
+        if pose is not None:
+            self._check_reach(pose)
+            return pose.copy()  # the driver keeps the pose it checked, whatever the sender does with its own
+        asked = np.clip(self.to_joints(cmd, q), *self._joint_range)
+        return self._guarded(q, asked)
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
@@ -1741,8 +1699,8 @@ class _Lost(NamedTuple):
     diagnosis: chain_log.StopDiagnosis | None  # for a chain whose motors stopped answering
 
 
-# The joint motion limits of a YAM arm on each streamed target, where the user sets none
-DEFAULT_MOTION = Motion(speed=np.full(6, np.pi), accel=np.full(6, 12.0), jerk=np.full(6, 1000.0))
+# The joint motion limits of a YAM arm on each streamed target, where the user sets none: no acceleration cap
+DEFAULT_MOTION = Motion(speed=np.full(6, np.pi), accel=np.full(6, np.inf), jerk=np.full(6, 1000.0))
 
 
 class Robot(pimm.ControlSystem):
@@ -1802,14 +1760,15 @@ class Robot(pimm.ControlSystem):
             meta names. With a ``grasp_tuning``, the grasp holds with that force limit where it is lower than the cap
             or there is no cap. i2rt's sim chain runs no cap.
         :param stream: How a streamed target moves this arm.
-        :param motion: The speed, acceleration and jerk limit of each joint. A streamed target keeps the speed limit: a
-            joint target, a followed pose, a turn to another posture and the servo. It keeps the acceleration limit as
-            ``StreamTuning`` says, and the servo keeps the jerk limit too. A blocking move and a park move at the speed
-            of their settle tuning.
+        :param motion: The speed, acceleration and jerk limit of each joint. Each step of a streamed target keeps the
+            speed and the acceleration limit: a joint target, a followed pose, a turn to another posture and the servo.
+            The servo keeps the jerk limit too. A blocking move and a park move at the speed of their settle tuning.
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
         :param box: The sides of the work space in the world frame at the start; a ``set_bounds`` call gives another.
             The guard keeps each command inside them, and the links clear of each other. The arm meta carries the box.
-            None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances.
+            None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances. A
+            ``set_bounds`` call with no box turns the box off until the next box, or until a fault or ``power_off``
+            closes the chain: the open after it guards the arm with the last box again.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1849,11 +1808,13 @@ class Robot(pimm.ControlSystem):
         self._shared_space = shared_space
         self._heat_limits = heat_limits
         guarded = box is not None or shared_space is not None
-        # The run builds the guard: `World.start` pickles a background control system, and a guard does not pickle
+        # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
+        # pickles a background control system, and a guard does not pickle
         self._guard_box = (box or yam_box([])) if guarded else None
         if self._guard_box is not None:
             YamGuard(self._guard_box, self._base_pose)  # refuses a bad box here, not in the background process
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
+        self._bounds_off = False  # a set_bounds call with no box turned `_guard_box` off, until a box or a `_hold`
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -2118,6 +2079,9 @@ class Robot(pimm.ControlSystem):
         they cool. After an error, wait for a call too. Where the world stops first, answer them with the refusal and
         return none.
         """
+        if self._bounds_off:  # the open after the hold moves the arm, and no set_bounds call can reach it first
+            self._take_box(self._guard_box)
+            self._bounds_off = False
         refusal = error if error is not None else RuntimeError(_POWERED_OFF)
         limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
         refused = (
@@ -2168,6 +2132,9 @@ class Robot(pimm.ControlSystem):
             if serving.parking is not None or arm.rest_s() < BOUNDS_AT_REST_S:
                 raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
             self._take_box(call.request)
+            if call.request is not None:
+                self._guard_box = call.request
+            self._bounds_off = call.request is None
             arm.take_guard(self._guard)
             meta = None if self._guard is None else self._guard.bounds_meta
             call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])

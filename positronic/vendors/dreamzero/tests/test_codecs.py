@@ -25,6 +25,25 @@ def test_training_actions_align_on_the_recording_clock(timeline):
     np.testing.assert_array_equal(action.values(), [[1, 2, 0], [1, 2, 1], [3, 4, 1]])
 
 
+def test_an_action_decodes_to_a_joint_target_and_a_grip():
+    codec = DreamZeroActionCodec(keys.TARGET_JOINTS, keys.TARGET_GRIP, num_joints=2)
+
+    decoded = codec.decode({ACTION: np.array([0.1, -0.2, 1.0], dtype=np.float32)})
+
+    np.testing.assert_allclose(decoded[keys.ROBOT_COMMAND].positions, [0.1, -0.2])
+    assert decoded[keys.TARGET_GRIP] == 1.0
+
+
+@pytest.mark.parametrize(
+    'action', [[0.1, -0.2], [0.1, -0.2, 1.0, 0.5], [np.nan, -0.2, 1.0]], ids=['short', 'long', 'not finite']
+)
+def test_an_action_that_is_not_two_finite_joints_and_a_grip_is_refused(action: list[float]):
+    codec = DreamZeroActionCodec(keys.TARGET_JOINTS, keys.TARGET_GRIP, num_joints=2)
+
+    with pytest.raises(ValueError):
+        codec.decode({ACTION: np.array(action, dtype=np.float32)})
+
+
 class TestDreamZeroObservationCodec:
     @pytest.fixture
     def sample_inputs(self):

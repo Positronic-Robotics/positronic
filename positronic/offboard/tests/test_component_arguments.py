@@ -36,6 +36,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('bimanual_cartesian_action', 1): _args(optional=('commands_path',)),
     ('bimanual_joints_action', 1): _args(optional=('num_joints', 'commands_path')),
     ('binarize_grip_inference', 1): _args(optional=('threshold', 'key')),
+    ('binarize_grip_inference', 2): _args(optional=('threshold', 'key', 'close_only')),
     ('binarize_grip_training', 1): _args(required=('keys',), optional=('threshold',)),
     ('cartesian_delta_action', 1): _args(optional=('action_key', 'channel_suffix', 'rotation_rep', 'commands_path')),
     ('change_ee_frame', 2): _args(required=('site', 'transform'), optional=('keys', 'commands_path')),
