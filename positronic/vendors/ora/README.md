@@ -1,0 +1,137 @@
+# Ora in Positronic
+
+Ora is the bimanual YAM policy of [Amazon FAR](https://github.com/amazon-far/Ora), a 9B vision-language-action model.
+This adapter serves it through Positronic's session protocol, so that a YAM rig or the ABC sim station runs it like
+any other bimanual YAM policy. The Ora code and the checkpoints are under the Apache License 2.0. See [NOTICE](NOTICE).
+
+## How it runs
+
+Three processes take part:
+
+- Ora's own model server (`serving/sglang/run.sh` of Ora's repository) holds the model. The adapter does not change
+  it, and reaches it at `--model.url`.
+- [`backend.py`](backend.py) runs Ora's YAM kinematics in Ora's interpreter, on loopback. The
+  [server](server.py) starts it as a child process.
+- The [server](server.py) speaks Positronic's session protocol to the client, and Ora's streaming protocol (version
+  6, [`episode.py`](episode.py)) to the model server.
+
+Ora reads and writes end-effector poses, and the rigs read and write joints. So the adapter runs Ora's forward
+kinematics on each observation and Ora's inverse kinematics on each chunk, on the server side. The rig and the client
+need no change.
+
+Ora's model server also has an HTTP `/act` route that runs the same kinematics. The adapter does not use it:
+
+- `/act` serves one trial at a time on each port, and guesses where a trial starts from pauses and instruction
+  changes. The adapter needs one Ora episode for each session.
+- `/act` makes its model frames only from 640x480 or 1280x720 frames, in the pipeline of the `yam_box` rig, and fixes
+  the arm-base height when it starts. The ABC sim rig needs 600x450 views, and a session picks its rig.
+
+The adapter speaks Ora's streaming protocol directly, so each session opens its own episode and declares the camera
+shapes of its rig. The kinematics run in Ora's interpreter, so they are Ora's own code at Ora's pinned versions.
+
+## Conversion
+
+The [codec](codecs.py) runs on the server:
+
+| Direction | Conversion |
+| --- | --- |
+| Views | `image.exterior`, `image.wrist_left`, `image.wrist_right` → Ora's `base_0_rgb`, `left_wrist_0_rgb`, `right_wrist_0_rgb`, through the camera pipeline of the rig, then JPEG at quality 85 |
+| State | Per arm, 6 joints then the grip, left arm first: 14 values. Ora's forward kinematics makes the 20-D state: per arm, the grasp-site position, its Rot6D and the gripper |
+| Gripper | Positronic and Ora both read 0 as open and 1 as closed. No flip |
+| Prompt | The task instruction, or the prompt that Ora's ABC suite sends for that task (`ORA_PROMPTS`) |
+| Action | 5 actions of 20 values, relative to the observation's state → Ora's inverse kinematics → per action, one `JointPosition` and one grip target per arm |
+
+Each chunk starts from the last joint target of the previous chunk, as Ora's stations chain their inverse
+kinematics. An arm that Ora's kinematics finds still in a chunk keeps the joints it had when it stopped, as Ora's
+`/act` bridge holds it. That bridge holds one arm; the adapter holds each still arm.
+
+## Rigs
+
+A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`.
+Each command sets a default.
+
+| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done |
+| --- | --- | --- | --- | --- | --- | --- |
+| `abc_sim` | 450x600, 450x600, 450x600 | 600x450 | 0.75 m | 0.3 | Ora's sim preset: text 0.0, actions 0.05 | hold |
+| `yam` | 320x512 (top rows), 200x320, 200x320 | 640x480 | 0.75 m | 0.3 | Ora's real preset: text 0.1, actions 0.6 | end |
+| `yam_box` | 540x960 (a box of 1280x720), 360x640, 360x640 (half size) | 1280x720 | 0.78 m | 0.2 | Ora's real preset | end |
+
+Each view first cuts the frame to the aspect ratio of its render size and resizes it, as Ora's camera pipeline does.
+A frame of another aspect ratio loses its sides or its top and bottom. For the 960x600 (16:10) ZED frames of
+`yam_bimanual_yambox`:
+
+| `rig` | What each view keeps of a 960x600 frame |
+| --- | --- |
+| `abc_sim` | 800x600: 80 columns go from each side (17 %) |
+| `yam` | the whole frame, because its views are 16:10 |
+| `yam_box` | 960x540: 30 rows go from the top and the bottom (10 %), before the box of the top view |
+
+The `yam` rig cuts a 640x480 frame to 16:10 too, so on Ora's own cameras its views hold less than a 4:3 frame. The
+field of view of each camera still differs from the cameras that Ora trained on. The ABC sim station of Ora's suite renders ABC's own
+cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X fit at 416x260 by default; its `camera_view=d405`,
+`camera_width=600` and `camera_height=450` give the views of Ora's suite.
+
+## Session lifecycle
+
+- The first request of a session opens an Ora episode with its prompt and the camera shapes of its rig, and a
+  kinematics session.
+- Ora can answer an observation with reasoning text. The adapter then sends the same frames and state again, up to 8
+  times, as Ora's client does, and logs the text.
+- A new task instruction goes to Ora as a chat about the current frames, as Ora's suite sends the new prompt of a
+  task.
+- When the client drops its plan (`replan_now`), the next chunk starts from the measured joints.
+- When Ora ends the episode as done, the rig sets the reply (`on_done`):
+  - `end` (`yam`, `yam_box`): a row with `end` set to `complete`. The client stack ends the run on it (`EndOnField`),
+    so the episode can end. Each later request gets the same row.
+  - `hold` (`abc_sim`): one chunk of the last joint targets, and the same chunk for each later request. The adapter
+    does not call Ora again. The sim ends the episode by its own rule and scores it there. An episode that the policy
+    ends records no success, so a count task, which the sim decides at its time limit, would always fail.
+- The end of the session closes the Ora episode, if Ora has not closed it, and the kinematics session.
+
+## Timing
+
+Each chunk holds 5 actions at 30 Hz, 167 ms at the full speed. The client asks for the next chunk when a chunk starts,
+so Ora plans it while this one plays, as Ora's stations pipeline their chunks. At most one request is open. When a
+chunk comes late, the arm keeps the last target until it comes.
+
+The [server](server.py) slows the playback as Ora's station does. A call is late when its round trip, as the client
+measures it, is longer than the chunk that played during the call. After 3 late calls in a row, the speed drops to the
+speed that the median round trip of those calls keeps up with. It keeps 10 % spare, goes in steps of 0.05, and does
+not go below 0.25. The speed does not rise again in the session. At the speed `s`, the server sends a chunk as
+`round(5 / s)` rows at 30 Hz, on a line from the last target through each target of the chunk. For example, a round
+trip of 240 ms sets the speed 0.6, and each chunk plays as 8 rows, 267 ms.
+
+Ora's station counts only the network's part of the round trip, and its operator accepts the new speed. The adapter
+counts the whole round trip, and sets the speed itself: on a real YAM rig, the time of Ora's model server alone can be
+longer than a chunk.
+
+These parts of Ora's stations are not in the adapter:
+
+- Ora's station plans a chunk from rest after the arms hold for more than 1 s. The adapter does that only after a
+  dropped plan.
+- Ora's station settles a still arm in its playback. The adapter holds it in the joint targets.
+- The client sends JPEG frames, and the adapter encodes the model frames as JPEG again for Ora.
+
+## Setup
+
+Set up Ora's repository and its SGLang environment as Ora's `docs/playground-quickstart.md` says, and download a
+checkpoint. The adapter needs the Ora checkout and the Python of `envs/sglang`, which holds Ora's kinematics
+dependencies (MuJoCo, mink, daqp) and `gcc` for Ora's compiled inverse kinematics.
+
+Start Ora's model server, for example with the FP8 checkpoint on GPU 0:
+
+```bash
+serving/sglang/run.sh .cache/models/policy-fp8 0 18060 --quantization fp8 --prefill-graph breakable \
+    --max-context-tokens 65536 --engine-json '{"enable_mixed_chunk": true}'
+```
+
+Then serve it over Positronic's session protocol:
+
+```bash
+uv run --locked python -m positronic.vendors.ora.server abc_sim --model.url=ws://127.0.0.1:18060 \
+    --model.ora_python=<ora>/envs/sglang/.venv/bin/python --model.ora_root=<ora>
+```
+
+`abc_sim` and `yam` set the default rig. The load waits for the model server and the kinematics, then runs one warm-up
+episode for each rig, so the model server has seen the camera shapes of each rig. A model server with fixed camera
+shapes accepts only the rig of those shapes, and the load fails.
