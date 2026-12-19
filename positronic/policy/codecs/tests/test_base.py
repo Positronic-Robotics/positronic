@@ -26,6 +26,7 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs.action import AbsoluteJointsAction, AbsolutePositionAction
 from positronic.policy.codecs.observation import StateObservationCodec
+from positronic.policy.keys import ACTION_FPS
 
 
 class _TaggingCodec(Codec):
@@ -283,6 +284,21 @@ def test_compose_training_encoder_produces_only_derived_keys():
     assert obs_keys.TARGET_JOINTS not in result
     assert obs_keys.JOINTS not in result
     assert obs_keys.GRIP not in result
+
+
+def test_compose_with_no_arms_gives_the_wire_spec_of_the_one_arm_conversions():
+    frame = EEFrame(site=GRIPPER_SITE, offset=Transform3D(translation=np.array([0.0, 0.0, 0.1])))
+    obs = StateObservationCodec(state={'observation.state': {obs_keys.EE_POSE: 7, obs_keys.GRIP: 1}})
+    action = AbsolutePositionAction(obs_keys.TARGET_EE_POSE, obs_keys.TARGET_GRIP)
+    one_arm = Metadata({ACTION_FPS: 15.0}) | (
+        BinarizeGripTraining((obs_keys.GRIP,))
+        | BinarizeGripInference()
+        | (FlipGrip() | (ChangeEEFrame(frame) | obs & action))
+    )
+
+    codec = compose(obs=obs, action=action, binarize_grip=(obs_keys.GRIP,), flip_grip=True, ee_frame=frame)
+
+    assert serialization.serialise(codec.to_spec()) == serialization.serialise(one_arm.to_spec())
 
 
 def test_operator_precedence():
