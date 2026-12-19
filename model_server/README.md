@@ -147,8 +147,8 @@ own `ServedHostPort`. Both listeners can be passed to one server and share its l
 ## Protocol compatibility
 
 The shared server sends v3 results without interpreting robot-command fields or reshaping chunks.
-Updated Positronic clients select this behavior while preserving v1/v2 command decoding for legacy
-servers. A client that only supports v1/v2 rejects v3 during opening. Upgrade clients before migrating
+Updated Positronic clients select this behavior while preserving v2 command decoding for legacy
+servers. A client that does not support v3 rejects it during opening. Upgrade clients before migrating
 their endpoint. Legacy servers and their server-side codecs remain supported in `positronic.offboard`.
 
 ## Client pipeline descriptions

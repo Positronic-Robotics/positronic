@@ -5914,7 +5914,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/c2/58/9641a3673d7324f8b
 
 [[package]]
 name = "positronic-model-server"
-version = "0.3.23"
+version = "0.3.24"
 source = { editable = "model_server" }
 dependencies = [
     { name = "msgpack" },
@@ -7728,7 +7728,7 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/28/52/8e6d154ab35ddef10c3e9dc17e0f164b0ef5e834cb94d0f046fcaf3e2ffa/shared_kinematics-0.1.11-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6cc2408d90972be1c5f724449226e5017f6b033b133c0ca8e47f02f56a1f24dd", size = 689793, upload-time = "2026-12-19T00:14:49.701Z" },
     { url = "https://files.pythonhosted.org/packages/cb/e0/ca41fe823438b30ef97e91e396ca67526077034fe8870d14fb20aba57950/shared_kinematics-0.1.11-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:9ef9e39a60cfbf187299741527bce58c81830c2885f356be89c20038e53aac38", size = 555069, upload-time = "2026-12-19T00:14:51.142Z" },
     { url = "https://files.pythonhosted.org/packages/71/0c/bf8da71e1aa1b1b9781ca40e94db5bee79caf6a767a62ba13e74f6f79980/shared_kinematics-0.1.11-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:749702f3769e4cdf0c9bbe7312f8d2301380e81a2fab8f2d2c8c3c5a6087cbb8", size = 610792, upload-time = "2026-12-19T00:14:52.273Z" },
-    { url = "https://files.pythonhosted.org/packages/c7/4e/f9ecbb582368ac5f424d8bfc0e680ee9e1a7796baf1aab35983d0c6c46f6/shared_kinematics-0.1.11-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2fcb28821297649a0a05ca6955957254192bd8a55836caa2e3af44aa6fca35b1", size = 633550, upload-time = "2026-12-19T00:14:53.560Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/4e/f9ecbb582368ac5f424d8bfc0e680ee9e1a7796baf1aab35983d0c6c46f6/shared_kinematics-0.1.11-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2fcb28821297649a0a05ca6955957254192bd8a55836caa2e3af44aa6fca35b1", size = 633550, upload-time = "2026-12-19T00:14:53.56Z" },
     { url = "https://files.pythonhosted.org/packages/16/54/0f739bafe24bb589fb300045989642625466ec4331e43a6208cb239e8be2/shared_kinematics-0.1.11-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1bc78f60cd4b6b789595d7161e7587e0370dc28780d1d956b032db93e10bd59a", size = 689845, upload-time = "2026-12-19T00:14:54.814Z" },
 ]
 
