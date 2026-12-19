@@ -179,6 +179,15 @@ def test_terminal_reports_success_only_when_done():
     assert adapter.terminal(running) is None
 
 
+def test_terminal_reports_the_fault_that_ended_the_episode_beside_the_verdict():
+    faulted = {
+        protocol.FRAME_DONE: True,
+        protocol.FRAME_SUCCESS: False,
+        protocol.FRAME_FAULT: protocol.FAULT_JOINT_SPEED,
+    }
+    assert _adapter().terminal(faulted) == {eval_keys.SUCCESS: False, eval_keys.FAULT: protocol.FAULT_JOINT_SPEED}
+
+
 def test_the_trial_params_name_each_benchmark_component_under_its_own_key():
     assert benchmark_params(_BENCH) == _BENCH_PARAMS
     assert trial_benchmark(_BENCH_PARAMS) == _BENCH

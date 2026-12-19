@@ -14,6 +14,7 @@ from typing import Any
 
 import arm_action  # pyright: ignore[reportMissingImports]
 import keys
+import motion_guard  # pyright: ignore[reportMissingImports]
 import numpy as np
 import pose_ik
 import protocol  # pyright: ignore[reportMissingImports]
@@ -63,6 +64,7 @@ class DroidEnv(RobolabEnv):
         self._eef_frame_idx = None
         self._eef_offset_rot = None
         self._far_past_limit_solves: list[int] = []  # per slot, this episode's IK solves with a joint far past a limit
+        self._motion_guard = motion_guard.MotionGuard(0, motion_guard.fr3_speed_limit)
         presets = {
             keys.WRIST_LEFT_RIGHT: camera_presets.WRIST_LEFT_RIGHT,
             keys.WRIST_LEFT: camera_presets.WRIST_LEFT,
@@ -91,13 +93,15 @@ class DroidEnv(RobolabEnv):
         self._grip = torch.zeros(self._num_envs, dtype=torch.float32, device=self._env.device)
         (self._gripper,) = self._env_cfg.contact_gripper
         self._far_past_limit_solves = [0] * self._num_envs
+        self._motion_guard = motion_guard.MotionGuard(self._num_envs, motion_guard.fr3_speed_limit)
 
     def _robot_meta(self) -> dict[str, Any]:
         return {}
 
     def _end_episode(self, slots: list[int] | None = None) -> None:
         """Print the count of this episode's IK solves with a joint far past a limit of each slot of ``slots``, or of
-        every slot, then zero those counts."""
+        every slot, then zero those counts and the target jumps of the motion guard."""
+        self._motion_guard.reset(slots)
         for slot in range(len(self._far_past_limit_solves)) if slots is None else slots:
             solves, self._far_past_limit_solves[slot] = self._far_past_limit_solves[slot], 0
             if solves:
@@ -107,12 +111,23 @@ class DroidEnv(RobolabEnv):
                     file=sys.stderr,
                 )
 
+    def _arm_faults(self) -> list[str | None]:
+        """Per slot, the fault of its arm state, or else the fault of its motion (``motion_guard.MotionGuard``)."""
+        faults = super()._arm_faults()
+        data = self._robot.data
+        motion = self._motion_guard.faults(
+            self._measured_q().cpu().numpy(), data.joint_vel[:, self._joint_ids].cpu().numpy()
+        )
+        return [fault or moved for fault, moved in zip(faults, motion, strict=True)]
+
     def _action(self, actions: dict[int, dict[str, Any]]) -> torch.Tensor:
         wires = {slot: protocol.single_arm(action) for slot, action in actions.items()}
         for slot, wire in wires.items():
             self._grip[slot] = arm_action.applied_grip(wire[protocol.TARGET_GRIP], float(self._grip[slot]))
         act = torch.zeros(self._num_envs, 8, device=self._env.device)
         act[:, :7] = self._joint_targets({slot: wire[protocol.ROBOT_COMMAND] for slot, wire in wires.items()})
+        slots = list(wires)
+        self._motion_guard.command(act[slots, :7].cpu().numpy(), slots)
         # The binary gripper term closes above 0.5, so the wire grip ([0, 1], 1 = closed) feeds it as-is.
         act[:, 7] = self._grip
         return act
