@@ -93,12 +93,6 @@ def new_pairs(now: dict[Ref, Struct], then: dict[Ref, Struct], weight: dict[str,
     return [found[refs] for refs in sorted(found, key=sorted)]
 
 
-STALE = 'no longer matches; remove its entry'
-NOT_AT_BASE = 'does not match at the base; the change that adds the list lists only the pairs of the base'
-TOUCHED = 'covers a struct that the change alters; remove the entry, and use one type or mark the pair'
-DROPPED = 'leaves the list, but it still matches; use one type or mark the pair'
-
-
 def entry_line(list_name: str, refs: frozenset[Ref], what: str) -> str:
     return f'{list_name}: {RULE}: the pair {[str(ref) for ref in sorted(refs)]} {what}'
 
@@ -109,6 +103,12 @@ def report(lines: list[str]) -> int:
     if lines:
         print(f'\n{len(lines)} finding(s).')
     return 1 if lines else 0
+
+
+STALE = 'no longer matches; remove its entry'
+NOT_AT_BASE = 'does not match at the base; the change that adds the list lists only the pairs of the base'
+TOUCHED = 'covers a struct that the change alters; remove the entry, and use one type or mark the pair'
+DROPPED = 'leaves the list, but it still matches; use one type or mark the pair'
 
 
 def check(trees: list[Tree], listed: list[frozenset[Ref]], base: list[frozenset[Ref]] | None, list_name: str) -> int:
