@@ -1,6 +1,7 @@
 """What the Trossen driver puts on the link, and what a caller waiting on a move hears."""
 
 import logging
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -430,6 +431,48 @@ def test_a_run_ends_by_putting_the_arm_back_on_it():
     assert arm.cleaned_up
 
 
+def test_a_world_that_stops_waits_for_the_arm_to_reach_rest():
+    """The World runs the shutdown of the driver to its end. A loop that it closes sets the arm idle where it stands."""
+    arm = FakeArm()
+    robot = trossen_driver.Robot('192.168.1.4', HOME.tolist(), connect=lambda ip: arm)
+    with pimm.World(virtual_time=True) as world:
+        loop = world.start([robot])
+        _homed(loop)
+
+    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+
+
+class _FailsOnce(FakeArm):
+    """An arm whose next read raises ``fault`` once."""
+
+    def __init__(self):
+        super().__init__()
+        self.fault: Exception | None = None
+
+    def get_robot_output(self):
+        if (fault := self.fault) is not None:
+            self.fault = None
+            raise fault
+        return super().get_robot_output()
+
+
+def test_a_run_that_fails_puts_the_arm_back_at_rest_and_raises():
+    arm = _FailsOnce()
+    _, _, loop = _driven(arm)
+    _homed(loop)
+
+    arm.fault = ValueError('a reading the driver cannot take')
+    with pytest.raises(ValueError, match='cannot take'):
+        _drain(loop)
+
+    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    assert arm.cleaned_up
+
+
 def test_a_streamed_joint_command_reaches_the_arm():
     arm = FakeArm()
     driver, _, loop = _driven(arm)
@@ -749,6 +792,92 @@ def _answered(loop, answer, ticks: int = 400) -> None:
             return
         next(loop)
     raise AssertionError('the call got no answer')
+
+
+IDLE_S = 60.0  # the idle time after which a run parks the arm, by default
+
+
+def _joints(arm: FakeArm) -> np.ndarray:
+    return np.asarray(arm.get_robot_output().joint.arm.positions)
+
+
+def _idle(clock: MockClock, loop: Iterator[pimm.Command], seconds: float) -> None:
+    clock.advance(seconds)
+    _settle(loop)
+
+
+def test_an_arm_with_no_command_parks_at_rest_after_the_idle_time_and_stays_in_position_mode():
+    arm, clock = FakeArm(), MockClock()
+    _, _, loop = _driven(arm, clock)
+    _settle(loop)
+
+    _idle(clock, loop, IDLE_S - 1)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    _idle(clock, loop, 1)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position
+
+
+def test_a_command_starts_the_idle_time_again():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _settle(loop)
+
+    clock.advance(IDLE_S - 1)
+    commands.push(command.JointPosition(JOGGED))
+    _settle(loop)
+    _idle(clock, loop, IDLE_S - 1)
+    np.testing.assert_allclose(_joints(arm), JOGGED, atol=0.1)
+    _idle(clock, loop, 1)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_idle_park_turned_on_again_parks_after_the_idle_time_counted_from_then():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    switch = ManualCommandReceiver()
+    driver.idle_park_on._bind(switch)
+    switch.push(False)
+    _settle(loop)
+
+    _idle(clock, loop, IDLE_S + 1)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    switch.push(True)
+    _idle(clock, loop, IDLE_S - 1)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    _idle(clock, loop, 1)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_arm_parks_once_and_a_ready_call_takes_it_home_again(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    _settle(loop)
+    _idle(clock, loop, IDLE_S)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    written = len(arm.goals)
+
+    _idle(clock, loop, 2 * IDLE_S)
+    assert len(arm.goals) == written
+
+    home = caller(None)
+    _answered(loop, home)
+    home.result()
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_a_run_with_no_idle_time_does_not_park_the_arm():
+    arm, clock = FakeArm(), MockClock()
+    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), park_after_idle_s=None, connect=lambda ip: arm)
+    loop = driver.run(StopFlag(), clock)
+    _settle(loop)
+
+    _idle(clock, loop, 10 * IDLE_S)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
 
 
 def test_a_ready_call_answers_once_the_arm_is_home_and_with_the_error_while_the_link_is_down(world):
@@ -1072,14 +1201,18 @@ def test_a_cartesian_delta_composes_onto_the_pose_the_joints_put_the_arm_at():
     np.testing.assert_allclose(_ee(states).translation, started + np.array([0.0, 0.01, 0.0]), atol=2e-3)
 
 
-def test_an_arm_records_its_state_with_no_motor_temperatures():
-    _, states, loop = _driven(FakeArm([*JOGGED, 0.0]))  # the fingers closed
+def test_an_arm_records_the_rotor_and_driver_temperature_of_each_motor():
+    arm = FakeArm([*JOGGED, 0.0])  # the fingers closed
+    arm.rotor_temperatures = np.arange(30.0, 37.0)
+    arm.driver_temperatures = np.arange(40.0, 47.0)
+    _, states, loop = _driven(arm)
 
     next(loop)
 
     state = states.emitted[-1][1]
     recorded = Serializers.robot_state(state)
-    assert keys.MOTOR_TEMP_MOS_SUFFIX not in recorded and keys.MOTOR_TEMP_ROTOR_SUFFIX not in recorded
+    np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_ROTOR_SUFFIX], arm.rotor_temperatures)
+    np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_MOS_SUFFIX], arm.driver_temperatures)
     np.testing.assert_allclose(state.q, JOGGED, atol=1e-6)
 
 

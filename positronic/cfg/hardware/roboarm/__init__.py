@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
+    from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 
@@ -70,6 +71,38 @@ YAM_WRIST_CAMERA_BRACKET = Attachment(
     a=(-0.066, 0.0, -0.031),
     b=(-0.035, 0.0, -0.008),
     radius=0.016,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
+# A RealSense D405 on I2RT's D405 bracket for the linear_4310 gripper, at I2RT's CAD pose: the capsules hold the
+# collision boxes of the camera and of the bracket in the Menagerie YAM model. They pair as the ZED X One parts do.
+YAM_D405_WRIST_CAMERA = Attachment(
+    name='wrist_camera',
+    mount_type='d405',
+    link='link6',
+    a=(-0.075, -0.012, -0.066),
+    b=(-0.075, 0.030, -0.066),
+    radius=0.025,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
+YAM_D405_WRIST_CAMERA_BRACKET = Attachment(
+    name='wrist_camera_bracket',
+    mount_type='d405',
+    link='link6',
+    a=(-0.079, -0.018, -0.050),
+    b=(-0.079, 0.020, -0.050),
+    radius=0.025,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
+YAM_D405_WRIST_CAMERA_BRACKET_BASE = Attachment(
+    name='wrist_camera_bracket_base',
+    mount_type='d405',
+    link='link6',
+    a=(-0.041, -0.023, -0.042),
+    b=(-0.041, 0.023, -0.042),
+    radius=0.019,
     self_clearance=0.005,
     pairs_with=('base', 'link1', 'link2'),
 )
@@ -230,6 +263,15 @@ def box(lower: list[float], upper: list[float]) -> 'Box':
 
 
 @cfn.config()
+def yam_heat_limits(**fields: float) -> 'HeatLimits':
+    """The motor temperatures at which a YAM arm stops and opens again: the YAM levels with ``fields`` of
+    ``HeatLimits`` replaced."""
+    from positronic.drivers.roboarm.yam.heat import DEFAULT_HEAT_LIMITS
+
+    return dataclasses.replace(DEFAULT_HEAT_LIMITS, **fields)
+
+
+@cfn.config()
 def yam_stream(**fields: Any) -> 'StreamTuning':
     """How a streamed target moves a YAM arm: the default stream with ``fields`` of ``StreamTuning`` replaced, and
     ``StreamTuning`` checks each value. See ``positronic/drivers/roboarm/yam/README.md``."""
@@ -295,6 +337,18 @@ yambox_obstacles = yam_obstacles.override(
     ],
 )
 
+# A fit to live data over all poses of the yambox station gives the mass of the end effector and the gravity factors,
+# except joint 2: its factor 0.96 is below the fit, so that the arm sags into the friction that holds it high on a
+# descent to the desk. Each friction value is below the static friction measured on its joint. The friction fades out
+# at rest: the sign of the speed noise flips it there, and the arms rattle. The fit is with ZED X One wrist cameras.
+yambox_compensation = yam_compensation.override(
+    gravity_comp_factor=[1.0, 0.96, 1.041, 0.994, 0.944, 1.0],
+    ee_mass=0.925,
+    use_coulomb_friction=True,
+    coulomb_friction=[0.0, 0.85, 1.0, 0.04, 0.07, 0.0],
+    coulomb_friction_fade=yam_friction_fade.override(zero_below_rad_s=0.01, full_from_rad_s=0.02),
+)
+
 
 @cfn.config(
     channel='can0',
@@ -311,6 +365,7 @@ yambox_obstacles = yam_obstacles.override(
     obstacles=yam_obstacles,
     attachments=(),
     box=None,
+    heat_limits=yam_heat_limits,
 )
 def yam(
     channel: str,
@@ -327,6 +382,7 @@ def yam(
     obstacles: 'Obstacles',
     attachments: tuple[Attachment, ...],
     box: 'sk.Box | None',
+    heat_limits: 'HeatLimits',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -345,4 +401,5 @@ def yam(
         obstacles=obstacles,
         attachments=attachments,
         box=box,
+        heat_limits=heat_limits,
     )
