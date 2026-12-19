@@ -66,12 +66,6 @@ def _joint_targets(values: Mapping[str, Any], channel: str, num_joints: int) -> 
     return np.asarray(target.positions, dtype=np.float32).reshape(num_joints)
 
 
-def _finite(values: np.ndarray, what: str) -> np.ndarray:
-    if not np.isfinite(values).all():
-        raise ValueError(f'{what} must be finite, got {values}')
-    return values
-
-
 def _command_channels(suffix: str | None) -> tuple[str, str]:
     return keys.arm_channel(keys.ROBOT_COMMAND, suffix), keys.arm_channel(keys.TARGET_GRIP, suffix)
 
@@ -86,6 +80,12 @@ def _suffix_args(suffix: str | None) -> dict[str, str]:
 
 def _with_grip(vector: np.ndarray, values: Mapping[str, Any], grip_key: str) -> np.ndarray:
     return np.concatenate([np.asarray(vector, dtype=np.float32), np.asarray([values[grip_key]], dtype=np.float32)])
+
+
+def _finite(values: np.ndarray, what: str) -> np.ndarray:
+    if not np.isfinite(values).all():
+        raise ValueError(f'{what} must be finite, got {values}')
+    return values
 
 
 class JointPositionAction(CommandsPathCodec):
