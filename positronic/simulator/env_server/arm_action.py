@@ -3,6 +3,7 @@
 This module must work in an isolated interpreter without Positronic installed.
 """
 
+import math
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -29,6 +30,12 @@ def compose_reference_delta(
         np.asarray(cur_pos, dtype=np.float64).reshape(3) + np.asarray(delta_pos, dtype=np.float64).reshape(3),
         np.asarray(delta_rot, dtype=np.float64).reshape(3, 3) @ np.asarray(cur_rot, dtype=np.float64).reshape(3, 3),
     )
+
+
+def applied_grip(grip: Any, last: float) -> float:
+    """The grip an env applies for the wire ``grip``: the wire grip if it is finite, else ``last``."""
+    grip = float(grip)
+    return grip if math.isfinite(grip) else float(last)
 
 
 class ArmTargets(NamedTuple):

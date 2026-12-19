@@ -351,6 +351,8 @@ class _Run:
         self.driver.commands._bind(self.commands)
         self.driver.target_grip._bind(self.grip)
         self.driver.idle_park_on._bind(ManualCommandReceiver())
+        self.power_off = ManualCommandReceiver()
+        self.driver.power_off._bind(self.power_off)
         servo = ManualCommandReceiver()
         servo.push(servo_on)
         self.driver.servo_on._bind(servo)

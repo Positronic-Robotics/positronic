@@ -211,3 +211,13 @@ def test_an_env_that_drives_its_own_controller_refuses_what_the_joint_target_env
     assert (
         reason == arm_action.arm_targets(command, np.zeros(_JOINTS), ik=lambda *_: None, read_eef=_measured_eef).refusal
     )
+
+
+@pytest.mark.parametrize('grip', [0.0, 0.4, 1.0])
+def test_an_env_applies_a_finite_wire_grip(grip: float):
+    assert arm_action.applied_grip(np.float32(grip), 0.7) == pytest.approx(grip)
+
+
+@pytest.mark.parametrize('grip', [np.nan, np.inf, -np.inf])
+def test_an_arm_keeps_its_last_grip_on_a_wire_grip_that_is_not_finite(grip: float):
+    assert arm_action.applied_grip(grip, 0.7) == 0.7

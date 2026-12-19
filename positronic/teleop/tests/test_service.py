@@ -3193,10 +3193,10 @@ def test_the_phone_page_reads_fields_of_the_page_state():
     assert set(re.findall(r"'(\w+)'", fields)) <= set(command.PageState.__dataclass_fields__)
 
 
-def test_the_headset_page_names_the_routes_the_page_state_fields_and_the_input_fields_of_the_service():
+def test_the_headset_page_names_the_routes_the_page_state_fields_the_phases_and_the_input_fields_of_the_service():
     page = Path(package_assets_path('assets/webxr/index.html')).read_text()
     routes_and_inputs = [STATE_PATH, INPUT_PATH, command.HEADSET_CAMERA, command.TEXT_ONLY, command.TASK_HIDDEN]
-    contract = [*routes_and_inputs, *command.PageState.__dataclass_fields__]
+    contract = [*routes_and_inputs, *command.PageState.__dataclass_fields__, *Phase]
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
 
 
@@ -3384,6 +3384,60 @@ def test_the_headset_page_takes_the_first_counts_of_a_new_channel_as_its_start()
     # The service started again with the new channel, and counts from zero
     messages = [counts(5, 5), counts(6, 5), 'new channel', counts(1, 0), counts(2, 0)]
     assert _buzzes_of_counts(messages) == [[], [webxr.LEFT], [], [], [webxr.LEFT]]
+
+
+def _trial_cues(steps: Sequence[bool | str]) -> list[list]:
+    """The tones and the controller pulses that ``TrialCue`` of the headset page plays for each of ``steps`` in turn, in
+    a session with a left and a right controller. A step ``True`` or ``False`` tells whether the trial waits for Ready,
+    ``'unlock'`` unlocks the audio, and ``'suspend'`` suspends it."""
+    script = """
+    const { TrialCue } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const played = [];
+    class Node { connect(next) { return next; } }
+    let audio = null;
+    globalThis.AudioContext = class {
+      state = 'suspended';
+      currentTime = 0;
+      destination = new Node();
+      constructor() { audio = this; }
+      resume() { this.state = 'running'; }
+    };
+    globalThis.OscillatorNode = class extends Node {
+      constructor(audio, options) { super(); this.hz = options.frequency; }
+      start() { played.at(-1).push(['tone', this.hz]); }
+      stop() {}
+    };
+    const param = { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} };
+    globalThis.GainNode = class extends Node { gain = param; };
+    const pulse = (hand) => ({ hapticActuators: [{ pulse: (value, ms) => played.at(-1).push([hand, value, ms]) }] });
+    const session = {
+      inputSources: [{ handedness: 'left', gamepad: pulse('left') }, { handedness: 'right', gamepad: pulse('right') }],
+    };
+    const cue = new TrialCue();
+    for (const step of JSON.parse(input)) {
+      played.push([]);
+      if (step === 'unlock') cue.unlockAudio();
+      else if (step === 'suspend') Object.assign(audio, { state: 'suspended', resume() {} });
+      else cue.take(session, step);
+    }
+    console.log(JSON.stringify(played));
+    """
+    return _run_page_module('trial-cue.js', script, steps)
+
+
+@needs_node
+def test_the_headset_page_plays_two_tones_and_pulses_both_controllers_once_each_time_a_trial_starts_to_wait():
+    cue = [['tone', 660], ['tone', 990], [webxr.LEFT, 1.0, 300], [webxr.RIGHT, 1.0, 300]]
+    steps = ['unlock', False, True, True, True, False, True]
+    assert _trial_cues(steps) == [[], [], cue, [], [], [], cue]
+
+
+@needs_node
+def test_the_headset_page_pulses_the_controllers_with_no_tones_while_its_audio_is_locked_or_suspended():
+    pulses = [[webxr.LEFT, 1.0, 300], [webxr.RIGHT, 1.0, 300]]
+    assert _trial_cues([True, False, 'unlock', 'suspend', True]) == [pulses, [], [], [], pulses]
 
 
 def _messages_of_core(messages: list[dict]) -> list:

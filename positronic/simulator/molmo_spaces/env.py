@@ -190,6 +190,7 @@ class MolmoSpacesEnv(EnvProtocol):
         self._robot_view: Any = None
         self._control_dt: float | None = None
         self._judge: success_profile.Judge | None = None
+        self._grip = 0.0  # The last grip, which the arm keeps on a wire grip that is not finite.
         self._meta: dict[str, Any] = {}
         self._camera_names: list[str] = []
 
@@ -389,6 +390,7 @@ class MolmoSpacesEnv(EnvProtocol):
             token.get(mapping.WITH_OBJECT_IMAGE_POINTS, True),
         )
         self._hook = hook
+        self._grip = 0.0  # The gripper starts open.
         obs, infos = self._task.reset()  # One observation dict and one info dict per environment.
         # The checks of a strict judge take the start poses of the task's bodies, so they come after the task reset.
         match profile:
@@ -424,7 +426,8 @@ class MolmoSpacesEnv(EnvProtocol):
         arm = arm_action.arm_targets(command, measured, ik=self._ik, read_eef=self._measured_eef_pose)
         if arm.refusal is not None:
             logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {arm.refusal}')
-        gripper = np.array([self._hook.grip_actuator(wire[protocol.TARGET_GRIP])], dtype=np.float32)
+        self._grip = arm_action.applied_grip(wire[protocol.TARGET_GRIP], self._grip)
+        gripper = np.array([self._hook.grip_actuator(self._grip)], dtype=np.float32)
         return {mapping.MOLMO_ARM_GROUP: arm.q, mapping.MOLMO_GRIPPER_GROUP: gripper}, arm.refusal is not None
 
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
