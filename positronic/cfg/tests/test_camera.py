@@ -224,11 +224,10 @@ def test_a_right_view_setting_gives_each_exterior_camera_a_right_view_at_640x360
         keys.EXTERIOR_IMAGE: (640, 360),
         keys.EXTERIOR_IMAGE_2: (640, 360),
     }
-    assert camera.franka_right_cameras.instantiate() == (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
 
 
 @pytest.mark.parametrize('value', [None, '0'], ids=['unset', 'zero'])
-def test_with_the_right_view_setting_off_no_camera_sends_a_right_view_and_the_rig_observes_none(
+def test_with_the_right_view_setting_off_no_camera_sends_a_right_view(
     monkeypatch: pytest.MonkeyPatch, value: str | None
 ):
     _sdk_driver(monkeypatch)
@@ -236,7 +235,6 @@ def test_with_the_right_view_setting_off_no_camera_sends_a_right_view_and_the_ri
         monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, value)
 
     assert {config.instantiate()['right_size'] for config in camera.droid_3cam.values()} == {None}
-    assert camera.franka_right_cameras.instantiate() == ()
 
 
 def test_a_right_view_setting_that_is_not_0_or_1_refuses_and_names_the_setting(monkeypatch: pytest.MonkeyPatch):
@@ -244,7 +242,7 @@ def test_a_right_view_setting_that_is_not_0_or_1_refuses_and_names_the_setting(m
     monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, 'yes')
 
     with pytest.raises(RuntimeError, match=f"{camera.FRANKA_ZED_RIGHT_VIEW_ENV} is 'yes'"):
-        camera.franka_right_cameras.instantiate()
+        camera.franka_right_size.instantiate()
 
 
 def test_the_uvc_driver_refuses_a_right_view_and_names_the_setting(monkeypatch: pytest.MonkeyPatch):

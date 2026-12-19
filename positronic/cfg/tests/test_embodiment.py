@@ -105,41 +105,6 @@ def test_the_droid_observes_the_depth_of_each_named_camera_under_its_depth_key()
     assert keys.depth_of(keys.WRIST_IMAGE) not in built.observations
 
 
-def test_the_droid_observes_the_right_view_of_each_named_camera_under_its_right_view_key():
-    cameras = {
-        name: SimpleNamespace(frame=MagicMock(), right_frame=MagicMock(), ready=MagicMock(), meta={})
-        for name in (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
-    }
-
-    built = embodiment.droid.target(MagicMock(), MagicMock(), cameras, right=(keys.EXTERIOR_IMAGE,))
-
-    assert isinstance(built, Embodiment)
-    assert built.observations[keys.EXTERIOR_RIGHT].source is cameras[keys.EXTERIOR_IMAGE].right_frame
-    assert keys.right_of(keys.WRIST_IMAGE) not in built.observations
-
-
-@pytest.mark.parametrize(
-    ('value', 'observed'), [(None, set()), ('1', {keys.EXTERIOR_RIGHT, keys.EXTERIOR_RIGHT_2})], ids=['unset', 'on']
-)
-def test_the_three_camera_droid_observes_the_right_view_of_each_exterior_camera_only_where_the_rig_turns_it_on(
-    monkeypatch: pytest.MonkeyPatch, value: str | None, observed: set[str]
-):
-    monkeypatch.delenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, raising=False)
-    monkeypatch.delenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, raising=False)
-    if value is not None:
-        monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, value)
-    cameras = {
-        name: SimpleNamespace(frame=MagicMock(), right_frame=MagicMock(), ready=MagicMock(), meta={})
-        for name in camera.droid_3cam
-    }
-
-    built = embodiment.droid_3cam.override(
-        robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake, cameras=cameras
-    ).instantiate()
-
-    assert {name for name in built.observations if name.startswith(keys.RIGHT_PREFIX)} == observed
-
-
 def test_a_single_arm_yam_records_the_meta_of_each_camera_under_its_image_signal():
     cameras = {
         name: SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={'device': device})

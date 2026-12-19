@@ -202,13 +202,6 @@ def _franka_right_size() -> tuple[int, int] | None:
 franka_right_size = cfn.Config(_franka_right_size)
 
 
-@cfn.config()
-def franka_right_cameras() -> tuple[str, ...]:
-    """The image keys of the exterior cameras whose right view a three-camera DROID rig observes: both where
-    `FRANKA_ZED_RIGHT_VIEW_ENV` is 1, none where it is unset."""
-    return () if _franka_right_size() is None else (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
-
-
 zed_m = zed_from_env.override(
     serial_env=FRANKA_WRIST_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV
 )
@@ -227,7 +220,7 @@ droid = {
 }
 
 # An exterior camera sends depth in the rig's depth mode at 416x234, on every second frame, in 2 mm steps. Where the
-# rig turns it on, it also sends its right view at 640x360 on each frame.
+# rig turns it on, each frame also holds the right view of its grab at 640x360.
 _EXTERIOR_STREAM = {
     **_DROID_STREAM,
     'depth_mode': franka_depth_mode,
