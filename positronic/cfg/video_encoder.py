@@ -1,7 +1,7 @@
 import configuronic as cfn
 
 from positronic.dataset.gst_video import GstH264Encoder, RawFormat
-from positronic.dataset.video import LibavEncoder
+from positronic.dataset.video import LibavEncoder, preferred_or_fallback
 
 # Jetson hardware H.264: nvvidconv converts to I420 on the VIC, and nvv4l2h264enc encodes on NVENC.
 # 33_333 bits is 1 Mbit/s at 30 fps, which measured about 4.8 KiB per frame on SVGA ZED cameras.
@@ -38,3 +38,10 @@ nvenc_h264 = cfn.Config(
         ('rc-lookahead', '20'),
     ),
 )
+
+# Intel GPU H.264 through Quick Sync (oneVPL). At intelligent constant quality 27, 720p camera streams take about the
+# bytes of libx264_veryfast, at a higher PSNR and SSIM.
+qsv_h264 = cfn.Config(LibavEncoder, codec='h264_qsv', pix_fmt='nv12', options=(('global_quality', '27'),))
+
+# Quick Sync where this host opens a session, else libx264_veryfast
+qsv_h264_or_libx264_veryfast = cfn.Config(preferred_or_fallback, preferred=qsv_h264, fallback=libx264_veryfast)
