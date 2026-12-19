@@ -262,8 +262,7 @@ class RigShape(IntEnum):
 
     @property
     def arms(self) -> RigShape:
-        """The shape whose arms a rig of this shape has: `yam` for `yam_d405`, which differs from it only in its
-        cameras, and the shape itself for each other shape."""
+        """The shape whose arms a rig of this shape has: `yam` for `yam_d405`, and the shape itself for each other."""
         return _ARMS_OF_A_CAMERA_SETUP.get(self, self)
 
 
