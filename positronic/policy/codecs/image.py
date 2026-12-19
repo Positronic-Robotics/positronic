@@ -1,7 +1,7 @@
 import os
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from functools import partial
@@ -13,9 +13,11 @@ from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_in
 from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic_model_server.tree import map_leaves, update_at
 
+from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.gui.video_stream import AnnexBEncoder
+from positronic.policy.base import Obs, ProcessorRun
 from positronic.utils import check_positive_int
 
 from .base import Codec
@@ -200,6 +202,35 @@ class EncodeVideo(Codec):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
 
 
+class _TransformedOnRead(Mapping[str, Any]):
+    """An input whose ``fields`` come from ``transform``, which runs at the first read of one of them."""
+
+    def __init__(
+        self, unchanged: Mapping[str, Any], fields: frozenset[str | int], transform: Callable[[], Mapping[str, Any]]
+    ):
+        self._unchanged = unchanged
+        self._fields = fields
+        self._transform = transform
+        self._transformed: Mapping[str, Any] | None = None
+
+    def __getitem__(self, name: str) -> Any:
+        if name not in self._fields:
+            return self._unchanged[name]
+        # Two first reads at the same time both transform, and each gets the same values.
+        if self._transformed is None:
+            self._transformed = self._transform()
+        return self._transformed[name]
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._unchanged
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._unchanged)
+
+    def __len__(self) -> int:
+        return len(self._unchanged)
+
+
 class TransformImages(Codec):
     """Transform RGB images in nested observations, including temporal frame stacks.
 
@@ -209,7 +240,8 @@ class TransformImages(Codec):
     of equally sized frames in the input. All selections must be valid before resizing; use separate
     codecs when one transformation depends on another.
     Other values, field names and decoded results pass through unchanged. ``Resample.LINEAR`` publishes
-    version 2.
+    version 2. Around a run, the codec checks the selections of each input, and transforms the images at the first
+    read of a field that holds one.
     """
 
     WIRE_NAME = 'transform_images'
@@ -257,6 +289,18 @@ class TransformImages(Codec):
             return height > self._height or width > self._width
         return (height, width) != (self._height, self._width)
 
+    @staticmethod
+    def _is_image(value: Any) -> bool:
+        return isinstance(value, np.ndarray) and value.ndim in (3, 4) and value.shape[-1] == 3
+
+    @classmethod
+    def _holds_image(cls, value: Any) -> bool:
+        if isinstance(value, Mapping):
+            return any(cls._holds_image(item) for item in value.values())
+        if isinstance(value, list | tuple):
+            return any(cls._holds_image(item) for item in value)
+        return cls._is_image(value)
+
     def _map_images(self, data: Any, transform: Callable[[np.ndarray], np.ndarray]) -> Any:
         def transform_value(value: Any) -> Any:
             value = np.asarray(value)
@@ -265,30 +309,62 @@ class TransformImages(Codec):
             return transform(value)
 
         if self._paths is None:
-
-            def transform_if_image(value: Any) -> Any:
-                is_rgb_image = isinstance(value, np.ndarray) and value.ndim in (3, 4) and value.shape[-1] == 3
-                return transform_value(value) if is_rgb_image else value
-
-            return map_leaves(data, transform_if_image)
+            return map_leaves(data, lambda value: transform_value(value) if self._is_image(value) else value)
         for path in self._paths:
             data = update_at(data, path, transform_value)
         return data
 
-    def encode(self, data):
+    def _collect_frames(self, data: Any) -> tuple[Any, list[np.ndarray]]:
+        """``data`` with its containers rebuilt as ``encode`` rebuilds them, and the frames that ``encode`` transforms.
+
+        It raises the error of ``encode`` for a selection that is not an RGB image or a frame stack.
+        """
         frames: list[np.ndarray] = []
 
         def collect(value: np.ndarray) -> np.ndarray:
             frames.extend([value] if value.ndim == 3 else value)
             return value
 
-        self._map_images(data, collect)
+        return self._map_images(data, collect), frames
+
+    def _replace_frames(self, data: Any, frames: Sequence[np.ndarray]) -> Any:
         scaled = iter(self.transform_frames(frames))
 
         def replace(value: np.ndarray) -> np.ndarray:
             return next(scaled) if value.ndim == 3 else np.stack([next(scaled) for _ in value])
 
         return self._map_images(data, replace)
+
+    def encode(self, data):
+        _, frames = self._collect_frames(data)
+        return self._replace_frames(data, frames)
+
+    def _encode_on_read(self, data: dict[str, Any]) -> Mapping[str, Any]:
+        """``encode(data)``, with the frames transformed at the first read of a field that holds one."""
+        unchanged, frames = self._collect_frames(data)
+        if self._paths is None:
+            fields = frozenset(name for name, value in data.items() if self._holds_image(value))
+        else:
+            fields = frozenset(path[0] for path in self._paths)
+        return _TransformedOnRead(unchanged, fields, partial(self._replace_frames, data, frames))
+
+    def _wrap_run(self, inner: ProcessorRun[Obs, Any]) -> ProcessorRun[Obs, Any]:
+        """Send each input to ``inner`` as ``_encode_on_read`` gives it, and each step back as ``inner`` yields it."""
+        encode = telemetry.traced(
+            telemetry_keys.SPAN_POLICY_ENCODE, telemetry.Level.STEP, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
+        )(self._encode_on_read)
+
+        @telemetry.traced(telemetry.component_name(self), telemetry.Level.STEP)
+        def send(obs: Obs) -> Any:
+            return inner.send(encode(dict(obs)))
+
+        obs = yield
+        while True:
+            try:
+                step = send(obs)
+            except StopIteration as end:
+                return end.value
+            obs = yield step
 
     def decode(self, data):
         return data

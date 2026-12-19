@@ -97,9 +97,9 @@ def command_channel(signal: str) -> str | None:
 
 def is_observation(name: str) -> bool:
     """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip, a camera or the
-    right view of a stereo camera."""
+    depth or the right view of a camera."""
     return (
-        name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX, RIGHT_PREFIX))
+        name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX, DEPTH_PREFIX, RIGHT_PREFIX))
         or name.partition('.')[0] == GRIP
     )
 
@@ -156,6 +156,13 @@ EXTERIOR_RIGHT_2 = f'{RIGHT_PREFIX}exterior_2'
 CAMERA_META_PREFIX = 'camera_meta.'
 # The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
 ON_ASK_PREFIXES = (DEPTH_PREFIX, RIGHT_PREFIX, CAMERA_META_PREFIX)
+EXTERIOR_DEPTH = f'{DEPTH_PREFIX}exterior'
+EXTERIOR_DEPTH_2 = f'{DEPTH_PREFIX}exterior_2'
+
+
+def depth_of(image: str) -> str:
+    """The depth key of the camera whose image key is ``image``: ``image.exterior`` gives ``depth.exterior``."""
+    return DEPTH_PREFIX + image.removeprefix(IMAGE_PREFIX)
 
 
 def right_of(image: str) -> str:
