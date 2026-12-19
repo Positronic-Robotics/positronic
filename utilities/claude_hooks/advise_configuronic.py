@@ -28,7 +28,7 @@ ADVICE = (
 
 def introduces_config(payload: dict) -> bool:
     target = hook_payload.target_path(payload)
-    if not target or Path(target).suffix != '.py':
+    if target is None or target.suffix != '.py':
         return False
     arguments = hook_payload.tool_input(payload)
     match hook_payload.tool_name(payload):
