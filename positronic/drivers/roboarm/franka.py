@@ -433,24 +433,6 @@ class _SafeInputs:
 EMPTY_REFLEX = 'The arm is in Reflex mode with an empty reflex list'
 
 
-# The libfranka name of each error flag in ``FrankaFault``, in lower case: libfranka writes ``tau_J_range_violation``.
-_FAULT_BY_FLAG = {
-    fault.name.lower(): fault for fault in FrankaFault if fault not in (FrankaFault.INVALID, FrankaFault.EMPTY_REFLEX)
-}
-
-
-def _faults(st: pf.State) -> frozenset[FrankaFault]:
-    """The faults that the arm holds in ``st``. libfranka lists its error flags in brackets, as
-    ``["cartesian_reflex", "joint_reflex"]``; a fault with no flag of ``FrankaFault`` is ``INVALID``."""
-    if (fault := _arm_fault(st)) is None:
-        return frozenset()
-    if fault == EMPTY_REFLEX:
-        return frozenset({FrankaFault.EMPTY_REFLEX})
-    flags = re.findall(r'[A-Za-z][A-Za-z0-9_]*', ' '.join(re.findall(r'\[[^\]]*\]', fault)))
-    faults = frozenset(_FAULT_BY_FLAG.get(flag.lower(), FrankaFault.INVALID) for flag in flags)
-    return faults or frozenset({FrankaFault.INVALID})
-
-
 def _arm_fault(st: pf.State) -> str | None:
     """The fault that the arm holds in ``st``, or None where it holds none.
 
@@ -596,12 +578,32 @@ class _Arm(DriverRun[command.CommandType]):
         if self._robot is not None:
             self._robot.stop()
 
+    # The libfranka name of each error flag in ``FrankaFault``, in lower case:
+    # libfranka writes ``tau_J_range_violation``.
+    _FAULT_BY_FLAG = {
+        fault.name.lower(): fault
+        for fault in FrankaFault
+        if fault not in (FrankaFault.INVALID, FrankaFault.EMPTY_REFLEX)
+    }
+
+    @staticmethod
+    def _faults(st: pf.State) -> frozenset[FrankaFault]:
+        """The faults that the arm holds in ``st``. libfranka lists its error flags in brackets, as
+        ``["cartesian_reflex", "joint_reflex"]``; a fault with no flag of ``FrankaFault`` is ``INVALID``."""
+        if (fault := _arm_fault(st)) is None:
+            return frozenset()
+        if fault == EMPTY_REFLEX:
+            return frozenset({FrankaFault.EMPTY_REFLEX})
+        flags = re.findall(r'[A-Za-z][A-Za-z0-9_]*', ' '.join(re.findall(r'\[[^\]]*\]', fault)))
+        faults = frozenset(_Arm._FAULT_BY_FLAG.get(flag.lower(), FrankaFault.INVALID) for flag in flags)
+        return faults or frozenset({FrankaFault.INVALID})
+
     def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
         """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
         if status is None:
             faulted = self.moves.errored or _arm_fault(st) is not None
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
-        faults = _faults(st)
+        faults = self._faults(st)
         for fault in faults - self._held_faults:
             self._fault_counts[fault] += 1
         self._held_faults = faults
