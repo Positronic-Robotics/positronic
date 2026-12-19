@@ -29,7 +29,7 @@ nvenc_h264 = cfn.Config(
         ('preset', 'p4'),
         ('profile', 'high'),
         ('rc', 'vbr'),
-        ('cq', '29.25'),
+        ('cq', '32.25'),
         ('b', '0'),
         ('bf', '3'),
         ('b_ref_mode', 'middle'),
