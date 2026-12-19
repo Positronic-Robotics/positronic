@@ -92,6 +92,7 @@ before its first yield. Only one run on a runtime may write `needs`: a second wr
 opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read. Some observations
 travel on ask: those whose key starts with a prefix of `keys.ON_ASK_PREFIXES`, which holds `keys.DEPTH_PREFIX`. The
 declared stack, and so the server, gets one only where those needs name its key.
+The `encode_depth` codec states the depth keys that it reads, so a stack that holds it names them.
 Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
 
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
