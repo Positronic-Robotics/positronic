@@ -52,13 +52,6 @@ def _change_text(change: Change) -> str:
     return f'{change.points:+.1f} points against {change.alias or change.reference}'
 
 
-def _summary_lines(row: SubmissionListRow) -> list[str]:
-    """The success and the change of a run, where the platform gives them."""
-    success = [] if row.success is None else [f'Success: {_success_text(row.success)}']
-    change = [] if row.change is None else [f'Change: {_change_text(row.change)}']
-    return success + change
-
-
 def _outcome_line(entry: EndpointOutcome) -> str:
     """What one endpoint recorded: its items where its episodes have an item count, then its episodes."""
     has_items = entry.items_succeeded is not None
@@ -77,6 +70,13 @@ def _finished_lines(view: FinishedSubmissionView) -> list[str]:
     if view.replay is not None:
         lines.append(f'Replay: {view.replay.url}')
     return lines
+
+
+def _summary_lines(row: SubmissionListRow) -> list[str]:
+    """The success and the change of a run, where the platform gives them."""
+    success = [] if row.success is None else [f'Success: {_success_text(row.success)}']
+    change = [] if row.change is None else [f'Change: {_change_text(row.change)}']
+    return success + change
 
 
 @cfn.config()
