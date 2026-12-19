@@ -3,6 +3,7 @@
 import enum
 import importlib.util
 import inspect
+import logging
 import os
 import sys
 import types
@@ -15,7 +16,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, StereoSMAdapter
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -200,7 +201,12 @@ def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_ope
         'depth_every': 1,
         'depth_step_mm': 1,
         'depth_mask': False,
+        'right_size': None,
     }
+
+
+def test_the_meta_of_a_camera_states_the_size_of_its_right_view(zed_module: types.ModuleType):
+    assert zed_module.SLCamera(right_size=(640, 360)).meta['right_size'] == [640, 360]
 
 
 def test_the_meta_of_a_camera_states_the_size_rate_and_step_of_its_depth(zed_module: types.ModuleType):
@@ -272,6 +278,10 @@ class DroppingSdk:
         self.grab_times: list[float] = []
         # Whether the SDK computed depth at each grab
         self.depth_grabs: list[bool] = []
+        # The grab index and the view of each image that a camera retrieved
+        self.views: list[tuple[int, str]] = []
+        # Whether a retrieve of the right view fails
+        self.right_fails = False
         # A mono camera (`sl.CameraOne`), whose grab takes no runtime parameters
         self.mono = False
         self.cameras: list[FakeCamera] = []
@@ -293,6 +303,9 @@ class DroppingSdk:
         return ErrorCode.INVALID_FUNCTION_CALL
 
 
+RIGHT_VIEW = 'right'
+
+
 # The principal points of the rectified left and right lens that `FakeCamera` gives
 LEFT_CX, RIGHT_CX, CY = 656.0, 640.0, 359.5
 # The distance between the lenses that the fake SDK calibrates, in metres
@@ -303,6 +316,29 @@ def _lens(opens: int, cx: float) -> types.SimpleNamespace:
     """The rectified lens of the SDK at its open number ``opens``: each open adds 0.25 px to the focal length."""
     focal = 532.0 + 0.25 * opens
     return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
+
+
+def _right_scene(scene: np.ndarray) -> np.ndarray:
+    """The right view of the fake SDK: ``scene`` mirrored."""
+    return scene[:, ::-1]
+
+
+def _nearest(image: np.ndarray, size: types.SimpleNamespace) -> np.ndarray:
+    """``image`` at ``size`` by the nearest pixel."""
+    rows = np.arange(size.height) * image.shape[0] // size.height
+    columns = np.arange(size.width) * image.shape[1] // size.width
+    return image[np.ix_(rows, columns)]
+
+
+# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
+ZERO_FILL_BGRA = (0, 135, 0, 255)
+
+
+def _torn(scene: np.ndarray) -> np.ndarray:
+    """``scene`` as a torn frame: two rows of zero fill, and the rest shifted down."""
+    torn = np.roll(scene, 2, axis=0)
+    torn[:2] = ZERO_FILL_BGRA
+    return torn
 
 
 class FakeCamera:
@@ -378,10 +414,21 @@ class FakeCamera:
             measure.data = depth[np.ix_(rows, columns)]
         return ErrorCode.SUCCESS
 
-    def retrieve_image(self, image: 'FakeMat', _view) -> ErrorCode:
+    def retrieve_image(
+        self, image: 'FakeMat', view: str, _memory: object = None, size: types.SimpleNamespace | None = None
+    ) -> ErrorCode:
+        """Give the image of ``view``. The right view is the scene mirrored, at ``size`` by the nearest pixel where
+        the driver gives a size."""
         assert self.opened_at is not None
         if self.opened_at < self._sdk.images_stop_at <= self._sdk.clock.now():
             return ErrorCode.FAILURE
+        self._sdk.views.append((len(self._sdk.grab_times) - 1, view))
+        if view == RIGHT_VIEW:
+            if self._sdk.right_fails:
+                return ErrorCode.FAILURE
+            right = _right_scene(self._sdk.scene)
+            image.data = right if size is None else _nearest(right, size)
+            return ErrorCode.SUCCESS
         torn = len(self._sdk.grab_times) - 1 in self._sdk.torn_grabs
         image.data = _torn(self._sdk.scene) if torn else self._sdk.scene
         return ErrorCode.SUCCESS
@@ -417,17 +464,6 @@ class FakeDepthMode(enum.Enum):
     NEURAL_PLUS = 'NEURAL_PLUS'
 
 
-# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
-ZERO_FILL_BGRA = (0, 135, 0, 255)
-
-
-def _torn(scene: np.ndarray) -> np.ndarray:
-    """``scene`` as a torn frame: two rows of zero fill, and the rest shifted down."""
-    torn = np.roll(scene, 2, axis=0)
-    torn[:2] = ZERO_FILL_BGRA
-    return torn
-
-
 LOST_AT = 1.0
 LISTED_AGAIN_AT = 3.0
 NEVER = float('inf')
@@ -448,7 +484,7 @@ def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter, **settings):
         Mat=FakeMat,
         RESOLUTION=types.SimpleNamespace(AUTO='auto'),
         VIEW=types.SimpleNamespace(
-            LEFT='left', RIGHT='right', SIDE_BY_SIDE='side_by_side', LEFT_UNRECTIFIED='left_unrectified'
+            LEFT='left', RIGHT=RIGHT_VIEW, SIDE_BY_SIDE='side_by_side', LEFT_UNRECTIFIED='left_unrectified'
         ),
         DEPTH_MODE=FakeDepthMode,
         MEASURE=types.SimpleNamespace(DEPTH='depth'),
@@ -1152,6 +1188,74 @@ def test_a_measured_depth_that_the_step_rounds_to_0_reads_one_step(zed_module: t
 def test_a_depth_step_past_max_depth_raises_when_the_camera_is_made(zed_module: types.ModuleType):
     with pytest.raises(ValueError, match='depth_step_mm'):
         zed_module.SLCamera(depth_mode='neural', max_depth=0.5, depth_step_mm=600)
+
+
+class _StereoCopies(RecordingEmitter):
+    """A `RecordingEmitter` that keeps a copy of the two views of each stereo frame, as a shared memory reader does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.views: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def _emit(self, data: typing.Any, time: pimm.Time) -> None:
+        super()._emit(data, time)
+        if isinstance(data, StereoSMAdapter):
+            self.views.append((data.array.copy(), data.right.copy()))
+
+
+def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_rectified_right_view_of_one_grab(
+    zed_module: types.ModuleType,
+):
+    clock, frames, size = MockClock(), _StereoCopies(), types.SimpleNamespace(width=64, height=36)
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=LIT)
+    loop = _camera(zed_module, sdk, frames, right_size=(size.width, size.height)).run(StopFlag(), clock)
+    _drive(loop, clock, until=0.2)
+    sdk.scene = DIM
+    _drive(loop, clock, until=0.4)
+
+    assert len(frames.views) == len(frames.emitted)
+    # The left view of each frame is one of the two scenes in RGB, and its right view is that scene mirrored.
+    assert {left.tobytes() for left, _ in frames.views} == {scene[:, :, [2, 1, 0]].tobytes() for scene in (LIT, DIM)}
+    for left, right in frames.views:
+        np.testing.assert_array_equal(right, _nearest(_right_scene(left), size))
+
+
+def test_a_grab_whose_right_view_the_sdk_does_not_give_sends_no_frame_and_logs_the_sdk_error(
+    zed_module: types.ModuleType, caplog: pytest.LogCaptureFixture
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    sdk.right_fails = True
+    camera = _camera(zed_module, sdk, frames, right_size=(64, 36))
+    with caplog.at_level(logging.ERROR, logger=zed_module.__name__):
+        _drive(camera.run(StopFlag(), clock), clock, until=0.5)
+
+    assert sdk.grab_times and not frames.emitted
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and all(str(SERIAL) in message and str(ErrorCode.FAILURE) in message for message in errors)
+
+
+def test_a_camera_with_no_right_size_sends_the_left_view_alone_and_retrieves_no_right_view(
+    zed_module: types.ModuleType,
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    _drive(_camera(zed_module, sdk, frames).run(StopFlag(), clock), clock, until=0.5)
+
+    assert frames.emitted and not any(isinstance(data, StereoSMAdapter) for _, data in frames.emitted)
+    assert RIGHT_VIEW not in {view for _, view in sdk.views}
+
+
+@pytest.mark.parametrize(
+    'setting',
+    [{'right_size': (0, 360)}, {'right_size': (640, 360), 'view': 'right'}, {'right_size': (640, 360), 'mono': True}],
+    ids=['size_0', 'right_view', 'mono'],
+)
+def test_a_right_size_below_1_or_on_a_camera_that_sends_no_left_view_raises_when_the_camera_is_made(
+    zed_module: types.ModuleType, setting: dict[str, typing.Any]
+):
+    with pytest.raises(ValueError, match='right_'):
+        zed_module.SLCamera(**setting)
 
 
 @pytest.mark.parametrize('setting', [{'depth_size': (0, 234)}, {'depth_every': 0}, {'depth_step_mm': 0}])
