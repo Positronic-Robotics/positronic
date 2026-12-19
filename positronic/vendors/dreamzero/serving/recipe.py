@@ -43,6 +43,8 @@ DROID_CONTROL_MODE = {
 def inference(image_mappings: dict[str, str], width: int, height: int, jpeg_quality: int) -> dict:
     """Encode one observation; decode the native time-major action arrays."""
     return sequence(
+        # DreamZero's own DROID client closes the gripper above 0.5 and opens it at or below.
+        component('binarize_grip_inference'),
         parallel(
             sequence(
                 component('state_observation', state={JOINTS: {OBS_JOINTS: 7}, GRIP: {OBS_GRIP: 1}}),
