@@ -38,8 +38,8 @@ class Serializers:
     """Namespace of built-in, type-keyed serializers.
 
     Shared by the dataset writer (``agent.add_signal("ee_pose", Serializers.transform_3d)``)
-    and the Harness observation assembly. Each method owns a domain type's split into the
-    canonical ``name + suffix`` entries.
+    and the Harness observation assembly. Each method owns a domain type's split into its
+    canonical entries (see ``expand_suffixed``).
     """
 
     @staticmethod
