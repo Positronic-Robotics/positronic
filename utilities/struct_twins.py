@@ -144,12 +144,6 @@ def _last(name: str) -> str:
     return name.rsplit('.', 1)[-1]
 
 
-def _in_module(base: str, path: PurePosixPath) -> bool:
-    """Whether `path` can hold `base` as written: `models.Arm` only in a module `models`, `Arm` in any module."""
-    module = base.split('.')[-2:-1]
-    return not module or (path.parent.name if path.stem == '__init__' else path.stem) == module[0]
-
-
 def _nolint(node: ast.ClassDef, lines: list[str]) -> str | None:
     """The reason of a NOLINT comment on the header of `node`, or on a comment line just above it."""
     first = min([d.lineno for d in node.decorator_list] + [node.lineno])
@@ -332,6 +326,12 @@ class Tree:
         read = read_classes(self.root, [p for p in found if p not in self.now])
         return {p: self.now[p] if p in self.now else read[p] for p in found}
 
+    @staticmethod
+    def _in_module(base: str, path: PurePosixPath) -> bool:
+        """Whether `path` can hold `base` as written: `models.Arm` only in a module `models`, `Arm` in any module."""
+        module = base.split('.')[-2:-1]
+        return not module or (path.parent.name if path.stem == '__init__' else path.stem) == module[0]
+
     def _base(self, name: str, at: PurePosixPath, child: str, files: dict, by_name: dict) -> ClassAt | None:
         """The class that the base `name` of the class `child` of `at` names, or None where none or several are.
 
@@ -339,7 +339,7 @@ class Tree:
         scopes = child.split('.')[:-1]
         here = {c.name: c for c in files.get(at, [])}
         near = [here[q] for i in range(len(scopes), -1, -1) if (q := '.'.join([*scopes[:i], name])) in here]
-        hits = [(at, near[0])] if near else [h for h in by_name.get(_last(name), []) if _in_module(name, h[0])]
+        hits = [(at, near[0])] if near else [h for h in by_name.get(_last(name), []) if self._in_module(name, h[0])]
         return hits[0] if len(hits) == 1 else None
 
     def _order(self, class_at: ClassAt, files: dict, by_name: dict, done: dict, entered: set) -> list[ClassAt]:
