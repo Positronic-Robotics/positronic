@@ -430,7 +430,7 @@ github-macos = 2.25
 # (607s total across 257 files; heaviest unpinned file `pimm/tests/test_world.py` at 9.4s).
 # Lower each pin as the file gets faster; remove it once it falls below the default cap.
 [tool.time_budget.file_allowance]
-"positronic/drivers/roboarm/tests/test_yam.py" = 160
+"positronic/drivers/roboarm/tests/test_yam.py" = 130
 "positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py" = 58
 "positronic/dataset_viewer/tests/test_static_export.py" = 52
 "positronic/drivers/roboarm/tests/test_yam_guard.py" = 34
