@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import pickle
+import re
 import struct
 import subprocess
 import sys
@@ -3730,6 +3731,41 @@ def test_failed_command_does_not_end_blocked_shutdown(blocked_shutdown_rig, monk
     assert 'Could not hold the arm; shutdown remains blocked' in caplog.text
     assert not blocked_shutdown_rig.vendor.closed
     assert not blocked_shutdown_rig.vendor.released_at
+
+
+def _failed_holds(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, seconds: float
+) -> list[logging.LogRecord]:
+    """The records of the failed holds of a blocked shutdown whose chain read fails on each tick for ``seconds``."""
+
+    def fail_read():
+        raise OSError('CAN read failed')
+
+    monkeypatch.setattr(rig.vendor, 'get_observations', fail_read)
+    rig.tick(seconds)
+    return [record for record in caplog.records if record.getMessage().startswith('Could not hold the arm')]
+
+
+def test_a_hold_that_fails_on_each_tick_logs_its_traceback_once(
+    blocked_shutdown_rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    records = _failed_holds(blocked_shutdown_rig, monkeypatch, caplog, 1.0)
+    assert [bool(record.exc_info) for record in records] == [True]
+    assert not blocked_shutdown_rig.vendor.closed
+    assert not blocked_shutdown_rig.vendor.released_at
+
+
+def test_a_hold_that_keeps_failing_logs_one_line_with_its_count_each_period(
+    blocked_shutdown_rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    period = yam._Arm._LOG_EVERY_S
+    records = _failed_holds(blocked_shutdown_rig, monkeypatch, caplog, 2.5 * period)
+    lines = [record.getMessage() for record in records if not record.exc_info]
+    assert len(lines) == 2
+    assert all('CAN read failed' in line and '\n' not in line for line in lines)
+    counts = [int(match[1]) for line in lines if (match := re.search(r'(\d+) holds failed', line))]
+    assert len(counts) == 2
+    assert counts[1] - counts[0] == pytest.approx(period * yam._CONTROL_HZ, abs=1)
 
 
 def test_a_blocked_shutdown_ends_when_the_control_loop_of_the_chain_stops(blocked_shutdown_rig, caplog):
