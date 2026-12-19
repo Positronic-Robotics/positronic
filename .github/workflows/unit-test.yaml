@@ -17,7 +17,7 @@ concurrency:
 jobs:
   # A pull request runs only the jobs that its changed files can affect. A push to main runs every job.
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 5
     permissions:
       contents: read
@@ -73,7 +73,7 @@ jobs:
   core-pr:
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -173,7 +173,7 @@ jobs:
   yam-harness:
     needs: changes
     if: needs.changes.outputs.yam == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -200,7 +200,7 @@ jobs:
   gstreamer:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -263,7 +263,7 @@ jobs:
   packaging:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -283,7 +283,7 @@ jobs:
   evals-packaging:
     needs: changes
     if: needs.changes.outputs.evals == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -306,7 +306,7 @@ jobs:
   model-server-packaging:
     needs: changes
     if: needs.changes.outputs.model-server == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -338,7 +338,7 @@ jobs:
   lerobot:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -361,7 +361,7 @@ jobs:
   lerobot-latest:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -384,7 +384,7 @@ jobs:
   llm:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 10
     strategy:
       matrix:
@@ -408,7 +408,7 @@ jobs:
   openpi:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -431,7 +431,7 @@ jobs:
   molmoact2:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -455,7 +455,7 @@ jobs:
     # The YAM driver reads private members of i2rt's chain; this job runs its tests against the pinned i2rt
     needs: changes
     if: needs.changes.outputs.yam == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -512,7 +512,7 @@ jobs:
     # The guides install with `uv tool install` on a machine that may have no C compiler and no X libraries.
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     container: debian:bookworm-slim
     timeout-minutes: 20
     steps:
