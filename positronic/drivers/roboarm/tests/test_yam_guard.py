@@ -3,9 +3,11 @@ independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``ya
 """
 
 import dataclasses
+import itertools
 from collections.abc import Generator
 from typing import Any
 
+import mujoco
 import numpy as np
 import pytest
 
@@ -19,14 +21,16 @@ from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, Attachment, SetpointRest, Side, bounds_hash
+from positronic.drivers.roboarm.models import YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK
 from positronic.drivers.roboarm.tests import yam_harness as harness
-from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
+from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
+from positronic.utils import package_assets_path
 
 sk = pytest.importorskip('shared_kinematics')
 
@@ -137,6 +141,11 @@ def test_the_arm_meta_carries_the_box_of_the_guard_with_its_sides_in_the_order_o
 
 
 WRIST_CAMERA = (roboarm_cfg.YAM_WRIST_CAMERA, roboarm_cfg.YAM_WRIST_CAMERA_BRACKET)
+D405_WRIST_CAMERA = (
+    roboarm_cfg.YAM_D405_WRIST_CAMERA,
+    roboarm_cfg.YAM_D405_WRIST_CAMERA_BRACKET,
+    roboarm_cfg.YAM_D405_WRIST_CAMERA_BRACKET_BASE,
+)
 # The wrist camera is the lowest part of the arm here, 27 mm over the desk top, and the other parts 60 mm or more.
 CAMERA_DOWN = np.array([0.0, 1.45, 0.48, -0.95, -1.47, 1.67])
 # A desk 20 mm over ``harness.DESK_Z``: at ``CAMERA_DOWN`` the wrist camera is past its floor, and no other part is
@@ -164,6 +173,7 @@ def test_the_arm_meta_names_the_attachments_of_the_arm():
 WRIST_BENT = np.array([0.22, 1.65, 0.72, 0.47, 1.51, 0.18])
 
 
+@pytest.mark.parametrize('camera', [WRIST_CAMERA, D405_WRIST_CAMERA], ids=['zed_x_one', 'd405'])
 @pytest.mark.parametrize(
     'q_from, q_to',
     [
@@ -173,11 +183,44 @@ WRIST_BENT = np.array([0.22, 1.65, 0.72, 0.47, 1.51, 0.18])
     ],
 )
 def test_the_wrist_camera_adds_no_bind_to_a_move_between_the_park_the_start_pose_and_a_bent_wrist(
-    q_from: np.ndarray, q_to: np.ndarray
+    q_from: np.ndarray, q_to: np.ndarray, camera: tuple[Attachment, ...]
 ):
     bare = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT)
-    with_camera = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, WRIST_CAMERA)
+    with_camera = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, camera)
     np.testing.assert_allclose(with_camera.commit(q_from, q_to), bare.commit(q_from, q_to), rtol=0.0, atol=1e-4)
+
+
+def test_the_d405_wrist_camera_capsules_hold_the_d405_and_its_bracket_of_the_menagerie_model(judge_model: MenagerieYam):
+    """The Menagerie model carries the D405 on I2RT's bracket at I2RT's CAD pose, as collision boxes."""
+    model, data = judge_model.model, judge_model.data
+    bundled = mujoco.MjModel.from_xml_path(str(package_assets_path(YAM_MJCF_PATH)))
+    bundled_data = mujoco.MjData(bundled)
+    joints = [bundled.joint(name).qposadr.item() for name in YAM_JOINT_NAMES]
+    link6 = bundled.body(YAM_WRIST_LINK).id
+    camera = model.body('wrist_camera').id
+    boxes = [
+        g
+        for g in range(model.ngeom)
+        if model.geom_bodyid[g] == camera and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX
+    ]
+    signs = np.array(list(itertools.product((-1.0, 1.0), repeat=3)))
+    assert len(boxes) == 4
+    for q in np.random.default_rng(2).uniform(harness.JOINT_RANGES[:, 0], harness.JOINT_RANGES[:, 1], (5, 6)):
+        judge_model.pose(q, 1.0)
+        bundled_data.qpos[joints] = q
+        mujoco.mj_kinematics(bundled, bundled_data)
+        rotation, origin = bundled_data.xmat[link6].reshape(3, 3), bundled_data.xpos[link6]
+        for g in boxes:
+            corners = (signs * model.geom_size[g]) @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
+            in_link6 = (corners + MENAGERIE_BASE_IN_BASE.translation - origin) @ rotation
+            gaps = [_segment_distance(in_link6, part.a, part.b) - part.radius for part in D405_WRIST_CAMERA]
+            assert np.min(gaps, axis=0).max() <= 0.0, model.geom(g).name
+
+
+def _segment_distance(points: np.ndarray, a: tuple[float, ...], b: tuple[float, ...]) -> np.ndarray:
+    start, axis = np.asarray(a), np.subtract(b, a)
+    along = np.clip((points - start) @ axis / (axis @ axis), 0.0, 1.0)
+    return np.linalg.norm(points - (start + along[:, None] * axis), axis=1)
 
 
 def test_a_guard_with_no_side_gives_no_box_for_the_arm_meta():
@@ -574,9 +617,7 @@ def test_the_yam_configs_give_no_arm_a_box_by_default(monkeypatch):
     assert boxes == dict.fromkeys(['single', 'pair-left', 'pair-right', 'yambox-left', 'yambox-right'])
 
 
-def test_the_bimanual_yam_configs_give_each_arm_its_wrist_camera_and_the_d405_station_none(
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_the_bimanual_yam_configs_give_each_arm_the_parts_of_its_wrist_camera(monkeypatch: pytest.MonkeyPatch):
     given, build = {}, yam.Robot
 
     def recording(channel: str, **kwargs: Any):
@@ -587,12 +628,15 @@ def test_the_bimanual_yam_configs_give_each_arm_its_wrist_camera_and_the_d405_st
     roboarm_cfg.yam.override(channel='single').instantiate()
     _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
     _bimanual(embodiment_cfg.yam_bimanual_yambox_d405, 'd405').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox_d405_left_wrist, 'd405-left-wrist').instantiate()
     assert given == {
         'single': (),
         'yambox-left': WRIST_CAMERA,
         'yambox-right': WRIST_CAMERA,
         'd405-left': (),
         'd405-right': (),
+        'd405-left-wrist-left': D405_WRIST_CAMERA,
+        'd405-left-wrist-right': WRIST_CAMERA,
     }
 
 
