@@ -105,6 +105,7 @@ class SessionParams:
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
+    ``remote`` says that the teleoperator is away from the computer of the service, so no notice shows there.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -116,6 +117,7 @@ class SessionParams:
     video_fps: int = 30
     hand_cutoff_hz: float | None = None
     takeover: bool = False
+    remote: bool = False
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -127,6 +129,8 @@ class SessionParams:
             raise ValueError(f'arms must be one of {", ".join(Arms.__members__)}, got {self.arms!r}')
         if not isinstance(self.takeover, bool):
             raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
+        if not isinstance(self.remote, bool):
+            raise ValueError(f'remote must be a boolean, got {self.remote!r}')
         if self.takeover and self.operator_position is None:
             raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
