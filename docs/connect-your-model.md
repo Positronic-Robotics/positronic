@@ -323,7 +323,7 @@ the first-call cost of a backend is paid before the server serves. A client read
 any keepalive answer as ready, and a cold model makes its first inference slow.
 
 The server supplies `session_id` on every call. Several sessions can be open at the
-same time: a competition run opens up to 12. The server calls the model for one
+same time: a run on the platform opens up to 12. The server calls the model for one
 inference at a time. A stateless model may ignore `session_id`. A stateful model
 keeps one state for each session over one copy of the weights, as the LeRobot model
 in [`positronic/vendors/lerobot/policy.py`](../positronic/vendors/lerobot/policy.py) does.
