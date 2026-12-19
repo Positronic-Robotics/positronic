@@ -92,6 +92,9 @@ before its first yield. Only one run on a runtime may write `needs`: a second wr
 opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read. Some observations
 travel on ask: those whose key starts with a prefix of `keys.ON_ASK_PREFIXES`, which holds `keys.DEPTH_PREFIX`. The
 declared stack, and so the server, gets one only where those needs name its key.
+Where those needs name an image (a key that starts with `keys.IMAGE_PREFIX`), each image travels on ask too. A server
+whose needs name no image gets every image. `image_observation` states the cameras that it reads as needs, so a server
+whose codec or client stack holds it gets only those cameras. A codec that reads another camera must state it too.
 Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
 
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
@@ -109,8 +112,8 @@ The run gives the helpers: none
 ```
 
 A `Sequential` joins the needs of its components: each observation and helper once, and the pause when any
-component states it. The harness, a selector and a server join two statements in the same way. Codecs composed with
-`|` or `&` refuse two different `needs` entries.
+component states it. The harness, a selector, a server and codecs composed with `|` or `&` join two statements in the
+same way.
 
 The harness leaves out each pose whose frame the policy does not state, so a policy that needs `robot_state.ee_pose`
 must also state its frame.

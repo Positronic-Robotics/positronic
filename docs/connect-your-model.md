@@ -132,7 +132,7 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 | `descriptor` | str | — | Embodiment the observation came from (e.g. `mujoco.franka`); empty string when unset. Lets a multi-embodiment policy adapt to the current robot |
 | `workspace_bounds` | dict | — | The workspace box of each arm that holds one, keyed by the joint signal of the arm (`robot_state.q` on a single-arm rig). A box has `hash` (16 hex digits), `base_pose` (4x4, the arm base in the rig frame) and `sides`. Each side has `name`, `kind` (`surface` or `virtual`), `normal`, `offset` (a point `x` is inside when `normal · x + offset >= 0`), `pad_allowance` and `rigid_allowance` (m). The value is the box that the episode records in its static meta. It is not a recorded signal. A rig with no box sends no such key |
 
-Your server receives every key each step, except a pose whose frame it does not state. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
+Your server receives every key each step, with three exceptions. It gets no pose whose frame it does not state. It gets a depth image only when its `needs` entry names it. When that entry names an image, it gets only the images that the entry names. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
 
 On the Franka DROID rig of an eval plan, each call carries `image.wrist`, `image.exterior` and `image.exterior_2`.
 The plan sets which side camera is `image.exterior` ([Eval plans](../client/README.md#eval-plans)).
@@ -227,7 +227,8 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
 
 A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
 with `UnmetNeeds` before the first command when it lacks an observation that the entry names
-([What a policy needs](../positronic/policy/docs/needs.md)).
+([What a policy needs](../positronic/policy/docs/needs.md)). An entry that names an image also makes the client send
+only the images that it names. An entry that names no image keeps every image.
 
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:

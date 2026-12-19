@@ -3,6 +3,7 @@ import pytest
 
 from positronic import keys
 from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
+from positronic.policy.needs import stated_needs
 from positronic.vendors.galaxea import codecs, protocol
 
 
@@ -86,6 +87,12 @@ def test_camera_keys_are_configurable(observation):
     observation['hand'] = observation.pop(keys.WRIST_IMAGE)
     encoded = codecs.DroidCodec(exterior_camera='front', wrist_camera='hand').encode(observation)
     assert encoded[protocol.IMAGES][protocol.WRIST_IMAGE].shape == (3, 4, 5)
+
+
+def test_the_droid_codec_states_the_cameras_that_it_reads_as_needs():
+    assert stated_needs(codecs.droid().meta).observations == (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)
+    configured = codecs.DroidCodec(exterior_camera='front', wrist_camera='hand')
+    assert stated_needs(configured.meta).observations == ('front', 'hand')
 
 
 @pytest.mark.parametrize('image', [np.zeros((2, 2), dtype=np.uint8), np.zeros((2, 2, 3)), np.zeros((0, 2, 3))])

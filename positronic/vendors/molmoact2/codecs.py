@@ -9,6 +9,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy.codecs import Codec, FlipGrip
+from positronic.policy.needs import Needs, needs_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import molmoact2
 
@@ -23,7 +24,7 @@ class MolmoAct2ObservationCodec(Codec):
     """Encodes positronic observations into MolmoAct2 ``predict_action`` inputs.
 
     Emits three ordered RGB images, the concatenated state fields and the language task.
-    MolmoAct2 normalizes the state and resizes the images itself.
+    MolmoAct2 normalizes the state and resizes the images itself. ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -33,6 +34,10 @@ class MolmoAct2ObservationCodec(Codec):
     ):
         self._camera_keys = camera_keys
         self._state_keys = state_keys
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        return needs_entry(Needs(observations=tuple(dict.fromkeys(self._camera_keys))))
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         return {
