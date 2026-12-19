@@ -211,7 +211,8 @@ This metadata tells the client:
   `TrajectoryPlayer` emits their commands as they become due; the harness delivers them immediately.
   A codec outside the scheduler runs on every policy call and decodes each emitted command set,
   preserving the step's wake-up time. A codec inside the scheduler runs with submitted inference
-  and decodes whole chunks. Codec specs also support `"par"` composition.
+  and decodes whole chunks. Declare an image codec inside the scheduler
+  ([Images](../policy/codecs/README.md#images)). Codec specs also support `"par"` composition.
   Processor and codec names and versions resolve only through `COMPONENTS` in
   `positronic.policy.spec`, or through a Processor or Codec class that an installed package declares
   under its `WIRE_NAME` in the `positronic.policy.components` entry-point group. The client imports such a
