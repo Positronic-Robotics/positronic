@@ -78,7 +78,7 @@ back keeps the limit, unless only a sharper stop keeps the arm clear.
 
 A streamed step keeps clear with the `GuardedStream` of `shared-kinematics`, and the servo with the same rule: a step
 that an obstacle cuts slides along the obstacle, with each joint within its own speed and acceleration limit over the
-time that the step counts: one control tick at most for a streamed step, 40 ms at most for a step of the servo.
+time that the step counts: one control tick at most, for a streamed step and for a step of the servo.
 The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
 of their step.
 

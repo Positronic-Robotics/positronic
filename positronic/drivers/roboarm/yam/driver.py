@@ -510,10 +510,11 @@ class _Arm(DriverRun[command.CommandType]):
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
     _GUARD_ROUNDING_RAD = 1e-9
-    # A servo step and a step of a blocking move cover the real time since the last joints sent, up to this, so that a
-    # late tick keeps the speed of the move. A streamed step after a longer gap starts from rest
+    # A step of a blocking move covers the real time since the last joints sent, up to this, so that a late tick keeps
+    # the speed of the move. A streamed step and a servo step after a longer gap start from rest
     _MAX_CATCH_UP_S = 0.04
-    # A streamed step covers the time since the last joints sent up to this: a late tick does not catch up
+    # A streamed step and a servo step cover the time since the last joints sent up to this: a late tick does not catch
+    # up. A tick sends at the end of its work, so a step that caught up would land just after the send of a slow tick
     _MAX_STEP_S = 1 / _CONTROL_HZ
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
@@ -857,22 +858,22 @@ class _Arm(DriverRun[command.CommandType]):
 
     @functools.cached_property
     def _servo(self) -> Servo:
-        model = yam_servo_model(*self._joint_range, self._motion, self._MAX_CATCH_UP_S)
+        model = yam_servo_model(*self._joint_range, self._motion, self._MAX_STEP_S, self._MAX_CATCH_UP_S)
         return Servo(model, self._stream.servo)
 
     def _servo_kept(self, sent: np.ndarray, step: np.ndarray, speeds: np.ndarray, elapsed: float) -> np.ndarray:
         """The servo ``step`` from ``sent`` at the joint ``speeds``, of ``elapsed`` s, within the speed and the
-        acceleration limit of each joint for ``_MAX_CATCH_UP_S`` at most, kept clear of the obstacles as a stream step
+        acceleration limit of each joint for ``_MAX_STEP_S`` at most, kept clear of the obstacles as a stream step
         is. The plan keeps the acceleration cap at each instant, but a mean speed over a short tick after a long one can
         change by more than the cap allows."""
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_CATCH_UP_S))
+        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_STEP_S))
         bounds = limiter.step_bounds(sent, speeds, elapsed)
         step = np.clip(step, bounds.least, bounds.most)
         if self._obstacle_check is None:
             return step
-        rate = self._obstacles.approach_rate_per_s * min(elapsed, self._MAX_CATCH_UP_S)
+        rate = self._obstacles.approach_rate_per_s * elapsed
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, bounds.least, bounds.most, False)
 
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
@@ -893,9 +894,7 @@ class _Arm(DriverRun[command.CommandType]):
             return guarded
 
         out = servo.step(now, guard)
-        # A step that covers less than the time since the joints sent follows a stall, and starts from rest
-        stalled = now - self._sent_at > out.elapsed
-        speeds = np.zeros(len(YAM_JOINT_NAMES)) if stalled else self._stream_speeds
+        speeds = np.zeros(len(YAM_JOINT_NAMES)) if out.stalled else self._stream_speeds
         step = self._servo_kept(sent, out.q - sent, speeds, out.elapsed) if out.elapsed > 0 else np.zeros_like(sent)
         self._command(sent + step, grip, receipt, out.goal, from_servo=True)
         taken = cast(Setpoint, self._setpoint).q
