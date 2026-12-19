@@ -2,6 +2,7 @@
 ``shared_kinematics`` 0.1.2 or later, which carries the WidowX AI tables."""
 
 import pickle
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -9,7 +10,8 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic import geom
+from positronic import geom, keys
+from positronic.cfg import embodiment
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.roboarm import BoxSide, GuardReport, command
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -479,6 +481,24 @@ def test_with_no_guard_a_set_bounds_call_with_a_box_is_refused_and_one_with_none
         bench.set_bounds(DESK).result()
     assert bench.set_bounds(None).result() is None
     assert bench.arm_meta == {}
+
+
+def test_each_arm_of_the_trossen_embodiment_takes_a_box_at_rest(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
+    guards: list[Guard | None] = []
+    robot = trossen_driver.Robot
+
+    def recorded(
+        ip: str, home_joints: Sequence[float], *, base_pose: geom.Transform3D, guard: Guard | None
+    ) -> trossen_driver.Robot:
+        guards.append(guard)
+        return robot(ip, home_joints, base_pose=base_pose, guard=guard)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trossen_driver, 'Robot', recorded)
+        embodiment.trossen.override(cameras={}).instantiate()
+    assert len(guards) == len(keys.BIMANUAL_ARMS)
+    for guard in guards:
+        assert _Bench(world, guard).at_rest().set_bounds(DESK).result() == DESK_HASH
 
 
 def test_a_set_bounds_call_with_a_box_that_the_arm_at_rest_breaks_is_refused_and_keeps_the_box(world):
