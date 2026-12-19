@@ -219,10 +219,10 @@ def test_report_counts_the_context_switches_of_each_phase_across_xdist(tmp_path:
     phases = json.loads(report.read_text())[time_budget.PHASES]
     assert [phase[time_budget.PHASE] for phase in phases] == ['setup', 'call', 'teardown']
     for phase in phases:
-        assert phase[time_budget.CTX_VOLUNTARY] >= 0
-        assert phase[time_budget.CTX_INVOLUNTARY] >= 0
+        assert phase[time_budget.VOLUNTARY_SWITCHES] >= 0
+        assert phase[time_budget.INVOLUNTARY_SWITCHES] >= 0
     call = phases[1]
-    assert call[time_budget.CTX_VOLUNTARY] >= 20
+    assert call[time_budget.VOLUNTARY_SWITCHES] >= 20
 
 
 def test_configure_rejects_subflags_without_enforce_and_missing_table(tmp_path: Path):

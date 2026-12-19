@@ -42,8 +42,8 @@ RUNNER_FACTOR = 'runner_factor'
 
 CPU_SECONDS = 'cpu_seconds'
 WALL_SECONDS = 'wall_seconds'
-CTX_VOLUNTARY = 'ctx_voluntary'
-CTX_INVOLUNTARY = 'ctx_involuntary'
+VOLUNTARY_SWITCHES = 'voluntary_switches'
+INVOLUNTARY_SWITCHES = 'involuntary_switches'
 NODEID = 'nodeid'
 PHASE = 'phase'
 OUTCOME = 'outcome'
@@ -167,8 +167,8 @@ class Usage:
     """Processor seconds and context switches of this process and its reaped children."""
 
     cpu_seconds: float
-    ctx_voluntary: int
-    ctx_involuntary: int
+    voluntary_switches: int
+    involuntary_switches: int
 
     @classmethod
     def now(cls) -> Usage:
@@ -177,15 +177,15 @@ class Usage:
         children = resource.getrusage(resource.RUSAGE_CHILDREN)
         return cls(
             cpu_seconds=spent.user + spent.system + spent.children_user + spent.children_system,
-            ctx_voluntary=own.ru_nvcsw + children.ru_nvcsw,
-            ctx_involuntary=own.ru_nivcsw + children.ru_nivcsw,
+            voluntary_switches=own.ru_nvcsw + children.ru_nvcsw,
+            involuntary_switches=own.ru_nivcsw + children.ru_nivcsw,
         )
 
     def __sub__(self, earlier: Usage) -> Usage:
         return Usage(
             cpu_seconds=self.cpu_seconds - earlier.cpu_seconds,
-            ctx_voluntary=self.ctx_voluntary - earlier.ctx_voluntary,
-            ctx_involuntary=self.ctx_involuntary - earlier.ctx_involuntary,
+            voluntary_switches=self.voluntary_switches - earlier.voluntary_switches,
+            involuntary_switches=self.involuntary_switches - earlier.involuntary_switches,
         )
 
 
@@ -209,8 +209,8 @@ class UsageMeter:
         spent = now - mark
         report = outcome.get_result()
         setattr(report, CPU_SECONDS, spent.cpu_seconds)
-        setattr(report, CTX_VOLUNTARY, spent.ctx_voluntary)
-        setattr(report, CTX_INVOLUNTARY, spent.ctx_involuntary)
+        setattr(report, VOLUNTARY_SWITCHES, spent.voluntary_switches)
+        setattr(report, INVOLUNTARY_SWITCHES, spent.involuntary_switches)
         setattr(item, self.MARK, now)
 
 
@@ -349,8 +349,8 @@ class TimeBudget:
                 PHASE: report.when,
                 CPU_SECONDS: cpu,
                 WALL_SECONDS: report.duration,
-                CTX_VOLUNTARY: getattr(report, CTX_VOLUNTARY, None),
-                CTX_INVOLUNTARY: getattr(report, CTX_INVOLUNTARY, None),
+                VOLUNTARY_SWITCHES: getattr(report, VOLUNTARY_SWITCHES, None),
+                INVOLUNTARY_SWITCHES: getattr(report, INVOLUNTARY_SWITCHES, None),
                 OUTCOME: report.outcome,
             })
         if cpu is None:
