@@ -19,13 +19,16 @@ from platform_client.responses import (
     REPLAY_FIELD,
     REPORT_FIELD,
     STATUS_FIELD,
+    SUMMARY_FIELD,
     ArtifactEntry,
+    Change,
     EndpointOutcome,
     EvalView,
     FinishedSubmissionView,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
+    Success,
 )
 from positronic_evals.evals import EvalRef
 
@@ -34,8 +37,26 @@ from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
 _HEADER_FIELDS = frozenset({ID_FIELD, STATUS_FIELD})
-# The fields of a finished view that `status` prints as plain lines below the others.
-_PLAIN_LINE_FIELDS = frozenset({OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD})
+# The fields of a view that `status` prints as plain lines below the others.
+_PLAIN_LINE_FIELDS = frozenset({OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD, SUMMARY_FIELD})
+
+
+def _success_text(success: Success) -> str:
+    """`3/4 succeeded (75%)`, and `so far` while more verdicts can come."""
+    rate = '' if success.rate is None else f' ({success.rate:.0%})'
+    return f'{success.succeeded}/{success.judged} succeeded{rate}{" so far" if success.provisional else ""}'
+
+
+def _change_text(change: Change) -> str:
+    """`+8.5 points against <alias>`, or against the id of a plan with no alias."""
+    return f'{change.points:+.1f} points against {change.alias or change.reference}'
+
+
+def _summary_lines(row: SubmissionListRow) -> list[str]:
+    """The success and the change of a run, where the platform gives them."""
+    success = [] if row.success is None else [f'Success: {_success_text(row.success)}']
+    change = [] if row.change is None else [f'Change: {_change_text(row.change)}']
+    return success + change
 
 
 def _outcome_line(entry: EndpointOutcome) -> str:
@@ -75,6 +96,8 @@ def status(id: str, platform_url: str | None = None, json: bool = False):
         fields |= view.evals[0].model_dump(mode='json', exclude={EVAL_FIELD, STATUS_FIELD})
     for name, value in fields.items():
         print(f'  {name}: {value}')
+    for line in [] if view.summary is None else _summary_lines(view.summary):
+        print(f'  {line}')
     if isinstance(view, FinishedSubmissionView):
         for line in _finished_lines(view):
             print(f'  {line}')
@@ -105,7 +128,12 @@ def list_submissions(platform_url: str | None = None, json: bool = False):
         alias = f' {row.alias}' if row.alias else ''
         # A run the platform executes itself reports no episode count, so the tail is the rig's.
         episodes = f' {row.episodes.done}/{row.episodes.total} episodes' if row.episodes.total else ''
-        print(f'submission {row.id} {row.received_at:%Y-%m-%d %H:%M} {row.status.name}{named}{alias}{episodes}')
+        success = f' {_success_text(row.success)}' if row.success is not None else ''
+        change = f', {_change_text(row.change)}' if row.change is not None else ''
+        print(
+            f'submission {row.id} {row.received_at:%Y-%m-%d %H:%M} {row.status.name}{named}{alias}{episodes}'
+            f'{success}{change}'
+        )
 
 
 @cfn.config()
