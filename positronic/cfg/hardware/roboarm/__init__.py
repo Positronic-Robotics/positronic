@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
+    from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 
@@ -230,6 +231,15 @@ def box(lower: list[float], upper: list[float]) -> 'Box':
 
 
 @cfn.config()
+def yam_heat_limits(**fields: float) -> 'HeatLimits':
+    """The motor temperatures at which a YAM arm stops and opens again: the YAM levels with ``fields`` of
+    ``HeatLimits`` replaced."""
+    from positronic.drivers.roboarm.yam.heat import DEFAULT_HEAT_LIMITS
+
+    return dataclasses.replace(DEFAULT_HEAT_LIMITS, **fields)
+
+
+@cfn.config()
 def yam_stream(**fields: Any) -> 'StreamTuning':
     """How a streamed target moves a YAM arm: the default stream with ``fields`` of ``StreamTuning`` replaced, and
     ``StreamTuning`` checks each value. See ``positronic/drivers/roboarm/yam/README.md``."""
@@ -311,6 +321,7 @@ yambox_obstacles = yam_obstacles.override(
     obstacles=yam_obstacles,
     attachments=(),
     box=None,
+    heat_limits=yam_heat_limits,
 )
 def yam(
     channel: str,
@@ -327,6 +338,7 @@ def yam(
     obstacles: 'Obstacles',
     attachments: tuple[Attachment, ...],
     box: 'sk.Box | None',
+    heat_limits: 'HeatLimits',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -345,4 +357,5 @@ def yam(
         obstacles=obstacles,
         attachments=attachments,
         box=box,
+        heat_limits=heat_limits,
     )
