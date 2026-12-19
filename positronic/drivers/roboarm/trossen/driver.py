@@ -184,8 +184,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._rest.sent(self._target, clock.now())
         self._goal_time = _STREAM_GOAL_TIME_S
         self._anchor: geom.Transform3D | None = None  # the pose last asked for, which the next steps on from
-        self._grip_wanted = self._grip_at(self._output.joint.gripper.position)
-        self._finger_target = self._grip_metres(self._grip_wanted)  # the finger joint position sent, in m
+        self._finger_target = float(self._output.joint.gripper.position)  # the finger joint position sent, in m
+        self._grip_wanted = self._grip_at(self._finger_target)
         self._arm_unsent, self._grip_unsent = False, False
         # The receipt of the command that asked for the arm setpoint, until the controller takes it
         self._receipt: CommandReceipt | None = None
@@ -269,8 +269,9 @@ class _Arm(DriverRun[command.CommandType]):
             self.complain(f'The controller of the arm at {self.ip} faults on its joint limits: {outside}')
         self._target = self._wanted = self.q
         self._goal_time = _STREAM_GOAL_TIME_S
-        self._grip_wanted = self._grip_at(self._output.joint.gripper.position)
-        self._finger_target = self._grip_metres(self._grip_wanted)
+        # The fingers start where they read, and `advance` paces them to the grip that the reading saturates to
+        self._finger_target = float(self._output.joint.gripper.position)
+        self._grip_wanted = self._grip_at(self._finger_target)
         try:
             self.driver.set_all_modes(trossen_arm.Mode.position)
         # rules-allow: swallowed-error — a link that refuses the mode change reads ERROR, and a new session
