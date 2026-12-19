@@ -104,6 +104,16 @@ jobs:
           --ignore positronic/drivers/roboarm/tests/test_yam_clearance.py
           -- --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
           --enforce-time-budget --time-budget-runner=github-ubuntu
+          --time-budget-report=test-evidence/timings.json --junitxml=test-evidence/tests.xml
+
+      # The name carries the attempt, so a rerun keeps the files of each earlier attempt.
+      - name: Keep the test timings and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-pr-tests-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard }}
+          path: test-evidence/
+          if-no-files-found: warn
 
       - name: Run Dream adapter tests with the SDK
         if: matrix.shard == 0
@@ -143,6 +153,16 @@ jobs:
         run: >-
           uv run pytest --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
           --enforce-time-budget --time-budget-runner=${{ matrix.runner }}
+          --time-budget-report=test-evidence/timings.json --junitxml=test-evidence/tests.xml
+
+      # The name carries the attempt, so a rerun keeps the files of each earlier attempt.
+      - name: Keep the test timings and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-tests-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-py${{ matrix.python }}
+          path: test-evidence/
+          if-no-files-found: warn
 
       - name: Run Dream adapter tests with the SDK
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
