@@ -311,7 +311,7 @@ TROSSEN_D405_SERIALS = {
 }
 
 
-def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch):
+def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch: pytest.MonkeyPatch):
     for serial_env, serial in TROSSEN_D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
 
