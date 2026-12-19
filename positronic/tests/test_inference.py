@@ -300,6 +300,9 @@ def _run_episode(base: str, marks: Path, number: int, verdict: Verdict, update: 
     start = httpx.post(f'{base}/episode/start').raise_for_status()
     mark = marks / f'episode-{number}'
     _wait_for(mark.exists, f'episode {number} to open')
+    refused = httpx.post(f'{base}/run/end')
+    assert refused.status_code == 409
+    assert 'finish the episode first' in refused.json()['detail']
     if update is not None:
         edit = EpisodeInstructionBody(generation=Status.model_validate(start.json()).run.generation, text=update)
         httpx.post(f'{base}/episode/instruction', json=edit.model_dump()).raise_for_status()
@@ -314,9 +317,11 @@ def _run_episode(base: str, marks: Path, number: int, verdict: Verdict, update: 
 
 
 @pytest.mark.timeout(240.0)
-def test_the_web_console_records_each_episode_with_its_instruction_and_verdict(tmp_path):
+def test_the_web_console_records_each_episode_and_end_run_stops_the_whole_command(tmp_path: Path):
     """The whole command, in a process of its own: the page streams the camera, and each episode it starts
-    records the instruction it sent, the override flag, its number, and the operator's verdict."""
+    records the instruction it sent, the override flag, its number, and the operator's verdict. End run waits for
+    the open episode, then stops the World, so each device runs its teardown and the command returns without a
+    signal. A camera tile stays open on the page through it."""
     port = free_port()
     base = f'http://127.0.0.1:{port}'
     marks = tmp_path / 'marks'
@@ -371,6 +376,15 @@ def test_the_web_console_records_each_episode_with_its_instruction_and_verdict(t
             assert all(before < after for before, after in pairwise(times))
             assert np.all(np.diff(camera.timestamps(_CAMERA_FRAME)) > 0)
             last_frame = times[-1][_CAMERA_FRAME]
+
+        with connect(f'ws://127.0.0.1:{port}/video/{keys.WRIST_IMAGE}', open_timeout=10) as tile:
+            assert isinstance(tile.recv(timeout=10), str)
+            ended = httpx.post(f'{base}/run/end')
+            ended.raise_for_status()
+            assert Status.model_validate(ended.json()).run.phase is Phase.RUN_ENDED
+            run.join(timeout=60)
+        assert run.exitcode == 0
+        assert (marks / 'parked').exists()
     finally:
         if run.pid is not None and run.is_alive():
             os.kill(run.pid, signal.SIGINT)
@@ -508,40 +522,3 @@ def test_a_home_that_stops_short_shows_its_error_and_the_next_start_runs(tmp_pat
     [episode] = failed.run.episodes
     assert (episode.outcome, episode.error) == (Outcome.ERROR, f'RuntimeError: {ARM_STOPPED_SHORT}')
     assert [episode.outcome for episode in retried.run.episodes] == [Outcome.ERROR, Outcome.PASS]
-
-
-@pytest.mark.timeout(240.0)
-def test_end_run_waits_for_the_open_episode_and_then_stops_the_whole_command(tmp_path):
-    """End run stops the World, so each device runs its teardown and the command returns without a signal. A camera
-    tile stays open on the page through it."""
-    port = free_port()
-    base = f'http://127.0.0.1:{port}'
-    marks = tmp_path / 'marks'
-    marks.mkdir()
-    run = multiprocessing.get_context('spawn').Process(target=_serve_station, args=(port, tmp_path / 'episodes', marks))
-    run.start()
-    try:
-        _wait_for(lambda: read_status(base), 'the console to answer')
-        httpx.post(f'{base}/episode/start').raise_for_status()
-        _wait_for((marks / 'episode-1').exists, 'episode 1 to open')
-        refused = httpx.post(f'{base}/run/end')
-        assert refused.status_code == 409
-        assert 'finish the episode first' in refused.json()['detail']
-
-        verdict = EndBody(verdict=Outcome.PASS).model_dump(mode='json')
-        httpx.post(f'{base}/episode/end', json=verdict).raise_for_status()
-        _wait_for(lambda: (s := read_status(base)) and s.run.phase is Phase.READY, 'episode 1 to close')
-        with connect(f'ws://127.0.0.1:{port}/video/{keys.WRIST_IMAGE}', open_timeout=10) as tile:
-            assert isinstance(tile.recv(timeout=10), str)
-            ended = httpx.post(f'{base}/run/end')
-            ended.raise_for_status()
-            assert Status.model_validate(ended.json()).run.phase is Phase.RUN_ENDED
-            run.join(timeout=60)
-        assert run.exitcode == 0
-        assert (marks / 'parked').exists()
-    finally:
-        if run.pid is not None and run.is_alive():
-            os.kill(run.pid, signal.SIGINT)
-        run.join(timeout=120)
-        if run.is_alive():
-            run.kill()
