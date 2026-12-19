@@ -533,7 +533,6 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         where the SDK gives no right view."""
         right, size = sl.Mat(), sl.Resolution(*right_size)
         if (result := camera.retrieve_image(right, sl.VIEW.RIGHT, sl.MEM.CPU, size)) != sl.ERROR_CODE.SUCCESS:
-            # The next grab tries again
             logger.error('Camera %s gave no right view of a frame: %s. It sends no frame.', self._serial_number, result)
             return None
         rgb = right.get_data()[:, :, [2, 1, 0]]

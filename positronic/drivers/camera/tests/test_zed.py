@@ -303,10 +303,6 @@ class DroppingSdk:
         return ErrorCode.INVALID_FUNCTION_CALL
 
 
-# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
-ZERO_FILL_BGRA = (0, 135, 0, 255)
-
-
 RIGHT_VIEW = 'right'
 
 
@@ -332,6 +328,10 @@ def _nearest(image: np.ndarray, size: types.SimpleNamespace) -> np.ndarray:
     rows = np.arange(size.height) * image.shape[0] // size.height
     columns = np.arange(size.width) * image.shape[1] // size.width
     return image[np.ix_(rows, columns)]
+
+
+# The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
+ZERO_FILL_BGRA = (0, 135, 0, 255)
 
 
 def _torn(scene: np.ndarray) -> np.ndarray:
