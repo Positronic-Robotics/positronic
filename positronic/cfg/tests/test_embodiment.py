@@ -426,8 +426,8 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             attachments=(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(
-            '192.168.1.4',
             '192.168.1.5',
+            '192.168.1.4',
             mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),
             guard=dict.fromkeys(keys.BIMANUAL_ARMS),
             cameras={},
