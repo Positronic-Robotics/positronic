@@ -43,11 +43,6 @@ logger = logging.getLogger(__name__)
 _END_EFFECTOR = trossen_arm.StandardEndEffector.wxai_v0_leader
 
 
-def _connect(ip: str) -> Any:
-    """Open the controller of a leader arm and take ownership of it."""
-    return connect(ip, _END_EFFECTOR)
-
-
 class _Arm:
     """The controller handle of one leader arm, the last joints read from it, and the fault it holds."""
 
@@ -203,6 +198,11 @@ class _Arm:
         # rules-allow: swallowed-error — the run ends either way, and `opened` still sets the arm idle
         except (DeviceFault, TimeoutError) as exc:
             logger.error(f'The leader at {self._ip} did not park at rest: {exc}')
+
+
+def _connect(ip: str) -> Any:
+    """Open the controller of a leader arm and take ownership of it."""
+    return connect(ip, _END_EFFECTOR)
 
 
 class Leader(pimm.ControlSystem):
