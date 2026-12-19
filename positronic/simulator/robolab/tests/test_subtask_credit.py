@@ -107,19 +107,19 @@ class _Chains:
         return sum(sum(s for _c, s in chains[g][: self.position[g]]) for g in chains) / len(chains)
 
 
-def _first_step_score(subtask: _Subtask, world: _World) -> float:
-    """The score of a ``logical='all'`` subtask after the first step of RoboLab's chain machine."""
-    chains = _Chains(subtask)
-    chains.step(world)
-    return chains.score
-
-
 # The conditions that each reset scene satisfies: the gripper touches no object, and orange_02 starts on the plate.
 _AT_RESET = {
     'BananasOutOfBinTask': (_bananas_out_of_bin, {('object_dropped', 'banana_02'), ('object_dropped', 'banana_04')}),
     'FruitsOrangesOnPlateTask': (_fruits_oranges_on_plate, {('object_on_top', 'orange_02')}),
     'RubiksCubeRightOfBowlTask': (_rubiks_cube_right_of_bowl, {('object_dropped', 'rubiks_cube')}),
 }
+
+
+def _first_step_score(subtask: _Subtask, world: _World) -> float:
+    """The score of a ``logical='all'`` subtask after the first step of RoboLab's chain machine."""
+    chains = _Chains(subtask)
+    chains.step(world)
+    return chains.score
 
 
 @pytest.mark.parametrize(
