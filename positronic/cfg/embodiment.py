@@ -249,7 +249,7 @@ def trossen(
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }
-    return bimanual('trossen', arms, cameras)
+    return bimanual('trossen', arms, cameras, idle_park_inputs=tuple(arm.idle_park_on for arm in arms.values()))
 
 
 @cfn.config(

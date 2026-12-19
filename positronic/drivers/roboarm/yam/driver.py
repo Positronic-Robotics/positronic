@@ -43,6 +43,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
+from ..idle_park import IdleTimer
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..motion import Motion
@@ -1692,7 +1693,8 @@ class _Serving:
     # Why a start or a park did not arrive, or why the open holds the arm where it lies; None once the arm reaches the
     # start pose. While set, no idle park and no park for ``power_off`` moves the arm.
     failed_move: Exception | None
-    idle_since: float | None = None
+    # Counts nothing for an arm held where it lies, until a command
+    idle: IdleTimer = field(default_factory=lambda: IdleTimer(None))
     parking: Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]] | None = None
 
 
@@ -1882,13 +1884,6 @@ class Robot(pimm.ControlSystem):
         self._gripper_force_cap_n = self._checked_gripper_force_cap(self.gripper_force_cap_n.value)
         return self._gripper_force_cap_n
 
-    def _should_park(self, idle_since: float | None, now: float) -> bool:
-        return (
-            idle_since is not None
-            and self._park_after_idle_s is not None
-            and now - idle_since >= self._park_after_idle_s
-        )
-
     @staticmethod
     @contextlib.contextmanager
     def _answer_failed_setup(asked: pimm.calls.Call | command.CommandType | None) -> Iterator[None]:
@@ -1940,7 +1935,7 @@ class Robot(pimm.ControlSystem):
         if held is not None:
             return _Serving(*arm.hold_where_it_lies(held))
         joints, grip, missed = yield from arm.go_to_start()
-        return _Serving(joints, grip, missed, idle_since=clock.now())
+        return _Serving(joints, grip, missed, IdleTimer(clock.now()))
 
     def _drive_chain(
         self,
@@ -2190,7 +2185,7 @@ class Robot(pimm.ControlSystem):
             serving.parking.close()
             serving.parking = None
         serving.goal, serving.grip_target, serving.failed_move = yield from arm.park(arm.read_grip(arm.observations()))
-        serving.idle_since = None
+        serving.idle.parked()
 
     @staticmethod
     @contextlib.contextmanager
@@ -2220,7 +2215,7 @@ class Robot(pimm.ControlSystem):
                     serving.parking = None
                 serving.goal, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
                 self._refuse_bounds_calls()
-                serving.idle_since = clock.now()
+                serving.idle.commanded(clock.now())
                 missed = serving.failed_move
         self._answer_start_calls(asked, missed)
 
@@ -2239,13 +2234,12 @@ class Robot(pimm.ControlSystem):
                 serving.parking.close()
                 serving.parking = None
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
-                serving.idle_since = clock.now()
+                serving.idle.commanded(clock.now())
             if grip is not None:
                 serving.grip_target = grip
-                serving.idle_since = clock.now()
-            # A park that ended leaves ``idle_since`` None until a command, so the arm does not park again.
-            if idle_park_off and serving.idle_since is not None:
-                serving.idle_since = clock.now()
+                serving.idle.commanded(clock.now())
+            if idle_park_off:
+                serving.idle.switched_off(clock.now())
             return asked, receipt, arm.observations()[_JOINT_POS]
 
     def _dispatch(
@@ -2269,15 +2263,15 @@ class Robot(pimm.ControlSystem):
         elif isinstance(asked, pimm.calls.Call):
             serving.goal, serving.grip_target = yield from arm.sync_move(asked, q, receipt)
             self._refuse_bounds_calls()
-            serving.idle_since = clock.now()
+            serving.idle.commanded(clock.now())
         elif asked is not None:
             with log_failure(asked):
                 serving.goal = arm.streamed_goal(asked, q)
                 taken = receipt
-            serving.idle_since = clock.now()
-        elif serving.failed_move is None and self._should_park(serving.idle_since, clock.now()):
+            serving.idle.commanded(clock.now())
+        elif serving.failed_move is None and serving.idle.due(clock.now(), self._park_after_idle_s):
             serving.parking = arm.park(arm.read_grip(arm.observations()))
-            serving.idle_since = None
+            serving.idle.parked()
         return taken
 
     @staticmethod

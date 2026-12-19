@@ -1,6 +1,7 @@
 """What the Trossen driver puts on the link, and what a caller waiting on a move hears."""
 
 import logging
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -791,6 +792,92 @@ def _answered(loop, answer, ticks: int = 400) -> None:
             return
         next(loop)
     raise AssertionError('the call got no answer')
+
+
+IDLE_S = 60.0  # the idle time after which a run parks the arm, by default
+
+
+def _joints(arm: FakeArm) -> np.ndarray:
+    return np.asarray(arm.get_robot_output().joint.arm.positions)
+
+
+def _idle(clock: MockClock, loop: Iterator[pimm.Command], seconds: float) -> None:
+    clock.advance(seconds)
+    _settle(loop)
+
+
+def test_an_arm_with_no_command_parks_at_rest_after_the_idle_time_and_stays_in_position_mode():
+    arm, clock = FakeArm(), MockClock()
+    _, _, loop = _driven(arm, clock)
+    _settle(loop)
+
+    _idle(clock, loop, IDLE_S - 1)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    _idle(clock, loop, 1)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position
+
+
+def test_a_command_starts_the_idle_time_again():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _settle(loop)
+
+    clock.advance(IDLE_S - 1)
+    commands.push(command.JointPosition(JOGGED))
+    _settle(loop)
+    _idle(clock, loop, IDLE_S - 1)
+    np.testing.assert_allclose(_joints(arm), JOGGED, atol=0.1)
+    _idle(clock, loop, 1)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_idle_park_turned_on_again_parks_after_the_idle_time_counted_from_then():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    switch = ManualCommandReceiver()
+    driver.idle_park_on._bind(switch)
+    switch.push(False)
+    _settle(loop)
+
+    _idle(clock, loop, IDLE_S + 1)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    switch.push(True)
+    _idle(clock, loop, IDLE_S - 1)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    _idle(clock, loop, 1)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_arm_parks_once_and_a_ready_call_takes_it_home_again(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    _settle(loop)
+    _idle(clock, loop, IDLE_S)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+    written = len(arm.goals)
+
+    _idle(clock, loop, 2 * IDLE_S)
+    assert len(arm.goals) == written
+
+    home = caller(None)
+    _answered(loop, home)
+    home.result()
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_a_run_with_no_idle_time_does_not_park_the_arm():
+    arm, clock = FakeArm(), MockClock()
+    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), park_after_idle_s=None, connect=lambda ip: arm)
+    loop = driver.run(StopFlag(), clock)
+    _settle(loop)
+
+    _idle(clock, loop, 10 * IDLE_S)
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
 
 
 def test_a_ready_call_answers_once_the_arm_is_home_and_with_the_error_while_the_link_is_down(world):
