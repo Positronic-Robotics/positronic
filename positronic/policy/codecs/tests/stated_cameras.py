@@ -1,8 +1,7 @@
 """A check that each codec preset of a module states, as needs, each camera that its encoding reads.
 
-A client drops each image that the needs of a server do not name, where those needs name an image. A codec that reads
-a camera it does not state then loses that camera as soon as another codec of its stack states a camera. Each module
-of codec presets, in core and in each vendor, runs ``check_presets`` in its tests.
+Where the needs of a server name an image, the client drops each image that they do not name. The tests of each module
+of codec presets, in core and in each vendor, run ``check_presets``.
 """
 
 import inspect
