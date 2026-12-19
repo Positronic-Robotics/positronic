@@ -1344,6 +1344,15 @@ class Robot(pimm.ControlSystem):
         }
 
     @functools.cached_property
+    def _joint_speed_limits(self) -> 'sk.JointSpeedLimits':
+        """The FR3 joint speed curve: the speed limit of each joint, and how it falls near the joint range."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        joint_speed = sk.arm_table('fr3').joint_speed
+        assert joint_speed is not None, 'the FR3 table of shared-kinematics has no joint speed curve'
+        return joint_speed.limits()
+
+    @functools.cached_property
     def _robot(self) -> pf.Robot:
         """The libfranka handle, connected on first use."""
         return pf.Robot(
@@ -1354,15 +1363,6 @@ class Robot(pimm.ControlSystem):
             joint_speed_limits=self._joint_speed_limits,
             **({} if self._guard is None else self._guard_arguments(self._guard, self._box)),
         )
-
-    @functools.cached_property
-    def _joint_speed_limits(self) -> 'sk.JointSpeedLimits':
-        """The FR3 joint speed curve: the speed limit of each joint, and how it falls near the joint range."""
-        import shared_kinematics as sk  # noqa: PLC0415
-
-        joint_speed = sk.arm_table('fr3').joint_speed
-        assert joint_speed is not None, 'the FR3 table of shared-kinematics has no joint speed curve'
-        return joint_speed.limits()
 
     def _forget_connection(self) -> None:
         """Drop the libfranka handle, so that the next connection opens a new one."""
