@@ -430,6 +430,48 @@ def test_a_run_ends_by_putting_the_arm_back_on_it():
     assert arm.cleaned_up
 
 
+def test_a_world_that_stops_waits_for_the_arm_to_reach_rest():
+    """The World runs the shutdown of the driver to its end. A loop that it closes sets the arm idle where it stands."""
+    arm = FakeArm()
+    robot = trossen_driver.Robot('192.168.1.4', HOME.tolist(), connect=lambda ip: arm)
+    with pimm.World(virtual_time=True) as world:
+        loop = world.start([robot])
+        _homed(loop)
+
+    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+
+
+class _FailsOnce(FakeArm):
+    """An arm whose next read raises ``fault`` once."""
+
+    def __init__(self):
+        super().__init__()
+        self.fault: Exception | None = None
+
+    def get_robot_output(self):
+        if (fault := self.fault) is not None:
+            self.fault = None
+            raise fault
+        return super().get_robot_output()
+
+
+def test_a_run_that_fails_puts_the_arm_back_at_rest_and_raises():
+    arm = _FailsOnce()
+    _, _, loop = _driven(arm)
+    _homed(loop)
+
+    arm.fault = ValueError('a reading the driver cannot take')
+    with pytest.raises(ValueError, match='cannot take'):
+        _drain(loop)
+
+    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    assert arm.cleaned_up
+
+
 def test_a_streamed_joint_command_reaches_the_arm():
     arm = FakeArm()
     driver, _, loop = _driven(arm)

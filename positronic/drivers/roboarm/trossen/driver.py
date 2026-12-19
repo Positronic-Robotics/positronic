@@ -811,7 +811,13 @@ class Robot(pimm.ControlSystem):
     controller, so this driver carries the ``grip``/``target_grip``/``sync_grip`` ports (SO-101 precedent). A run sends
     on ``arm_meta`` the workspace box that the guard holds, or an empty dict for no box, at its start and after each
     ``set_bounds`` call that the arm applies.
+
+    A run that stops or fails parks the arm at rest before it sets the arm idle. The World waits for the park, and
+    the process of the driver ignores SIGINT and SIGTERM, so a stop signal cannot cut the park short.
     """
+
+    # The park at rest runs to its end: idle anywhere else, the arm falls
+    shutdown_policy = pimm.ShutdownPolicy.WAIT_FOR_COMPLETION
 
     def __init__(
         self,
@@ -928,36 +934,46 @@ class Robot(pimm.ControlSystem):
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
                 self._emit_arm_meta(guard)
-                yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
-                for call in self.set_bounds.incoming():
-                    call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
-
-                while not should_stop.value:
-                    arm.read()
-                    for call in self.set_bounds.incoming():
-                        self._set_bounds(arm, guard, call)
-                    for call in self.ready.incoming():
-                        if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
-                            yield from arm.going_home(self._home_joints, once=True)
-                        self._ready(arm, call)
-                    if arm.link_down:
-                        arm.recover()  # get the arm back first, so the state that goes out says where it is
-                        arm.settle()
-                    elif not arm.controlled:  # the arm was too fast to take when the session opened
-                        arm.take_control()
-                    elif arm.overspeed:  # a joint past its limit faults the controller and drops the arm
-                        arm.stand_down()
-                        arm.settle()
-                    else:
-                        arm.drive()
-                    arm.publish()
-                    arm.moves.answer()
-                    arm.fingers.answer()
-                    yield arm.limiter.wait()
-
+                fault: Exception | None = None
+                try:
+                    yield from self._serve(arm, guard, should_stop)
+                except Exception as exc:
+                    fault = exc
+                    logger.exception(f'The driver of the arm at {self._ip} failed; parking the arm before it goes idle')
                 # The controller holds the arm only at rest; `_opened` sets it idle, and idle anywhere else
                 # is an arm that falls.
                 yield from arm.parking()
+                if fault is not None:
+                    raise fault
+
+    def _serve(self, arm: _Arm, guard: TrossenGuard | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
+        """Take the arm to the pose a run opens at, then drive it each tick until the run stops."""
+        yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
+        for call in self.set_bounds.incoming():
+            call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
+
+        while not should_stop.value:
+            arm.read()
+            for call in self.set_bounds.incoming():
+                self._set_bounds(arm, guard, call)
+            for call in self.ready.incoming():
+                if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
+                    yield from arm.going_home(self._home_joints, once=True)
+                self._ready(arm, call)
+            if arm.link_down:
+                arm.recover()  # get the arm back first, so the state that goes out says where it is
+                arm.settle()
+            elif not arm.controlled:  # the arm was too fast to take when the session opened
+                arm.take_control()
+            elif arm.overspeed:  # a joint past its limit faults the controller and drops the arm
+                arm.stand_down()
+                arm.settle()
+            else:
+                arm.drive()
+            arm.publish()
+            arm.moves.answer()
+            arm.fingers.answer()
+            yield arm.limiter.wait()
 
 
 class _FakeTrossen:
