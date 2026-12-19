@@ -510,7 +510,9 @@ def test_a_failed_inference_names_the_type_of_its_error(stub_server):
         session.close()
 
 
-def test_a_server_s_error_answer_holds_the_answer_of_the_server(stub_server):
+def test_a_server_s_error_answer_holds_the_answer_of_the_server(
+    stub_server: tuple[str, int, PolicyServer, MagicMock],
+) -> None:
     host, port, _server, policy = stub_server
     policy.side_effect = [RuntimeError('shape mismatch')]
     session = InferenceClient(
