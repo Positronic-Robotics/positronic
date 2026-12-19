@@ -4184,6 +4184,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
             'b': [0.0, 0.0, 0.2],
             'radius': 0.02,
             'self_clearance': None,
+            'pairs_with': None,
         }
     ]
 

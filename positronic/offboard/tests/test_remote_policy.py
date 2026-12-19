@@ -901,15 +901,15 @@ class TestADroppedConnectionReconnects:
 
         assert len(fake.dials) == 1
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_a_live_frame_never_reopens_after_a_dropped_first_reply(self):
-
         initial = _connection(_ready('first', {LIVE_FRAME_TIMEOUT_S: 0.5}), wire.PeerDisconnected('dropped'))
         fake = _FakeWire(initial, _connection(_ready('second')))
         session = InferenceClient(fake, _ADDRESS).new_session()
         with pytest.raises(wire.PeerDisconnected, match='dropped'):
             session.infer({'image': 'test'})
         assert len(fake.dials) == 1
-        assert 0 < initial.recv.call_args.kwargs['timeout'] <= 0.5
+        assert initial.recv.call_args.kwargs['timeout'] == 0.5
 
     def test_a_new_session_that_declares_other_metadata_is_refused(self):
         """The caller built its stack from the first handshake, and the episode records it."""

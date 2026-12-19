@@ -51,6 +51,28 @@ DROID_WRIST_CAMERA = Attachment(
     radius=0.023,
     self_clearance=0.005,
 )
+# The ZED X One GS wrist camera of a YAM arm and its bracket, placed from recorded views to about 10 mm.
+# Links 3 and 4 overlap them in poses that the arm takes, so they pair with the base and links 1 and 2 only.
+YAM_WRIST_CAMERA = Attachment(
+    name='wrist_camera',
+    mount_type='zed_x_one_gs',
+    link='link6',
+    a=(-0.068, 0.0, -0.059),
+    b=(-0.101, 0.0, -0.015),
+    radius=0.028,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
+YAM_WRIST_CAMERA_BRACKET = Attachment(
+    name='wrist_camera_bracket',
+    mount_type='zed_x_one_gs',
+    link='link6',
+    a=(-0.066, 0.0, -0.031),
+    b=(-0.035, 0.0, -0.008),
+    radius=0.016,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
 
 
 @cfn.config(
@@ -287,6 +309,7 @@ yambox_obstacles = yam_obstacles.override(
     stream=yam_stream,
     motion=yam_motion,
     obstacles=yam_obstacles,
+    attachments=(),
     box=None,
 )
 def yam(
@@ -302,6 +325,7 @@ def yam(
     stream: 'StreamTuning',
     motion: Motion,
     obstacles: 'Obstacles',
+    attachments: tuple[Attachment, ...],
     box: 'sk.Box | None',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
@@ -319,5 +343,6 @@ def yam(
         stream=stream,
         motion=motion,
         obstacles=obstacles,
+        attachments=attachments,
         box=box,
     )
