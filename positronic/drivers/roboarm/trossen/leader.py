@@ -210,6 +210,9 @@ class Leader(pimm.ControlSystem):
     A ``sync_move`` call drives the arm joints to a pose at the pace of a planned move, and then frees them again.
     """
 
+    # The park at rest runs to its end: an arm that goes idle anywhere else can fall
+    shutdown_policy = pimm.ShutdownPolicy.WAIT_FOR_COMPLETION
+
     def __init__(self, ip: str, *, connect: Callable[[str], Any] = _connect) -> None:
         """
         :param ip: Address of the arm controller.

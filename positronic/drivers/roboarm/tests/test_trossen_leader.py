@@ -264,6 +264,19 @@ def test_a_run_that_stops_parks_the_arm_at_rest_and_then_sets_it_idle():
     assert arm.cleaned_up
 
 
+def test_a_world_that_stops_waits_for_the_leader_to_reach_rest():
+    """A loop that the World closes sets the arm idle where the hand left it, and idle holds the arm up only at rest."""
+    arm = HandHeldArm()
+    leader = trossen_leader.Leader('192.168.1.3', connect=lambda _ip: arm)
+    with pimm.World(virtual_time=True) as world:
+        loop = world.start([leader])
+        next(loop)
+
+    np.testing.assert_allclose(arm.arm_goals[-1], np.zeros(6))
+    assert arm.mode is Mode.idle
+    assert arm.cleaned_up
+
+
 def test_a_run_that_stops_with_the_link_down_does_not_drive_the_arm_and_still_closes_the_session():
     arm = HandHeldArm()
     bench = Bench(arm)
