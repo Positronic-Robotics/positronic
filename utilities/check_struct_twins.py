@@ -25,12 +25,6 @@ from typing import NamedTuple
 from utilities.struct_twins import RULE, Ref, Struct, Tree, files_at, git_answer, git_paths, marked, score
 
 MIN_SCORE = 0.8
-RULE_LINE = 'Rule: a new struct does not copy the field names of another struct.'
-FIX = (
-    'Fix: use the existing type, or make one type that both sides import. Where the two are not one value, '
-    'put `# NOLINT(dup_struct): <reason that names the other struct>` on the class line of one of them. '
-    'Remove an entry of the list whose pair no longer matches; the list takes no new entry.'
-)
 
 
 class Pair(NamedTuple):
@@ -209,6 +203,13 @@ def main(argv: list[str] | None = None) -> int:
     listed, base = list_entries(listing, rev, cwd) if listing else ([], [])
     return check(trees, listed, base, listing.name if listing else '')
 
+
+RULE_LINE = 'Rule: a new struct does not copy the field names of another struct.'
+FIX = (
+    'Fix: use the existing type, or make one type that both sides import. Where the two are not one value, '
+    'put `# NOLINT(dup_struct): <reason that names the other struct>` on the class line of one of them. '
+    'Remove an entry of the list whose pair no longer matches; the list takes no new entry.'
+)
 
 if __name__ == '__main__':
     status = main()
