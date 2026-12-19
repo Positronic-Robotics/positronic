@@ -20,6 +20,7 @@ from platform_client.enums import (
     CameraVantage,
     EndpointKind,
     ErrorCode,
+    Executor,
     KeyStatus,
     OnExhausted,
     Placement,
@@ -105,6 +106,8 @@ CAMERA_VANTAGE_VALUES = {'INVALID': 0, 'droid': 1, 'phail': 2}
 
 REQUEST_TYPE_VALUES = {'INVALID': 0, 'nebius_competition': 1, 'private_eval': 2}
 
+EXECUTOR_VALUES = {'INVALID': 0, 'sim': 1, 'rig': 2}
+
 RIG_SHAPE_VALUES = {'INVALID': 0, 'franka': 1, 'yam': 2, 'molmospaces': 4, 'robolab': 5, 'abc': 6, 'trossen': 7}
 
 START_POSE_VALUES = {
@@ -137,6 +140,7 @@ PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (Placement, PLACEMENT_VALUES),
     (CameraVantage, CAMERA_VANTAGE_VALUES),
     (RequestType, REQUEST_TYPE_VALUES),
+    (Executor, EXECUTOR_VALUES),
     (RigShape, RIG_SHAPE_VALUES),
     (StartPose, START_POSE_VALUES),
     (TeleopOperator, TELEOP_OPERATOR_VALUES),

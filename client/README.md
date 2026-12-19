@@ -408,6 +408,13 @@ as the account that filed the plan, or as a member of the organization it was fi
 signed URL for each file. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
 
+Each row of `submissions.list` carries `kind`, `sim` or `rig`, and `success`: the judged episodes and the
+successful ones. `provisional` is true while the run is not done. A rig plan with a report also carries `change`,
+its success rate minus the rate of the earlier plan that the report compares with, in percentage points. The row
+also carries `reason`, `report`, `replay` and `report_versions`, the delivered reports of a rig plan, oldest first. Each view of
+`submissions.get` carries the same row in `summary`. A platform that does not send these fields leaves them absent.
+`positronic eval list` and `positronic eval status` print the success and the change.
+
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
 `episodes_total`, and for each task the count per endpoint, the cap, the preset, each side, the
 vantage, the clutter objects and the episode order. An endpoint that states its own cap or preset
