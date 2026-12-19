@@ -90,6 +90,11 @@ class Motion:
         if duration > 10 or math.ceil(duration * self.fps) / self.fps + 1 / self.fps > 10:
             raise ValueError('Motion limits must fit one segment within a 10 second trajectory')
 
+    @property
+    def grip_hold_steps(self) -> int:
+        """The number of frames that the hand holds still at a waypoint that changes the gripper."""
+        return math.ceil(self.grip_hold * self.fps)
+
     def _clamp(self, start: geom.Transform3D, target: Waypoint) -> Waypoint:
         end = target.pose
         offset = end.translation - start.translation
@@ -141,7 +146,7 @@ class Motion:
             parts.append(self._segment(starts, targets))
             if any(target.gripper != held[arm].gripper for arm, target in targets.items()):
                 hold = self._commands({arm: target.pose for arm, target in targets.items()}, targets)
-                parts.append([hold] * math.ceil(self.grip_hold * self.fps))
+                parts.append([hold] * self.grip_hold_steps)
             bounded.append(targets)
             starts = {arm: target.pose for arm, target in targets.items()}
             held = targets
