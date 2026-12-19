@@ -1,4 +1,9 @@
-"""A streamed pose moves the Trossen arm a capped step a tick, and as near to the pose as its posture allows."""
+"""A streamed pose moves the Trossen arm a capped step a tick, and as near to the pose as its posture allows.
+
+``TROSSEN_FOLLOW_SEEDS`` sets the count of random poses (default 3); the nightly YAM harness job runs 12.
+"""
+
+import os
 
 import numpy as np
 import pytest
@@ -16,6 +21,7 @@ TICKS_PER_POSE = 10  # each pose of the path is sent on 10 ticks of the 100 Hz l
 SETTLE_TICKS = 300  # and the last one on 300 ticks more
 STEP_M = 0.02  # a straight path at 0.2 m/s
 NEAR_M = 0.01  # how much nearer to the pose the posture of the arm may reach than the arm does
+SEEDS = int(os.environ.get('TROSSEN_FOLLOW_SEEDS', '3'))
 
 
 def _streamed(path: list[geom.Transform3D]) -> tuple[np.ndarray, np.ndarray]:
@@ -59,7 +65,7 @@ def _line(start: geom.Transform3D, goal: geom.Transform3D) -> list[geom.Transfor
     ]
 
 
-@pytest.mark.parametrize('seed', range(12))
+@pytest.mark.parametrize('seed', range(SEEDS))
 def test_a_streamed_line_to_a_random_pose_moves_the_arm_smoothly_as_near_as_its_posture_reaches(seed):
     rng = np.random.default_rng(seed)
     while (goal := KIN.fk(rng.uniform(KIN.lower, KIN.upper))).translation[2] < 0.05:  # above the table
