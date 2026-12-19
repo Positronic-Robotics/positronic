@@ -12,28 +12,6 @@ from utilities import struct_twins
 ARM = 'from dataclasses import dataclass\n\n\n@dataclass\nclass Arm:\n    pose: list\n    grip: float\n'
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
-
-
-def _repo(root: Path) -> Path:
-    root.mkdir(parents=True)
-    _git(root, 'init', '-q')
-    for key, value in (('user.email', 't@t'), ('user.name', 't'), ('commit.gpgsign', 'false')):
-        _git(root, 'config', key, value)
-    _git(root, 'config', 'remote.origin.url', 'https://github.com/org/app.git')
-    return root
-
-
-def _commit(root: Path, files: dict[str, str]) -> str:
-    for path, text in files.items():
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_text(text)
-    _git(root, 'add', '-A')
-    _git(root, 'commit', '-qm', 'change')
-    return _git(root, 'rev-parse', 'HEAD')
-
-
 def _tree_structs(files: dict[str, str]) -> dict[str, struct_twins.Struct]:
     tree = struct_twins.Tree.__new__(struct_twins.Tree)
     tree.name = 'repo'
@@ -132,6 +110,28 @@ def test_a_class_is_found_in_each_statement_list_with_each_line_end(newline: str
     found = struct_twins.classes_of(NESTED.replace('\n', newline).encode(), 'm.py')
     assert [raw.name for raw in found] == NESTED_NAMES
     assert [raw.line for raw in found] == [1, 4, 11, 16, 21]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _repo(root: Path) -> Path:
+    root.mkdir(parents=True)
+    _git(root, 'init', '-q')
+    for key, value in (('user.email', 't@t'), ('user.name', 't'), ('commit.gpgsign', 'false')):
+        _git(root, 'config', key, value)
+    _git(root, 'config', 'remote.origin.url', 'https://github.com/org/app.git')
+    return root
+
+
+def _commit(root: Path, files: dict[str, str]) -> str:
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-qm', 'change')
+    return _git(root, 'rev-parse', 'HEAD')
 
 
 def _parallel_tree(root: Path) -> tuple[Path, list[PurePosixPath]]:

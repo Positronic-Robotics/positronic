@@ -28,8 +28,6 @@ from utilities.check_channel_reads import is_test
 from utilities.check_int_enum_zero import ignored_names
 
 RULE = 'struct-twin'
-STRUCT_BASES = frozenset({'BaseModel', 'RootModel', 'NamedTuple', 'TypedDict', 'BaseSettings'})
-ENUM_BASES = frozenset({'Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag'})
 
 
 class Kind(enum.Enum):
@@ -45,11 +43,6 @@ class Kind(enum.Enum):
         return list(Kind).index(self)
 
 
-STATEMENT_LISTS = ('body', 'orelse', 'finalbody', 'handlers', 'cases')
-HAS_CLASS = re.compile(rb'\bclass\b')  # a class statement holds the word, whatever its line ends and bytes before it
-NOLINT = re.compile(r'#\s*NOLINT\(dup_struct\):?(.*)')
-WORKERS = 4  # the most processes that read a tree: a shared host keeps its other cores
-FILES_PER_WORKER = 64  # a process for fewer files costs more than it saves
 logger = logging.getLogger(__name__)
 
 
@@ -144,6 +137,9 @@ def _last(name: str) -> str:
     return name.rsplit('.', 1)[-1]
 
 
+NOLINT = re.compile(r'#\s*NOLINT\(dup_struct\):?(.*)')
+
+
 def _nolint(node: ast.ClassDef, lines: list[str]) -> str | None:
     """The reason of a NOLINT comment on the header of `node`, or on a comment line just above it."""
     first = min([d.lineno for d in node.decorator_list] + [node.lineno])
@@ -151,6 +147,10 @@ def _nolint(node: ast.ClassDef, lines: list[str]) -> str | None:
     span = [*above, *range(first, max(node.lineno, node.body[0].lineno - 1) + 1)]
     found = [m.group(1).strip() for n in span if (m := NOLINT.search(lines[n - 1]))]
     return ' '.join(found) if found else None
+
+
+STRUCT_BASES = frozenset({'BaseModel', 'RootModel', 'NamedTuple', 'TypedDict', 'BaseSettings'})
+ENUM_BASES = frozenset({'Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag'})
 
 
 def _raw_class(node: ast.ClassDef, name: str, lines: list[str]) -> RawClass:
@@ -197,6 +197,10 @@ def _spans_a_line(node: ast.AST, lines: list[int]) -> bool:
     return at < len(lines) and lines[at] <= last
 
 
+HAS_CLASS = re.compile(rb'\bclass\b')  # a class statement holds the word, whatever its line ends and bytes before it
+STATEMENT_LISTS = ('body', 'orelse', 'finalbody', 'handlers', 'cases')
+
+
 def classes_of(source: bytes, where: str) -> list[RawClass]:
     """Every class in `source`, nested ones too. A file that does not parse gives none and an error in the log."""
     if not HAS_CLASS.search(source):
@@ -228,13 +232,17 @@ def classes_in(root: Path, path: PurePosixPath) -> list[RawClass]:
     return classes_of(file.read_bytes(), str(path)) if file.is_file() else []
 
 
+def cores() -> int:
+    """The number of cores that this process may run on."""
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+
+
 def _classes_in_each(root: Path, paths: list[PurePosixPath]) -> list[list[RawClass]]:
     return [classes_in(root, path) for path in paths]
 
 
-def cores() -> int:
-    """The number of cores that this process may run on."""
-    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+WORKERS = 4  # the most processes that read a tree: a shared host keeps its other cores
+FILES_PER_WORKER = 64  # a process for fewer files costs more than it saves
 
 
 def read_classes(
@@ -276,18 +284,6 @@ def tree_name(root: Path) -> str:
 
 
 ClassAt = tuple[PurePosixPath, RawClass]  # a class and the file that holds it
-
-
-def _merge(orders: list[list[ClassAt]]) -> list[ClassAt] | None:
-    """The C3 merge of `orders`, as Python merges the orders of the bases of a class, or None where none is."""
-    merged, orders = [], [order for order in orders if order]
-    while orders:
-        head = next((o[0] for o in orders if not any(o[0] in rest[1:] for rest in orders)), None)
-        if head is None:
-            return None
-        merged.append(head)
-        orders = [rest for order in orders if (rest := order[1:] if order[0] == head else order)]
-    return merged
 
 
 class Tree:
@@ -342,6 +338,18 @@ class Tree:
         hits = [(at, near[0])] if near else [h for h in by_name.get(_last(name), []) if self._in_module(name, h[0])]
         return hits[0] if len(hits) == 1 else None
 
+    @staticmethod
+    def _merge(orders: list[list[ClassAt]]) -> list[ClassAt] | None:
+        """The C3 merge of `orders`, as Python merges the orders of the bases of a class, or None where none is."""
+        merged, orders = [], [order for order in orders if order]
+        while orders:
+            head = next((o[0] for o in orders if not any(o[0] in rest[1:] for rest in orders)), None)
+            if head is None:
+                return None
+            merged.append(head)
+            orders = [rest for order in orders if (rest := order[1:] if order[0] == head else order)]
+        return merged
+
     def _order(self, class_at: ClassAt, files: dict, by_name: dict, done: dict, entered: set) -> list[ClassAt]:
         """`class_at` and the classes it inherits from, in Python's method resolution order.
 
@@ -353,7 +361,7 @@ class Tree:
             bases = [b for n in raw.bases if (b := self._base(n, path, raw.name, files, by_name)) and b not in entered]
             orders = [self._order(base, files, by_name, done, entered) for base in bases]
             entered.discard(class_at)
-            merged = _merge([*orders, bases])
+            merged = self._merge([*orders, bases])
             done[class_at] = [
                 class_at,
                 *(merged if merged is not None else dict.fromkeys(k for o in orders for k in o)),
