@@ -16,6 +16,7 @@ from positronic.drivers.roboarm.ik import frame_transform
 from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_trossen_model
 from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.drivers.roboarm.trossen import controller as trossen_controller
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
@@ -28,7 +29,7 @@ JOGGED = np.array([0.2, 0.4, 0.3, 0.0, 0.1, 0.0])
 # Mid-range on every joint. The arm rests on the lower limit of joints 1 and 2, where Cartesian targets have
 # no solution in half the directions, so every Cartesian test starts from here instead.
 HOME = np.array([0.0, 1.571, 1.178, 0.0, 0.0, 0.0])
-ARM = trossen_driver._ARM_JOINTS
+ARM = trossen_controller.ARM_JOINTS
 
 
 class FakeArm(trossen_driver._FakeTrossen):
@@ -172,7 +173,7 @@ def test_the_fingers_are_never_asked_for_more_than_they_may_travel_in_a_tick():
     grip.push(0.0)  # from closed to fully open in one message
     next(loop)
 
-    travelled = abs(arm.gripper_goals[-1] - was) * trossen_driver._HZ
+    travelled = abs(arm.gripper_goals[-1] - was) * trossen_controller.HZ
     assert travelled < GRIP_SPEED_M_S, travelled
 
 
@@ -274,7 +275,7 @@ def test_a_link_that_drops_while_the_run_waits_for_a_moving_arm_gets_a_new_sessi
 
     arm.frozen = True
     next(loop)
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
     next(loop)
@@ -320,7 +321,7 @@ def test_a_link_that_drops_on_the_way_home_gets_a_new_session_and_goes_home():
         next(loop)
 
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
     next(loop)
@@ -362,7 +363,7 @@ def test_an_arm_that_cannot_reach_home_is_held_where_it_stopped():
         next(loop)
 
     arm.blocked = True
-    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    clock.advance(trossen_controller.MOVE_TIMEOUT_S + 1)
     for _ in range(3):
         next(loop)
 
@@ -377,7 +378,7 @@ def test_a_new_session_on_an_arm_too_fast_to_take_waits_for_it_to_slow():
     _homed(loop)
 
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     arm.velocities = np.full(ARM, 10.0)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
@@ -415,7 +416,7 @@ def _drain(loop, ticks: int = 1200) -> None:
 
 
 def test_a_run_ends_by_putting_the_arm_back_on_it():
-    """The controller holds the arm only at rest: `_opened` sets it idle, and idle anywhere else falls."""
+    """The controller holds the arm only at rest: `opened` sets it idle, and idle anywhere else falls."""
     arm = FakeArm()
     stop = StopFlag()
     _, _, loop = _driven(arm, stop=stop)
@@ -502,7 +503,7 @@ def test_a_setpoint_never_asks_a_joint_for_more_than_it_may_travel_in_a_tick():
         next(loop)
 
     per_tick = np.array([limit.velocity_max for limit in arm.get_joint_limits()[:ARM]])
-    per_tick = per_tick * trossen_pace.COMMANDED_SHARE / trossen_driver._HZ
+    per_tick = per_tick * trossen_pace.COMMANDED_SHARE / trossen_controller.HZ
     steps = np.abs(np.diff(np.array([goal[:ARM] for goal in arm.goals]), axis=0))
     assert np.all(steps <= per_tick + 1e-9), steps.max(axis=0)
 
@@ -608,7 +609,7 @@ def test_an_arm_that_stops_streaming_reads_error_though_the_read_still_answers()
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     assert states.emitted[-1][1].status == RobotStatus.ERROR
 
@@ -716,7 +717,7 @@ def test_a_move_in_flight_when_the_link_drops_is_failed_by_the_new_session(world
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
     next(loop)
 
-    assert clock.now() < trossen_driver._MOVE_TIMEOUT_S, 'the move waited out its deadline'
+    assert clock.now() < trossen_controller.MOVE_TIMEOUT_S, 'the move waited out its deadline'
     with pytest.raises(ConnectionError, match='dropped during the move'):
         answer.result()
     assert states.emitted[-1][1].status is RobotStatus.ERROR  # the arm is not where the driver put it
@@ -909,14 +910,14 @@ def test_a_ready_call_after_a_travel_home_that_stopped_short_travels_home_again_
     for _ in range(5):  # the arm is on its way home
         next(loop)
     arm.blocked = True
-    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    clock.advance(trossen_controller.MOVE_TIMEOUT_S + 1)
     next(loop)
 
     short = caller(None)
     for _ in range(5):  # the call sends the arm home again
         next(loop)
     assert not short.done()
-    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)  # and that travel times out too
+    clock.advance(trossen_controller.MOVE_TIMEOUT_S + 1)  # and that travel times out too
     _answered(loop, short)
     with pytest.raises(RuntimeError, match='short of'):
         short.result()
@@ -952,7 +953,7 @@ def test_a_ready_call_whose_travel_home_a_joint_runs_too_fast_in_answers_with_th
     for _ in range(5):  # the arm is on its way home
         next(loop)
     arm.blocked = True
-    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    clock.advance(trossen_controller.MOVE_TIMEOUT_S + 1)
     next(loop)
     arm.blocked = False
 
@@ -1037,7 +1038,7 @@ def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
     next(loop)
     stop.stopped = True
     next(loop)  # the run leaves its loop and starts resting the arm
-    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)  # an arm that cannot move cannot be rested either
+    clock.advance(trossen_controller.MOVE_TIMEOUT_S + 1)  # an arm that cannot move cannot be rested either
     _drain(loop)
 
     assert answer.done()
@@ -1080,7 +1081,7 @@ def test_a_park_that_the_link_drops_in_is_tried_again_on_a_new_session():
     for _ in range(5):  # the run is on its way to rest
         next(loop)
     arm.frozen = True
-    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    clock.advance(trossen_controller.STALE_AFTER_S + 0.1)
     next(loop)
     clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
     next(loop)
@@ -1103,7 +1104,7 @@ def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
     arm.blocked = True
     stop.stopped = True
     next(loop)
-    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    clock.advance(trossen_controller.MOVE_TIMEOUT_S + 1)
     _drain(loop)
 
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle
@@ -1351,7 +1352,7 @@ def test_an_arm_that_runs_too_fast_tells_the_move_it_was_making(world):
     arm.velocities = np.full(6, 10.0)  # past every joint's limit
     next(loop)
 
-    assert clock.now() < trossen_driver._MOVE_TIMEOUT_S, 'the move waited out its deadline'
+    assert clock.now() < trossen_controller.MOVE_TIMEOUT_S, 'the move waited out its deadline'
     with pytest.raises(RuntimeError, match='ran too fast'):
         answer.result()
 
@@ -1458,7 +1459,7 @@ def test_a_stream_of_poses_the_arm_cannot_follow_says_so_once(caplog, monkeypatc
     for tick in range(5):
         commands.push(command.CartesianPosition(geom.Transform3D(np.array([0.4, 0.001 * tick, 0.2]))))
         next(loop)
-        clock.advance(1.0 / trossen_driver._HZ)
+        clock.advance(1.0 / trossen_controller.HZ)
 
     assert caplog.text.count('not applied') == 1
 
