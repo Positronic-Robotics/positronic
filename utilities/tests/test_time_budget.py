@@ -221,8 +221,9 @@ def test_report_counts_the_context_switches_of_each_phase_across_xdist(tmp_path:
     for phase in phases:
         assert phase[time_budget.VOLUNTARY_SWITCHES] >= 0
         assert phase[time_budget.INVOLUNTARY_SWITCHES] >= 0
-    call = phases[1]
-    assert call[time_budget.VOLUNTARY_SWITCHES] >= 20
+    # The macOS kernel does not count a sleep as a voluntary switch.
+    if sys.platform == 'linux':
+        assert phases[1][time_budget.VOLUNTARY_SWITCHES] >= 20
 
 
 def test_configure_rejects_subflags_without_enforce_and_missing_table(tmp_path: Path):
