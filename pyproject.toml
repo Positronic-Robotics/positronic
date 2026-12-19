@@ -144,8 +144,8 @@ yam = [
 trossen = [
     # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
     "trossen-arm>=1.11,<1.12",
-    # The arm model that the Trossen guard needs.
-    "shared-kinematics>=0.1.9",
+    # The arm model that the Trossen guard needs, and the range brake of the gripper.
+    "shared-kinematics>=0.1.10",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
