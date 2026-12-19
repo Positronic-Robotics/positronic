@@ -43,7 +43,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
-from ..idle_park import IdleTimer
+from ..idle_park import IdleTimer, ParkingArm
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..motion import Motion
@@ -1720,7 +1720,7 @@ class _Lost(NamedTuple):
 DEFAULT_MOTION = Motion(speed=np.full(6, np.pi), accel=np.full(6, np.inf), jerk=np.full(6, 1000.0))
 
 
-class Robot(pimm.ControlSystem):
+class Robot(ParkingArm):
     """Drives one YAM chain: FK/IK in the driver, joint-space position-PD on the arm.
 
     ``base_pose`` places the arm base in the world frame (identity = arm-base frame): IK targets are pulled
@@ -1728,8 +1728,6 @@ class Robot(pimm.ControlSystem):
     arms in the training world frame. The gripper shares the CAN chain, so the arm driver carries the
     ``grip``/``target_grip``/``sync_grip`` ports (SO-101 precedent).
     """
-
-    shutdown_policy = pimm.ShutdownPolicy.WAIT_FOR_COMPLETION
 
     def __init__(
         self,
@@ -1798,8 +1796,7 @@ class Robot(pimm.ControlSystem):
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
-        if park_after_idle_s is not None:
-            check_finite_positive(park_after_idle_s, 'park_after_idle_s')
+        super().__init__(park_after_idle_s)
         # The cap that the control thread of the chain reads. The driver loop writes it from ``gripper_force_cap_n``.
         self._gripper_force_cap_n = self._checked_gripper_force_cap(gripper_force_cap_n)
         # The setter writes the friction on an open chain, past the length and sign checks of i2rt. So the conversion
@@ -1809,7 +1806,6 @@ class Robot(pimm.ControlSystem):
             values = np.asarray(friction, np.float64)
             if values.shape != (len(YAM_JOINT_NAMES),) or not np.all(np.isfinite(values) & (values >= 0)):
                 raise ValueError(f'coulomb_friction needs one finite, non-negative value per arm joint, not {friction}')
-        self._park_after_idle_s = park_after_idle_s
         self._park_tuning = park_tuning
         check_finite_positive(parked_within_rad, 'parked_within_rad')
         self._parked_within_rad = parked_within_rad
@@ -1863,8 +1859,6 @@ class Robot(pimm.ControlSystem):
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Answers CLEARED once the arm is at the start pose; an arm with no fault answers at once and does not move.
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
-        # On until a message says otherwise; the park on shutdown does not read it.
-        self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
         # While True, the driver parks the arm, then closes the chain and powers off its motors, as for an overheat but
         # with no error on the state. It sends no state, refuses each move and keeps each ready or recover call. Once
         # False, it opens the chain, moves the arm to the start pose and answers those calls. An arm that does not reach
