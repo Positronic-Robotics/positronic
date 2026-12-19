@@ -317,6 +317,12 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     });
   }
 
-  // return handles for optional external use
-  return { get scene() { return scene; }, get camera() { return camera; }, get renderer() { return renderer; } };
+  // return handles for optional external use. The server answers the controller socket while the socket is open, and
+  // after it refused the key of the socket
+  return {
+    get scene() { return scene; },
+    get camera() { return camera; },
+    get renderer() { return renderer; },
+    get serverAnswers() { return notPaired || websocket.readyState === WebSocket.OPEN; },
+  };
 }
