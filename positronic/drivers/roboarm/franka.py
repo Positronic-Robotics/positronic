@@ -437,6 +437,7 @@ class _Arm(DriverRun[command.CommandType]):
         safe_inputs: _SafeInputs,
         max_reference_speed: float,
         max_gripper_point_speed: float | None,
+        max_joint_speed: np.ndarray,
         holds: pimm.SignalEmitter[MoveHold],
         kinematics_guard: 'Callable[[], sk.Guard] | None',
         at_rest_joint_speed: float,
@@ -463,6 +464,8 @@ class _Arm(DriverRun[command.CommandType]):
         self.safe_inputs = safe_inputs
         self._max_reference_speed = max_reference_speed
         self._max_gripper_point_speed = max_gripper_point_speed
+        # The joint speed limits, rad/s, that the dynamics factor scales
+        self._max_joint_speed = max_joint_speed
         self._refusals = 0
         self._refused = False
         self._quiet_at = 0.0
@@ -478,10 +481,6 @@ class _Arm(DriverRun[command.CommandType]):
         self._moved_in_error = 0.0
         model = ET.fromstring(self._FR3_URDF)
         self._joint_names = _revolute_joint_names(self._FR3_URDF)
-        # The joint speed limits, rad/s, that ``relative_dynamics_factor`` scales
-        self._max_joint_speed = np.array([
-            float(j.attrib['velocity']) for j in model.findall("joint[@type='revolute']/limit")
-        ])
         soft_limits = model.findall("joint[@type='revolute']/safety_controller")
         margin = self._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD
         self._lowest_target = np.array([float(c.attrib['soft_lower_limit']) for c in soft_limits]) + margin
@@ -1347,18 +1346,23 @@ class Robot(pimm.ControlSystem):
     @functools.cached_property
     def _robot(self) -> pf.Robot:
         """The libfranka handle, connected on first use."""
-        import shared_kinematics as sk  # noqa: PLC0415
-
-        joint_speed = sk.arm_table('fr3').joint_speed
-        assert joint_speed is not None, 'the FR3 table of shared-kinematics has no joint speed curve'
         return pf.Robot(
             self._ip,
             realtime_config=pf.RealtimeConfig.Ignore,
             relative_dynamics_factor=self._relative_dynamics_factor,
             # The joint range brake of the torque loop reference, at pf's share of the FR3 speed curve near a limit
-            joint_speed_limits=joint_speed.limits(),
+            joint_speed_limits=self._joint_speed_limits,
             **({} if self._guard is None else self._guard_arguments(self._guard, self._box)),
         )
+
+    @functools.cached_property
+    def _joint_speed_limits(self) -> 'sk.JointSpeedLimits':
+        """The FR3 joint speed curve: the speed limit of each joint, and how it falls near the joint range."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        joint_speed = sk.arm_table('fr3').joint_speed
+        assert joint_speed is not None, 'the FR3 table of shared-kinematics has no joint speed curve'
+        return joint_speed.limits()
 
     def _forget_connection(self) -> None:
         """Drop the libfranka handle, so that the next connection opens a new one."""
@@ -1377,6 +1381,7 @@ class Robot(pimm.ControlSystem):
             safe_inputs,
             self._max_reference_speed,
             self._max_gripper_point_speed,
+            np.asarray(self._joint_speed_limits.max_speed, dtype=np.float64),
             self.move_holds,
             None if self._guard is None else functools.cache(functools.partial(self._kinematics_guard, self._guard)),
             self._at_rest_joint_speed,

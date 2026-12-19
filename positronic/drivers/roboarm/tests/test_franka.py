@@ -2,7 +2,6 @@ import dataclasses
 import hashlib
 import importlib.util
 import logging
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -1080,9 +1079,8 @@ def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
     assert 'reached [0.000, -0.310, 0.000, -1.650, 0.000, 1.522, 0.000] rad' in caplog.text
 
 
-def test_a_bounded_move_held_by_the_box_needs_no_shared_kinematics(world, monkeypatch):
-    """A hold by the box alone builds no arm model, so it needs no `shared-kinematics`."""
-    monkeypatch.setitem(sys.modules, 'shared_kinematics', None)
+def test_a_bounded_move_held_by_the_box_builds_no_arm_model(world: pimm.World, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(franka.Robot, '_arm_model', lambda _guard: pytest.fail('the driver built an arm model'))
 
     hold = _bounded_hold(world, FakeArm(PARK, polls_to_reach=1), BoxSide.DESK.value, guard=GUARD)
 
