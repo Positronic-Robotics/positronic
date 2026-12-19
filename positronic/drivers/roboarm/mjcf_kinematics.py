@@ -33,18 +33,18 @@ FOLLOW_STEPS = 7
 CHECK_STEPS = 4
 
 
-@functools.cache
-def _compiled(mjcf_path: Path) -> mj.MjModel:
-    """The model of ``mjcf_path``, compiled once and shared: a kinematics reads its model and never writes it."""
-    return mj.MjModel.from_xml_path(str(mjcf_path))
-
-
 # TODO(#517): let the MuJoCo sim (`simulator/mujoco/sim.py`) solve IK through this too.
 class MjcfKinematics:
     """FK/IK on the MJCF file at ``mjcf_path`` at ``GRIPPER_SITE``, over ``joint_names``, in the arm-base frame."""
 
+    @staticmethod
+    @functools.cache
+    def _compiled(mjcf_path: Path) -> mj.MjModel:
+        """The model of ``mjcf_path``, compiled once and shared: a kinematics reads its model and never writes it."""
+        return mj.MjModel.from_xml_path(str(mjcf_path))
+
     def __init__(self, mjcf_path: Path, joint_names: Sequence[str]):
-        self._model = _compiled(mjcf_path)
+        self._model = self._compiled(mjcf_path)
         self._data = mj.MjData(self._model)
         self._search_data = mj.MjData(self._model)  # the data of `ik_steps`, which keeps its state between its steps
         self._site_id = mj.mj_name2id(self._model, mj.mjtObj.mjOBJ_SITE, GRIPPER_SITE)
