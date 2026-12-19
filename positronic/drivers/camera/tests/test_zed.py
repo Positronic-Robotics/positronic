@@ -16,7 +16,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, StereoSMAdapter
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -327,10 +327,8 @@ def _right_scene(scene: np.ndarray) -> np.ndarray:
     return scene[:, ::-1]
 
 
-def _nearest(image: np.ndarray, size: types.SimpleNamespace | None) -> np.ndarray:
-    """``image`` at ``size`` by the nearest pixel, or at its own size for no size or 0 by 0."""
-    if size is None or (size.width == 0 and size.height == 0):
-        return image.copy()
+def _nearest(image: np.ndarray, size: types.SimpleNamespace) -> np.ndarray:
+    """``image`` at ``size`` by the nearest pixel."""
     rows = np.arange(size.height) * image.shape[0] // size.height
     columns = np.arange(size.width) * image.shape[1] // size.width
     return image[np.ix_(rows, columns)]
@@ -419,8 +417,8 @@ class FakeCamera:
     def retrieve_image(
         self, image: 'FakeMat', view: str, _memory: object = None, size: types.SimpleNamespace | None = None
     ) -> ErrorCode:
-        """Give the image of ``view``: the right view is the scene mirrored. Give it at ``size``, by the nearest pixel,
-        or at its own size for no size or 0 by 0, as the SDK."""
+        """Give the image of ``view``. The right view is the scene mirrored, at ``size`` by the nearest pixel where
+        the driver gives a size."""
         assert self.opened_at is not None
         if self.opened_at < self._sdk.images_stop_at <= self._sdk.clock.now():
             return ErrorCode.FAILURE
@@ -428,7 +426,8 @@ class FakeCamera:
         if view == RIGHT_VIEW:
             if self._sdk.right_fails:
                 return ErrorCode.FAILURE
-            image.data = _nearest(_right_scene(self._sdk.scene), size)
+            right = _right_scene(self._sdk.scene)
+            image.data = right if size is None else _nearest(right, size)
             return ErrorCode.SUCCESS
         torn = len(self._sdk.grab_times) - 1 in self._sdk.torn_grabs
         image.data = _torn(self._sdk.scene) if torn else self._sdk.scene
@@ -1191,89 +1190,60 @@ def test_a_depth_step_past_max_depth_raises_when_the_camera_is_made(zed_module: 
         zed_module.SLCamera(depth_mode='neural', max_depth=0.5, depth_step_mm=600)
 
 
-def _rights(zed_module: types.ModuleType, connect: bool = True, **settings: typing.Any) -> tuple:
-    """The right views that a camera with ``settings`` sends in 0.5 s, and the SDK."""
-    clock, rights = MockClock(), RecordingEmitter()
-    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
-    camera = _camera(zed_module, sdk, RecordingEmitter(), **settings)
-    if connect:
-        camera.right_frame._bind(rights, clock=clock)
-    _drive(camera.run(StopFlag(), clock), clock, until=0.5)
-    return [data.array for _, data in rights.emitted], sdk
+class _StereoCopies(RecordingEmitter):
+    """A `RecordingEmitter` that keeps a copy of the two views of each stereo frame, as a shared memory reader does."""
 
-
-def test_a_camera_with_a_right_channel_sends_the_rectified_right_view_in_rgb_at_the_right_size(
-    zed_module: types.ModuleType,
-):
-    sent, sdk = _rights(zed_module, right_size=(64, 36))
-
-    assert sent
-    expected = _nearest(_right_scene(sdk.scene), types.SimpleNamespace(width=64, height=36))[:, :, [2, 1, 0]]
-    np.testing.assert_array_equal(sent[-1], expected)
-
-
-class _OrderedEmitter(RecordingEmitter):
-    """A `RecordingEmitter` that also puts ``name`` in ``order`` at each emit."""
-
-    def __init__(self, name: str, order: list[str]) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self._name, self._order = name, order
+        self.views: list[tuple[np.ndarray, np.ndarray]] = []
 
     def _emit(self, data: typing.Any, time: pimm.Time) -> None:
-        self._order.append(self._name)
         super()._emit(data, time)
+        if isinstance(data, StereoSMAdapter):
+            self.views.append((data.array.copy(), data.right.copy()))
 
 
-def test_each_frame_sends_its_right_view_first_with_the_capture_time_of_its_left_view(zed_module: types.ModuleType):
-    clock, order = MockClock(), []
-    frames, rights = _OrderedEmitter('left', order), _OrderedEmitter('right', order)
-    camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames)
-    camera.right_frame._bind(rights, clock=clock)
-    _drive(camera.run(StopFlag(), clock), clock, until=0.5)
+def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_rectified_right_view_of_one_grab(
+    zed_module: types.ModuleType,
+):
+    clock, frames, size = MockClock(), _StereoCopies(), types.SimpleNamespace(width=64, height=36)
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=LIT)
+    loop = _camera(zed_module, sdk, frames, right_size=(size.width, size.height)).run(StopFlag(), clock)
+    _drive(loop, clock, until=0.2)
+    sdk.scene = DIM
+    _drive(loop, clock, until=0.4)
 
-    assert len(rights.emitted) == len(frames.emitted) > 1
-    assert order[:4] == ['right', 'left', 'right', 'left']
-    assert [t[CAPTURE_TIME] for t, _ in rights.emitted] == [t[CAPTURE_TIME] for t, _ in frames.emitted]
+    assert len(frames.views) == len(frames.emitted)
+    # The left view of each frame is one of the two scenes in RGB, and its right view is that scene mirrored.
+    assert {left.tobytes() for left, _ in frames.views} == {scene[:, :, [2, 1, 0]].tobytes() for scene in (LIT, DIM)}
+    for left, right in frames.views:
+        np.testing.assert_array_equal(right, _nearest(_right_scene(left), size))
 
 
-def test_a_frame_whose_right_view_the_sdk_does_not_give_sends_neither_view_and_logs_the_sdk_error(
+def test_a_grab_whose_right_view_the_sdk_does_not_give_sends_no_frame_and_logs_the_sdk_error(
     zed_module: types.ModuleType, caplog: pytest.LogCaptureFixture
 ):
-    clock, frames, rights = MockClock(), RecordingEmitter(), RecordingEmitter()
+    clock, frames = MockClock(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
     sdk.right_fails = True
-    camera = _camera(zed_module, sdk, frames)
-    camera.right_frame._bind(rights, clock=clock)
+    camera = _camera(zed_module, sdk, frames, right_size=(64, 36))
     with caplog.at_level(logging.ERROR, logger=zed_module.__name__):
         _drive(camera.run(StopFlag(), clock), clock, until=0.5)
 
-    assert sdk.grab_times and not frames.emitted and not rights.emitted
+    assert sdk.grab_times and not frames.emitted
     errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert errors and all(str(SERIAL) in message and str(ErrorCode.FAILURE) in message for message in errors)
 
 
-@pytest.mark.parametrize(
-    'settings',
-    [{'view': 'right'}, {'view': 'side_by_side'}, {'mono': True}],
-    ids=['right_view', 'side_by_side', 'mono'],
-)
-def test_a_right_channel_on_a_camera_that_sends_no_left_view_of_a_stereo_pair_raises_before_it_opens(
-    zed_module: types.ModuleType, settings: dict[str, typing.Any]
+def test_a_camera_with_no_right_size_sends_the_left_view_alone_and_retrieves_no_right_view(
+    zed_module: types.ModuleType,
 ):
-    clock = MockClock()
+    clock, frames = MockClock(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
-    camera = _camera(zed_module, sdk, RecordingEmitter(), **settings)
-    camera.right_frame._bind(RecordingEmitter(), clock=clock)
+    _drive(_camera(zed_module, sdk, frames).run(StopFlag(), clock), clock, until=0.5)
 
-    with pytest.raises(RuntimeError, match='right_frame'):
-        next(camera.run(StopFlag(), clock))
-    assert not sdk.grab_times
-
-
-def test_a_camera_with_no_right_channel_connected_retrieves_no_right_view(zed_module: types.ModuleType):
-    _, sdk = _rights(zed_module, connect=False)
-
-    assert sdk.grab_times and RIGHT_VIEW not in {view for _, view in sdk.views}
+    assert frames.emitted and not any(isinstance(data, StereoSMAdapter) for _, data in frames.emitted)
+    assert RIGHT_VIEW not in {view for _, view in sdk.views}
 
 
 @pytest.mark.parametrize(
