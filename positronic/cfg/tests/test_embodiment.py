@@ -287,6 +287,14 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
 
 
+def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
+    arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
+
+    built = embodiment.bimanual('bimanual', arms, {})
+
+    assert built.idle_park_inputs == tuple(arms[side].idle_park_on for side in keys.BIMANUAL_ARMS)
+
+
 def test_bimanual_records_the_rotation_of_each_arm_base():
     facing = geom.Transform3D(np.array([0.6, 0.0, 0.3]), geom.Rotation.from_quat([0.0, 0.0, 0.0, 1.0]))
     arms = {keys.LEFT_ARM: MagicMock(base_pose=geom.Transform3D.identity), keys.RIGHT_ARM: MagicMock(base_pose=facing)}
@@ -337,6 +345,16 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(built.ready_handlers) == {*arm_channels, *TROSSEN_D405_SERIALS}
     rig = trossen_eval.bimanual.override(embodiment=built).instantiate()
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
+
+
+def test_the_trossen_arms_park_when_idle_only_between_episodes(monkeypatch: pytest.MonkeyPatch):
+    for serial_env, serial in TROSSEN_D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
+
+    built = embodiment.trossen.instantiate()
+
+    left, right = (system for system in built.control_systems if isinstance(system, trossen_driver.Robot))
+    assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
 
 
 def test_a_point_ahead_of_each_trossen_arm_lies_between_the_arms():
@@ -413,6 +431,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             stream=MagicMock(),
             motion=MagicMock(),
             obstacles=MagicMock(),
+            attachments=(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(
             '192.168.1.4',
