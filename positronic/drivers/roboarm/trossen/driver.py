@@ -99,11 +99,6 @@ _MAX_STANDOFF_RAD = 0.4
 _END_EFFECTOR = trossen_arm.StandardEndEffector.wxai_v0_follower
 
 
-def _connect(ip: str) -> Any:
-    """Open the controller of a follower arm and take ownership of it."""
-    return connect(ip, _END_EFFECTOR)
-
-
 class _Arm(DriverRun[command.CommandType]):
     """The arm the driver drives: the controller handle, the reading it takes each tick, and the setpoint
     it holds the arm at.
@@ -825,6 +820,11 @@ class _Arm(DriverRun[command.CommandType]):
 
 
 _Calls = list[pimm.calls.Call[None, None]]  # the ready and recover calls that wait
+
+
+def _connect(ip: str) -> Any:
+    """Open the controller of a follower arm and take ownership of it."""
+    return connect(ip, _END_EFFECTOR)
 
 
 class Robot(ParkingArm):
