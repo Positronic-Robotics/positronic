@@ -287,6 +287,14 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
 
 
+def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
+    arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
+
+    built = embodiment.bimanual('bimanual', arms, {})
+
+    assert built.idle_park_inputs == tuple(arms[side].idle_park_on for side in keys.BIMANUAL_ARMS)
+
+
 def test_bimanual_records_the_rotation_of_each_arm_base():
     facing = geom.Transform3D(np.array([0.6, 0.0, 0.3]), geom.Rotation.from_quat([0.0, 0.0, 0.0, 1.0]))
     arms = {keys.LEFT_ARM: MagicMock(base_pose=geom.Transform3D.identity), keys.RIGHT_ARM: MagicMock(base_pose=facing)}
