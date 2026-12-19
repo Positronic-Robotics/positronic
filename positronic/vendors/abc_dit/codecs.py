@@ -14,6 +14,7 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
+from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import abc_dit
 
@@ -86,6 +87,7 @@ class AbcObservationCodec(Codec):
     reads. ``prompts`` maps a task instruction to the prompt that the checkpoint trained under, after
     ``prompt_prefix``, and an instruction it does not hold is refused. With
     ``action_prefix``, each request also carries ABC's prefix length and the number of actions the client plays.
+    ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -143,6 +145,7 @@ class AbcObservationCodec(Codec):
             PROMPT_PREFIX_META: self._prompt_prefix,
             PROMPTS_META: dict(self._prompts),
             PREFIX_LENGTH_META: 0 if prefix is None else prefix.length,
+            **observations_entry(self._cameras.values()),
         }
 
 

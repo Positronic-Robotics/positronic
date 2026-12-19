@@ -24,6 +24,7 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.policy.codecs import CartesianDeltaAction, Codec
 from positronic.policy.codecs.observation import TASK_FIELD, RenameObservationFields
+from positronic.policy.needs import observations_entry
 from positronic.vendors import openpi
 
 
@@ -106,7 +107,7 @@ class LiberoObservationCodec(Codec):
     Panda finger positions; both cameras are rotated 180°. The env reports the orientation in the grip-site frame
     and the gripper as a single closure scalar, so the codec rotates into the hand frame (``_GRIP_SITE_TO_HAND``)
     and reconstructs the finger positions. The adapter already flips images vertically, so the codec adds the
-    horizontal flip to complete the 180° rotation. Inference only.
+    horizontal flip to complete the 180° rotation. Inference only. ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -128,6 +129,10 @@ class LiberoObservationCodec(Codec):
         if keys.TASK in inputs:
             obs[openpi.PROMPT] = inputs[keys.TASK]
         return obs
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        return observations_entry((self._wrist_camera, self._exterior_camera))
 
     def _libero_state(self, inputs: dict[str, Any]) -> np.ndarray:
         ee_pose = np.asarray(inputs[keys.EE_POSE], dtype=float)

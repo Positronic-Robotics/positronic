@@ -10,6 +10,7 @@ from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.policy.codecs import ACTION
+from positronic.policy.needs import stated_needs
 from positronic.vendors.dreamzero.codecs import DreamZeroActionCodec, DreamZeroObservationCodec
 
 
@@ -95,8 +96,11 @@ class TestDreamZeroObservationCodec:
             result['observation/exterior_image_1_left'], result['observation/exterior_image_0_left']
         )
 
-    def test_meta(self):
-        assert DreamZeroObservationCodec().meta == {}
+    def test_meta_states_each_camera_once_as_needs(self):
+        codec = DreamZeroObservationCodec(exterior_camera_2=keys.EXTERIOR_IMAGE_2)
+
+        assert stated_needs(DreamZeroObservationCodec().meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+        assert stated_needs(codec.meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
 
     def test_custom_camera_keys(self, sample_inputs):
         sample_inputs['cam1'] = sample_inputs.pop(keys.WRIST_IMAGE)

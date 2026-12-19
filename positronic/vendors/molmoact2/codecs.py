@@ -9,7 +9,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy.codecs import Codec, FlipGrip
-from positronic.policy.needs import Needs, needs_entry
+from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import molmoact2
 
@@ -37,7 +37,7 @@ class MolmoAct2ObservationCodec(Codec):
 
     @property
     def meta(self) -> dict[str, Any]:
-        return needs_entry(Needs(observations=tuple(dict.fromkeys(self._camera_keys))))
+        return observations_entry(self._camera_keys)
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         return {

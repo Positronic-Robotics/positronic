@@ -12,6 +12,7 @@ from positronic.dataset.transforms import image
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
+from positronic.policy.needs import observations_entry
 from positronic.vendors import dream
 
 # Dream-1 reads the last 9 frames of each camera, 0.2 s apart.
@@ -43,7 +44,8 @@ class DreamObservationCodec(Codec):
 
     Each camera contributes one H.264 access unit to its station view. The grip of each arm must
     be the gripper opening (1 = open), so `FlipGrip(arms=...)` composes to the left. `policy_keys.REPLAN_NOW` passes
-    through. `dream.ROWS_AHEAD` counts the remaining rows at the sampled observation.
+    through. `dream.ROWS_AHEAD` counts the remaining rows at the sampled observation. ``meta`` states the cameras as
+    needs.
     """
 
     def __init__(
@@ -82,7 +84,7 @@ class DreamObservationCodec(Codec):
 
     @property
     def meta(self) -> dict[str, Any]:
-        return {CROP_META: self._crop_to_aspect}
+        return {CROP_META: self._crop_to_aspect, **observations_entry(self._cameras.values())}
 
 
 @cfn.config(training_fps=dream.FPS, crop_to_aspect=True)
