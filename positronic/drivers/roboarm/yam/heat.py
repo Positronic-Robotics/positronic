@@ -12,7 +12,7 @@ MOTORS = (*YAM_JOINT_NAMES, 'gripper')
 
 
 @dataclass(frozen=True)
-class HeatLimits(heat.HeatLimits):
+class HeatLimits(heat.HeatLimits):  # NOLINT(dup_struct): a subclass of heat.HeatLimits that sets the YAM levels
     """The motor temperatures in C at which the driver parks the arm and powers it off, and opens it again.
 
     Each DM motor reads a MOS temperature, of its MOSFETs, and a rotor temperature, of its coil. At a cutoff the motor
