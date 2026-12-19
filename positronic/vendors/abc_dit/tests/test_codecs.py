@@ -4,6 +4,7 @@ import pytest
 from positronic import keys
 from positronic.drivers.roboarm import command
 from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
+from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.vendors import abc_dit
 from positronic.vendors.abc_dit import codecs
 from positronic.vendors.abc_dit.server import CROPPED_UPLOAD_SIZE
@@ -249,3 +250,7 @@ def test_an_action_decodes_left_arm_first_into_joint_commands_and_positronic_gri
     np.testing.assert_array_equal(right.positions, np.arange(6, 12))
     assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(0.0)
     assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(0.75)
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs, task=next(iter(codecs.MULTITASK_200K_PROMPTS)))

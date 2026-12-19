@@ -32,10 +32,11 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
-from .. import RobotStatus, Setpoint, command
+from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
+from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
@@ -168,8 +169,10 @@ class _Arm(DriverRun[command.CommandType]):
         # Whether the arm is in position mode. `set_all_positions` needs it, and the controller refuses a
         # goal without it -- which reads as a dead command channel and sends the run through recovery.
         self.controlled = False
-        self.homing = False  # on the way to the pose a run opens at, where no command is read
+        # On a travel that the driver makes on its own, home or to rest, where no command is read
+        self.travelling = False
         self.at_home = False  # the last travel to the pose a run opens at arrived there
+        self.idle = IdleTimer(None)  # counts from the end of each travel home
         self._opened_at: np.ndarray | None = None  # the pose the run opened at, once the travel there began
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
@@ -541,7 +544,7 @@ class _Arm(DriverRun[command.CommandType]):
 
         ``once`` makes one travel from an arm that takes moves. ``while_faulted`` runs on each tick that waits for
         control."""
-        self.homing = True
+        self.travelling = True
         self._opened_at = joints
         try:
             while not self.should_stop.value:
@@ -551,7 +554,16 @@ class _Arm(DriverRun[command.CommandType]):
                 if once or not (self.link_down or self.overspeed):
                     return
         finally:
-            self.homing = False
+            self.travelling = False
+            self.idle.commanded(self.clock.now())
+
+    def _to_rest(self, *, at_teardown: bool) -> Generator[pimm.Command, None, MoveStatus]:
+        """Travel to rest, by the pose the run opened at where the guard cuts the travel, and answer how it ended."""
+        if self._opened_at is not None and self._cut(TROSSEN_REST_JOINTS):
+            yield from self.travel_to(self._opened_at, 'the pose it opened at', at_teardown=at_teardown)
+        if self.link_down or self.overspeed:
+            return MoveStatus.GAVE_UP
+        return (yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, past_guard=True))
 
     def parking(self) -> Iterator[pimm.Command]:
         """Travel to rest on the way out, and again after a link that drops or a joint that runs too fast.
@@ -562,13 +574,20 @@ class _Arm(DriverRun[command.CommandType]):
         """
         deadline = self.clock.now() + _PARK_RETRY_S
         while True:
-            if self._opened_at is not None and self._cut(TROSSEN_REST_JOINTS):
-                yield from self.travel_to(self._opened_at, 'the pose it opened at', at_teardown=True)
-            if not (self.link_down or self.overspeed):
-                yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=True, past_guard=True)
+            yield from self._to_rest(at_teardown=True)
             if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
                 return
             yield from self.taking_control(until=deadline)
+
+    def idle_parking(self) -> Generator[pimm.Command, None, MoveStatus]:
+        """Travel to rest after a time with no command, and answer how the travel ended. A ``ready`` call takes the arm
+        home again."""
+        self.travelling, self.at_home = True, False
+        self.idle.parked()
+        try:
+            return (yield from self._to_rest(at_teardown=False))
+        finally:
+            self.travelling = False
 
     def travel_to(
         self, joints: np.ndarray, what: str, *, at_teardown: bool = False, past_guard: bool = False
@@ -725,7 +744,8 @@ class _Arm(DriverRun[command.CommandType]):
         logger.info(f'The arm at {self.ip} answers again')
 
     def drive(self) -> None:
-        """Take this tick's requests for the arm and the fingers, and put the setpoint they ask for on the link."""
+        """Take this tick's requests for the arm and the fingers, and put the setpoint they ask for on the link. A
+        request, or a move that runs, starts the idle time again."""
         # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
         if (grip := grip_setpoint(self.fingers, self._grip_of(self._output), self.clock.now())) is not None:
             self._grip_wanted, self._grip_unsent = grip, True
@@ -745,6 +765,8 @@ class _Arm(DriverRun[command.CommandType]):
             self.walk()  # a delta asked for a travel, and nothing has superseded it
         self.advance()
         self.write()
+        if grip is not None or asked is not None or self.moves.active or self.fingers.active:
+            self.idle.commanded(self.clock.now())
 
     def stand_down(self) -> None:
         """Hold the arm where it reads, so nothing is driving it while it runs too fast."""
@@ -766,7 +788,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self.link_down or self.overspeed or self.moves.errored:  # out of reach, running away, or not
             # where the driver put it
             status = RobotStatus.ERROR
-        elif self.moves.active or self.homing:  # the driver owns the arm until the move settles or it is home
+        elif self.moves.active or self.travelling:  # the driver owns the arm until the move settles or it arrives
             status = RobotStatus.BUSY
         else:
             status = RobotStatus.AVAILABLE
@@ -774,7 +796,12 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is not None:
             self._guard.record_depth(self.q)
         report = None if self._guard is None else self._guard.report
-        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report)
+        motors = self._output.joint.all
+        temperatures = MotorTemperatures(
+            mos=np.asarray(motors.driver_temperatures, dtype=np.float64),  # a driver's MOSFET stage
+            rotor=np.asarray(motors.rotor_temperatures, dtype=np.float64),
+        )
+        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, temperatures)
         self.out.emit(self.state)
         self.grip_out.emit(self._grip_of(self._output))
         if self._sent is not None:
@@ -803,7 +830,7 @@ def _opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
                 logger.error(f'The session with the arm at {ip} did not close: {exc}')
 
 
-class Robot(pimm.ControlSystem):
+class Robot(ParkingArm):
     """Drives one Trossen WidowX AI arm over Ethernet.
 
     ``base_pose`` places the arm base in the world frame: the ``ee_pose`` that goes out and each Cartesian command are
@@ -812,12 +839,10 @@ class Robot(pimm.ControlSystem):
     on ``arm_meta`` the workspace box that the guard holds, or an empty dict for no box, at its start and after each
     ``set_bounds`` call that the arm applies.
 
-    A run that stops or fails parks the arm at rest before it sets the arm idle. The World waits for the park, and
-    the process of the driver ignores SIGINT and SIGTERM, so a stop signal cannot cut the park short.
+    A run that stops or fails parks the arm at rest before it sets the arm idle, as ``ParkingArm`` states. An arm that
+    no command reaches for ``park_after_idle_s`` parks at rest too, so that an end of the run with no park leaves it
+    idle where the controller holds it.
     """
-
-    # The park at rest runs to its end: idle anywhere else, the arm falls
-    shutdown_policy = pimm.ShutdownPolicy.WAIT_FOR_COMPLETION
 
     def __init__(
         self,
@@ -826,6 +851,7 @@ class Robot(pimm.ControlSystem):
         *,
         base_pose: geom.Transform3D | None = None,
         guard: Guard | None = None,
+        park_after_idle_s: float | None = 60.0,
         connect: Callable[[str], Any] = _connect,
     ) -> None:
         """
@@ -838,6 +864,11 @@ class Robot(pimm.ControlSystem):
             rest that the guard cuts goes by the pose the run opened at, and then on to rest past the guard. None
             guards nothing, and a ``set_bounds`` call with a box answers with an error. A guard needs
             ``shared_kinematics``.
+        :param park_after_idle_s: Park at rest after this many seconds with no arm or gripper command while
+            ``idle_park_on`` is on, counted from the end of the travel home, of a move, or of the moment
+            ``idle_park_on`` turns on. The arm stays in position mode at rest, and parks once until the next command.
+            None disables idle parking; the driver still parks on shutdown. An arm whose travel home or park did not
+            arrive gets no idle park until a ``ready`` call takes it home.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
@@ -850,6 +881,7 @@ class Robot(pimm.ControlSystem):
             TrossenGuard(guard)  # refuses a box that the arm at rest breaks here, not in the run
         self._connect = connect
         self._base_pose = base_pose if base_pose is not None else geom.Transform3D.identity
+        super().__init__(park_after_idle_s)
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -914,10 +946,12 @@ class Robot(pimm.ControlSystem):
             call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
 
     def _serve(self, arm: _Arm, guard: TrossenGuard | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
-        """Take the arm to the pose a run opens at, then drive it each tick until the run stops."""
+        """Take the arm to the pose a run opens at, then drive it each tick until the run stops, and park it at rest
+        after a time with no command."""
         yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
         for call in self.set_bounds.incoming():
             call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
+        missed = not arm.at_home  # a travel the driver chose stopped short, so no idle park moves the arm
 
         while not should_stop.value:
             arm.read()
@@ -926,6 +960,7 @@ class Robot(pimm.ControlSystem):
             for call in self.ready.incoming():
                 if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
                     yield from arm.going_home(self._home_joints, once=True)
+                    missed = not arm.at_home
                 self._ready(arm, call)
             if arm.link_down:
                 arm.recover()  # get the arm back first, so the state that goes out says where it is
@@ -937,6 +972,10 @@ class Robot(pimm.ControlSystem):
                 arm.settle()
             else:
                 arm.drive()
+                if not self.idle_park_on.value:
+                    arm.idle.switched_off(arm.clock.now())
+                elif not missed and arm.idle.due(arm.clock.now(), self._park_after_idle_s):
+                    missed = (yield from arm.idle_parking()) is not MoveStatus.ARRIVED
             arm.publish()
             arm.moves.answer()
             arm.fingers.answer()
@@ -963,17 +1002,14 @@ class Robot(pimm.ControlSystem):
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
                 self._emit_arm_meta(guard)
-                fault: Exception | None = None
-                try:
-                    yield from self._serve(arm, guard, should_stop)
-                except Exception as exc:
-                    fault = exc
-                    logger.exception(f'The driver of the arm at {self._ip} failed; parking the arm before it goes idle')
                 # The controller holds the arm only at rest; `_opened` sets it idle, and idle anywhere else
                 # is an arm that falls.
-                yield from arm.parking()
-                if fault is not None:
-                    raise fault
+                end = yield from serve_then_park(
+                    self._serve(arm, guard, should_stop),
+                    lambda _: arm.parking(),
+                    arm=f'The driver of the arm at {self._ip}',
+                )
+                end.raise_fault()
 
 
 class _FakeTrossen:
@@ -1008,6 +1044,8 @@ class _FakeTrossen:
         self._velocity = np.zeros(7)
         self._stamp = 0
         self.frozen = False  # the controller stops being heard from, as a dropped link leaves it
+        self.rotor_temperatures = np.full(7, 30.0)
+        self.driver_temperatures = np.full(7, 30.0)
         self.sessions = 1
         self.mode: Any = None
         self.goals: list[list[float]] = []
@@ -1030,8 +1068,11 @@ class _FakeTrossen:
             self._stamp += _FakeTrossen._TICK_US
         arm = SimpleNamespace(positions=self._position[:_ARM_JOINTS].copy(), velocities=self._velocity[:6].copy())
         gripper = SimpleNamespace(position=float(self._position[_GRIPPER_JOINT]))
+        motors = SimpleNamespace(
+            rotor_temperatures=self.rotor_temperatures.copy(), driver_temperatures=self.driver_temperatures.copy()
+        )
         return SimpleNamespace(
-            joint=SimpleNamespace(arm=arm, gripper=gripper), header=SimpleNamespace(timestamp=self._stamp)
+            joint=SimpleNamespace(all=motors, arm=arm, gripper=gripper), header=SimpleNamespace(timestamp=self._stamp)
         )
 
     def set_all_modes(self, mode: Any) -> None:

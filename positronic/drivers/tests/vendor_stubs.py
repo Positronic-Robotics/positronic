@@ -136,6 +136,7 @@ def _franka() -> list[types.ModuleType]:
         RealtimeConfig=types.SimpleNamespace(Ignore=object()),
         InternalImpedance=InternalImpedance,
         SoftwareImpedance=SoftwareImpedance,
+        ReferenceEnvelopeError=type('ReferenceEnvelopeError', (Exception,), {}),
     )
     desk = _module(
         f'{FRANKA}.desk',

@@ -405,8 +405,6 @@ class _Arm(DriverRun[command.CommandType]):
 
     # A move needs a deadline at all because the robot reports a goal it abandons, but a goal it never
     # converges on stays in flight for as long as the arm is pushed off course.
-    # FR3 joint velocity limits in rad/s, from the bundled ``fr3.urdf``; ``relative_dynamics_factor`` scales them
-    _MAX_JOINT_VELOCITY = np.array([2.62, 2.62, 2.62, 2.62, 5.26, 4.18, 5.26])
     # On top of the travel itself: the robot's controller ramps in and out of its speed cap, and settles late
     _MOVE_GRACE_S = 5.0
     # At least the length of the chain from joint 2, which sits on the joint 1 axis, to the 2F-85 grip point (1.141 m
@@ -439,6 +437,7 @@ class _Arm(DriverRun[command.CommandType]):
         safe_inputs: _SafeInputs,
         max_reference_speed: float,
         max_gripper_point_speed: float | None,
+        max_joint_speed: np.ndarray,
         holds: pimm.SignalEmitter[MoveHold],
         kinematics_guard: 'Callable[[], sk.Guard] | None',
         at_rest_joint_speed: float,
@@ -465,6 +464,8 @@ class _Arm(DriverRun[command.CommandType]):
         self.safe_inputs = safe_inputs
         self._max_reference_speed = max_reference_speed
         self._max_gripper_point_speed = max_gripper_point_speed
+        # The joint speed limits, rad/s, that the dynamics factor scales
+        self._max_joint_speed = max_joint_speed
         self._refusals = 0
         self._refused = False
         self._quiet_at = 0.0
@@ -727,11 +728,12 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _travel_s(self, q: np.ndarray, target: np.ndarray, mode: command.ControlModeType | None) -> float:
         """How long the arm may take to reach ``target``, from the speed its dynamics factor allows, and under an
-        ``Impedance`` mode from the reference speed caps too, where they are slower."""
+        ``Impedance`` mode from the travel of the reference too, where it is slower."""
         step = np.abs(target - q)
-        travel = float(np.max(step / (self._MAX_JOINT_VELOCITY * self._dynamics_factor)))
+        travel = float(np.max(step / (self._max_joint_speed * self._dynamics_factor)))
         if isinstance(mode, command.Impedance):
-            reference = float(np.max(step)) / self._max_reference_speed
+            # The speed cap and the joint range brake of the reference, and not the gripper point cap
+            reference = self.robot.reference_travel_s(q, target, self._to_pf_mode(mode))
             if self._max_gripper_point_speed is not None:
                 # The grip point travels at most its reach times the joint path, so the point cap holds it that long.
                 reference += self._GRIP_POINT_REACH_M * float(np.sum(step)) / self._max_gripper_point_speed
@@ -829,8 +831,7 @@ class _Arm(DriverRun[command.CommandType]):
         with self.lose_control_on_failure():
             first = self.robot.state()
         self.publish(first, RobotStatus.BUSY)
-
-        deadline = self.clock.now() + self._travel_s(self.state.q, target, mode)
+        start = np.array(first.q, dtype=np.float64)
 
         def expired() -> bool:
             return self.clock.now() >= deadline
@@ -852,6 +853,8 @@ class _Arm(DriverRun[command.CommandType]):
         try:
             self.clear_held_fault()
             self.command_target(target, mode, receipt=receipt)
+            # The first torque loop of a connection reads the joint speed curve of the robot, which the travel takes
+            deadline = self.clock.now() + self._travel_s(start, target, mode)
             settled = yield from self.await_goal(should_stop, pace)
             # The loop exits before it polls again, so a goal that landed as the deadline passed is unseen.
             if settled is MoveStatus.GAVE_UP and expired():
@@ -966,8 +969,8 @@ class _Arm(DriverRun[command.CommandType]):
         applies the result.
         """
         self._to_pf_mode(cmd.mode)  # refuses a mode the arm cannot run
-        # The robot raises on a bad target too late to name the command; one velocity limit per joint sets the width.
-        joints = self._MAX_JOINT_VELOCITY.size
+        # The robot raises on a bad target too late to name the command; the joints of the model set the width.
+        joints = len(self._joint_names)
         target = command.joint_target(cmd, joints, self._delta_start_joints, self._delta_start_pose, self._ik)
         return self._clamp(target)
 
@@ -1341,12 +1344,23 @@ class Robot(pimm.ControlSystem):
         }
 
     @functools.cached_property
+    def _joint_speed_limits(self) -> 'sk.JointSpeedLimits':
+        """The FR3 joint speed curve: the speed limit of each joint, and how it falls near the joint range."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        joint_speed = sk.arm_table('fr3').joint_speed
+        assert joint_speed is not None, 'the FR3 table of shared-kinematics has no joint speed curve'
+        return joint_speed.limits()
+
+    @functools.cached_property
     def _robot(self) -> pf.Robot:
         """The libfranka handle, connected on first use."""
         return pf.Robot(
             self._ip,
             realtime_config=pf.RealtimeConfig.Ignore,
             relative_dynamics_factor=self._relative_dynamics_factor,
+            # The joint range brake of the torque loop reference, at pf's share of the FR3 speed curve near a limit
+            joint_speed_limits=self._joint_speed_limits,
             **({} if self._guard is None else self._guard_arguments(self._guard, self._box)),
         )
 
@@ -1367,6 +1381,7 @@ class Robot(pimm.ControlSystem):
             safe_inputs,
             self._max_reference_speed,
             self._max_gripper_point_speed,
+            np.asarray(self._joint_speed_limits.max_speed, dtype=np.float64),
             self.move_holds,
             None if self._guard is None else functools.cache(functools.partial(self._kinematics_guard, self._guard)),
             self._at_rest_joint_speed,

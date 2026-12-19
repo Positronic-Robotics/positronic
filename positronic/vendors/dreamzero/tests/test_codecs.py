@@ -10,6 +10,9 @@ from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.policy.codecs import ACTION
+from positronic.policy.codecs.tests.stated_cameras import check_presets
+from positronic.policy.needs import stated_needs
+from positronic.vendors.dreamzero import codecs, roboarena
 from positronic.vendors.dreamzero.codecs import DreamZeroActionCodec, DreamZeroObservationCodec
 
 
@@ -95,8 +98,18 @@ class TestDreamZeroObservationCodec:
             result['observation/exterior_image_1_left'], result['observation/exterior_image_0_left']
         )
 
-    def test_meta(self):
-        assert DreamZeroObservationCodec().meta == {}
+    def test_meta_states_each_camera_once_as_needs(self):
+        codec = DreamZeroObservationCodec(exterior_camera_2=keys.EXTERIOR_IMAGE_2)
+
+        assert stated_needs(DreamZeroObservationCodec().meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+        assert stated_needs(codec.meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+
+    def test_a_missing_camera_still_encodes_as_a_black_frame(self, sample_inputs):
+        del sample_inputs[keys.WRIST_IMAGE]
+
+        result = DreamZeroObservationCodec().encode(sample_inputs)
+
+        assert not result[roboarena.WRIST_IMAGE].any()
 
     def test_custom_camera_keys(self, sample_inputs):
         sample_inputs['cam1'] = sample_inputs.pop(keys.WRIST_IMAGE)
@@ -117,3 +130,7 @@ class TestDreamZeroObservationCodec:
         result = codec.encode(sample_inputs)
 
         assert result['observation/wrist_image_left'].shape == (176, 320, 3)
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)
