@@ -3,6 +3,7 @@
 import enum
 import importlib.util
 import inspect
+import os
 import sys
 import types
 import typing
@@ -22,6 +23,7 @@ from positronic.tests.testing_coutils import RecordingEmitter
 
 SERIAL = 39567055
 ZED_PATH = Path(__file__).parents[1] / 'zed.py'
+CALIBRATION_SOURCE_ENV = 'ZED_SDK_CALIB_PREFER_DOWNLOAD'
 
 
 class ErrorCode(enum.Enum):
@@ -57,8 +59,7 @@ class FakeSdk:
         return self.reboot_result
 
 
-@pytest.fixture
-def zed_module(monkeypatch):
+def _load_with_fake_sdk(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load `zed.py` under a private name against a fake `pyzed`, so no other test sees the fake."""
     sl = types.ModuleType('pyzed.sl')
     pyzed = types.ModuleType('pyzed')
@@ -70,6 +71,12 @@ def zed_module(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'device_open_lock', nullcontext)
     return module
+
+
+@pytest.fixture
+def zed_module(monkeypatch):
+    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
+    return _load_with_fake_sdk(monkeypatch)
 
 
 def _bind(module, sdk: FakeSdk) -> None:
@@ -88,6 +95,20 @@ def _open(module, sdk: FakeSdk, reboot_serial: int | None = SERIAL) -> list[pimm
 
 
 NOT_DETECTED = ErrorCode.CAMERA_NOT_DETECTED
+
+
+def test_the_driver_has_the_sdk_download_a_missing_calibration_before_it_reads_the_camera(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
+    _load_with_fake_sdk(monkeypatch)
+    assert os.environ[CALIBRATION_SOURCE_ENV] == '1'
+
+
+def test_the_driver_keeps_a_calibration_source_that_the_environment_sets(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(CALIBRATION_SOURCE_ENV, '0')
+    _load_with_fake_sdk(monkeypatch)
+    assert os.environ[CALIBRATION_SOURCE_ENV] == '0'
 
 
 def test_a_camera_the_sdk_cannot_find_is_rebooted_once_and_opened(zed_module):
