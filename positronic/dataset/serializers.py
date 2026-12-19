@@ -5,6 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
+from positronic.drivers.camera import StereoSMAdapter
 from positronic.drivers.roboarm import BoxSide, RobotStatus, Setpoint, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
@@ -26,9 +27,11 @@ from positronic.drivers.roboarm.command import (
 #     * a transformed value -> recorded/keyed under the same name
 #     * a dict mapping suffix -> value -> expands into multiple entries named name+suffix
 #         - use "" (empty string) to keep the base name as-is
+#         - a function in place of a suffix gives the whole name from the base name, as ``keys.right_of``
 #         - any dict entry with value None is skipped
 #     * None -> the sample is dropped
-Serializer = Callable[[Any], Any | dict[str, Any]]
+Suffix = str | Callable[[str], str]
+Serializer = Callable[[Any], Any | dict[Suffix, Any]]
 
 
 class Serializers:
@@ -120,16 +123,20 @@ class Serializers:
         return Serializers.robot_command(value) if isinstance(value, CommandType) else value
 
     @staticmethod
-    def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray:
-        """Extract array from NumpySMAdapter for storage."""
+    def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray | dict[Suffix, np.ndarray]:
+        """The image of a camera frame. A stereo frame gives its left view under the signal name, and its right view
+        under the right view key of the signal (``keys.right_of``)."""
+        if isinstance(data, StereoSMAdapter):
+            return {'': data.array, keys.right_of: data.right}
         return data.array
 
 
 def expand_suffixed(name: str, value: Any) -> Iterator[tuple[str, Any]]:
     """Unfold a value into ``(full_name, value)`` pairs: a dict expands into ``name + suffix``
-    entries (``""`` keeps the base name), anything else yields ``(name, value)``."""
+    entries (``""`` keeps the base name, and a function gives the full name from ``name``), anything else yields
+    ``(name, value)``."""
     if isinstance(value, dict):
         for suffix, v in value.items():
-            yield name + suffix, v
+            yield (name + suffix if isinstance(suffix, str) else suffix(name)), v
     else:
         yield name, value
