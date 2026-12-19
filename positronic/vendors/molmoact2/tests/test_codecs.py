@@ -4,8 +4,10 @@ import pytest
 from positronic import keys
 from positronic.drivers.roboarm import command
 from positronic.policy.codecs import ACTION
+from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.policy.needs import stated_needs
 from positronic.vendors import molmoact2
+from positronic.vendors.molmoact2 import codecs
 from positronic.vendors.molmoact2.codecs import droid, droid_3cam, yam_bimanual
 
 TOP, LEFT, RIGHT = keys.EXTERIOR_IMAGE, 'image.wrist_left', 'image.wrist_right'
@@ -90,3 +92,7 @@ def test_action_splits_into_per_arm_joint_commands_and_positronic_grips():
     np.testing.assert_array_equal(right.positions, np.arange(6, 12))
     assert decoded['target_grip.left'] == pytest.approx(0.0)
     assert decoded['target_grip.right'] == pytest.approx(0.75)
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)

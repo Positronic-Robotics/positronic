@@ -8,6 +8,7 @@ from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.policy.codecs import LEROBOT_FEATURES, Codec
+from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.policy.needs import Needs, needs_entry
 from positronic.policy.spec import from_spec
 from positronic.vendors import openpi
@@ -108,3 +109,7 @@ def test_observation_spec_round_trip_preserves_training_and_inference_layouts(pr
             openpi.TRAINING_IMAGE: image_feature,
         }
     }
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)
