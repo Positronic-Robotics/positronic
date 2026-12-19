@@ -1500,32 +1500,6 @@ class _Arm(DriverRun[command.CommandType]):
         logger.error(_RELEASED_UNPARKED)
         self.hold.let_go()
 
-    def shutdown(self, *, withhold_readings: bool) -> Generator[pimm.Command, None, None]:
-        """Park and release a free arm. Release it with no park where the control loop of the chain stopped, or where a
-        hold or a lift runs. ``withhold_readings`` keeps a fault already on the state and the grip there."""
-        if self.hold.state is not _Hold.FREE:
-            logger.warning('Releasing the arm with no park: it holds where it fell, and only a lift call moves it')
-            self.hold.let_go()
-            return
-        self._shutting_down = True
-        self._readings_withheld = withhold_readings
-        hold_target = None
-        try:
-            joints, grip, failure = yield from self.park(self.read_grip(self.observations()), interrupt_on_stop=False)
-            if failure is None:
-                if self._arm_to_arm is not None:
-                    self._arm_to_arm.finish()
-                return
-            hold_target = joints, grip
-        # rules-allow: swallowed-error — a failure before a verified park keeps the torque on, unless the loop stopped
-        except Exception:
-            if self._loop_stopped():
-                self._let_go_unparked()
-                return
-            self.moves.errored = True
-            logger.exception('Could not verify parking; keeping the arm powered')
-        yield from self._block_shutdown(hold_target)
-
     def _block_shutdown(self, hold_target: tuple[np.ndarray, float] | None) -> Generator[pimm.Command, None, None]:
         """Hold the unparked arm at ``hold_target``, or where it stopped, until the control loop of the chain stops."""
         logger.critical('Parking failed; arm still powered. Shutdown blocked: operator assistance required.')
@@ -1552,6 +1526,32 @@ class _Arm(DriverRun[command.CommandType]):
                     )
                     logged_at = self.clock.now()
             yield self.limiter.wait()
+
+    def shutdown(self, *, withhold_readings: bool) -> Generator[pimm.Command, None, None]:
+        """Park and release a free arm. Release it with no park where the control loop of the chain stopped, or where a
+        hold or a lift runs. ``withhold_readings`` keeps a fault already on the state and the grip there."""
+        if self.hold.state is not _Hold.FREE:
+            logger.warning('Releasing the arm with no park: it holds where it fell, and only a lift call moves it')
+            self.hold.let_go()
+            return
+        self._shutting_down = True
+        self._readings_withheld = withhold_readings
+        hold_target = None
+        try:
+            joints, grip, failure = yield from self.park(self.read_grip(self.observations()), interrupt_on_stop=False)
+            if failure is None:
+                if self._arm_to_arm is not None:
+                    self._arm_to_arm.finish()
+                return
+            hold_target = joints, grip
+        # rules-allow: swallowed-error — a failure before a verified park keeps the torque on, unless the loop stopped
+        except Exception:
+            if self._loop_stopped():
+                self._let_go_unparked()
+                return
+            self.moves.errored = True
+            logger.exception('Could not verify parking; keeping the arm powered')
+        yield from self._block_shutdown(hold_target)
 
     def _reserved(
         self, q: np.ndarray, asked: np.ndarray, target: np.ndarray
