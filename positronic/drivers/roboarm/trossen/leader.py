@@ -126,6 +126,16 @@ class _Arm:
         if self.fault is not None:
             raise self.fault
 
+    def _release(self) -> None:
+        """Free the arm after a move, unless the link is down."""
+        if self.fault is not None:
+            return
+        try:
+            self.free()
+        # rules-allow: swallowed-error — the fault goes out on both ports, and a move opens a new session
+        except trossen_arm.RuntimeError as exc:
+            self._hold(f'The leader at {self._ip} did not go free after a move: {exc}', exc)
+
     def travel_to(self, target: np.ndarray, what: str, stopped: Callable[[], bool]) -> Generator[pimm.Command]:
         """Drive the arm joints to ``target`` at the pace of a planned move, then free them again.
 
@@ -152,16 +162,6 @@ class _Arm:
             raise self._hold(f'The leader at {self._ip} did not take the move to {what}: {exc}', exc) from exc
         finally:
             self._release()
-
-    def _release(self) -> None:
-        """Free the arm after a move, unless the link is down."""
-        if self.fault is not None:
-            return
-        try:
-            self.free()
-        # rules-allow: swallowed-error — the fault goes out on both ports, and a move opens a new session
-        except trossen_arm.RuntimeError as exc:
-            self._hold(f'The leader at {self._ip} did not go free after a move: {exc}', exc)
 
     def move(
         self, call: pimm.calls.Call[command.JointPosition, MoveStatus], stopped: Callable[[], bool]
