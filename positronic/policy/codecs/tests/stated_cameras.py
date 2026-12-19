@@ -1,7 +1,7 @@
 """A check that each codec preset of a module states, as needs, each camera that its encoding reads.
 
-Where the needs of a server name an image, the client drops each image that they do not name. The tests of each module
-of codec presets, in core and in each vendor, run ``check_presets``.
+Where the needs of a server name an image, the client drops each image that they do not name. Call ``check_presets``
+from the tests of each module of codec presets.
 """
 
 import inspect
@@ -36,10 +36,6 @@ def presets(module: ModuleType) -> dict[str, cfn.Config]:
         for name, value in vars(module).items()
         if isinstance(value, cfn.Config) and _binds(value) and isinstance(value.instantiate(), Codec)
     }
-
-
-def _is_camera(name: str) -> bool:
-    return name.startswith((keys.IMAGE_PREFIX, *keys.ON_ASK_PREFIXES))
 
 
 def observation(task: str = DEFAULT_TASK) -> dict[str, Any]:
@@ -82,6 +78,10 @@ def _encodes_as(preset: cfn.Config, data: dict[str, Any], dropped: set[str], exp
     except Exception:
         return False
     return _same(encoded, expected)
+
+
+def _is_camera(name: str) -> bool:
+    return name.startswith((keys.IMAGE_PREFIX, *keys.ON_ASK_PREFIXES))
 
 
 def unstated_reads(preset: cfn.Config, data: dict[str, Any]) -> list[str]:

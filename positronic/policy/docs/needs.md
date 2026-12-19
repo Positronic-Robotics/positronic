@@ -95,8 +95,7 @@ declared stack, and so the server, gets one only where those needs name its key.
 Where those needs name an image (a key that starts with `keys.IMAGE_PREFIX`), each image travels on ask too. A server
 whose needs name no image gets every image. `image_observation` states the cameras that it reads as needs, so a server
 whose codec or client stack holds it gets only those cameras. A codec that reads another camera must state it too, with
-`observations_entry`. The tests of each module of codec presets check each preset for this with `check_presets` of
-`positronic/policy/codecs/tests/stated_cameras.py`.
+`observations_entry`.
 Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
 
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
