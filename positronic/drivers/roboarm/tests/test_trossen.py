@@ -23,7 +23,8 @@ from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 GRIP_SPEED_M_S = 0.25  # what the controller reports the finger drive may do
-GRIP_TRAVEL_M = 0.04  # the gripper joint's range, which the arm reports and grip is normalized against
+GRIP_TRAVEL_M = 0.04  # the gripper joint's range, which the arm reports
+GRIP_OPEN_M = GRIP_TRAVEL_M - 0.001  # where the fingers open to, which grip is normalized against
 JOGGED = np.array([0.2, 0.4, 0.3, 0.0, 0.1, 0.0])
 # Mid-range on every joint. The arm rests on the lower limit of joints 1 and 2, where Cartesian targets have
 # no solution in half the directions, so every Cartesian test starts from here instead.
@@ -130,7 +131,7 @@ def test_the_link_is_written_only_once_something_has_asked_for_a_setpoint():
     assert len(arm.goals) + len(arm.gripper_goals) == written + 1
 
 
-def test_an_open_grip_reaches_the_arm_as_the_joint_at_its_upper_limit():
+def test_an_open_grip_reaches_the_arm_as_the_joint_a_margin_short_of_its_upper_limit():
     """positronic counts 1 as closed; the joint counts its lower limit as closed."""
     arm = FakeArm()
     driver, _, loop = _driven(arm)
@@ -141,7 +142,7 @@ def test_an_open_grip_reaches_the_arm_as_the_joint_at_its_upper_limit():
     grip.push(0.0)
     _settle(loop, 40)  # the fingers are paced by their own velocity limit
 
-    assert arm.gripper_goals[-1] == pytest.approx(GRIP_TRAVEL_M)
+    assert arm.gripper_goals[-1] == pytest.approx(GRIP_OPEN_M)
 
 
 def test_a_closed_grip_reaches_the_arm_as_the_joint_at_its_lower_limit():
@@ -176,9 +177,31 @@ def test_the_fingers_are_never_asked_for_more_than_they_may_travel_in_a_tick():
     assert travelled < GRIP_SPEED_M_S, travelled
 
 
+def test_an_open_lands_the_fingers_slowly_and_short_of_their_upper_limit():
+    """A finger goal that stops at speed is overshot, and a reading past the upper limit and its tolerance faults the
+    controller and drops the arm."""
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    grip = ManualCommandReceiver()
+    driver.target_grip._bind(grip)
+    _homed(loop)
+    grip.push(1.0)
+    _settle(loop, 40)
+    start = len(arm.gripper_goals)
+
+    grip.push(0.0)
+    _settle(loop, 100)
+
+    goals = np.array(arm.gripper_goals[start - 1 :])
+    assert goals.max() <= GRIP_OPEN_M + 1e-12
+    speeds = np.abs(np.diff(goals)) * trossen_driver._HZ
+    near_the_end = goals[1:] > GRIP_OPEN_M - 0.001
+    assert speeds[near_the_end].max() < GRIP_SPEED_M_S / 5
+
+
 def test_the_joint_the_arm_reports_comes_back_as_a_normalized_grip():
     """The reading crosses the same conversion as the goal, the other way."""
-    arm = FakeArm(position=np.append(np.zeros(6), GRIP_TRAVEL_M / 4))
+    arm = FakeArm(position=np.append(np.zeros(6), GRIP_OPEN_M / 4))
     driver, _, loop = _driven(arm)
     grips = RecordingEmitter()
     driver.grip._bind(grips, clock=MockClock())
@@ -995,7 +1018,7 @@ def test_a_sync_grip_answers_once_the_fingers_read_back_at_it(world):
         next(loop)
     answer.result()
 
-    assert arm.gripper_goals[-1] == pytest.approx(GRIP_TRAVEL_M)
+    assert arm.gripper_goals[-1] == pytest.approx(GRIP_OPEN_M)
 
 
 def test_a_sync_grip_fails_at_its_deadline_while_every_new_session_fails(world):
@@ -1463,9 +1486,29 @@ def test_a_stream_of_poses_the_arm_cannot_follow_says_so_once(caplog, monkeypatc
     assert caplog.text.count('not applied') == 1
 
 
-def test_an_arm_reading_outside_a_joint_range_says_so_and_is_driven_anyway(caplog):
-    """The controller takes a margin past what it reports, so only it knows whether this one is too far."""
-    arm = FakeArm(position=np.append(np.zeros(6), -0.0062))  # the gripper past its own zero
+GRIP_TOLERANCE_M = 0.004  # how far past its joint range the controller lets the gripper read before it faults
+
+
+@pytest.mark.parametrize('reading', [-0.0001, GRIP_TRAVEL_M + 0.0034])
+def test_an_arm_reading_within_the_tolerance_past_a_joint_range_takes_control_with_no_complaint(
+    caplog: pytest.LogCaptureFixture, reading: float
+):
+    """The controller faults only past a range padded by its position tolerance: the fingers read a shade below zero
+    when closed, and past their upper limit after an open that overshoots."""
+    arm = FakeArm(position=np.append(np.zeros(6), reading))
+
+    _, states, loop = _driven(arm)
+    _homed(loop)
+
+    assert 'joint 6 reads' not in caplog.text
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def test_an_arm_reading_past_a_joint_range_and_its_tolerance_says_so_and_is_driven_anyway(
+    caplog: pytest.LogCaptureFixture,
+):
+    """A new session clears the fault of the controller, and whether it holds is the controller's to say."""
+    arm = FakeArm(position=np.append(np.zeros(6), -GRIP_TOLERANCE_M - 0.0022))  # the gripper past its own zero
 
     _, states, loop = _driven(arm)
     next(loop)
