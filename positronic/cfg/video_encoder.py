@@ -20,24 +20,28 @@ jetson_h264 = cfn.Config(
 # libx264 on one core, for a host without the hardware encoder
 libx264_veryfast = cfn.Config(LibavEncoder, options=(('preset', 'veryfast'), ('threads', '1')))
 
-# NVIDIA desktop GPU H.264 through h264_nvenc, at the quality of libx264 at its defaults on 720p camera streams.
-# With adaptive quantization off, these streams take about 30 % fewer bytes at the same PSNR.
-nvenc_h264 = cfn.Config(
-    LibavEncoder,
-    codec='h264_nvenc',
-    options=(
-        ('preset', 'p4'),
-        ('profile', 'high'),
-        ('rc', 'vbr'),
-        ('cq', '32.25'),
-        ('b', '0'),
-        ('bf', '3'),
-        ('b_ref_mode', 'middle'),
-        ('spatial_aq', '0'),
-        ('temporal_aq', '0'),
-        ('rc-lookahead', '20'),
-    ),
-)
+
+# NVIDIA desktop GPU H.264 through h264_nvenc. At the default cq, 720p camera streams keep the quality of libx264 at its
+# defaults. With adaptive quantization off, these streams take about 30 % fewer bytes at the same PSNR.
+@cfn.config(cq=31.5)
+def nvenc_h264(cq: float) -> LibavEncoder:
+    """``cq`` is the constant quality of h264_nvenc: a lower cq writes larger files at a higher quality."""
+    return LibavEncoder(
+        codec='h264_nvenc',
+        options=(
+            ('preset', 'p4'),
+            ('profile', 'high'),
+            ('rc', 'vbr'),
+            ('cq', str(cq)),
+            ('b', '0'),
+            ('bf', '3'),
+            ('b_ref_mode', 'middle'),
+            ('spatial_aq', '0'),
+            ('temporal_aq', '0'),
+            ('rc-lookahead', '20'),
+        ),
+    )
+
 
 # Intel GPU H.264 through Quick Sync (oneVPL). At intelligent constant quality 27, 720p camera streams take about the
 # bytes of libx264_veryfast, at a higher PSNR and SSIM.
