@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Iterator
+from enum import StrEnum
 
 import numpy as np
 import pytest
@@ -1459,20 +1460,35 @@ def test_an_arm_that_opens_warm_away_from_rest_parks_at_rest_before_it_goes_idle
     assert isinstance(fault, DeviceFault) and fault.kind is FaultKind.OVERHEAT
 
 
-@pytest.mark.parametrize('stop', ['power_off', 'overheat'])
-def test_a_ready_call_on_the_tick_the_arm_must_stop_leaves_a_parked_arm_at_rest(world: pimm.World, stop: str):
-    arm, clock = FakeArm(), MockClock()
-    driver, _, loop = _driven(arm, clock)
+class Stop(StrEnum):
+    """A condition that stops each move of the arm."""
+
+    OVERHEAT = 'overheat'
+    POWER_OFF = 'power_off'
+    STOP_REQUEST = 'stop request'
+
+
+def _raise(stop: Stop, arm: FakeArm, power_off: ManualCommandReceiver, flag: StopFlag) -> None:
+    match stop:
+        case Stop.OVERHEAT:
+            _heat(arm, 80.0)
+        case Stop.POWER_OFF:
+            power_off.push(True)
+        case Stop.STOP_REQUEST:
+            flag.stopped = True
+
+
+@pytest.mark.parametrize('stop', [Stop.POWER_OFF, Stop.OVERHEAT])
+def test_a_ready_call_on_the_tick_the_arm_must_stop_leaves_a_parked_arm_at_rest(world: pimm.World, stop: Stop):
+    arm, clock, flag = FakeArm(), MockClock(), StopFlag()
+    driver, _, loop = _driven(arm, clock, flag)
     ready, _ = _callers(world, driver)
     switch = ManualCommandReceiver()
     driver.power_off._bind(switch)
     _settle(loop)
     _idle(clock, loop, IDLE_S)  # the idle park takes the arm to rest
 
-    if stop == 'power_off':
-        switch.push(True)
-    else:
-        _heat(arm, 80.0)
+    _raise(stop, arm, switch, flag)
     ready(None)
     farthest = 0.0
     for _ in range(400):
@@ -1480,6 +1496,66 @@ def test_a_ready_call_on_the_tick_the_arm_must_stop_leaves_a_parked_arm_at_rest(
         farthest = max(farthest, float(np.max(np.abs(_joints(arm)))))
 
     assert farthest < 0.1
+    assert arm.mode is IDLE
+
+
+FAR = HOME + np.array([1.5, 0.0, 0.0, 0.0, 0.0, 0.0])  # farther from rest than home is
+
+
+class Move(StrEnum):
+    """A move of the arm: each travel the driver makes on its own, and each move a caller asks for."""
+
+    OPEN_HOME = 'open home'
+    READY_HOME = 'ready home'
+    COOL_DOWN_RETURN = 'cool-down return'
+    IDLE_PARK = 'idle park'
+    STREAMED = 'streamed move'
+    BLOCKING = 'blocking move'
+
+
+@pytest.mark.parametrize('stop', list(Stop))
+@pytest.mark.parametrize('move', list(Move))
+def test_a_stop_condition_in_any_move_turns_the_arm_back_to_rest_and_sets_it_idle(
+    world: pimm.World, move: Move, stop: Stop
+):
+    arm, clock, flag = FakeArm(), MockClock(), StopFlag()
+    driver, _, loop = _driven(arm, clock, flag)
+    ready, sync_move = _callers(world, driver)
+    commands, switch = ManualCommandReceiver(), ManualCommandReceiver()
+    driver.commands._bind(commands)
+    driver.power_off._bind(switch)
+    if move is not Move.OPEN_HOME:
+        _settle(loop)
+    match move:
+        case Move.READY_HOME:
+            _idle(clock, loop, IDLE_S)
+            ready(None)
+        case Move.COOL_DOWN_RETURN:
+            _heat(arm, 80.0)
+            _settle(loop)
+            _heat(arm, 40.0)
+            clock.advance(RECHECK_S)
+            ready(None)
+        case Move.IDLE_PARK:
+            clock.advance(IDLE_S)
+        case Move.STREAMED:
+            commands.push(command.JointPosition(FAR))
+        case Move.BLOCKING:
+            sync_move(command.JointPosition(FAR))
+    _settle(loop, 15)  # the arm is on its way
+
+    reached = float(np.linalg.norm(_joints(arm)))
+    _raise(stop, arm, switch, flag)
+    farthest = reached
+    for _ in range(600):
+        try:
+            next(loop)
+        except StopIteration:
+            break
+        farthest = max(farthest, float(np.linalg.norm(_joints(arm))))
+
+    assert farthest < reached + 0.1  # a tick or two of the travel, and no more
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
     assert arm.mode is IDLE
 
 

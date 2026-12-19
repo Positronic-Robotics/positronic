@@ -6,7 +6,7 @@ from ..models import TROSSEN_JOINT_NAMES
 
 
 @dataclass(frozen=True)
-class HeatLimits(heat.HeatLimits):
+class HeatLimits(heat.HeatLimits):  # NOLINT(dup_struct): a subclass of heat.HeatLimits that sets the Trossen levels
     """The motor temperatures in C at which the Trossen driver parks the arm at rest and sets it idle, and opens it
     again.
 

@@ -146,9 +146,11 @@ class _Arm(DriverRun[command.CommandType]):
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
         base_pose: geom.Transform3D,
+        reason_to_stop: Callable[[MotorTemperatures], Exception | None],
         guard: TrossenGuard | None = None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
+        self._reason_to_stop = reason_to_stop
         self.fingers = fingers
         self._guard = guard
         self.driver = driver
@@ -609,10 +611,10 @@ class _Arm(DriverRun[command.CommandType]):
         """Put the arm at ``joints`` and yield until it reads back there. Answer ARRIVED there, BOUNDED where the
         joint limits or the guard cut ``joints``, and GAVE_UP where the travel stops short.
 
-        Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
-        is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
-        abandon the travel before it began. With ``past_guard``, a travel that the guard cuts goes on to
-        ``joints``, and the cut is logged.
+        Nobody waits on this, so a travel that does not arrive is logged and the run goes on. Each step ends the
+        travel on a stop request or a link drop, and raises a reason to stop, as ``raise_stop`` does. ``at_teardown``
+        is for the park the driver makes on its way out: it answers a stop, and heeding one would abandon it. With
+        ``past_guard``, a travel that the guard cuts goes on to ``joints``, and the cut is logged.
         """
         wanted = self._within_limits(joints)
         target = self._clipped(wanted) if past_guard else self._guarded(wanted)
@@ -632,6 +634,8 @@ class _Arm(DriverRun[command.CommandType]):
                 self.write()
                 yield self.limiter.wait()
                 self.read()
+                if not at_teardown:
+                    self.raise_stop()
                 if bool(np.all(np.abs(self.q - target) < self._arrived_tol)):
                     return arrived
                 if self.link_down:
@@ -797,10 +801,14 @@ class _Arm(DriverRun[command.CommandType]):
         self._goal_time, self._arm_unsent = _STREAM_GOAL_TIME_S, True
         self.write()
 
-    def fail_moves(self, error: Exception) -> None:
-        """Answer the move and the grip in flight with ``error``."""
-        self.moves.fail(error)
-        self.fingers.fail(error)
+    def raise_stop(self) -> None:
+        """Raise the reason to stop an arm that takes moves, a motor at a stop level or ``power_off``, and fail the move
+        and the grip in flight with it."""
+        if self.controlled and not (self.link_down or self.overspeed):
+            if (stop := self._reason_to_stop(self.temperatures)) is not None:
+                self.moves.fail(stop)
+                self.fingers.fail(stop)
+                raise stop
 
     @property
     def temperatures(self) -> MotorTemperatures:
@@ -851,6 +859,10 @@ def _opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
             # must not replace the reason the run is ending
             except trossen_arm.RuntimeError as exc:
                 logger.error(f'The session with the arm at {ip} did not close: {exc}')
+
+
+class _PoweredOff(RuntimeError):
+    """The refusal of a move while the ``power_off`` input is on, which stops the arm as an overheat does."""
 
 
 class Robot(ParkingArm):
@@ -973,23 +985,21 @@ class Robot(ParkingArm):
         return error
 
     @staticmethod
-    def _kept_overheat(exc: Exception) -> DeviceFault | None:
-        return exc if isinstance(exc, DeviceFault) and exc.kind is FaultKind.OVERHEAT else None
+    def _kept_stop(exc: Exception) -> Exception | None:
+        """``exc`` where it is a reason to stop, which the park answers; None for any other fault."""
+        overheat = isinstance(exc, DeviceFault) and exc.kind is FaultKind.OVERHEAT
+        return exc if overheat or isinstance(exc, _PoweredOff) else None
 
-    def _power_off_refusal(self) -> RuntimeError:
-        return RuntimeError(f'the arm at {self._ip} is idle at rest while its power_off input is on')
+    def _power_off_refusal(self) -> _PoweredOff:
+        return _PoweredOff(f'the arm at {self._ip} is idle at rest while its power_off input is on')
 
-    def _stops(self, arm: _Arm) -> bool:
-        """Whether ``power_off`` ends the open; raise the ``OVERHEAT`` fault of a motor at a stop level. Either fails
-        the moves in flight."""
+    def _reason_to_stop(self, temperatures: MotorTemperatures) -> Exception | None:
+        """The ``power_off`` refusal, or the ``OVERHEAT`` fault of a motor at a stop level; None for neither."""
         if self.power_off.value:
-            arm.fail_moves(self._power_off_refusal())
-            return True
-        if (hot := self._heat_limits.stop_reason(arm.temperatures.mos, arm.temperatures.rotor)) is not None:
-            error = self._overheat(hot)
-            arm.fail_moves(error)
-            raise error
-        return False
+            return self._power_off_refusal()
+        if (hot := self._heat_limits.stop_reason(temperatures.mos, temperatures.rotor)) is not None:
+            return self._overheat(hot)
+        return None
 
     def _open(
         self,
@@ -1019,6 +1029,7 @@ class Robot(ParkingArm):
                 should_stop,
                 clock,
                 self._base_pose,
+                self._reason_to_stop,
                 guard,
             )
             with arm:
@@ -1029,15 +1040,16 @@ class Robot(ParkingArm):
                 end = yield from serve_then_park(
                     self._serve(arm, guard, asked, should_stop),
                     lambda kept: self._park(arm, kept, should_stop),
-                    self._kept_overheat,
+                    self._kept_stop,
                     arm=f'The driver of the arm at {self._ip}',
                 )
                 end.raise_fault()
-                if end.kept is not None:  # last, so that the fault is the state the arm stays at
-                    self._emit_error(end.kept)
+                if not isinstance(end.kept, DeviceFault):
+                    return None
+                self._emit_error(end.kept)  # last, so that the fault is the state the arm stays at
                 return end.kept
 
-    def _park(self, arm: _Arm, kept: DeviceFault | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
+    def _park(self, arm: _Arm, kept: Exception | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
         """Park the arm at rest. Where the park for an overheat or for ``power_off`` stops short of rest, hold the arm
         where it stopped until the run stops, then park it again: idle away from rest, the arm falls."""
         if (yield from arm.parking()) is MoveStatus.ARRIVED or (kept is None and not self.power_off.value):
@@ -1103,6 +1115,28 @@ class Robot(ParkingArm):
             meta = None if guard is None else guard.bounds_meta
             call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
 
+    def _opening(self, arm: _Arm) -> Iterator[pimm.Command]:
+        """Take the arm to the pose a run opens at. Raise the ``OVERHEAT`` fault of a motor at or above the resume
+        level, with no travel."""
+        temperatures = arm.temperatures
+        if (warm := self._heat_limits.open_refusal(temperatures.mos, temperatures.rotor)) is not None:
+            raise self._overheat(warm)
+        yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
+
+    def _home_then_answer(
+        self, arm: _Arm, calls: list[pimm.calls.Call[None, None]], travel: Iterator[pimm.Command]
+    ) -> Iterator[pimm.Command]:
+        """Run ``travel``, then answer each of ``calls`` as a ready call. Where ``travel`` raises, answer each with
+        that fault, and raise it."""
+        try:
+            yield from travel
+        except Exception as exc:
+            for call in calls:
+                call.set_exception(exc)
+            raise
+        for call in calls:
+            self._ready(arm, call)
+
     def _serve(
         self,
         arm: _Arm,
@@ -1112,32 +1146,24 @@ class Robot(ParkingArm):
     ) -> Iterator[pimm.Command]:
         """Take the arm to the pose a run opens at and answer ``asked``, then drive it each tick until the run stops or
         ``power_off`` turns on, and park it at rest after a time with no command. Raise the ``OVERHEAT`` fault of a
-        motor at or above the resume level as the arm opens, or at a stop level later. Each tick checks ``power_off``
-        and the stop levels before a ready call can take the arm home."""
-        temperatures = arm.temperatures
-        if (warm := self._heat_limits.open_refusal(temperatures.mos, temperatures.rotor)) is not None:
-            error = self._overheat(warm)
-            for call in asked:
-                call.set_exception(error)
-            raise error
-        yield from arm.going_home(self._home_joints, while_faulted=lambda: self._answer_ready(arm))
-        for call in asked:
-            self._ready(arm, call)
+        motor at or above the resume level as the arm opens, or at a stop level later. Each tick, as each step of a
+        travel, calls ``raise_stop``."""
+        yield from self._home_then_answer(arm, asked, self._opening(arm))
         for call in self.set_bounds.incoming():
             call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
         missed = not arm.at_home  # a travel the driver chose stopped short, so no idle park moves the arm
 
         while not should_stop.value:
             arm.read()
-            if arm.controlled and not (arm.link_down or arm.overspeed) and self._stops(arm):
-                return
+            arm.raise_stop()
             for call in self.set_bounds.incoming():
                 self._set_bounds(arm, guard, call)
-            for call in self._asked():
-                if arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed):
-                    yield from arm.going_home(self._home_joints, once=True)
+            if calls := self._asked():
+                travels = arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed)
+                travel = arm.going_home(self._home_joints, once=True) if travels else iter(())
+                yield from self._home_then_answer(arm, calls, travel)
+                if travels:
                     missed = not arm.at_home
-                self._ready(arm, call)
             if arm.link_down:
                 arm.recover()  # get the arm back first, so the state that goes out says where it is
                 arm.settle()
