@@ -12,6 +12,7 @@ from positronic_model_server.serialization import check_int_range
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
+from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
 from positronic.utils import check_rgb_frame
 from positronic.vendors import abc_dit
@@ -20,9 +21,6 @@ from positronic.vendors import abc_dit
 FPS = 30.0
 # ABC renders its sim training views at this (width, height). Its DiT then pads each view to a square.
 VIEW_SIZE = (224, 168)
-# Per arm, the state and each action hold the joints of a YAM arm and then the gripper width.
-YAM_JOINTS = 6
-BIMANUAL_SIZE = (YAM_JOINTS + 1) * len(keys.BIMANUAL_ARMS)
 # ABC's training marks the prompt of every sim episode with this prefix.
 SIM_PROMPT_PREFIX = 'sim '
 # The DiT checkpoints predict chunks of this many actions.
