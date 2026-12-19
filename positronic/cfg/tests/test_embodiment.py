@@ -483,7 +483,12 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
 
 
 def test_the_rig_config_of_each_rig_holds_its_settings_and_the_defaults_as_a_static_value():
-    for config in (embodiment.droid_3cam, embodiment.yam_bimanual, embodiment.yam_bimanual_yambox):
+    for config in (
+        embodiment.droid_3cam,
+        embodiment.yam_bimanual,
+        embodiment.yam_bimanual_yambox,
+        embodiment.yam_bimanual_yambox_d405,
+    ):
         ((name, rendered),) = rig_config_meta(config).items()
 
         assert name == eval_keys.RIG_CONFIG
