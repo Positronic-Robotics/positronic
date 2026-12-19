@@ -33,6 +33,7 @@ from positronic.drivers.utils import (
     MoveAbandoned,
     Moves,
     MoveStatus,
+    RecoveryAsReady,
     RecoveryOutcome,
     grip_setpoint,
     log_failure,
@@ -2071,25 +2072,9 @@ class Robot(ParkingArm):
         self.state.emit(cast(SixJointState, error))
         self.grip.emit(cast(float, error))
 
-    class _Recovery(pimm.calls.Call[None, None]):
-        """A recover call that the driver answers as a ready call: an answer with no error is ``CLEARED``."""
-
-        def __init__(self, call: pimm.calls.Call[None, RecoveryOutcome]):
-            self._call = call
-
-        @property
-        def request(self) -> None:
-            return None
-
-        def set_result(self, value: None) -> None:
-            self._call.set_result(RecoveryOutcome.CLEARED)
-
-        def set_exception(self, exc: BaseException) -> None:
-            self._call.set_exception(exc)
-
     def _recoveries(self) -> list[pimm.calls.Call[None, None]]:
         """The recover calls that wait, each to be answered as a ready call."""
-        return [self._Recovery(call) for call in self.recover.incoming()]
+        return [RecoveryAsReady(call) for call in self.recover.incoming()]
 
     def _hold(
         self,
