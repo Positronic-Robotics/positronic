@@ -190,6 +190,12 @@ def test_the_wrist_camera_adds_no_bind_to_a_move_between_the_park_the_start_pose
     np.testing.assert_allclose(with_camera.commit(q_from, q_to), bare.commit(q_from, q_to), rtol=0.0, atol=1e-4)
 
 
+def _segment_distance(points: np.ndarray, a: tuple[float, ...], b: tuple[float, ...]) -> np.ndarray:
+    start, axis = np.asarray(a), np.subtract(b, a)
+    along = np.clip((points - start) @ axis / (axis @ axis), 0.0, 1.0)
+    return np.linalg.norm(points - (start + along[:, None] * axis), axis=1)
+
+
 def test_the_d405_wrist_camera_capsules_hold_the_d405_and_its_bracket_of_the_menagerie_model(judge_model: MenagerieYam):
     """The Menagerie model carries the D405 on I2RT's bracket at I2RT's CAD pose, as collision boxes."""
     model, data = judge_model.model, judge_model.data
@@ -215,12 +221,6 @@ def test_the_d405_wrist_camera_capsules_hold_the_d405_and_its_bracket_of_the_men
             in_link6 = (corners + MENAGERIE_BASE_IN_BASE.translation - origin) @ rotation
             gaps = [_segment_distance(in_link6, part.a, part.b) - part.radius for part in D405_WRIST_CAMERA]
             assert np.min(gaps, axis=0).max() <= 0.0, model.geom(g).name
-
-
-def _segment_distance(points: np.ndarray, a: tuple[float, ...], b: tuple[float, ...]) -> np.ndarray:
-    start, axis = np.asarray(a), np.subtract(b, a)
-    along = np.clip((points - start) @ axis / (axis @ axis), 0.0, 1.0)
-    return np.linalg.norm(points - (start + along[:, None] * axis), axis=1)
 
 
 def test_a_guard_with_no_side_gives_no_box_for_the_arm_meta():
