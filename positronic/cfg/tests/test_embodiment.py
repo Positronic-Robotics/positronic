@@ -27,6 +27,7 @@ from positronic.drivers.roboarm.command import (
     JointDelta,
     JointPosition,
     PositionControl,
+    in_base_frame,
 )
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -317,7 +318,11 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     built = embodiment.trossen.instantiate()
 
     arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
-    assert [arm.base_pose.translation.tolist() for arm in arms] == [[0.30, 0.305, 0.30], [0.30, -0.305, 0.30]]
+    turn = np.sqrt(0.5)
+    np.testing.assert_allclose(
+        [mount_vector(arm.base_pose) for arm in arms],
+        [[0.35, 0.44, 0.30, turn, 0.0, 0.0, -turn], [0.35, -0.44, 0.30, turn, 0.0, 0.0, turn]],
+    )
     left, right = arms
     assert built.static_meta[eval_keys.MOUNTS] == {
         keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): mount_vector(left.base_pose),
@@ -331,6 +336,20 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(built.ready_handlers) == {*arm_channels, *TROSSEN_D405_SERIALS}
     rig = trossen_eval.bimanual.override(embodiment=built).instantiate()
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
+
+
+def test_a_point_ahead_of_each_trossen_arm_lies_between_the_arms():
+    """The arms face each other across the table, so the point 0.2 m ahead of each arm base is 0.2 m in from it."""
+    built = embodiment.trossen.override(cameras={}).instantiate()
+    arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
+    ahead = geom.Transform3D(translation=np.array([0.2, 0.0, 0.1]))
+
+    for arm, world in zip(arms, ([0.35, 0.24, 0.40], [0.35, -0.24, 0.40]), strict=True):
+        np.testing.assert_allclose((arm.base_pose * ahead).translation, world, atol=1e-12)
+        target = CartesianPosition(geom.Transform3D(translation=np.array(world)))
+        in_base = in_base_frame(target, arm.base_pose)
+        assert isinstance(in_base, CartesianPosition)
+        np.testing.assert_allclose(in_base.pose.translation, ahead.translation, atol=1e-12)
 
 
 def test_each_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_grippers_open():
