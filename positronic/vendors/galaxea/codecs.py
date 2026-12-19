@@ -6,7 +6,7 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm import command
-from positronic.policy.codecs import Codec, FlipGrip
+from positronic.policy.codecs import BinarizeGripInference, Codec, FlipGrip
 from positronic.utils import check_finite_positive
 from positronic.vendors.galaxea import protocol
 
@@ -79,5 +79,9 @@ class DroidCodec(Codec):
 
 @cfn.config(codec=cfn.Config(DroidCodec))
 def droid(codec: DroidCodec):
-    """``codec`` under DROID impedance, with the grip in Galaxea's aperture."""
-    return codecs.droid_execution(action=FlipGrip() | codec)
+    """``codec`` under DROID impedance, with the grip in Galaxea's aperture.
+
+    A grip above 0.8 closes the gripper fully, and a grip at or below it plays as it is, as in Galaxea's DROID client
+    (``eval/main.py`` of OpenGalaxea/droid-franka-client).
+    """
+    return codecs.droid_execution(action=BinarizeGripInference(threshold=0.8, close_only=True) | FlipGrip() | codec)

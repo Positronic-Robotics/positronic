@@ -21,6 +21,7 @@
 
 ### Inference
 - `RoboarenaPolicy` closes the gripper above a grip of 0.5 and opens it at or below, as the reference DROID clients of DreamZero, Cosmos3 and FLUX 3 Action do. Until now it played the grip that the server answered, so the gripper closed in part at a middle value. `binarize_grip=False` plays the grip as the server answers it. The DROID pipelines of the DreamZero and FLUX 3 Action servers declare the same step in their client stacks
+- `BinarizeGripInference` takes `close_only`. With it, a grip above the threshold closes the gripper fully, and a grip at or below the threshold stays as it is. `close_only` publishes version 2 of `binarize_grip_inference`. Without it the codec publishes version 1, as before. The Galaxea DROID codec closes the gripper fully above a grip of 0.8 and plays a partial grip at or below it, as Galaxea's DROID client does. Until now it played each grip as the model answered it
 - `RemotePolicy` sends an observation whose key starts with a prefix of `keys.ON_ASK_PREFIXES` only to a server whose needs name that key, in its metadata or in its declared client stack ([needs](../positronic/policy/docs/needs.md#the-check-in-a-run)). Every other server gets the observation without it. The list holds `keys.DEPTH_PREFIX`, so a depth image travels only on ask
 
 ### Hardware
