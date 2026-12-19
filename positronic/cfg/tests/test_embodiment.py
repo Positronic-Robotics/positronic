@@ -27,7 +27,9 @@ from positronic.drivers.roboarm.command import (
     JointDelta,
     JointPosition,
     PositionControl,
+    in_base_frame,
 )
+from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS, bundled_trossen_model
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
@@ -90,6 +92,19 @@ def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
 
     assert isinstance(built, Embodiment)
     assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
+
+
+def test_the_droid_observes_the_depth_of_each_named_camera_under_its_depth_key():
+    cameras = {
+        name: SimpleNamespace(frame=MagicMock(), depth=MagicMock(), ready=MagicMock(), meta={})
+        for name in (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+    }
+
+    built = embodiment.droid.target(MagicMock(), MagicMock(), cameras, depth=(keys.EXTERIOR_IMAGE,))
+
+    assert isinstance(built, Embodiment)
+    assert built.observations[keys.EXTERIOR_DEPTH].source is cameras[keys.EXTERIOR_IMAGE].depth
+    assert keys.depth_of(keys.WRIST_IMAGE) not in built.observations
 
 
 def test_a_single_arm_yam_records_the_meta_of_each_camera_under_its_image_signal():
@@ -297,14 +312,18 @@ TROSSEN_D405_SERIALS = {
 }
 
 
-def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch):
+def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch: pytest.MonkeyPatch):
     for serial_env, serial in TROSSEN_D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
 
     built = embodiment.trossen.instantiate()
 
     arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
-    assert [arm.base_pose.translation.tolist() for arm in arms] == [[0.30, 0.305, 0.30], [0.30, -0.305, 0.30]]
+    turn = np.sqrt(0.5)
+    np.testing.assert_allclose(
+        [mount_vector(arm.base_pose) for arm in arms],
+        [[0.35, 0.44, 0.30, turn, 0.0, 0.0, -turn], [0.35, -0.44, 0.30, turn, 0.0, 0.0, turn]],
+    )
     left, right = arms
     assert built.static_meta[eval_keys.MOUNTS] == {
         keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): mount_vector(left.base_pose),
@@ -320,6 +339,20 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
 
 
+def test_a_point_ahead_of_each_trossen_arm_lies_between_the_arms():
+    """The arms face each other across the table, so the point 0.2 m ahead of each arm base is 0.2 m in from it."""
+    built = embodiment.trossen.override(cameras={}).instantiate()
+    arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
+    ahead = geom.Transform3D(translation=np.array([0.2, 0.0, 0.1]))
+
+    for arm, world in zip(arms, ([0.35, 0.24, 0.40], [0.35, -0.24, 0.40]), strict=True):
+        np.testing.assert_allclose((arm.base_pose * ahead).translation, world, atol=1e-12)
+        target = CartesianPosition(geom.Transform3D(translation=np.array(world)))
+        in_base = in_base_frame(target, arm.base_pose)
+        assert isinstance(in_base, CartesianPosition)
+        np.testing.assert_allclose(in_base.pose.translation, ahead.translation, atol=1e-12)
+
+
 def test_each_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_grippers_open():
     tasks = bimanual_trials(roboarm.TROSSEN_NOMINAL_JOINTS, 'fold the towel', 60.0, 2)
 
@@ -328,6 +361,35 @@ def test_each_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_gripper
             arm = task.prepare_args[keys.arm_channel(eval_keys.ARM, side)]
             np.testing.assert_array_equal(arm.positions, roboarm.TROSSEN_NOMINAL_JOINTS)
             assert task.prepare_args[keys.arm_channel(eval_keys.GRIPPER, side)] == 0.0
+
+
+def test_the_trossen_arms_keep_apart_on_their_travels_from_rest_to_the_nominal_pose():
+    """Each arm travels in a straight joint line, and the two travels can run out of step, so every point of one travel
+    is checked against every point of the other."""
+    sk = pytest.importorskip('shared_kinematics')
+    model = sk.load_arm(
+        bundled_trossen_model()[roboarm_keys.URDF],
+        sk.arm_table('wxai'),
+        sk.gripper_table('wxai_v0_follower'),
+        [],
+        gripper_self_pairs=True,
+    )
+    built = embodiment.trossen.override(cameras={}).instantiate()
+    left, right = (
+        sk.guard(sk.ArmModel(model.chain, model.bodies, model.self_collision, arm.base_pose.as_matrix), None)
+        for arm in built.control_systems
+        if isinstance(arm, trossen_driver.Robot)
+    )
+    rest, nominal = TROSSEN_REST_JOINTS, np.asarray(roboarm.TROSSEN_NOMINAL_JOINTS)
+    travel = [rest + s * (nominal - rest) for s in np.linspace(0.0, 1.0, 11)]
+
+    gap = min(
+        other.clearance
+        for q_left in travel
+        for q_right in travel
+        for other in left.distances(q_left, [right.capsules_at(q_right)]).others
+    )
+    assert gap >= 0.10
 
 
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):

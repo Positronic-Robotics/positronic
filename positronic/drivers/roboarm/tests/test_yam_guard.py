@@ -2,6 +2,7 @@
 independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
 """
 
+import dataclasses
 from collections.abc import Generator
 
 import numpy as np
@@ -289,25 +290,65 @@ def test_a_set_bounds_call_while_the_chain_is_lost_answers_with_its_fault():
         answer.result()
 
 
+def _reopen_after_a_fault(world: pimm.World, run: harness._Run) -> None:
+    """Stop the chain, then open it with a ready call and lift the arm to the start pose with a second one."""
+    ready = pimm.calls.ControlSystemCaller[None, None](run.driver)
+    wire_call(world, ready, run.driver.ready)
+    run.chain.stop_at = run.clock.now()
+    run.run_for(1.0)
+    run.chain.stop_at, run.chain.motor_chain.running = None, True
+    opened = ready(None)
+    run.run_for(30.0, until=opened.done)
+    with pytest.raises(DeviceFault, match='fell when its chain was lost'):
+        opened.result()
+    lifted = ready(None)
+    run.run_for(30.0, until=lifted.done)
+    lifted.result()
+
+
 def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds_call():
     with pimm.World() as world:
         run = _at_rest(world)
-        ready = pimm.calls.ControlSystemCaller[None, None](run.driver)
-        wire_call(world, ready, run.driver.ready)
         applied = run.set_bounds(BOX).result()
-        run.chain.stop_at = run.clock.now()
-        run.run_for(1.0)
-        run.chain.stop_at, run.chain.motor_chain.running = None, True
-        opened = ready(None)
-        run.run_for(30.0, until=opened.done)
-        with pytest.raises(DeviceFault, match='fell when its chain was lost'):
-            opened.result()
-        lifted = ready(None)
-        run.run_for(30.0, until=lifted.done)
-        lifted.result()
+        _reopen_after_a_fault(world, run)
         run.commands.push(ACROSS)
         run.run_for(3.0)
     assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
+
+
+def test_an_open_of_the_chain_after_a_fault_guards_the_lift_with_the_box_that_a_set_bounds_call_turned_off():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        applied = run.set_bounds(BOX).result()
+        assert run.set_bounds(None).result() is None
+        before_fault = len(run.arm_metas.emitted)
+        _reopen_after_a_fault(world, run)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    opened_meta = run.arm_metas.emitted[before_fault][1]  # the open sends it before the lift moves the arm
+    assert opened_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
+
+
+def test_an_open_of_the_chain_after_a_power_off_guards_the_start_move_with_the_box_that_a_set_bounds_call_turned_off():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        applied = run.set_bounds(BOX).result()
+        assert run.set_bounds(None).result() is None
+        run.power_off.push(True)
+        run.run_for(30.0)
+        before_open = len(run.arm_metas.emitted)
+        run.power_off.push(False)
+        run.run_for(30.0)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    opened_meta = run.arm_metas.emitted[before_open][1]  # the open sends it before the start move
+    assert opened_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
     report = _last_state(run).guard
     assert report is not None
     assert report.bindings[BoxSide.LEFT] == 1
@@ -340,13 +381,15 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
 
 
-# The highest joint acceleration limit of the arm
-MAX_JOINT_ACCEL = float(np.max(yam.DEFAULT_MOTION.accel))
+# The joint motion limits with an acceleration limit on each joint, and that limit
+CAPPED_MOTION = dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(6, 12.0))
+MAX_JOINT_ACCEL = float(np.max(CAPPED_MOTION.accel))
 
 
 def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
     case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
-    motion = harness.commanded_motion(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
     assert np.max(motion.speed_rad_s) > 1.0
     assert np.max(motion.accel_rad_s2) <= MAX_JOINT_ACCEL * (1 + 1e-6)
 
@@ -363,9 +406,9 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
 
     monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
     away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
-    motion = harness.commanded_motion(
-        harness.run_case(_one_step(away, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0
-    )
+    case = _one_step(away, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
     assert len(held) == held_steps
     stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
     hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once

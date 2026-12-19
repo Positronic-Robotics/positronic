@@ -50,15 +50,13 @@ class LiberoAdapter(WireCommandAdapter):
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         # The env reports the eef pose in the grip-site frame it controls; ``eef_quat`` is scalar-last (xyzw,
         # from ``mat2quat``), so ``from_quat_xyzw`` is the matching decode.
+        observed = protocol.ArmObs.decode(raw_obs)
         ee_pose = self._measure(
-            geom.Transform3D(
-                raw_obs[protocol.OBS_EEF_POS], geom.Rotation.from_quat_xyzw(raw_obs[protocol.OBS_EEF_QUAT])
-            ),
-            raw_obs[protocol.OBS_JOINT_POS],
+            geom.Transform3D(observed.eef_pos, geom.Rotation.from_quat_xyzw(observed.eef_quat)), observed.joint_pos
         )
         state = MujocoFrankaState()
-        state.encode(raw_obs[protocol.OBS_JOINT_POS], raw_obs[protocol.OBS_JOINT_VEL], ee_pose)
-        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: float(raw_obs[protocol.OBS_GRIP])}
+        state.encode(observed.joint_pos, observed.joint_vel, ee_pose)
+        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: observed.grip}
         for logical, env_key in self._camera_dict.items():
             # robosuite renders bottom-up; flip to standard top-down orientation (LIBERO's own video path
             # flips the same way).

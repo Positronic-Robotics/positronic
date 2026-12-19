@@ -11,6 +11,7 @@ import time
 import urllib.parse
 from collections import deque
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Self
 from unittest.mock import MagicMock, patch
@@ -38,9 +39,10 @@ from positronic.offboard.protocol import deserialise, serialise
 from positronic.offboard.server import AUTH_HEADER, PolicyServer, bearer
 from positronic.offboard.server_utils import warmup
 from positronic.offboard.spec import Model, PolicyDeployment
-from positronic.offboard.tests.conftest import Served
+from positronic.offboard.tests.conftest import Served, StartServer
 from positronic.policy import Codec
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Obs
 from positronic.policy.codecs import EncodeImages
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -949,6 +951,61 @@ def test_the_model_is_built_once_and_serves_every_session(make_mock_model):
     finally:
         server.shutdown()
         serving.join(timeout=10.0)
+
+
+class _GatedModel(Model):
+    """Holds each call until the test releases it, and counts the most calls that were in at once."""
+
+    def __init__(self):
+        self._entered = threading.Condition()
+        self._in = 0
+        self.most_at_once = 0
+        self.release = threading.Event()
+
+    def __call__(self, obs: Obs, *, session_id: str):
+        with self._entered:
+            self._in += 1
+            self.most_at_once = max(self.most_at_once, self._in)
+            self._entered.notify_all()
+        try:
+            assert self.release.wait(timeout=10.0), 'the test did not release the call'
+        finally:
+            with self._entered:
+                self._in -= 1
+        return [{'a': 1.0}]
+
+    def reaches(self, calls_at_once: int, timeout: float) -> bool:
+        with self._entered:
+            return self._entered.wait_for(lambda: self.most_at_once >= calls_at_once, timeout)
+
+
+class _IndependentGatedModel(_GatedModel):
+    independent_sessions = True
+
+
+@pytest.mark.parametrize(('model_type', 'most_at_once'), [(_GatedModel, 1), (_IndependentGatedModel, 2)])
+def test_only_a_model_with_independent_sessions_runs_the_calls_of_two_sessions_at_once(
+    start_server: StartServer, model_type: type[_GatedModel], most_at_once: int
+):
+    model = model_type()
+    host, port, *_ = start_server(model, _fps_pipe())
+    client = InferenceClient(
+        client_websocket.WebsocketClientWire(), wire.HostPortAddress(host, port, wire.SESSION_PATH, '')
+    )
+    sessions = [client.new_session(), client.new_session()]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(session.infer, {}) for session in sessions]
+            try:
+                assert model.reaches(most_at_once, timeout=10.0)
+                assert not model.reaches(most_at_once + 1, timeout=_A_MOMENT_IDLE)
+            finally:
+                model.release.set()
+            answers = [call.result(timeout=10.0) for call in calls]
+    finally:
+        for session in sessions:
+            session.close()
+    assert answers == [[{'a': 1.0}], [{'a': 1.0}]]
 
 
 def test_unknown_session_param_rejected(param_server):

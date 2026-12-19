@@ -2760,7 +2760,7 @@ def test_wire_names_match_the_registered_components():
         'end_on_field': EndOnField(),
         'end_command': EndCommand(),
         'binarize_grip_training': BinarizeGripTraining(('grip',)),
-        'binarize_grip_inference': BinarizeGripInference(),
+        'binarize_grip_inference': BinarizeGripInference(close_only=True),
         'flip_grip': FlipGrip(arms=keys.BIMANUAL_ARMS),
         'metadata': Metadata({'action_fps': 15}),
         'transform_images': TransformImages(640, 640, mode=ResizeMode.BOUND, resample=Resample.LINEAR),

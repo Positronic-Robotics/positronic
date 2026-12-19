@@ -79,6 +79,7 @@
         import { PANEL_MODE, WebXRVideoPlayer } from './video-player.js';
         import { bendQuestTrigger } from './quest-trigger.js';
         import { BuzzCounts } from './haptics.js';
+        import { TrialCue } from './trial-cue.js';
         import { PressCounter, cameraButtonDown, controllerInFrame, countPresses } from './press-count.js';
         import { ControllerChannel, controllerSample, startXRApp, withPairingKey } from '/core.js';
 
@@ -121,6 +122,12 @@
         let recenterPresses = 0;
         // The last page state, for the camera that a Y press shows next
         let lastState = {};
+        // The count of the state requests, and the count at the request whose answer the page shows
+        let stateRequests = 0;
+        let shownRequest = 0;
+        const trialCue = new TrialCue();
+        // The handles of the XR application, for its session
+        let xrApp = null;
 
         function initControllerAxes(scene) {
           // Create axis visualizers for both controllers
@@ -306,13 +313,20 @@
           choose(next);
         }
 
+        // An answer that comes after the answer of a later request does nothing
         async function pollState() {
+          const request = ++stateRequests;
           try {
             const response = await fetch(ROUTES.state, { cache: 'no-store' });
             if (response.ok) {
-              lastState = await response.json();
+              const state = await response.json();
+              if (request < shownRequest) return;
+              shownRequest = request;
+              lastState = state;
               showCameras(lastState);
               showControllerData(lastState);
+              const session = xrApp?.renderer?.xr.getSession() ?? null;
+              trialCue.take(session, lastState[STATE_FIELD.phase] === PHASE.readyWait);
             }
           } catch (error) {
             console.error('Cannot read the state:', error);
@@ -323,10 +337,13 @@
         // A page that loads shows the panel on black, so the view comes with its camera and its task
         sendPanelMode(PANEL_MODE.ON_BLACK);
 
+        // A click is a user gesture, and the press that enters XR is a click
+        document.addEventListener('click', () => trialCue.unlockAudio());
+
         const buzzes = new BuzzCounts();
         controllerChannel.onopen = () => buzzes.reset();
         // Start the XR application and WebSocket connection using shared core
-        startXRApp({
+        xrApp = startXRApp({
           onInit,
           onFrame,
           onEveryFrame: ({ session }) => countPresses(session, pressCounters),

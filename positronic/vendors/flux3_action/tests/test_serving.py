@@ -26,7 +26,8 @@ from positronic.vendors.flux3_action.serving import keys, recipe, server
 
 
 class NativePolicy:
-    def __init__(self, **config):
+    def __init__(self, grip: float = 0.25, **config):
+        self.grip = grip
         self.config = SimpleNamespace(**{
             'fps': 15.0,
             'chunk_size': 32,
@@ -40,7 +41,7 @@ class NativePolicy:
     def predict(self, observation, committed_actions, *, seed):
         self.calls.append((observation, committed_actions, seed))
         actions = np.tile(np.arange(self.config.chunk_size, dtype=np.float32)[:, None], (1, 8))
-        actions[:, -1] = 0.25
+        actions[:, -1] = self.grip
         if committed_actions is not None:
             actions[: len(committed_actions)] = committed_actions
         return actions
@@ -115,7 +116,7 @@ def test_recipe_preserves_cameras_state_commands_and_rtc_context(three_cameras, 
     result = codec.decode(session.infer(encoded))
     assert len(result) == 32
     np.testing.assert_array_equal(result[3][obs_keys.ROBOT_COMMAND].positions, np.full(7, 3))
-    assert result[3][obs_keys.TARGET_GRIP] == 0.25
+    assert result[3][obs_keys.TARGET_GRIP] == 0.0
     np.testing.assert_array_equal(encoded[keys.JOINT_POSITION], np.arange(7))
     assert encoded[keys.GRIPPER_POSITION] == [0.25]
     assert encoded[keys.PROMPT] == obs[obs_keys.TASK]
@@ -132,6 +133,19 @@ def test_recipe_preserves_cameras_state_commands_and_rtc_context(three_cameras, 
         decoded = codec.decode(session.infer(codec.encode(obs)))
         np.testing.assert_array_equal(native.calls[-1][1][:, 0], [4, 5, 6])
         np.testing.assert_array_equal(decoded[0][obs_keys.ROBOT_COMMAND].positions, np.full(7, 4))
+
+
+@pytest.mark.parametrize('use_rtc', [False, True])
+@pytest.mark.parametrize(('grip', 'target'), [(0.7, 1.0), (0.5, 0.0), (0.25, 0.0)])
+def test_the_gripper_closes_above_half_and_opens_at_or_below_it(grip, target, use_rtc, rtc):
+    served = model(NativePolicy(grip), rtc if use_rtc else None)
+    session = served.prepare_session(served.parameters)
+    codec = spec.from_spec(recipe.inference(recipe.droid_cameras(), rtc=use_rtc))
+    obs = observation()
+    if use_rtc:
+        obs.update({keys.CALL_TIMINGS: [], **request()[keys.RTC.FIELD]})
+    encoded = serialization.deserialise(serialization.serialise(codec.encode(obs)))
+    assert {command[obs_keys.TARGET_GRIP] for command in codec.decode(session.infer(encoded))} == {target}
 
 
 def test_rtc_uses_recent_maximum_latency_and_keeps_sessions_independent(rtc):
@@ -307,7 +321,7 @@ def test_thin_server_round_trip():
             codec = spec.from_spec(recipe.inference(recipe.droid_cameras()))
             actions = codec.decode(session.infer(codec.encode(observation())))
             assert len(actions) == 32
-            assert actions[4][obs_keys.TARGET_GRIP] == 0.25
+            assert actions[4][obs_keys.TARGET_GRIP] == 0.0
     finally:
         served.shutdown()
         thread.join(10)

@@ -105,6 +105,7 @@ def socket_path() -> Generator[str, None, None]:
 def make_mock_model():
     def make(action, meta):
         model = MagicMock(spec=Model)
+        model.independent_sessions = Model.independent_sessions
         model.return_value = action
         model.meta.return_value = meta
         model.usage.return_value = None

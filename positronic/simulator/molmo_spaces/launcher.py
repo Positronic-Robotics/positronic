@@ -12,6 +12,7 @@ import subprocess
 import sys
 import types
 from contextlib import AbstractContextManager
+from enum import StrEnum
 from pathlib import Path
 
 from positronic_evals.molmo_spaces import RIGHT_VIEW_BLOCKED_PATH
@@ -27,8 +28,18 @@ from positronic.simulator.env_server.launcher import (
 )
 from positronic.simulator.molmo_spaces import mapping
 from positronic.simulator.molmo_spaces.hook_router import HookRouter
+from positronic.simulator.robolab import keys as robolab_keys
 
-_ENV_SCRIPT = Path(__file__).parent / 'env.py'
+
+class Robot(StrEnum):
+    DROID = robolab_keys.DROID
+    YAM = robolab_keys.YAM
+
+    @property
+    def script(self) -> Path:
+        return Path(__file__).with_name('yam_env.py' if self is Robot.YAM else 'env.py')
+
+
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
 _MAPPING_DIR = Path(__file__).parent
 _LAUNCHER_MODULE = 'positronic.simulator.molmo_spaces.launcher'
@@ -70,33 +81,34 @@ def _require_assets_dir() -> None:
         raise ValueError(f'{mapping.ASSETS_DIR_ENV} must point at the MolmoSpaces asset packs')
 
 
-def _spawn(hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
-    """Start the env server process of one hook file under ``hook_root``."""
+def _spawn(robot: Robot, hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
+    """Start the ``robot`` env server process of one hook file under ``hook_root``."""
     python = ensure_molmo_venv()
-    command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port)]
+    command = [str(python), str(robot.script), '--host', host, '--port', str(port)]
     command += ['--right-view-blocked', str(RIGHT_VIEW_BLOCKED_PATH)]
     if hook_root is not None:
         command += ['--hook-root', str(hook_root)]
     return subprocess.Popen(command, env=molmo_subprocess_env())
 
 
-def _spawn_router(hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
+def _spawn_router(robot: Robot, hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
     _require_assets_dir()
-    command = [sys.executable, '-m', _LAUNCHER_MODULE, '--host', host, '--port', str(port)]
+    command = [sys.executable, '-m', _LAUNCHER_MODULE, '--host', host, '--port', str(port), '--robot', robot.value]
     if hook_root is not None:
         command += ['--hook-root', str(hook_root)]
     return subprocess.Popen(command)
 
 
 def serve_molmo_spaces(
-    host: str = 'localhost', hook_root: Path | None = None
+    host: str = 'localhost', hook_root: Path | None = None, robot: Robot = Robot.DROID
 ) -> AbstractContextManager[tuple[str, int]]:
     """Run a MolmoSpaces server for the context's lifetime and yield its address.
 
-    The server loads only the hook files under ``hook_root``, and none without it. It runs the episodes of each hook
-    file in an env server process of its own (``hook_router``).
+    The server puts ``robot``, a member of ``Robot``, in the episodes. It loads only the hook files under
+    ``hook_root``, and none without it. It runs the episodes of each hook file in an env server process of its own
+    (``hook_router``).
     """
-    return serve_subprocess(functools.partial(_spawn_router, hook_root), host)
+    return serve_subprocess(functools.partial(_spawn_router, robot, hook_root), host)
 
 
 def _stop(signum: int, frame: types.FrameType | None) -> None:
@@ -109,11 +121,14 @@ def main() -> None:
     parser.add_argument('--host', default='localhost')
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--hook-root', type=Path, help='the directory of the hook files that an eval can name')
+    parser.add_argument('--robot', type=Robot, default=Robot.DROID, choices=list(Robot))
     args = parser.parse_args()
     _require_assets_dir()
     # A terminated server stops the env server process of each hook file too.
     signal.signal(signal.SIGTERM, _stop)
-    HookRouter(functools.partial(_spawn, args.hook_root), args.hook_root, args.host, args.port).serve_forever()
+    HookRouter(
+        functools.partial(_spawn, args.robot, args.hook_root), args.hook_root, args.host, args.port
+    ).serve_forever()
 
 
 if __name__ == '__main__':

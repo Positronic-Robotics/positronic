@@ -19,7 +19,7 @@ parameter of its own: `motion`, `stream` and `obstacles`. The configs are in
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `speed` | π rad/s on each joint | Caps the speed of each joint on each streamed target: a joint target, a followed Cartesian target, a posture turn and the servo. A streamed step that one joint would take too fast is scaled down on all joints, so the arm keeps its line in joint space. A step that an obstacle cuts slides along the obstacle with each joint within its own speed limit. A blocking move and a park move at the speed of their settle tuning (0.35 rad/s). |
-| `accel` | 12 rad/s² on each joint | Caps the joint acceleration of a followed Cartesian target, of a posture turn and of the servo. A joint target keeps the speed limit alone, until a target that the driver refuses or the guard cuts, or a step that the guard holds. From there the acceleration limit holds until the arm stops on a target. |
+| `accel` | none (`inf`) on each joint | Caps the acceleration of each joint on each streamed step: a joint target, a followed Cartesian target, a posture turn and the servo. With no cap, a streamed step keeps the speed limit alone. |
 | `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. |
 
 ## Stream settings
@@ -32,7 +32,7 @@ parameter of its own: `motion`, `stream` and `obstacles`. The configs are in
 
 The `servo_on` input of the driver chooses how a stream of world poses moves the arm. It is off until a message says
 otherwise. A stream that starts while it is on runs on the servo that `StreamTuning.servo` tunes, in place of the
-follow, the ramp and the posture turn. The stream keeps this choice until the driver sends a joint target, a blocking
+follow and the posture turn. The stream keeps this choice until the driver sends a joint target, a blocking
 move, a hold or a park. So a run can switch the input between episodes, and each stream runs on one path. Each
 setpoint of the driver says whether the servo sent its joints. So an episode records the path of each stream in the
 `from_servo` signal of the setpoint of each arm, such as `robot_setpoint.from_servo`.
@@ -65,12 +65,12 @@ toward the table or a wall, it can touch first.
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
 takes only a target clear of the obstacles: a joint target in an obstacle, or a Cartesian target whose every IK answer
-is in an obstacle, is refused at once with a `ValueError`. Under the acceleration cap, the step that an obstacle holds
-back keeps the cap, unless only a sharper stop keeps the arm clear.
+is in an obstacle, is refused at once with a `ValueError`. With an acceleration limit, the step that an obstacle holds
+back keeps the limit, unless only a sharper stop keeps the arm clear.
 
 A streamed step keeps clear with the `GuardedStream` of `shared-kinematics`, and the servo with the same rule: a step
 that an obstacle cuts slides along the obstacle, with each joint within its own speed and acceleration limit over the
-time that the step counts: one control tick at most for a joint target, 40 ms at most under the acceleration limit.
+time that the step counts: one control tick at most for a streamed step, 40 ms at most for a step of the servo.
 The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
 of their step.
 

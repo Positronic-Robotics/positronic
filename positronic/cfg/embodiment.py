@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -11,15 +12,23 @@ from positronic import keys
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import camera_meta_sources, cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.guard import Guard
 from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
-from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation, mount_vector, robot_static_meta
+from positronic.eval import (
+    ROBOT_STATIC_META,
+    Command,
+    Embodiment,
+    Observation,
+    mount_pose,
+    mount_vector,
+    robot_static_meta,
+)
 from positronic.eval import keys as eval_keys
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic import geom
-    from positronic.drivers.roboarm.guard import Guard
     from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
@@ -33,13 +42,15 @@ if TYPE_CHECKING:
     gripper=positronic.cfg.hardware.gripper.robotiq,
     cameras=positronic.cfg.hardware.camera.droid,
 )
-def droid(robot_arm, gripper, cameras):
+def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = ()):
     """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras. static_meta records the ``meta`` of each camera
-    under its image signal."""
+    under its image signal. ``depth`` names the image keys of the cameras whose depth images the embodiment observes,
+    each under its depth key (``keys.depth_of``). Each of these cameras needs a depth mode."""
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(gripper.grip, None),
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
+        **{keys.depth_of(name): Observation(cameras[name].depth, Serializers.camera_images) for name in depth},
     }
     commands = {
         keys.ROBOT_COMMAND: Command(robot_arm.commands, Serializers.robot_command),
@@ -64,7 +75,9 @@ def droid(robot_arm, gripper, cameras):
     )
 
 
-droid_3cam = droid.override(cameras=positronic.cfg.hardware.camera.droid_3cam)
+droid_3cam = droid.override(
+    cameras=positronic.cfg.hardware.camera.droid_3cam, depth=positronic.cfg.hardware.camera.franka_depth_cameras
+)
 # DROID with no device behind it, for code that reads the embodiment's contract on a box without the vendor packages.
 droid_fake = droid.override(
     robot_arm=positronic.cfg.hardware.roboarm.franka_fake,
@@ -192,13 +205,19 @@ def bimanual(
     )
 
 
-# TODO: measure the mounts on the station. These are the YAM mounts on a table top at 0.30, so that the end-effector
-# poses of both rigs share one world frame.
+# The Trossen station, in the axes of the YAM configs: x forward, y to the left arm, z up, and the table top at z 0.30.
+# Here x points from the near edge of the table, where the operator stands, to its far edge. x is 0 at the near edge,
+# and y is 0 midway between the arm bases. The table is 1.60 m wide and 0.80 m deep. The arm bases stand 0.35 m from
+# its near edge and 0.88 m apart, and each arm faces the other: the left arm turns -90 deg about z, the right arm
+# +90 deg. The positions are taped to about 0.01 m, the turns are eye estimates, and the base height is not measured.
 @cfn.config(
     left_ip='192.168.1.4',
     right_ip='192.168.1.5',
-    mounts={keys.LEFT_ARM: [0.30, 0.305, 0.30], keys.RIGHT_ARM: [0.30, -0.305, 0.30]},
-    guard={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
+    mounts={
+        keys.LEFT_ARM: [0.35, 0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, -math.sqrt(0.5)],
+        keys.RIGHT_ARM: [0.35, -0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)],
+    },
+    guard={keys.LEFT_ARM: cfn.Config(Guard), keys.RIGHT_ARM: cfn.Config(Guard)},
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
         keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
@@ -206,19 +225,25 @@ def bimanual(
         keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.trossen_d405_wrist_right,
     },
 )
-def trossen(left_ip: str, right_ip: str, mounts: dict[str, list[float]], guard: dict[str, 'Guard | None'], cameras):
+def trossen(
+    left_ip: str,
+    right_ip: str,
+    mounts: dict[str, list[float]],
+    guard: dict[str, Guard | None],
+    cameras: Mapping[str, Any],
+):
     """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
 
-    Each arm is mounted at ``mounts[side]``, and ``guard[side]`` is its workspace guard (see ``trossen.Robot``).
+    The base of each arm stands at ``mounts[side]``, a mount as ``mount_pose`` reads it, and ``guard[side]`` is its
+    workspace guard (see ``trossen.Robot``).
     """
-    from positronic import geom
     from positronic.drivers.roboarm.trossen import driver as trossen_driver
 
     arms = {
         side: trossen_driver.Robot(
             ip,
             positronic.cfg.hardware.roboarm.TROSSEN_NOMINAL_JOINTS,
-            base_pose=geom.Transform3D(mounts[side]),
+            base_pose=mount_pose(mounts[side]),
             guard=guard[side],
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)

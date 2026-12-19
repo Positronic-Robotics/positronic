@@ -2452,6 +2452,55 @@ def test_a_remote_server_whose_needs_the_run_gives_gets_each_observation():
     assert keys.JOINTS in session.infer.call_args_list[0].args[0]
 
 
+DEPTH = f'{keys.DEPTH_PREFIX}exterior'
+
+
+def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: Executor, name: str = DEPTH) -> dict:
+    """The observation that the server gets for one call with a task and an image under ``name``."""
+    session.infer.return_value = [{keys.TARGET_GRIP: 0.5}]
+    with closing(runtime.start(policy)) as run:
+        run.send({keys.TASK: 'stack the cups', name: np.zeros((2, 3), dtype=np.uint16)})
+        assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+    return session.infer.call_args_list[0].args[0]
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_a_server_whose_needs_name_no_depth_image_gets_none(runtime: Executor, version: protocol.ProtocolVersion):
+    policy, session = _policy_stating_needs(WRIST_NEEDS, version=version)
+    sent = _first_observation_sent(policy, session, runtime)
+    assert keys.TASK in sent and DEPTH not in sent
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize(
+    'stack_needs, server_needs',
+    [(Needs(observations=(DEPTH,)), None), (None, Needs(observations=(DEPTH,)))],
+    ids=['stack', 'server'],
+)
+def test_a_server_whose_needs_name_a_depth_image_gets_it(
+    runtime: Executor, version: protocol.ProtocolVersion, stack_needs: Needs | None, server_needs: Needs | None
+):
+    policy, session = _policy_stating_needs(stack_needs, server_needs, version)
+    sent = _first_observation_sent(policy, session, runtime)
+    assert keys.TASK in sent and DEPTH in sent
+
+
+# A prefix that no key of positronic starts with, for a second entry of `keys.ON_ASK_PREFIXES`.
+SECOND_ON_ASK_PREFIX = 'on_ask_test.'
+
+
+@pytest.mark.parametrize('asked', [False, True], ids=['unasked', 'asked'])
+def test_each_on_ask_prefix_holds_back_its_observations_alike(
+    runtime: Executor, monkeypatch: pytest.MonkeyPatch, asked: bool
+):
+    """A second prefix in the list holds back the observations it starts as the depth prefix does."""
+    monkeypatch.setattr(keys, 'ON_ASK_PREFIXES', (*keys.ON_ASK_PREFIXES, SECOND_ON_ASK_PREFIX))
+    name = f'{SECOND_ON_ASK_PREFIX}exterior'
+    policy, session = _policy_stating_needs(Needs(observations=(name,)) if asked else WRIST_NEEDS)
+    sent = _first_observation_sent(policy, session, runtime, name)
+    assert keys.TASK in sent and (name in sent) is asked
+
+
 def test_policy_meta_holds_only_client_values_and_makes_no_call():
     policy = RemotePolicy('websocket', _address('localhost', 0))
     client = MagicMock()
