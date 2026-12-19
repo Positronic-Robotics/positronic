@@ -224,27 +224,6 @@ def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_and_the_strea
     }
 
 
-def test_a_yambox_with_a_d405_on_the_left_wrist_records_the_d405_there_and_the_zed_cameras_of_the_yambox_elsewhere(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setenv(camera.YAM_WRIST_LEFT_D405_SERIAL_ENV, '42')
-
-    def zed(serial_number: int, **_):
-        return SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={'serial_number': serial_number})
-
-    monkeypatch.setitem(sys.modules, 'positronic.drivers.camera.zed', SimpleNamespace(SLCamera=zed))
-    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
-    built = embodiment.yam_bimanual_yambox_d405_left_wrist.instantiate()
-
-    recorded = built.static_meta[CAMERAS]
-    assert recorded[keys.WRIST_LEFT_IMAGE]['device'] == camera.D405_COLOR_DEVICE.format(serial='42')
-    assert (recorded[keys.WRIST_LEFT_IMAGE]['width'], recorded[keys.WRIST_LEFT_IMAGE]['height']) == (640, 480)
-    assert {name: meta['serial_number'] for name, meta in recorded.items() if name != keys.WRIST_LEFT_IMAGE} == {
-        keys.EXTERIOR_IMAGE: camera.yambox_zed_x_top.kwargs['serial_number'],
-        keys.WRIST_RIGHT_IMAGE: camera.yambox_zed_x_one_right.kwargs['serial_number'],
-    }
-
-
 def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records_where_each_arm_stands(monkeypatch):
     arms = {}
 
@@ -471,7 +450,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             stream=MagicMock(),
             motion=MagicMock(),
             obstacles=MagicMock(),
-            attachments=dict.fromkeys(keys.BIMANUAL_ARMS, ()),
+            attachments=(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(
             '192.168.1.4',
@@ -508,7 +487,7 @@ def test_the_rig_config_of_each_rig_holds_its_settings_and_the_defaults_as_a_sta
         embodiment.droid_3cam,
         embodiment.yam_bimanual,
         embodiment.yam_bimanual_yambox,
-        embodiment.yam_bimanual_yambox_d405_left_wrist,
+        embodiment.yam_bimanual_yambox_d405,
     ):
         ((name, rendered),) = rig_config_meta(config).items()
 

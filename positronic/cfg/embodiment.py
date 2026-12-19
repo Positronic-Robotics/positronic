@@ -277,9 +277,9 @@ def trossen(
     stream=positronic.cfg.hardware.roboarm.yam_stream,
     motion=positronic.cfg.hardware.roboarm.yam_motion,
     obstacles=positronic.cfg.hardware.roboarm.yam_obstacles,
-    attachments=dict.fromkeys(
-        keys.BIMANUAL_ARMS,
-        (positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA, positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA_BRACKET),
+    attachments=(
+        positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA,
+        positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA_BRACKET,
     ),
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.zed_x_top.override(resolution='svga', fps=30),
@@ -296,7 +296,7 @@ def yam_bimanual(
     stream: 'StreamTuning',
     motion: 'Motion',
     obstacles: 'Obstacles',
-    attachments: dict[str, tuple['Attachment', ...]],
+    attachments: tuple['Attachment', ...],
     cameras,
     park_after_idle_s: float | None,
     park_tuning: dict[str, 'SettleTuning'],
@@ -311,8 +311,8 @@ def yam_bimanual(
     adds to the PD of that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]``
     is how the gripper of that arm closes on an object (see ``yam.Robot``). ``stream`` is how a streamed target moves
     each arm, ``motion`` the speed, acceleration and jerk limit of each joint of each arm, and ``obstacles`` what each
-    move of each arm keeps clear of. ``attachments[side]`` are the parts fixed to the wrist of that arm, such as its
-    wrist camera. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no guard.
+    move of each arm keeps clear of. ``attachments`` are the parts fixed to the wrist of each arm, such as its wrist
+    camera. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no guard.
     ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
     settings that its chain reports.
     """
@@ -332,7 +332,7 @@ def yam_bimanual(
             stream=stream,
             motion=motion,
             obstacles=obstacles,
-            attachments=attachments[side],
+            attachments=attachments,
             box=box[side],
             heat_limits=heat_limits,
         )
@@ -354,43 +354,30 @@ yam_bimanual_yambox = yam_bimanual.override(
     grasp_tuning=dict.fromkeys(keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yam_grasp_tuning),
     gripper_force_cap_n=20.0,
     obstacles=positronic.cfg.hardware.roboarm.yambox_obstacles,
-    cameras=positronic.cfg.hardware.camera.yambox,
+    cameras={
+        keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yambox_zed_x_top.override(resolution='svga', fps=30),
+        keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yambox_zed_x_one_left.override(resolution='svga', fps=30),
+        keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.yambox_zed_x_one_right.override(
+            resolution='svga', fps=30
+        ),
+    },
 )
 
-# The yambox station with a RealSense D405 in place of each ZED camera.
-# TODO: fit `compensation` again with the D405s on the wrists. It holds the fit of the ZED X One wrists, and the
-# wrist camera and its mount are part of the end-effector mass.
-# TODO: measure the D405 wrist mount and give its capsules as `attachments`. Until then nothing keeps it clear.
+# The yambox station with a RealSense D405 in place of each ZED camera, on I2RT's D405 bracket on each wrist.
+# The `ee_mass` of each arm is the yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg).
 yam_bimanual_yambox_d405 = yam_bimanual_yambox.override(
-    attachments=dict.fromkeys(keys.BIMANUAL_ARMS, ()),
+    compensation=dict.fromkeys(
+        keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yambox_compensation.override(ee_mass=0.928)
+    ),
+    attachments=(
+        positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA,
+        positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA_BRACKET,
+        positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA_BRACKET_BASE,
+    ),
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yam_d405_top,
         keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_left,
         keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_right,
-    },
-)
-
-# The yambox station with a RealSense D405 on I2RT's D405 bracket on the left wrist.
-# TODO: fit the left arm again. Its `ee_mass` is the yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg).
-yam_bimanual_yambox_d405_left_wrist = yam_bimanual_yambox.override(
-    compensation={
-        keys.LEFT_ARM: positronic.cfg.hardware.roboarm.yambox_compensation.override(ee_mass=0.928),
-        keys.RIGHT_ARM: positronic.cfg.hardware.roboarm.yambox_compensation,
-    },
-    attachments={
-        keys.LEFT_ARM: (
-            positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA,
-            positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA_BRACKET,
-            positronic.cfg.hardware.roboarm.YAM_D405_WRIST_CAMERA_BRACKET_BASE,
-        ),
-        keys.RIGHT_ARM: (
-            positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA,
-            positronic.cfg.hardware.roboarm.YAM_WRIST_CAMERA_BRACKET,
-        ),
-    },
-    cameras={
-        **positronic.cfg.hardware.camera.yambox,
-        keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_left,
     },
 )
 

@@ -628,15 +628,12 @@ def test_the_bimanual_yam_configs_give_each_arm_the_parts_of_its_wrist_camera(mo
     roboarm_cfg.yam.override(channel='single').instantiate()
     _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
     _bimanual(embodiment_cfg.yam_bimanual_yambox_d405, 'd405').instantiate()
-    _bimanual(embodiment_cfg.yam_bimanual_yambox_d405_left_wrist, 'd405-left-wrist').instantiate()
     assert given == {
         'single': (),
         'yambox-left': WRIST_CAMERA,
         'yambox-right': WRIST_CAMERA,
-        'd405-left': (),
-        'd405-right': (),
-        'd405-left-wrist-left': D405_WRIST_CAMERA,
-        'd405-left-wrist-right': WRIST_CAMERA,
+        'd405-left': D405_WRIST_CAMERA,
+        'd405-right': D405_WRIST_CAMERA,
     }
 
 

@@ -7505,18 +7505,15 @@ def test_the_yambox_station_hands_its_gravity_compensation_to_both_chains(monkey
 
 
 @NEEDS_SHARED_KINEMATICS
-def test_a_yambox_with_a_d405_on_the_left_wrist_gives_the_left_chain_the_mass_of_the_d405_and_the_right_the_station_fit(
+def test_a_yambox_with_d405_cameras_gives_each_chain_the_station_fit_with_the_mass_of_a_d405_wrist_camera(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    rig = embodiment_cfg.yam_bimanual_yambox_d405_left_wrist.override(
-        left_channel='can-left', right_channel='can-right'
-    )
-    asked = _asked_by_channel(monkeypatch, rig)
-    # The yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg); the two brackets count as equal.
-    assert asked['can-left']['ee_mass'] == pytest.approx(STATION_EE_MASS - 0.055 + 0.058)
-    assert asked['can-right']['ee_mass'] == STATION_EE_MASS
-    for side in asked.values():
-        np.testing.assert_array_equal(side['gravity_comp_factor'], STATION_GRAVITY_COMP)
+    asked = _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox_d405)
+    assert len(asked) == 2
+    for chain in asked.values():
+        # The yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg); the two brackets count as equal.
+        assert chain['ee_mass'] == pytest.approx(STATION_EE_MASS - 0.055 + 0.058)
+        np.testing.assert_array_equal(chain['gravity_comp_factor'], STATION_GRAVITY_COMP)
 
 
 @NEEDS_SHARED_KINEMATICS

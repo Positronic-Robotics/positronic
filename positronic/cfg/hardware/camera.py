@@ -235,12 +235,6 @@ zed_x_one_right = zed.override(serial_number=303714482, mono=True)
 yambox_zed_x_top = zed.override(serial_number=47582904)
 yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True)
 yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True)
-# The cameras of the yambox station, as it records them.
-yambox = {
-    keys.EXTERIOR_IMAGE: yambox_zed_x_top.override(resolution='svga', fps=30),
-    keys.WRIST_LEFT_IMAGE: yambox_zed_x_one_left.override(resolution='svga', fps=30),
-    keys.WRIST_RIGHT_IMAGE: yambox_zed_x_one_right.override(resolution='svga', fps=30),
-}
 
 
 # A RealSense D405 shows its colour stream as a UVC device, at this link. The serial in the link is the USB serial of
