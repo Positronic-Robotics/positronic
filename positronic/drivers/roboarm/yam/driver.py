@@ -43,6 +43,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
+from ..heat import hold_off
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
@@ -2112,35 +2113,35 @@ class Robot(ParkingArm):
             self._take_box(self._guard_box)
             self._bounds_off = False
         refusal = error if error is not None else RuntimeError(_POWERED_OFF)
-        limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
-        refused = (
-            Moves[command.CommandType](self.sync_move, self.commands),
-            Moves[float](self.sync_grip, self.target_grip),
+
+        def diagnosed() -> DeviceFault | None:
+            nonlocal diagnosis
+            if diagnosis is None or (kind := diagnosis.poll(clock.now())) is None:
+                return None
+            diagnosis = None
+            stopped = _chain_fault(ChainStopped(_MOTORS_SILENT, self._channel, kind))
+            self._emit_error(stopped)
+            return stopped
+
+        return (
+            yield from hold_off(
+                refusal,
+                asked,
+                moves=(
+                    Moves[command.CommandType](self.sync_move, self.commands),
+                    Moves[float](self.sync_grip, self.target_grip),
+                ),
+                set_bounds=self.set_bounds,
+                calls=lambda: [*self.ready.incoming(), *self._recoveries()],
+                power_off=self.power_off,
+                should_stop=should_stop,
+                clock=clock,
+                limiter=pimm.RateLimiter(clock, hz=_CONTROL_HZ),
+                cool_until=cool_until,
+                wait_for_call=error is not None,
+                tick=diagnosed,
+            )
         )
-        while not should_stop.value:
-            if diagnosis is not None and (kind := diagnosis.poll(clock.now())) is not None:
-                diagnosis = None
-                refusal = error = _chain_fault(ChainStopped(_MOTORS_SILENT, self._channel, kind))
-                self._emit_error(error)
-            for moves in refused:
-                while isinstance(move := moves.next_request(), pimm.calls.Call):
-                    move.set_exception(refusal)
-            for call in self.set_bounds.incoming():
-                call.set_exception(refusal)
-            if taken := [*self.ready.incoming(), *self._recoveries()]:
-                asked = [*asked, *taken]
-                if cool_until is not None and clock.now() < cool_until:
-                    logger.warning(
-                        f'A ready call waits {cool_until - clock.now():.0f} s with the motors off, then the driver '
-                        'reads their temperatures'
-                    )
-            cooled = cool_until is None or clock.now() >= cool_until
-            if not self.power_off.value and cooled and (error is None or asked):
-                return asked
-            yield limiter.wait()
-        for call in asked:
-            call.set_exception(refusal)
-        return []
 
     def _take_box(self, box: 'sk.Box | None') -> None:
         """Guard the run with ``box``. None runs no guard, or a guard with no side where the arm shares its space."""
