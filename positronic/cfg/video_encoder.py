@@ -25,7 +25,6 @@ libx264_veryfast = cfn.Config(LibavEncoder, options=(('preset', 'veryfast'), ('t
 # defaults. With adaptive quantization off, these streams take about 30 % fewer bytes at the same PSNR.
 @cfn.config(cq=31.5)
 def nvenc_h264(cq: float) -> LibavEncoder:
-    """``cq`` is the constant quality of h264_nvenc: a lower cq writes larger files at a higher quality."""
     return LibavEncoder(
         codec='h264_nvenc',
         options=(
