@@ -31,13 +31,12 @@ import pimm
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
-from positronic.utils import check_finite_positive
 
 from .. import RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
-from ..idle_park import IdleTimer
+from ..idle_park import IdleTimer, ParkingArm
 from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from .guard import TrossenGuard
@@ -826,7 +825,7 @@ def _opened(connect: Callable[[str], Any], ip: str) -> Iterator[Any]:
                 logger.error(f'The session with the arm at {ip} did not close: {exc}')
 
 
-class Robot(pimm.ControlSystem):
+class Robot(ParkingArm):
     """Drives one Trossen WidowX AI arm over Ethernet.
 
     ``base_pose`` places the arm base in the world frame: the ``ee_pose`` that goes out and each Cartesian command are
@@ -835,14 +834,10 @@ class Robot(pimm.ControlSystem):
     on ``arm_meta`` the workspace box that the guard holds, or an empty dict for no box, at its start and after each
     ``set_bounds`` call that the arm applies.
 
-    A run that stops or fails parks the arm at rest before it sets the arm idle. The World waits for the park, and
-    the process of the driver ignores SIGINT and SIGTERM, so a stop signal cannot cut the park short. An arm that
+    A run that stops or fails parks the arm at rest before it sets the arm idle, as ``ParkingArm`` states. An arm that
     no command reaches for ``park_after_idle_s`` parks at rest too, so that an end of the run with no park leaves it
     idle where the controller holds it.
     """
-
-    # The park at rest runs to its end: idle anywhere else, the arm falls
-    shutdown_policy = pimm.ShutdownPolicy.WAIT_FOR_COMPLETION
 
     def __init__(
         self,
@@ -881,9 +876,7 @@ class Robot(pimm.ControlSystem):
             TrossenGuard(guard)  # refuses a box that the arm at rest breaks here, not in the run
         self._connect = connect
         self._base_pose = base_pose if base_pose is not None else geom.Transform3D.identity
-        if park_after_idle_s is not None:
-            check_finite_positive(park_after_idle_s, 'park_after_idle_s')
-        self._park_after_idle_s = park_after_idle_s
+        super().__init__(park_after_idle_s)
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -901,8 +894,6 @@ class Robot(pimm.ControlSystem):
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
-        # While on, the arm parks at rest after ``park_after_idle_s`` with no command
-        self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
 
     @property
     def base_pose(self) -> geom.Transform3D:
