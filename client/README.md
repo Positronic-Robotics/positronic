@@ -196,8 +196,8 @@ platform picks the side for each task.
 
 `request_type` is required and states the rules a plan runs under. `private_eval` runs for the org
 it names, and the caller must be a member of that org. The org's approvals decide the evals, the
-tasks and the endpoint kinds it may use. The platform refuses a `nebius_competition` plan, because the
-Physical AI Competition has ended. `--org` states a `private_eval` on the command line.
+tasks and the endpoint kinds it may use. The platform refuses a `nebius_competition` plan. `--org`
+states a `private_eval` on the command line.
 
 `rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
 `yam`, a bimanual YAM, `trossen`, a bimanual Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator,
