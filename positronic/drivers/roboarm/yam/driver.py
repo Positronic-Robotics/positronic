@@ -43,7 +43,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
-from ..idle_park import IdleTimer, ParkingArm
+from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..motion import Motion
@@ -1969,7 +1969,6 @@ class Robot(ParkingArm):
             for call in asked:
                 call.set_exception(error)
             return _Lost(error, None)
-        fault, lost = None, None
         with _opened(vendor):
             arm = _Arm(
                 vendor,
@@ -2000,35 +1999,55 @@ class Robot(ParkingArm):
                 self._heat_limits,
                 self._arm_hold,
             )
-            # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
-            try:
-                held = arm.holds_at_open(self._parked_within_rad)  # first: each refusal below leaves a held arm held
-                _set_coulomb_friction(vendor, self._compensation, self._sim)
-                _limit_gripper(vendor, self._grasp_tuning, lambda: self._gripper_force_cap_n)
-                self.robot_meta.emit(meta)
-                arm.emit_meta()
-                arm.refuse_while_hot()
-                serving = yield from self._start_or_hold(arm, clock, held)
-                self._answer_start_calls(asked, serving.failed_move)
-                asked = []
-                self._refuse_bounds_calls()
-                yield from self._serve(arm, serving, should_stop, clock)
-            except ChainFault as exc:
-                if not isinstance(exc, MotorsHot):  # its reason names the hot motor and its reading
-                    logger.exception('The chain failed during the run; parking the arm before it lets go')
-                error = self._report_lost(exc)
-                stopped = isinstance(exc, ChainStopped)
-                lost = _Lost(error, chain_log.StopDiagnosis.begin(self._channel, clock.now()) if stopped else None)
-                for call in asked:
-                    call.set_exception(error)
-            except Exception as exc:
-                fault = exc
-                logger.exception('The arm driver failed during the run; parking the arm before it lets go')
-                for call in asked:
-                    call.set_exception(_chain_fault(exc))
-            yield from arm.shutdown(withhold_readings=lost is not None)
-        if fault is not None:
-            raise fault
+            waiting = list(asked)  # until the start move ends
+            end = yield from serve_then_park(
+                self._open_and_serve(arm, vendor, meta, waiting, should_stop, clock),
+                lambda lost: arm.shutdown(withhold_readings=lost is not None),
+                lambda exc: self._keep_chain_fault(exc, waiting, clock),
+                arm='The arm driver',
+            )
+        end.raise_fault()  # after `_opened` releases the parked arm
+        return end.kept
+
+    def _open_and_serve(
+        self,
+        arm: _Arm,
+        vendor: Any,
+        meta: dict[str, Any],
+        waiting: list[pimm.calls.Call[None, None]],
+        should_stop: pimm.SignalReceiver,
+        clock: pimm.Clock,
+    ) -> Generator[pimm.Command, None, None]:
+        """Set up the open chain, move a parked arm to the start pose or hold the arm where it lies, answer ``waiting``
+        and empty it, then serve the arm."""
+        held = arm.holds_at_open(self._parked_within_rad)  # first: each refusal below leaves a held arm held
+        _set_coulomb_friction(vendor, self._compensation, self._sim)
+        _limit_gripper(vendor, self._grasp_tuning, lambda: self._gripper_force_cap_n)
+        self.robot_meta.emit(meta)
+        arm.emit_meta()
+        arm.refuse_while_hot()
+        serving = yield from self._start_or_hold(arm, clock, held)
+        self._answer_start_calls(waiting, serving.failed_move)
+        waiting.clear()
+        self._refuse_bounds_calls()
+        yield from self._serve(arm, serving, should_stop, clock)
+
+    def _keep_chain_fault(
+        self, exc: Exception, waiting: list[pimm.calls.Call[None, None]], clock: pimm.Clock
+    ) -> _Lost | None:
+        """Keep a ``ChainFault``: put it on the state and the grip, answer ``waiting`` with it, and return its
+        ``_Lost``. Answer ``waiting`` with any other fault and keep nothing of it, so that the run raises it again."""
+        if not isinstance(exc, ChainFault):
+            for call in waiting:
+                call.set_exception(_chain_fault(exc))
+            return None
+        if not isinstance(exc, MotorsHot):  # its reason names the hot motor and its reading
+            logger.exception('The chain failed during the run; parking the arm before it lets go')
+        error = self._report_lost(exc)
+        stopped = isinstance(exc, ChainStopped)
+        lost = _Lost(error, chain_log.StopDiagnosis.begin(self._channel, clock.now()) if stopped else None)
+        for call in waiting:
+            call.set_exception(error)
         return lost
 
     @staticmethod
