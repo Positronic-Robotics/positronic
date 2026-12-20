@@ -6,7 +6,6 @@ checkout, so nothing has to be installed first — `uv run` builds the environme
 | Script | What it shows |
 |---|---|
 | `walkthrough.py` | The whole flow through `PlatformClient`: register, submit, read quota, poll to a terminal status. |
-| `nebius_competition/submit_sample.py` | Submitting to one engagement's eval with a transaction key, and waiting for what it scored. |
 | `nebius_competition/standings.py` | The leaderboards of `nebius_competition` runs, and the rows of one leaderboard. No key. |
 
 ## From the command line
@@ -52,21 +51,20 @@ never to both — so the eval is the whole of the choice. The platform owns the 
 from it; do not copy them from a document:
 
 ```bash
-uv run positronic/cli/examples/nebius_competition/standings.py
+uv run positronic eval catalog
 ```
 
-That prints the leaderboards of `nebius_competition` runs and the eval each one ranks, with no key. With
-a key, `eval run` with a name the platform does not offer answers with every eval on offer, with a
-leaderboard or without one.
+That prints the evals that your key may name. `eval run` with a name the platform does not offer
+answers with every eval on offer.
 
 ## From Python
 
 ```bash
-uv run positronic/cli/examples/walkthrough.py --eval=<name> --policy-image=<reference>
+uv run positronic/cli/examples/walkthrough.py --eval=<name> --policy-image=<reference> --org=<org>
 ```
 
-`--eval` takes one of the evals `standings.py` prints; with no `--eval`, the walkthrough prints them
-and stops. `--policy-image` names an image the platform can pull; there is no public one to default
+`--eval` takes one of the evals that `eval catalog` prints. `--org` names the organization that the
+run is for. `--policy-image` names an image the platform can pull; there is no public one to default
 to. [Submit a policy image](../../../docs/submit-a-policy-image.md) says what the platform requires
 of an image and how to build one from a `positro/<vendor>` base. The key comes from `POSITRONIC_PLATFORM_API_KEY`, else from the record `positronic account register` saves. A caller who
 holds a token of the platform's identity provider sets `POSITRONIC_PLATFORM_CREDENTIAL` instead,
