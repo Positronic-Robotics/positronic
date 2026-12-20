@@ -290,6 +290,15 @@ Conversion for training picks its own keys from the recording.
   session, the page puts the centre of the panel on the line of view of the head, also up or down. The panel faces
   the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
   again. A recenter of the headset does the same.
+- One camera can show in stereo. The session parameter `stereo_camera` names it, and
+  `positronic teleop --stereo_pitch_deg=<degrees>` gives its pitch below the horizontal. The run feeds the stereo
+  pairs of that camera to the window of the service with `positronic.teleop.stereo.StereoFeed`, on the websocket
+  `ws://127.0.0.1:5006/stereo`. The window binds the loopback address and refuses a browser page, so only a process on
+  the same host feeds pairs. While the headset shows that camera, the video has its left eye and its right eye side by
+  side, each with the same text, and the column on the right. The page shows each eye its own half. When the
+  teleoperator selects another camera, the view is mono, and the column shows the left eye of the stereo camera. A
+  session that names a stereo camera fails at its start when no stereo pair of it comes within 5 s. A session that
+  names none is mono and needs no feed.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
   images came in the last 30 s (also between trials), and the camera that the headset shows. During a takeover only
   images received in the last 2 s of this trial count, starting with an empty list at Ready.
@@ -480,6 +489,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
+| `stereo_camera` | the camera of `cameras` that the headset shows in stereo, or `None` for no stereo (see [Cameras](#cameras)) | `None` |
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |

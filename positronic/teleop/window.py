@@ -1,23 +1,28 @@
 """The window of the teleop service on the station screen: a page that a browser on the station shows.
 
-It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. Ready comes only from the
-headset or the phone.
+It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. It also takes the stereo
+pairs of the run (`StereoFeed`) on a websocket. Ready comes only from the headset or the phone.
 """
 
 import threading
 import time
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlparse
 
 import cv2
+import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.status import WS_1008_POLICY_VIOLATION
 
 from .service import NotWaiting, Phase, TeleopService
+from .stereo import STEREO_PATH, StereoMeta
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
 _HOST = '127.0.0.1'
@@ -82,6 +87,26 @@ def window_app(service: TeleopService) -> FastAPI:
         encoded, jpeg = cv2.imencode('.jpg', cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
         assert encoded, 'OpenCV encodes an RGB image as JPEG'
         return Response(jpeg.tobytes(), media_type='image/jpeg', headers={'cache-control': 'no-store'})
+
+    def decoded_rgb(jpeg: bytes) -> np.ndarray:
+        """The RGB image of ``jpeg``. Raise ``ValueError`` for bytes that are no JPEG image."""
+        bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError('a stereo feed sent a message that is no JPEG image')
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    @app.websocket(STEREO_PATH)
+    async def stereo(websocket: WebSocket, meta: Annotated[StereoMeta, Query()]) -> None:
+        """Take each message, a JPEG of a stereo pair of ``meta.camera``, until the feed closes."""
+        # A page in a browser of this host sends `Origin`, and `StereoFeed` sends none. So only a process of this host
+        # feeds pairs.
+        if websocket.headers.get('origin') is not None:
+            await websocket.close(WS_1008_POLICY_VIOLATION, 'a page cannot feed stereo pairs')
+            return
+        await websocket.accept()
+        async for jpeg in websocket.iter_bytes():
+            pair = await run_in_threadpool(decoded_rgb, jpeg)
+            service.take_stereo(meta.camera, pair, meta.hfov_deg)
 
     return app
 

@@ -59,6 +59,7 @@ from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
+from positronic.drivers.camera import CAMERA_MATRIX
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -98,7 +99,9 @@ from positronic.teleop.service import (
     TeleopService,
     TrialState,
 )
+from positronic.teleop.stereo import StereoFeed
 from positronic.teleop.tests.conftest import TeleopConnection
+from positronic.teleop.window import Window, window_app
 from positronic.tests.testing_coutils import ManualCommandReceiver, MutableShouldStop, RecordingEmitter
 from positronic.tests.testing_inference import free_port
 from positronic.utils import package_assets_path
@@ -789,7 +792,7 @@ def test_the_control_line_of_the_view_is_yellow_while_control_is_off_and_green_w
     service, socket_path, runtime
 ):
     def colours() -> set[str]:
-        view = service.view()
+        view = service.view().image
         shown = {'on': TeleopService.CONTROL_ON_COLOUR, 'off': TeleopService.CONTROL_OFF_COLOUR}
         return {name for name, colour in shown.items() if (view == colour).all(axis=-1).any()}
 
@@ -1041,8 +1044,8 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE], **params)
         # The view is black until the first frame request brings the image. The first H.264 frame writes to new memory
         # of the encoder, and on a loaded host its page faults can take 10 s.
-        _drive_until(run, lambda _: service.view()[height // 2, width // 2].any(), seconds=30.0)
-        view = service.view()
+        _drive_until(run, lambda _: service.view().image[height // 2, width // 2].any(), seconds=30.0)
+        view = service.view().image
         assert view.shape == (height, width, 3)
         assert abs(int(view[height // 2, width // 2, 0]) - 128) < 10
         run.close()
@@ -1538,13 +1541,17 @@ def test_a_session_asks_for_the_status_of_each_arm_with_a_rule_on_and_for_its_wr
     assert all((field in stack) is wrench for field in wrenches)
 
 
+# A mono view for a bridge test that does not look at the view
+_BLANK_VIEW = service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
+
+
 def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_and_at_each_change(
     socket_path, monkeypatch
 ):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
     counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     bridge = command._Headset(service)
     buzzes = RecordingEmitter[dict[str, int]]()
     bridge.buzz._bind(buzzes, clock=SystemClock())
@@ -1572,7 +1579,7 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
     counts = [{webxr.LEFT: 0, webxr.RIGHT: 0}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     bridge = command._Headset(service)
     port = free_port()
     served = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
@@ -2349,7 +2356,7 @@ def test_the_headset_shows_the_first_camera_or_the_one_that_the_session_names(so
         encoded = {name: encode_jpeg(image) for name, image in images.items()}
         connection.frame({**FRAME_REQUEST, **encoded})
         shown = keys.WRIST_IMAGE if headset_camera is None else headset_camera
-        assert _main_level(service.view()) == images[shown][0, 0, 0]
+        assert _main_level(service.view().image) == images[shown][0, 0, 0]
         assert service.state().cameras == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
         connection.close()
 
@@ -2377,25 +2384,179 @@ def test_the_headset_shows_the_other_cameras_in_a_column_beside_the_main_camera(
         connection.frame(frame)
         connection.frame(frame)
         width, height = VIEW_SIZE
-        view = service.view()
+        view = service.view().image
         assert view.shape == (height, width + OTHERS_WIDTH, 3)
         assert _main_level(view) == 200
         assert _column_levels(view, 2) == [50, 120]
         service.choose_camera(keys.WRIST_IMAGE)
-        assert _main_level(service.view()) == 50
-        assert _column_levels(service.view(), 2) == [200, 120]
-        assert _column_levels(service.view(camera=False), 2) == [0, 0], 'a clear panel shows the text alone'
+        assert _main_level(service.view().image) == 50
+        assert _column_levels(service.view().image, 2) == [200, 120]
+        assert _column_levels(service.view(camera=False).image, 2) == [0, 0], 'a clear panel shows the text alone'
         connection.close()
+
+
+def _stereo_pair(left: int, right: int) -> np.ndarray:
+    """A stereo pair of two grey eyes of 320x240, each with its own level of blue."""
+    return np.hstack([np.full((240, 320, 3), (120, 120, level), np.uint8) for level in (left, right)])
+
+
+@contextmanager
+def _stereo_trial(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+) -> Iterator[tuple[TeleopService, TeleopConnection]]:
+    """A running trial of a session that names the exterior camera as its stereo camera, and the wrist camera, with one
+    frame of each in mono."""
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=30.0) as service:
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+        connection = _readied_connection(service, socket_path, connect, query)
+        mono = {keys.EXTERIOR_IMAGE: 150, keys.WRIST_IMAGE: 50}
+        images = {name: encode_jpeg(np.full((48, 64, 3), level, np.uint8)) for name, level in mono.items()}
+        connection.frame({**FRAME_REQUEST, **images})
+        yield service, connection
+        connection.close()
+
+
+def test_the_headset_shows_the_two_eyes_of_the_stereo_camera_side_by_side_with_the_column(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, _):
+        view = service.view()
+        column = OTHERS_WIDTH * 240 // VIEW_SIZE[1]
+        assert view.image.shape == (240, 2 * 320 + column, 3)
+        assert view.stereo == service_module.StereoLayout(90.0, (320, 240), 30.0)
+        left, right = view.image[:, :320], view.image[:, 320:640]
+        assert (left[120, 160, 2], right[120, 160, 2]) == (200, 100)
+        np.testing.assert_array_equal(left[..., 0], right[..., 0], 'each eye has the same text at the same place')
+        assert (left[..., 0] != 120).any()
+        assert view.image[120, 640 + column // 2, 0] == 50, 'the column shows the wrist camera'
+
+
+def test_a_mono_camera_on_the_headset_shows_the_stereo_camera_as_a_mono_cell_of_the_column(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, _):
+        service.choose_camera(keys.WRIST_IMAGE)
+        mono = service.view()
+        width, height = VIEW_SIZE
+        assert mono.stereo is None and mono.image.shape == (height, width + OTHERS_WIDTH, 3)
+        assert _main_level(mono.image) == 50
+        assert mono.image[height // 2, width + OTHERS_WIDTH // 2, 2] == 200, 'the column shows the left eye of the pair'
+        service.choose_camera(keys.EXTERIOR_IMAGE)
+        assert service.view().stereo is not None
+
+
+def test_a_new_stereo_pair_of_the_shown_camera_changes_the_view(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, _):
+        count = service.shown_image_count()
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        assert service.shown_image_count() == count + 1
+
+
+def test_a_mono_image_of_the_shown_stereo_camera_leaves_the_view_as_is(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, connection):
+        count = service.shown_image_count()
+        image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image, keys.WRIST_IMAGE: image})
+        assert service.shown_image_count() == count
+        assert service.view().image[120, 160, 2] == 200, 'the stereo pair is the one picture of its camera'
+
+
+def test_a_takeover_sees_the_stereo_camera_stale_when_its_pairs_stop_and_its_mono_frames_go_on(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.3)
+    service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+    query = session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+    connection = _readied_connection(service, socket_path, connect, query)
+    time.sleep(0.4)
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+    assert keys.EXTERIOR_IMAGE not in service.cameras().live
+    valid_until = service.state().valid_until
+    assert valid_until is not None and valid_until < time.monotonic(), 'the shown picture of the camera is stale'
+    connection.close()
+
+
+def test_a_session_with_a_stereo_camera_fails_at_its_start_when_no_stereo_pair_of_it_comes(
+    socket_path: Path, runtime: Executor, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(TeleopService, 'STEREO_WAIT_SEC', 0.2)
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC)
+    service.take_stereo(keys.WRIST_IMAGE, _stereo_pair(0, 0), 90.0)
+    refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
+    cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
+    with service, pytest.raises(RuntimeError, match=refusal):
+        runtime.start(_policy(socket_path, cameras=cameras, stereo_camera=keys.EXTERIOR_IMAGE))
+    assert service.state().phase is Phase.IDLE
+
+
+def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    port, stop = free_port(), MutableShouldStop()
+    feed = StereoFeed(keys.EXTERIOR_IMAGE, port, eye_size=(160, 120))
+    pairs, meta = ManualCommandReceiver(), ManualCommandReceiver()
+    feed.stereo._bind(pairs)
+    feed.meta._bind(meta)
+    # An eye 320 px wide with a focal length of 160 px is 90 degrees wide
+    meta.push({CAMERA_MATRIX: [[160.0, 0.0, 160.0], [0.0, 160.0, 120.0], [0.0, 0.0, 1.0]]})
+    pairs.push(pimm.shared_memory.NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None))
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
+    with service, Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
+        running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+        query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+        connection = _readied_connection(service, socket_path, connect, query)
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+        view = service.view()
+        stop.set(True)
+        running.result(timeout=5)
+        connection.close()
+    assert view.stereo is not None and view.stereo.hfov_deg == pytest.approx(90.0)
+    assert (view.stereo.eye_size, view.stereo.pitch_deg) == ((160, 120), 20.0)
+    assert abs(int(view.image[60, 80, 2]) - 200) < 8 and abs(int(view.image[60, 240, 2]) - 100) < 8
+
+
+def test_a_session_that_names_no_stereo_camera_waits_for_no_stereo_pair_and_shows_mono(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
+        connection = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.full((480, 640, 3), 150, np.uint8))})
+        view = service.view()
+        assert view.stereo is None and _main_level(view.image) == 150
+        connection.close()
+
+
+def test_a_session_with_a_stereo_camera_that_it_does_not_send_is_refused_at_connect(
+    service: TeleopService, socket_path: Path
+):
+    with pytest.raises(RuntimeError, match='stereo_camera must be one of the cameras'):
+        _client(socket_path, 'cameras=["image.wrist"]&stereo_camera="image.exterior"').new_session()
+
+
+def test_the_service_refuses_a_stereo_pair_of_no_two_eyes_and_a_pitch_out_of_range(socket_path: Path):
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC)
+    with pytest.raises(ValueError, match='two eyes side by side'):
+        service.take_stereo(keys.EXTERIOR_IMAGE, np.zeros((240, 321, 3), np.uint8), 90.0)
+    with pytest.raises(ValueError, match='between 0 and 180'):
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(0, 0), 180.0)
+    with pytest.raises(ValueError, match='stereo_pitch_deg must not exceed 90'):
+        TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=91.0)
 
 
 def test_the_headset_view_keeps_its_size_from_the_wait_for_a_trial_to_the_trial(socket_path, connect):
     station = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, cameras=station) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect)
         image = encode_jpeg(np.full((24, 32, 3), 50, np.uint8))
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(station, image)})
-        assert service.view().shape == idle.shape
+        assert service.view().image.shape == idle.shape
         connection.close()
 
 
@@ -2411,12 +2572,12 @@ def test_the_wait_for_ready_shows_the_cameras_of_its_session_and_not_those_of_th
         connection = connect(socket_path, session_query(cameras=cameras))
         _until_phase(service, Phase.READY_WAIT)
         assert service.cameras().names == tuple(cameras)
-        waiting = service.view()
+        waiting = service.view().image
         _take(service, _buttons(b=1.0))
         _take(service, _buttons())
         connection.wait_open()
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(cameras, image)})
-        assert service.view().shape == waiting.shape
+        assert service.view().image.shape == waiting.shape
         connection.close()
 
 
@@ -2446,7 +2607,7 @@ def test_a_session_of_one_camera_shows_that_camera_with_no_column(socket_path, c
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
-        assert service.view().shape == (48, 64, 3)
+        assert service.view().image.shape == (48, 64, 3)
         connection.close()
 
 
@@ -2490,10 +2651,10 @@ def test_the_camera_that_the_teleoperator_chose_goes_before_the_one_of_the_sessi
         connection.frame(frame)
         connection.frame(frame)
         service.choose_camera(keys.EXTERIOR_IMAGE)
-        assert _main_level(service.view()) == 200
+        assert _main_level(service.view().image) == 200
         assert service.cameras().shown == keys.EXTERIOR_IMAGE
         service.choose_camera(None)
-        assert _main_level(service.view()) == 50
+        assert _main_level(service.view().image) == 50
         service.choose_camera(keys.EXTERIOR_IMAGE)
         connection.close()
         _until_cleared(service)
@@ -2508,34 +2669,34 @@ def test_a_view_with_no_camera_shows_the_text_on_black(socket_path, connect):
         connection = _readied_connection(service, socket_path, connect, query)
         bright = np.full((height, width, 3), 200, np.uint8)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(bright)})
-        assert service.view()[height // 2, width // 2].min() > 150
-        assert not service.view(camera=False)[height // 2, width // 2].any()
+        assert service.view().image[height // 2, width // 2].min() > 150
+        assert not service.view(camera=False).image[height // 2, width // 2].any()
         connection.close()
 
 
 def test_a_view_with_no_task_shows_the_control_line_and_not_the_task(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    with_task, no_task = service.view(), service.view(task=False)
+    with_task, no_task = service.view().image, service.view(task=False).image
     other_task = {**FRAME_REQUEST, protocol.TASK: 'Open the drawer and put the cup in it.'}
     connection.frame(other_task)
-    assert not np.array_equal(service.view(), with_task), 'the view with the task shows the new task'
-    np.testing.assert_array_equal(service.view(task=False), no_task, 'the view with no task shows no task')
+    assert not np.array_equal(service.view().image, with_task), 'the view with the task shows the new task'
+    np.testing.assert_array_equal(service.view(task=False).image, no_task, 'the view with no task shows no task')
     _take(service, _buttons(a=1.0))
     _take(service, _buttons())
     connection.frame(other_task)
     assert service.state().control
-    assert not np.array_equal(service.view(task=False), no_task), 'the view with no task shows the control line'
+    assert not np.array_equal(service.view(task=False).image, no_task), 'the view with no task shows the control line'
 
 
 def test_the_bottom_of_the_view_names_the_camera_and_the_use_of_y(socket_path, connect):
     query = session_query(cameras=[keys.WRIST_IMAGE])
     width, height = VIEW_SIZE
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((height, width, 3), np.uint8))})
-        running = service.view(camera=False)
+        running = service.view(camera=False).image
         connection.close()
     # One line of the hint while no camera shows, and the camera above it while one does
     assert idle[height - 26 :].any() and not idle[height - 48 : height - 30].any()
@@ -2550,9 +2711,9 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
     task = 'Pick each cube from the left bin and place it in the right bin, then close the lid of the box.'
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    short = service.view()
+    short = service.view().image
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    long = service.view()
+    long = service.view().image
     assert not long[:, -8:].any(), 'no text reaches the right margin of the view'
     assert text_bottom(long) > text_bottom(short), 'the long task takes more rows'
 
@@ -2564,14 +2725,14 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
 def test_each_row_of_a_long_task_fits_the_width_of_the_main_camera(service, socket_path, connect, task):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    assert not service.view()[:, -8:].any(), 'no text reaches the right margin of the view'
+    assert not service.view().image[:, -8:].any(), 'no text reaches the right margin of the view'
 
 
 def test_a_task_of_many_rows_leaves_the_state_of_the_trial_at_the_top_of_the_view(service, socket_path, connect):
     task = ' '.join(['Pick each cube from the left bin and place it in the right bin.'] * 6)
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    view = service.view()
+    view = service.view().image
     middle = view.shape[0] // 2
     assert not view[middle : middle + 30].any(), 'the task, the control line and the line of the ends stay at the top'
 
@@ -2609,9 +2770,9 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     asked = []
 
-    def view(camera: bool = True, task: bool = True) -> np.ndarray:
+    def view(camera: bool = True, task: bool = True) -> service_module.HeadsetView:
         asked.append((camera, task))
-        return np.zeros((2, 2, 3), np.uint8)
+        return service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
 
     monkeypatch.setattr(service, 'view', view)
     bridge = command._Headset(service)
@@ -2634,7 +2795,7 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
 
 def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path, monkeypatch, caplog):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     monkeypatch.setattr(service, 'camera_feeds', lambda: {keys.EXTERIOR_IMAGE: service_module.CameraFeed(9.5, 0.04)})
     bridge = command._Headset(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -3198,6 +3359,12 @@ def test_the_headset_page_names_the_routes_the_page_state_fields_the_phases_and_
     routes_and_inputs = [STATE_PATH, INPUT_PATH, command.HEADSET_CAMERA, command.TEXT_ONLY, command.TASK_HIDDEN]
     contract = [*routes_and_inputs, *command.PageState.__dataclass_fields__, *Phase]
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
+
+
+def test_the_headset_page_reads_each_field_of_the_stereo_layout():
+    page = Path(package_assets_path('assets/webxr/index.html')).read_text()
+    [fields] = re.findall(r'const STEREO_FIELD = \{([^}]*)\};', page)
+    assert set(re.findall(r"'(\w+)'", fields)) == set(service_module.StereoLayout.__dataclass_fields__)
 
 
 # The part of the travel of a Quest 3 trigger that reads 0
@@ -4532,9 +4699,30 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'takeover': None,
         'hold_sec': HOLD_SEC,
         'valid_until': None,
+        'stereo': None,
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str
+
+
+def test_the_headset_bridge_sends_the_stereo_layout_of_its_view_in_the_page_state(
+    socket_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
+    image = np.zeros((240, 800, 3), np.uint8)
+    layout = service_module.StereoLayout(90.0, (320, 240), 30.0)
+    monkeypatch.setattr(service, 'view', lambda camera, task: service_module.HeadsetView(image, layout))
+    bridge = command._Headset(service)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    bridge.controller_positions._bind(ManualCommandReceiver())
+    bridge.buttons._bind(ManualCommandReceiver())
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    [(_, state)] = sent.emitted
+    [(_, view)] = views.emitted
+    assert view is image
+    assert json.loads(json.dumps(state))['stereo'] == {'hfov_deg': 90.0, 'eye_size': [320, 240], 'pitch_deg': 30.0}
 
 
 def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socket_path):
@@ -4809,6 +4997,26 @@ def test_a_session_that_drops_before_its_second_frame_resumes_with_no_second_rea
     websocket, session_id = _raw_session(service, socket_path)
     _frames(websocket, session_id, count=1)
     _drop(websocket)
+    connection = connect(socket_path)
+    connection.wait_open()
+    assert service.phase is Phase.RUNNING
+    assert connection.frame(FRAME_REQUEST) == {}
+
+
+def test_a_session_with_a_stereo_camera_and_no_stereo_pair_fails_and_leaves_the_dropped_trial_to_resume(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    runtime: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(TeleopService, 'STEREO_WAIT_SEC', 0.2)
+    websocket, session_id = _raw_session(service, socket_path)
+    _frames(websocket, session_id, count=1)
+    _drop(websocket)
+    refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
+    with pytest.raises(RuntimeError, match=refusal):
+        runtime.start(_policy(socket_path, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE))
     connection = connect(socket_path)
     connection.wait_open()
     assert service.phase is Phase.RUNNING
