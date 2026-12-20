@@ -406,12 +406,11 @@ def run(
     secret redacted.
     ``--policy-image`` instead sends the run to the platform, which pulls that image and runs the
     eval of that NAME on the embodiment the eval names — a name the platform offers, not a config,
-    since the platform owns the evals it offers. With no ``--eval``, it runs the eval that the
-    platform's leaderboards rank. ``--from-file`` files an eval plan from a YAML or JSON file. A plan
+    since the platform owns the evals it offers. ``--from-file`` files an eval plan from a YAML or JSON file. A plan
     that names an ``eval`` runs on the platform's simulator. Any other plan runs on the lab rig, and
     two or more endpoints in it make one blind sample. ``--org`` names the
     organisation a private run is for: beside ``--from-file`` it states the plan's request type, and
-    with ``--policy-image`` it makes a private run instead of a `nebius_competition` one. A filed run —
+    ``--policy-image`` needs it, as a run of an image is a private run. A filed run —
     the platform's and the rig's — answers a submission id, which ``positronic eval status`` reads; a
     run here answers the dataset it wrote. ``--registry-username`` and ``--registry-password-file``
     open a registry that serves ``--policy-image`` to no anonymous caller. ``--sample-count`` or
@@ -419,8 +418,7 @@ def run(
     ``--sample-seed`` picks the draw: the same seed draws the same trials. ``--policy-query`` holds the
     params the platform puts on each session URL of ``--policy-image``, for example ``horizon_sec=0.5``.
     ``--min-vram-gb`` is the least GPU memory ``--policy-image`` needs, in GB of 10^9 bytes. With no
-    value the image gets a 24 GB slice. A private run (``--org``) gets the smallest slice that holds the
-    value. Without ``--org``, a value above 25 is refused.
+    value the image gets a 24 GB slice, else the smallest slice that holds the value.
 
     ``timing`` records wall-clock telemetry sidecars under ``output_dir`` (spans + machine-load stats) for a
     simulated eval; reduce them with ``positronic eval timing-report``. ``inference_charge`` is what each model call
@@ -509,9 +507,11 @@ def run(
     if policy_image is not None:
         # The platform owns its own trial sweep, its own output and its own telemetry.
         _refuse({**local_only, '--from-file': from_file}, 'platform')
-        if selected is None and org is not None:
+        if org is None:
+            raise CommandFailed('a run of a policy image is a private run: pass --org=<org>', Fault.USAGE)
+        if selected is None:
             raise CommandFailed('a private run names its eval: pass --eval=<name>', Fault.USAGE)
-        if selected is not None and not isinstance(selected, str):
+        if not isinstance(selected, str):
             raise CommandFailed(
                 'the platform names its own evals: pass --eval=<name>; a refused run lists the ones on offer',
                 Fault.USAGE,

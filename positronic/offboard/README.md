@@ -135,7 +135,7 @@ Rules:
 - **Params cannot change the loaded checkpoint.** The server builds the model once at launch. Session parameters configure the pipeline or the model's session state.
 - **A configured pipeline accepts params.** A `PolicyServer` built from an already-instantiated pipeline rejects every param.
 
-Any violation — including an unknown key — fails at connect: the server sends `{"status": "error", "error": ...}` and ends the session before anything moves, and the Python client raises `RuntimeError`. Overrides apply per session, and the `local_stack` declared in the ready handshake reflects them.
+Any violation — including an unknown key — fails at connect: the server sends `{"status": "error", "error": ...}` and ends the session before anything moves, and the Python client raises `PolicyServerError` (a `RuntimeError` whose `answer` holds the server's text). Overrides apply per session, and the `local_stack` declared in the ready handshake reflects them.
 
 The client names each part: `--policy=.remote --policy.wire=websocket --policy.address.host=gpu-host --policy.address.port=8000
 --policy.address.query='fps=10'`, and forwards the query string verbatim. Credentials stay a
@@ -211,7 +211,8 @@ This metadata tells the client:
   `TrajectoryPlayer` emits their commands as they become due; the harness delivers them immediately.
   A codec outside the scheduler runs on every policy call and decodes each emitted command set,
   preserving the step's wake-up time. A codec inside the scheduler runs with submitted inference
-  and decodes whole chunks. Codec specs also support `"par"` composition.
+  and decodes whole chunks. Declare an image codec inside the scheduler
+  ([Images](../policy/codecs/README.md#images)). Codec specs also support `"par"` composition.
   Processor and codec names and versions resolve only through `COMPONENTS` in
   `positronic.policy.spec`, or through a Processor or Codec class that an installed package declares
   under its `WIRE_NAME` in the `positronic.policy.components` entry-point group. The client imports such a
@@ -288,7 +289,7 @@ After handshake, the client streams observations and receives actions:
 
 **Client → Server (Observation):**
 
-Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An observation whose key starts with a prefix of `keys.ON_ASK_PREFIXES`, such as a depth image (a `depth.` key), travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
+Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An observation whose key starts with a prefix of `keys.ON_ASK_PREFIXES`, such as a depth image (a `depth.` key), travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). Where the needs name an image, each image travels on ask too. `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
 
 ```json
 {

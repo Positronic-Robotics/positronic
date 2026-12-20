@@ -43,7 +43,7 @@ ARM = """
 """
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
-CATCH_UP_S = 0.04  # a step covers the time since the joints sent up to this; a later tick is a stall
+STALL_AFTER_S = 0.04  # a tick later than this is a stall; a step covers one tick at most
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
@@ -56,13 +56,13 @@ def _servo(
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
     motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
-    return Servo(ServoModel(model, 'tool', motion, reach, CATCH_UP_S), ServoTuning(**tuning))
+    return Servo(ServoModel(model, 'tool', motion, reach, TICK_S, STALL_AFTER_S), ServoTuning(**tuning))
 
 
 def _sent_from(servo: Servo, sent: np.ndarray, speed: np.ndarray, accel: np.ndarray, goal: np.ndarray) -> None:
     """Start ``servo`` with the IK state at ``goal`` and the sent state at ``sent``, ``speed`` and ``accel``."""
     servo.start(goal, 0.0)
-    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD, TICK_S), 0.0)
+    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD, TICK_S, False), 0.0)
 
 
 def test_a_joint_that_cannot_stop_inside_its_range_stops_at_its_limit_and_goes_on_within_the_motion_limits():
@@ -327,7 +327,20 @@ def test_the_target_of_an_ik_step_that_turns_the_tool_about_a_wrist_on_the_reach
     assert (pose.rotation.inv * goal.rotation).angle <= servo.tuning.lead_rad + 1e-6
 
 
-def test_a_tick_later_than_the_catch_up_plans_again_from_rest_at_the_joints_sent():
+def test_a_late_tick_steps_one_tick_of_the_plan_on_at_its_speed():
+    servo = _servo()
+    target = _moved(servo, (0.0, 0.3, 0.0))
+    moving = _stream(servo, target, 0.3)[-1]
+    assert np.max(np.abs(moving.dq)) > 0.5, 'the arm was not at speed'
+    late = 0.335  # the tick comes 35 ms after the last send
+    servo.aim(target, late)
+    out = servo.step(late)
+    assert abs(out.elapsed - TICK_S) < 1e-12 and not out.stalled
+    assert np.max(np.abs(out.q - moving.q)) <= SPEED * TICK_S + 1e-12
+    assert np.max(np.abs(out.dq - moving.dq)) <= ACCEL * TICK_S + 1e-9, 'the plan did not go on at its speed'
+
+
+def test_a_tick_later_than_the_stall_time_plans_one_tick_again_from_rest_at_the_joints_sent():
     servo = _servo()
     target = _moved(servo, (0.0, 0.3, 0.0))
     moving = _stream(servo, target, 0.3)[-1]
@@ -335,8 +348,8 @@ def test_a_tick_later_than_the_catch_up_plans_again_from_rest_at_the_joints_sent
     late = 0.5  # the loop stalls for 200 ms
     servo.aim(target, late)
     out = servo.step(late)
-    assert abs(out.elapsed - CATCH_UP_S) < 1e-12
-    assert np.max(np.abs(out.q - moving.q)) <= 0.5 * ACCEL * CATCH_UP_S**2 + 1e-12
+    assert abs(out.elapsed - TICK_S) < 1e-12 and out.stalled
+    assert np.max(np.abs(out.q - moving.q)) <= 0.5 * ACCEL * TICK_S**2 + 1e-12
 
 
 def test_a_tick_at_the_time_of_the_last_send_keeps_the_joints_sent_and_their_speed():

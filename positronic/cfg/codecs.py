@@ -162,6 +162,11 @@ def phail_v1_execution(action):
 
 
 traj_ee_action = absolute_pos_action.override(tgt_ee_pose_key=keys.EE_POSE, tgt_grip_key=keys.GRIP)
+# A DROID jointpos checkpoint returns seven absolute joint positions and the gripper's closed fraction, as DROID
+# records them.
+droid_jointpos_action = droid_execution.override(
+    action=absolute_joints_action.override(tgt_joints_key=keys.JOINTS, tgt_grip_key=keys.GRIP)
+)
 
 
 @cfn.config(

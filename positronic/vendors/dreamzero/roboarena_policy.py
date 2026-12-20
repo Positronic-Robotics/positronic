@@ -18,6 +18,7 @@ import numpy as np
 from positronic_model_server.serialization import check_int_range, serialize
 from positronic_wire import roboarena as roboarena_wire
 
+from positronic import keys as obs_keys
 from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
@@ -98,12 +99,15 @@ CODEC = codecs.droid_3cam
 IMAGE_SIZE_OVERRIDE = 'obs.image_size'
 
 
-def local_stack(config: Mapping[str, Any]) -> Sequential:
+def local_stack(config: Mapping[str, Any], binarize_grip: bool) -> Sequential:
     """The stack in front of a server announcing `config`: the codec, and a schedule at its training cadence.
 
+    With `binarize_grip`, the codec closes the gripper above 0.5 and opens it at or below.
     `ChunkedSchedule` dates each chunk from the moment it arrives; `TrajectoryPlayer` plays it.
     """
-    codec = CODEC.override(**{IMAGE_SIZE_OVERRIDE: image_size(config)}).instantiate()
+    codec = CODEC.override(
+        binarize_grip=(obs_keys.GRIP,) if binarize_grip else None, **{IMAGE_SIZE_OVERRIDE: image_size(config)}
+    ).instantiate()
     return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), codec)
 
 
@@ -204,6 +208,10 @@ class RoboarenaPolicy(Policy):
     and `infer_timeout` each inference call, as in `RoboarenaClient`. The codec's geometry and the cameras it sends
     come from the config the server announces on that connection, so the stack is built when the episode starts.
     Each call records the series of ``CallLog`` with ``runtime.record``.
+
+    `binarize_grip` closes the gripper above 0.5 and opens it at or below, as the reference DROID clients of
+    DreamZero, Cosmos3 and FLUX 3 Action do. False plays the grip that the server answers, for a model whose
+    reference client plays a partial grip.
     """
 
     def __init__(
@@ -212,11 +220,13 @@ class RoboarenaPolicy(Policy):
         headers: Mapping[str, str] | None = None,
         connect_deadline: float = DEFAULT_CONNECT_DEADLINE_S,
         infer_timeout: float = INFER_TIMEOUT_S,
+        binarize_grip: bool = True,
     ):
         self._address = address
         self._headers = headers
         self._connect_deadline = connect_deadline
         self._infer_timeout = infer_timeout
+        self._binarize_grip = binarize_grip
 
     def run(self, runtime: Runtime) -> PolicyRun:
         client = RoboarenaClient(
@@ -231,7 +241,7 @@ class RoboarenaPolicy(Policy):
         config = client.connect()
         try:
             endpoint = RoboarenaEndpoint(runtime, client, config, connection_lock)
-            with closing(runtime.start(local_stack(config), endpoint)) as stack:
+            with closing(runtime.start(local_stack(config, self._binarize_grip), endpoint)) as stack:
                 obs = yield
                 while True:
                     try:

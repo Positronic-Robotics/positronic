@@ -9,11 +9,11 @@ import re
 import socket
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -901,15 +901,15 @@ class TestADroppedConnectionReconnects:
 
         assert len(fake.dials) == 1
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_a_live_frame_never_reopens_after_a_dropped_first_reply(self):
-
         initial = _connection(_ready('first', {LIVE_FRAME_TIMEOUT_S: 0.5}), wire.PeerDisconnected('dropped'))
         fake = _FakeWire(initial, _connection(_ready('second')))
         session = InferenceClient(fake, _ADDRESS).new_session()
         with pytest.raises(wire.PeerDisconnected, match='dropped'):
             session.infer({'image': 'test'})
         assert len(fake.dials) == 1
-        assert 0 < initial.recv.call_args.kwargs['timeout'] <= 0.5
+        assert initial.recv.call_args.kwargs['timeout'] == 0.5
 
     def test_a_new_session_that_declares_other_metadata_is_refused(self):
         """The caller built its stack from the first handshake, and the episode records it."""
@@ -2193,6 +2193,34 @@ def test_a_run_records_the_needs_of_the_model_and_both_sides_of_a_split_deployme
     assert sorted(recorded) == sorted([keys.TASK, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
 
 
+DROID_IMAGES = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+# The field under which `_ReceivedKeys` gives the model the keys of the observation that the server received.
+RECEIVED = 'received'
+
+
+class _ReceivedKeys(Codec):
+    def encode(self, data: dict) -> dict:
+        return {RECEIVED: sorted(data)}
+
+    def decode(self, data: Any) -> Any:
+        return data
+
+
+def test_a_policy_server_gets_only_the_images_that_its_codec_reads(served: Callable[..., tuple], runtime: Executor):
+    images = codecs.image_observation(
+        images={'wrist': (keys.WRIST_IMAGE, (4, 4)), 'top': (keys.EXTERIOR_IMAGE, (4, 4))}
+    )
+    address, model, _ = served(codec=_ReceivedKeys() & images)
+    image = np.full((8, 8, 3), 7, dtype=np.uint8)
+    with closing(runtime.start(RemotePolicy('websocket', address))) as run:
+        run.send({keys.TASK: 'stack the cups', **dict.fromkeys(DROID_IMAGES, image)})
+        assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+    assert [name for name in DROID_IMAGES if name in model.observations[0][RECEIVED]] == [
+        keys.WRIST_IMAGE,
+        keys.EXTERIOR_IMAGE,
+    ]
+
+
 def test_a_server_built_for_the_franka_hand_frame_states_its_poses_at_the_franka_hand_point(served, runtime):
     local = Sequential(
         ChangeEEFrame(cfg_codecs.franka_hand_frame.instantiate()),
@@ -2455,11 +2483,15 @@ def test_a_remote_server_whose_needs_the_run_gives_gets_each_observation():
 DEPTH = f'{keys.DEPTH_PREFIX}exterior'
 
 
-def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: Executor, name: str = DEPTH) -> dict:
-    """The observation that the server gets for one call with a task and an image under ``name``."""
+def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: Executor, *names: str) -> dict:
+    """The observation that the server gets for one call with a task and an image under each of ``names``, by default
+    one depth image."""
     session.infer.return_value = [{keys.TARGET_GRIP: 0.5}]
     with closing(runtime.start(policy)) as run:
-        run.send({keys.TASK: 'stack the cups', name: np.zeros((2, 3), dtype=np.uint16)})
+        run.send({
+            keys.TASK: 'stack the cups',
+            **{name: np.zeros((2, 3), dtype=np.uint16) for name in names or (DEPTH,)},
+        })
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
     return session.infer.call_args_list[0].args[0]
 
@@ -2499,6 +2531,28 @@ def test_each_on_ask_prefix_holds_back_its_observations_alike(
     policy, session = _policy_stating_needs(Needs(observations=(name,)) if asked else WRIST_NEEDS)
     sent = _first_observation_sent(policy, session, runtime, name)
     assert keys.TASK in sent and (name in sent) is asked
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize(
+    'stack_needs, server_needs', [(WRIST_NEEDS, None), (None, WRIST_NEEDS)], ids=['stack', 'server']
+)
+def test_a_server_whose_needs_name_an_image_gets_only_the_images_that_they_name(
+    runtime: Executor, version: protocol.ProtocolVersion, stack_needs: Needs | None, server_needs: Needs | None
+):
+    policy, session = _policy_stating_needs(stack_needs, server_needs, version)
+    sent = _first_observation_sent(policy, session, runtime, *DROID_IMAGES)
+    assert keys.TASK in sent and [name for name in DROID_IMAGES if name in sent] == [keys.WRIST_IMAGE]
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize('needs', [None, Needs(observations=(keys.TASK,))], ids=['none', 'no-image'])
+def test_a_server_whose_needs_name_no_image_gets_every_image(
+    runtime: Executor, version: protocol.ProtocolVersion, needs: Needs | None
+):
+    policy, session = _policy_stating_needs(needs, version=version)
+    sent = _first_observation_sent(policy, session, runtime, *DROID_IMAGES)
+    assert all(name in sent for name in DROID_IMAGES)
 
 
 def test_policy_meta_holds_only_client_values_and_makes_no_call():

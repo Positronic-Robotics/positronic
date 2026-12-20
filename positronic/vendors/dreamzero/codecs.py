@@ -13,7 +13,6 @@ from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
-from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import SOLVERS
 from positronic.policy.codecs import (
     ACTION,
@@ -24,7 +23,8 @@ from positronic.policy.codecs import (
     lerobot_image,
     lerobot_vector,
 )
-from positronic.policy.codecs.action import IKJointsAction
+from positronic.policy.codecs.action import AbsoluteJointsAction, IKJointsAction
+from positronic.policy.needs import observations_entry
 from positronic.vendors.dreamzero import roboarena
 
 IMAGE_WIDTH = 320
@@ -41,7 +41,7 @@ class DreamZeroObservationCodec(Codec):
     For training (training_encoder): outputs flat LeRobot keys (state.joint_position,
     state.gripper_position, video columns).
     For inference (encode): outputs roboarena keys (observation/joint_position, etc.)
-    with images resized to 320x176.
+    with images resized to 320x176. ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -130,6 +130,10 @@ class DreamZeroObservationCodec(Codec):
         return obs
 
     @property
+    def meta(self) -> dict[str, Any]:
+        return observations_entry((self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2))
+
+    @property
     def training_encoder(self):
         return Derive(meta=self._training_meta, **self._derive_transforms)
 
@@ -148,6 +152,7 @@ class DreamZeroActionCodec(Codec):
         self._tgt_joints_key = tgt_joints_key
         self._tgt_grip_key = tgt_grip_key
         self._num_joints = num_joints
+        self._decoder = AbsoluteJointsAction(tgt_joints_key, tgt_grip_key, num_joints)
 
         self._training_meta = {
             LEROBOT_FEATURES: {
@@ -175,10 +180,7 @@ class DreamZeroActionCodec(Codec):
         return transforms.concat(joints, grip, timelines=(timeline,), dtype=np.float32)
 
     def _decode_single(self, data: dict) -> dict:
-        action = data[ACTION]
-        joints = action[: self._num_joints]
-        grip = action[self._num_joints].item()
-        return {keys.ROBOT_COMMAND: command.JointPosition(positions=joints), keys.TARGET_GRIP: grip}
+        return self._decoder.decode(data)
 
     @property
     def training_encoder(self):

@@ -405,11 +405,11 @@ A rig run uses the same policy, with the eval of the rig in place of `amazon_abc
 
 ## Collect demonstrations on the Trossen WidowX AI
 
-`teleop_trossen` drives the two arms of `cfg.embodiment.trossen`, as `teleop_yam` drives the YAM: stand behind the
-arms. It shows the same three cameras. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out of the
-target and lags the hand by 32 ms. The embodiment also records `image.exterior_2`. The station's environment names the
-USB serial of each D405 camera in `TROSSEN_TOP_D405_SERIAL`, `TROSSEN_BOTTOM_D405_SERIAL`,
-`TROSSEN_WRIST_LEFT_D405_SERIAL` and `TROSSEN_WRIST_RIGHT_D405_SERIAL`.
+`teleop_trossen` drives the two arms of `cfg.embodiment.trossen`, as `teleop_yam` drives the YAM: stand at the near
+edge of the table. The arms face each other across it. It shows the same three cameras. It sets `hand_cutoff_hz` to 5,
+which takes the shake of the hand out of the target and lags the hand by 32 ms. The embodiment also records
+`image.exterior_2`. The station's environment names the USB serial of each D405 camera in `TROSSEN_TOP_D405_SERIAL`,
+`TROSSEN_BOTTOM_D405_SERIAL`, `TROSSEN_WRIST_LEFT_D405_SERIAL` and `TROSSEN_WRIST_RIGHT_D405_SERIAL`.
 
 1. Start `positronic teleop` with the Quest config, as in MuJoCo.
 2. Start a run on the station, with the address of each arm controller:

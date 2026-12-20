@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from positronic import keys
+from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.vendors import cosmos3
 from positronic.vendors.cosmos3 import codecs
 
@@ -25,3 +26,7 @@ def test_the_codec_names_which_camera_fills_the_second_exterior_slot(codec, seco
     assert np.all(encoded[cosmos3.WRIST_IMAGE] == 50)
     assert np.all(encoded[cosmos3.EXTERIOR_IMAGE_1] == 100)
     assert np.all(encoded[cosmos3.EXTERIOR_IMAGE_2] == second_exterior)
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)
