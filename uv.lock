@@ -5838,7 +5838,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "sentencepiece", marker = "extra == 'molmoact2'" },
     { name = "shared-kinematics", marker = "extra == 'franka'", specifier = ">=0.1.10" },
-    { name = "shared-kinematics", marker = "extra == 'trossen'", specifier = ">=0.1.9" },
+    { name = "shared-kinematics", marker = "extra == 'trossen'", specifier = ">=0.1.10" },
     { name = "shared-kinematics", marker = "extra == 'yam'", specifier = ">=0.1.9" },
     { name = "starlette", specifier = ">=1.0.0" },
     { name = "timm", marker = "extra == 'lerobot-0-3-3'" },

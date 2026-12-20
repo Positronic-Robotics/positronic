@@ -33160,14 +33160,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 75,
-                    "endColumn": 81,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 10,
                     "endColumn": 14,
                     "lineCount": 1
