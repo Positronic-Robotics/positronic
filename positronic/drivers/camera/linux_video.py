@@ -187,6 +187,11 @@ class V4l2Camera(pimm.ControlSystem):
             return cv2.cvtColor(image, cv2.COLOR_YUV2RGB_UYVY)
         return image
 
+    def _send(self, image: np.ndarray, frame: Frame) -> None:
+        """Send ``image``, an RGB image of the raw ``frame``, on ``frame``."""
+        self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
+        self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
+
     def _read(self, clock: pimm.Clock) -> None:
         """Send each image of the frame that the device holds, if any.
 
@@ -206,11 +211,6 @@ class V4l2Camera(pimm.ControlSystem):
         if stream.image_at is None and clock.now() >= stream.first_image_by:
             message = f'Camera {self.label} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
             self._hold(DeviceFault(message, FaultKind.CAMERA))
-
-    def _send(self, image: np.ndarray, frame: Frame) -> None:
-        """Send ``image``, an RGB image of the raw ``frame``, on ``frame``."""
-        self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
-        self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
 
     def _sends_recent_frames(self, clock: pimm.Clock) -> bool:
         stream = self._stream

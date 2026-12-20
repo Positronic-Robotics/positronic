@@ -145,13 +145,6 @@ def read_calibration(path: Path, resolution: Resolution, model: DistortionModel 
     )
 
 
-class Eye(Enum):  # NOLINT(dup_struct): a sensor of a stereo camera, not an arm side such as ShoulderSide
-    """One sensor of a ZED."""
-
-    LEFT = auto()
-    RIGHT = auto()
-
-
 class OutputCamera(StrEnum):
     """The camera matrix of the rectified images."""
 
@@ -199,6 +192,13 @@ class Rectification:
 
 # OpenCV's stereo rectification at alpha 0, with the baseline negated and the model that the calibration file states
 DEFAULT_RECTIFICATION = Rectification()
+
+
+class Eye(Enum):  # NOLINT(dup_struct): a sensor of a stereo camera, not an arm side such as ShoulderSide
+    """One sensor of a ZED."""
+
+    LEFT = auto()
+    RIGHT = auto()
 
 
 def _stereo_pose(calibration: StereoCalibration, reading: StereoReading) -> tuple[np.ndarray, np.ndarray]:

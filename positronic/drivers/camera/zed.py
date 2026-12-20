@@ -502,6 +502,14 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             self._depth_adapter = NumpySMAdapter.lazy_init(millimetres, self._depth_adapter)
             self.depth.emit(self._depth_adapter, time=self._frame_time(zed, capture_ns))
 
+    @property
+    def _view(self):
+        return getattr(sl.VIEW, self._view_name.upper())
+
+    @property
+    def _depth_mode(self):
+        return getattr(sl.DEPTH_MODE, self._depth_mode_name.upper())
+
     def _emit_stereo(self, camera: 'sl.Camera', capture_ns: int) -> None:
         pair = sl.Mat()
         result = camera.retrieve_image(pair, sl.VIEW.SIDE_BY_SIDE)
@@ -525,14 +533,6 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             self._stereo_failures = 0
         self._stereo_adapter = NumpySMAdapter.lazy_init(pair.get_data()[:, :, [2, 1, 0]], self._stereo_adapter)
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(camera, capture_ns))
-
-    @property
-    def _view(self):
-        return getattr(sl.VIEW, self._view_name.upper())
-
-    @property
-    def _depth_mode(self):
-        return getattr(sl.DEPTH_MODE, self._depth_mode_name.upper())
 
     def _grab_frame(self, clock: pimm.Clock) -> GrabOutcome:
         """Grab and send one frame. Hold the error when the grab fails or the images stay near-black, and drop a torn
