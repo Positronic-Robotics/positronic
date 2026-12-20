@@ -836,8 +836,9 @@ def test_the_meta_of_a_camera_states_the_uvc_driver_its_serial_its_stream_and_it
 
     meta = camera.meta
 
-    assert {name: meta[name] for name in ('driver', 'serial', 'resolution', 'fps', 'gamma_preset')} == {
+    assert {name: meta[name] for name in ('driver', 'model', 'serial', 'resolution', 'fps', 'gamma_preset')} == {
         'driver': 'uvc',
+        'model': None,
         'serial': ZED_2I_SERIAL,
         'resolution': 'hd720',
         'fps': 30,

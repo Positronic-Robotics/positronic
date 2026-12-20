@@ -425,14 +425,19 @@ def test_the_device_closes_when_the_world_stops(monkeypatch):
     assert device.closed_at is not None
 
 
-def test_the_meta_of_a_camera_holds_its_device_its_stream_and_the_controls_that_each_open_sets():
-    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG')
+def test_the_meta_of_a_camera_holds_its_device_its_model_its_stream_and_the_controls_that_each_open_sets():
+    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG', model='realsense_d405')
 
     assert camera.meta == {
         'device': PATH,
+        'model': 'realsense_d405',
         'width': WIDTH,
         'height': HEIGHT,
         'fps': FPS,
         'pixel_format': 'MJPG',
         'controls': [],
     }
+
+
+def test_the_meta_of_a_camera_with_no_model_names_none():
+    assert linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG').meta['model'] is None

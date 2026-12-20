@@ -183,11 +183,16 @@ def test_the_world_stopping_while_a_rebooted_camera_is_away_ends_the_open(zed_mo
     assert sdk.list_calls < zed_module.SLCamera.REBOOTED_CAMERA_MAX_POLLS
 
 
-def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_opens_the_camera_with(zed_module):
-    camera = zed_module.SLCamera(serial_number=SERIAL, fps=30, resolution='hd720', image_enhancement=True)
+def test_the_meta_of_a_camera_states_the_sdk_driver_its_model_and_the_settings_that_it_opens_the_camera_with(
+    zed_module: types.ModuleType,
+):
+    camera = zed_module.SLCamera(
+        serial_number=SERIAL, fps=30, resolution='hd720', image_enhancement=True, model='zed_x'
+    )
 
     assert camera.meta == {
         'driver': 'sdk',
+        'model': 'zed_x',
         'serial': SERIAL,
         'resolution': 'hd720',
         'fps': 30,
@@ -201,6 +206,10 @@ def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_ope
         'depth_step_mm': 1,
         'depth_mask': False,
     }
+
+
+def test_the_meta_of_a_camera_with_no_model_names_none(zed_module: types.ModuleType):
+    assert zed_module.SLCamera(serial_number=SERIAL).meta['model'] is None
 
 
 def test_the_meta_of_a_camera_states_the_size_rate_and_step_of_its_depth(zed_module: types.ModuleType):
