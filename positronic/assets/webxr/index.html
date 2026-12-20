@@ -75,7 +75,8 @@
         A green dot: the run sent images of this camera in the last 30 s. In the headset, Y on the left controller
         (Triangle on the PlayStation VR2): a press shows the next camera, and a hold of 1 s cycles the panel (on black,
         on black with no task, only the text over the room, hidden). The panel stays in its place in the room. A press
-        of the left stick places it in the centre of your view again.
+        of the left stick places it in the centre of your view again. A stereo camera shows each eye its own image, on a
+        panel below the horizontal: push the left stick up or down to raise or lower it by 5 degrees.
       </p>
     </section>
     <script type="module">
@@ -84,14 +85,14 @@
         import { BuzzCounts } from './haptics.js';
         import { TrialCue } from './trial-cue.js';
         import { ServiceLink } from './service-link.js';
-        import { PressCounter, cameraButtonDown, controllerInFrame, countPresses } from './press-count.js';
+        import { PressCounter, cameraButtonDown, controllerInFrame, countPresses, leftStickY } from './press-count.js';
         import { ControllerChannel, controllerSample, startXRApp, withPairingKey } from '/core.js';
 
         // The routes of the page and the fields of the page state (`PageState` of `positronic.teleop.command`).
         const ROUTES = { state: '/state', input: '/input' };
         const STATE_FIELD = {
           phase: 'phase', control: 'control', cameras: 'cameras', live: 'live', shown: 'shown', chosen: 'chosen',
-          tracked: 'tracked', takeover: 'takeover', holdSec: 'hold_sec', validUntil: 'valid_until',
+          tracked: 'tracked', takeover: 'takeover', holdSec: 'hold_sec', validUntil: 'valid_until', stereo: 'stereo',
         };
         // The fields of an input: the camera of the headset, a name or null for the camera of the session; whether
         // the view comes with no camera image, so that the clear panel shows only the text; and whether it comes with
@@ -198,6 +199,22 @@
           videoPlayer.init(scene, signaling, controllerChannel);
         }
 
+        // A push of the left stick past STICK_STEP, up or down, is one step. The stick goes back under STICK_REST
+        // before the next step
+        const STICK_STEP = 0.7;
+        const STICK_REST = 0.3;
+        // Whether the left stick is past STICK_STEP and its step went out
+        let stickStepped = false;
+        // The step of the left stick at `stickY`: -1 for a new push up, 1 for a new push down, else 0
+        function stickStep(stickY) {
+          if (!stickStepped && Math.abs(stickY) > STICK_STEP) {
+            stickStepped = true;
+            return Math.sign(stickY);
+          }
+          if (Math.abs(stickY) < STICK_REST) stickStepped = false;
+          return 0;
+        }
+
         // `presses` are the press counts by hand that `countPresses` returned in this frame
         function onFrame({ session, frame, refSpace, renderer, everyFrame: presses }) {
           // Gather controllers from input sources and update axes
@@ -239,6 +256,9 @@
           const stickPresses = presses.left[RECENTER_BUTTON] ?? 0;
           if (videoPlayer && stickPresses > recenterPresses) videoPlayer.recenter();
           recenterPresses = stickPresses;
+          // A push up raises a stereo panel
+          const stickSteps = stickStep(leftStickY(session));
+          if (videoPlayer && stickSteps !== 0) videoPlayer.tilt(stickSteps);
           // three.js draws in its own reference space (`local-floor`), so the panel takes the head in that space
           if (videoPlayer) videoPlayer.placeInFrame(renderer.xr, frame);
           return controllers;
@@ -330,6 +350,17 @@
           videoPlayer?.showNotice(notice.hidden ? null : notice.textContent);
         }
 
+        // The fields of the `stereo` field of the page state: the horizontal field of view of one rectified eye, its
+        // width and height in pixels, and the pitch of the camera below the horizontal
+        const STEREO_FIELD = { hfovDeg: 'hfov_deg', eyeSize: 'eye_size', pitchDeg: 'pitch_deg' };
+        // The stereo layout of the video in `state` for `WebXRVideoPlayer.setStereo`, or null for a mono video
+        function stereoLayout(state) {
+          const stereo = state[STATE_FIELD.stereo];
+          if (!stereo) return null;
+          const [eyeWidth, eyeHeight] = stereo[STEREO_FIELD.eyeSize];
+          return { hfovDeg: stereo[STEREO_FIELD.hfovDeg], eyeWidth, eyeHeight, pitchDeg: stereo[STEREO_FIELD.pitchDeg] };
+        }
+
         // An answer that comes after the answer of a later request does nothing. A poll with no answer in LINK_LOST_MS
         // ends, so that the polls do not queue on a stalled connection
         async function pollState() {
@@ -346,6 +377,7 @@
               lastState = state;
               showCameras(lastState);
               showControllerData(lastState);
+              videoPlayer?.setStereo(stereoLayout(lastState), lastState[STATE_FIELD.shown] ?? null);
               const session = xrApp?.renderer?.xr.getSession() ?? null;
               trialCue.take(session, lastState[STATE_FIELD.phase] === PHASE.readyWait);
             }

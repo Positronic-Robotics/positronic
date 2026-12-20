@@ -3994,11 +3994,13 @@ def test_the_headset_page_reports_the_keyframes_and_the_freezes_of_its_video_sin
     assert (report.keyframes, report.freezes, report.freeze_ms) == (75, 22, 9700)
 
 
-def _panel_after_each(steps: list[dict]) -> list[dict]:
-    """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
-    <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
-    of a new size. A step can also carry ``{'origin': <name>}``, the reference space of its frame, before the head, and
-    ``{'reset': <name>}``, a reset of that space before the frame.
+def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
+    """The place, the size, the three.js layer and the video columns of each shown plane of the video panel of the
+    headset page after each of ``steps``. A step is ``{'head': <viewer pose>}`` for a frame, ``{'recenter': True}`` for
+    a recenter, or ``{'video': [width, height]}`` for a video of a new size. A step can also carry ``{'origin':
+    <name>}``, the reference space of its frame, before the head, and ``{'reset': <name>}``, a reset of that space
+    before the frame. Before the head, ``{'stereo': <layout or None>, 'camera': <name>}`` sets the stereo layout of the
+    camera (see ``setStereo``), and ``{'tilt': <steps>}`` tilts the stereo panel.
 
     A step ``{'xr_frame': {'session': <name>, 'three': <name>, 'presenting': <bool>, 'head': <viewer pose>}}`` is a
     frame of the headset page: the frame of the session whose space is ``session``, with a fake three.js that holds the
@@ -4012,12 +4014,23 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     const turn = () => ({ x: 0, y: 0, z: 0, w: 1, set(x, y, z, w) { Object.assign(this, { x, y, z, w }); } });
     class Object3D {
       position = vector(0, 0, 0); quaternion = turn(); scale = vector(1, 1, 1); visible = true; children = [];
+      layers = { layer: 0, set(layer) { this.layer = layer; } };
       constructor(geometry) { this.geometry = geometry; }
-      add(child) { child.parent = this; this.children.push(child); }
+      add(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
       remove(child) { this.children = this.children.filter(other => other !== child); }
     }
     class Mesh extends Object3D {}
-    class PlaneGeometry { constructor(width, height) { Object.assign(this, { width, height }); } dispose() {} }
+    // The UV x of the corners of a three.js plane: top left, top right, bottom left, bottom right
+    const uv = () => ({ count: 4, x: [0, 1, 0, 1], setX(i, x) { this.x[i] = x; } });
+    class PlaneGeometry {
+      constructor(width, height) { Object.assign(this, { width, height, attributes: { uv: uv() } }); }
+      dispose() {}
+    }
+    const stored = new Map();
+    globalThis.localStorage = {
+      getItem: key => stored.get(key) ?? null,
+      setItem: (key, value) => stored.set(key, value),
+    };
     class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
     globalThis.THREE = { VideoTexture: Part, ShaderMaterial: Part, PlaneGeometry, Mesh, Group: Object3D };
     const listeners = {};
@@ -4028,7 +4041,7 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     const player = new WebXRVideoPlayer();
     await player.init(scene, { isReady: false, iceServers: null, send() {} });
 
-    // The pose and the size in the scene of the one mesh that the scene holds
+    // The pose and the size in the scene of a mesh
     const multiply = (a, b) => ({
       w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
       x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
@@ -4050,7 +4063,10 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
         s: { x: up.s.x * node.scale.x, y: up.s.y * node.scale.y, z: up.s.z * node.scale.z },
       };
     };
-    const meshes = (node) => [...(node instanceof Mesh ? [node] : []), ...node.children.flatMap(meshes)];
+    const shown = (node) => {
+      if (!node.visible) return [];
+      return [...(node instanceof Mesh ? [node] : []), ...node.children.flatMap(shown)];
+    };
 
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
@@ -4061,6 +4077,8 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     const panels = JSON.parse(input).map(step => {
       if (step.reset) space(step.reset).listeners.reset();
       if (step.origin) player.followOrigin(space(step.origin));
+      if ('stereo' in step) player.setStereo(step.stereo, step.camera);
+      if (step.tilt) player.tilt(step.tilt);
       if (step.head) player.update(step.head);
       if (step.xr_frame) {
         const { session, three, presenting, head } = step.xr_frame;
@@ -4078,19 +4096,27 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
         [video.videoWidth, video.videoHeight] = step.video;
         listeners.resize();
       }
-      const [mesh] = meshes(scene);
-      const { p, q, s } = inScene(mesh);
-      return {
-        position: [p.x, p.y, p.z],
-        orientation: [q.x, q.y, q.z, q.w],
-        width: mesh.geometry.width * s.x,
-        height: mesh.geometry.height * s.y,
-      };
+      return shown(scene).map(mesh => {
+        const { p, q, s } = inScene(mesh);
+        return {
+          position: [p.x, p.y, p.z],
+          orientation: [q.x, q.y, q.z, q.w],
+          width: mesh.geometry.width * s.x,
+          height: mesh.geometry.height * s.y,
+          layer: mesh.layers.layer,
+          columns: mesh.geometry.attributes.uv.x.slice(0, 2),
+        };
+      });
     });
     player.dispose();
     print(JSON.stringify(panels));
     """
     return _run_page_module('video-player.js', script, steps)
+
+
+def _panel_after_each(steps: list[dict]) -> list[dict]:
+    """The one shown plane of the video panel of the headset page after each of ``steps``, as ``_planes_after_each``."""
+    return [plane for [plane] in _planes_after_each(steps)]
 
 
 def _head(position: tuple[float, float, float], yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0) -> dict:
@@ -4185,6 +4211,68 @@ def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video
     assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
 
 
+# The stereo layout of a camera whose eyes are 1280 x 720 px and 90 degrees wide, pitched 30 degrees down
+STEREO = {'eyeWidth': 1280, 'eyeHeight': 720, 'hfovDeg': 90, 'pitchDeg': 30}
+
+
+@needs_node
+def test_a_switch_between_mono_cameras_keeps_the_headset_panel_in_its_place():
+    head = (0, 1.6, 0)
+    steps = [
+        {'stereo': None, 'camera': 'top', 'head': _head(head)},
+        {'stereo': None, 'camera': 'wrist', 'head': _head(head, yaw=40)},
+    ]
+    assert [_place(panel) for panel in _panel_after_each(steps)] == [_in_front(head, 0)] * 2
+
+
+@needs_node
+def test_a_stereo_video_shows_each_eye_its_half_with_the_field_of_view_of_the_camera_20_degrees_below_the_horizontal():
+    head = (0, 1.6, 0)
+    steps = [{'video': [2560, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head, yaw=30, pitch=10)}]
+    left, right = _planes_after_each(steps)[-1]
+    assert (left['layer'], left['columns']) == (1, [0, 0.5])
+    assert (right['layer'], right['columns']) == (2, [0.5, 1])
+    for eye in (left, right):
+        assert _place(eye) == _in_front(head, 30, -20)
+        # 90 degrees wide at 2 m, with the aspect of one eye
+        assert (eye['width'], eye['height']) == pytest.approx((4, 2.25))
+
+
+@needs_node
+def test_the_columns_beyond_two_eyes_show_to_both_eyes_beside_the_stereo_panel():
+    head = (0, 1.6, 0)
+    steps = [{'video': [3000, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head)}]
+    left, right, rest = _planes_after_each(steps)[-1]
+    assert (left['columns'], right['columns']) == ([0, 1280 / 3000], [1280 / 3000, 2560 / 3000])
+    assert (rest['layer'], rest['columns']) == (0, [2560 / 3000, 1])
+    assert (rest['width'], rest['height']) == pytest.approx((2.25 * 440 / 720, 2.25))
+    centre = np.array(left['position']) + [(4 + rest['width']) / 2, 0, 0]
+    assert rest['position'] == pytest.approx(centre.tolist())
+
+
+@needs_node
+def test_a_video_narrower_than_two_eyes_shows_on_one_plane():
+    steps = [{'video': [1280, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head((0, 1.6, 0))}]
+    [plane] = _planes_after_each(steps)[-1]
+    assert (plane['layer'], plane['columns']) == (0, [0, 1])
+
+
+@needs_node
+def test_a_stereo_panel_tilts_by_5_degrees_a_step_within_the_camera_pitch_and_keeps_the_tilt_of_each_camera():
+    head = (0, 1.6, 0)
+    steps = [
+        {'video': [2560, 720]},
+        {'stereo': STEREO, 'camera': 'head', 'head': _head(head)},
+        {'tilt': 1, 'head': _head(head)},
+        {'tilt': 3, 'head': _head(head)},
+        {'tilt': -7, 'head': _head(head)},
+        {'stereo': STEREO, 'camera': 'other', 'head': _head(head)},
+        {'stereo': STEREO, 'camera': 'head', 'head': _head(head)},
+    ]
+    places = [_place(left) for [left, _] in _planes_after_each(steps)[1:]]
+    assert places == [_in_front(head, 0, -tilt) for tilt in (20, 25, 30, 0, 20, 0)]
+
+
 def _notices_after_each(steps: list[str | None]) -> list[dict]:
     """Whether the video panel of the headset page shows its plane, and the lines of the notice in front of the plane or
     ``None`` for no notice, after each of ``steps``. A step is the text of a notice, ``None`` for no notice, or
@@ -4197,8 +4285,9 @@ def _notices_after_each(steps: list[str | None]) -> list[dict]:
     const vector = () => ({ x: 0, y: 0, z: 0, set(x, y, z) { Object.assign(this, { x, y, z }); } });
     class Object3D {
       position = vector(); scale = vector(); visible = true; children = [];
+      layers = { set() {} };
       constructor(geometry, material) { Object.assign(this, { geometry, material }); }
-      add(child) { this.children.push(child); }
+      add(...children) { this.children.push(...children); }
       remove() {}
     }
     class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
@@ -4228,7 +4317,7 @@ def _notices_after_each(steps: list[str | None]) -> list[dict]:
     const notices = JSON.parse(input).map(step => {
       if (step === 'cycle') player.cycleMode();
       else player.showNotice(step);
-      const [plane, notice] = group.children;
+      const { videoPlane: plane, notice } = player;
       const shown = group.visible && notice?.visible && notice.position.z > plane.position.z;
       return { plane: group.visible && plane.visible, notice: shown ? lines : null };
     });
