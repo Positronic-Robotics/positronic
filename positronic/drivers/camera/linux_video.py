@@ -20,6 +20,7 @@ with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
     # `linuxpy` is in the `hardware` extra, which the type check venv does not install.
     from linuxpy.video.device import (  # pyright: ignore[reportMissingImports]
         Device,
+        Frame,
         PixelFormat,
         V4L2Error,
         VideoCapture,
@@ -186,6 +187,11 @@ class V4l2Camera(pimm.ControlSystem):
             return cv2.cvtColor(image, cv2.COLOR_YUV2RGB_UYVY)
         return image
 
+    def _send(self, image: np.ndarray, frame: Frame) -> None:
+        """Send ``image``, an RGB image of the raw ``frame``, on ``frame``."""
+        self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
+        self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
+
     def _read(self, clock: pimm.Clock) -> None:
         """Send each image of the frame that the device holds, if any.
 
@@ -199,8 +205,7 @@ class V4l2Camera(pimm.ControlSystem):
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} is lost: {e}'))
             return
         for image in [] if frame is None else self._images(stream, frame):
-            self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
-            self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
+            self._send(image, frame)
             stream.image_at = clock.now()
             self.fps_counter.tick()
         if stream.image_at is None and clock.now() >= stream.first_image_by:

@@ -207,6 +207,7 @@ def _linuxpy() -> list[types.ModuleType]:
         f'{LINUXPY}.video.device',
         BufferFlag=object,
         Device=object,
+        Frame=object,
         PixelFormat=object,
         V4L2Error=type('V4L2Error', (Exception,), {}),
         VideoCapture=object,

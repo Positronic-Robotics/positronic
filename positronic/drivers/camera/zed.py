@@ -100,7 +100,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
                         max_depth in millimetres.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
-                  support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
+                  support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
         """
         super().__init__()
         if depth_mode not in get_args(DepthModeName):
@@ -146,6 +146,10 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         self.depth_mask: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._depth_mask_adapter = None  # Lazy init
 
+        # Both rectified views side by side, the left view on the left. The SDK gives them only while it is bound.
+        self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
+        self._stereo_adapter: NumpySMAdapter | None = None
+
         # The `CAMERA_MATRIX` that the SDK gives at each open of a stereo camera that sends the left or the right view
         self.open_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
@@ -163,6 +167,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         self._near_black_since: float | None = None
         # The hand-off time of the last frame sent. A recorder refuses a time that decreases.
         self._last_handoff_ns: int | None = None
+        # The side-by-side retrieves in a row that failed
+        self._stereo_failures = 0
 
     @property
     def meta(self) -> dict[str, Any]:
@@ -194,6 +200,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
     READY_GRABS = 3
     # A camera whose images stay near-black this long holds a camera error. Each open starts the count again.
     NEAR_BLACK_FAULT_SEC = 5.0
+    # While the side-by-side retrieves fail, the driver logs the first failure and then each this many failures.
+    STEREO_FAILURE_LOG_EVERY = 150
 
     @staticmethod
     def _is_listed(serial: int) -> bool:
@@ -284,7 +292,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         """Keep ``error`` until a ready call repairs the camera, and send it on every channel in place of data."""
         logger.error('Camera %s holds an error until it is asked to be ready: %s', self._serial_number, error)
         self._error = error
-        for emitter in (self.frame, self.depth, self.depth_mask):
+        for emitter in (self.frame, self.depth, self.depth_mask, self.stereo):
             emitter.emit(error)
         return error
 
@@ -502,6 +510,30 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
     def _depth_mode(self):
         return getattr(sl.DEPTH_MODE, self._depth_mode_name.upper())
 
+    def _emit_stereo(self, camera: 'sl.Camera', capture_ns: int) -> None:
+        pair = sl.Mat()
+        result = camera.retrieve_image(pair, sl.VIEW.SIDE_BY_SIDE)
+        if result != sl.ERROR_CODE.SUCCESS:
+            # `frame` and the depth of this grab went out, so the camera keeps running and only this pair is lost
+            if self._stereo_failures % self.STEREO_FAILURE_LOG_EVERY == 0:
+                logger.error(
+                    'Camera %s gave no side-by-side image (%d in a row): %s',
+                    self._serial_number,
+                    self._stereo_failures + 1,
+                    result,
+                )
+            self._stereo_failures += 1
+            return
+        if self._stereo_failures > 0:
+            logger.info(
+                'Camera %s gives side-by-side images again after %d failures',
+                self._serial_number,
+                self._stereo_failures,
+            )
+            self._stereo_failures = 0
+        self._stereo_adapter = NumpySMAdapter.lazy_init(pair.get_data()[:, :, [2, 1, 0]], self._stereo_adapter)
+        self.stereo.emit(self._stereo_adapter, time=self._frame_time(camera, capture_ns))
+
     def _grab_frame(self, clock: pimm.Clock) -> GrabOutcome:
         """Grab and send one frame. Hold the error when the grab fails or the images stay near-black, and drop a torn
         frame."""
@@ -552,13 +584,22 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
 
         if runtime.enable_depth:
             self._emit_depth(camera, capture_ns)
+        if self.stereo.num_bound > 0:
+            self._emit_stereo(camera, capture_ns)
         return GrabOutcome.SENT
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         fps_counter = pimm.utils.RateCounter('Camera')
 
-        if self._mono and (self._view_name != 'left' or self._depth_mode_name != 'none' or self._image_enhancement):
-            raise RuntimeError('mono cameras support only view="left", depth_mode="none" and no image enhancement')
+        if self._mono and (
+            self._view_name != 'left'
+            or self._depth_mode_name != 'none'
+            or self._image_enhancement
+            or self.stereo.num_bound > 0
+        ):
+            raise RuntimeError(
+                'mono cameras support only view="left", depth_mode="none", no image enhancement and no stereo channel'
+            )
 
         depth_mask_enabled = self._depth_mode != sl.DEPTH_MODE.NONE and self._depth_mask_requested
 
