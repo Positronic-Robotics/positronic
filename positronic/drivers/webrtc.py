@@ -328,7 +328,8 @@ class VideoPeer:
     """The WebRTC peer of one page. It answers each offer of the page with a new peer connection, which sends the frames
     of ``next_frame`` (as ``FrameTrack`` takes them) as one video track. ``send`` carries a setup message to the page.
     ``channels`` has the handler of each data channel label that the page can open, other than ``TIMING_CHANNEL``. The
-    peer sends each reply of a handler on the channel of the message.
+    peer sends each reply of a handler on the channel of the message, and logs when each of these channels opens and
+    closes.
 
     The peer and the page use the STUN and TURN servers ``ice_servers``. With none, the peer offers only the addresses
     of this computer, and the page must reach one of them. An H264 video uses the bitrates ``bitrate``."""
@@ -388,7 +389,19 @@ class VideoPeer:
         return candidate
 
     @staticmethod
-    def _attach(channel: RTCDataChannel, handler: ChannelHandler) -> None:
+    def _attach(channel: RTCDataChannel, handler: ChannelHandler, offer_id: int) -> None:
+        def log_state() -> None:
+            logger.info(
+                'The data channel %r of the video connection %d of the page is %s',
+                channel.label,
+                offer_id,
+                channel.readyState,
+            )
+
+        # The page opened the channel before the peer gets it
+        log_state()
+        channel.on('close', log_state)
+
         @channel.on('message')
         def take(message: str | bytes) -> None:
             reply = handler(message)
@@ -409,7 +422,7 @@ class VideoPeer:
             if channel.label == TIMING_CHANNEL:
                 timing.attach(channel)
             elif channel.label in self._channels:
-                self._attach(channel, self._channels[channel.label])
+                self._attach(channel, self._channels[channel.label], offer.id)
             else:
                 logger.warning('The page opened a data channel %r, which the video peer does not use', channel.label)
 
