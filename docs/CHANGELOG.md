@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Platform client
+- `yam_d405` is a bimanual YAM with Intel RealSense D405 cameras, with the stored number 8. `RigShape.arms` names the shape whose arms a rig has: `yam` for `yam_d405`. A plan runs a task whose `embodiments` lists the `arms` of its `rig_shape`, so a `yam_d405` plan runs each `yam` task and takes each `yam` start pose ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.71
+
 ## [0.4.19] - 2026-12-20
 
 Client 0.47.70 reads the success of each run, and its change against the plan that its report compares with, in `submissions.list` and `submissions.get`. `positronic eval list` and `positronic eval status` print them. `positronic eval run --policy-image` needs `--org` and `--eval`, and the `competition-enter` command is removed. The release also carries the shared heat guard, stop rule and park of the YAM and Trossen arms, the joint range brake and the fault counts of a Franka arm, and the MolmoSpaces evals on episode sets (`positronic-evals` 0.2.30). On aarch64, `positronic[hardware]` installs `pyzed` 5.6, so a Jetson host needs ZED SDK 5.6 before it syncs this release.
@@ -21,7 +24,6 @@ Client 0.47.70 reads the success of each run, and its change against the plan th
 - While controller messages of the headset come, the WebXR service logs at INFO each 5 s how they came: the count on the data channel and on `/ws`, the count that it applied, the gap between the applied messages on the service clock, and their interval on the page clock. It also logs when the controller channel of each video connection opens and closes.
 
 ### Platform client
-- `yam_d405` is a bimanual YAM with Intel RealSense D405 cameras, with the stored number 8. `RigShape.arms` names the shape whose arms a rig has: `yam` for `yam_d405`. A plan runs a task whose `embodiments` lists the `arms` of its `rig_shape`, so a `yam_d405` plan runs each `yam` task and takes each `yam` start pose ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.71
 - `positronic eval run --policy-image` needs `--org` and `--eval`: a run of a policy image is a private run of an organization. Without either, the command stops before it sends a request. Until now, with no `--org` it filed a `nebius_competition` run, and with no `--eval` it ran the eval that the competition leaderboards rank. The platform refuses a `nebius_competition` run
 - `trossen` is a bimanual Trossen WidowX AI. `RigShape.is_real_robot` tells a real robot from a simulator. A private plan with `dagger: true` takes every real robot, `trossen` too, and refuses a simulator ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.67
 - The example `walkthrough.py` files a private run. It needs `--eval`, `--policy-image` and `--org`, and it prints no leaderboard. With no `--eval` it no longer lists the leaderboards. The example `nebius_competition/submit_sample.py` is removed: the platform refuses the `nebius_competition` run that it filed. `standings.py` still prints the final leaderboards
