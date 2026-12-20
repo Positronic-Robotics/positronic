@@ -50,11 +50,6 @@ def _matrix_from_quat(q: torch.Tensor) -> torch.Tensor:
     return lab_math.matrix_from_quat(quat_wxyz_to_isaaclab(q))
 
 
-def _body_quat_wxyz(env: DroidEnv, rows: slice, body: int) -> torch.Tensor:
-    """The world quat of the robot body ``body`` in the clones ``rows``, wxyz, on the CPU."""
-    return quat_isaaclab_to_wxyz(as_torch(env._robot.data.body_quat_w)[rows, body]).cpu()
-
-
 def _quat_about_axis(angle: float, axis: int) -> torch.Tensor:
     """Unit wxyz quaternion rotating by ``angle`` radians about world x/y/z (axis 0/1/2)."""
     q = torch.zeros(4)
@@ -170,6 +165,11 @@ def _check_joint_vel_anchoring(env: DroidEnv) -> None:
 
 
 _EEF_OFFSET_ROT_T = torch.tensor([EEF_OFFSET_ROT], dtype=torch.float32)
+
+
+def _body_quat_wxyz(env: DroidEnv, rows: slice, body: int) -> torch.Tensor:
+    """The world quat of the robot body ``body`` in the clones ``rows``, wxyz, on the CPU."""
+    return quat_isaaclab_to_wxyz(as_torch(env._robot.data.body_quat_w)[rows, body]).cpu()
 
 
 def _check_eef_offset(env: DroidEnv) -> None:
