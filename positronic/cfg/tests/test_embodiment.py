@@ -95,7 +95,7 @@ def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
     assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
 
 
-def test_the_droid_observes_the_depth_of_each_named_camera_under_its_depth_key():
+def test_the_droid_observes_the_depth_of_each_named_camera_as_an_output_of_the_camera():
     cameras = {
         name: SimpleNamespace(frame=MagicMock(), depth=MagicMock(), ready=MagicMock(), meta={})
         for name in (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
@@ -104,8 +104,9 @@ def test_the_droid_observes_the_depth_of_each_named_camera_under_its_depth_key()
     built = embodiment.droid.target(MagicMock(), MagicMock(), cameras, depth=(keys.EXTERIOR_IMAGE,))
 
     assert isinstance(built, Embodiment)
-    assert built.observations[keys.EXTERIOR_DEPTH].source is cameras[keys.EXTERIOR_IMAGE].depth
-    assert keys.depth_of(keys.WRIST_IMAGE) not in built.observations
+    depth = built.observations[keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)]
+    assert depth.source is cameras[keys.EXTERIOR_IMAGE].depth
+    assert keys.camera_output(keys.WRIST_IMAGE, keys.DEPTH) not in built.observations
 
 
 def test_a_single_arm_yam_records_the_meta_of_each_camera_under_its_image_signal():

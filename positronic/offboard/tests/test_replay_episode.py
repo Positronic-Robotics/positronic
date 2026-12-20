@@ -368,11 +368,13 @@ def test_a_run_that_returns_no_policy_end_raises():
 
 
 class _KeepsEachStep(Policy):
-    """A policy that asks to resume 1 s after each observation, and keeps the joints, the grip and the capture time."""
+    """A policy that asks to resume 1 s after each observation, and keeps the joints, the grip, the capture time and
+    the keys of the observation."""
 
     def __init__(self):
         self.seen: list[tuple[float, float]] = []
         self.observed_ns: list[int | None] = []
+        self.names: list[set[str]] = []
 
     def meta(self) -> dict[str, Any]:
         return {}
@@ -382,6 +384,7 @@ class _KeepsEachStep(Policy):
         while True:
             self.seen.append((float(obs[keys.JOINTS][0]), float(obs[keys.GRIP])))
             self.observed_ns.append(runtime.observed_ns)
+            self.names.append(set(obs))
             obs = yield Step({}, runtime.time_ns + round(1e9))
 
 
@@ -406,6 +409,36 @@ def test_a_tick_is_observed_at_the_capture_of_its_oldest_frame():
     play(_episode(signals={keys.WRIST_IMAGE: wrist, keys.EXTERIOR_IMAGE: exterior}), policy, out=lambda _: None)
 
     assert policy.observed_ns == [0, round(0.5e9), round(0.9e9), round(2.5e9)]
+
+
+def _depth(times_ns: list[int]) -> DummySignal:
+    return DummySignal(times_ns, [np.zeros((2, 2), dtype=np.uint16)] * len(times_ns), timelines=(HARNESS_WORLD,))
+
+
+def test_a_tick_is_observed_at_the_capture_of_its_oldest_camera_frame_whatever_the_age_of_an_output():
+    wrist = _frames([0, round(0.5e9), round(1.5e9), round(2.5e9)])
+    depth = _depth([0])
+    policy = _KeepsEachStep()
+
+    play(
+        _episode(signals={keys.WRIST_IMAGE: wrist, keys.camera_output(keys.WRIST_IMAGE, keys.DEPTH): depth}),
+        policy,
+        out=lambda _: None,
+    )
+
+    assert policy.observed_ns == [0, round(0.5e9), round(1.5e9), round(2.5e9)]
+
+
+# The depth key of a camera in the form that some recorded episodes hold.
+RECORDED_DEPTH = 'depth.wrist'
+
+
+def test_an_episode_with_a_depth_key_outside_its_camera_plays_without_the_depth():
+    policy = _KeepsEachStep()
+
+    play(_episode(signals={keys.WRIST_IMAGE: _frames([0]), RECORDED_DEPTH: _depth([0])}), policy, out=lambda _: None)
+
+    assert all(keys.WRIST_IMAGE in names and RECORDED_DEPTH not in names for names in policy.names)
 
 
 def test_a_tick_without_a_frame_has_no_capture_time():
