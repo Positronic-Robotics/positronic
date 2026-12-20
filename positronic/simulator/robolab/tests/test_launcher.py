@@ -126,7 +126,7 @@ def test_the_setup_installs_the_shipped_lock_and_leaves_the_checkout_as_pinned(m
     shipped_lock = (src / 'uv.lock').read_text()
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: src)
     monkeypatch.setattr(launcher, '_ROBOLAB_SRC', src)
-    monkeypatch.setattr(launcher, '_ROBOLAB_PYTHON', sys.executable)
+    monkeypatch.setattr(launcher, 'sync_args', lambda stack: ['--python', sys.executable, '--extra', stack.value])
     monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
     # The install runs for real; only the server spawn is stubbed out.
     stub = SimpleNamespace(run=subprocess.run, Popen=lambda command, **kwargs: _StubProcess())
@@ -138,6 +138,74 @@ def test_the_setup_installs_the_shipped_lock_and_leaves_the_checkout_as_pinned(m
     assert (src / '.venv' / 'pyvenv.cfg').is_file()
     assert (src / 'uv.lock').read_text() == shipped_lock
     assert (src / 'pyproject.toml').read_text() == pyproject
+
+
+@pytest.fixture
+def synced(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The command lines of each ``uv`` run of the setup, with the checkout, the run and the spawn stubbed out."""
+    commands: list[list[str]] = []
+    monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: launcher._ROBOLAB_SRC)
+    monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, 'uv 0.13.7\n')
+
+    def popen(command: list[str], **kwargs: Any) -> _StubProcess:
+        commands.append(command)
+        return _StubProcess()
+
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=run, Popen=popen))
+    return commands
+
+
+def _uv(commands: list[list[str]], verb: str) -> list[str]:
+    """The one ``uv <verb>`` command of ``commands``."""
+    (command,) = [command for command in commands if command[:2] == ['uv', verb]]
+    return command
+
+
+def _python_and_extra(command: list[str]) -> tuple[str, str | None]:
+    return _flag(command, '--python'), _flag(command, '--extra') if '--extra' in command else None
+
+
+def test_a_host_that_names_no_isaac_stack_installs_and_serves_isaac_sim_5(
+    synced: list[list[str]], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(launcher.ISAAC_STACK_ENV, raising=False)
+
+    with launcher.serve_robolab():
+        pass
+
+    sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+    assert _python_and_extra(sync) == ('3.11', 'isaac50')
+    assert _python_and_extra(spawn) == ('3.11', None)
+    assert '--with' not in spawn
+
+
+def test_a_host_that_names_isaac_sim_6_installs_and_serves_it_on_python_3_12(
+    synced: list[list[str]], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv(launcher.ISAAC_STACK_ENV, 'isaac60')
+
+    with launcher.serve_robolab():
+        pass
+
+    sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+    assert _python_and_extra(sync) == ('3.12', 'isaac60')
+    assert _python_and_extra(spawn) == ('3.12', None)
+    # The env server imports websockets, which the Python 3.12 venv of RoboLab does not hold.
+    assert _flag(spawn, '--with') == 'websockets==17.1'
+
+
+def test_an_unknown_isaac_stack_fails_before_the_setup(synced: list[list[str]], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(launcher.ISAAC_STACK_ENV, 'isaac45')
+
+    with pytest.raises(ValueError, match=r'POSITRONIC_ROBOLAB_ISAAC names one of isaac50, isaac60'):
+        with launcher.serve_robolab():
+            pass
+
+    assert synced == []
 
 
 def test_the_setup_refuses_a_uv_too_old_for_the_robolab_build_config(monkeypatch, tmp_path):
