@@ -8,6 +8,7 @@ import numpy as np
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
+from positronic import keys
 from positronic.drivers import vendor_import
 from positronic.drivers.camera import (
     BASELINE,
@@ -15,6 +16,7 @@ from positronic.drivers.camera import (
     CAPTURE_TIME,
     EYE_SIZE,
     HANDOFF_TIME,
+    CameraFrame,
     OpenMetaSource,
     StereoSource,
     ZedDriver,
@@ -87,6 +89,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         depth_every: int = 1,
         depth_step_mm: int = 1,
         depth_mask: bool = False,
+        right_size: tuple[int, int] | None = None,
         image_enhancement: bool = False,
         mono: bool = False,
         model: str | None = None,
@@ -109,6 +112,10 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
                         half the step. A measured depth reads at least one step, so 0 means only no depth. At most
                         max_depth in millimetres.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
+            right_size: (width, height) of the rectified right view that each frame also carries. Each frame is then
+                        a ``CameraFrame`` that holds the left view and, as the output ``keys.RIGHT_VIEW``, the right
+                        view of one grab. The SDK resizes the right view on the GPU. None sends the left view alone. A
+                        grab whose right view the SDK does not give sends no frame.
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
             model: The model of the camera that the meta names. None names no model.
@@ -122,6 +129,10 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             raise ValueError(f'depth_size is {depth_size}. Set a width and a height of at least 1 pixel.')
         if depth_every < 1 or depth_step_mm < 1:
             raise ValueError(f'depth_every is {depth_every}, depth_step_mm is {depth_step_mm}. Set each to 1 or more.')
+        if right_size is not None and min(right_size) < 1:
+            raise ValueError(f'right_size is {right_size}. Set a width and a height of at least 1 pixel.')
+        if right_size is not None and (view != 'left' or mono):
+            raise ValueError(f'right_size needs a stereo camera that sends the left view, not {view!r}.')
         if depth_step_mm > round(max_depth * 1000):
             raise ValueError(
                 f'depth_step_mm is {depth_step_mm}, more than max_depth ({max_depth} m). '
@@ -144,12 +155,14 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._depth_size = depth_size
         self._depth_every = depth_every
         self._depth_step_mm = depth_step_mm
+        self._right_size = right_size
         # The grabs of this driver, to pick the frames that get depth
         self._grabs = 0
 
         # Main frame channel (always present)
         self.frame: pimm.SignalEmitter = pimm.ControlSystemEmitter(self)
         self._frame_adapter = None  # Lazy init
+        self._camera_frame: CameraFrame | None = None
 
         # Depth channels (always available for connection, but checked at runtime)
         self.depth: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
@@ -207,6 +220,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             'depth_every': self._depth_every,
             'depth_step_mm': self._depth_step_mm,
             'depth_mask': self._depth_mask_requested,
+            'right_size': None if self._right_size is None else list(self._right_size),
         }
 
     DEVICE_LIST_POLL_SEC = 0.5
@@ -560,6 +574,19 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._stereo_adapter = NumpySMAdapter.lazy_init(pair.get_data()[:, :, [2, 1, 0]], self._stereo_adapter)
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(camera, capture_ns))
 
+    def _frame_with_right_view(
+        self, camera: 'sl.Camera', left: np.ndarray, right_size: tuple[int, int]
+    ) -> CameraFrame | None:
+        """The frame of the grab with the ``left`` view and the rectified right view in RGB at ``right_size``, or None
+        where the SDK gives no right view."""
+        right, size = sl.Mat(), sl.Resolution(*right_size)
+        if (result := camera.retrieve_image(right, sl.VIEW.RIGHT, sl.MEM.CPU, size)) != sl.ERROR_CODE.SUCCESS:
+            logger.error('Camera %s gave no right view of a frame: %s. It sends no frame.', self._serial_number, result)
+            return None
+        rgb = right.get_data()[:, :, [2, 1, 0]]
+        self._camera_frame = CameraFrame.lazy_init_outputs(left, {keys.RIGHT_VIEW: rgb}, self._camera_frame)
+        return self._camera_frame
+
     def _grab_frame(self, clock: pimm.Clock) -> GrabOutcome:
         """Grab and send one frame. Hold the error when the grab fails or the images stay near-black, and drop a torn
         frame."""
@@ -604,8 +631,11 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         # Emit main frame (either single view or side-by-side)
         # Note: For side-by-side, we emit the full (H, W*2, 3) image
         # Consumer is responsible for splitting if needed
-        self._frame_adapter = NumpySMAdapter.lazy_init(np_image, self._frame_adapter)
-        self.frame.emit(self._frame_adapter, time=self._frame_time(camera, capture_ns))
+        if self._right_size is None:
+            frame = self._frame_adapter = NumpySMAdapter.lazy_init(np_image, self._frame_adapter)
+        elif (frame := self._frame_with_right_view(camera, np_image, self._right_size)) is None:
+            return GrabOutcome.NO_IMAGE
+        self.frame.emit(frame, time=self._frame_time(camera, capture_ns))
         self._frame_at = clock.now()
 
         if runtime.enable_depth:
