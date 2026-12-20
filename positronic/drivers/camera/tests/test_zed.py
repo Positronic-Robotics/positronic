@@ -567,8 +567,12 @@ def test_a_ready_call_reopens_a_lost_camera_and_answers_once_a_frame_arrives(zed
     assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
 
 
-def _matrix(focal: float, cx: float) -> dict[str, typing.Any]:
-    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]], BASELINE: BASELINE_M}
+def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
+    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]]}
+
+
+def _open_meta(focal: float, cx: float) -> dict[str, typing.Any]:
+    return {**_matrix(focal, cx), BASELINE: BASELINE_M}
 
 
 def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_at_that_open(
@@ -584,11 +588,11 @@ def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_a
     _drive(loop, clock, until=clock.now() + 0.01)
     assert answer.result() is None
     assert len(sdk.cameras) == 2
-    assert [meta for _, meta in opened.emitted] == [_matrix(532.0, LEFT_CX), _matrix(532.25, LEFT_CX)]
+    assert [meta for _, meta in opened.emitted] == [_open_meta(532.0, LEFT_CX), _open_meta(532.25, LEFT_CX)]
 
 
 @pytest.mark.parametrize(
-    ('view', 'sent'), [('right', [_matrix(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
+    ('view', 'sent'), [('right', [_open_meta(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
 )
 def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
     zed_module: types.ModuleType, view: str, sent: list[dict[str, typing.Any]]

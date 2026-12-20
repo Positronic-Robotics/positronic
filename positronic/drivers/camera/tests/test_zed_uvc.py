@@ -15,7 +15,6 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock
-from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import (
     CAMERA_MATRIX,
     CAPTURE_TIME,
@@ -671,9 +670,7 @@ def _first_frame_and_pair(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time
     _stereo_switch(camera).push(True)
     for command in camera.run(StopFlag(), clock):
         if pairs.emitted:
-            return tuple(
-                (stamp, Serializers.camera_images(data).copy()) for stamp, data in (frames.emitted[0], pairs.emitted[0])
-            )
+            return tuple((stamp, data.array.copy()) for stamp, data in (frames.emitted[0], pairs.emitted[0]))
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
         assert clock.now() < 1.0, 'no stereo pair in 1 s'
