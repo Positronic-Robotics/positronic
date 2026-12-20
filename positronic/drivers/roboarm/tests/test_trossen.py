@@ -1603,6 +1603,32 @@ def test_a_recover_call_on_an_arm_with_no_fault_answers_cleared_once_the_arm_is_
     np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
 
 
+def test_a_recover_call_after_a_move_that_timed_out_answers_cleared_only_once_the_arm_is_home(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    driver, states, loop = _driven(arm, clock)
+    _, move = _callers(world, driver)
+    recover = pimm.calls.ControlSystemCaller[None, RecoveryOutcome](driver)
+    wire_call(world, recover, driver.recover)
+    _homed(loop)
+    arm.blocked = True
+    timed_out = move(command.JointPosition(JOGGED))
+    next(loop)
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    _answered(loop, timed_out)
+    with pytest.raises(TimeoutError):
+        timed_out.result()
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+
+    arm.blocked = False
+    cleared = recover(None)
+    _answered(loop, cleared, ticks=1000)
+
+    assert cleared.result() is RecoveryOutcome.CLEARED
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+    next(loop)
+    assert states.emitted[-1][1].status != RobotStatus.ERROR
+
+
 # An arm base in the world frame: off the origin, and a quarter turn about z
 MOUNT = geom.Transform3D(np.array([0.3, 0.305, 0.3]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.pi / 2])))
 

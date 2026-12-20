@@ -567,6 +567,8 @@ class _Arm(DriverRun[command.CommandType]):
                 if not once:
                     yield from self.taking_control(while_faulted=while_faulted)
                 self.at_home = (yield from self.travel_to(joints, 'the pose it opens at')) is MoveStatus.ARRIVED
+                if self.at_home:
+                    self.moves.errored = False  # a move that stopped short no longer stands
                 if once or not (self.link_down or self.overspeed):
                     return
         finally:
@@ -934,8 +936,8 @@ class Robot(ParkingArm):
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # Answers once the arm is home and takes moves, and with the error while the link is down or a joint runs
-        # too fast, also on the way home. After a travel home that stops short, each call travels home again and fails
-        # until it arrives
+        # too fast, also on the way home. After a travel home or a move that stops short, each call travels home again
+        # and fails until it arrives
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Answered as a ready call, with CLEARED for no error
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
@@ -1113,7 +1115,8 @@ class Robot(ParkingArm):
             for call in self.set_bounds.incoming():
                 self._set_bounds(arm, guard, call)
             if calls := self._asked():
-                travels = arm.controlled and not (arm.at_home or arm.link_down or arm.overspeed)
+                travels = arm.controlled and not (arm.link_down or arm.overspeed)
+                travels = travels and (arm.moves.errored or not arm.at_home)
                 travel = arm.going_home(self._home_joints, once=True) if travels else iter(())
                 yield from self._home_then_answer(arm, calls, travel)
                 if travels:
