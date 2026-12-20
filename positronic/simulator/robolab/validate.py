@@ -11,8 +11,8 @@ Run a check script on a RoboLab-capable box as the launcher runs ``serve.py`` (A
     PYTHONPATH=positronic/simulator/env_server \
         uv run --extra isaac50 --project <robolab clone> positronic/simulator/robolab/droid_validate.py --headless
 
-On the Isaac Sim 6 stack, the flags are ``--python 3.12 --extra isaac60 --with websockets==17.1``
-(``launcher.IsaacStack``).
+On the Isaac Sim 6 stack, the flags are ``--python 3.12 --extra isaac60 --with websockets==17.1``, and
+``UV_PROJECT_ENVIRONMENT=<robolab clone>/.venv-isaac60`` selects the venv of that stack (``launcher.IsaacStack``).
 
 The script of a robot from another package also puts the directory of its robot module on ``PYTHONPATH``.
 """

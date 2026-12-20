@@ -54,6 +54,12 @@ class IsaacStack(StrEnum):
         isaac50 stack. On Python 3.12, no locked package of RoboLab pulls in ``websockets``."""
         return {IsaacStack.ISAAC50: (), IsaacStack.ISAAC60: ('websockets==17.1',)}[self]
 
+    @property
+    def venv(self) -> str:
+        """The venv of the stack in the RoboLab checkout. Each stack has its own, so a sync of one stack leaves a
+        running server of the other as it is. Isaac Sim 5 keeps uv's default, which hosts set up before hold."""
+        return {IsaacStack.ISAAC50: '.venv', IsaacStack.ISAAC60: '.venv-isaac60'}[self]
+
 
 # The variable that names the stack of the env server. A host without it runs the default stack.
 ISAAC_STACK_ENV = 'POSITRONIC_ROBOLAB_ISAAC'
@@ -68,6 +74,11 @@ def isaac_stack() -> IsaacStack:
     except ValueError:
         stacks = ', '.join(stack.value for stack in IsaacStack)
         raise ValueError(f'{ISAAC_STACK_ENV} names one of {stacks}, not {name!r}') from None
+
+
+def uv_env(src: Path, stack: IsaacStack) -> dict[str, str]:
+    """The environment of a ``uv`` run in the RoboLab checkout ``src`` that uses the venv of ``stack``."""
+    return {**os.environ, 'UV_PROJECT_ENVIRONMENT': str(src / stack.venv)}
 
 
 def sync_args(stack: IsaacStack) -> list[str]:
@@ -113,7 +124,9 @@ def _spawn(
         src = ensure_pinned_checkout(_ROBOLAB_REPO, _ROBOLAB_COMMIT, _ROBOLAB_SRC, lfs=True)
         # Before the spawn: a cold install (~15 GB) far exceeds the connect deadline. ``--frozen`` installs the
         # shipped uv.lock and resolves nothing; the spawn passes ``--no-sync``, so no install runs outside the lock.
-        subprocess.run(['uv', 'sync', '--frozen', '--project', str(src), *sync_args(stack)], check=True)
+        subprocess.run(
+            ['uv', 'sync', '--frozen', '--project', str(src), *sync_args(stack)], check=True, env=uv_env(src, stack)
+        )
     command = [
         'uv',
         'run',
@@ -139,7 +152,7 @@ def _spawn(
     ]
     # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless, so accept it here.
     python_path = os.pathsep.join((str(_ENV_SERVER_DIR), str(env_dir)))
-    return subprocess.Popen(command, env={**os.environ, 'PYTHONPATH': python_path, 'OMNI_KIT_ACCEPT_EULA': 'Y'})
+    return subprocess.Popen(command, env={**uv_env(src, stack), 'PYTHONPATH': python_path, 'OMNI_KIT_ACCEPT_EULA': 'Y'})
 
 
 def _env_and_dir(robot: 'str | RobolabRobot | cfn.Config') -> tuple[str, Path]:
