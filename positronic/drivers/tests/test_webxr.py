@@ -1372,13 +1372,6 @@ def _noise_frames(height: int, width: int) -> Iterator[av.VideoFrame]:
         yield frame
 
 
-def _x264_options(payloads: list[bytes]) -> str:
-    """The options that x264 writes in the SEI of a keyframe."""
-    found = re.search(rb'options: ([ -~]+)', b''.join(payloads))
-    assert found is not None, 'the frame has no x264 options'
-    return found.group(1).decode()
-
-
 def _frame_sizes_kb(settings: webrtc.H264Settings, keyframe_at: int) -> list[float]:
     """The size of each of 30 frames of moving noise that a new encoder of ``settings`` gives, with a forced keyframe
     at the frame ``keyframe_at``."""
@@ -1396,8 +1389,15 @@ def test_the_vbv_of_the_h264_encoder_caps_each_frame_and_a_forced_keyframe_at_it
     assert max(capped) <= buffer_kb
 
 
+def _x264_options(payloads: list[bytes]) -> str:
+    """The options that x264 writes in the SEI of a keyframe."""
+    found = re.search(rb'options: ([ -~]+)', b''.join(payloads))
+    assert found is not None, 'the frame has no x264 options'
+    return found.group(1).decode()
+
+
 def test_each_new_codec_of_the_h264_encoder_has_the_preset_and_a_vbv_at_its_own_bitrate():
-    settings = webrtc.H264Settings(webrtc.VideoBitrate(), webrtc.X264Preset.VERYFAST, vbv_frames=2.0)
+    settings = webrtc.H264Settings(webrtc.VideoBitrate(), 'veryfast', vbv_frames=2.0)
     encoder = webrtc.SteadyH264Encoder(settings)
     frames = _noise_frames(48, 64)
     first = _x264_options(encoder.encode(next(frames))[0])
@@ -1554,6 +1554,10 @@ async def test_the_video_resends_a_packet_that_the_page_lost_500_ms_ago_at_the_s
 def test_the_service_takes_the_video_preset_as_its_name_and_refuses_an_unknown_one():
     assert WebXR(port=0, video_preset='veryfast').video_h264.preset is webrtc.X264Preset.VERYFAST
     with pytest.raises(ValueError, match="'quick' is not a valid X264Preset"):
+
+
+def test_the_service_refuses_a_video_preset_that_libx264_does_not_have():
+    with pytest.raises(ValueError, match="libx264 has no preset 'quick'"):
         WebXR(port=0, video_preset='quick')
 
 

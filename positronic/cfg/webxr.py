@@ -1,6 +1,5 @@
 import configuronic as cfn
 
-from positronic.drivers.webrtc import X264Preset
 from positronic.drivers.webxr import Frontend, SessionMode, WebXR
 
 webxr = cfn.Config(WebXR, port=5005)
@@ -11,7 +10,7 @@ oculus = webxr.override(frontend=Frontend.HEADSET)
 # Jetson host, libx264 keeps 30 fps at that size only with a preset as fast as `veryfast`. The VBV cap keeps a keyframe
 # near 2 times the size of the other frames, so that a keyframe does not freeze a slow link.
 oculus_stereo = oculus.override(
-    video_start_bitrate=5_000_000, video_max_bitrate=5_000_000, video_preset=X264Preset.VERYFAST, video_vbv_frames=2.0
+    video_start_bitrate=5_000_000, video_max_bitrate=5_000_000, video_preset='veryfast', video_vbv_frames=2.0
 )
 psvr2 = webxr.override(frontend=Frontend.HEADSET, session_mode=SessionMode.VR)
 

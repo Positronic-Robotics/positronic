@@ -14,7 +14,6 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 import av
@@ -55,11 +54,6 @@ _RTP_PAYLOAD_MAX = 1100
 h264.PACKET_MAX = vpx.PACKET_MAX = _RTP_PAYLOAD_MAX
 
 
-# Each new codec of the H264 video starts with a keyframe, so the encoder starts a new codec only when the target
-# bitrate moves by this part of the codec bitrate or more.
-_H264_RESTART_CHANGE = 0.5
-
-
 @dataclass(frozen=True)
 class VideoBitrate:
     """The bitrates of the H264 video, in bits per second: the bitrate at the start, and the lowest and the highest
@@ -74,33 +68,34 @@ class VideoBitrate:
             raise ValueError(f'The video bitrates must be 0 < low <= start <= high, got {self}')
 
 
-class X264Preset(StrEnum):
-    """A preset of libx264. A faster preset takes less CPU time for each frame, and gives less quality at a bitrate."""
-
-    ULTRAFAST = 'ultrafast'
-    SUPERFAST = 'superfast'
-    VERYFAST = 'veryfast'
-    FASTER = 'faster'
-    FAST = 'fast'
-    MEDIUM = 'medium'
-    SLOW = 'slow'
-    SLOWER = 'slower'
-    VERYSLOW = 'veryslow'
-    PLACEBO = 'placebo'
-
-
 @dataclass(frozen=True)
 class H264Settings:
-    """The settings of the H264 encoder: its bitrates, its libx264 preset, and its VBV buffer in frame times, or
-    ``None`` for no VBV. The VBV caps each frame, also a keyframe, at the size of its buffer at the codec bitrate."""
+    """The settings of the H264 encoder. ``preset`` is a libx264 preset: a faster one takes less CPU time for each
+    frame, and gives less quality at a bitrate. ``vbv_frames`` is the VBV buffer in frame times, or ``None`` for no
+    VBV. The VBV caps each frame, also a keyframe, at the size of its buffer at the codec bitrate."""
 
     bitrate: VideoBitrate = VideoBitrate()
-    preset: X264Preset = X264Preset.MEDIUM
+    preset: str = 'medium'
     vbv_frames: float | None = None
 
     def __post_init__(self) -> None:
         if self.vbv_frames is not None:
             check_finite_positive(self.vbv_frames, 'vbv_frames')
+        # libx264 owns the names of its presets, so a small codec opens here to refuse an unknown one at start.
+        codec = av.CodecContext.create('libx264', 'w')
+        assert isinstance(codec, VideoCodecContext)
+        codec.width, codec.height, codec.pix_fmt = 16, 16, 'yuv420p'
+        codec.time_base = fractions.Fraction(1, h264.MAX_FRAME_RATE)
+        codec.options = {'preset': self.preset}
+        try:
+            codec.open()
+        except ValueError as e:
+            raise ValueError(f'libx264 has no preset {self.preset!r}') from e
+
+
+# Each new codec of the H264 video starts with a keyframe, so the encoder starts a new codec only when the target
+# bitrate moves by this part of the codec bitrate or more.
+_H264_RESTART_CHANGE = 0.5
 
 
 class SteadyH264Encoder(h264.H264Encoder):
@@ -135,7 +130,7 @@ class SteadyH264Encoder(h264.H264Encoder):
         codec.pix_fmt = 'yuv420p'
         codec.framerate = fractions.Fraction(h264.MAX_FRAME_RATE, 1)
         codec.time_base = fractions.Fraction(1, h264.MAX_FRAME_RATE)
-        options = {'level': '31', 'tune': 'zerolatency', 'preset': self._settings.preset.value}
+        options = {'level': '31', 'tune': 'zerolatency', 'preset': self._settings.preset}
         if self._settings.vbv_frames is not None:
             kbps = self._target_bitrate // 1000
             buffer_kbit = round(kbps * self._settings.vbv_frames / h264.MAX_FRAME_RATE)
