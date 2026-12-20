@@ -167,6 +167,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         self._near_black_since: float | None = None
         # The hand-off time of the last frame sent. A recorder refuses a time that decreases.
         self._last_handoff_ns: int | None = None
+        # The side-by-side retrieves in a row that failed
+        self._stereo_failures = 0
 
     @property
     def meta(self) -> dict[str, Any]:
@@ -198,6 +200,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
     READY_GRABS = 3
     # A camera whose images stay near-black this long holds a camera error. Each open starts the count again.
     NEAR_BLACK_FAULT_SEC = 5.0
+    # While the side-by-side retrieves fail, the driver logs the first failure and then each this many failures.
+    STEREO_FAILURE_LOG_EVERY = 150
 
     @staticmethod
     def _is_listed(serial: int) -> bool:
@@ -503,8 +507,22 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         result = camera.retrieve_image(pair, sl.VIEW.SIDE_BY_SIDE)
         if result != sl.ERROR_CODE.SUCCESS:
             # `frame` and the depth of this grab went out, so the camera keeps running and only this pair is lost
-            logger.error('Camera %s gave no side-by-side image: %s', self._serial_number, result)
+            if self._stereo_failures % self.STEREO_FAILURE_LOG_EVERY == 0:
+                logger.error(
+                    'Camera %s gave no side-by-side image (%d in a row): %s',
+                    self._serial_number,
+                    self._stereo_failures + 1,
+                    result,
+                )
+            self._stereo_failures += 1
             return
+        if self._stereo_failures > 0:
+            logger.info(
+                'Camera %s gives side-by-side images again after %d failures',
+                self._serial_number,
+                self._stereo_failures,
+            )
+            self._stereo_failures = 0
         self._stereo_adapter = NumpySMAdapter.lazy_init(pair.get_data()[:, :, [2, 1, 0]], self._stereo_adapter)
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(camera, capture_ns))
 

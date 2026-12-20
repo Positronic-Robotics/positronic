@@ -1217,7 +1217,7 @@ def test_a_mono_camera_refuses_a_bound_stereo_channel(zed_module: types.ModuleTy
         _drive(camera.run(StopFlag(), clock), clock, until=0.1)
 
 
-def test_a_failed_side_by_side_retrieve_is_logged_and_the_frames_go_on(
+def test_failed_side_by_side_retrieves_are_logged_once_each_few_failures_and_the_frames_go_on(
     zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
@@ -1231,7 +1231,12 @@ def test_a_failed_side_by_side_retrieve_is_logged_and_the_frames_go_on(
         lambda fake, image, view: ErrorCode.FAILURE if view == 'side_by_side' else retrieve(fake, image, view),
     )
 
+    camera.STEREO_FAILURE_LOG_EVERY = 3
+
     _drive(camera.run(StopFlag(), clock), clock, until=0.1)
 
-    assert len(_frame_times(frames)) > 1 and not pairs.emitted
-    assert 'gave no side-by-side image: ErrorCode.FAILURE' in caplog.text
+    assert len(_frame_times(frames)) > 7 and not pairs.emitted
+    logged = [record.getMessage() for record in caplog.records if 'side-by-side' in record.getMessage()]
+    assert logged[:3] == [
+        f'Camera {SERIAL} gave no side-by-side image ({failures} in a row): ErrorCode.FAILURE' for failures in (1, 4, 7)
+    ]
