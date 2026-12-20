@@ -41,17 +41,6 @@ _HEADER_FIELDS = frozenset({ID_FIELD, STATUS_FIELD})
 _PLAIN_LINE_FIELDS = frozenset({OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD, SUMMARY_FIELD})
 
 
-def _success_text(success: Success) -> str:
-    """`3/4 succeeded (75%)`, and `so far` while more verdicts can come."""
-    rate = '' if success.rate is None else f' ({success.rate:.0%})'
-    return f'{success.succeeded}/{success.judged} succeeded{rate}{" so far" if success.provisional else ""}'
-
-
-def _change_text(change: Change) -> str:
-    """`+8.5 points against <alias>`, or against the id of a plan with no alias."""
-    return f'{change.points:+.1f} points against {change.alias or change.reference}'
-
-
 def _outcome_line(entry: EndpointOutcome) -> str:
     """What one endpoint recorded: its items where its episodes have an item count, then its episodes."""
     has_items = entry.items_succeeded is not None
@@ -70,6 +59,17 @@ def _finished_lines(view: FinishedSubmissionView) -> list[str]:
     if view.replay is not None:
         lines.append(f'Replay: {view.replay.url}')
     return lines
+
+
+def _success_text(success: Success) -> str:
+    """`3/4 succeeded (75%)`, and `so far` while more verdicts can come."""
+    rate = '' if success.rate is None else f' ({success.rate:.0%})'
+    return f'{success.succeeded}/{success.judged} succeeded{rate}{" so far" if success.provisional else ""}'
+
+
+def _change_text(change: Change) -> str:
+    """`+8.5 points against <alias>`, or against the id of a plan with no alias."""
+    return f'{change.points:+.1f} points against {change.alias or change.reference}'
 
 
 def _summary_lines(row: SubmissionListRow) -> list[str]:
