@@ -70,10 +70,6 @@ def encode_events(events: Sequence[Event]) -> str:
     return _EVENTS.dump_json(tuple(events)).decode()
 
 
-def decode_events(text: str) -> tuple[Event, ...]:
-    return _EVENTS.validate_json(text)
-
-
 def source_outputs(source: str, outputs: Mapping[str, Any]) -> dict[str, Any]:
     return {f'{source}.{name}': value for name, value in outputs.items()}
 
