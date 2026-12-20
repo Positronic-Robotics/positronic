@@ -240,6 +240,7 @@ def _trossen() -> list[types.ModuleType]:
             Model=Model,
             StandardEndEffector=types.SimpleNamespace(wxai_v0_follower=object(), wxai_v0_leader=object()),
             TrossenArmDriver=object,
+            RobotOutput=object,
             RuntimeError=type('RuntimeError', (RuntimeError,), {}),
         )
     ]
