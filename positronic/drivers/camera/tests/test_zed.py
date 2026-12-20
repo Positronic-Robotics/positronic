@@ -276,6 +276,8 @@ class DroppingSdk:
         self.mono = False
         self.cameras: list[FakeCamera] = []
         self.reboots: list[int] = []
+        # The view of each image that the SDK gave
+        self.views: list[str] = []
 
     def __call__(self) -> 'FakeCamera':
         camera = FakeCamera(self)
@@ -301,6 +303,11 @@ def _lens(opens: int, cx: float) -> types.SimpleNamespace:
     """The rectified lens of the SDK at its open number ``opens``: each open adds 0.25 px to the focal length."""
     focal = 532.0 + 0.25 * opens
     return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
+
+
+def _right_view(scene: np.ndarray) -> np.ndarray:
+    """``scene`` as the right view sees it: 8 columns to the left."""
+    return np.roll(scene, -8, axis=1)
 
 
 class FakeCamera:
@@ -374,12 +381,16 @@ class FakeCamera:
             measure.data = depth[np.ix_(rows, columns)]
         return ErrorCode.SUCCESS
 
-    def retrieve_image(self, image: 'FakeMat', _view) -> ErrorCode:
+    def retrieve_image(self, image: 'FakeMat', view: str) -> ErrorCode:
+        """Give ``scene``, or for the side-by-side view ``scene`` beside its right view."""
         assert self.opened_at is not None
         if self.opened_at < self._sdk.images_stop_at <= self._sdk.clock.now():
             return ErrorCode.FAILURE
+        self._sdk.views.append(view)
         torn = len(self._sdk.grab_times) - 1 in self._sdk.torn_grabs
         image.data = _torn(self._sdk.scene) if torn else self._sdk.scene
+        if view == 'side_by_side':
+            image.data = np.hstack([image.data, _right_view(image.data)])
         return ErrorCode.SUCCESS
 
 
@@ -1156,3 +1167,76 @@ def test_a_depth_size_rate_or_step_below_1_raises_when_the_camera_is_made(
 ):
     with pytest.raises(ValueError, match='1'):
         zed_module.SLCamera(depth_mode='neural', **setting)
+
+
+def test_a_bound_stereo_channel_sends_both_views_of_each_sent_frame_side_by_side_in_rgb(zed_module: types.ModuleType):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, torn_grabs=frozenset({2}), image_age_ns=21_000_000)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+
+    _drive(camera.run(StopFlag(), clock), clock, until=0.2)
+
+    assert len(_frame_times(pairs)) > 2
+    assert _frame_times(pairs) == _frame_times(frames)
+    scene_rgb = sdk.scene[:, :, [2, 1, 0]]
+    np.testing.assert_array_equal(pairs.emitted[-1][1].array, np.hstack([scene_rgb, _right_view(scene_rgb)]))
+    frame_handoffs = [time[HANDOFF_TIME] for time, _ in frames.emitted]
+    assert all(pair[HANDOFF_TIME] >= frame for (pair, _), frame in zip(pairs.emitted, frame_handoffs, strict=True))
+
+
+def test_a_camera_with_no_stereo_consumer_has_the_sdk_give_no_side_by_side_view(zed_module: types.ModuleType):
+    clock, frames = MockClock(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+
+    _drive(_camera(zed_module, sdk, frames).run(StopFlag(), clock), clock, until=0.2)
+
+    assert _frame_times(frames)
+    assert 'side_by_side' not in sdk.views
+
+
+def test_a_lost_camera_sends_its_error_on_the_stereo_channel_too(zed_module: types.ModuleType):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=LOST_AT, listed_at=LISTED_AGAIN_AT, sdk_recovers_at=LISTED_AGAIN_AT)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+
+    _drive(camera.run(StopFlag(), clock), clock, until=5.0)
+
+    assert _errors(pairs) == _errors(frames) and len(_errors(pairs)) == 1
+    assert isinstance(pairs.emitted[-1][1], DeviceFault)
+
+
+def test_a_mono_camera_refuses_a_bound_stereo_channel(zed_module: types.ModuleType):
+    clock = MockClock()
+    sdk = RebootingSdk(clock)
+    camera = _rebooting_camera(zed_module, sdk, RecordingEmitter(), mono=True)
+    camera.stereo._bind(RecordingEmitter(), clock=clock)
+
+    with pytest.raises(RuntimeError, match='no stereo channel'):
+        _drive(camera.run(StopFlag(), clock), clock, until=0.1)
+
+
+def test_failed_side_by_side_retrieves_are_logged_once_each_few_failures_and_the_frames_go_on(
+    zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+    retrieve = FakeCamera.retrieve_image
+    monkeypatch.setattr(
+        FakeCamera,
+        'retrieve_image',
+        lambda fake, image, view: ErrorCode.FAILURE if view == 'side_by_side' else retrieve(fake, image, view),
+    )
+
+    camera.STEREO_FAILURE_LOG_EVERY = 3
+
+    _drive(camera.run(StopFlag(), clock), clock, until=0.1)
+
+    assert len(_frame_times(frames)) > 7 and not pairs.emitted
+    logged = [record.getMessage() for record in caplog.records if 'side-by-side' in record.getMessage()]
+    assert logged[:3] == [
+        f'Camera {SERIAL} gave no side-by-side image ({failures} in a row): ErrorCode.FAILURE' for failures in (1, 4, 7)
+    ]

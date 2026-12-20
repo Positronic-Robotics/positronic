@@ -23,11 +23,13 @@ from positronic.drivers.camera.zed_calibration import (
     BT601_LIMITED,
     DEFAULT_RECTIFICATION,
     CameraMatrix,
+    Eye,
     Rectification,
     Resolution,
+    StereoReading,
     YuvToRgb,
     read_calibration,
-    rectified_left,
+    rectified,
 )
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
@@ -635,13 +637,105 @@ def test_a_point_of_the_raw_left_image_is_where_the_calibration_puts_it_in_the_i
     image = _first_image(camera)
 
     calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
-    rotation, matrix = rectified_left(calibration, Rectification())
+    rotation, matrix = rectified(calibration, Rectification())
     left = calibration.left
     expected = cv2.undistortPoints(
         np.array([[raw_point]], dtype=np.float64), left.camera_matrix, left.distortion, R=rotation, P=matrix
     )[0, 0]
     brightest = np.unravel_index(np.argmax(image[..., 1]), image.shape[:2])
     assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
+
+
+def _first_frame_and_pair(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time, np.ndarray], ...]:
+    """The time and the image of the first frame and of the first stereo pair, with ``stereo`` bound."""
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    camera.stereo._bind(pairs, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        if pairs.emitted:
+            return tuple(
+                (stamp, Serializers.camera_images(data).copy()) for stamp, data in (frames.emitted[0], pairs.emitted[0])
+            )
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        assert clock.now() < 1.0, 'no stereo pair in 1 s'
+    raise AssertionError('the loop ended before it sent a stereo pair')
+
+
+def test_a_bound_stereo_channel_sends_the_image_of_the_frame_on_the_left_and_the_right_image_beside_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 81, 90, 240)  # red on the left
+    frame[:, WIDTH:] = _yuyv(HEIGHT, WIDTH, 145, 54, 34)  # green on the right
+    camera, _ = _camera(monkeypatch, frame)
+
+    (_, image), (_, pair) = _first_frame_and_pair(camera)
+
+    assert pair.shape == (HEIGHT, 2 * WIDTH, 3) and pair.dtype == np.uint8
+    np.testing.assert_array_equal(pair[:, :WIDTH], image)
+    red, green, blue = (int(level) for level in np.median(pair[:, WIDTH:].reshape(-1, 3), axis=0))
+    assert green > 200 and red < 30 and blue < 30
+
+
+def test_a_point_of_the_raw_right_image_is_where_the_calibration_puts_it_in_the_right_half_of_the_pair(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    raw_point = (700, 400)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 16, 128, 128)
+    frame[raw_point[1] - 1 : raw_point[1] + 2, WIDTH + raw_point[0] - 1 : WIDTH + raw_point[0] + 2, 0] = 235
+    camera, _ = _camera(monkeypatch, frame)
+
+    _, (_, pair) = _first_frame_and_pair(camera)
+
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+    rotation, matrix = rectified(calibration, Rectification(), Eye.RIGHT)
+    right = calibration.right
+    expected = cv2.undistortPoints(
+        np.array([[raw_point]], dtype=np.float64), right.camera_matrix, right.distortion, R=rotation, P=matrix
+    )[0, 0]
+    image = pair[:, WIDTH:]
+    brightest = np.unravel_index(np.argmax(image[..., 1]), image.shape[:2])
+    assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
+
+
+def test_a_stereo_pair_carries_the_exposure_of_its_frame_and_a_hand_off_after_the_frame(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    (frame_time, _), (pair_time, _) = _first_frame_and_pair(camera)
+
+    assert pair_time[CAPTURE_TIME] == frame_time[CAPTURE_TIME] == EXPOSED_AT_US * 1_000
+    assert pair_time[HANDOFF_TIME] >= frame_time[HANDOFF_TIME]
+
+
+def test_a_camera_with_no_stereo_reading_refuses_a_bound_stereo_channel(monkeypatch: pytest.MonkeyPatch):
+    rectification = Rectification(stereo=StereoReading.NONE)
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), rectification=rectification)
+
+    with pytest.raises(ValueError, match='StereoReading.NONE'):
+        _first_frame_and_pair(camera)
+
+
+def test_a_camera_with_no_stereo_reading_and_no_stereo_consumer_sends_frames(monkeypatch: pytest.MonkeyPatch):
+    rectification = Rectification(stereo=StereoReading.NONE)
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), rectification=rectification)
+
+    assert _first_image(camera).shape == (HEIGHT, WIDTH, 3)
+
+
+def test_a_camera_fault_goes_to_the_stereo_channel_too(
+    monkeypatch: pytest.MonkeyPatch, extension_unit: FakeExtensionUnit
+):
+    extension_unit.stuck = {0x80181510: 0}
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    clock, pairs = MockClock(), RecordingEmitter()
+    camera.stereo._bind(pairs, clock=clock)
+
+    error = _first_error(camera)
+
+    assert [data for _, data in pairs.emitted] == [error]
 
 
 # A focal length far below the sensor's, so the corners of the image see past the sensor
@@ -801,7 +895,7 @@ def test_the_meta_of_a_camera_with_the_default_rectification_states_the_rectifie
         'camera': 'rectified',
         'focal_px': None,
     }
-    np.testing.assert_allclose(meta['camera_matrix'], rectified_left(calibration, DEFAULT_RECTIFICATION)[1])
+    np.testing.assert_allclose(meta['camera_matrix'], rectified(calibration, DEFAULT_RECTIFICATION)[1])
 
 
 def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):
