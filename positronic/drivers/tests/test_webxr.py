@@ -1551,11 +1551,6 @@ async def test_the_video_resends_a_packet_that_the_page_lost_500_ms_ago_at_the_s
                 await asyncio.sleep(0.02)
 
 
-def test_the_service_takes_the_video_preset_as_its_name_and_refuses_an_unknown_one():
-    assert WebXR(port=0, video_preset='veryfast').video_h264.preset is webrtc.X264Preset.VERYFAST
-    with pytest.raises(ValueError, match="'quick' is not a valid X264Preset"):
-
-
 def test_the_service_refuses_a_video_preset_that_libx264_does_not_have():
     with pytest.raises(ValueError, match="libx264 has no preset 'quick'"):
         WebXR(port=0, video_preset='quick')
