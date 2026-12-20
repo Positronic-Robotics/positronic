@@ -35,6 +35,8 @@ class FakeLeader:
     def configure(self, model: Any, end_effector: Any, ip: str, clear_error: bool, timeout: float) -> None:
         assert end_effector is trossen_arm.StandardEndEffector.wxai_v0_leader
         self.sessions += 1
+        # A configuration loads the characteristics that the controller stores
+        self.friction = [SimpleNamespace(friction_constant_term=0.1) for _ in range(7)]
         self.raises = None
         self.frozen = False
 
@@ -141,6 +143,19 @@ def test_a_gripper_friction_constant_holds_for_the_run_and_the_arm_gets_its_own_
     with _leader(arm, gripper_friction_constant=0.5):
         assert arm.friction_writes == [0.5]
     assert arm.friction_writes == [0.5, 0.1]
+
+
+def test_a_new_session_sets_the_gripper_friction_constant_again_before_it_frees_the_arm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr('positronic.drivers.roboarm.trossen.leader._RECONNECT_EVERY_S', 0.0)
+    arm = FakeLeader()
+    with _leader(arm, gripper_friction_constant=0.5) as leader:
+        _until(lambda: leader.reading() is not None)
+        arm.raises = trossen_arm.RuntimeError('link down')
+        _until(lambda: arm.modes.count(trossen_arm.Mode.external_effort) == 2)
+        assert arm.friction_writes == [0.5, 0.5]
+    assert arm.friction_writes == [0.5, 0.5, 0.1]
 
 
 def test_a_leader_that_cannot_be_freed_closes_the_controller():

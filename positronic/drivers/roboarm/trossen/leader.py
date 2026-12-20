@@ -9,7 +9,8 @@ follower, a leader reports 5.9 mm less finger travel than it holds, and the cont
 change.
 
 The gripper joint has the most friction of the arm. ``gripper_friction_constant`` sets the friction constant
-term that the controller cancels on that joint, and the run puts the value of the arm back at its end.
+term that the controller cancels on that joint, for each session, and the run puts the value of the arm back at its
+end.
 """
 
 import contextlib
@@ -61,6 +62,12 @@ def _connect(ip: str) -> Any:
             driver.cleanup()
         raise
     return driver
+
+
+def _set_gripper_friction(driver: Any, term: float) -> None:
+    characteristics = driver.get_joint_characteristics()
+    characteristics[_GRIPPER_JOINT].friction_constant_term = term
+    driver.set_joint_characteristics(characteristics)
 
 
 class TrossenLeader:
@@ -154,17 +161,14 @@ class TrossenLeader:
         if self._friction is None:
             yield
             return
-        characteristics = driver.get_joint_characteristics()
-        own = characteristics[_GRIPPER_JOINT].friction_constant_term
-        characteristics[_GRIPPER_JOINT].friction_constant_term = self._friction
-        driver.set_joint_characteristics(characteristics)
+        own = driver.get_joint_characteristics()[_GRIPPER_JOINT].friction_constant_term
+        _set_gripper_friction(driver, self._friction)
         logger.info(f'The gripper friction constant of the leader at {self._ip} is {self._friction}, from {own}')
         try:
             yield
         finally:
-            characteristics[_GRIPPER_JOINT].friction_constant_term = own
             try:
-                driver.set_joint_characteristics(characteristics)
+                _set_gripper_friction(driver, own)
             # rules-allow: swallowed-error — an arm out of reach keeps the term until its next configuration
             except trossen_arm.RuntimeError as exc:
                 logger.error(f'The leader at {self._ip} keeps the gripper friction constant {self._friction}: {exc}')
@@ -203,6 +207,9 @@ class TrossenLeader:
         try:
             if self._failed_at is not None:
                 _configure(driver, self._ip, _RECONNECT_TIMEOUT_S)
+                # A configuration loads the gripper friction constant that the controller stores
+                if self._friction is not None:
+                    _set_gripper_friction(driver, self._friction)
                 self._free(driver)
                 self._failed_at = None
             return driver.get_robot_output()
