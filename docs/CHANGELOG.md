@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.4.19] - 2026-12-20
+
+Client 0.47.70 reads the success of each run, and its change against the plan that its report compares with, in `submissions.list` and `submissions.get`. `positronic eval list` and `positronic eval status` print them. `positronic eval run --policy-image` needs `--org` and `--eval`, and the `competition-enter` command is removed. The release also carries the shared heat guard, stop rule and park of the YAM and Trossen arms, the joint range brake and the fault counts of a Franka arm, and the MolmoSpaces evals on episode sets (`positronic-evals` 0.2.30). On aarch64, `positronic[hardware]` installs `pyzed` 5.6, so a Jetson host needs ZED SDK 5.6 before it syncs this release.
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.70 |
+| `positronic-evals` | 0.2.30 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.3.23 |
+| `positronic-wire` | 0.12.13 |
+
 ### Teleop
 - Use `--handoffs` and `--model_sec` on the [scripted headset](../positronic/teleop/README.md) to test repeated takeovers and handbacks in a single-arm DAgger trial without a Quest.
 - The WebXR banner prints the pairing key only to a terminal. When the output is a pipe or a log, the URL ends in `#key=<key>`, and the banner names the key file or `pairing_key`.
