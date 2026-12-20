@@ -585,6 +585,22 @@ def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
     assert [meta for _, meta in opened.emitted] == sent
 
 
+@pytest.mark.parametrize('view', ['left', 'right', 'side_by_side'])
+def test_each_open_sends_the_camera_matrix_of_the_left_eye_of_the_stereo_pair_for_each_view(
+    zed_module: types.ModuleType, world: pimm.World, view: str
+):
+    clock, stop, frames, stereo_meta = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=LOST_AT, listed_at=LISTED_AGAIN_AT)
+    camera = _camera(zed_module, sdk, frames, view=view)
+    camera.stereo_meta._bind(stereo_meta, clock=clock)
+    loop = camera.run(stop, clock)
+    _drive(loop, clock, until=10.0)
+    answer = _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+    assert answer.result() is None
+    assert [meta for _, meta in stereo_meta.emitted] == [_matrix(532.0, LEFT_CX), _matrix(532.25, LEFT_CX)]
+
+
 def test_a_ready_call_reopens_a_camera_whose_images_stopped_with_no_error(zed_module, world):
     clock, stop, frames = MockClock(), StopFlag(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, images_stop_at=LOST_AT)
