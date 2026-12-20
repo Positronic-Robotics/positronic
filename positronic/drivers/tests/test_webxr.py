@@ -1431,24 +1431,21 @@ async def _h264_page_of_peer(
         message = frames.read()
         return None if message is None or message.time == last_time else message
 
-    answers: asyncio.Queue[dict] = asyncio.Queue()
-
-    async def send(message: dict) -> None:
-        if message['type'] == 'answer':
-            answers.put_nowait(message)
-
+    signals: asyncio.Queue[dict] = asyncio.Queue()
     page = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     transceiver = page.addTransceiver('video', direction='recvonly')
     capabilities = RTCRtpSender.getCapabilities('video').codecs
     transceiver.setCodecPreferences([c for c in capabilities if c.mimeType.lower() == 'video/h264'])
     tracks: asyncio.Queue[MediaStreamTrack] = asyncio.Queue()
     page.on('track', tracks.put_nowait)
-    peer = webrtc.VideoPeer(next_frame, send, [], {}, h264)
+    peer = webrtc.VideoPeer(next_frame, signals.put, [], {}, h264)
     try:
         await page.setLocalDescription(await page.createOffer())
         peer.signal(webrtc.Offer(id=1, sdp=page.localDescription.sdp).model_dump())
-        answer = await asyncio.wait_for(answers.get(), 10)
-        await page.setRemoteDescription(RTCSessionDescription(answer['sdp'], 'answer'))
+        # The peer sends the ICE servers first, then the answer
+        await asyncio.wait_for(signals.get(), 10)
+        answer = webrtc.Answer.model_validate(await asyncio.wait_for(signals.get(), 10))
+        await page.setRemoteDescription(RTCSessionDescription(answer.sdp, answer.type))
         yield page, await asyncio.wait_for(tracks.get(), 10)
     finally:
         await peer.close()
