@@ -290,6 +290,12 @@ Conversion for training picks its own keys from the recording.
   session, the page puts the centre of the panel on the line of view of the head, also up or down. The panel faces
   the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
   again. A recenter of the headset does the same.
+- One camera can show in stereo: `positronic teleop --stereo_camera=image.exterior --stereo_pitch_deg=<degrees>`
+  names it and its pitch below the horizontal. The run then also feeds the stereo pair of that camera to the service.
+  While the headset shows that camera, the video has its left eye and its right eye side by side, each with the same
+  text, and the column on the right. The page shows each eye its own half. When the teleoperator selects another
+  camera, the view is mono, and the column shows the stereo camera as its left eye. A session whose cameras include
+  the stereo camera fails at its start when no stereo pair comes within 5 s.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
   images came in the last 30 s (also between trials), and the camera that the headset shows. During a takeover only
   images received in the last 2 s of this trial count, starting with an empty list at Ready.

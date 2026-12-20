@@ -230,6 +230,10 @@ class NotWaiting(Exception):
     """No trial waits for Ready."""
 
 
+class StereoNotFed(Exception):
+    """A session with the stereo camera of the service starts, and no stereo pair of that camera comes."""
+
+
 class TrialNotStarted(Exception):
     """The teleoperator cancelled the trial, or was not ready within the ready limit of the service."""
 
@@ -301,6 +305,34 @@ class Badge:
 
 
 @dataclass(frozen=True)
+class StereoLayout:
+    """How the headset page shows a side-by-side view: the horizontal field of view of one rectified eye in degrees, the
+    width and the height of one eye in pixels, and the pitch of the camera below the horizontal in degrees."""
+
+    hfov_deg: float
+    eye_size: tuple[int, int]
+    pitch_deg: float
+
+
+@dataclass(frozen=True)
+class HeadsetView:
+    """The image for the headset, and its stereo layout, or ``None`` for a mono image."""
+
+    image: np.ndarray
+    stereo: StereoLayout | None
+
+
+@dataclass(frozen=True)
+class _StereoPair:
+    """The last stereo pair of the stereo camera: the left eye and the right eye side by side, the horizontal field of
+    view of one eye in degrees, and its `time.monotonic()` instant."""
+
+    pair: np.ndarray
+    hfov_deg: float
+    taken_at: float
+
+
+@dataclass(frozen=True)
 class ViewText:
     """The text of the headset view: the lines at its top, each plain text or a badge, and the smaller lines at its
     bottom."""
@@ -324,6 +356,11 @@ class TeleopService:
     the lag rule (`ContactSense` with the ``contact_*`` values). With a rule on, each session asks for the status of
     each arm, and with the force rule on, also for its wrench. `buzzes` then counts the contacts of each arm under
     control, by the controller that drives the arm.
+
+    ``stereo_camera`` names the camera that this host also gives as a stereo pair (`take_stereo`), and
+    ``stereo_pitch_deg`` is its pitch below the horizontal in degrees. A session whose cameras include it starts only
+    when a pair comes within ``STEREO_WAIT_SEC``. While the headset shows that camera, the view has its two eyes side
+    by side.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -337,6 +374,9 @@ class TeleopService:
     FEED_SEC = 2.0
     # The most recent images of one camera that `camera_feeds` counts.
     FEED_MAX_IMAGES = 512
+    # A session with the stereo camera waits this long for its first stereo pair. The view shows the pair while it is
+    # younger than `FEED_SEC`.
+    STEREO_WAIT_SEC = 5.0
 
     def __init__(
         self,
@@ -363,6 +403,8 @@ class TeleopService:
         contact_bridge_frames: int = 2,
         grip_catch: float = 0.05,
         intervention_license: str | None = None,
+        stereo_camera: str | None = None,
+        stereo_pitch_deg: float = 0.0,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -386,6 +428,9 @@ class TeleopService:
         for name, value in limits:
             check_finite_positive(value, name)
         check_finite_nonnegative(grip_catch, 'grip_catch')
+        check_finite_nonnegative(stereo_pitch_deg, 'stereo_pitch_deg')
+        if stereo_pitch_deg > 90:
+            raise ValueError(f'stereo_pitch_deg must not exceed 90, got {stereo_pitch_deg:g}')
         if intervention_license is not None and (
             not isinstance(intervention_license, str) or not intervention_license.strip()
         ):
@@ -417,6 +462,10 @@ class TeleopService:
             )
         self._binds = served_address
         self._auth_token = auth_token
+        self.stereo_camera = stereo_camera
+        self.stereo_pitch_deg = stereo_pitch_deg
+        # The last stereo pair of the stereo camera, or None before the first
+        self._stereo: _StereoPair | None = None
         # The cameras of the station: a session that names no cameras gets these
         self.station_cameras = camera_names(cameras)
         # The axes of the controller in the frame of the headset, or None for the axes of the headset (see `Tracker`)
@@ -796,6 +845,41 @@ class TeleopService:
             for name in images:
                 self._arrivals.setdefault(name, deque(maxlen=self.FEED_MAX_IMAGES)).append(now)
 
+    def take_stereo(self, pair: np.ndarray, hfov_deg: float) -> None:
+        """Take a stereo pair of the stereo camera: an RGB image with the left eye on the left and the right eye on the
+        right, each ``hfov_deg`` degrees wide."""
+        if pair.ndim != 3 or pair.shape[2] != 3 or pair.shape[1] % 2:
+            raise ValueError(f'a stereo pair is an RGB image of two eyes side by side, got the shape {pair.shape}')
+        if not 0 < hfov_deg < 180:
+            raise ValueError(f'the field of view of an eye must be between 0 and 180 degrees, got {hfov_deg:g}')
+        with self._changed:  # One field write, one count increment, and a notify for `wait_for_stereo`.
+            self._stereo = _StereoPair(pair, hfov_deg, time.monotonic())
+            if self._phase is Phase.RUNNING and self._shown_camera() == self.stereo_camera:
+                self._shown_image_count += 1
+            self._changed.notify_all()
+
+    def wait_for_stereo(self, settings: SessionParams, cancelled: threading.Event) -> None:
+        """Wait up to ``STEREO_WAIT_SEC`` for a recent stereo pair, when the cameras of ``settings`` include the stereo
+        camera. Raise ``StereoNotFed`` when none comes, and ``PreparationCancelled`` when ``cancelled`` is set or the
+        service stops."""
+        if self.stereo_camera is None or self.stereo_camera not in settings.cameras:
+            return
+        deadline = time.monotonic() + self.STEREO_WAIT_SEC
+        with self._changed:
+            while not self._stopping and not cancelled.is_set() and not self._stereo_fresh():
+                if (left := deadline - time.monotonic()) <= 0:
+                    raise StereoNotFed(
+                        f'the teleop service shows {self.stereo_camera} in stereo, and no stereo pair of it came in '
+                        f'{self.STEREO_WAIT_SEC:g} s. The run must feed the stereo pair of this camera'
+                    )
+                self._changed.wait(min(left, self.CANCEL_POLL_SEC))
+        if self._stopping or cancelled.is_set():
+            raise PreparationCancelled('the session closed before the stereo pair came')
+
+    def _stereo_fresh(self) -> bool:
+        """The last stereo pair is younger than ``FEED_SEC``. Hold the lock."""
+        return self._stereo is not None and time.monotonic() - self._stereo.taken_at < self.FEED_SEC
+
     def shown_image_count(self) -> int:
         """The count of the images of the shown camera that the service took. It changes with each new one."""
         with self._changed:  # One int read, ordered with the increment in `take_images`.
@@ -890,18 +974,10 @@ class TeleopService:
         """
         width, height = VIEW_SIZE
         if others:
-            view = np.zeros((height, width + OTHERS_WIDTH, 3), dtype=np.uint8)
+            view = np.zeros((height, width, 3), dtype=np.uint8)
             if image is not None:
-                view[:, :width] = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
-            cell_height = height // len(others)
-            for row, (name, other) in enumerate(others):
-                top = row * cell_height
-                if other is not None:
-                    cell = transform_frame(
-                        other, OTHERS_WIDTH, cell_height, mode=ResizeMode.PAD, resample=Resample.AREA
-                    )
-                    view[top : top + cell_height, width:] = cell
-                cls._text(view, (width + 6, top + 18), name.removeprefix(keys.IMAGE_PREFIX), 0.5)
+                view[:] = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
+            view = np.hstack([view, cls._column(others, height)])
         elif image is None:
             view = np.zeros((height, width, 3), dtype=np.uint8)
         else:
@@ -922,6 +998,37 @@ class TeleopService:
             cls._text(view, (10, bottom - 10 - 22 * row), line, 0.55)
         return view
 
+    @classmethod
+    def _column(cls, others: Sequence[tuple[str, np.ndarray | None]], height: int) -> np.ndarray:
+        """The column of the view with one named cell for each of ``others``, ``height`` pixels high and as wide as
+        ``OTHERS_WIDTH`` is at the height of ``VIEW_SIZE``."""
+        width = OTHERS_WIDTH * height // VIEW_SIZE[1]
+        column = np.zeros((height, width, 3), dtype=np.uint8)
+        cell_height = height // len(others)
+        for row, (name, other) in enumerate(others):
+            top = row * cell_height
+            if other is not None:
+                cell = transform_frame(other, width, cell_height, mode=ResizeMode.PAD, resample=Resample.AREA)
+                column[top : top + cell_height] = cell
+            cls._text(column, (6, top + 18), name.removeprefix(keys.IMAGE_PREFIX), 0.5)
+        return column
+
+    @classmethod
+    def _stereo_view(
+        cls,
+        pair: np.ndarray,
+        lines: Sequence[str | Badge],
+        footer: Sequence[str],
+        others: Sequence[tuple[str, np.ndarray | None]],
+    ) -> np.ndarray:
+        """The two eyes of ``pair`` side by side, each with the text of `_view` at the same place, and the column of
+        ``others`` on the right."""
+        eye_width = pair.shape[1] // 2
+        parts = [cls._view(pair[:, :eye_width], lines, footer), cls._view(pair[:, eye_width:], lines, footer)]
+        if others:
+            parts.append(cls._column(others, pair.shape[0]))
+        return np.hstack(parts)
+
     @dataclass(frozen=True)
     class _ViewSnapshot:
         """What the headset view shows, read in one hold of the lock."""
@@ -937,6 +1044,8 @@ class TeleopService:
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
         takeover: tuple[str, ...]
+        # The last stereo pair while it is younger than `FEED_SEC`
+        stereo: _StereoPair | None
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -945,8 +1054,14 @@ class TeleopService:
         return self._text_of(snapshot, task)
 
     def view(self, camera: bool = True, task: bool = True) -> np.ndarray:
-        """The image for the headset: the camera image of a running trial, or black with no ``camera``, with
-        `view_text` on it. With more than one camera, a column on the right shows the other cameras."""
+        """The image of `headset_view`."""
+        return self.headset_view(camera, task).image
+
+    def headset_view(self, camera: bool = True, task: bool = True) -> HeadsetView:
+        """The view for the headset: the camera image of a running trial, or black with no ``camera``, with
+        `view_text` on it. With more than one camera, a column on the right shows the other cameras. While a running
+        trial shows the stereo camera and its stereo pair comes, the view has the two eyes side by side in place of the
+        camera image, with its `StereoLayout`."""
         with self._locked():  # It copies the state that the view shows, with one image reference for each camera.
             snapshot = self._view_snapshot()
         text = self._text_of(snapshot, task)
@@ -955,7 +1070,12 @@ class TeleopService:
         image = snapshot.images.get(shown) if shows_images and shown is not None else None
         main = shown if shown in names else next(iter(names), None)
         others = [(name, snapshot.images.get(name) if shows_images else None) for name in names if name != main]
-        return self._view(image, text.lines, text.footer, others)
+        stereo = snapshot.stereo
+        if not shows_images or stereo is None or shown != self.stereo_camera:
+            return HeadsetView(self._view(image, text.lines, text.footer, others), None)
+        height, width = stereo.pair.shape[:2]
+        layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
+        return HeadsetView(self._stereo_view(stereo.pair, text.lines, text.footer, others), layout)
 
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""
@@ -966,8 +1086,9 @@ class TeleopService:
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
         images = dict(self._images)
+        stereo = self._stereo if self._stereo_fresh() else None
         return self._ViewSnapshot(
-            state, shown, answered, controls, connection_lost, names, images, self._help, tuple(self._takeover)
+            state, shown, answered, controls, connection_lost, names, images, self._help, tuple(self._takeover), stereo
         )
 
     def _control_lines(
@@ -1420,6 +1541,7 @@ class TeleopModel(Model):
             if self.session_purpose == wire.WARM_UP_PURPOSE:
                 self._service.start_heads_up()
             elif self._service.resume_dropped_trial(settings) is ResumeOutcome.NO_DROPPED_TRIAL:
+                self._service.wait_for_stereo(settings, self.preparation_cancelled)
                 self._service.wait_for_ready(settings, self.preparation_cancelled)
         except BaseException:
             self._open = False
