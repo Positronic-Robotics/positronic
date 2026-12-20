@@ -10,6 +10,7 @@ arm.
 
 import _thread
 import logging
+import math
 import os
 import stat
 import threading
@@ -722,6 +723,14 @@ class TeleopService:
             self._forget_what_expired()
             return self._phase
 
+    def _headset_seen(self) -> dict[str, float]:
+        """When the last headset image of each camera came. The stereo pair is the headset image of the stereo camera
+        of the trial. Hold the lock."""
+        seen = {name: seen_at for name, seen_at in self._seen.items() if name != self._stereo_camera}
+        if self._stereo_camera is not None and (stereo := self._stereo.get(self._stereo_camera)) is not None:
+            seen[self._stereo_camera] = stereo.taken_at
+        return seen
+
     def _state(self) -> TrialState:
         """Hold the lock."""
         self._forget_what_expired()
@@ -738,9 +747,10 @@ class TeleopService:
                 and not self._connection_lost
             )
             valid_until = self._sample.taken_ns / 1e9 + self.silence_limit
+            seen = self._headset_seen()
             for name in self._trial_cameras:
                 if name in self._images:
-                    valid_until = min(valid_until, self._seen[name] + self.FEED_SEC)
+                    valid_until = min(valid_until, seen.get(name, -math.inf) + self.FEED_SEC)
         return TrialState(
             self._phase,
             self._task,
@@ -800,14 +810,14 @@ class TeleopService:
             self._clear_trial('the heads-up expired')
 
     def cameras(self) -> CameraState:
-        with self._changed:
-            now = time.monotonic()
-            recent = tuple(name for name, seen_at in self._seen.items() if now - seen_at < self.LIVE_SEC)
+        with self._changed:  # It copies one entry for each camera.
+            now, seen = time.monotonic(), self._headset_seen()
+            recent = tuple(name for name, seen_at in seen.items() if now - seen_at < self.LIVE_SEC)
             # Between trials: the cameras of the station, and the cameras of the last run that are still live
             if self._takeover and self._phase in (Phase.READY_WAIT, Phase.RUNNING):
                 # An empty trial list means no cameras. Never substitute the previous trial's names.
                 names = self._trial_cameras
-                recent = tuple(name for name in self._images if now - self._seen[name] < self.FEED_SEC)
+                recent = tuple(name for name in self._images if now - seen.get(name, -math.inf) < self.FEED_SEC)
             else:
                 names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
             live = tuple(name for name in names if name in recent)

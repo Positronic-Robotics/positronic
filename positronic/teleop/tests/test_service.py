@@ -2466,6 +2466,21 @@ def test_a_mono_image_of_the_shown_stereo_camera_leaves_the_view_as_is(
         assert service.view().image[120, 160, 2] == 200, 'the stereo pair is the one picture of its camera'
 
 
+def test_a_takeover_sees_the_stereo_camera_stale_when_its_pairs_stop_and_its_mono_frames_go_on(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.3)
+    service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+    query = session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+    connection = _readied_connection(service, socket_path, connect, query)
+    time.sleep(0.4)
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+    assert keys.EXTERIOR_IMAGE not in service.cameras().live
+    valid_until = service.state().valid_until
+    assert valid_until is not None and valid_until < time.monotonic(), 'the shown picture of the camera is stale'
+    connection.close()
+
+
 def test_a_session_with_a_stereo_camera_fails_at_its_start_when_no_stereo_pair_of_it_comes(
     socket_path: Path, runtime: Executor, monkeypatch: pytest.MonkeyPatch
 ):
