@@ -241,8 +241,8 @@ class SwitchHold(Policy):
                 assert step is not None, 'a policy must yield a Step for each observation'
                 owner = step.outputs.get(control.CONTROL_SOURCE)
                 events = control.decode_events(step.outputs.get(control.CONTROL_EVENT, '[]'))
-                # A hold event of the policy names a source that claims the robot
-                if owner == control.NO_SOURCE and any(event.kind == 'hold' for event in events):
+                # An event of the policy is a hold, of a source that claims the robot
+                if owner == control.NO_SOURCE and events:
                     hold.release()
                 rig = hold.step(step.commands, owner, obs)
                 outputs = dict(step.outputs)
