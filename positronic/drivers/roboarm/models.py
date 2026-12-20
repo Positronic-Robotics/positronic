@@ -311,6 +311,8 @@ def bundled_yam_model() -> dict:
 
 TROSSEN_JOINT_NAMES = ('joint_0', 'joint_1', 'joint_2', 'joint_3', 'joint_4', 'joint_5')
 TROSSEN_WRIST_LINK = 'link_6'
+# How far the fingers of a WidowX AI open, in metres: the range a wxai_v0 controller reports for its finger joint.
+TROSSEN_FINGER_TRAVEL = 0.04
 # Where the driver puts the arm at the end of a run: the arm rests at all joints zero. The controller holds the arm
 # only there: set idle anywhere else, the arm falls. Rest is on the lower limit of joints 1 and 2, where half the
 # directions out of it have no solution, so a run opens by taking the arm to its home joints.

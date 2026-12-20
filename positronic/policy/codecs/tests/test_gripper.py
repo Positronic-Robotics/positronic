@@ -8,7 +8,7 @@ from positronic import keys as obs_keys
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.geom import Rotation
-from positronic.policy.codecs import ACTION, BinarizeGripInference, BinarizeGripTraining, FlipGrip
+from positronic.policy.codecs import ACTION, BinarizeGripInference, BinarizeGripTraining, FlipGrip, GripOpening
 from positronic.policy.codecs.action import AbsoluteJointsAction, AbsolutePositionAction
 from positronic.policy.codecs.observation import StateObservationCodec
 from positronic.policy.spec import from_spec
@@ -230,3 +230,37 @@ def test_flip_grip_composed_with_obs_and_action():
     vec = np.concatenate([[0.1, -0.2, 0.3], Rotation.identity.as_quat, [0.9]]).astype(np.float32)
     decoded = composed.decode({ACTION: vec})
     assert decoded[obs_keys.TARGET_GRIP] == pytest.approx(0.1)
+
+
+def test_grip_opening_sends_the_grip_of_each_arm_as_an_opening_in_metres():
+    opening = GripOpening(0.04, obs_keys.BIMANUAL_ARMS)
+    obs = {_LEFT: 1.0, _RIGHT: 0.25, obs_keys.GRIP: 0.3, obs_keys.TASK: 'hand over'}
+    encoded = opening.encode(obs)
+    assert encoded[_LEFT] == pytest.approx(0.0)
+    assert encoded[_RIGHT] == pytest.approx(0.03)
+    assert encoded[obs_keys.GRIP] == 0.3
+    assert obs[_LEFT] == 1.0
+
+
+def test_grip_opening_turns_each_target_opening_into_a_grip_within_0_and_1():
+    opening = GripOpening(0.04, obs_keys.BIMANUAL_ARMS)
+    decoded = opening.decode([dict(zip(_TARGETS, (0.01, 0.045), strict=True)), {_TARGETS[0]: -0.001}])
+    assert decoded == [{_TARGETS[0]: pytest.approx(0.75), _TARGETS[1]: 0.0}, {_TARGETS[0]: 1.0}]
+
+
+def test_grip_opening_writes_the_recorded_grips_as_openings_for_training():
+    ts = [1000, 2000]
+    ep = EpisodeContainer({
+        _LEFT: DummySignal(ts, [0.0, 1.0]),
+        _TARGETS[0]: DummySignal(ts, [0.5, 1.0]),
+        obs_keys.GRIP: DummySignal(ts, [0.3, 0.3]),
+    })
+    result = GripOpening(0.04, (obs_keys.LEFT_ARM,)).training_encoder(ep)
+    np.testing.assert_allclose([v for v, _ in result[_LEFT]], [0.04, 0.0])
+    np.testing.assert_allclose([v for v, _ in result[_TARGETS[0]]], [0.02, 0.0])
+    np.testing.assert_allclose([v for v, _ in result[obs_keys.GRIP]], [0.3, 0.3])
+
+
+def test_grip_opening_publishes_its_travel_and_arms():
+    spec = GripOpening(0.04, obs_keys.BIMANUAL_ARMS).to_spec()
+    assert spec == {NAME: 'grip_opening', VERSION: 1, ARGS: {'travel': 0.04, 'arms': list(obs_keys.BIMANUAL_ARMS)}}

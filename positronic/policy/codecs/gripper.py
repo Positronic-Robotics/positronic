@@ -141,3 +141,51 @@ class FlipGrip(CommandsPathCodec):
             return {NAME: self.WIRE_NAME, VERSION: self.ONE_ARM_VERSION}
         args = {} if self._arms is None else {'arms': list(self._arms)}
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | self._commands_path_args()}
+
+
+class GripOpening(Codec):
+    """Serve a model whose gripper speaks the opening of its fingers in metres, 0 when closed and ``travel`` when
+    open, on positronic's 1 = closed grip.
+
+    ``grip.{arm}`` of each arm in ``arms`` enters the model as ``travel * (1 - grip)``, and ``target_grip.{arm}``
+    leaves it as ``1 - opening / travel``, clipped to 0..1. Training writes both signals as openings. Compose to the
+    left of obs/action codecs::
+
+        GripOpening(0.04, keys.BIMANUAL_ARMS) | obs & action
+    """
+
+    WIRE_NAME = 'grip_opening'
+
+    def __init__(self, travel: float, arms: Sequence[str]):
+        if not travel > 0:
+            raise ValueError(f'travel must be positive, got {travel}')
+        self._travel = float(travel)
+        self._arms = tuple(arms)
+        self._grips = tuple(obs_keys.arm_channel(obs_keys.GRIP, arm) for arm in self._arms)
+        self._target_grips = tuple(obs_keys.arm_channel(obs_keys.TARGET_GRIP, arm) for arm in self._arms)
+
+    def _opening(self, grip: Any) -> np.ndarray:
+        return self._travel * (1.0 - np.asarray(grip, dtype=np.float32))
+
+    def encode(self, data: dict) -> dict:
+        # ``data`` belongs to the caller, so the change goes on a copy.
+        return {**data, **{key: self._opening(data[key]) for key in self._grips if key in data}}
+
+    def _decode_single(self, data: dict) -> dict:
+        present = (key for key in self._target_grips if key in data)
+        return {**data, **{key: float(np.clip(1.0 - data[key] / self._travel, 0.0, 1.0)) for key in present}}
+
+    @property
+    def training_encoder(self) -> EpisodeTransform:
+        def opening_of(key: str):
+            return lambda episode: Elementwise(episode[key], self._opening)
+
+        signals = {key: opening_of(key) for key in (*self._grips, *self._target_grips)}
+        return Group(Derive(meta=None, **signals), Identity())
+
+    def to_spec(self):
+        return {
+            NAME: self.WIRE_NAME,
+            VERSION: self.WIRE_VERSION,
+            ARGS: {'travel': self._travel, 'arms': list(self._arms)},
+        }

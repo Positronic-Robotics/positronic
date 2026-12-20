@@ -187,6 +187,7 @@ that path back into model values, such as an RTC prefix.
 | [`BinarizeGripTraining`](gripper.py) | Training: thresholds selected signals to 0 or 1. Inference: passes through. | Recordings contain continuous grip values but the model should learn binary grip labels or inputs. |
 | [`BinarizeGripInference`](gripper.py) | Inference: thresholds the decoded grip command. Training: passes through. | The model predicts continuous grip values but execution needs open/closed commands. |
 | [`FlipGrip`](gripper.py) | Inference: maps the observed grip and the decoded target grip to `1 - value`. `FlipGrip(arms=…)` maps those of each named arm. `commands_path` also maps the target grip of each command sent back to the model, such as an RTC prefix. Either argument publishes version 2. Training: passes through. | Serve a model that speaks an aperture (`1 = open`) on Positronic's `1 = closed` convention. |
+| [`GripOpening`](gripper.py) | Inference: sends the grip of each named arm as the finger opening in metres, `travel * (1 - grip)`, and turns the decoded opening back into a grip within 0 and 1. Training: writes the grip and target grip of each named arm as openings. | Serve or train a model whose gripper speaks a finger opening in metres, such as the Trossen WidowX AI. |
 
 ### Images
 

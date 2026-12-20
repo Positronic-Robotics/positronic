@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock
 
 import configuronic as cfn
+import numpy as np
 import pytest
 import torch
 from lerobot.configs.types import FeatureType, PolicyFeature
@@ -9,6 +10,7 @@ from positronic_model_server import server_wire
 from positronic_wire import wire
 
 from positronic import keys
+from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import FRANKA_HAND_FRAME, GRIPPER_SITE, PANDA_HAND_FRAME, parse_ee_frames
 from positronic.offboard.protocol import deserialise
@@ -73,7 +75,9 @@ def test_act_sessions_reuse_full_chunk_prediction_without_resetting_the_model():
 
 def _make_server(monkeypatch, checkpoint: str | None) -> tuple[PolicyServer, MagicMock]:
     """A server whose model build makes no backbone, and the mock that stands in for the model class."""
-    build = MagicMock(side_effect=lambda _backbone, _device, extra_meta: MagicMock(**{'meta.return_value': extra_meta}))
+    build = MagicMock(
+        side_effect=lambda _backbone, _device, extra_meta, arms: MagicMock(**{'meta.return_value': extra_meta})
+    )
     monkeypatch.setattr(lerobot_server, 'LerobotModel', build)
     monkeypatch.setattr(lerobot_server.pos3, 'download', lambda path: path)
     monkeypatch.setattr(lerobot_server, 'warmup', lambda *_args, **_kwargs: None)
@@ -145,3 +149,38 @@ def test_a_joint_pipeline_builds_with_no_frame(name):
 def test_a_bound_checkpoint_states_the_frame_it_was_trained_in(name, offset):
     frame = parse_ee_frames(_pipeline(name).instantiate().meta()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
     assert (frame.site, frame.offset) == (GRIPPER_SITE, offset)
+
+
+def test_a_model_with_arms_returns_each_part_of_an_action_as_the_action_of_its_arm():
+    policy = MagicMock()
+    policy.to.return_value = policy
+    policy.predict_action_chunk.return_value = torch.arange(28, dtype=torch.float32).reshape(1, 2, 14)
+    model = LerobotModel(policy, device='cpu', arms=keys.BIMANUAL_ARMS)
+    chunk = model({TASK_FIELD: 'hand over'}, session_id='s')
+    left, right = (keys.arm_channel('action', arm) for arm in keys.BIMANUAL_ARMS)
+    np.testing.assert_array_equal(chunk[1][left], np.arange(14, 21))
+    np.testing.assert_array_equal(chunk[1][right], np.arange(21, 28))
+    model.close()
+
+
+def test_the_trossen_pipeline_sends_joints_and_openings_and_decodes_one_command_per_arm():
+    codec = lerobot_server.trossen_stationary().codec
+    obs = {keys.TASK: 'hand over'}
+    for arm, grip in zip(keys.BIMANUAL_ARMS, (1.0, 0.5), strict=True):
+        obs[keys.arm_signal(keys.JOINTS, arm)] = np.full(6, 0.1 if arm == keys.LEFT_ARM else 0.2)
+        obs[keys.arm_channel(keys.GRIP, arm)] = grip
+    for camera in lerobot_server.TROSSEN_STATIONARY_VIEWS.values():
+        obs[camera] = np.zeros((480, 640, 3), dtype=np.uint8)
+    encoded = codec.encode(obs)
+    np.testing.assert_allclose(encoded[STATE_FEATURE], [*[0.1] * 6, 0.0, *[0.2] * 6, 0.02], rtol=1e-6)
+    assert {name: encoded[name].shape for name in lerobot_server.TROSSEN_STATIONARY_VIEWS} == dict.fromkeys(
+        lerobot_server.TROSSEN_STATIONARY_VIEWS, (480, 640, 3)
+    )
+
+    left, right = (keys.arm_channel('action', arm) for arm in keys.BIMANUAL_ARMS)
+    (step,) = codec.decode([{left: np.array([*[0.3] * 6, 0.04]), right: np.array([*[0.4] * 6, 0.0])}])
+    for arm, joint, grip in zip(keys.BIMANUAL_ARMS, (0.3, 0.4), (0.0, 1.0), strict=True):
+        arm_command = step[keys.arm_channel(keys.ROBOT_COMMAND, arm)]
+        assert isinstance(arm_command, command.JointPosition)
+        np.testing.assert_allclose(arm_command.positions, [joint] * 6)
+        assert step[keys.arm_channel(keys.TARGET_GRIP, arm)] == pytest.approx(grip)
