@@ -11,6 +11,8 @@ HANDOFF_TIME = 'camera.handoff'
 CAMERAS = 'cameras'
 # The 3x3 camera matrix of the image that a camera sends, in the meta of the camera.
 CAMERA_MATRIX = 'camera_matrix'
+# The (width, height) in pixels of one rectified eye of a stereo pair, in the `stereo_meta` of a `StereoSource`.
+EYE_SIZE = 'eye_size'
 
 
 def cameras_entry(cameras: Mapping[str, Any]) -> dict[str, Any]:
@@ -25,12 +27,14 @@ class OpenMetaSource:
 
 
 class StereoSource:
-    """A camera that sends, on ``stereo``, its two rectified eyes side by side, the left eye on the left. It sends on
-    ``stereo_meta`` the `CAMERA_MATRIX` of one rectified eye before its first pair, and again at each open that can
-    change it."""
+    """A camera that sends, on ``stereo``, its two rectified eyes side by side, the left eye on the left, while
+    ``stereo`` is bound and ``stereo_on`` is on. ``stereo_on`` is off until a message turns it on. The camera sends on
+    ``stereo_meta`` the `CAMERA_MATRIX` and the `EYE_SIZE` of one rectified eye at the start of its run, and again at
+    each open that can change them."""
 
     stereo: pimm.ControlSystemEmitter
     stereo_meta: pimm.ControlSystemEmitter[dict[str, Any]]
+    stereo_on: pimm.ControlSystemReceiver[bool]
 
 
 def camera_meta_sources(cameras: Mapping[str, Any]) -> dict[str, pimm.ControlSystemEmitter[dict[str, Any]]]:

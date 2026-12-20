@@ -63,7 +63,7 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
-from positronic.drivers.camera import CAMERA_MATRIX, StereoSource
+from positronic.drivers.camera import CAMERA_MATRIX, EYE_SIZE, StereoSource
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -2496,9 +2496,31 @@ def test_a_session_with_a_stereo_camera_fails_at_its_start_when_no_stereo_pair_o
     service.take_stereo(keys.WRIST_IMAGE, _stereo_pair(0, 0), 90.0)
     refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
     cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
-    with service, pytest.raises(RuntimeError, match=refusal):
-        runtime.start(_policy(socket_path, cameras=cameras, stereo_camera=keys.EXTERIOR_IMAGE))
-    assert service.state().phase is Phase.IDLE
+    with service:
+        with pytest.raises(RuntimeError, match=refusal):
+            runtime.start(_policy(socket_path, cameras=cameras, stereo_camera=keys.EXTERIOR_IMAGE))
+        assert service.state().phase is Phase.IDLE
+        assert not service.asks_for_stereo(keys.EXTERIOR_IMAGE), 'a session that did not start asks for no pairs'
+
+
+def _until(condition: Callable[[], bool], what: str, seconds: float = 5.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, f'timed out waiting for {what}'
+        time.sleep(0.005)
+
+
+def test_the_service_asks_for_the_stereo_pairs_of_the_stereo_camera_of_a_session_while_the_session_is_open(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
+        assert not service.asks_for_stereo(keys.EXTERIOR_IMAGE)
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+        connection = _readied_connection(service, socket_path, connect, query)
+        assert service.asks_for_stereo(keys.EXTERIOR_IMAGE) and not service.asks_for_stereo(keys.WRIST_IMAGE)
+        connection.close()
+        _until(lambda: not service.asks_for_stereo(keys.EXTERIOR_IMAGE), 'the end of the ask at the session end')
 
 
 def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
@@ -2509,8 +2531,8 @@ def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
     pairs, meta = ManualCommandReceiver(), ManualCommandReceiver()
     feed.stereo._bind(pairs)
     feed.meta._bind(meta)
-    # An eye 320 px wide with a focal length of 160 px is 90 degrees wide
-    meta.push({CAMERA_MATRIX: [[160.0, 0.0, 160.0], [0.0, 160.0, 120.0], [0.0, 0.0, 1.0]]})
+    feed.stereo_on._bind(RecordingEmitter(), clock=SystemClock())
+    meta.push({CAMERA_MATRIX: _EYE_MATRIX, EYE_SIZE: [320, 240]})
     pairs.push(pimm.shared_memory.NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None))
     service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
     with service, Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
@@ -2533,24 +2555,40 @@ _EYE_MATRIX = [[160.0, 0.0, 160.0], [0.0, 160.0, 120.0], [0.0, 0.0, 1.0]]
 
 class _StereoCamera(pimm.ControlSystem, StereoSource):
     """A camera that sends a black frame each 20 ms, and with it the pair `_stereo_pair(200, 100)` while ``stereo`` is
-    bound. It sends `_EYE_MATRIX` on ``stereo_meta`` at its start."""
+    bound and ``stereo_on`` is on. It sends `_EYE_MATRIX` and its eye size on ``stereo_meta`` at its start. It counts
+    the frames and the pairs that it sent."""
 
     def __init__(self):
         self.frame = pimm.ControlSystemEmitter[NumpySMAdapter](self)
         self.stereo = pimm.ControlSystemEmitter[NumpySMAdapter](self)
         self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
+        self.frames_sent = 0
         self.pairs_sent = 0
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
-        self.stereo_meta.emit({CAMERA_MATRIX: _EYE_MATRIX})
+        self.stereo_meta.emit({CAMERA_MATRIX: _EYE_MATRIX, EYE_SIZE: [320, 240]})
         frame = NumpySMAdapter.lazy_init(np.zeros((240, 320, 3), np.uint8), None)
         pair = NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None)
         while not should_stop.value:
             self.frame.emit(frame)
-            if self.stereo.num_bound > 0:
+            self.frames_sent += 1
+            if self.stereo.num_bound > 0 and self.stereo_on.value:
                 self.stereo.emit(pair)
                 self.pairs_sent += 1
             yield pimm.Sleep(0.02)
+
+    def pairs_until_off(self) -> int:
+        """Wait until ``stereo_on`` is off and each later pass of the camera reads it so. Return the pairs sent."""
+        _until(lambda: not self.stereo_on.value, 'the stereo pairs to turn off')
+        frames = self.frames_sent
+        _until(lambda: self.frames_sent >= frames + 2, 'two more frames')
+        return self.pairs_sent
+
+    def frames_later(self, count: int) -> None:
+        """Wait until the camera sends ``count`` more frames."""
+        frames = self.frames_sent
+        _until(lambda: self.frames_sent >= frames + count, f'{count} more frames')
 
 
 def _stereo_rig(camera: pimm.ControlSystem, frame: pimm.ControlSystemEmitter) -> Embodiment:
@@ -2566,26 +2604,58 @@ def _stereo_rig(camera: pimm.ControlSystem, frame: pimm.ControlSystemEmitter) ->
     )
 
 
-def test_a_connected_stereo_feed_sends_the_pairs_of_the_driver_of_its_camera_to_the_headset(
+def test_a_connected_stereo_feed_sends_the_pairs_of_its_camera_to_the_headset_only_while_a_stereo_session_is_open(
     socket_path: Path, connect: Callable[..., TeleopConnection]
 ):
     port, camera = free_port(), _StereoCamera()
     rig, feed = _stereo_rig(camera, camera.frame), StereoFeed(keys.EXTERIOR_IMAGE, port, eye_size=(160, 120))
     service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
+    image = encode_jpeg(np.zeros((48, 64, 3), np.uint8))
     with service, Window(window_app(service), port), pimm.World() as world, ThreadPoolExecutor(1) as pool:
         connect_stereo_feed(world, rig, feed)
         running = pool.submit(world.run, [camera, feed])
         try:
+            camera.frames_later(5)
+            assert camera.pairs_sent == 0, 'no session asks for pairs'
             query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
-            connection = _readied_connection(service, socket_path, connect, query)
-            connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+            stereo = _readied_connection(service, socket_path, connect, query)
+            for _ in range(2):
+                stereo.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image})
             view = service.view()
-            connection.close()
+            stereo.close()
+            pairs = camera.pairs_until_off()
+            mono = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+            for _ in range(2):
+                mono.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image})
+            camera.frames_later(5)
+            mono.close()
         finally:
             world.request_stop()
             running.result(timeout=5)
     assert view.stereo is not None and view.stereo.hfov_deg == pytest.approx(90.0)
     assert abs(int(view.image[60, 80, 2]) - 200) < 8 and abs(int(view.image[60, 240, 2]) - 100) < 8
+    assert pairs > 0 and camera.pairs_sent == pairs, 'a session with no stereo camera asks for no pairs'
+
+
+def test_a_stereo_feed_turns_the_pairs_off_when_it_loses_the_service_and_on_when_it_connects_again(socket_path: Path):
+    port, camera = free_port(), _StereoCamera()
+    rig, feed = _stereo_rig(camera, camera.frame), StereoFeed(keys.EXTERIOR_IMAGE, port)
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
+        service.ask_for_stereo(keys.EXTERIOR_IMAGE)
+        with pimm.World() as world, ThreadPoolExecutor(1) as pool:
+            connect_stereo_feed(world, rig, feed)
+            running = pool.submit(world.run, [camera, feed])
+            try:
+                with Window(window_app(service), port):
+                    _until(lambda: camera.pairs_sent > 0, 'the first pair')
+                pairs = camera.pairs_until_off()
+                camera.frames_later(5)
+                assert camera.pairs_sent == pairs
+                with Window(window_app(service), port):
+                    _until(lambda: camera.pairs_sent > pairs, 'a pair after the feed connects again')
+            finally:
+                world.request_stop()
+                running.result(timeout=5)
 
 
 def test_connecting_a_stereo_feed_refuses_a_camera_that_the_rig_does_not_observe_or_whose_driver_sends_no_pairs():
@@ -2612,23 +2682,31 @@ class _Watching(Policy):
             yield Step({}, runtime.time_ns + 20_000_000)
 
 
-def _record_one_episode(output_dir: Path, stereo: bool) -> tuple[Episode, int]:
+def _record_one_episode(output_dir: Path, socket_path: Path, feed: bool, asked: bool) -> tuple[Episode, int]:
     """One episode of `_stereo_rig` that the operator ends after 5 observations, recorded into ``output_dir``, and the
-    count of pairs that the camera sent. With ``stereo``, a `StereoFeed` of the exterior camera runs beside it."""
+    count of pairs that the camera sent. A service at ``socket_path`` and its window run beside it. With ``feed``, a
+    `StereoFeed` of the exterior camera runs too, and with ``asked``, the service asks it for its pairs. Then the
+    episode ends only after the first pair."""
     camera, policy = _StereoCamera(), _Watching()
     rig = _stereo_rig(camera, camera.frame)
     harness = Harness(rig)
     writer = LocalDatasetWriter(output_dir)
-    with pimm.World() as world:
+    port = free_port()
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC)
+    with service, Window(window_app(service), port), pimm.World() as world:
+        service.ask_for_stereo(keys.EXTERIOR_IMAGE if asked else None)
         wire_embodiment(world, harness, rig)
         caller, done = world.pair(harness.perform_task), world.pair(harness.done)
-        feeds = [StereoFeed(keys.EXTERIOR_IMAGE, free_port())] if stereo else []
-        for feed in feeds:
-            connect_stereo_feed(world, rig, feed)
+        feeds = [StereoFeed(keys.EXTERIOR_IMAGE, port)] if feed else []
+        for stereo_feed in feeds:
+            connect_stereo_feed(world, rig, stereo_feed)
+
+        def ended(answer: pimm.calls.Answer) -> bool:
+            return answer.done() or (policy.observations >= 5 and (not asked or camera.pairs_sent > 0))
 
         def script(clock: pimm.Clock) -> Iterator[pimm.Command]:
             answer = caller(Rollout(Task('look', None), policy, writer))
-            yield from testing_inference.wait(lambda: policy.observations >= 5 or answer.done(), 'five steps', clock)
+            yield from testing_inference.wait(lambda: ended(answer), 'five steps', clock)
             done.emit({eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True})
             yield from testing_inference.wait(answer.done, 'the end of the episode', clock)
             answer.result()
@@ -2638,14 +2716,17 @@ def _record_one_episode(output_dir: Path, stereo: bool) -> tuple[Episode, int]:
     return episode, camera.pairs_sent
 
 
-def test_a_stereo_feed_leaves_the_signals_and_the_statics_of_a_recorded_episode_as_they_are(tmp_path: Path):
-    mono, no_pairs = _record_one_episode(tmp_path / 'mono', stereo=False)
-    stereo, pairs = _record_one_episode(tmp_path / 'stereo', stereo=True)
-    assert (no_pairs, pairs > 0) == (0, True)
-    assert sorted(stereo.signals) == sorted(mono.signals)
-    assert stereo.static.keys() == mono.static.keys()
-    differ = sorted(name for name in mono.static if stereo.static[name] != mono.static[name])
-    assert differ == []
+def test_a_stereo_feed_leaves_the_signals_and_the_statics_of_a_recorded_episode_as_they_are(
+    tmp_path: Path, socket_path: Path
+):
+    mono, no_feed_pairs = _record_one_episode(tmp_path / 'mono', socket_path, feed=False, asked=False)
+    for asked in (False, True):
+        stereo, pairs = _record_one_episode(tmp_path / f'stereo_{asked}', socket_path, feed=True, asked=asked)
+        assert (no_feed_pairs, pairs > 0) == (0, asked), 'the camera sends pairs only while the service asks for them'
+        assert sorted(stereo.signals) == sorted(mono.signals)
+        assert stereo.static.keys() == mono.static.keys()
+        differ = sorted(name for name in mono.static if stereo.static[name] != mono.static[name])
+        assert differ == []
 
 
 def test_a_session_that_names_no_stereo_camera_waits_for_no_stereo_pair_and_shows_mono(
@@ -2657,6 +2738,7 @@ def test_a_session_that_names_no_stereo_camera_waits_for_no_stereo_pair_and_show
         connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.full((480, 640, 3), 150, np.uint8))})
         view = service.view()
         assert view.stereo is None and _main_level(view.image) == 150
+        assert not service.asks_for_stereo(keys.EXTERIOR_IMAGE)
         connection.close()
 
 

@@ -359,7 +359,8 @@ class TeleopService:
     control, by the controller that drives the arm.
 
     ``stereo_pitch_deg`` is the pitch below the horizontal in degrees of the camera that a session names as its
-    ``stereo_camera``. Such a session starts only when a stereo pair of that camera (`take_stereo`) comes within
+    ``stereo_camera``. While such a session is open, the service asks the stereo feed of that camera for its pairs
+    (`asks_for_stereo`). The session starts only when a stereo pair of that camera (`take_stereo`) comes within
     ``STEREO_WAIT_SEC``. While the headset shows that camera, the view has its two eyes side by side.
     """
 
@@ -463,6 +464,8 @@ class TeleopService:
         self.stereo_pitch_deg = stereo_pitch_deg
         # The last stereo pair of each camera that sent one
         self._stereo: dict[str, _StereoPair] = {}
+        # The camera whose stereo feed the service asks for its pairs, or None for no feed
+        self._stereo_asked: str | None = None
         # The cameras of the station: a session that names no cameras gets these
         self.station_cameras = camera_names(cameras)
         # The axes of the controller in the frame of the headset, or None for the axes of the headset (see `Tracker`)
@@ -866,6 +869,19 @@ class TeleopService:
             if self._phase is Phase.RUNNING and self._shown_camera() == name == self._stereo_camera:
                 self._shown_image_count += 1
             self._changed.notify_all()
+
+    def ask_for_stereo(self, camera: str | None) -> None:
+        """Ask the stereo feed of ``camera`` for its pairs, and no other feed. None asks no feed."""
+        with self._locked():  # One field write.
+            if camera != self._stereo_asked:
+                asked = 'no stereo feed' if camera is None else f'the stereo feed of {camera}'
+                self._log(f'The service asks {asked} for its pairs')
+            self._stereo_asked = camera
+
+    def asks_for_stereo(self, camera: str) -> bool:
+        """Whether the service asks the stereo feed of ``camera`` for its pairs."""
+        with self._changed:  # One field read.
+            return self._stereo_asked == camera
 
     def wait_for_stereo(self, settings: SessionParams, cancelled: threading.Event) -> None:
         """Wait up to ``STEREO_WAIT_SEC`` for a recent stereo pair of the ``stereo_camera`` of ``settings``, when it
@@ -1564,14 +1580,16 @@ class TeleopModel(Model):
             if self.session_purpose == wire.WARM_UP_PURPOSE:
                 self._service.start_heads_up()
             else:
+                self._service.ask_for_stereo(settings.stereo_camera)
                 self._service.wait_for_stereo(settings, self.preparation_cancelled)
                 if self._service.resume_dropped_trial(settings) is ResumeOutcome.NO_DROPPED_TRIAL:
                     self._service.wait_for_ready(settings, self.preparation_cancelled)
         except BaseException:
-            self._open = False
+            self._release()
             raise
         stack = self.client_stack(settings, self._service.contact_fields)
         return TeleopSession(self._service, settings, stack, self._release)
 
     def _release(self) -> None:
+        self._service.ask_for_stereo(None)
         self._open = False
