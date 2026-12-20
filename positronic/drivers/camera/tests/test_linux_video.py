@@ -15,7 +15,7 @@ import pimm
 from pimm.shared_memory import NumpySMAdapter
 from pimm.tests.testing import MockClock, wire_call
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CameraModel, linux_video
+from positronic.drivers.camera import linux_video
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.tests.testing_coutils import RecordingEmitter
@@ -426,7 +426,7 @@ def test_the_device_closes_when_the_world_stops(monkeypatch):
 
 
 def test_the_meta_of_a_camera_holds_its_device_its_model_its_stream_and_the_controls_that_each_open_sets():
-    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG', model=CameraModel.REALSENSE_D405)
+    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG', model='realsense_d405')
 
     assert camera.meta == {
         'device': PATH,

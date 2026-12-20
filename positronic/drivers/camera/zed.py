@@ -9,15 +9,7 @@ import numpy as np
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import (
-    CAMERA_MATRIX,
-    CAPTURE_TIME,
-    HANDOFF_TIME,
-    CameraModel,
-    OpenMetaSource,
-    StereoSource,
-    ZedDriver,
-)
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, OpenMetaSource, StereoSource, ZedDriver
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -88,7 +80,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         depth_mask: bool = False,
         image_enhancement: bool = False,
         mono: bool = False,
-        model: CameraModel | None = None,
+        model: str | None = None,
     ):
         """
         StereoLabs camera driver.
@@ -137,7 +129,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._image_enhancement = image_enhancement
         self._depth_mask_requested = depth_mask
         self._mono = mono
-        self._named_model = model
+        self._model_name = model
 
         self.max_depth = max_depth
         self._depth_size = depth_size
@@ -189,7 +181,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         the frame rate None, the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
         return {
             'driver': ZedDriver.SDK.value,
-            'model': None if self._named_model is None else self._named_model.value,
+            'model': self._model_name,
             'serial': self._serial_number,
             'resolution': self._resolution_name,
             'fps': self._fps,

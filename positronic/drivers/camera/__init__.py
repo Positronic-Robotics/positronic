@@ -43,13 +43,3 @@ class ZedDriver(StrEnum):
 
     SDK = 'sdk'
     UVC = 'uvc'
-
-
-class CameraModel(StrEnum):
-    """The model of a camera, as the meta of the camera names it. A ZED model has the lower-case name of its model in
-    the ZED SDK (`sl.MODEL`)."""
-
-    REALSENSE_D405 = 'realsense_d405'
-    ZED_M = 'zed_m'
-    ZED_X = 'zed_x'
-    ZED_XONE_GS = 'zed_xone_gs'

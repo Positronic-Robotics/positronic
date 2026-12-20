@@ -14,7 +14,6 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CameraModel
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 
 with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
@@ -277,7 +276,7 @@ class LinuxVideoMeta:
     controls that each open sets. The model is None where the config does not name it."""
 
     device: Path
-    model: CameraModel | None
+    model: str | None
     width: int
     height: int
     fps: int
@@ -289,7 +288,7 @@ class LinuxVideo(V4l2Camera):
     """The V4L2 camera at ``device_path``. ``model`` is the model of the camera, and None names no model."""
 
     def __init__(
-        self, device_path: str, width: int, height: int, fps: int, pixel_format: str, model: CameraModel | None = None
+        self, device_path: str, width: int, height: int, fps: int, pixel_format: str, model: str | None = None
     ):
         super().__init__(device_path, width, height, fps, pixel_format)
         self.device_path = device_path

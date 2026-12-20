@@ -7,7 +7,7 @@ import pytest
 import positronic.cfg.embodiment
 from positronic import keys
 from positronic.cfg.hardware import camera
-from positronic.drivers.camera import CameraModel, StereoSource
+from positronic.drivers.camera import StereoSource
 from positronic.drivers.camera.zed_calibration import DEFAULT_RECTIFICATION, CameraMatrix, Rectification, Resolution
 
 
@@ -68,7 +68,7 @@ def test_with_the_uvc_driver_each_camera_of_each_droid_set_opens_its_serial_at_h
     }
     for env, serial in serials.items():
         monkeypatch.setenv(env, str(serial))
-    models = {camera.FRANKA_WRIST_ZED_SERIAL_ENV: CameraModel.ZED_M}
+    models = {camera.FRANKA_WRIST_ZED_SERIAL_ENV: 'zed_m'}
 
     for cameras in (camera.droid, camera.droid_3cam, camera.droid_left, camera.droid_right):
         for cfg in cameras.values():

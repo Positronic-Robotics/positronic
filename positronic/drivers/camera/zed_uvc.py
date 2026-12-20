@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, CameraModel, StereoSource, ZedDriver
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, StereoSource, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
     Device,  # pyright: ignore[reportAttributeAccessIssue]
@@ -158,7 +158,7 @@ class ZedUvcMeta:
     The model is None where the config does not name it."""
 
     driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
-    model: CameraModel | None
+    model: str | None
     serial: int
     resolution: Resolution
     fps: int
@@ -197,7 +197,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
         gamma_preset: int | None = SDK_GAMMA_PRESET,
         border_rgb: tuple[int, int, int] = BORDER_RGB,
-        model: CameraModel | None = None,
+        model: str | None = None,
     ):
         if gamma_preset is not None and not 1 <= gamma_preset <= len(GAMMA_PRESETS):
             raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {gamma_preset}')

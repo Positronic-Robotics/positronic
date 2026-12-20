@@ -15,7 +15,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, CameraModel
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -187,7 +187,7 @@ def test_the_meta_of_a_camera_states_the_sdk_driver_its_model_and_the_settings_t
     zed_module: types.ModuleType,
 ):
     camera = zed_module.SLCamera(
-        serial_number=SERIAL, fps=30, resolution='hd720', image_enhancement=True, model=CameraModel.ZED_X
+        serial_number=SERIAL, fps=30, resolution='hd720', image_enhancement=True, model='zed_x'
     )
 
     assert camera.meta == {

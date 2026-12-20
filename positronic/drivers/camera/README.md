@@ -6,10 +6,10 @@ driver (`ZedDriver`).
 
 ## `model`
 
-Each meta holds `model`, the model of the camera (`CameraModel`), for example `realsense_d405` or `zed_x`. The camera
-config names it, so the meta holds it before the camera opens. A ZED model has the lower-case name of its model in the
-ZED SDK. `model` is null where the config names no model. A DROID sideview config names none, because a DROID rig can
-have a ZED 2 or a ZED 2i on each side.
+Each meta holds `model`, the model of the camera, for example `realsense_d405` or `zed_x`. The camera config names it,
+so the meta holds it before the camera opens. A ZED model has the lower-case name of its model in the ZED SDK
+(`sl.MODEL`). `model` is null where the config names no model. A DROID sideview config names none, because a DROID rig
+can have a ZED 2 or a ZED 2i on each side.
 
 ## `camera_matrix`
 
