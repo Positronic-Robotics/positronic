@@ -209,11 +209,13 @@ export class WebXRVideoPlayer {
     }
 
     // Show the video of `camera` as left eye, right eye and rest side by side, or as one plane for a null `stereo`.
-    // `stereo` holds one eye's `eyeWidth`, `eyeHeight` (pixels) and `hfovDeg`, and the camera's `pitchDeg` down
+    // `stereo` holds one eye's `eyeWidth`, `eyeHeight` (pixels) and `hfovDeg`, and the camera's `pitchDeg` down.
+    // A new layout or stereo camera places the panel again; a switch between mono cameras keeps its place
     setStereo(stereo, camera) {
-        if (JSON.stringify([stereo, camera]) === JSON.stringify([this.stereo, this.camera])) return;
+        const stereoCamera = stereo === null ? null : camera;
+        if (JSON.stringify([stereo, stereoCamera]) === JSON.stringify([this.stereo, this.camera])) return;
         this.stereo = stereo;
-        this.camera = camera;
+        this.camera = stereoCamera;
         this.tiltDeg = stereo === null ? null : WebXRVideoPlayer.#storedTilt(camera, stereo.pitchDeg);
         this.fitPlane();
         this.recenter();
