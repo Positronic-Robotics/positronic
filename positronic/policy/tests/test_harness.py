@@ -2267,7 +2267,7 @@ def test_a_harness_refuses_an_image_observation_that_is_no_camera_and_no_output_
 
 def test_two_observations_that_give_one_key_fail_the_first_step():
     class Move(Policy):
-        def run(self, runtime):
+        def run(self, runtime: Runtime) -> PolicyRun:
             yield
             while True:
                 yield Step({MOTOR: 1}, runtime.time_ns + 100_000_000)

@@ -35,11 +35,8 @@ a camera that the embodiment observes. It fails the first step when two observat
 
 ## Who gets an output
 
-An output of a camera goes to a remote server only when the needs of the server name its key
-([What a policy needs](policy/docs/needs.md#the-check-in-a-run)). The key of a camera does not ask for its outputs. A
-server whose needs name an output and no camera gets every camera and that output. A local policy gets every key.
-
-A codec that reads an output names its key and states it as needs. `image_observation` selects, resizes and states an
-output with three colour channels, such as a right view, as it does a camera.
+An output of a camera goes to a remote server only when the needs of the server name its key.
+[What a policy needs](policy/docs/needs.md#the-check-in-a-run) gives the rule. A codec that reads an output states its
+key as needs. `image_observation` does this for an output with three colour channels, such as a right view.
 
 The recording stores each output as a signal of its own, at the time of its frame.
