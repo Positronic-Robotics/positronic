@@ -94,9 +94,6 @@
           phase: 'phase', control: 'control', cameras: 'cameras', live: 'live', shown: 'shown', chosen: 'chosen',
           tracked: 'tracked', takeover: 'takeover', holdSec: 'hold_sec', validUntil: 'valid_until', stereo: 'stereo',
         };
-        // The fields of the `stereo` field of the page state: the horizontal field of view of one rectified eye, its
-        // width and height in pixels, and the pitch of the camera below the horizontal
-        const STEREO_FIELD = { hfovDeg: 'hfov_deg', eyeSize: 'eye_size', pitchDeg: 'pitch_deg' };
         // The fields of an input: the camera of the headset, a name or null for the camera of the session; whether
         // the view comes with no camera image, so that the clear panel shows only the text; and whether it comes with
         // no task
@@ -116,10 +113,6 @@
         const CAMERA_HOLD_MS = 1000;
         // A press of the left stick places the panel in the centre of the view again
         const RECENTER_BUTTON = 3;
-        // A push of the left stick past this, up or down, tilts a stereo panel by one step. The stick goes back under
-        // STICK_REST before the next step
-        const STICK_STEP = 0.7;
-        const STICK_REST = 0.3;
         const STATE_POLL_MS = 500;
         // The page shows that it has no connection to the service after this time with no answer. It is four polls of
         // the state, so one slow poll shows nothing
@@ -135,8 +128,6 @@
         let cameraHeld = false;
         // The press count of the left stick that the page acted on
         let recenterPresses = 0;
-        // Whether the left stick is past STICK_STEP and its step went to the panel
-        let stickStepped = false;
         // The last page state, for the camera that a Y press shows next
         let lastState = {};
         // The count of the state requests, and the count at the request whose answer the page shows
@@ -208,6 +199,22 @@
           videoPlayer.init(scene, signaling, controllerChannel);
         }
 
+        // A push of the left stick past STICK_STEP, up or down, is one step. The stick goes back under STICK_REST
+        // before the next step
+        const STICK_STEP = 0.7;
+        const STICK_REST = 0.3;
+        // Whether the left stick is past STICK_STEP and its step went out
+        let stickStepped = false;
+        // The step of the left stick at `stickY`: -1 for a new push up, 1 for a new push down, else 0
+        function stickStep(stickY) {
+          if (!stickStepped && Math.abs(stickY) > STICK_STEP) {
+            stickStepped = true;
+            return Math.sign(stickY);
+          }
+          if (Math.abs(stickY) < STICK_REST) stickStepped = false;
+          return 0;
+        }
+
         // `presses` are the press counts by hand that `countPresses` returned in this frame
         function onFrame({ session, frame, refSpace, renderer, everyFrame: presses }) {
           // Gather controllers from input sources and update axes
@@ -249,14 +256,9 @@
           const stickPresses = presses.left[RECENTER_BUTTON] ?? 0;
           if (videoPlayer && stickPresses > recenterPresses) videoPlayer.recenter();
           recenterPresses = stickPresses;
-          const stickY = leftStickY(session);
-          if (!stickStepped && Math.abs(stickY) > STICK_STEP) {
-            stickStepped = true;
-            // The stick up raises the panel
-            if (videoPlayer) videoPlayer.tilt(Math.sign(stickY));
-          } else if (Math.abs(stickY) < STICK_REST) {
-            stickStepped = false;
-          }
+          // A push up raises a stereo panel
+          const stickSteps = stickStep(leftStickY(session));
+          if (videoPlayer && stickSteps !== 0) videoPlayer.tilt(stickSteps);
           // three.js draws in its own reference space (`local-floor`), so the panel takes the head in that space
           if (videoPlayer) videoPlayer.placeInFrame(renderer.xr, frame);
           return controllers;
@@ -348,6 +350,9 @@
           videoPlayer?.showNotice(notice.hidden ? null : notice.textContent);
         }
 
+        // The fields of the `stereo` field of the page state: the horizontal field of view of one rectified eye, its
+        // width and height in pixels, and the pitch of the camera below the horizontal
+        const STEREO_FIELD = { hfovDeg: 'hfov_deg', eyeSize: 'eye_size', pitchDeg: 'pitch_deg' };
         // The stereo layout of the video in `state` for `WebXRVideoPlayer.setStereo`, or null for a mono video
         function stereoLayout(state) {
           const stereo = state[STATE_FIELD.stereo];
