@@ -384,12 +384,8 @@ class RobolabEnv(EnvProtocol):
         obs, _extras = self._env.reset()
         state = token.get(keys.TOKEN_STATE)
         if state is not None:
-            # Exact-state replay (a demo's own scene). RoboLab records states env-origin relative
-            # (``scene.get_state(is_relative=True)``), so restore them the same way. The recorded entries
-            # overlay the scene's own post-reset state: ``reset_to`` wants every scene entity, and a
-            # recording may predate entities that never move (e.g. the table joined the scene's rigid
-            # objects for contact sensing after the shipped demos were recorded).
-            # A recording holds its quaternions as wxyz, and Isaac Lab 3 holds them as xyzw.
+            # A recording is env-origin relative and wxyz. It overlays the post-reset state, because
+            # ``reset_to`` wants every entity and an older recording can lack the static ones (the table).
             live = scene_state_from_isaaclab(self._env.scene.get_state(is_relative=True))
             merged = scene_state_to_isaaclab(self._merged_state(live, state))
             obs, _extras = self._env.reset_to(merged, None, is_relative=True)
