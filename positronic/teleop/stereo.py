@@ -60,9 +60,8 @@ class StereoFeed(pimm.ControlSystem):
     """Send the stereo pairs of ``camera`` to the window of the teleop service on this host, at ``port``.
 
     ``stereo`` takes the pairs of the camera driver, and ``meta`` its ``stereo_meta`` (`StereoSource`); the feed sends
-    nothing before the first meta. Each eye goes at
-    ``eye_size`` as JPEG at ``jpeg_quality``. The feed connects again ``RETRY_SEC`` after the service drops it or is not
-    there, and when the field of view of the camera changes.
+    nothing before the first meta. Each eye goes at ``eye_size`` as JPEG at ``jpeg_quality``. The feed connects again
+    ``RETRY_SEC`` after the service drops it or is not there, and when the field of view of the camera changes.
     """
 
     RETRY_SEC = 1.0

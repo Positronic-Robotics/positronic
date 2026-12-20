@@ -26,7 +26,8 @@ class OpenMetaSource:
 
 class StereoSource:
     """A camera that sends, on ``stereo``, its two rectified eyes side by side, the left eye on the left. It sends on
-    ``stereo_meta``, after each open, the `CAMERA_MATRIX` of one rectified eye of the pair."""
+    ``stereo_meta`` the `CAMERA_MATRIX` of one rectified eye before its first pair, and again at each open that can
+    change it."""
 
     stereo: pimm.ControlSystemEmitter
     stereo_meta: pimm.ControlSystemEmitter[dict[str, Any]]
