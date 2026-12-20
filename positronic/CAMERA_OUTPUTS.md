@@ -27,10 +27,8 @@ point: a robot with one arm omits the name of the arm, but each camera always ha
 ## The source of an output
 
 A camera can send an output in the message of its channel or on a port of its own. The key of the output is the same.
-In the message of its channel, a camera sends a `CameraFrame` of `positronic.drivers.camera`: the primary output in
-`array`, and each other output of the same grab under its name in `outputs`. `Serializers.camera_images` gives each
-output under its key, so a policy and the recording get the outputs of one grab, with one time. The names, the shapes
-and the dtypes of the outputs stay the same for the life of a channel: the shared memory pipe sends them once.
+In the message of its channel, a camera sends the outputs of one grab in one `CameraFrame`. A policy and the recording
+then get these outputs with one time.
 The DROID embodiment observes the depth of a ZED camera on its own port, because the camera computes depth only on some
 frames. So the depth that a step gets can come from an earlier frame than the primary image.
 
