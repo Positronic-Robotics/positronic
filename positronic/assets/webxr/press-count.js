@@ -42,3 +42,13 @@ export function controllerInFrame(inputSource, frame, refSpace) {
   const values = inputSource.gamepad ? inputSource.gamepad.buttons.map(b => b.value) : [];
   return { position, orientation, values };
 }
+
+// The left stick of the gamepad, up and down: -1 at the top, 1 at the bottom, 0 with no left gamepad. The page reads it
+// even when WebXR cannot track the grip
+const STICK_Y_AXIS = 3;
+export function leftStickY(session) {
+  for (const source of session.inputSources) {
+    if (source.handedness === 'left' && source.gamepad) return source.gamepad.axes[STICK_Y_AXIS] ?? 0;
+  }
+  return 0;
+}

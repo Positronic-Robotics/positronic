@@ -11,6 +11,22 @@ const PANEL_CYCLE = [PANEL_MODE.ON_BLACK, PANEL_MODE.NO_TASK, PANEL_MODE.CLEAR_B
 // The plane stands this far from the head, and its width spans this angle at the head
 const PANEL_DISTANCE_M = 2;
 const PANEL_WIDTH_DEG = 50;
+// A stereo panel is this far below the horizontal, or at the pitch of the camera where that is less. A step of the left
+// stick changes it by TILT_STEP_DEG, from 0 to the pitch of the camera
+const DEFAULT_TILT_DEG = 20;
+export const TILT_STEP_DEG = 5;
+// The key prefix of the tilt that `localStorage` keeps for each camera
+const TILT_KEY = 'stereoTiltDeg:';
+// In an XR session, three.js draws layer 1 only to the left eye and layer 2 only to the right eye
+const LEFT_EYE_LAYER = 1;
+const RIGHT_EYE_LAYER = 2;
+
+// Show the columns `from` to `to` of the video, as fractions of its width, on the plane of `mesh`
+function showColumns(mesh, from, to) {
+    const uv = mesh.geometry.attributes.uv;
+    for (let i = 0; i < uv.count; i++) uv.setX(i, i % 2 === 0 ? from : to);
+    uv.needsUpdate = true;
+}
 
 export class WebXRVideoPlayer {
     // The width and the height in meters of the plane for a video of `aspect` (width over height)
@@ -19,17 +35,20 @@ export class WebXRVideoPlayer {
         return { width, height: width / aspect };
     }
 
-    // The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): on the line
-    // of view of the head, turned to the head, with its top edge level
-    static #panelInFront(head) {
+    // The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`), at the yaw
+    // of the head and turned to the head, with its top edge level. With no `tiltDeg` it is on the line of view of the
+    // head, else `tiltDeg` below the horizontal
+    static panelInFront(head, tiltDeg = null) {
         const { x, y, z, w } = head.orientation;
         // The third and the first column of the rotation matrix. The view looks along minus the third column
-        const back = { x: 2 * (x * z + w * y), y: 2 * (y * z - w * x), z: 1 - 2 * (x * x + y * y) };
+        const view = { x: 2 * (x * z + w * y), y: 2 * (y * z - w * x), z: 1 - 2 * (x * x + y * y) };
         const right = { x: 1 - 2 * (y * y + z * z), z: 2 * (x * z - w * y) };
-        const level = Math.hypot(back.x, back.z);
+        const level = Math.hypot(view.x, view.z);
         // A head that looks straight up or down has no horizontal direction of view: its right side gives the turn
-        const yaw = level > 1e-6 ? Math.atan2(back.x, back.z) : Math.atan2(-right.z, right.x);
-        const pitch = Math.atan2(-back.y, level);
+        const yaw = level > 1e-6 ? Math.atan2(view.x, view.z) : Math.atan2(-right.z, right.x);
+        const pitch = tiltDeg === null ? Math.atan2(-view.y, level) : -tiltDeg * Math.PI / 180;
+        // The unit vector from the plane to the head
+        const back = { x: Math.cos(pitch) * Math.sin(yaw), y: -Math.sin(pitch), z: Math.cos(pitch) * Math.cos(yaw) };
         const [cy, sy, cp, sp] = [Math.cos(yaw / 2), Math.sin(yaw / 2), Math.cos(pitch / 2), Math.sin(pitch / 2)];
         return {
             position: {
@@ -40,6 +59,30 @@ export class WebXRVideoPlayer {
             // The turn by `yaw` about the vertical, after the turn by `pitch` about the horizontal
             orientation: { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp },
         };
+    }
+
+    // How the planes show a video of `videoWidth` by `videoHeight` for the stereo layout `stereo` (see `setStereo`):
+    // null for one plane with the whole video, else the size of each eye plane, the columns of each eye, and the width
+    // of the plane of the remaining columns at the right. A video narrower than two eyes is not a stereo video
+    static stereoPlanes(stereo, videoWidth, videoHeight) {
+        if (stereo === null || videoHeight === 0) return null;
+        const eyeColumns = videoHeight * stereo.eyeWidth / stereo.eyeHeight;
+        if (2 * eyeColumns > videoWidth + 1) return null;
+        const width = 2 * PANEL_DISTANCE_M * Math.tan(stereo.hfovDeg * Math.PI / 360);
+        const height = width * stereo.eyeHeight / stereo.eyeWidth;
+        const eye = Math.min(eyeColumns / videoWidth, 0.5);
+        return {
+            width, height,
+            left: [0, eye], right: [eye, 2 * eye], rest: [2 * eye, 1],
+            restWidth: height * Math.max(videoWidth - 2 * eyeColumns, 0) / videoHeight,
+        };
+    }
+
+    // The tilt that `localStorage` keeps for `camera`, within 0 to `pitchDeg`, or the default
+    static #storedTilt(camera, pitchDeg) {
+        const stored = Number.parseFloat(globalThis.localStorage?.getItem(TILT_KEY + camera) ?? '');
+        const tilt = Number.isFinite(stored) ? stored : DEFAULT_TILT_DEG;
+        return Math.min(Math.max(tilt, 0), pitchDeg);
     }
 
     constructor() {
@@ -57,6 +100,16 @@ export class WebXRVideoPlayer {
         this.placed = false;
         // The reference space that the plane follows
         this.originSpace = null;
+        // The stereo layout of the video and its camera (see `setStereo`), and the tilt of the stereo panel in degrees
+        this.stereo = null;
+        this.camera = null;
+        this.tiltDeg = null;
+        // The planes of a stereo video: each eye, and the remaining columns at the right
+        this.leftEye = null;
+        this.rightEye = null;
+        this.rest = null;
+        // The `stereoPlanes` that the planes show, or null for one plane with the whole video
+        this.planes = null;
     }
 
     // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js), and the video connection
@@ -115,9 +168,18 @@ export class WebXRVideoPlayer {
         const { width, height } = WebXRVideoPlayer.#panelSize(4 / 3);
         this.videoPlane.scale.set(width, height, 1);
 
-        // Create a group to hold the video plane
+        const plane = (layer) => {
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.videoMaterial);
+            mesh.layers.set(layer);
+            return mesh;
+        };
+        this.leftEye = plane(LEFT_EYE_LAYER);
+        this.rightEye = plane(RIGHT_EYE_LAYER);
+        this.rest = plane(0);
+
+        // Create a group to hold the video planes
         this.videoGroup = new THREE.Group();
-        this.videoGroup.add(this.videoPlane);
+        this.videoGroup.add(this.videoPlane, this.leftEye, this.rightEye, this.rest);
         this.scene.add(this.videoGroup);
         this.mode = PANEL_MODE.ON_BLACK;
         this.applyMode();
@@ -127,9 +189,47 @@ export class WebXRVideoPlayer {
     }
 
     fitPlane() {
-        if (this.video.videoHeight === 0) return;
-        const { width, height } = WebXRVideoPlayer.#panelSize(this.video.videoWidth / this.video.videoHeight);
-        this.videoPlane.scale.set(width, height, 1);
+        const { videoWidth, videoHeight } = this.video;
+        if (videoHeight === 0) return;
+        const planes = WebXRVideoPlayer.stereoPlanes(this.stereo, videoWidth, videoHeight);
+        this.planes = planes;
+        this.applyMode();
+        if (planes === null) {
+            const { width, height } = WebXRVideoPlayer.#panelSize(videoWidth / videoHeight);
+            this.videoPlane.scale.set(width, height, 1);
+            return;
+        }
+        showColumns(this.leftEye, ...planes.left);
+        showColumns(this.rightEye, ...planes.right);
+        showColumns(this.rest, ...planes.rest);
+        this.leftEye.scale.set(planes.width, planes.height, 1);
+        this.rightEye.scale.set(planes.width, planes.height, 1);
+        if (planes.restWidth > 0) {
+            this.rest.scale.set(planes.restWidth, planes.height, 1);
+            this.rest.position.x = (planes.width + planes.restWidth) / 2;
+        }
+    }
+
+    // Show the video as the stereo layout `stereo` of `camera`, or as one plane for null. A stereo video holds the
+    // rectified left eye, the right eye, and the remaining columns, side by side. `stereo` gives the size of one eye in
+    // pixels (`eyeWidth`, `eyeHeight`), its horizontal field of view (`hfovDeg`) and the pitch of the camera below the
+    // horizontal (`pitchDeg`). A new layout places the panel again
+    setStereo(stereo, camera) {
+        if (JSON.stringify([stereo, camera]) === JSON.stringify([this.stereo, this.camera])) return;
+        this.stereo = stereo;
+        this.camera = camera;
+        this.tiltDeg = stereo === null ? null : WebXRVideoPlayer.#storedTilt(camera, stereo.pitchDeg);
+        this.fitPlane();
+        this.recenter();
+    }
+
+    // Tilt the stereo panel by `steps` of TILT_STEP_DEG further down, within 0 to the camera pitch, keep the tilt for the
+    // camera, and place the panel again
+    tilt(steps) {
+        if (this.stereo === null) return;
+        this.tiltDeg = Math.min(Math.max(this.tiltDeg + steps * TILT_STEP_DEG, 0), this.stereo.pitchDeg);
+        globalThis.localStorage?.setItem(TILT_KEY + this.camera, String(this.tiltDeg));
+        this.recenter();
     }
 
     // Place the plane in front of the head at the next `update`
@@ -149,7 +249,7 @@ export class WebXRVideoPlayer {
     // `head` is the pose of the viewer in this frame. The plane keeps its place in the room until a recenter
     update(head) {
         if (!this.videoGroup || this.placed) return;
-        const { position, orientation } = WebXRVideoPlayer.#panelInFront(head);
+        const { position, orientation } = WebXRVideoPlayer.panelInFront(head, this.tiltDeg);
         this.videoGroup.position.set(position.x, position.y, position.z);
         this.videoGroup.quaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
         this.placed = true;
@@ -168,7 +268,10 @@ export class WebXRVideoPlayer {
     // A hidden plane keeps its group, so the notice shows in each mode
     applyMode() {
         if (!this.videoGroup) return;
-        this.videoPlane.visible = this.mode !== PANEL_MODE.HIDDEN;
+        const shown = this.mode !== PANEL_MODE.HIDDEN;
+        this.videoPlane.visible = shown && this.planes === null;
+        this.leftEye.visible = this.rightEye.visible = shown && this.planes !== null;
+        this.rest.visible = shown && this.planes !== null && this.planes.restWidth > 0;
         this.videoMaterial.uniforms.clearBlack.value = this.mode === PANEL_MODE.CLEAR_BLACK ? 1.0 : 0.0;
     }
 
@@ -254,8 +357,8 @@ export class WebXRVideoPlayer {
         if (this.videoMaterial) {
             this.videoMaterial.dispose();
         }
-        if (this.videoPlane) {
-            this.videoPlane.geometry.dispose();
+        for (const mesh of [this.videoPlane, this.leftEye, this.rightEye, this.rest]) {
+            if (mesh) mesh.geometry.dispose();
         }
         if (this.videoGroup && this.scene) {
             this.scene.remove(this.videoGroup);
