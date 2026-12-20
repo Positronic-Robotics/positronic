@@ -71,9 +71,11 @@ class StereoFeed(pimm.ControlSystem):
     service asks for them.
 
     ``stereo`` takes the pairs of the camera driver, ``meta`` its ``stereo_meta``, and ``stereo_on`` turns its pairs on
-    and off (`StereoSource`). The feed connects at the first meta, and connects again ``RETRY_SEC`` after the service
-    drops it or is not there, and when the field of view of the camera changes. It turns ``stereo_on`` on and off as
-    the service asks, and off while it has no connection. Each eye goes at ``eye_size`` as JPEG at ``jpeg_quality``.
+    and off (`StereoSource`). ``camera_name`` renames the feed: a run that changes which camera an image name reads
+    sends each feed the name of its camera, and the feed connects again under that name. The feed connects at the
+    first meta, and connects again ``RETRY_SEC`` after the service drops it or is not there, and when its name or the
+    field of view of the camera changes. It turns ``stereo_on`` on and off as the service asks, and off while it has no
+    connection. Each eye goes at ``eye_size`` as JPEG at ``jpeg_quality``.
     """
 
     RETRY_SEC = 1.0
@@ -93,20 +95,24 @@ class StereoFeed(pimm.ControlSystem):
         self.stereo: pimm.ControlSystemReceiver[pimm.shared_memory.NumpySMAdapter] = pimm.ControlSystemReceiver(self)
         self.meta: pimm.ControlSystemReceiver[dict[str, Any]] = pimm.ControlSystemReceiver(self)
         self.stereo_on = pimm.ControlSystemEmitter[bool](self)
+        self.camera_name = pimm.DefaultingReceiver[str](self, default=camera)
 
     def _url(self, meta: StereoMeta) -> str:
         return f'ws://127.0.0.1:{self.port}{STEREO_PATH}?{urlencode(meta.model_dump())}'
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         meta: StereoMeta | None = None
+        hfov_deg: float | None = None
         connection: ClientConnection | None = None
         retry_at = -math.inf
         try:
             while not should_stop.value:
                 if (camera_meta := pimm.value_updated(self.meta)) is not None:
                     hfov_deg = eye_hfov_deg(camera_meta[CAMERA_MATRIX], camera_meta[EYE_SIZE][0])
-                    new_meta = StereoMeta(camera=self.camera, hfov_deg=hfov_deg)
-                    if connection is not None and new_meta != meta:
+                self.camera = self.camera_name.value
+                new_meta = None if hfov_deg is None else StereoMeta(camera=self.camera, hfov_deg=hfov_deg)
+                if new_meta != meta:
+                    if connection is not None:
                         self._close(connection)
                         connection = None
                     meta = new_meta
@@ -177,6 +183,14 @@ def connect_stereo_feed(world: pimm.World, embodiment: Embodiment, feed: StereoF
     driver = observation.source.owner
     if not isinstance(driver, StereoSource):
         raise ValueError(f'The camera {feed.camera!r} sends no stereo pairs: its driver is {type(driver).__name__}')
+    connect_stereo_source(world, driver, feed)
+
+
+def connect_stereo_source(world: pimm.World, driver: object, feed: StereoFeed) -> None:
+    """Connect ``feed`` to ``driver``, also where no observation names that camera, for example where the run reads
+    the camera through a switch. Raise where ``driver`` is not a `StereoSource`."""
+    if not isinstance(driver, StereoSource):
+        raise ValueError(f'The driver {type(driver).__name__} sends no stereo pairs')
     world.connect(driver.stereo, feed.stereo)
     world.connect(driver.stereo_meta, feed.meta)
     world.connect(feed.stereo_on, driver.stereo_on)
