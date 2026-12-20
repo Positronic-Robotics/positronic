@@ -53,7 +53,8 @@ def test_the_geometry_is_the_source_size_with_fx_in_its_pixels_and_the_baseline_
 def test_the_codec_asks_for_the_right_view_and_the_meta_of_its_camera_by_their_keys():
     needs = stated_needs(codecs.droid.instantiate().meta).observations
 
-    assert {'image.exterior', 'image.exterior.right', 'camera_meta.exterior'} <= set(needs)
+    camera = keys.EXTERIOR_IMAGE
+    assert {camera, keys.camera_output(camera, keys.RIGHT_VIEW), keys.camera_meta_of(camera)} <= set(needs)
 
 
 # A baseline in millimetres, a baseline shorter than any ZED's, and no focal length.
