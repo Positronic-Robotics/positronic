@@ -976,36 +976,43 @@ class Robot(ParkingArm):
     def _open(
         self, guard: TrossenGuard | None, asked: _Calls, should_stop: pimm.SignalReceiver, clock: pimm.Clock
     ) -> Generator[pimm.Command, None, DeviceFault | None]:
-        """Serve the arm in a session until the run stops or a ``Stop``, park it, and return its ``OVERHEAT`` fault."""
-        with _opened(self._connect, self._ip) as driver:
-            fingers = Moves[float](self.sync_grip, self.target_grip)
-            arm = _Arm(
-                driver,
-                self._ip,
-                self.sync_move,
-                self.commands,
-                fingers,
-                self.state,
-                self.grip,
-                self.setpoint,
-                should_stop,
-                clock,
-                self._base_pose,
-                self._stops,
-                guard,
-            )
-            with arm:
-                self.robot_meta.emit(bundled_trossen_model())
-                self._emit_arm_meta(guard)
-                end = yield from serve_then_park(
-                    self._serve(arm, guard, asked, should_stop),
-                    lambda stop: self._park(arm, stop, should_stop),
-                    lambda exc: exc if isinstance(exc, Stop) else None,
-                    arm=f'The driver of the arm at {self._ip}',
+        """Serve the arm in a session until the run stops or a ``Stop``, park it, and return its ``OVERHEAT`` fault. A
+        session that does not open answers each of ``asked`` with its error, and raises it."""
+        with contextlib.ExitStack() as session:
+            try:
+                driver = session.enter_context(_opened(self._connect, self._ip))
+                fingers = Moves[float](self.sync_grip, self.target_grip)
+                arm = _Arm(
+                    driver,
+                    self._ip,
+                    self.sync_move,
+                    self.commands,
+                    fingers,
+                    self.state,
+                    self.grip,
+                    self.setpoint,
+                    should_stop,
+                    clock,
+                    self._base_pose,
+                    self._stops,
+                    guard,
                 )
-                end.raise_fault()
-                arm.publish()  # last, so that the state the arm stays at goes out
-                return None if end.kept is None else self._stops.fault(end.kept)
+                session.enter_context(arm)
+            except Exception as exc:
+                for call in asked:
+                    call.set_exception(exc)
+                raise
+            self.robot_meta.emit(bundled_trossen_model())
+            self._emit_arm_meta(guard)
+            end = yield from serve_then_park(
+                self._serve(arm, guard, asked, should_stop),
+                lambda stop: self._park(arm, stop, should_stop),
+                lambda exc: exc if isinstance(exc, Stop) else None,
+                arm=f'The driver of the arm at {self._ip}',
+            )
+            end.raise_fault()
+            arm.publish()  # last, so that the state the arm stays at goes out
+            return None if end.kept is None else self._stops.fault(end.kept)
 
     def _park(self, arm: _Arm, stop: Stop | None, should_stop: pimm.SignalReceiver) -> Iterator[pimm.Command]:
         """Park the arm at rest as the stop rule says, with the ``OVERHEAT`` fault of an ``Overheat`` on the state."""
@@ -1022,6 +1029,7 @@ class Robot(ParkingArm):
 
         def hold() -> Iterator[pimm.Command]:
             logger.error(f'The arm at {self._ip} did not reach rest, so it holds where it stopped until the run stops')
+            arm.moves.errored = True  # the state says ERROR: the arm takes no move while it holds
             arm.hold()
             while not should_stop.value:
                 arm.read()

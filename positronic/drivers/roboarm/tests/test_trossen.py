@@ -1432,6 +1432,50 @@ def test_an_arm_that_cools_closes_its_session_and_a_ready_call_opens_a_new_one(w
     np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
 
 
+def test_a_ready_call_that_reopens_an_arm_whose_controller_does_not_answer_gets_the_error(world: pimm.World):
+    arm, clock, opens = FakeArm(), MockClock(), []
+
+    def connect(ip: str) -> FakeArm:
+        opens.append(ip)
+        if len(opens) > 1:
+            raise ConnectionError(f'no answer from the arm at {ip}')
+        return arm
+
+    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), connect=connect)
+    loop = driver.run(StopFlag(), clock)
+    ready, _ = _callers(world, driver)
+    _homed(loop)
+    _heat(arm, 80.0)
+    _settle(loop)
+
+    _heat(arm, 40.0)
+    clock.advance(RECHECK_S)
+    home = ready(None)
+    with pytest.raises(ConnectionError):
+        _settle(loop, 1000)
+
+    assert home.done()
+    with pytest.raises(ConnectionError, match='no answer'):
+        home.result()
+
+
+def test_an_arm_that_power_off_cannot_park_holds_where_it_stopped_with_an_error_state():
+    arm, clock = FakeArm(), MockClock()
+    driver, states, loop = _driven(arm, clock)
+    switch = ManualCommandReceiver()
+    driver.power_off._bind(switch)
+    _homed(loop)
+
+    arm.blocked = True
+    switch.push(True)
+    next(loop)
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    _settle(loop, 5)
+
+    assert arm.mode is not IDLE, 'an arm short of rest is held, not let go'
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+
+
 def test_an_arm_that_stops_hot_short_of_rest_holds_where_it_stopped():
     arm, clock = FakeArm(), MockClock()
     _, _, loop = _driven(arm, clock)
