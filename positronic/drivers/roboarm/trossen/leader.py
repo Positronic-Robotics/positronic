@@ -64,12 +64,6 @@ def _connect(ip: str) -> Any:
     return driver
 
 
-def _set_gripper_friction(driver: Any, term: float) -> None:
-    characteristics = driver.get_joint_characteristics()
-    characteristics[_GRIPPER_JOINT].friction_constant_term = term
-    driver.set_joint_characteristics(characteristics)
-
-
 class TrossenLeader:
     """One WidowX AI arm that a person moves by hand, as a ``LeaderArm``.
 
@@ -154,6 +148,12 @@ class TrossenLeader:
                 except trossen_arm.RuntimeError as exc:
                     logger.error(f'The session with the leader at {self._ip} did not close: {exc}')
 
+    @staticmethod
+    def _set_gripper_friction(driver: Any, term: float) -> None:
+        characteristics = driver.get_joint_characteristics()
+        characteristics[_GRIPPER_JOINT].friction_constant_term = term
+        driver.set_joint_characteristics(characteristics)
+
     @contextlib.contextmanager
     def _gripper_friction(self, driver: Any) -> Iterator[None]:
         """The gripper with ``gripper_friction_constant`` as its friction constant term, and the value of the arm back
@@ -162,13 +162,13 @@ class TrossenLeader:
             yield
             return
         own = driver.get_joint_characteristics()[_GRIPPER_JOINT].friction_constant_term
-        _set_gripper_friction(driver, self._friction)
+        self._set_gripper_friction(driver, self._friction)
         logger.info(f'The gripper friction constant of the leader at {self._ip} is {self._friction}, from {own}')
         try:
             yield
         finally:
             try:
-                _set_gripper_friction(driver, own)
+                self._set_gripper_friction(driver, own)
             # rules-allow: swallowed-error — an arm out of reach keeps the term until its next configuration
             except trossen_arm.RuntimeError as exc:
                 logger.error(f'The leader at {self._ip} keeps the gripper friction constant {self._friction}: {exc}')
@@ -209,7 +209,7 @@ class TrossenLeader:
                 _configure(driver, self._ip, _RECONNECT_TIMEOUT_S)
                 # A configuration loads the gripper friction constant that the controller stores
                 if self._friction is not None:
-                    _set_gripper_friction(driver, self._friction)
+                    self._set_gripper_friction(driver, self._friction)
                 self._free(driver)
                 self._failed_at = None
             return driver.get_robot_output()
