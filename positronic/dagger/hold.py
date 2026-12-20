@@ -163,7 +163,7 @@ class _Hold:
         if owner == control.NO_SOURCE:
             self._merge(self._sent, commands)
             return _RigCommands(dict(commands))
-        switched = owner is not None and self._owner is not None and (owner != self._owner or self._released)
+        switched = owner is not None and (self._released or (self._owner is not None and owner != self._owner))
         was_holding, cause = self._holding, None
         if owner is not None:
             self._owner, self._released = owner, False

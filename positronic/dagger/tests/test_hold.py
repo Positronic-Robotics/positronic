@@ -298,6 +298,13 @@ def test_a_base_after_a_claim_of_the_manager_with_no_commands_holds_until_its_co
     assert _events(steps) == {1: [claimed], 3: [{'kind': 'hold', 'source': B, 'cause': _FAR}]}
 
 
+def test_the_first_command_after_a_claim_at_the_start_of_the_run_holds_while_it_is_over_the_step_limit():
+    claim, teleop = {CLAIM: True}, {ROBOT_COMMAND: _joints(1.0, 1.0)}
+    steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}], [claim, teleop], [{_Q: [0.0, 0.0]}] * 2)
+    assert _sources(steps) == [NO_SOURCE, NO_SOURCE]
+    assert [step.commands for step in steps] == [{}, {}]
+
+
 def test_a_grip_command_of_the_new_owner_within_the_step_limit_does_not_let_its_first_pose_command_pass_unchecked():
     teleop = {ROBOT_COMMAND: _joints(1.0, 1.0), TARGET_GRIP: 0.6}
     grip = {TARGET_GRIP: 0.6}
