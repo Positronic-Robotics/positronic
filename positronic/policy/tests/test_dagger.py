@@ -66,6 +66,23 @@ def test_manager_owns_whole_robot_until_release_and_base_stays_current(runtime):
     assert base.closed and manager.closed
 
 
+def test_a_manager_that_claims_the_robot_with_no_commands_holds_it_as_no_source(runtime: Executor):
+    base = Script(*(Step({'joint': i}, 20) for i in range(4)))
+    claim = {keys.CLAIM: True}
+    manager = Script(Step(claim, 10), Step(claim, 10), Step({'left.pose': 2, **claim}, 10), Step({}, 10))
+    hold = control.Event(kind='hold', source='manager', cause='the manager claims the robot and sends no command')
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        held = {SOURCE: control.NO_SOURCE, 'manager.claim': True}
+        assert run.send({}) == Step(
+            {}, 10, {**held, 'shadow.base.joint': 0, control.CONTROL_EVENT: control.encode_events([hold])}
+        )
+        assert run.send({}) == Step({}, 10, {**held, 'shadow.base.joint': 1})
+        assert run.send({}) == Step(
+            {'left.pose': 2}, 10, {SOURCE: 'manager', 'manager.claim': True, 'shadow.base.joint': 2}
+        )
+        assert run.send({}) == Step({'joint': 3}, 10, {SOURCE: 'base'})
+
+
 def test_the_commands_of_a_base_that_is_not_selected_are_its_shadow_as_plain_values(runtime):
     command = JointPosition(np.array([0.1, 0.2]), mode=PositionControl(stiffness=(5.0, 6.0)))
     base_commands = {robot_keys.ROBOT_COMMAND: command, robot_keys.TARGET_GRIP: 0.5}

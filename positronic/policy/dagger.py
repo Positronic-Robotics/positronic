@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping
 
 from positronic.policy.base import Policy, Step
+from positronic.policy.keys import CLAIM
 from positronic.policy.needs import stated_needs
 from positronic.policy.selector import Mix, Role, Selector, Source
 
@@ -11,7 +12,8 @@ MANAGER = 'manager'
 
 
 class Dagger(Selector):
-    """A selector of a ``base`` driver and a ``manager`` helper. The manager drives a step when it sends commands."""
+    """A selector of a ``base`` driver and a ``manager`` helper. The manager drives a step when it sends commands or
+    claims the robot (``keys.CLAIM``). A claim with no commands holds the robot."""
 
     TYPE = 'dagger'
 
@@ -21,7 +23,7 @@ class Dagger(Selector):
         super().__init__(
             Source(BASE, Role.DRIVER, base),
             Source(MANAGER, Role.HELPER, manager),
-            pick=lambda steps: MANAGER if steps[MANAGER].commands else BASE,
+            pick=lambda steps: MANAGER if steps[MANAGER].commands or steps[MANAGER].outputs.get(CLAIM) else BASE,
         )
 
 
