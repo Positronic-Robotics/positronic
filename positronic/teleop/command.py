@@ -145,7 +145,7 @@ class _Headset(pimm.ControlSystem):
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
     def _send_view(self) -> None:
-        view = self._service.headset_view(camera=not self._text_only, task=not self._task_hidden)
+        view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
         self.view.emit(view.image)
         state, cameras = self._service.page_snapshot()
         page_state = PageState(

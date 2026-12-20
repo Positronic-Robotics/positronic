@@ -374,8 +374,7 @@ class TeleopService:
     FEED_SEC = 2.0
     # The most recent images of one camera that `camera_feeds` counts.
     FEED_MAX_IMAGES = 512
-    # A session with the stereo camera waits this long for its first stereo pair. The view shows the pair while it is
-    # younger than `FEED_SEC`.
+    # A session with the stereo camera waits this long for a stereo pair younger than `FEED_SEC`.
     STEREO_WAIT_SEC = 5.0
 
     def __init__(
@@ -845,9 +844,11 @@ class TeleopService:
             for name in images:
                 self._arrivals.setdefault(name, deque(maxlen=self.FEED_MAX_IMAGES)).append(now)
 
-    def take_stereo(self, pair: np.ndarray, hfov_deg: float) -> None:
-        """Take a stereo pair of the stereo camera: an RGB image with the left eye on the left and the right eye on the
-        right, each ``hfov_deg`` degrees wide."""
+    def take_stereo(self, name: str, pair: np.ndarray, hfov_deg: float) -> None:
+        """Take a stereo pair of camera ``name``: an RGB image with the left eye on the left and the right eye on the
+        right, each ``hfov_deg`` degrees wide. Raise ``ValueError`` for a camera other than the stereo camera."""
+        if name != self.stereo_camera:
+            raise ValueError(f'the teleop service shows {self.stereo_camera} in stereo, not {name}')
         if pair.ndim != 3 or pair.shape[2] != 3 or pair.shape[1] % 2:
             raise ValueError(f'a stereo pair is an RGB image of two eyes side by side, got the shape {pair.shape}')
         if not 0 < hfov_deg < 180:
@@ -866,7 +867,7 @@ class TeleopService:
             return
         deadline = time.monotonic() + self.STEREO_WAIT_SEC
         with self._changed:
-            while not self._stopping and not cancelled.is_set() and not self._stereo_fresh():
+            while not self._stopping and not cancelled.is_set() and not self._stereo_recent():
                 if (left := deadline - time.monotonic()) <= 0:
                     raise StereoNotFed(
                         f'the teleop service shows {self.stereo_camera} in stereo, and no stereo pair of it came in '
@@ -876,7 +877,7 @@ class TeleopService:
         if self._stopping or cancelled.is_set():
             raise PreparationCancelled('the session closed before the stereo pair came')
 
-    def _stereo_fresh(self) -> bool:
+    def _stereo_recent(self) -> bool:
         """The last stereo pair is younger than ``FEED_SEC``. Hold the lock."""
         return self._stereo is not None and time.monotonic() - self._stereo.taken_at < self.FEED_SEC
 
@@ -1044,7 +1045,7 @@ class TeleopService:
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
         takeover: tuple[str, ...]
-        # The last stereo pair while it is younger than `FEED_SEC`
+        # The last stereo pair. Its left eye is the image of the stereo camera in ``images``.
         stereo: _StereoPair | None
 
     def view_text(self, task: bool = True) -> ViewText:
@@ -1053,15 +1054,11 @@ class TeleopService:
             snapshot = self._view_snapshot()
         return self._text_of(snapshot, task)
 
-    def view(self, camera: bool = True, task: bool = True) -> np.ndarray:
-        """The image of `headset_view`."""
-        return self.headset_view(camera, task).image
-
-    def headset_view(self, camera: bool = True, task: bool = True) -> HeadsetView:
+    def view(self, camera: bool = True, task: bool = True) -> HeadsetView:
         """The view for the headset: the camera image of a running trial, or black with no ``camera``, with
-        `view_text` on it. With more than one camera, a column on the right shows the other cameras. While a running
-        trial shows the stereo camera and its stereo pair comes, the view has the two eyes side by side in place of the
-        camera image, with its `StereoLayout`."""
+        `view_text` on it. With more than one camera, a column on the right shows the other cameras. The stereo camera
+        shows as the last stereo pair: while a running trial shows it, the view has the two eyes side by side, with its
+        `StereoLayout`, and else the column shows its left eye."""
         with self._locked():  # It copies the state that the view shows, with one image reference for each camera.
             snapshot = self._view_snapshot()
         text = self._text_of(snapshot, task)
@@ -1085,8 +1082,10 @@ class TeleopService:
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
-        images = dict(self._images)
-        stereo = self._stereo if self._stereo_fresh() else None
+        images = {name: image for name, image in self._images.items() if name != self.stereo_camera}
+        stereo = self._stereo
+        if self.stereo_camera is not None and stereo is not None:
+            images[self.stereo_camera] = stereo.pair[:, : stereo.pair.shape[1] // 2]
         return self._ViewSnapshot(
             state, shown, answered, controls, connection_lost, names, images, self._help, tuple(self._takeover), stereo
         )
