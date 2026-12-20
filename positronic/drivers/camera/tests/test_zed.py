@@ -1215,3 +1215,23 @@ def test_a_mono_camera_refuses_a_bound_stereo_channel(zed_module: types.ModuleTy
 
     with pytest.raises(RuntimeError, match='no stereo channel'):
         _drive(camera.run(StopFlag(), clock), clock, until=0.1)
+
+
+def test_a_failed_side_by_side_retrieve_is_logged_and_the_frames_go_on(
+    zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+    retrieve = FakeCamera.retrieve_image
+    monkeypatch.setattr(
+        FakeCamera,
+        'retrieve_image',
+        lambda fake, image, view: ErrorCode.FAILURE if view == 'side_by_side' else retrieve(fake, image, view),
+    )
+
+    _drive(camera.run(StopFlag(), clock), clock, until=0.1)
+
+    assert len(_frame_times(frames)) > 1 and not pairs.emitted
+    assert 'gave no side-by-side image: ErrorCode.FAILURE' in caplog.text

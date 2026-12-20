@@ -500,7 +500,10 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
 
     def _emit_stereo(self, camera: 'sl.Camera', capture_ns: int) -> None:
         pair = sl.Mat()
-        if camera.retrieve_image(pair, sl.VIEW.SIDE_BY_SIDE) != sl.ERROR_CODE.SUCCESS:
+        result = camera.retrieve_image(pair, sl.VIEW.SIDE_BY_SIDE)
+        if result != sl.ERROR_CODE.SUCCESS:
+            # `frame` and the depth of this grab went out, so the camera keeps running and only this pair is lost
+            logger.error('Camera %s gave no side-by-side image: %s', self._serial_number, result)
             return
         self._stereo_adapter = NumpySMAdapter.lazy_init(pair.get_data()[:, :, [2, 1, 0]], self._stereo_adapter)
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(camera, capture_ns))
