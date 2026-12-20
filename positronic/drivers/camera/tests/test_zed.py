@@ -15,7 +15,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME
+from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -308,6 +308,8 @@ class DroppingSdk:
 LEFT_CX, RIGHT_CX, CY = 656.0, 640.0, 359.5
 # The image size of each rectified lens that `FakeCamera` gives
 LENS_SIZE = (1280, 720)
+# The distance between the lenses that the fake SDK calibrates, in metres
+BASELINE_M = 0.12
 
 
 def _lens(opens: int, cx: float) -> types.SimpleNamespace:
@@ -359,7 +361,9 @@ class FakeCamera:
     def get_camera_information(self) -> types.SimpleNamespace:
         assert self.opened_at is not None and self.closed_at is None, 'camera information of a camera that is not open'
         calibration = types.SimpleNamespace(
-            left_cam=_lens(self._opens, LEFT_CX), right_cam=_lens(self._opens, RIGHT_CX)
+            left_cam=_lens(self._opens, LEFT_CX),
+            right_cam=_lens(self._opens, RIGHT_CX),
+            get_camera_baseline=lambda: BASELINE_M,
         )
         return types.SimpleNamespace(
             camera_model=self._sdk.model, camera_configuration=types.SimpleNamespace(calibration_parameters=calibration)
@@ -563,11 +567,11 @@ def test_a_ready_call_reopens_a_lost_camera_and_answers_once_a_frame_arrives(zed
     assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
 
 
-def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
-    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]]}
+def _matrix(focal: float, cx: float) -> dict[str, typing.Any]:
+    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]], BASELINE: BASELINE_M}
 
 
-def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
+def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_at_that_open(
     zed_module: types.ModuleType, world: pimm.World
 ):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
@@ -587,7 +591,7 @@ def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
     ('view', 'sent'), [('right', [_matrix(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
 )
 def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
-    zed_module: types.ModuleType, view: str, sent: list[dict[str, list[list[float]]]]
+    zed_module: types.ModuleType, view: str, sent: list[dict[str, typing.Any]]
 ):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
     camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, view=view)
