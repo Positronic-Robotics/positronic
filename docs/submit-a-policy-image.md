@@ -76,8 +76,7 @@ Other models:
 
 Approximate values, from one run of each image in October 2026. A later build of an image can use
 different values. The platform gives an image 24 GB of GPU memory unless its endpoint states a larger
-need ([GPU memory](#gpu-memory)). The last two images need more, so a competition run of them does
-not fit.
+need ([GPU memory](#gpu-memory)). The last two images need more.
 
 | Image | Disk, pulled image | Memory, test without a GPU | GPU memory |
 |---|---|---|---|
@@ -285,9 +284,9 @@ uv run positronic eval run --eval=<eval> \
    answer. A 25 GB image takes about 10 minutes to pull.
 6. It opens one WebSocket session per episode at `/api/v1/session`, with the bearer token and the
    endpoint's `query`, if it states one ([Session params](#session-params)). A
-   competition run plays up to 12 episodes at the same time, so up to 12 sessions are open at the same
-   time. The server must answer all of them, with one state for each session. A plan outside the
-   competition can state a lower count ([Session limit](#session-limit)).
+   run plays up to 12 episodes at the same time, so up to 12 sessions are open at the same
+   time. The server must answer all of them, with one state for each session. A plan can state a
+   lower count ([Session limit](#session-limit)).
 7. It fails the run with `policy_setup_crash` if a route refuses the run's own token. The vendor
    servers read `AUTH_TOKEN` and check it. A server of your own may check it or ignore it.
 8. The GPU is one `1g.24gb` slice of an RTX PRO 6000: 24192 MiB of VRAM and a quarter of the card's
@@ -429,8 +428,7 @@ bytes. The platform then gives the run the smallest slice that holds it:
 
 `nvidia-smi` reports MiB. Convert a peak you measured with MiB × 2^20 / 10^9, round up, and add
 headroom. The largest slice depends on the GPU the run is placed on. A need that no slice of that GPU
-holds is refused when you submit. A competition run keeps the published slice: a competition plan
-whose `min_vram_gb` is more than 25 is refused. A run that dies when it runs out of GPU memory names
+holds is refused when you submit. A run that dies when it runs out of GPU memory names
 `min_vram_gb` in its failure.
 
 `positronic eval run --min-vram-gb=40` states it beside `--policy-image`. A plan file states it on
@@ -481,8 +479,7 @@ wrong.
 An `image` endpoint may state `max_concurrent_sessions`: the most sessions the platform holds open to
 the image at the same time, an integer of 1 or more. A server that answers one session at a time
 states 1. The platform then plays fewer episodes at the same time, and the run takes longer. With no
-value, a run may open up to 12 sessions. A competition run keeps the published count: a competition
-plan that states `max_concurrent_sessions` is refused.
+value, a run may open up to 12 sessions.
 
 ```yaml
 endpoints:
@@ -499,7 +496,7 @@ An `image` endpoint may state `query`: the params the platform puts on each sess
 `horizon_sec=0.5`. One image then runs with another setting and no rebuild. A positronic server reads
 each value as a JSON literal and applies it to its pipeline config, and it refuses a param that the
 pipeline does not take. The query has no leading `?` and holds visible ASCII only: write a space as
-`%20` and `#` as `%23`. A competition run may state a query too.
+`%20` and `#` as `%23`.
 
 ```yaml
 endpoints:
@@ -538,12 +535,6 @@ uv run positronic eval list
 - `positronic eval catalog` prints the evals your key may name, and the tasks each one runs. The
   catalog changes, so read the names from it. Start with the smallest eval it offers: it answers
   whether the image serves at all.
-- A competition submission needs an entry from your team:
-  [Enter the competition](nebius-competition.md#enter-the-competition).
-- `users.me` reports your quota. A competition submission counts against a daily limit:
-  [Submissions per day](nebius-competition.md#submissions-per-day). An
-  [eval plan](../client/README.md#eval-plans) for the lab rig, a real robot, does not count against
-  it.
 
 ## Read the outcome
 
