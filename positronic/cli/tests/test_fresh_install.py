@@ -231,6 +231,7 @@ DOCUMENTED_COMMANDS = {
         'run',
         '--eval=fake.smoke',
         '--policy-image=org/policy:v1',
+        '--org=acme',
     ],
     'eval-run-on-the-rig': [
         'uv',

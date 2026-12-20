@@ -196,7 +196,7 @@ mkdir -p ~/.config/positronic
 install -m 600 /dev/null ~/.config/positronic/registry-password
 printf 'Registry token: '; IFS= read -rs token; echo        # paste the token at the prompt
 printf %s "$token" > ~/.config/positronic/registry-password; unset token
-uv run positronic eval run --eval=<eval> \
+uv run positronic eval run --eval=<eval> --org=<org> \
     --policy-image=<registry>/<you>/<image>@sha256:<digest> \
     --registry-username=<user> \
     --registry-password-file=~/.config/positronic/registry-password
@@ -249,7 +249,7 @@ hours, so make a new password just before you submit:
 mkdir -p ~/.config/positronic
 install -m 600 /dev/null ~/.config/positronic/registry-password
 aws ecr get-login-password --region <region> > ~/.config/positronic/registry-password
-uv run positronic eval run --eval=<eval> \
+uv run positronic eval run --eval=<eval> --org=<org> \
     --policy-image=<account>.dkr.ecr.<region>.amazonaws.com/<repository>@sha256:<digest> \
     --registry-username=AWS \
     --registry-password-file=~/.config/positronic/registry-password
@@ -516,20 +516,23 @@ client at the version it pins. Run them from the checkout:
 uv run platform-register --alias="<display name>"      # a device sign-in; prints the key once
 export POSITRONIC_PLATFORM_API_KEY=<the key it printed>
 uv run positronic eval catalog                          # the evals your key may name
-uv run positronic eval run --eval=<eval> \
+uv run positronic eval run --eval=<eval> --org=<org> \
     --policy-image=docker.io/<you>/<image>@sha256:<digest> \
     --transaction-key=<a name for this attempt>
 uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 ```
 
+- `--org` names the organization that the run is for. Each account has a personal organization.
+  [Credits and billing](credits-and-billing.md) tells what a run costs. The command refuses a policy
+  image with no `--org`.
 - Pin by digest. A tag is resolved at submission, so a tag can name bytes you did not test.
 - A private image adds `--registry-username` and `--registry-password-file`; see
   [A private image](#a-private-image).
 - `--policy-query=horizon_sec=0.5` states the session params of the image; see
   [Session params](#session-params).
-- `--min-vram-gb=40` states the GPU memory the image needs. A private run (`--org`) then gets a
-  larger slice; see [GPU memory](#gpu-memory).
+- `--min-vram-gb=40` states the GPU memory the image needs. The run then gets a larger slice; see
+  [GPU memory](#gpu-memory).
 - Reuse the transaction key on a retry. The same key returns the original submission; a retry
   without one spends quota again. The same key with a different request is refused as a conflict.
 - `positronic eval catalog` prints the evals your key may name, and the tasks each one runs. The
