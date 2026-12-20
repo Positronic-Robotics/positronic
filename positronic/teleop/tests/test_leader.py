@@ -12,13 +12,16 @@ def test_a_follower_follows_only_after_the_clutch_and_once_its_leader_is_near():
     assert not follow.on and not follow.waiting
 
     follow.wait()
+    assert follow.gap is None
     far = np.array([0.0, 0.5, -0.5, 0.0, 0.2, 0.3])
     follow.meet(far, FOLLOWER)
     assert follow.waiting and not follow.on
+    assert follow.gap == pytest.approx(0.3)
 
     near = np.array([0.05, 0.45, -0.45, 0.0, 0.25, 0.08])
     follow.meet(near, FOLLOWER)
     assert follow.on and not follow.waiting
+    assert follow.gap is None
 
     follow.turn_off()
     assert not follow.on and not follow.waiting

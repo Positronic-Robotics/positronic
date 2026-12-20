@@ -149,6 +149,14 @@ HEADSET_LAYOUT: Mapping[str, Mapping[Control, Button]] = MappingProxyType({
 })
 
 
+# The name in the view of each control of the right controller, for a controller in the hand
+HEADSET_CONTROL_NAMES: Mapping[Control, str] = MappingProxyType({
+    Control.CLUTCH: 'A',
+    Control.CONFIRM: 'B',
+    Control.CANCEL: 'the stick',
+})
+
+
 class ControlMap:
     """The controls of one device as the answers and the events of a session.
 
@@ -401,6 +409,7 @@ class TeleopService:
     turns following off. An arm that waits follows once its leader is within ``meet_rad`` of it at each joint
     (`LeaderFollow`). A station with no pedal turns the clutch on and off with a key in the window
     (`press_clutch_key`): the clutch holds ``key_delay_sec`` after a press, and the next press releases it at once.
+    ``control_names`` names each control in the view, such as the pedal that gives it.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -446,6 +455,7 @@ class TeleopService:
         leaders: Mapping[str | None, LeaderArm] | None = None,
         meet_rad: float = 0.1,
         key_delay_sec: float = 10.0,
+        control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -509,6 +519,11 @@ class TeleopService:
         self._key_clutch = KeyClutch(key_delay_sec)
         # Whether the key clutch held at the previous frame
         self._key_held = False
+        if missing := {Control.CLUTCH, Control.CONFIRM} - control_names.keys():
+            raise ValueError(f'control_names must name the clutch and confirm, got no name for {sorted(missing)}')
+        self._control_names = dict(control_names)
+        # The button that turns control on and off, by controller. A leader trial takes it from the right controller.
+        self._clutch_names = {LEFT: 'X', RIGHT: self._control_names[Control.CLUTCH]}
         self._binds = served_address
         self._auth_token = auth_token
         self.stereo_pitch_deg = stereo_pitch_deg
@@ -1106,7 +1121,7 @@ class TeleopService:
         others: Sequence[tuple[str, np.ndarray | None]] = (),
     ) -> np.ndarray:
         """``image``, or a black image, with ``lines`` of text or badges at its top and the smaller ``footer`` at its
-        bottom. Each line of text wraps to the width of the main camera.
+        bottom. Each line of text and each badge wraps to the width of the main camera.
 
         With ``others``, the view has a column on its right with one named cell for each of them, and ``image`` fits
         the left part of the view size.
@@ -1124,9 +1139,9 @@ class TeleopService:
             view = np.array(image, dtype=np.uint8, order='C')
         bottom, main_width = view.shape[0], width if others else view.shape[1]
         rows = [
-            row
+            Badge(row, line.colour) if isinstance(line, Badge) else row
             for line in lines
-            for row in ([line] if isinstance(line, Badge) else cls._wrapped(line, 0.75, main_width - 20))
+            for row in cls._wrapped(line.text if isinstance(line, Badge) else line, 0.75, main_width - 20)
         ]
         for number, row in enumerate(rows):
             if isinstance(row, Badge):
@@ -1179,6 +1194,8 @@ class TeleopService:
         controls: tuple[tuple[str | None, bool], ...]
         # The arms whose control went off because no controller data came
         connection_lost: frozenset[str | None]
+        # Each arm that waits for its leader, and its largest joint gap in radians, or None before the first check
+        waits: Mapping[str | None, float | None]
         names: tuple[str, ...]
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
@@ -1221,6 +1238,7 @@ class TeleopService:
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
+        waits = {arm: follow.gap for arm, follow in self._follows.items() if follow.waiting}
         stereo_camera = self._stereo_camera
         images = {name: image for name, image in self._images.items() if name != stereo_camera}
         stereo = None if stereo_camera is None else self._stereo.get(stereo_camera)
@@ -1233,6 +1251,7 @@ class TeleopService:
             answered,
             controls,
             connection_lost,
+            waits,
             names,
             images,
             self._help,
@@ -1241,17 +1260,26 @@ class TeleopService:
             stereo,
         )
 
-    def _control_lines(
-        self, controls: Sequence[tuple[str | None, bool]], connection_lost: frozenset[str | None]
-    ) -> list[Badge]:
+    def _control_lines(self, snapshot: _ViewSnapshot) -> list[Badge]:
         """The state of the clutch of each arm and the button that changes it, on the colour of the state. The line of
-        an arm in ``connection_lost`` names that cause."""
+        an arm in ``connection_lost`` names that cause, and the line of an arm that waits for its leader names the
+        gap."""
         lines = []
-        for arm, on in controls:
+        connection_lost = snapshot.connection_lost
+        for arm, on in snapshot.controls:
             name = self._arm_name(arm)
-            clutch = self.CLUTCH_BUTTONS[ARM_CONTROLLERS[arm]]
-            to_off, to_on = ('release the pedal', 'hold the pedal') if self.leaders else (clutch, clutch)
-            if on:
+            clutch = self._clutch_names[RIGHT if self.leaders else ARM_CONTROLLERS[arm]]
+            if self.leaders:
+                to_off, to_on = f'release {clutch}', f'hold {clutch}'
+            else:
+                to_off, to_on = clutch, clutch
+            if arm in snapshot.waits:
+                gap = snapshot.waits[arm]
+                apart = '' if gap is None else f', {gap:.2f} rad apart'
+                lines.append(
+                    Badge(f'{name} waits: move the leader to the arm{apart} ({to_off}: off)', self.WAIT_COLOUR)
+                )
+            elif on:
                 lines.append(Badge(f'{name} on ({to_off}: off)', self.CONTROL_ON_COLOUR))
             else:
                 cause = ': connection lost' if arm in connection_lost else ''
@@ -1264,6 +1292,24 @@ class TeleopService:
             return 'both controllers'
         return f'the {ARM_CONTROLLERS[next(iter(arms))]} controller'
 
+    def _ready_lines(self) -> tuple[str, ...]:
+        """The lines of a trial that waits for Ready."""
+        stick = self._control_names.get(Control.CANCEL)
+        cancel = () if stick is None else (f'Press {stick}: Cancel',)
+        return (f'Press {self._control_names[Control.CONFIRM]}: Ready', *cancel)
+
+    def _answer_line(self) -> str:
+        """The line that tells how to answer an approve request."""
+        stick = self._control_names.get(Control.CANCEL)
+        no = '' if stick is None else f'. Press {stick}: No'
+        return f'Press {self._control_names[Control.CONFIRM]}: Yes{no}'
+
+    def _end_line(self) -> str:
+        """The line of a running trial that tells how to end it."""
+        stick = self._control_names.get(Control.CANCEL)
+        give_up = '' if stick is None else f'. Hold {stick}: Give up'
+        return f'Hold {self._control_names[Control.CONFIRM]}: Complete{give_up}'
+
     def _text_of(self, snapshot: _ViewSnapshot, task: bool) -> ViewText:
         footer = (CAMERA_HINT,)
         match snapshot.state.phase:
@@ -1271,13 +1317,16 @@ class TeleopService:
                 return ViewText(('Waiting for a trial',), footer)
             case Phase.READY_WAIT:
                 if snapshot.takeover:
-                    clutch = (
-                        'A takes both arms or hands them back'
+                    clutch = self._control_names[Control.CLUTCH]
+                    clutch = clutch[:1].upper() + clutch[1:]
+                    clutch += (
+                        ' takes both arms or hands them back'
                         if len(snapshot.takeover) > 1
-                        else 'A takes control or hands it back'
+                        else ' takes control or hands it back'
                     )
-                    return ViewText(('B: Ready. The model starts.', clutch, 'Stick: Cancel'), footer)
-                return ViewText(('Human trial', 'B: Ready', 'Stick: Cancel'), footer)
+                    ready, *cancel = self._ready_lines()
+                    return ViewText((f'{ready}. The model starts.', clutch, *cancel), footer)
+                return ViewText(('Human trial', *self._ready_lines()), footer)
             case Phase.ENDED:
                 if snapshot.takeover:
                     line = 'The trial ended'
@@ -1290,30 +1339,31 @@ class TeleopService:
         if not snapshot.answered:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         request: tuple[str | Badge, ...] = ()
-        ends: tuple[str, ...] = ('Hold B: Complete. Hold the stick: Give up',)
+        ends: tuple[str, ...] = (self._end_line(),)
         if snapshot.help is not None:
             approve = snapshot.help.request.kind is HelpKind.APPROVE
-            how = 'Press B: Yes. Press the stick: No' if approve else 'Control on: help. Control off: hand back'
+            how = self._answer_line() if approve else 'Control on: help. Control off: hand back'
             request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason, how)
             # A press of B or of the stick answers an approve request, so it does not hold.
             ends = () if approve else ends
         if snapshot.takeover:
+            clutch = self._control_names[Control.CLUTCH]
             controls = [
-                Badge('Operator selected. Press A to hand back.', self.CONTROL_ON_COLOUR)
+                Badge(f'Operator selected. Press {clutch} to hand back.', self.CONTROL_ON_COLOUR)
                 if snapshot.state.control
-                else Badge('Model selected. Press A to take over.', self.CONTROL_OFF_COLOUR)
+                else Badge(f'Model selected. Press {clutch} to take over.', self.CONTROL_OFF_COLOUR)
             ]
         else:
-            controls = self._control_lines(snapshot.controls, snapshot.connection_lost)
+            controls = self._control_lines(snapshot)
         lines = (*request, *controls, *ends)
         return ViewText((snapshot.state.task, *lines) if task else lines, footer)
 
-    # The RGB colour behind the control line of an arm whose control is on, and off, and behind a help request
+    # The RGB colour behind the control line of an arm whose control is on, off, or waits for its leader, and behind a
+    # help request
     CONTROL_ON_COLOUR = (6, 214, 160)
     CONTROL_OFF_COLOUR = (255, 209, 102)
+    WAIT_COLOUR = (17, 138, 178)
     HELP_COLOUR = (239, 71, 111)
-    # The button that turns control on and off, by controller
-    CLUTCH_BUTTONS = {LEFT: 'X', RIGHT: 'A'}
 
     def _shown_camera(self) -> str | None:
         """The camera that the headset shows. Hold the lock."""
@@ -1615,7 +1665,7 @@ class TeleopService:
         """Apply clutch presses and return a target and a grip only while the controller drives the arm. Hold the
         lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
-        name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[controller]
+        name, clutch = self._arm_name(arm), self._clutch_names[controller]
         pose = None if sample is None else sample.poses.get(controller)
         buttons = None if sample is None else sample.buttons.get(controller)
         target = None if pose is None else tracker.update(pose)

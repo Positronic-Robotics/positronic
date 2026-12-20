@@ -1,9 +1,9 @@
 """The window of the teleop service on the station screen: a page that a browser on the station shows.
 
-It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. It also tells each stereo
-feed of the run (`StereoFeed`) whether the service asks for its pairs, and takes the pairs, on a websocket. Ready comes
-only from the headset or the phone. With leader arms, the space key turns the clutch on and off
-(`TeleopService.press_clutch_key`).
+It tells the station that a trial is human, shows the lines of the view, takes Cancel, and shows the cameras of the run.
+It also tells each stereo feed of the run (`StereoFeed`) whether the service asks for its pairs, and takes the pairs, on
+a websocket. Ready comes only from the headset, the phone or the pedal. With leader arms, the space key turns the clutch
+on and off (`TeleopService.press_clutch_key`).
 """
 
 import asyncio
@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.status import WS_1008_POLICY_VIOLATION
 
-from .service import NoLeaderTrial, NotWaiting, Phase, TeleopService
+from .service import Badge, NoLeaderTrial, NotWaiting, Phase, TeleopService
 from .stereo import STEREO_PATH, StereoMeta, StereoSwitch
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
@@ -43,6 +43,8 @@ class WindowStatus(BaseModel):
     clutch_key: bool
     # The time until the key clutch holds, 0 while it holds, or None while it is off
     clutch_in: float | None
+    # The lines of the headset view with no task: what to press, and the state of each arm
+    lines: list[str]
 
 
 def _decoded_rgb(jpeg: bytes) -> np.ndarray:
@@ -97,6 +99,7 @@ def window_app(service: TeleopService) -> FastAPI:
             tracked=state.tracked,
             clutch_key=bool(service.leaders),
             clutch_in=state.key_clutch_in,
+            lines=[line.text if isinstance(line, Badge) else line for line in service.view_text(task=False).lines],
         )
 
     @app.get('/')

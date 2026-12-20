@@ -10,6 +10,7 @@
     #control { font-size: 20px; margin-bottom: 8px; }
     #clutch-key { font-size: 28px; margin-bottom: 8px; }
     #task { font-size: 20px; margin-bottom: 16px; }
+    #lines { font-size: 20px; margin-bottom: 16px; }
     #no-controller-data { font-size: 22px; margin-bottom: 16px; padding: 8px 12px; background: #ffd166; color: #111; }
     button { font-size: 22px; padding: 12px 28px; margin-right: 12px; }
     #error { color: #f88; min-height: 1.5em; }
@@ -24,6 +25,7 @@
   <div id="control"></div>
   <div id="clutch-key"></div>
   <div id="task"></div>
+  <div id="lines"></div>
   <div id="no-controller-data" hidden>
     The service gets no controller data from the headset or the phone. On its page, press ENTER VR. If the page shows
     EXIT VR, press it, reload the page, and press ENTER VR again.
@@ -42,13 +44,13 @@
     const STATE = {
       [PHASE.idle]: 'Waiting for a trial',
       [PHASE.headsUp]: 'Waiting for a trial',
-      [PHASE.readyWait]: 'Human trial: put on the headset, then press Ready on the headset or the phone',
+      [PHASE.readyWait]: 'Human trial',
       [PHASE.running]: 'Task running',
       [PHASE.ended]: 'The trial ended: give the verdict on the console',
     };
     // The fields of `/status`, as the server names them. `parseStatus` reads them once.
     const STATUS_FIELD = {
-      phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked',
+      phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked', lines: 'lines',
       clutchKey: 'clutch_key', clutchIn: 'clutch_in',
     };
     function parseStatus(json) {
@@ -81,6 +83,11 @@
         : status.clutchIn > 0 ? `The clutch holds in ${Math.ceil(status.clutchIn)} s. Space: off`
         : 'The clutch holds. Space: off';
       document.getElementById('task').textContent = status.task;
+      document.getElementById('lines').replaceChildren(...status.lines.map((line) => {
+        const row = document.createElement('div');
+        row.textContent = line;
+        return row;
+      }));
       const waiting = status.phase === PHASE.readyWait;
       document.getElementById('cancel').disabled = !waiting;
       document.getElementById('no-controller-data').hidden = !(waiting || running) || status.tracked;

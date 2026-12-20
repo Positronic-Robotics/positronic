@@ -4,6 +4,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 import pimm
@@ -20,14 +21,22 @@ logger = logging.getLogger(__name__)
 KeysDown = Callable[[], set[str]]
 
 
+class PedalPosition(StrEnum):
+    """Where a pedal stands among the pedals of its unit, as the operator names it."""
+
+    LEFT = 'the left pedal'
+    CENTRE = 'the centre pedal'
+    RIGHT = 'the right pedal'
+
+
 @dataclass(frozen=True)
 class PedalKey:
-    """One pedal: the key that it sends, as the Linux input layer names it, the control that it gives, and its name for
-    the operator."""
+    """One pedal: the key that it sends, as the Linux input layer names it, the control that it gives, and where it
+    stands."""
 
     key: str
     control: Control
-    name: str
+    position: PedalPosition
 
 
 @contextlib.contextmanager
@@ -64,9 +73,9 @@ class Pedal(pimm.ControlSystem):
         self._open = open_pedal
         self.controls = pimm.ControlSystemEmitter(self)
 
-    def name_of(self, control: Control) -> str | None:
-        """The name of the pedal that gives ``control``, or None when no pedal gives it."""
-        return next((pedal.name for pedal in self._pedals if pedal.control is control), None)
+    def names(self) -> dict[Control, PedalPosition]:
+        """The pedal that gives each control."""
+        return {pedal.control: pedal.position for pedal in self._pedals}
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         presses = dict.fromkeys(self._controls.values(), 0)
