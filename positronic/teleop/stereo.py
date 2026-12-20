@@ -1,8 +1,8 @@
 """The stereo pairs of one camera, from the run to the teleop service on the same host.
 
 `StereoFeed` runs in the world of the run and sends each pair as one JPEG to ``STEREO_PATH`` of the service window,
-with the `StereoMeta` of the camera in the query. `connect_stereo_feed` connects it to the driver of its camera. A
-recording does not hold the pairs.
+with the `StereoMeta` of the camera in the query. `connect_stereo_feed` connects it to the driver of its camera, and
+a recording does not hold the pairs.
 """
 
 import logging
