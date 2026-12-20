@@ -4988,6 +4988,26 @@ def test_a_session_that_drops_before_its_second_frame_resumes_with_no_second_rea
     assert connection.frame(FRAME_REQUEST) == {}
 
 
+def test_a_session_with_a_stereo_camera_and_no_stereo_pair_fails_and_leaves_the_dropped_trial_to_resume(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    runtime: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(TeleopService, 'STEREO_WAIT_SEC', 0.2)
+    websocket, session_id = _raw_session(service, socket_path)
+    _frames(websocket, session_id, count=1)
+    _drop(websocket)
+    refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
+    with pytest.raises(RuntimeError, match=refusal):
+        runtime.start(_policy(socket_path, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE))
+    connection = connect(socket_path)
+    connection.wait_open()
+    assert service.phase is Phase.RUNNING
+    assert connection.frame(FRAME_REQUEST) == {}
+
+
 def test_a_resumed_trial_keeps_its_clutch(service, socket_path, connect):
     with _Headset(service) as headset:
         websocket = _raw_connection(socket_path)

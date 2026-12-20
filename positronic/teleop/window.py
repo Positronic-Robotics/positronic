@@ -1,7 +1,7 @@
 """The window of the teleop service on the station screen: a page that a browser on the station shows.
 
-It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. Ready comes only from the
-headset or the phone. It also takes the stereo pairs of the run (`StereoFeed`) on a websocket.
+It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. It also takes the stereo
+pairs of the run (`StereoFeed`) on a websocket. Ready comes only from the headset or the phone.
 """
 
 import threading
@@ -88,6 +88,13 @@ def window_app(service: TeleopService) -> FastAPI:
         assert encoded, 'OpenCV encodes an RGB image as JPEG'
         return Response(jpeg.tobytes(), media_type='image/jpeg', headers={'cache-control': 'no-store'})
 
+    def decoded_rgb(jpeg: bytes) -> np.ndarray:
+        """The RGB image of ``jpeg``. Raise ``ValueError`` for bytes that are no JPEG image."""
+        bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError('a stereo feed sent a message that is no JPEG image')
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
     @app.websocket(STEREO_PATH)
     async def stereo(websocket: WebSocket, meta: Annotated[StereoMeta, Query()]) -> None:
         """Take each message, a JPEG of a stereo pair of ``meta.camera``, until the feed closes."""
@@ -98,18 +105,10 @@ def window_app(service: TeleopService) -> FastAPI:
             return
         await websocket.accept()
         async for jpeg in websocket.iter_bytes():
-            pair = await run_in_threadpool(_decoded_rgb, jpeg)
+            pair = await run_in_threadpool(decoded_rgb, jpeg)
             service.take_stereo(meta.camera, pair, meta.hfov_deg)
 
     return app
-
-
-def _decoded_rgb(jpeg: bytes) -> np.ndarray:
-    """The RGB image of ``jpeg``. Raise ``ValueError`` for bytes that are no JPEG image."""
-    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-    if bgr is None:
-        raise ValueError('a stereo feed sent a message that is no JPEG image')
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
 class Window:

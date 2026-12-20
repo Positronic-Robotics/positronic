@@ -323,6 +323,15 @@ class HeadsetView:
 
 
 @dataclass(frozen=True)
+class ViewText:
+    """The text of the headset view: the lines at its top, each plain text or a badge, and the smaller lines at its
+    bottom."""
+
+    lines: tuple[str | Badge, ...]
+    footer: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class _StereoPair:
     """The last stereo pair of the stereo camera: the left eye and the right eye side by side, the horizontal field of
     view of one eye in degrees, and its `time.monotonic()` instant."""
@@ -330,15 +339,6 @@ class _StereoPair:
     pair: np.ndarray
     hfov_deg: float
     taken_at: float
-
-
-@dataclass(frozen=True)
-class ViewText:
-    """The text of the headset view: the lines at its top, each plain text or a badge, and the smaller lines at its
-    bottom."""
-
-    lines: tuple[str | Badge, ...]
-    footer: tuple[str, ...]
 
 
 class TeleopService:
@@ -865,7 +865,7 @@ class TeleopService:
         if name is None:
             return
         deadline = time.monotonic() + self.STEREO_WAIT_SEC
-        with self._changed:
+        with self._changed:  # Each hold reads one pair; `wait` releases the lock until a new pair or the poll time.
             while not self._stopping and not cancelled.is_set() and not self._stereo_recent(name):
                 if (left := deadline - time.monotonic()) <= 0:
                     raise StereoNotFed(
@@ -1045,8 +1045,7 @@ class TeleopService:
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
         takeover: tuple[str, ...]
-        # The camera that the trial shows in stereo, and its last stereo pair. The left eye of the pair is the image of
-        # that camera in ``images``.
+        # The stereo camera of the trial and its last pair, whose left eye is its image in ``images``
         stereo_camera: str | None
         stereo: _StereoPair | None
 
@@ -1554,9 +1553,10 @@ class TeleopModel(Model):
         try:
             if self.session_purpose == wire.WARM_UP_PURPOSE:
                 self._service.start_heads_up()
-            elif self._service.resume_dropped_trial(settings) is ResumeOutcome.NO_DROPPED_TRIAL:
+            else:
                 self._service.wait_for_stereo(settings, self.preparation_cancelled)
-                self._service.wait_for_ready(settings, self.preparation_cancelled)
+                if self._service.resume_dropped_trial(settings) is ResumeOutcome.NO_DROPPED_TRIAL:
+                    self._service.wait_for_ready(settings, self.preparation_cancelled)
         except BaseException:
             self._open = False
             raise

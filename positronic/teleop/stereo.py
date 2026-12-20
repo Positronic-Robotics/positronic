@@ -1,8 +1,7 @@
 """The stereo pairs of one camera, from the run to the teleop service on the same host.
 
-`StereoFeed` runs in the world of the run. It sends each pair as one JPEG over a websocket to the window of the
-service, at ``STEREO_PATH`` with the `StereoMeta` of the camera in the query. The pairs do not go through the
-observations of the run, so a recording does not hold them.
+`StereoFeed` runs in the world of the run and sends each pair as one JPEG to ``STEREO_PATH`` of the service window,
+with the `StereoMeta` of the camera in the query. A recording does not hold the pairs.
 """
 
 import logging
@@ -94,6 +93,7 @@ class StereoFeed(pimm.ControlSystem):
                 if (meta := pimm.value_updated(self.meta)) is not None:
                     camera_matrix = meta[CAMERA_MATRIX]
                 msg = pimm.read_updated(self.stereo)
+                # The run fails its episode on a camera's `pimm.SignalError`, so the feed skips it.
                 if msg is None or isinstance(msg.data, pimm.SignalError) or camera_matrix is None:
                     yield pimm.Sleep(self.POLL_SEC)
                     continue
@@ -117,7 +117,8 @@ class StereoFeed(pimm.ControlSystem):
         try:
             return connect(self._url(meta), open_timeout=self.RETRY_SEC)
         except (OSError, WebSocketException, TimeoutError) as failed:
-            logger.warning('The stereo feed of %s cannot reach the teleop service: %s', self.camera, failed)
+            # The feed connects again after `RETRY_SEC`, so a service that starts later still gets the pairs.
+            logger.error('The stereo feed of %s cannot reach the teleop service: %s', self.camera, failed)
             return None
 
     def _send(self, connection: ClientConnection, jpeg: bytes) -> ClientConnection | None:
@@ -126,6 +127,7 @@ class StereoFeed(pimm.ControlSystem):
             connection.send(jpeg)
             return connection
         except (OSError, WebSocketException) as failed:
-            logger.warning('The teleop service dropped the stereo feed of %s: %s', self.camera, failed)
+            # The feed connects again after `RETRY_SEC`, as it does when the service is not there.
+            logger.error('The teleop service dropped the stereo feed of %s: %s', self.camera, failed)
             connection.close()
             return None
