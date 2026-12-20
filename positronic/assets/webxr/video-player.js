@@ -151,9 +151,8 @@ export class WebXRVideoPlayer {
         this.rtc = new WebRTCVideo(signaling, this.video, controllerChannel);
     }
 
-    // How the planes show a video of `videoWidth` by `videoHeight` for the stereo layout `stereo` (see `setStereo`):
-    // null for one plane with the whole video, else the size of each eye plane, the columns of each eye, and the width
-    // of the plane of the remaining columns at the right. A video narrower than two eyes is not a stereo video
+    // The eye planes and their video columns for the layout `stereo` (see `setStereo`), or null for one plane, as for a
+    // video narrower than two eyes
     static #stereoPlanes(stereo, videoWidth, videoHeight) {
         if (stereo === null || videoHeight === 0) return null;
         const eyeColumns = videoHeight * stereo.eyeWidth / stereo.eyeHeight;
@@ -209,10 +208,8 @@ export class WebXRVideoPlayer {
         return Math.min(Math.max(tilt, 0), pitchDeg);
     }
 
-    // Show the video as the stereo layout `stereo` of `camera`, or as one plane for null. A stereo video holds the
-    // rectified left eye, the right eye, and the remaining columns, side by side. `stereo` gives the size of one eye in
-    // pixels (`eyeWidth`, `eyeHeight`), its horizontal field of view (`hfovDeg`) and the pitch of the camera below the
-    // horizontal (`pitchDeg`). A new layout places the panel again
+    // Show the video of `camera` as left eye, right eye and rest side by side, or as one plane for a null `stereo`.
+    // `stereo` holds one eye's `eyeWidth`, `eyeHeight` (pixels) and `hfovDeg`, and the camera's `pitchDeg` down
     setStereo(stereo, camera) {
         if (JSON.stringify([stereo, camera]) === JSON.stringify([this.stereo, this.camera])) return;
         this.stereo = stereo;
