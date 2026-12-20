@@ -4503,6 +4503,22 @@ def test_power_off_parks_the_arm_releases_its_torque_and_powers_off_its_motors(r
     assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
 
 
+def test_power_off_during_the_travel_to_the_start_pose_turns_the_arm_back_to_park_and_powers_it_off(rig: Rig):
+    rig.tick(0.2)  # the arm is on its way to the start pose
+    reached = float(np.linalg.norm(rig.vendor._pos[:6]))
+    assert 0.05 < reached < float(np.linalg.norm(RAISED)) - 0.2
+    rig.power_off.push(True)
+    farthest = reached
+    for _ in range(1000):
+        rig.tick()
+        farthest = max(farthest, float(np.linalg.norm(rig.vendor._pos[:6])))
+
+    assert farthest < reached + 0.05
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
 @pytest.mark.parametrize('call', ['ready', 'recover'])
 def test_a_powered_off_arm_refuses_a_move_and_keeps_a_call_with_the_chain_closed_and_no_state(world, rig, call):
     _, opens = _power_off_a_raised_arm(rig)

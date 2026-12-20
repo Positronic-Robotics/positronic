@@ -1,6 +1,7 @@
 """The heat guard that the arm drivers share: the motor temperatures at which a driver stops an arm, and opens it
-again, the hold of an arm while its motors cool, and the run that opens an arm between holds. Each driver gives the
-temperatures of its motors, and how it opens, parks and lets go of its arm."""
+again, the stop of an arm in a move and its fault, the hold of an arm while its motors cool, and the run that opens an
+arm between holds. Each driver gives the temperatures of its motors, its words, and how it opens, parks and lets go of
+its arm."""
 
 import logging
 import math
@@ -12,7 +13,7 @@ from typing import Any, ClassVar, NamedTuple, TypeVar
 import numpy as np
 
 import pimm
-from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.utils import Moves
 
 from . import MotorTemperatures
@@ -114,6 +115,65 @@ class HeatLimits:
         """Why the arm does not open: the first motor at or above ``resume_c``, with its reading. None where each motor
         reads below it."""
         return self._first_at(mos, rotor, Heat.WARM)
+
+
+class Stop(RuntimeError):
+    """A reason to stop an arm in a move. A move must not catch it."""
+
+
+class Overheat(Stop):
+    """A motor at a stop level of the ``HeatLimits``, or at the resume level as the arm opens."""
+
+
+class PoweredOff(Stop):
+    """The ``power_off`` input is on: the arm parks as for an overheat, with no fault."""
+
+
+@dataclass(frozen=True)
+class StopWords:
+    """How the faults and the refusals of an embodiment name its arm."""
+
+    arm: str  # the subject of a fault, as 'The YAM arm'
+    let_go: str  # what the arm does at rest to cool, as 'powers off'
+    powered_off: str  # the refusal of a move while ``power_off`` is on
+
+
+@dataclass(frozen=True)
+class StopRule:
+    """The stop conditions of an arm: a motor at a stop level of ``limits``, and ``power_off``.
+
+    A driver must call ``check`` on each step of each move, except in the park that answers a stop. A driver whose
+    error paths carry their own type of overheat names it as ``overheat``.
+    """
+
+    words: StopWords
+    limits: HeatLimits
+    power_off: pimm.SignalReceiver[bool]
+    overheat: type[Overheat]
+
+    def check(self, temperatures: MotorTemperatures | None) -> None:
+        """Raise ``overheat`` for a motor at a stop level. ``temperatures`` is None for an arm that reads none."""
+        if temperatures is not None and (reason := self.limits.stop_reason(temperatures.mos, temperatures.rotor)):
+            raise self.overheat(reason)
+
+    def check_open(self, temperatures: MotorTemperatures | None) -> None:
+        """Raise ``overheat`` for a motor at or above the resume level: the arm opens only once each motor cools."""
+        if temperatures is not None and (reason := self.limits.open_refusal(temperatures.mos, temperatures.rotor)):
+            raise self.overheat(reason)
+
+    def check_power_off(self) -> None:
+        """Raise the ``power_off`` refusal while ``power_off`` is on."""
+        if self.power_off.value:
+            raise self.refusal()
+
+    def refusal(self) -> PoweredOff:
+        """The refusal of a move while ``power_off`` is on."""
+        return PoweredOff(self.words.powered_off)
+
+
+def overheat_fault(words: StopWords, hot: Overheat) -> DeviceFault:
+    """The ``OVERHEAT`` fault of ``hot``, in the words of its embodiment."""
+    return device_fault(hot, FaultKind.OVERHEAT, f'{words.arm} parks and {words.let_go} to cool: {hot}')
 
 
 def hold_off(
