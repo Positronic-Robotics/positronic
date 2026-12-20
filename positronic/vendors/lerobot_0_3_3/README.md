@@ -121,24 +121,7 @@ cd docker && docker compose run --rm --service-ports lerobot-0_3_3-server ee \
 
 **Subcommands:** Every pipeline name is one (`lerobot-0_3_3-server joints_ik`), and `serve` is `ee`. `phail`, `sim_stack`, and `demo` serve a bound checkpoint through those pipelines (e.g. `lerobot-0_3_3-server phail`).
 
-### Two-arm Trossen checkpoints
-
-`trossen_stationary` serves an ACT checkpoint in the format of the two-arm Trossen AI Stationary datasets on the
-`trossen` embodiment. Its arms face each other, as the Stationary's do.
-
-| Part | Checkpoint | Rig |
-|------|------------|-----|
-| `observation.state`, 14 values | per arm 6 joints and the finger opening in metres (0 closed, 0.04 open), left arm first | `robot_state.{left,right}.q`, and `grip.{left,right}` through `GripOpening` |
-| `action`, 14 values | the same layout, absolute | one `JointPosition` and one `target_grip` per arm |
-| `observation.images.{top,bottom,left,right}` | 640x480 | `image.exterior`, `image.exterior_2`, `image.wrist_left`, `image.wrist_right` |
-
-The chunk plays at 30 Hz, and the client asks for the next chunk after `horizon_sec` (1 s). Left is the arm on the
-left of the top view in both: in the Stationary datasets, the arm on the left of the top image moves the left joints.
-
-```bash
-uv run --extra lerobot_0_3_3 python -m positronic.vendors.lerobot_0_3_3.server trossen_stationary \
-  --model.checkpoints_dir=~/checkpoints/act-handover-cube/
-```
+`trossen_stationary` serves an ACT checkpoint in the format of the two-arm Trossen AI Stationary datasets (`lerobot-0_3_3-server trossen_stationary`). Left is the arm on the left of the top view, in the datasets and on the `trossen` embodiment.
 
 ## Troubleshooting
 
