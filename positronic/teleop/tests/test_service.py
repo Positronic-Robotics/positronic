@@ -50,32 +50,37 @@ from websockets.sync.server import ServerConnection, serve
 import pimm
 import positronic.cfg.policy
 import positronic.cfg.simulator
+from pimm.shared_memory import NumpySMAdapter
+from pimm.tests.testing import Passive
 from pimm.time import EMITTED_WORLD
 from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dagger.hold import StepLimit, SwitchHold
-from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.episode import Episode
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.dataset.serializers import Serializers
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
-from positronic.drivers.camera import CAMERA_MATRIX
+from positronic.drivers.camera import CAMERA_MATRIX, StereoSource
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webrtc import VideoReport
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
-from positronic.eval import InferenceCharge
+from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
+from positronic.policy.harness import Harness, Rollout
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
@@ -99,12 +104,14 @@ from positronic.teleop.service import (
     TeleopService,
     TrialState,
 )
-from positronic.teleop.stereo import StereoFeed
+from positronic.teleop.stereo import StereoFeed, connect_stereo_feed
 from positronic.teleop.tests.conftest import TeleopConnection
 from positronic.teleop.window import Window, window_app
+from positronic.tests import testing_inference
 from positronic.tests.testing_coutils import ManualCommandReceiver, MutableShouldStop, RecordingEmitter
-from positronic.tests.testing_inference import free_port
+from positronic.tests.testing_inference import PageOperator, free_port
 from positronic.utils import package_assets_path
+from positronic.wire import wire_embodiment
 
 HAND = geom.Transform3D(np.array([0.1, 0.2, 1.0]), geom.Rotation.identity)
 LEFT_HAND = geom.Transform3D(np.array([-0.3, 0.2, 1.0]), geom.Rotation.identity)
@@ -2518,6 +2525,127 @@ def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
     assert view.stereo is not None and view.stereo.hfov_deg == pytest.approx(90.0)
     assert (view.stereo.eye_size, view.stereo.pitch_deg) == ((160, 120), 20.0)
     assert abs(int(view.image[60, 80, 2]) - 200) < 8 and abs(int(view.image[60, 240, 2]) - 100) < 8
+
+
+# An eye 320 px wide with a focal length of 160 px is 90 degrees wide
+_EYE_MATRIX = [[160.0, 0.0, 160.0], [0.0, 160.0, 120.0], [0.0, 0.0, 1.0]]
+
+
+class _StereoCamera(pimm.ControlSystem, StereoSource):
+    """A camera that sends a black frame each 20 ms, and with it the pair `_stereo_pair(200, 100)` while ``stereo`` is
+    bound. It sends `_EYE_MATRIX` on ``stereo_meta`` at its start."""
+
+    def __init__(self):
+        self.frame = pimm.ControlSystemEmitter[NumpySMAdapter](self)
+        self.stereo = pimm.ControlSystemEmitter[NumpySMAdapter](self)
+        self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self.pairs_sent = 0
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
+        self.stereo_meta.emit({CAMERA_MATRIX: _EYE_MATRIX})
+        frame = NumpySMAdapter.lazy_init(np.zeros((240, 320, 3), np.uint8), None)
+        pair = NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None)
+        while not should_stop.value:
+            self.frame.emit(frame)
+            if self.stereo.num_bound > 0:
+                self.stereo.emit(pair)
+                self.pairs_sent += 1
+            yield pimm.Sleep(0.02)
+
+
+def _stereo_rig(camera: pimm.ControlSystem, frame: pimm.ControlSystemEmitter) -> Embodiment:
+    """A rig that observes ``frame`` of ``camera`` as its exterior image."""
+    return Embodiment(
+        descriptor='stereo_rig',
+        observations={keys.EXTERIOR_IMAGE: Observation(frame, Serializers.camera_images)},
+        commands={},
+        prepare_handlers={},
+        static_meta={'rig': 'stereo'},
+        meta_source=None,
+        control_systems=(camera,),
+    )
+
+
+def test_a_connected_stereo_feed_sends_the_pairs_of_the_driver_of_its_camera_to_the_headset(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    port, camera = free_port(), _StereoCamera()
+    rig, feed = _stereo_rig(camera, camera.frame), StereoFeed(keys.EXTERIOR_IMAGE, port, eye_size=(160, 120))
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
+    with service, Window(window_app(service), port), pimm.World() as world, ThreadPoolExecutor(1) as pool:
+        connect_stereo_feed(world, rig, feed)
+        running = pool.submit(world.run, [camera, feed])
+        try:
+            query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+            connection = _readied_connection(service, socket_path, connect, query)
+            connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+            view = service.view()
+            connection.close()
+        finally:
+            world.request_stop()
+            running.result(timeout=5)
+    assert view.stereo is not None and view.stereo.hfov_deg == pytest.approx(90.0)
+    assert abs(int(view.image[60, 80, 2]) - 200) < 8 and abs(int(view.image[60, 240, 2]) - 100) < 8
+
+
+def test_connecting_a_stereo_feed_refuses_a_camera_that_the_rig_does_not_observe_or_whose_driver_sends_no_pairs():
+    camera = _StereoCamera()
+    with pimm.World() as world:
+        with pytest.raises(ValueError, match="'image.wrist' is not an observation of stereo_rig: image.exterior"):
+            connect_stereo_feed(world, _stereo_rig(camera, camera.frame), StereoFeed(keys.WRIST_IMAGE))
+        mono = Passive()
+        rig = _stereo_rig(mono, pimm.ControlSystemEmitter(mono))
+        with pytest.raises(ValueError, match="'image.exterior' sends no stereo pairs: its driver is Passive"):
+            connect_stereo_feed(world, rig, StereoFeed(keys.EXTERIOR_IMAGE))
+
+
+class _Watching(Policy):
+    """A policy that commands nothing and counts the observations that it gets."""
+
+    def __init__(self):
+        self.observations = 0
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        yield
+        while True:
+            self.observations += 1
+            yield Step({}, runtime.time_ns + 20_000_000)
+
+
+def _record_one_episode(output_dir: Path, stereo: bool) -> tuple[Episode, int]:
+    """One episode of `_stereo_rig` that the operator ends after 5 observations, recorded into ``output_dir``, and the
+    count of pairs that the camera sent. With ``stereo``, a `StereoFeed` of the exterior camera runs beside it."""
+    camera, policy = _StereoCamera(), _Watching()
+    rig = _stereo_rig(camera, camera.frame)
+    harness = Harness(rig)
+    writer = LocalDatasetWriter(output_dir)
+    with pimm.World() as world:
+        wire_embodiment(world, harness, rig)
+        caller, done = world.pair(harness.perform_task), world.pair(harness.done)
+        feeds = [StereoFeed(keys.EXTERIOR_IMAGE, free_port())] if stereo else []
+        for feed in feeds:
+            connect_stereo_feed(world, rig, feed)
+
+        def script(clock: pimm.Clock) -> Iterator[pimm.Command]:
+            answer = caller(Rollout(Task('look', None), policy, writer))
+            yield from testing_inference.wait(lambda: policy.observations >= 5 or answer.done(), 'five steps', clock)
+            done.emit({eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True})
+            yield from testing_inference.wait(answer.done, 'the end of the episode', clock)
+            answer.result()
+
+        world.run([harness, camera, *feeds, PageOperator(script)])
+    (episode,) = LocalDataset(output_dir)
+    return episode, camera.pairs_sent
+
+
+def test_a_stereo_feed_leaves_the_signals_and_the_statics_of_a_recorded_episode_as_they_are(tmp_path: Path):
+    mono, no_pairs = _record_one_episode(tmp_path / 'mono', stereo=False)
+    stereo, pairs = _record_one_episode(tmp_path / 'stereo', stereo=True)
+    assert (no_pairs, pairs > 0) == (0, True)
+    assert sorted(stereo.signals) == sorted(mono.signals)
+    assert stereo.static.keys() == mono.static.keys()
+    differ = sorted(name for name in mono.static if stereo.static[name] != mono.static[name])
+    assert differ == []
 
 
 def test_a_session_that_names_no_stereo_camera_waits_for_no_stereo_pair_and_shows_mono(

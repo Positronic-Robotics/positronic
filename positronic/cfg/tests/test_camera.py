@@ -4,8 +4,10 @@ import types
 import configuronic as cfn
 import pytest
 
+import positronic.cfg.embodiment
 from positronic import keys
 from positronic.cfg.hardware import camera
+from positronic.drivers.camera import StereoSource
 from positronic.drivers.camera.zed_calibration import DEFAULT_RECTIFICATION, CameraMatrix, Rectification, Resolution
 
 
@@ -289,3 +291,15 @@ def test_a_d405_whose_serial_setting_is_unset_refuses_and_names_the_setting(monk
 
     with pytest.raises(RuntimeError, match=f'Set {camera.YAM_WRIST_LEFT_D405_SERIAL_ENV} in the environment'):
         camera.yam_d405_wrist_left.instantiate()
+
+
+def test_the_franka_exterior_and_the_yambox_zed_top_send_stereo_pairs_and_the_yambox_d405_top_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, '22')
+    monkeypatch.setenv(camera.YAM_TOP_D405_SERIAL_ENV, '111111111111')
+    zed_top = positronic.cfg.embodiment.yam_bimanual_yambox.kwargs['cameras'][keys.EXTERIOR_IMAGE]
+    d405_top = positronic.cfg.embodiment.yam_bimanual_yambox_d405.kwargs['cameras'][keys.EXTERIOR_IMAGE]
+    assert isinstance(camera.droid_3cam[keys.EXTERIOR_IMAGE].instantiate(), StereoSource)
+    assert isinstance(zed_top.instantiate(), StereoSource)
+    assert not isinstance(d405_top.instantiate(), StereoSource)

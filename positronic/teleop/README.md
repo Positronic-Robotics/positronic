@@ -294,7 +294,11 @@ Conversion for training picks its own keys from the recording.
   `positronic teleop --stereo_pitch_deg=<degrees>` gives its pitch below the horizontal. The run feeds the stereo
   pairs of that camera to the window of the service with `positronic.teleop.stereo.StereoFeed`, on the websocket
   `ws://127.0.0.1:5006/stereo`. The window binds the loopback address and refuses a browser page, so only a process on
-  the same host feeds pairs. While the headset shows that camera, the video has its left eye and its right eye side by
+  the same host feeds pairs. `positronic.teleop.stereo.connect_stereo_feed` connects a feed in the world of the run to
+  the driver of its camera, which must be a `StereoSource`: a ZED on `SLCamera` or on `ZedUvcCamera`. It refuses
+  another driver, for example the one of a RealSense D405. A ZED X One (`SLCamera` with `mono=True`) refuses a
+  connected feed when the world starts. The feed takes no part in a recording, and a world that connects no feed
+  gets no stereo pair from a driver. While the headset shows that camera, the video has its left eye and its right eye side by
   side, each with the same text, and the column on the right. The page shows each eye its own half. When the
   teleoperator selects another camera, the view is mono, and the column shows the left eye of the stereo camera. A
   session that names a stereo camera fails at its start when no stereo pair of it comes within 5 s. A session that

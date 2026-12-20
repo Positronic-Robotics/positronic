@@ -1,7 +1,8 @@
 """The stereo pairs of one camera, from the run to the teleop service on the same host.
 
 `StereoFeed` runs in the world of the run and sends each pair as one JPEG to ``STEREO_PATH`` of the service window,
-with the `StereoMeta` of the camera in the query. A recording does not hold the pairs.
+with the `StereoMeta` of the camera in the query. `connect_stereo_feed` connects it to the driver of its camera, and
+a recording does not hold the pairs.
 """
 
 import logging
@@ -18,7 +19,8 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
 import pimm
-from positronic.drivers.camera import CAMERA_MATRIX
+from positronic.drivers.camera import CAMERA_MATRIX, StereoSource
+from positronic.eval import Embodiment
 
 from .protocol import WINDOW_PORT
 
@@ -57,10 +59,9 @@ def encode_pair(pair: np.ndarray, eye_size: tuple[int, int], quality: int) -> by
 class StereoFeed(pimm.ControlSystem):
     """Send the stereo pairs of ``camera`` to the window of the teleop service on this host, at ``port``.
 
-    ``stereo`` takes the pairs of the camera driver, the left eye on the left. ``meta`` takes the meta of the camera
-    after each open, with the `CAMERA_MATRIX` of one rectified eye; the feed sends nothing before it. Each eye goes at
-    ``eye_size`` as JPEG at ``jpeg_quality``. The feed connects again ``RETRY_SEC`` after the service drops it or is not
-    there, and when the field of view of the camera changes.
+    ``stereo`` takes the pairs of the camera driver, and ``meta`` its ``stereo_meta`` (`StereoSource`); the feed sends
+    nothing before the first meta. Each eye goes at ``eye_size`` as JPEG at ``jpeg_quality``. The feed connects again
+    ``RETRY_SEC`` after the service drops it or is not there, and when the field of view of the camera changes.
     """
 
     RETRY_SEC = 1.0
@@ -131,3 +132,19 @@ class StereoFeed(pimm.ControlSystem):
             logger.error('The teleop service dropped the stereo feed of %s: %s', self.camera, failed)
             connection.close()
             return None
+
+
+def connect_stereo_feed(world: pimm.World, embodiment: Embodiment, feed: StereoFeed) -> None:
+    """Connect ``feed`` to the driver of its camera, an image observation of ``embodiment``. Raise where that driver is
+    not a `StereoSource`."""
+    observation = embodiment.observations.get(feed.camera)
+    if observation is None:
+        raise ValueError(
+            f'The stereo camera {feed.camera!r} is not an observation of {embodiment.descriptor}: '
+            f'{", ".join(sorted(embodiment.observations))}'
+        )
+    driver = observation.source.owner
+    if not isinstance(driver, StereoSource):
+        raise ValueError(f'The camera {feed.camera!r} sends no stereo pairs: its driver is {type(driver).__name__}')
+    world.connect(driver.stereo, feed.stereo)
+    world.connect(driver.stereo_meta, feed.meta)
