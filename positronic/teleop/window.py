@@ -49,7 +49,7 @@ async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, came
             try:
                 await websocket.send_text(StereoSwitch(on=on).model_dump_json())
             except WebSocketDisconnect:
-                return  # The feed closed, and its pairs end with it.
+                return  # A closed feed needs no switch.
             sent = on
         await asyncio.sleep(STEREO_SWITCH_POLL_SEC)
 

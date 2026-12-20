@@ -148,7 +148,7 @@ class StereoFeed(pimm.ControlSystem):
         except TimeoutError:
             return connection
         except (OSError, WebSocketException) as failed:
-            # The feed connects again after `RETRY_SEC`, as it does when the service is not there.
+            # The feed connects again after `RETRY_SEC`.
             logger.error('The teleop service dropped the stereo feed of %s: %s', self.camera, failed)
             self._close(connection)
             return None
@@ -159,7 +159,7 @@ class StereoFeed(pimm.ControlSystem):
             connection.send(jpeg)
             return connection
         except (OSError, WebSocketException) as failed:
-            # The feed connects again after `RETRY_SEC`, as it does when the service is not there.
+            # The feed connects again after `RETRY_SEC`.
             logger.error('The teleop service dropped the stereo feed of %s: %s', self.camera, failed)
             self._close(connection)
             return None
