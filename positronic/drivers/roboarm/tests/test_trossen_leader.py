@@ -36,6 +36,7 @@ class FakeLeader:
         assert end_effector is trossen_arm.StandardEndEffector.wxai_v0_leader
         self.sessions += 1
         self.raises = None
+        self.frozen = False
 
     def get_joint_limits(self) -> list[Any]:
         return [SimpleNamespace(position_min=CLOSED_M, position_max=OPEN_M)] * 7
@@ -121,6 +122,18 @@ def test_a_leader_whose_read_fails_opens_a_new_session_and_frees_the_arm_again(m
         arm.raises = trossen_arm.RuntimeError('link down')
         _until(lambda: arm.sessions == 1)
         _until(lambda: arm.modes.count(trossen_arm.Mode.external_effort) == 2)
+
+
+def test_a_leader_whose_controller_clock_stands_still_opens_a_new_session(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('positronic.drivers.roboarm.trossen.leader._RECONNECT_EVERY_S', 0.0)
+    monkeypatch.setattr('positronic.drivers.roboarm.trossen.leader._STILL_CLOCK_S', 0.05)
+    arm = FakeLeader()
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        arm.frozen = True
+        _until(lambda: arm.sessions == 1)
+        taken_ns = _reading(leader).taken_ns
+        _until(lambda: _reading(leader).taken_ns > taken_ns)
 
 
 def test_a_gripper_friction_constant_holds_for_the_run_and_the_arm_gets_its_own_back():

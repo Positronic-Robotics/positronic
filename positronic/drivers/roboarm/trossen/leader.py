@@ -39,6 +39,8 @@ _CONNECT_TIMEOUT_S = 20.0
 # A reconnect runs on the read thread, which reads nothing while it waits
 _RECONNECT_TIMEOUT_S = 1.0
 _RECONNECT_EVERY_S = 2.0
+# How long the controller clock may stand still before the link counts as down
+_STILL_CLOCK_S = 1.0
 # How often a failure that stands is worth saying again
 _COMPLAIN_EVERY_S = 5.0
 
@@ -175,13 +177,19 @@ class TrossenLeader:
 
     def _read_loop(self, driver: Any, closed: float, travel: float) -> None:
         """Read the arm until the stop. The instant of a reading is when the controller clock last moved, so a link
-        that drops gives readings that age."""
-        stamp = None
+        that drops gives readings that age. A clock that stands still for ``_STILL_CLOCK_S`` counts as a down link."""
+        stamp, moved_at = None, time.monotonic()
         while not self._stop.wait(self._period_s):
             output = self._output(driver)
-            if output is None or output.header.timestamp == stamp:
+            if output is None:
                 continue
-            stamp = output.header.timestamp
+            now = time.monotonic()
+            if output.header.timestamp == stamp:
+                if now - moved_at >= _STILL_CLOCK_S:
+                    logger.error(f'The clock of the leader at {self._ip} stood still for {now - moved_at:.1f} s')
+                    self._failed_at, moved_at = now, now
+                continue
+            stamp, moved_at = output.header.timestamp, now
             joints = np.asarray(output.joint.arm.positions, dtype=np.float64)
             grip = float(np.clip(1.0 - (output.joint.gripper.position - closed) / travel, 0.0, 1.0))
             self._reading = LeaderReading(joints, grip, time.monotonic_ns())
