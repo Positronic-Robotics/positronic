@@ -2455,6 +2455,17 @@ def test_a_new_stereo_pair_of_the_shown_camera_changes_the_view(
         assert service.shown_image_count() == count + 1
 
 
+def test_a_mono_image_of_the_shown_stereo_camera_leaves_the_view_as_is(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, connection):
+        count = service.shown_image_count()
+        image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image, keys.WRIST_IMAGE: image})
+        assert service.shown_image_count() == count
+        assert service.view().image[120, 160, 2] == 200, 'the stereo pair is the one picture of its camera'
+
+
 def test_a_session_with_a_stereo_camera_fails_at_its_start_when_no_stereo_pair_of_it_comes(
     socket_path: Path, runtime: Executor, monkeypatch: pytest.MonkeyPatch
 ):

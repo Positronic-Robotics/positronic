@@ -836,7 +836,8 @@ class TeleopService:
                 return
             self._images.update(images)
             self._seen.update(dict.fromkeys(images, now))
-            if self._shown_camera() in images:
+            # The stereo pair is the one picture of the stereo camera on the headset, so its mono image does not count.
+            if (shown := self._shown_camera()) in images and shown != self._stereo_camera:
                 self._shown_image_count += 1
         # One append for each camera, to a deque of at most `FEED_MAX_IMAGES`.
         with self._feed_lock:
