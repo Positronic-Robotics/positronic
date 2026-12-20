@@ -100,7 +100,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
                         max_depth in millimetres.
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
-                  support only ``view='left'``, ``depth_mode='none'`` and no image enhancement.
+                  support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
         """
         super().__init__()
         if depth_mode not in get_args(DepthModeName):
@@ -145,6 +145,10 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
 
         self.depth_mask: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._depth_mask_adapter = None  # Lazy init
+
+        # Both rectified views side by side, the left view on the left. The SDK gives them only while it is bound.
+        self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
+        self._stereo_adapter: NumpySMAdapter | None = None
 
         # The `CAMERA_MATRIX` that the SDK gives at each open of a stereo camera that sends the left or the right view
         self.open_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
@@ -284,7 +288,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         """Keep ``error`` until a ready call repairs the camera, and send it on every channel in place of data."""
         logger.error('Camera %s holds an error until it is asked to be ready: %s', self._serial_number, error)
         self._error = error
-        for emitter in (self.frame, self.depth, self.depth_mask):
+        for emitter in (self.frame, self.depth, self.depth_mask, self.stereo):
             emitter.emit(error)
         return error
 
@@ -494,6 +498,13 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             self._depth_adapter = NumpySMAdapter.lazy_init(millimetres, self._depth_adapter)
             self.depth.emit(self._depth_adapter, time=self._frame_time(zed, capture_ns))
 
+    def _emit_stereo(self, camera: 'sl.Camera', capture_ns: int) -> None:
+        pair = sl.Mat()
+        if camera.retrieve_image(pair, sl.VIEW.SIDE_BY_SIDE) != sl.ERROR_CODE.SUCCESS:
+            return
+        self._stereo_adapter = NumpySMAdapter.lazy_init(pair.get_data()[:, :, [2, 1, 0]], self._stereo_adapter)
+        self.stereo.emit(self._stereo_adapter, time=self._frame_time(camera, capture_ns))
+
     @property
     def _view(self):
         return getattr(sl.VIEW, self._view_name.upper())
@@ -552,13 +563,22 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
 
         if runtime.enable_depth:
             self._emit_depth(camera, capture_ns)
+        if self.stereo.num_bound > 0:
+            self._emit_stereo(camera, capture_ns)
         return GrabOutcome.SENT
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         fps_counter = pimm.utils.RateCounter('Camera')
 
-        if self._mono and (self._view_name != 'left' or self._depth_mode_name != 'none' or self._image_enhancement):
-            raise RuntimeError('mono cameras support only view="left", depth_mode="none" and no image enhancement')
+        if self._mono and (
+            self._view_name != 'left'
+            or self._depth_mode_name != 'none'
+            or self._image_enhancement
+            or self.stereo.num_bound > 0
+        ):
+            raise RuntimeError(
+                'mono cameras support only view="left", depth_mode="none", no image enhancement and no stereo channel'
+            )
 
         depth_mask_enabled = self._depth_mode != sl.DEPTH_MODE.NONE and self._depth_mask_requested
 

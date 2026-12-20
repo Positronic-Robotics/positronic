@@ -1,4 +1,4 @@
-"""The ZED calibration file, the rectification maps made from it, and the YUV to RGB conversion."""
+"""The ZED calibration file, the rectification maps of both eyes made from it, and the YUV to RGB conversion."""
 
 from pathlib import Path
 
@@ -12,15 +12,17 @@ from positronic.drivers.camera.zed_calibration import (
     DEFAULT_RECTIFICATION,
     CameraMatrix,
     DistortionModel,
+    Eye,
     OutputCamera,
     Rectification,
     Resolution,
+    StereoCalibration,
     StereoReading,
     YuvToRgb,
     calibration_file,
     read_calibration,
     rectification_maps,
-    rectified_left,
+    rectified,
     yuyv_to_yuv,
 )
 
@@ -100,7 +102,7 @@ SDK_CAMERA = {
 
 
 def test_the_default_rectification_of_a_zed_2i_file_gives_the_rectified_camera_of_the_zed_sdk():
-    _, camera = rectified_left(read_calibration(ZED_2I, HD720), DEFAULT_RECTIFICATION)
+    _, camera = rectified(read_calibration(ZED_2I, HD720), DEFAULT_RECTIFICATION)
     sdk = SDK_CAMERA[ZED_2I]
 
     assert (camera[0, 0], camera[1, 1]) == (pytest.approx(sdk.fx, abs=0.2), pytest.approx(sdk.fy, abs=0.2))
@@ -110,8 +112,8 @@ def test_the_default_rectification_of_a_zed_2i_file_gives_the_rectified_camera_o
 @pytest.mark.parametrize('path', [ZED_2I, ZED_MINI])
 def test_a_set_camera_matrix_is_the_output_camera_and_keeps_the_stereo_rotation(path):
     calibration = read_calibration(path, HD720)
-    rotation, camera = rectified_left(calibration, Rectification(camera=SDK_CAMERA[path]))
-    default_rotation, _ = rectified_left(calibration, DEFAULT_RECTIFICATION)
+    rotation, camera = rectified(calibration, Rectification(camera=SDK_CAMERA[path]))
+    default_rotation, _ = rectified(calibration, DEFAULT_RECTIFICATION)
 
     sdk = SDK_CAMERA[path]
     np.testing.assert_array_equal(camera, [[sdk.fx, 0.0, sdk.cx], [0.0, sdk.fy, sdk.cy], [0.0, 0.0, 1.0]])
@@ -122,7 +124,7 @@ def test_a_camera_matrix_of_another_resolution_raises_and_names_both_resolutions
     calibration = read_calibration(ZED_MINI, Resolution.HD1080)
 
     with pytest.raises(ValueError, match=r'hd720.*hd1080'):
-        rectified_left(calibration, Rectification(camera=SDK_CAMERA[ZED_MINI]))
+        rectified(calibration, Rectification(camera=SDK_CAMERA[ZED_MINI]))
 
 
 def test_a_rectification_with_a_camera_matrix_refuses_a_second_focal_length():
@@ -130,40 +132,52 @@ def test_a_rectification_with_a_camera_matrix_refuses_a_second_focal_length():
         Rectification(camera=SDK_CAMERA[ZED_MINI], focal_px=600.0)
 
 
-CASES = [
-    pytest.param(ZED_2I, Rectification(), id='zed2i-rational'),
+# Each case by its id: a calibration file, and a rectification of it
+RECTIFICATIONS: dict[str, tuple[Path, Rectification]] = {
+    'zed2i-rational': (ZED_2I, Rectification()),
     # At alpha 0 the 5 coefficients alone zoom the image about 5.5 times, so this case sets the focal length.
-    pytest.param(ZED_2I, Rectification(model=DistortionModel.PINHOLE, focal_px=532.0), id='zed2i-pinhole'),
-    pytest.param(ZED_2I, Rectification(stereo=StereoReading.TRANSPOSED), id='zed2i-transposed'),
-    pytest.param(ZED_2I, Rectification(stereo=StereoReading.AS_READ), id='zed2i-as-read'),
-    pytest.param(ZED_2I, Rectification(stereo=StereoReading.NONE, alpha=0.5), id='zed2i-undistort-only'),
-    pytest.param(ZED_2I, Rectification(focal_px=500.0), id='zed2i-focal'),
-    pytest.param(ZED_MINI, Rectification(), id='mini-fisheye'),
-    pytest.param(ZED_MINI, Rectification(camera=SDK_CAMERA[ZED_MINI]), id='mini-fisheye-sdk-camera'),
-    pytest.param(ZED_MINI, Rectification(model=DistortionModel.PINHOLE), id='mini-pinhole'),
-    pytest.param(ZED_MINI, Rectification(stereo=StereoReading.NONE), id='mini-fisheye-undistort-only'),
+    'zed2i-pinhole': (ZED_2I, Rectification(model=DistortionModel.PINHOLE, focal_px=532.0)),
+    'zed2i-transposed': (ZED_2I, Rectification(stereo=StereoReading.TRANSPOSED)),
+    'zed2i-as-read': (ZED_2I, Rectification(stereo=StereoReading.AS_READ)),
+    'zed2i-undistort-only': (ZED_2I, Rectification(stereo=StereoReading.NONE, alpha=0.5)),
+    'zed2i-focal': (ZED_2I, Rectification(focal_px=500.0)),
+    'mini-fisheye': (ZED_MINI, Rectification()),
+    'mini-fisheye-sdk-camera': (ZED_MINI, Rectification(camera=SDK_CAMERA[ZED_MINI])),
+    'mini-pinhole': (ZED_MINI, Rectification(model=DistortionModel.PINHOLE)),
+    'mini-fisheye-undistort-only': (ZED_MINI, Rectification(stereo=StereoReading.NONE)),
+}
+# The right eye needs a stereo reading
+CASES = [
+    pytest.param(path, rectification, eye, id=f'{name}-{eye.name.lower()}')
+    for name, (path, rectification) in RECTIFICATIONS.items()
+    for eye in Eye
+    if eye is Eye.LEFT or rectification.stereo is not StereoReading.NONE
 ]
 
 
-def _rectified_points(calibration, rectification: Rectification, raw: np.ndarray) -> np.ndarray:
-    """Where the rectified image shows each point of the raw left image, by OpenCV's point functions."""
-    rotation, camera = rectified_left(calibration, rectification)
-    left = calibration.left
+def _rectified_points(
+    calibration: StereoCalibration, rectification: Rectification, raw: np.ndarray, eye: Eye = Eye.LEFT
+) -> np.ndarray:
+    """Where the rectified image of ``eye`` shows each point of its raw image, by OpenCV's point functions."""
+    rotation, camera = rectified(calibration, rectification, eye)
+    lens = calibration.left if eye is Eye.LEFT else calibration.right
     points = raw.reshape(-1, 1, 2)
-    if left.model is DistortionModel.FISHEYE:
-        return cv2.fisheye.undistortPoints(points, left.camera_matrix, left.distortion, R=rotation, P=camera)[:, 0]
-    return cv2.undistortPoints(points, left.camera_matrix, left.distortion, R=rotation, P=camera)[:, 0]
+    if lens.model is DistortionModel.FISHEYE:
+        return cv2.fisheye.undistortPoints(points, lens.camera_matrix, lens.distortion, R=rotation, P=camera)[:, 0]
+    return cv2.undistortPoints(points, lens.camera_matrix, lens.distortion, R=rotation, P=camera)[:, 0]
 
 
-@pytest.mark.parametrize(('path', 'rectification'), CASES)
-def test_the_maps_send_each_rectified_pixel_to_the_raw_pixel_that_the_lens_model_projects_there(path, rectification):
+@pytest.mark.parametrize(('path', 'rectification', 'eye'), CASES)
+def test_the_maps_send_each_rectified_pixel_to_the_raw_pixel_that_the_lens_model_projects_there(
+    path: Path, rectification: Rectification, eye: Eye
+):
     calibration = read_calibration(path, HD720, model=rectification.model)
-    map_xy, map_fraction = rectification_maps(calibration, rectification)
+    map_xy, map_fraction = rectification_maps(calibration, rectification, eye)
     maps = cv2.convertMaps(map_xy, map_fraction, cv2.CV_32FC1)
     # Near the centre, where the iterative undistortion of OpenCV converges for every model here.
     raw = np.array([[640.0, 360.0], [500.0, 300.0], [800.0, 420.0], [450.0, 450.0], [850.0, 250.0]])
 
-    rectified = _rectified_points(calibration, rectification, raw)
+    rectified = _rectified_points(calibration, rectification, raw, eye)
 
     for (x, y), expected in zip(rectified, raw, strict=True):
         column, row = round(x), round(y)
@@ -171,6 +185,47 @@ def test_the_maps_send_each_rectified_pixel_to_the_raw_pixel_that_the_lens_model
         # The map holds whole pixels, so read it at the nearest one and allow the sub-pixel step there.
         mapped = np.array([maps[0][row, column], maps[1][row, column]])
         assert np.abs(mapped - expected).max() < 1.0, (mapped, expected)
+
+
+def _sensor_points(
+    calibration: StereoCalibration, rectification: Rectification, scene_mm: np.ndarray, eye: Eye
+) -> np.ndarray:
+    """Where the raw image of ``eye`` shows each point of ``scene_mm``, in the left sensor's frame.
+
+    The right sensor's pose is the rotation vector and the translation of the file, with the baseline negated.
+    """
+    lens = calibration.left if eye is Eye.LEFT else calibration.right
+    rotation_vector, translation = np.zeros(3), np.zeros(3)
+    if eye is Eye.RIGHT:
+        rotation_vector, translation = calibration.rotation_vector, calibration.translation * [-1.0, 1.0, 1.0]
+    points = scene_mm.reshape(-1, 1, 3)
+    if lens.model is DistortionModel.FISHEYE:
+        projected, _ = cv2.fisheye.projectPoints(
+            points, rotation_vector, translation, lens.camera_matrix, lens.distortion
+        )
+    else:
+        projected, _ = cv2.projectPoints(points, rotation_vector, translation, lens.camera_matrix, lens.distortion)
+    return _rectified_points(calibration, rectification, projected.reshape(-1, 2), eye)
+
+
+@pytest.mark.parametrize('path', [ZED_2I, ZED_MINI])
+def test_both_rectified_eyes_show_a_point_on_one_row_with_the_disparity_of_its_depth(path: Path):
+    calibration = read_calibration(path, HD720)
+    scene_mm = np.array([[-300.0, -100.0, 800.0], [0.0, 0.0, 1500.0], [250.0, 150.0, 3000.0], [100.0, -200.0, 6000.0]])
+
+    left = _sensor_points(calibration, DEFAULT_RECTIFICATION, scene_mm, Eye.LEFT)
+    right = _sensor_points(calibration, DEFAULT_RECTIFICATION, scene_mm, Eye.RIGHT)
+
+    _, camera = rectified(calibration, DEFAULT_RECTIFICATION)
+    baseline_mm = np.linalg.norm(calibration.translation)
+    np.testing.assert_allclose(left[:, 1], right[:, 1], atol=0.05)
+    # A point in front of the camera is further right in the left eye: the eyes are not swapped.
+    np.testing.assert_allclose(left[:, 0] - right[:, 0], camera[0, 0] * baseline_mm / scene_mm[:, 2], rtol=0.01)
+
+
+def test_the_right_eye_needs_a_stereo_reading():
+    with pytest.raises(ValueError, match='StereoReading.NONE'):
+        rectified(read_calibration(ZED_2I, HD720), Rectification(stereo=StereoReading.NONE), Eye.RIGHT)
 
 
 def test_at_alpha_0_every_rectified_pixel_of_a_zed_2i_comes_from_inside_the_raw_image():
@@ -183,8 +238,8 @@ def test_at_alpha_0_every_rectified_pixel_of_a_zed_2i_comes_from_inside_the_raw_
 
 def test_a_set_focal_length_replaces_the_focal_length_and_keeps_the_principal_point():
     calibration = read_calibration(ZED_2I, HD720)
-    _, default = rectified_left(calibration, Rectification())
-    _, focal = rectified_left(calibration, Rectification(focal_px=500.0))
+    _, default = rectified(calibration, Rectification())
+    _, focal = rectified(calibration, Rectification(focal_px=500.0))
 
     assert (focal[0, 0], focal[1, 1]) == (500.0, 500.0)
     np.testing.assert_array_equal(focal[:2, 2], default[:2, 2])
@@ -193,8 +248,8 @@ def test_a_set_focal_length_replaces_the_focal_length_and_keeps_the_principal_po
 @pytest.mark.parametrize('path', [ZED_2I, ZED_MINI])
 def test_the_sensor_output_camera_is_the_left_camera_matrix_of_the_file_and_keeps_the_stereo_rotation(path):
     calibration = read_calibration(path, HD720)
-    rotation, camera = rectified_left(calibration, Rectification(camera=OutputCamera.SENSOR))
-    rectified_rotation, _ = rectified_left(calibration, Rectification())
+    rotation, camera = rectified(calibration, Rectification(camera=OutputCamera.SENSOR))
+    rectified_rotation, _ = rectified(calibration, Rectification())
 
     np.testing.assert_array_equal(camera, calibration.left.camera_matrix)
     np.testing.assert_array_equal(rotation, rectified_rotation)
@@ -203,16 +258,14 @@ def test_the_sensor_output_camera_is_the_left_camera_matrix_of_the_file_and_keep
 def test_the_stereo_rotation_rotates_the_rectified_view_by_the_same_angle_however_it_is_read():
     calibration = read_calibration(ZED_2I, HD720)
     angles = {
-        reading: np.degrees(
-            np.linalg.norm(cv2.Rodrigues(rectified_left(calibration, Rectification(stereo=reading))[0])[0])
-        )
+        reading: np.degrees(np.linalg.norm(cv2.Rodrigues(rectified(calibration, Rectification(stereo=reading))[0])[0]))
         for reading in (StereoReading.AS_READ, StereoReading.TRANSPOSED, StereoReading.NEGATED_BASELINE)
     }
 
     assert all(0.1 < angle < 1.0 for angle in angles.values()), angles
     assert (
         np.degrees(
-            np.linalg.norm(cv2.Rodrigues(rectified_left(calibration, Rectification(stereo=StereoReading.NONE))[0])[0])
+            np.linalg.norm(cv2.Rodrigues(rectified(calibration, Rectification(stereo=StereoReading.NONE))[0])[0])
         )
         == 0.0
     )
