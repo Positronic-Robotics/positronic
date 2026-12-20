@@ -1,7 +1,8 @@
 import time
 from collections.abc import Callable
+from ipaddress import IPv4Address
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -80,7 +81,9 @@ def _until(condition: Callable[[], bool], seconds: float = 5.0) -> None:
 
 
 def _leader(arm: FakeLeader, **kwargs: Any) -> TrossenLeader:
-    return TrossenLeader('192.0.2.1', connect=lambda ip: arm, hz=HZ, **kwargs)
+    return TrossenLeader(
+        IPv4Address('192.0.2.1'), connect=lambda ip: cast(trossen_arm.TrossenArmDriver, arm), hz=HZ, **kwargs
+    )
 
 
 def _reading(leader: TrossenLeader) -> LeaderReading:

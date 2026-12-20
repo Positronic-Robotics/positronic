@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import Any
+from ipaddress import IPv4Address
 
 import numpy as np
 
@@ -46,12 +46,14 @@ _STILL_CLOCK_S = 1.0
 _COMPLAIN_EVERY_S = 5.0
 
 
-def _configure(driver: Any, ip: str, timeout_s: float) -> None:
+def _configure(driver: trossen_arm.TrossenArmDriver, ip: IPv4Address, timeout_s: float) -> None:
     """Open a session with the controller of a leader arm, clearing an error that a previous session left."""
-    driver.configure(trossen_arm.Model.wxai_v0, trossen_arm.StandardEndEffector.wxai_v0_leader, ip, True, timeout_s)
+    driver.configure(
+        trossen_arm.Model.wxai_v0, trossen_arm.StandardEndEffector.wxai_v0_leader, str(ip), True, timeout_s
+    )
 
 
-def _connect(ip: str) -> Any:
+def _connect(ip: IPv4Address) -> trossen_arm.TrossenArmDriver:
     """Open the controller of a leader arm and take ownership of it."""
     driver = trossen_arm.TrossenArmDriver()
     try:
@@ -75,10 +77,10 @@ class TrossenLeader:
 
     def __init__(
         self,
-        ip: str,
+        ip: IPv4Address,
         *,
         gripper_friction_constant: float | None = None,
-        connect: Callable[[str], Any] = _connect,
+        connect: Callable[[IPv4Address], trossen_arm.TrossenArmDriver] = _connect,
         hz: float = _HZ,
     ):
         """
@@ -130,7 +132,7 @@ class TrossenLeader:
             self._thread.join()
 
     @contextlib.contextmanager
-    def _opened(self) -> Iterator[Any]:
+    def _opened(self) -> Iterator[trossen_arm.TrossenArmDriver]:
         """The controller of the arm, set idle and closed at the end."""
         driver = self._connect(self._ip)
         try:
@@ -149,13 +151,13 @@ class TrossenLeader:
                     logger.error(f'The session with the leader at {self._ip} did not close: {exc}')
 
     @staticmethod
-    def _set_gripper_friction(driver: Any, term: float) -> None:
+    def _set_gripper_friction(driver: trossen_arm.TrossenArmDriver, term: float) -> None:
         characteristics = driver.get_joint_characteristics()
         characteristics[_GRIPPER_JOINT].friction_constant_term = term
         driver.set_joint_characteristics(characteristics)
 
     @contextlib.contextmanager
-    def _gripper_friction(self, driver: Any) -> Iterator[None]:
+    def _gripper_friction(self, driver: trossen_arm.TrossenArmDriver) -> Iterator[None]:
         """The gripper with ``gripper_friction_constant`` as its friction constant term, and the value of the arm back
         at the end."""
         if self._friction is None:
@@ -173,13 +175,14 @@ class TrossenLeader:
             except trossen_arm.RuntimeError as exc:
                 logger.error(f'The leader at {self._ip} keeps the gripper friction constant {self._friction}: {exc}')
 
-    def _free(self, driver: Any) -> None:
+    def _free(self, driver: trossen_arm.TrossenArmDriver) -> None:
         """Hold the weight of the arm and leave each joint free to move."""
         driver.set_all_modes(trossen_arm.Mode.external_effort)
-        driver.set_all_external_efforts([0.0] * (_ARM_JOINTS + 1), 0.0, False)
+        # The SDK converts a list to its VectorDouble
+        driver.set_all_external_efforts([0.0] * (_ARM_JOINTS + 1), 0.0, False)  # pyright: ignore[reportArgumentType]
         logger.info(f'The leader at {self._ip} is free to move, and the controller holds its weight')
 
-    def _read_loop(self, driver: Any, closed: float, travel: float) -> None:
+    def _read_loop(self, driver: trossen_arm.TrossenArmDriver, closed: float, travel: float) -> None:
         """Read the arm until the stop. The instant of a reading is when the controller clock last moved, so a link
         that drops gives readings that age. A clock that stands still for ``_STILL_CLOCK_S`` counts as a down link."""
         stamp, moved_at = None, time.monotonic()
@@ -198,7 +201,7 @@ class TrossenLeader:
             grip = float(np.clip(1.0 - (output.joint.gripper.position - closed) / travel, 0.0, 1.0))
             self._reading = LeaderReading(joints, grip, time.monotonic_ns())
 
-    def _output(self, driver: Any) -> Any | None:
+    def _output(self, driver: trossen_arm.TrossenArmDriver) -> trossen_arm.RobotOutput | None:
         """The last output of the controller, or None while the link is down. While it stays down, open a new session
         each ``_RECONNECT_EVERY_S``."""
         now = time.monotonic()
