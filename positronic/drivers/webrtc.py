@@ -7,12 +7,14 @@ other data channel that it names.
 """
 
 import asyncio
+import fractions
 import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 import av
@@ -33,9 +35,12 @@ from aiortc.codecs.base import Encoder
 from aiortc.exceptions import InvalidAccessError, InvalidStateError
 from aiortc.mediastreams import VIDEO_TIME_BASE, MediaStreamError
 from aiortc.sdp import candidate_from_sdp
+from av.video.codeccontext import VideoCodecContext
+from av.video.frame import PictureType
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
 import pimm
+from positronic.utils import check_finite_positive
 
 logger = logging.getLogger(__name__)
 
@@ -69,48 +74,101 @@ class VideoBitrate:
             raise ValueError(f'The video bitrates must be 0 < low <= start <= high, got {self}')
 
 
+class X264Preset(StrEnum):
+    """A preset of libx264. A faster preset takes less CPU time for each frame, and gives less quality at a bitrate."""
+
+    ULTRAFAST = 'ultrafast'
+    SUPERFAST = 'superfast'
+    VERYFAST = 'veryfast'
+    FASTER = 'faster'
+    FAST = 'fast'
+    MEDIUM = 'medium'
+    SLOW = 'slow'
+    SLOWER = 'slower'
+    VERYSLOW = 'veryslow'
+    PLACEBO = 'placebo'
+
+
+@dataclass(frozen=True)
+class H264Settings:
+    """The settings of the H264 encoder: its bitrates, its libx264 preset, and its VBV buffer in frame times, or
+    ``None`` for no VBV. The VBV caps each frame, also a keyframe, at the size of its buffer at the codec bitrate."""
+
+    bitrate: VideoBitrate = VideoBitrate()
+    preset: X264Preset = X264Preset.MEDIUM
+    vbv_frames: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.vbv_frames is not None:
+            check_finite_positive(self.vbv_frames, 'vbv_frames')
+
+
 class SteadyH264Encoder(h264.H264Encoder):
-    """aiortc's H264 encoder, which keeps its codec through small changes of the target bitrate and logs each start
-    of its codec."""
+    """aiortc's H264 encoder with the libx264 options of ``settings``. It starts a new codec only for a new frame size
+    or a large change of the target bitrate, and logs each start."""
 
-    def __init__(self, bitrate: VideoBitrate) -> None:
+    def __init__(self, settings: H264Settings) -> None:
         super().__init__()
-        self._bitrate = bitrate
-        self._target_bitrate = bitrate.start
+        self._settings = settings
+        self._target_bitrate = settings.bitrate.start
 
-    # HACK: aiortc's encoder starts a new codec when ``target_bitrate`` moves by more than 10% from the codec
-    # bitrate, and it has no option for this limit. So the getter gives the codec bitrate until the change is large.
-    # A new codec has no bitrate until aiortc sets it from this getter.
     @property
     def target_bitrate(self) -> int:
-        codec_bitrate = self.codec.bit_rate if self.codec is not None else None
-        if codec_bitrate and abs(self._target_bitrate - codec_bitrate) < _H264_RESTART_CHANGE * codec_bitrate:
-            return codec_bitrate
         return self._target_bitrate
 
     @target_bitrate.setter
     def target_bitrate(self, bitrate: int) -> None:
-        self._target_bitrate = max(self._bitrate.low, min(bitrate, self._bitrate.high))
+        self._target_bitrate = max(self._settings.bitrate.low, min(bitrate, self._settings.bitrate.high))
 
+    def _keeps(self, codec: VideoCodecContext, frame: av.VideoFrame) -> bool:
+        bitrate = codec.bit_rate
+        if bitrate is None or (frame.width, frame.height) != (codec.width, codec.height):
+            return False
+        return abs(self._target_bitrate - bitrate) < _H264_RESTART_CHANGE * bitrate
+
+    def _new_codec(self, frame: av.VideoFrame) -> VideoCodecContext:
+        """A libx264 codec as aiortc makes it, with the preset and the VBV of the settings."""
+        codec = av.CodecContext.create('libx264', 'w')
+        assert isinstance(codec, VideoCodecContext)
+        codec.width, codec.height = frame.width, frame.height
+        codec.bit_rate = self._target_bitrate
+        codec.pix_fmt = 'yuv420p'
+        codec.framerate = fractions.Fraction(h264.MAX_FRAME_RATE, 1)
+        codec.time_base = fractions.Fraction(1, h264.MAX_FRAME_RATE)
+        options = {'level': '31', 'tune': 'zerolatency', 'preset': self._settings.preset.value}
+        if self._settings.vbv_frames is not None:
+            kbps = self._target_bitrate // 1000
+            buffer_kbit = round(kbps * self._settings.vbv_frames / h264.MAX_FRAME_RATE)
+            options['x264-params'] = f'vbv-maxrate={kbps}:vbv-bufsize={buffer_kbit}'
+        codec.options = options
+        codec.profile = 'Baseline'
+        return codec
+
+    # HACK: aiortc's encoder starts a new codec when the target bitrate moves by more than 10%, and it has no option for
+    # this limit or for the libx264 options. So this encoder makes its codec itself.
     def _encode_frame(self, frame: av.VideoFrame, force_keyframe: bool) -> Iterator[bytes]:
         codec = self.codec
-        yield from super()._encode_frame(frame, force_keyframe)
-        if self.codec is not codec:
-            logger.info('The video encoder starts with a keyframe at %d kbps', self.target_bitrate // 1000)
+        if codec is None or not self._keeps(codec, frame):
+            codec = self.codec = self._new_codec(frame)
+            logger.info('The video encoder starts with a keyframe at %d kbps', self._target_bitrate // 1000)
+        frame.pict_type = PictureType.I if force_keyframe else PictureType.NONE
+        data = b''.join(bytes(packet) for packet in codec.encode(frame))
+        if data:
+            yield from self._split_bitstream(data)
 
 
-# HACK: aiortc's sender calls the encoder factory with the codec only. ``VideoPeer`` sets its bitrates here before its
-# sender starts, and the task of the sender takes a copy of this context.
-_VIDEO_BITRATE: ContextVar[VideoBitrate] = ContextVar('video_bitrate')
+# HACK: aiortc's sender calls the encoder factory with the codec only. ``VideoPeer`` sets its H264 settings here before
+# its sender starts, and the task of the sender takes a copy of this context.
+_H264_SETTINGS: ContextVar[H264Settings] = ContextVar('h264_settings')
 
 
 def _get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
     if codec.mimeType.lower() != 'video/h264':
         return get_encoder(codec)
-    bitrate = _VIDEO_BITRATE.get(None)
-    if bitrate is None:
-        raise RuntimeError('An H264 encoder of a sender needs the bitrates of its VideoPeer, and none is set')
-    return SteadyH264Encoder(bitrate)
+    settings = _H264_SETTINGS.get(None)
+    if settings is None:
+        raise RuntimeError('An H264 encoder of a sender needs the H264 settings of its VideoPeer, and none is set')
+    return SteadyH264Encoder(settings)
 
 
 # HACK: aiortc has no option for its encoder. Its sender calls the encoder factory by this module name.
@@ -333,7 +391,7 @@ class VideoPeer:
     closes.
 
     The peer and the page use the STUN and TURN servers ``ice_servers``. With none, the peer offers only the addresses
-    of this computer, and the page must reach one of them. An H264 video uses the bitrates ``bitrate``."""
+    of this computer, and the page must reach one of them. An H264 video uses the settings ``h264``."""
 
     def __init__(
         self,
@@ -341,12 +399,12 @@ class VideoPeer:
         send: Callable[[dict[str, Any]], Awaitable[None]],
         ice_servers: list[IceServer],
         channels: Mapping[str, ChannelHandler],
-        bitrate: VideoBitrate,
+        h264: H264Settings,
     ):
         self._next_frame = next_frame
         self._send = send
         self._ice_servers = ice_servers
-        self._bitrate = bitrate
+        self._h264 = h264
         self._channels = channels
         self._connection: RTCPeerConnection | None = None
         self._offer_id: int | None = None
@@ -423,8 +481,8 @@ class VideoPeer:
 
     async def _answer(self, offer: Offer) -> None:
         await self._close_connection()
-        _VIDEO_BITRATE.set(self._bitrate)
-        self._keep_rtp_history(self._bitrate)
+        _H264_SETTINGS.set(self._h264)
+        self._keep_rtp_history(self._h264.bitrate)
         servers = [RTCIceServer(server.urls, server.username, server.credential) for server in self._ice_servers]
         connection = RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self._connection, self._offer_id = connection, offer.id

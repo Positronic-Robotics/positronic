@@ -1322,12 +1322,12 @@ def _starts(caplog: pytest.LogCaptureFixture) -> list[str]:
 @pytest.fixture
 def h264_encoder(caplog) -> H264Encoder:
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
-    return webrtc.SteadyH264Encoder(webrtc.VideoBitrate())
+    return webrtc.SteadyH264Encoder(webrtc.H264Settings())
 
 
 def test_a_sender_out_of_a_video_peer_gets_no_h264_encoder():
     h264 = RTCRtpCodecParameters(mimeType='video/H264', clockRate=90000, payloadType=102)
-    with pytest.raises(RuntimeError, match='needs the bitrates of its VideoPeer'):
+    with pytest.raises(RuntimeError, match='needs the H264 settings of its VideoPeer'):
         rtcrtpsender.get_encoder(h264)  # pyright: ignore[reportPrivateImportUsage]
 
 
@@ -1355,6 +1355,60 @@ def test_the_h264_encoder_holds_the_target_bitrate_at_1000_kbps_or_more(h264_enc
     ]
 
 
+def _moving_noise(height: int, width: int) -> Iterator[np.ndarray]:
+    """One noise image that moves 8 px to the right on each image. Each frame shows the same scene, so x264 makes no
+    keyframe for a scene cut."""
+    image = np.random.default_rng(0).integers(0, 256, (height, width, 3), np.uint8)
+    for index in itertools.count():
+        yield np.roll(image, 8 * index, axis=1)
+
+
+def _noise_frames(height: int, width: int) -> Iterator[av.VideoFrame]:
+    """The images of ``_moving_noise`` as frames at 30 fps."""
+    for index, image in enumerate(_moving_noise(height, width)):
+        frame = av.VideoFrame.from_ndarray(image, format='rgb24')
+        frame.pts = index * VIDEO_TIME_BASE.denominator // 30
+        frame.time_base = VIDEO_TIME_BASE
+        yield frame
+
+
+def _x264_options(payloads: list[bytes]) -> str:
+    """The options that x264 writes in the SEI of a keyframe."""
+    found = re.search(rb'options: ([ -~]+)', b''.join(payloads))
+    assert found is not None, 'the frame has no x264 options'
+    return found.group(1).decode()
+
+
+def _frame_sizes_kb(settings: webrtc.H264Settings, keyframe_at: int) -> list[float]:
+    """The size of each of 30 frames of moving noise that a new encoder of ``settings`` gives, with a forced keyframe
+    at the frame ``keyframe_at``."""
+    encoder = webrtc.SteadyH264Encoder(settings)
+    frames = enumerate(itertools.islice(_noise_frames(240, 320), 30))
+    return [sum(map(len, encoder.encode(frame, index == keyframe_at)[0])) / 1000 for index, frame in frames]
+
+
+def test_the_vbv_of_the_h264_encoder_caps_each_frame_and_a_forced_keyframe_at_its_buffer():
+    bitrate = webrtc.VideoBitrate(1_000_000, 1_000_000, 1_000_000)
+    uncapped = _frame_sizes_kb(webrtc.H264Settings(bitrate), keyframe_at=20)
+    capped = _frame_sizes_kb(webrtc.H264Settings(bitrate, vbv_frames=2.0), keyframe_at=20)
+    buffer_kb = 1_000 * 2 / 30 / 8
+    assert min(uncapped[0], uncapped[20]) > 2 * buffer_kb
+    assert max(capped) <= buffer_kb
+
+
+def test_each_new_codec_of_the_h264_encoder_has_the_preset_and_a_vbv_at_its_own_bitrate():
+    settings = webrtc.H264Settings(webrtc.VideoBitrate(), webrtc.X264Preset.VERYFAST, vbv_frames=2.0)
+    encoder = webrtc.SteadyH264Encoder(settings)
+    frames = _noise_frames(48, 64)
+    first = _x264_options(encoder.encode(next(frames))[0])
+    encoder.target_bitrate = 1_000_000
+    second = _x264_options(encoder.encode(next(frames))[0])
+    # `veryfast` sets the subpixel refinement `subme` to 2, and the default preset `medium` sets it to 7
+    assert 'subme=2' in first.split() and 'subme=2' in second.split()
+    assert {'vbv_maxrate=2000', 'vbv_bufsize=133'} <= set(first.split())
+    assert {'vbv_maxrate=1000', 'vbv_bufsize=67'} <= set(second.split())
+
+
 @pytest.mark.asyncio
 async def test_the_h264_video_of_the_page_starts_at_the_configured_bitrate(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
@@ -1365,6 +1419,61 @@ async def test_the_h264_video_of_the_page_starts_at_the_configured_bitrate(world
         async with _page_peer(base, codec='video/H264') as (track, _t, _c), _frames_flowing(emitter):
             await _received_frame(track)
     assert _starts(caplog)[0] == 'The video encoder starts with a keyframe at 1500 kbps'
+
+
+@contextlib.asynccontextmanager
+async def _h264_page_of_peer(
+    frames: pimm.SignalReceiver, h264: webrtc.H264Settings
+) -> AsyncIterator[tuple[RTCPeerConnection, MediaStreamTrack]]:
+    """A page connection that receives the H264 video of a ``VideoPeer`` of ``frames``: the connection and its track."""
+
+    def next_frame(last_time: pimm.Time | None) -> pimm.Message | None:
+        message = frames.read()
+        return None if message is None or message.time == last_time else message
+
+    answers: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def send(message: dict) -> None:
+        if message['type'] == 'answer':
+            answers.put_nowait(message)
+
+    page = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    transceiver = page.addTransceiver('video', direction='recvonly')
+    capabilities = RTCRtpSender.getCapabilities('video').codecs
+    transceiver.setCodecPreferences([c for c in capabilities if c.mimeType.lower() == 'video/h264'])
+    tracks: asyncio.Queue[MediaStreamTrack] = asyncio.Queue()
+    page.on('track', tracks.put_nowait)
+    peer = webrtc.VideoPeer(next_frame, send, [], {}, h264)
+    try:
+        await page.setLocalDescription(await page.createOffer())
+        peer.signal(webrtc.Offer(id=1, sdp=page.localDescription.sdp).model_dump())
+        answer = await asyncio.wait_for(answers.get(), 10)
+        await page.setRemoteDescription(RTCSessionDescription(answer['sdp'], 'answer'))
+        yield page, await asyncio.wait_for(tracks.get(), 10)
+    finally:
+        await peer.close()
+        await page.close()
+
+
+@pytest.mark.asyncio
+async def test_the_h264_video_answers_a_picture_loss_of_the_page_with_a_keyframe_within_200_ms(world: pimm.World):
+    emitter, receiver = world.local_pipe()
+    # One fixed bitrate keeps one codec, so the keyframes are the first frame and the answer to the picture loss
+    h264 = webrtc.H264Settings(webrtc.VideoBitrate(start=1_000_000, low=1_000_000, high=1_000_000))
+    async with _h264_page_of_peer(receiver, h264) as (page, track), _frames_flowing(emitter, _moving_noise(240, 320)):
+        first, *others = [(await _received_frame(track))[0] for _ in range(10)]
+        rtp_receiver = page.getReceivers()[0]
+        (source,) = rtp_receiver.getSynchronizationSources()
+        lost_at = time.monotonic()
+        await rtp_receiver._send_rtcp_pli(source.source)
+        for _ in range(30):
+            if (await _received_frame(track))[0].key_frame:
+                break
+        else:
+            pytest.fail('no keyframe came in the 30 frames after the picture loss')
+        answer_sec = time.monotonic() - lost_at
+    assert first.key_frame and not any(frame.key_frame for frame in others)
+    assert answer_sec < 0.2, f'the keyframe came {answer_sec * 1000:.0f} ms after the picture loss'
 
 
 @pytest.mark.parametrize(('start', 'low', 'high'), [(900_000, 1_000_000, 3_000_000), (2_000_000, 0, 3_000_000)])
@@ -1443,6 +1552,12 @@ async def test_the_video_resends_a_packet_that_the_page_lost_500_ms_ago_at_the_s
             while not _sent_again(packets, lost):
                 assert time.monotonic() < deadline, f'the video did not resend the packet {age} packets back'
                 await asyncio.sleep(0.02)
+
+
+@pytest.mark.parametrize('frames', [0.0, -1.0, float('inf'), float('nan')])
+def test_the_service_refuses_a_vbv_buffer_that_is_not_finite_and_positive(frames: float):
+    with pytest.raises(ValueError, match='vbv_frames must be finite and positive'):
+        WebXR(port=0, video_vbv_frames=frames)
 
 
 async def _emitted(recorder: RecordingEmitter, count: int) -> None:
@@ -1602,7 +1717,7 @@ async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_t
             answer_tried.set()
             raise ConnectionError('the page is gone')
 
-    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [], {}, webrtc.VideoBitrate())
+    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page, [], {}, webrtc.H264Settings())
     try:
         peer.signal(webrtc.Offer(id=1, sdp=page.localDescription.sdp).model_dump())
         await asyncio.wait_for(answer_tried.wait(), 10)

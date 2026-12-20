@@ -318,6 +318,12 @@ Conversion for training picks its own keys from the recording.
   estimate of the headset browser between 1 and 3 Mbps, so a slow Wi-Fi lowers the quality.
   `--webxr.video_start_bitrate`, `--webxr.video_min_bitrate` and `--webxr.video_max_bitrate` change these bit rates,
   in bits per second.
+- The H264 encoder uses the libx264 preset `--webxr.video_preset`, `medium` by default. A faster preset takes less CPU
+  time and gives less quality at one bit rate. `--webxr.video_vbv_frames=<frames>` caps the size of each frame, also a
+  keyframe, at that many frame times of the bit rate. With no cap, a keyframe can be 20 times as large as the other
+  frames, and on a slow link it freezes the video.
+- `--webxr=@positronic.cfg.webxr.oculus_stereo` sets the video for one camera in stereo: 5 Mbps, the preset
+  `veryfast`, and a cap of 2 frames.
 - Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
   to the page, and the stalls (`Video over WebRTC: ...`). The same line gives the counts since the connect (lost
   packets, keyframes, freezes) and the RTT and the path (`host`, `srflx` or `relay udp`) of the selected candidate

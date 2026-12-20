@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 import pimm
 from positronic import geom, utils
-from positronic.drivers.webrtc import ICE_SERVERS, IceServer, VideoBitrate, VideoPeer
+from positronic.drivers.webrtc import ICE_SERVERS, H264Settings, IceServer, VideoBitrate, VideoPeer, X264Preset
 
 logger = logging.getLogger(__name__)
 
@@ -590,6 +590,9 @@ class WebXR(pimm.ControlSystem):
       TCP.
     - video_start_bitrate, video_min_bitrate, video_max_bitrate: the H264 video starts at the first bitrate, in bits per
       second. Then it follows the bandwidth estimate of the page, between the other two.
+    - video_preset: the libx264 preset of the H264 video, an ``X264Preset``.
+    - video_vbv_frames: the VBV buffer of the H264 video in frame times, which caps the size of each frame, or None for
+      no cap.
     """
 
     def __init__(
@@ -608,6 +611,8 @@ class WebXR(pimm.ControlSystem):
         video_start_bitrate: int = VideoBitrate.start,
         video_min_bitrate: int = VideoBitrate.low,
         video_max_bitrate: int = VideoBitrate.high,
+        video_preset: X264Preset = H264Settings.preset,
+        video_vbv_frames: float | None = H264Settings.vbv_frames,
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
@@ -649,7 +654,9 @@ class WebXR(pimm.ControlSystem):
         if ice_servers_file == '':
             raise ValueError('ice_servers_file must not be empty. Give a path, or None for no ICE servers')
         self.ice_servers_file = None if ice_servers_file is None else Path(ice_servers_file).expanduser()
-        self.video_bitrate = VideoBitrate(video_start_bitrate, video_min_bitrate, video_max_bitrate)
+        self.video_h264 = H264Settings(
+            VideoBitrate(video_start_bitrate, video_min_bitrate, video_max_bitrate), video_preset, video_vbv_frames
+        )
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
         """The frame the video track sends next. ``None`` while no new frame arrived or the camera is lost."""
@@ -752,7 +759,7 @@ class WebXR(pimm.ControlSystem):
                 send_signal,
                 ice_servers,
                 {CONTROLLER_CHANNEL: controllers.take_from_channel},
-                self.video_bitrate,
+                self.video_h264,
             )
 
             try:
