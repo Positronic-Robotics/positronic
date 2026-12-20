@@ -8,6 +8,7 @@ other data channel that it names.
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
@@ -114,6 +115,19 @@ def _get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
 
 # HACK: aiortc has no option for its encoder. Its sender calls the encoder factory by this module name.
 rtcrtpsender.get_encoder = _get_encoder  # pyright: ignore[reportPrivateImportUsage]
+
+
+# The span of the sent video that the sender keeps to answer a resend request (NACK) of the page.
+_RTP_HISTORY_SEC = 1.0
+
+
+def _keep_rtp_history(bitrate: VideoBitrate) -> None:
+    """Keep the RTP packets of the last ``_RTP_HISTORY_SEC`` of a video at the highest bitrate of ``bitrate``."""
+    packets = math.ceil(bitrate.high * _RTP_HISTORY_SEC / 8 / _RTP_PAYLOAD_MAX)
+    # HACK: aiortc has no option for its RTP history. Each of its senders reads this module constant, so it only
+    # grows. A power of two divides the count of the 16-bit sequence numbers, so the history stays whole at their wrap.
+    size = max(rtcrtpsender.RTP_HISTORY_SIZE, 1 << (packets - 1).bit_length())  # pyright: ignore[reportPrivateImportUsage]
+    rtcrtpsender.RTP_HISTORY_SIZE = size  # pyright: ignore[reportPrivateImportUsage]
 
 
 class IceServer(BaseModel):
@@ -411,6 +425,7 @@ class VideoPeer:
     async def _answer(self, offer: Offer) -> None:
         await self._close_connection()
         _VIDEO_BITRATE.set(self._bitrate)
+        _keep_rtp_history(self._bitrate)
         servers = [RTCIceServer(server.urls, server.username, server.credential) for server in self._ice_servers]
         connection = RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self._connection, self._offer_id = connection, offer.id

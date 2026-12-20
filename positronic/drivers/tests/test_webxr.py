@@ -40,12 +40,14 @@ from aiortc import (
     RTCIceServer,
     RTCPeerConnection,
     RTCRtpCodecParameters,
+    RTCRtpReceiver,
     RTCRtpSender,
     RTCSessionDescription,
     rtcrtpsender,
 )
 from aiortc.codecs.h264 import H264Encoder
 from aiortc.mediastreams import VIDEO_TIME_BASE
+from aiortc.rtp import RtpPacket
 from pydantic import TypeAdapter
 from websockets import exceptions as ws_exceptions
 from websockets.asyncio.client import ClientConnection
@@ -1369,6 +1371,78 @@ async def test_the_h264_video_of_the_page_starts_at_the_configured_bitrate(world
 def test_the_service_refuses_video_bitrates_out_of_order(start, low, high):
     with pytest.raises(ValueError, match='0 < low <= start <= high'):
         WebXR(port=0, video_start_bitrate=start, video_min_bitrate=low, video_max_bitrate=high)
+
+
+_STEREO_BITRATE = 5_000_000
+
+
+@contextlib.asynccontextmanager
+async def _h264_page_packets(base: str) -> AsyncIterator[tuple[RTCRtpReceiver, list[RtpPacket]]]:
+    """A page on ``/ws`` of ``base`` that receives the headset video in H264 with retransmissions (RTX), and the RTP
+    packets that its receiver gets, in their order of arrival."""
+    async with _page_socket(base) as page:
+        servers = await _first_signal(page)
+        connection = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**s) for s in servers['iceServers']]))
+        transceiver = connection.addTransceiver('video', direction='recvonly')
+        h264 = [c for c in RTCRtpSender.getCapabilities('video').codecs if c.mimeType.lower() == 'video/h264'][:1]
+        rtx = [c for c in RTCRtpSender.getCapabilities('video').codecs if c.mimeType.lower() == 'video/rtx'][:1]
+        transceiver.setCodecPreferences(h264 + rtx)
+        receiver, packets = transceiver.receiver, []
+        handle = receiver._handle_rtp_packet
+
+        async def record(packet: RtpPacket, arrival_time_ms: int) -> None:
+            packets.append(packet)
+            await handle(packet, arrival_time_ms)
+
+        receiver._handle_rtp_packet = record
+        try:
+            await connection.setLocalDescription(await connection.createOffer())
+            offer = webrtc.Offer(id=1, sdp=connection.localDescription.sdp)
+            await page.send(json.dumps({webxr.SIGNAL_FIELD: offer.model_dump()}))
+            reply = json.loads(await asyncio.wait_for(page.recv(), 10))
+            answer = webrtc.Answer.model_validate(reply[webxr.SIGNAL_FIELD])
+            await connection.setRemoteDescription(RTCSessionDescription(answer.sdp, 'answer'))
+            yield receiver, packets
+        finally:
+            await connection.close()
+
+
+def _sent_again(packets: list[RtpPacket], media: RtpPacket) -> bool:
+    """``packets`` hold a retransmission of ``media``: an RTX packet that carries its sequence number, or a copy."""
+    resent = [p for p in packets if p.ssrc != media.ssrc and p.payload[:2] == media.sequence_number.to_bytes(2, 'big')]
+    copies = [p for p in packets if p.ssrc == media.ssrc and p.sequence_number == media.sequence_number]
+    return bool(resent) or len(copies) > 1
+
+
+@pytest.mark.asyncio
+async def test_the_video_resends_a_packet_that_the_page_lost_500_ms_ago_at_the_stereo_bitrate(world: pimm.World):
+    served = WebXR(
+        port=0,
+        use_https=False,
+        pairing_key=_KEY,
+        video_start_bitrate=_STEREO_BITRATE,
+        video_min_bitrate=_STEREO_BITRATE,
+        video_max_bitrate=_STEREO_BITRATE,
+    )
+    emitter, receiver = world.local_pipe()
+    served.frame._bind(receiver)
+    rng = np.random.default_rng(0)
+    noise = (rng.integers(0, 256, (480, 640, 3), np.uint8) for _ in itertools.count())
+    # The packets of 500 ms of video at the stereo bitrate, with the largest RTP payload.
+    age = _STEREO_BITRATE // 2 // 8 // webrtc._RTP_PAYLOAD_MAX
+    with _served_webxr(webxr=served) as base:
+        async with _h264_page_packets(base) as (page, packets), _frames_flowing(emitter, noise):
+            deadline = time.monotonic() + 20
+            while len(packets) < 2 * age:
+                assert time.monotonic() < deadline, f'the page got {len(packets)} packets, not {2 * age}'
+                await asyncio.sleep(0.05)
+            media = [p for p in packets if p.ssrc == packets[0].ssrc]
+            lost = media[-age]
+            await page._send_rtcp_nack(lost.ssrc, [lost.sequence_number])
+            deadline = time.monotonic() + 2
+            while not _sent_again(packets, lost):
+                assert time.monotonic() < deadline, f'the video did not resend the packet {age} packets back'
+                await asyncio.sleep(0.02)
 
 
 async def _emitted(recorder: RecordingEmitter, count: int) -> None:
