@@ -15,7 +15,7 @@ import pimm
 from pimm.shared_memory import NumpySMAdapter
 from pimm.tests.testing import MockClock, wire_call
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import linux_video
+from positronic.drivers.camera import CameraModel, linux_video
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.tests.testing_coutils import RecordingEmitter
@@ -425,14 +425,19 @@ def test_the_device_closes_when_the_world_stops(monkeypatch):
     assert device.closed_at is not None
 
 
-def test_the_meta_of_a_camera_holds_its_device_its_stream_and_the_controls_that_each_open_sets():
-    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG')
+def test_the_meta_of_a_camera_holds_its_device_its_model_its_stream_and_the_controls_that_each_open_sets():
+    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG', model=CameraModel.REALSENSE_D405)
 
     assert camera.meta == {
         'device': PATH,
+        'model': 'realsense_d405',
         'width': WIDTH,
         'height': HEIGHT,
         'fps': FPS,
         'pixel_format': 'MJPG',
         'controls': [],
     }
+
+
+def test_the_meta_of_a_camera_with_no_model_names_none():
+    assert linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'MJPG').meta['model'] is None

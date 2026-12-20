@@ -9,7 +9,15 @@ import numpy as np
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, OpenMetaSource, StereoSource, ZedDriver
+from positronic.drivers.camera import (
+    CAMERA_MATRIX,
+    CAPTURE_TIME,
+    HANDOFF_TIME,
+    CameraModel,
+    OpenMetaSource,
+    StereoSource,
+    ZedDriver,
+)
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -80,6 +88,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         depth_mask: bool = False,
         image_enhancement: bool = False,
         mono: bool = False,
+        model: CameraModel | None = None,
     ):
         """
         StereoLabs camera driver.
@@ -101,6 +110,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
+            model: The model of the camera that the meta names. None names no model.
         """
         super().__init__()
         if depth_mode not in get_args(DepthModeName):
@@ -127,6 +137,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._image_enhancement = image_enhancement
         self._depth_mask_requested = depth_mask
         self._mono = mono
+        self._named_model = model
 
         self.max_depth = max_depth
         self._depth_size = depth_size
@@ -174,10 +185,11 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
 
     @property
     def meta(self) -> dict[str, Any]:
-        """The settings that this camera opens with, as JSON values. For the resolution `auto` and the frame rate None,
-        the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
+        """The model of this camera and the settings that it opens with, as JSON values. For the resolution `auto` and
+        the frame rate None, the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
         return {
             'driver': ZedDriver.SDK.value,
+            'model': None if self._named_model is None else self._named_model.value,
             'serial': self._serial_number,
             'resolution': self._resolution_name,
             'fps': self._fps,

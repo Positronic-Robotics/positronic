@@ -1,7 +1,15 @@
 # Cameras: the `cameras` static
 
 Each episode that the harness records on a real rig has `cameras` in its statics (`CAMERAS`). Under each image
-signal, it holds the `meta` of the camera that sends that signal (`cameras_entry`). Each meta names its driver.
+signal, it holds the `meta` of the camera that sends that signal (`cameras_entry`). The meta of a ZED camera names its
+driver (`ZedDriver`).
+
+## `model`
+
+Each meta holds `model`, the model of the camera (`CameraModel`), for example `realsense_d405` or `zed_x`. The camera
+config names it, so the meta holds it before the camera opens. A ZED model has the lower-case name of its model in the
+ZED SDK. `model` is null where the config names no model. A DROID sideview config names none, because a DROID rig can
+have a ZED 2 or a ZED 2i on each side.
 
 ## `camera_matrix`
 

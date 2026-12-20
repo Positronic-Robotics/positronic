@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import configuronic as cfn
 
 from positronic import keys
-from positronic.drivers.camera import ZedDriver
+from positronic.drivers.camera import CameraModel, ZedDriver
 from positronic.drivers.fakes.zed import FakeSLCamera
 
 if TYPE_CHECKING:
@@ -115,6 +115,7 @@ def zed_from_env(
         resolution: str = 'hd720',
         fps: int = 30,
         image_enhancement: bool = False,
+        model: CameraModel | None = None,
     ):
         """The plain USB video driver of a ZED, for the stream arguments of the SDK driver that it can serve."""
         if view != 'left' or image_enhancement:
@@ -130,7 +131,7 @@ def zed_from_env(
         if camera_matrix is not None:
             camera = _camera_matrix(camera_matrix_env, camera_matrix, stream)
             rectification = dataclasses.replace(DEFAULT_RECTIFICATION, camera=camera)
-        return ZedUvcCamera(serial, fps=fps, resolution=stream, rectification=rectification)
+        return ZedUvcCamera(serial, fps=fps, resolution=stream, rectification=rectification, model=model)
 
     serial = int(_serial_from_env(serial_env, 'serial number of the ZED camera'))
     camera_matrix = os.environ.get(camera_matrix_env)
@@ -180,8 +181,12 @@ def franka_depth_cameras() -> tuple[str, ...]:
     return () if _franka_depth_mode() == 'none' else (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
 
 
+# A DROID rig has a ZED Mini on the wrist, and a ZED 2 or a ZED 2i on each side, so only the wrist config names its
+# model.
 zed_m = zed_from_env.override(
-    serial_env=FRANKA_WRIST_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV
+    serial_env=FRANKA_WRIST_ZED_SERIAL_ENV,
+    camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV,
+    model=CameraModel.ZED_M,
 )
 sideview_left = zed_from_env.override(
     serial_env=FRANKA_LEFT_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV
@@ -226,15 +231,15 @@ droid_right = {
 }
 
 # YAM station (brunello): ZED X overhead + two ZED X One wrist cameras on the ZED Link Duo.
-zed_x_top = zed.override(serial_number=48953814)
-zed_x_one_left = zed.override(serial_number=309745677, mono=True)
-zed_x_one_right = zed.override(serial_number=303714482, mono=True)
+zed_x_top = zed.override(serial_number=48953814, model=CameraModel.ZED_X)
+zed_x_one_left = zed.override(serial_number=309745677, mono=True, model=CameraModel.ZED_XONE_GS)
+zed_x_one_right = zed.override(serial_number=303714482, mono=True, model=CameraModel.ZED_XONE_GS)
 
 # YAM station (yambox): the same rig as brunello, with the cameras this station carries. Each wrist serial is
 # checked against its arm in recorded episodes: its video changes most on the frames where that arm moves alone.
-yambox_zed_x_top = zed.override(serial_number=47582904)
-yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True)
-yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True)
+yambox_zed_x_top = zed.override(serial_number=47582904, model=CameraModel.ZED_X)
+yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True, model=CameraModel.ZED_XONE_GS)
+yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True, model=CameraModel.ZED_XONE_GS)
 
 
 # A RealSense D405 shows its colour stream as a UVC device, at this link. The serial in the link is the USB serial of
@@ -255,7 +260,9 @@ def d405_from_env(serial_env: str, device_path_template: str, width: int, height
     serial = _serial_from_env(serial_env, 'USB serial number of the RealSense D405')
     from positronic.drivers.camera.linux_video import LinuxVideo
 
-    return LinuxVideo(device_path_template.format(serial=serial), width, height, fps, pixel_format)
+    return LinuxVideo(
+        device_path_template.format(serial=serial), width, height, fps, pixel_format, model=CameraModel.REALSENSE_D405
+    )
 
 
 # A YAM station with RealSense D405 cameras: the station's environment names their USB serials.

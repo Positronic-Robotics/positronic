@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, StereoSource, ZedDriver
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, CameraModel, StereoSource, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
     Device,  # pyright: ignore[reportAttributeAccessIssue]
@@ -153,10 +153,12 @@ def video_node(serial: int) -> Path:
 
 @dataclass(frozen=True)
 class ZedUvcMeta:
-    """What shapes each image of a `ZedUvcCamera`: its stream, its image settings, the factory calibration, the
-    rectification with the camera matrix of the image, the colour conversion and the host sharpening."""
+    """What shapes each image of a `ZedUvcCamera`: the model of the camera, its stream, its image settings, the factory
+    calibration, the rectification with the camera matrix of the image, the colour conversion and the host sharpening.
+    The model is None where the config does not name it."""
 
     driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
+    model: CameraModel | None
     serial: int
     resolution: Resolution
     fps: int
@@ -180,6 +182,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
     ``controls``, and the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the
     camera has.
     The driver sharpens the RGB image with the kernel of ``sharpening``, as `SDK_SHARPENING` states. 0 turns it off.
+    ``model`` is the model of the camera, and None names no model.
     """
 
     def __init__(
@@ -194,12 +197,14 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
         gamma_preset: int | None = SDK_GAMMA_PRESET,
         border_rgb: tuple[int, int, int] = BORDER_RGB,
+        model: CameraModel | None = None,
     ):
         if gamma_preset is not None and not 1 <= gamma_preset <= len(GAMMA_PRESETS):
             raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {gamma_preset}')
         width, height = resolution.size
         super().__init__(f'ZED {serial}', 2 * width, height, fps, 'YUYV', controls, buffers=ZED_BUFFERS)
         self.serial = serial
+        self.model = model
         self.gamma_preset = gamma_preset
         self.calibration = read_calibration(
             calibration_file(serial, calibration_dir), resolution, model=rectification.model
@@ -225,6 +230,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         """The `ZedUvcMeta` of this camera, as JSON values."""
         _, camera_matrix = rectified(self.calibration, self.rectification)
         meta = ZedUvcMeta(
+            model=self.model,
             serial=self.serial,
             resolution=self.calibration.resolution,
             fps=self.fps,

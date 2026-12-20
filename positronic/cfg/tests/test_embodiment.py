@@ -129,7 +129,7 @@ ZED_FIXTURES = Path(zed_uvc.__file__).parent / 'tests' / 'fixtures'
 ZED_MINI_SERIAL, ZED_2I_SERIAL = 10000001, 20000001
 
 
-def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_and_camera_matrix_of_each_camera(
+def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_serial_calibration_and_camera_matrix_of_each_camera(
     monkeypatch, tmp_path
 ):
     monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
@@ -153,6 +153,7 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_
         'uvc',
         ZED_2I_SERIAL,
     )
+    assert (wrist['model'], exterior['model']) == ('zed_m', None)
     assert (wrist['calibration']['left']['model'], exterior['calibration']['left']['model']) == ('fisheye', 'rational')
     assert wrist['rectification']['camera'] == {
         'resolution': 'hd720',
@@ -202,7 +203,9 @@ def test_a_yambox_with_d405_cameras_records_and_readies_a_d405_for_each_camera_o
     assert names <= set(built.ready_handlers)
 
 
-def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_and_the_stream_of_each_camera(monkeypatch, tmp_path):
+def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_the_model_and_the_stream_of_each_camera(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     for serial_env, serial in D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
@@ -215,6 +218,7 @@ def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_and_the_strea
     assert recorded.static[CAMERAS] == {
         name: {
             'device': camera.D405_COLOR_DEVICE.format(serial=serial),
+            'model': 'realsense_d405',
             'width': 640,
             'height': 480,
             'fps': 30,
@@ -374,6 +378,50 @@ def test_the_trossen_arms_park_when_idle_only_between_episodes(monkeypatch: pyte
 
     left, right = (system for system in built.control_systems if isinstance(system, trossen_driver.Robot))
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
+
+
+YAM_ZED_MODELS = {
+    keys.EXTERIOR_IMAGE: 'zed_x',
+    keys.WRIST_LEFT_IMAGE: 'zed_xone_gs',
+    keys.WRIST_RIGHT_IMAGE: 'zed_xone_gs',
+}
+FRANKA_ZED_SERIAL_ENVS = (
+    camera.FRANKA_WRIST_ZED_SERIAL_ENV,
+    camera.FRANKA_LEFT_ZED_SERIAL_ENV,
+    camera.FRANKA_RIGHT_ZED_SERIAL_ENV,
+)
+FRANKA_FAKES = {'robot_arm': roboarm.franka_fake, 'gripper': gripper.robotiq_fake}
+
+
+@pytest.mark.parametrize(
+    ('rig', 'models'),
+    [
+        (embodiment.yam_bimanual, YAM_ZED_MODELS),
+        (embodiment.yam_bimanual_yambox, YAM_ZED_MODELS),
+        (embodiment.yam_bimanual_yambox_d405, dict.fromkeys(D405_SERIALS, 'realsense_d405')),
+        (embodiment.trossen, dict.fromkeys(TROSSEN_D405_SERIALS, 'realsense_d405')),
+        (embodiment.droid.override(**FRANKA_FAKES), {keys.WRIST_IMAGE: 'zed_m', keys.EXTERIOR_IMAGE: None}),
+        (
+            embodiment.droid_3cam.override(**FRANKA_FAKES),
+            {keys.WRIST_IMAGE: 'zed_m', keys.EXTERIOR_IMAGE: None, keys.EXTERIOR_IMAGE_2: None},
+        ),
+    ],
+    ids=['yam_bimanual', 'yam_bimanual_yambox', 'yam_bimanual_yambox_d405', 'trossen', 'droid', 'droid_3cam'],
+)
+def test_the_statics_of_each_rig_name_the_model_of_each_camera(
+    monkeypatch: pytest.MonkeyPatch, rig: cfn.Config, models: dict[str, str | None]
+):
+    for serial_env, serial in (*D405_SERIALS.values(), *TROSSEN_D405_SERIALS.values()):
+        monkeypatch.setenv(serial_env, serial)
+    for serial_env in FRANKA_ZED_SERIAL_ENVS:
+        monkeypatch.setenv(serial_env, '11')
+    monkeypatch.delenv(camera.FRANKA_ZED_DRIVER_ENV, raising=False)
+    monkeypatch.delenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, raising=False)
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+
+    cameras = rig.instantiate().static_meta[CAMERAS]
+
+    assert {name: meta['model'] for name, meta in cameras.items()} == models
 
 
 def test_a_point_ahead_of_each_trossen_arm_lies_between_the_arms():
