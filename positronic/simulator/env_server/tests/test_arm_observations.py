@@ -4,7 +4,7 @@ import pytest
 from positronic import geom, keys
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm import RobotStatus
-from positronic.drivers.roboarm.yam import YamState
+from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.arm_observations import ArmState, arm_observations
 
@@ -62,6 +62,16 @@ def test_a_grip_arm_whose_raw_observation_has_no_grip_raises():
         arm_observations(raw, keys.BIMANUAL_ARMS, keys.BIMANUAL_ARMS, _measure)
 
 
+def test_an_arm_whose_env_reports_an_arm_error_is_in_error():
+    raw = {**_raw_arm('left', 6, 0.0), **_raw_arm('right', 6, 0.0)}
+    raw[keys.arm_channel(protocol.OBS_ARM_ERROR, 'left')] = True
+
+    obs = arm_observations(raw, keys.BIMANUAL_ARMS, keys.BIMANUAL_ARMS, _measure)
+
+    assert obs['robot_state.left'].status is RobotStatus.ERROR
+    assert obs['robot_state.right'].status is RobotStatus.AVAILABLE
+
+
 def test_the_pose_is_the_env_pose_at_the_grip_site_that_measure_gives():
     obs = arm_observations(_raw_arm(None, 6, 0.0), keys.ONE_ARM, keys.ONE_ARM, _measure)
 
@@ -81,9 +91,9 @@ def test_measure_gets_the_joints_of_its_arm():
     np.testing.assert_array_equal(measured['right'], np.arange(7))
 
 
-def test_an_arm_state_of_six_joints_records_as_a_yam_state():
+def test_an_arm_state_of_six_joints_records_as_a_six_joint_state():
     pose = geom.Transform3D(np.array([0.1, 0.2, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
-    arm, yam = ArmState(6), YamState()
+    arm, yam = ArmState(6), SixJointState()
     arm.encode(np.arange(6), np.full(6, 0.5), pose, RobotStatus.AVAILABLE)
     yam.encode(np.arange(6), np.full(6, 0.5), pose, RobotStatus.AVAILABLE, guard=None)
 

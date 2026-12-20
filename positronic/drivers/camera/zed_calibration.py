@@ -1,4 +1,4 @@
-"""The factory calibration of a ZED stereo camera, and the rectified left image that the CPU makes from it.
+"""The factory calibration of a ZED stereo camera, and the rectified images that the CPU makes from it.
 
 Stereolabs publishes the calibration of each camera as ``SN<serial>.conf``. The ZED SDK keeps it in
 ``/usr/local/zed/settings`` and rectifies on the GPU. Each value here that the SDK does not document is a field of
@@ -7,11 +7,13 @@ Stereolabs publishes the calibration of each camera as ``SN<serial>.conf``. The 
 
 import configparser
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 from pathlib import Path
+from typing import Annotated
 
 import cv2
 import numpy as np
+from pydantic import PlainSerializer, PlainValidator
 
 SDK_CALIBRATION_DIR = Path('/usr/local/zed/settings')
 
@@ -68,12 +70,18 @@ class StereoReading(StrEnum):
     NONE = 'none'
 
 
+# A matrix or a vector, as nested lists in a dump
+Array = Annotated[
+    np.ndarray, PlainValidator(np.asarray), PlainSerializer(lambda array: array.tolist(), return_type=list)
+]
+
+
 @dataclass(frozen=True)
 class Lens:
     """The camera matrix and the distortion coefficients of one sensor at one resolution."""
 
-    camera_matrix: np.ndarray
-    distortion: np.ndarray
+    camera_matrix: Array
+    distortion: Array
     model: DistortionModel
 
 
@@ -83,9 +91,9 @@ class StereoCalibration:
 
     left: Lens
     right: Lens
-    rotation_vector: np.ndarray
+    rotation_vector: Array
     # Millimetres
-    translation: np.ndarray
+    translation: Array
     resolution: Resolution
 
 
@@ -138,7 +146,7 @@ def read_calibration(path: Path, resolution: Resolution, model: DistortionModel 
 
 
 class OutputCamera(StrEnum):
-    """The camera matrix of the rectified left image."""
+    """The camera matrix of the rectified images."""
 
     # The matrix that the rectification at its `alpha` gives
     RECTIFIED = 'rectified'
@@ -165,7 +173,7 @@ class CameraMatrix:
 
 @dataclass(frozen=True)
 class Rectification:
-    """How the CPU makes the rectified left image from the calibration."""
+    """How the CPU makes the rectified images from the calibration."""
 
     # None reads the model that the calibration file states
     model: DistortionModel | None = None
@@ -186,6 +194,13 @@ class Rectification:
 DEFAULT_RECTIFICATION = Rectification()
 
 
+class Eye(Enum):  # NOLINT(dup_struct): a sensor of a stereo camera, not an arm side such as ShoulderSide
+    """One sensor of a ZED."""
+
+    LEFT = auto()
+    RIGHT = auto()
+
+
 def _stereo_pose(calibration: StereoCalibration, reading: StereoReading) -> tuple[np.ndarray, np.ndarray]:
     rotation = cv2.Rodrigues(calibration.rotation_vector)[0]
     translation = calibration.translation.copy()
@@ -196,12 +211,20 @@ def _stereo_pose(calibration: StereoCalibration, reading: StereoReading) -> tupl
     return rotation, translation.reshape(3, 1)
 
 
-def rectified_left(calibration: StereoCalibration, rectification: Rectification) -> tuple[np.ndarray, np.ndarray]:
-    """The rotation from the left sensor to the rectified left camera, and the rectified camera matrix."""
+def rectified(
+    calibration: StereoCalibration, rectification: Rectification, eye: Eye = Eye.LEFT
+) -> tuple[np.ndarray, np.ndarray]:
+    """The rotation from the sensor of ``eye`` to its rectified camera, and the rectified camera matrix.
+
+    Both eyes share the camera matrix, so a point at infinity has the same pixel in both. The right eye needs a stereo
+    reading.
+    """
     left, right = calibration.left, calibration.right
     size = calibration.resolution.size
     fisheye = left.model is DistortionModel.FISHEYE
     if rectification.stereo is StereoReading.NONE:
+        if eye is Eye.RIGHT:
+            raise ValueError('The right eye needs a stereo reading of the calibration, not StereoReading.NONE')
         rotation = np.eye(3)
         if fisheye:
             camera = cv2.fisheye.estimateNewCameraMatrixForUndistortRectify(
@@ -212,7 +235,7 @@ def rectified_left(calibration: StereoCalibration, rectification: Rectification)
     else:
         stereo_rotation, translation = _stereo_pose(calibration, rectification.stereo)
         if fisheye:
-            rotation, _, projection, *_ = cv2.fisheye.stereoRectify(
+            left_rotation, right_rotation, projection, *_ = cv2.fisheye.stereoRectify(
                 left.camera_matrix,
                 left.distortion,
                 right.camera_matrix,
@@ -225,7 +248,7 @@ def rectified_left(calibration: StereoCalibration, rectification: Rectification)
                 fov_scale=1.0,
             )
         else:
-            rotation, _, projection, *_ = cv2.stereoRectify(
+            left_rotation, right_rotation, projection, *_ = cv2.stereoRectify(
                 left.camera_matrix,
                 left.distortion,
                 right.camera_matrix,
@@ -236,6 +259,7 @@ def rectified_left(calibration: StereoCalibration, rectification: Rectification)
                 flags=cv2.CALIB_ZERO_DISPARITY,
                 alpha=rectification.alpha,
             )
+        rotation = left_rotation if eye is Eye.LEFT else right_rotation
         camera = projection[:, :3]
     if isinstance(rectification.camera, CameraMatrix):
         camera = rectification.camera.array(calibration.resolution)
@@ -247,16 +271,18 @@ def rectified_left(calibration: StereoCalibration, rectification: Rectification)
     return rotation, camera
 
 
-def rectification_maps(calibration: StereoCalibration, rectification: Rectification) -> tuple[np.ndarray, np.ndarray]:
-    """The `cv2.remap` maps, in fixed point, from the raw left image to the rectified left image."""
-    rotation, camera = rectified_left(calibration, rectification)
-    left = calibration.left
+def rectification_maps(
+    calibration: StereoCalibration, rectification: Rectification, eye: Eye = Eye.LEFT
+) -> tuple[np.ndarray, np.ndarray]:
+    """The `cv2.remap` maps, in fixed point, from the raw image of ``eye`` to its rectified image."""
+    rotation, camera = rectified(calibration, rectification, eye)
+    lens = calibration.left if eye is Eye.LEFT else calibration.right
     size = calibration.resolution.size
-    if left.model is DistortionModel.FISHEYE:
+    if lens.model is DistortionModel.FISHEYE:
         return cv2.fisheye.initUndistortRectifyMap(
-            left.camera_matrix, left.distortion, rotation, camera, size, cv2.CV_16SC2
+            lens.camera_matrix, lens.distortion, rotation, camera, size, cv2.CV_16SC2
         )
-    return cv2.initUndistortRectifyMap(left.camera_matrix, left.distortion, rotation, camera, size, cv2.CV_16SC2)
+    return cv2.initUndistortRectifyMap(lens.camera_matrix, lens.distortion, rotation, camera, size, cv2.CV_16SC2)
 
 
 @dataclass(frozen=True)

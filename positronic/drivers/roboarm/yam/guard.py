@@ -3,17 +3,17 @@ arm-to-arm guard of a pair of arms."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 import pimm
 from positronic import geom
 from positronic.drivers import vendor_import
-from positronic.drivers.roboarm import BoxSide, GuardReport
+from positronic.drivers.roboarm import BoxSide
 from positronic.drivers.roboarm import keys as roboarm_keys
 
-from ..guard import GuardTally, bounds_hash, workspace_bounds_meta
+from ..guard import ArmGuard, Attachment, shared_attachments
 from ..models import bundled_yam_model
 from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
 
@@ -44,19 +44,21 @@ def yam_box(
 Segment = tuple[np.ndarray, np.ndarray]
 
 
-class YamGuard:
+class YamGuard(ArmGuard):
     """Keeps the commands of one YAM arm inside ``box`` and its links clear of each other. With a side in ``box``, it
     keeps the ``GuardReport`` since it took the box.
 
-    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver. A side
-    whose name is not a ``BoxSide`` raises ValueError.
+    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
+    ``attachments`` join the box, the self pairs and the claims. A side whose name is not a ``BoxSide`` raises
+    ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
     _CLAIM_SPACING_M = 0.02
     _CLAIM_SAMPLES = 16
 
-    def __init__(self, box: 'sk.Box', base_pose: geom.Transform3D):
+    def __init__(self, box: 'sk.Box', base_pose: geom.Transform3D, attachments: Sequence[Attachment] = ()):
+        super().__init__()
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
@@ -67,6 +69,7 @@ class YamGuard:
             bundled_yam_model()[roboarm_keys.URDF],
             sk.arm_table(_ARM_TABLE),
             sk.gripper_table(_GRIPPER_TABLE),
+            shared_attachments(attachments),
             base_pose=pose,
             gripper_self_pairs=True,
         )
@@ -74,8 +77,6 @@ class YamGuard:
         self._sweeps = sk.guard(
             model, None, sk.GuardParams(swept_spacing=self._CLAIM_SPACING_M, max_swept_samples=self._CLAIM_SAMPLES)
         )
-        self._world_capsules = sk.WorldCapsule
-        self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
         self.set_box(box)
 
     def set_box(self, box: 'sk.Box') -> None:
@@ -86,73 +87,17 @@ class YamGuard:
 
         if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
             raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
-        guard, planes, pose = sk.guard(self._model, box), box.planes(), self._pose
-        self._guard = guard
-        self._tally = GuardTally() if box.sides else None
-        self._bounds_meta = workspace_bounds_meta(planes, pose, bounds_hash(planes, pose)) if planes else None
-
-    @property
-    def report(self) -> GuardReport | None:
-        """The report since the guard took its box; None with no side."""
-        return None if self._tally is None else self._tally.report
-
-    @property
-    def bounds_meta(self) -> dict[str, Any] | None:
-        """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no side."""
-        return self._bounds_meta
-
-    def record_depth(self, q: np.ndarray) -> None:
-        """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q``."""
-        if self._tally is not None:
-            self._tally.record_depth(self._guard.distances(q))
-
-    def _bodies(self, others: Sequence[np.ndarray]) -> list[list['sk.WorldCapsule']]:
-        """``others`` as the other bodies of ``shared_kinematics``; the last ones are kept, as they seldom change."""
-        held, bodies = self._others
-        if len(held) != len(others) or any(a is not b for a, b in zip(held, others, strict=True)):
-            bodies = [[self._world_capsules(row[:3], row[3:6], row[6]) for row in other] for other in others]
-            self._others = (list(others), bodies)
-        return bodies
-
-    def clip(self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = ()) -> np.ndarray:
-        """The joints on the straight move from ``q_from`` toward ``q_to`` where the first check stops it.
-
-        ``others`` are capsule sets of other bodies, as ``arm_to_arm`` gives them.
-        """
-        return np.asarray(self._guard.clip(q_from, q_to, self._bodies(others)).q, dtype=np.float64)
-
-    def commit(
-        self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = (), *, count: bool = True
-    ) -> np.ndarray:
-        """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
-        counts the cut."""
-        clip = self._guard.clip(q_from, q_to, self._bodies(others))
-        if self._tally is None:
-            return np.asarray(clip.q, dtype=np.float64)
-        return self._tally.commit(q_to, clip, count=count)
-
-    def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
-        """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last.
-
-        The step slows near a side at the joints sent and at the joints read, so a joint that sags past a floor does
-        not step farther out.
-        """
-        clipped = self.clip(sent, target)
-        step = clipped - sent
-        if not np.any(step):
-            return clipped
-        scale = min(self._guard.speed_scale(sent, step, dt).s, self._guard.speed_scale(read, step, dt).s)
-        return sent + scale * step
+        self.take(sk.guard(self._model, box), box, self._pose)
 
     def swept(self, segments: Sequence[Segment], grow_m: float) -> np.ndarray:
         """Capsules that hold each part of the arm over each straight joint move of ``segments``, grown by ``grow_m``,
         in the ``arm_to_arm`` rows."""
-        rows = [
-            [*c.a, *c.b, c.radius + grow_m]
-            for q_from, q_to in segments
-            for c in self._sweeps.swept_capsules(q_from, q_to)
-        ]
-        return np.array(rows, dtype=np.float64).reshape(-1, 7)
+        capsules = [c for q_from, q_to in segments for c in self._sweeps.swept_capsules(q_from, q_to)]
+        rows = np.empty((len(capsules), 7))
+        rows[:, :3] = np.reshape([c.a for c in capsules], (-1, 3))
+        rows[:, 3:6] = np.reshape([c.b for c in capsules], (-1, 3))
+        rows[:, 6] = [c.radius + grow_m for c in capsules]
+        return rows
 
 
 @dataclass(frozen=True)

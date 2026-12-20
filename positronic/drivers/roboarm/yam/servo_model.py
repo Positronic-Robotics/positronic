@@ -1,0 +1,33 @@
+"""The YAM adapter of the servo: the arm model, its reach and its motion limits."""
+
+import mujoco as mj
+import numpy as np
+
+from positronic.utils import package_assets_path
+
+from ..models import GRIPPER_SITE, YAM_MJCF_PATH
+from ..motion import Motion
+from ..servo import Reach, ServoModel
+from .kinematics import FINGER_JOINT_NAMES
+
+# The axis of joint 2 at the height that joint 1 turns it about, in the arm-base frame. The origin of link 6, the wrist
+# point, reaches 0.645 m from it at most (the vendored MJCF); the servo keeps it inside 0.61 m, off the stretched pose.
+_SHOULDER = np.array([0.0, 0.0, 0.1135])
+_REACH_M = 0.61
+# The grip site from the origin of link 6, in the site frame
+_WRIST_OFFSET = np.array([0.0, -0.0408, 0.1377])
+
+
+def yam_servo_model(
+    lower: np.ndarray, upper: np.ndarray, motion: Motion, max_step_s: float, stall_after_s: float
+) -> ServoModel:
+    """The servo model of a YAM arm with the joint range ``lower`` to ``upper``, the joint motion limits ``motion``,
+    the longest step in s, and the time in s after which a tick is a stall."""
+    spec = mj.MjSpec.from_file(package_assets_path(YAM_MJCF_PATH))
+    for name in FINGER_JOINT_NAMES:  # the grip site is on link 6, so the fingers do not move it
+        spec.delete(spec.joint(name))
+    for equality in list(spec.equalities):
+        spec.delete(equality)
+    model = spec.compile()
+    model.jnt_range[:] = np.column_stack([lower, upper])
+    return ServoModel(model, GRIPPER_SITE, motion, Reach(_SHOULDER, _REACH_M, _WRIST_OFFSET), max_step_s, stall_after_s)

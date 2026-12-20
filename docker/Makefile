@@ -1,4 +1,4 @@
-.PHONY: all build tag push clean prune help build-molmospaces tag-molmospaces push-molmospaces build-training tag-training push-training build-openpi-base push-openpi-base build-openpi tag-openpi push-openpi build-groot tag-groot push-groot build-dreamzero-base push-dreamzero-base build-dreamzero tag-dreamzero push-dreamzero build-robolab tag-robolab push-robolab nebius-login push-robolab-cr
+.PHONY: all build tag push clean prune help build-molmospaces tag-molmospaces push-molmospaces build-training tag-training push-training check-openpi-base-published build-openpi-base push-openpi-base build-openpi tag-openpi push-openpi build-groot tag-groot push-groot build-dreamzero-base push-dreamzero-base build-dreamzero tag-dreamzero push-dreamzero build-robolab tag-robolab push-robolab nebius-login push-robolab-cr
 
 IMAGE_NAME_TRAINING := positro/positronic
 IMAGE_NAME_OPENPI := positro/openpi
@@ -92,6 +92,9 @@ OPENPI_BASE_BUILD = src="$$(mktemp -d)" && trap 'rm -rf "$$src"' EXIT && \
 	git -C "$$src" checkout -q FETCH_HEAD && \
 	docker buildx build --platform linux/amd64 --provenance=false --sbom=false -t $(TAG_OPENPI_BASE) $(1) \
 		-f "$$src/docker/Dockerfile.training.cloud" "$$src"
+
+check-openpi-base-published:
+	$(OPENPI_BASE_PUBLISHED)
 
 build-openpi-base:
 	$(OPENPI_BASE_PUBLISHED) || { $(call OPENPI_BASE_BUILD,--load); }

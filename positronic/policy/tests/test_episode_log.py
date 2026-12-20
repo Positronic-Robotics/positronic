@@ -83,6 +83,15 @@ def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_
     np.testing.assert_array_equal(written[2][1], np.zeros(3))
 
 
+@pytest.mark.parametrize('dtype', ['>f8', '<f8', '>i4', '<u2'])
+def test_an_array_is_queued_in_the_native_byte_order_with_its_values(dtype):
+    log = EpisodeLog(Stamps())
+    log.put('vector', np.array([1, 2, 3], dtype=dtype))
+    [(_, value, _)] = _drained(log)
+    assert value.dtype.isnative and value.dtype == np.dtype(dtype).newbyteorder('=')
+    np.testing.assert_array_equal(value, [1, 2, 3])
+
+
 _NO_WIDE_FLOAT = pytest.mark.skipif(np.dtype(np.longdouble).itemsize <= 8, reason='longdouble is 64 bits here')
 
 
@@ -174,13 +183,17 @@ def test_a_record_after_close_is_lost_with_one_log_line_and_queued_values_still_
 
 
 class CountedCopies(np.ndarray):
-    """An array that counts the copies of its class."""
+    """An array that counts the copies of its class, by ``copy`` or ``astype``."""
 
     copies = 0
 
     def copy(self, *args, **kwargs):
         type(self).copies += 1
         return super().copy(*args, **kwargs)
+
+    def astype(self, *args, **kwargs):
+        type(self).copies += 1
+        return super().astype(*args, **kwargs)
 
 
 def test_only_a_value_that_the_queue_has_room_for_is_copied(monkeypatch):

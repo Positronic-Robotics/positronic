@@ -47,6 +47,7 @@ from positronic.drivers.roboarm.models import (
     parse_ee_frames,
 )
 from positronic.eval import keys as eval_keys
+from positronic.eval import mount_pose, mount_vector
 from positronic.geom import Transform3D
 
 from . import concat_ds, local, transform
@@ -172,8 +173,8 @@ def _yam_mounts(episode) -> dict[str, list[float]]:
     if roboarm_keys.URDF in episode:
         return mounts
     signals = set(mounts) | set(episode[eval_keys.JOINT_SIGNALS] if eval_keys.JOINT_SIGNALS in episode else [])
-    earlier = {signal: Transform3D(np.asarray(mounts.get(signal, [0.0, 0.0, 0.0]))) for signal in signals}
-    return {signal: (mount * YAM_BASE_IN_EARLIER_BASE).translation.tolist() for signal, mount in earlier.items()}
+    earlier = {signal: mount_pose(mounts.get(signal, [0.0, 0.0, 0.0])) for signal in signals}
+    return {signal: mount_vector(mount * YAM_BASE_IN_EARLIER_BASE) for signal, mount in earlier.items()}
 
 
 # A YAM recording carries the model its driver emitted; the bundled YAM model backfills one that carries none.

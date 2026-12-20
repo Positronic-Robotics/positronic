@@ -278,13 +278,16 @@ class FakeRctl:
         return {'lim': lim, 'coll': int(clearance <= 0), 'min_dist': max(clearance, 0.0), 'threshold': 0.005}
 
     def jacob(self, q, in_tcp):
-        """As the controller gives it: the flange in the base frame, rows vx, vy, vz, wx, wy, wz."""
-        start, step, columns = to_pose(self.compute_fk(q)['pose']), 1e-7, []
-        for joint in range(JOINTS):
-            moved = to_pose(self.compute_fk(np.asarray(q) + step * np.eye(JOINTS)[joint])['pose'])
-            turn = (moved.rotation * start.rotation.inv).as_rotvec
-            columns.append(np.concatenate([(moved.translation - start.translation) / step, turn / step]))
-        return np.stack(columns, axis=1)
+        """As the controller gives it: the flange in the base frame, rows vx, vy, vz, wx, wy, wz. In the pose of
+        ``compute_fk``, the roll turns about x turned by the yaw, and the yaw turns about z."""
+        yaw = 0.0 if self.dead_joint == 5 else q[5]
+        jacobian = np.zeros((6, JOINTS))
+        jacobian[:3, :3] = np.eye(3)
+        jacobian[3:, 4] = [math.cos(yaw), math.sin(yaw), 0.0]
+        jacobian[5, 5] = 1.0
+        if self.dead_joint is not None:
+            jacobian[:, self.dead_joint] = 0.0
+        return jacobian
 
     def compute_ik(self, pose, seed):
         if np.any(np.abs(pose[:3]) > 1.0):
@@ -358,6 +361,19 @@ def _mover(world: pimm.World, driver: cron.Robot) -> pimm.calls.Caller[command.C
     caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
+
+
+@pytest.mark.parametrize('dead_joint', [None, 4, 5])
+def test_the_jacobian_of_the_fake_is_the_derivative_of_its_forward_kinematics(rctl: FakeRctl, dead_joint: int | None):
+    """The fake gives its jacobian in closed form; a finite difference of each joint checks each column."""
+    rctl.dead_joint = dead_joint
+    q, step = np.array([0.3, -0.2, 0.5, 0.7, -1.1, 2.4]), 1e-7
+    start = to_pose(rctl.compute_fk(q)['pose'])
+    for joint in range(JOINTS):
+        moved = to_pose(rctl.compute_fk(q + step * np.eye(JOINTS)[joint])['pose'])
+        turn = (moved.rotation * start.rotation.inv).as_rotvec
+        column = np.concatenate([(moved.translation - start.translation) / step, turn / step])
+        np.testing.assert_allclose(rctl.jacob(list(q), False)[:, joint], column, atol=1e-6)
 
 
 def test_the_arm_is_powered_straight_to_run_with_control_taken_first(rctl, driven):
