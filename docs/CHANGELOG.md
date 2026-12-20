@@ -8,6 +8,7 @@
 - `--response_sec` of the scripted headset is the longest time that the page takes to show a press, 1 s by default. It replaces `--stale_limit`. Raise it on a loaded machine.
 
 ### Platform client
+- `positronic eval run --policy-image` needs `--org` and `--eval`: a run of a policy image is a private run of an organization. Without either, the command stops before it sends a request. Until now, with no `--org` it filed a `nebius_competition` run, and with no `--eval` it ran the eval that the competition leaderboards rank. The platform refuses a `nebius_competition` run
 - `trossen` is a bimanual Trossen WidowX AI. `RigShape.is_real_robot` tells a real robot from a simulator. A private plan with `dagger: true` takes every real robot, `trossen` too, and refuses a simulator ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.67
 
 ### Datasets

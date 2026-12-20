@@ -558,7 +558,7 @@ command.
 platform-register --alias=<display name>            # in a checkout: uv run platform-register
 export POSITRONIC_PLATFORM_API_KEY=<the key it printed>
 
-uv run positronic eval run --eval=<name> --policy-image=org/policy@sha256:…
+uv run positronic eval run --eval=<name> --policy-image=org/policy@sha256:… --org=<org>
 uv run positronic eval run --from-file=positronic/cli/examples/rig_plan.yaml --org=<org>
 uv run positronic eval run --from-file=positronic/cli/examples/yam_plan.yaml --org=<org>
 uv run positronic eval status --id=<hex id>
