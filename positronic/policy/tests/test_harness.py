@@ -1,13 +1,14 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import json
 import re
 import threading
 import time
 import traceback
 from contextlib import contextmanager
 from contextvars import copy_context
-from dataclasses import replace
+from dataclasses import asdict, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -24,11 +25,12 @@ from pimm.tests.testing import Passive, wire_call
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
 from pimm.world import VirtualClock
 from positronic import keys, telemetry, telemetry_keys, wire
+from positronic.cli.eval.timing_report import WaypointReport, timing_report
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import Episode, EpisodeWriter
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAMERA_MATRIX, CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm import RobotStatus
@@ -47,6 +49,7 @@ from positronic.eval import (
 )
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
+from positronic.offboard.client import Reply
 from positronic.policy import control
 from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
@@ -111,14 +114,12 @@ class RemoteStubPolicy(StubPolicy):
     """Exercise round-trip telemetry without a network or model dependency."""
 
     def run(self, runtime):
-        session = Mock(
-            infer=Mock(return_value=[{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]),
-            served_timing={},
-            wire_timing={},
-            sent_alone=True,
-        )
+        answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
+        reply = Mock(return_value=Reply(answer, b''))
+        session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
         return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(
-            runtime, lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False))
+            runtime,
+            lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False).reply.result),
         )
 
 
@@ -2153,27 +2154,63 @@ def test_the_harness_stops_counting_collections_when_it_stops(episode_harness, t
     assert gc.callbacks == callbacks
 
 
-def test_the_episode_span_carries_the_holds_of_the_schedule(episode_harness, tmp_path):
-    h = episode_harness
-
-    class Held(Policy):
+def test_the_timing_report_reads_the_account_of_the_schedule_from_the_episode_span(tmp_path):
+    class Move(Policy):
         def run(self, runtime):
-            runtime.set_metadata(f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}', 250.0)
-            runtime.set_metadata(f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}', 150.0)
-            yield
-            while True:
-                yield Step({}, runtime.time_ns + 10_000_000)
+            return Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)).run(
+                runtime, lambda obs: [{MOTOR: 1}, {MOTOR: 2}]
+            )
 
-    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-holds'):
-        h.observation.emit(1)
-        h.caller(Rollout(Task('move', None), Held(), None))
-        next(h.loop)
-        h.world.request_stop()
-        list(h.loop)
-    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
-    episode = next(s for s in spans if s.name == telemetry_keys.SPAN_EPISODE)
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS] == 250.0
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == 150.0
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-schedule'):
+        with pimm.World(virtual_time=True) as world:
+            motion = Motion()
+            embodiment = Embodiment(
+                descriptor='schedule-test',
+                observations={POSITION: Observation(motion.position, None)},
+                commands={MOTOR: Command(motion.command, None)},
+                prepare_handlers={},
+                static_meta={},
+                meta_source=None,
+                simulated=True,
+            )
+            harness = Harness(embodiment)
+            wire.wire_embodiment(world, harness, embodiment)
+            caller = world.pair(harness.perform_task)
+            loop = world.start([harness, motion])
+            answer = caller(Rollout(Task('move', 0.21), Move(), LocalDatasetWriter(tmp_path / 'dataset')))
+            try:
+                for _ in range(1000):
+                    next(loop)
+                    if answer.done():
+                        break
+                answer.result()
+            finally:
+                world.request_stop()
+                list(loop)
+    static = LocalDataset(tmp_path / 'dataset')[0].static
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    episode = next(span for span in spans if span.name == telemetry_keys.SPAN_EPISODE)
+
+    def recorded(name: str):
+        return static[f'{policy_keys.POLICY_META}.{eval_keys.SCHEDULE}.{name}']
+
+    emitted, dropped = recorded(eval_keys.EMITTED), recorded(eval_keys.DROPPED)
+    assert emitted > 0
+    timing_report(run_dir=str(tmp_path), gpu_policy_log=None)
+    summary = json.loads((tmp_path / 'timing_summary.json').read_text())
+    assert summary['waypoints'] == asdict(
+        WaypointReport(
+            episodes=1,
+            scheduled=recorded(eval_keys.SCHEDULED),
+            emitted=emitted,
+            dropped=dropped,
+            dropped_share=dropped / (emitted + dropped),
+            mean_late_ms=recorded(eval_keys.LATE_SUM_MS) / emitted,
+            max_late_ms=recorded(eval_keys.LATE_MAX_MS),
+        )
+    )
+    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS] == recorded(eval_keys.HOLD_SUM_MS)
+    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == recorded(eval_keys.HOLD_MAX_MS)
 
 
 def test_a_submitted_call_carries_the_age_of_the_oldest_camera_frame(tmp_path):
@@ -2860,6 +2897,23 @@ def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an
     assert list(plan.timestamps(HARNESS_WORLD)) == list(plan.timestamps(EMITTED_WORLD))
     assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_VERSION}'] == 1
     assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_DROPPED}'] == {}
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
+
+
+def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episode_harness, tmp_path):
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            runtime.record('vector', np.array([1.5, -2.0], dtype='>f8'))
+            yield Step({MOTOR: 1}, runtime.time_ns + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    np.testing.assert_array_equal(episode[f'{policy_keys.LOG_PREFIX}vector'][0][0], [1.5, -2.0])
     assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {}
 
 
@@ -3872,6 +3926,55 @@ def test_episode_statics_carry_the_meta_of_each_arm_keyed_by_its_joint_signal():
             list(loop)
     static = dataset.episodes[-1].static
     assert static[roboarm_keys.GRAVITY_COMP_FACTOR] == {left: [1.0, 1.1, 1.4], right: [1.0, 1.2, 1.3]}
+
+
+def test_episode_statics_carry_the_meta_that_each_camera_gave_at_its_last_open_beside_its_meta():
+    first, last = ([[focal, 0.0, 656.0], [0.0, focal, 359.5], [0.0, 0.0, 1.0]] for focal in (531.5, 532.1))
+    cameras = {keys.EXTERIOR_IMAGE: {'driver': 'sdk'}, keys.WRIST_IMAGE: {'driver': 'sdk'}}
+    with pimm.World(virtual_time=True) as world:
+        device = Passive()
+        state_out = pimm.ControlSystemEmitter(device)
+        open_meta = {name: pimm.ControlSystemEmitter(device) for name in cameras}
+        embodiment = Embodiment(
+            descriptor='robot',
+            observations={keys.ROBOT_STATE: Observation(state_out, Serializers.robot_state)},
+            commands={
+                keys.ROBOT_COMMAND: Command(pimm.FakeReceiver(device), Serializers.robot_command),
+                keys.TARGET_GRIP: Command(pimm.FakeReceiver(device), None),
+            },
+            prepare_handlers={},
+            static_meta={**ROBOT_STATIC_META, CAMERAS: cameras},
+            meta_source=None,
+            camera_meta_sources=open_meta,
+            simulated=True,
+        )
+        dataset = MemoryDataset()
+        harness = Harness(embodiment)
+        wire.wire_embodiment(world, harness, embodiment)
+        caller = world.pair(harness.perform_task)
+        done = world.pair(harness.done)
+        loop = world.start([harness, device])
+        try:
+            state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: first})
+            open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: last})
+            answer = caller(Rollout(Task('move', None), FramedPolicy(RIG_FRAMES), dataset))
+            next(loop)
+            done.emit({eval_keys.SUCCESS: True})
+            while not answer.done():
+                next(loop)
+            assert answer.result()[eval_keys.TERMINATED] is True
+        finally:
+            world.request_stop()
+            list(loop)
+    assert dataset.episodes[-1].static[CAMERAS] == {
+        keys.EXTERIOR_IMAGE: {'driver': 'sdk', CAMERA_MATRIX: last},
+        keys.WRIST_IMAGE: {'driver': 'sdk'},
+    }
+    assert embodiment.static_meta[CAMERAS] == {
+        keys.EXTERIOR_IMAGE: {'driver': 'sdk'},
+        keys.WRIST_IMAGE: {'driver': 'sdk'},
+    }
 
 
 def test_real_sleep_stops_at_episode_deadline(episode_harness):

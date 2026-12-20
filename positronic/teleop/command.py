@@ -24,8 +24,8 @@ from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES
-from .protocol import DEFAULT_PORT, default_socket_path
-from .service import Phase, TeleopService, TrialState
+from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
+from .service import Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,12 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
+    # Trial identifier for a single-arm takeover, and how long to hold B for Complete.
+    takeover: int | None = None
+    hold_sec: float | None = None
+    valid_until: float | None = None
+    # The layout of a side-by-side view, or None for a mono view
+    stereo: StereoLayout | None = None
     # The controllers whose arm the limit cue of the session marks
     cued: tuple[str, ...] = ()
 
@@ -141,8 +147,9 @@ class _Headset(pimm.ControlSystem):
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
     def _send_view(self) -> None:
-        self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
-        state, cameras = self._service.state(), self._service.cameras()
+        view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
+        self.view.emit(view.image)
+        state, cameras = self._service.page_snapshot()
         page_state = PageState(
             state.phase,
             state.control,
@@ -151,6 +158,10 @@ class _Headset(pimm.ControlSystem):
             cameras.shown,
             cameras.chosen,
             state.tracked,
+            state.takeover,
+            self._service.hold_sec,
+            state.valid_until,
+            view.stereo,
             state.cued,
         )
         self.page_state.emit(page_state.to_json())
@@ -259,7 +270,7 @@ network = cfn.Config(ServedHostPort, host='0.0.0.0', port=DEFAULT_PORT)
     webxr=positronic.cfg.webxr.oculus,
     served_address=socket_at.override(uds=str(default_socket_path())),
     ready_limit=120.0,
-    window_port=5006,
+    window_port=WINDOW_PORT,
     notice=desktop_notice,
 )
 def serve(
@@ -288,6 +299,7 @@ def serve(
     contact_approach_sec: float = 0.1,
     contact_bridge_frames: int = 2,
     grip_catch: float = 0.05,
+    stereo_pitch_deg: float = 0.0,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -304,6 +316,7 @@ def serve(
     ``--controller_axes=None`` counts the moves in the axes of the headset.
     When control of an arm comes on, its grip command stays at the held grip until the trigger is within ``grip_catch``
     of it or passes it.
+    ``POSITRONIC_INTERVENTION_LICENSE`` in the environment states the terms for takeovers only.
     ``contact_force`` in newtons and ``contact_lag`` in metres buzz the controller of an arm under control at the start
     of a contact (`ContactSense`). Each one turns on its rule, and None turns it off. By the force rule, a contact
     starts on a change of the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds,
@@ -315,6 +328,8 @@ def serve(
     straight down to the direction of the target. An arm buzzes again only after ``contact_gap_sec``, and not for
     ``contact_after_error_sec`` after an arm error: an ERROR status, or, with the force rule on, a wrench that reads the
     same for ``contact_frozen_sec``. With both None, no controller buzzes.
+    ``stereo_pitch_deg`` is the pitch below the horizontal in degrees of the camera that a session names as its
+    ``stereo_camera``. The run feeds the stereo pairs of that camera to the window (`StereoFeed`).
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -359,6 +374,8 @@ def serve(
         contact_approach_sec=contact_approach_sec,
         contact_bridge_frames=contact_bridge_frames,
         grip_catch=grip_catch,
+        stereo_pitch_deg=stereo_pitch_deg,
+        intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (

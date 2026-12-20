@@ -62,6 +62,19 @@ class GuardReport:
 
 
 @dataclass(frozen=True)
+class JointBrakeReport:
+    """What the joint range brake of an arm reports. The brake slows the reference of a joint near a limit of its
+    range, so that the joint stops at the limit. Counts run from the connection to the arm."""
+
+    # Per joint, the control ticks in which the brake slowed the reference
+    braked_ticks: np.ndarray
+    # Per joint, the targets that the brake moved inside the range where it can stop the joint
+    clamps: np.ndarray
+    # Per joint, the distance in rad from the measured position to the nearer limit of the range
+    margin: np.ndarray
+
+
+@dataclass(frozen=True)
 class MotorTemperatures:
     """The temperatures in C of the motors of an arm, in the order of its joints, then its gripper motor where the
     gripper shares the chain of the arm."""
@@ -153,11 +166,32 @@ class State(ABC):
         """The report of the guard while the arm holds a workspace box; None with no box."""
         return None
 
+    # rules-allow: widened-contract — each arm with a joint range brake reports it here; an arm without one has none,
+    # as ee_wrench
+    @property
+    def joint_brake(self) -> JointBrakeReport | None:
+        """The report of the joint range brake of the arm; None where the arm has no such brake."""
+        return None
+
+    # rules-allow: widened-contract — each arm that names its faults counts them here; an arm that names none has no
+    # counts, as ee_wrench
+    @property
+    def fault_counts(self) -> np.ndarray | None:
+        """Per fault that the arm names, how many readings raised it; None where the arm names no fault."""
+        return None
+
     # rules-allow: widened-contract — each arm whose motors report a temperature reports it here; an arm with no such
     # report has none, as ee_wrench
     @property
     def motor_temperatures(self) -> MotorTemperatures | None:
         """The temperatures of the motors of the arm; None where its motors report none."""
+        return None
+
+    # rules-allow: widened-contract — each arm whose gripper motor reports its torque reports it here; an arm with no
+    # such report has none, as ee_wrench
+    @property
+    def gripper_effort(self) -> float | None:
+        """The torque in Nm that the gripper motor reads, with the sign of its chain; None where it reports none."""
         return None
 
     # rules-allow: widened-contract — each arm has joint limits; an arm whose driver does not report the margin has
@@ -176,15 +210,18 @@ def joint_limit_margin(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> f
 
 @dataclass(frozen=True)
 class Setpoint:
-    """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed."""
+    """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed.
+    ``from_servo`` says whether the servo of a stream of world poses (``roboarm.servo``) sent them."""
 
     q: np.ndarray
     grip: float
+    from_servo: bool
 
 
 __all__ = [
     'BoxSide',
     'GuardReport',
+    'JointBrakeReport',
     'MotorTemperatures',
     'MoveHold',
     'RobotStatus',

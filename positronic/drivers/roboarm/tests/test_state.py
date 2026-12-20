@@ -15,5 +15,5 @@ LOWER, UPPER = np.array([-1.0, 0.0, -2.0]), np.array([1.0, 3.0, 2.0])
         ([-1.2, 1.5, 0.0], -0.2),  # joint 1 is 0.2 rad past its lower limit
     ],
 )
-def test_the_joint_limit_margin_is_the_least_distance_of_a_joint_to_its_limit(q, margin):
+def test_the_joint_limit_margin_is_the_least_distance_of_a_joint_to_its_limit(q: list[float], margin: float):
     assert joint_limit_margin(np.array(q), LOWER, UPPER) == pytest.approx(margin)

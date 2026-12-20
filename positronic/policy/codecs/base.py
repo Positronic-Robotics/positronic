@@ -8,7 +8,9 @@ from positronic_model_server.spec import PAR, SEQ
 from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, ProcessorRun, Step
+from positronic.policy.needs import joined_needs_entry
 from positronic.utils import merge_compatible, merge_dicts
 
 
@@ -183,18 +185,20 @@ def _meta_conflicts(left: dict, right: dict, prefix: str = '') -> list[str]:
 
 
 def _merged_meta(left: dict, right: dict) -> dict:
-    """Two codecs' metadata as one dict.
+    """Two codecs' metadata as one dict, with the ``NEEDS`` of both joined as a ``Sequential`` joins them.
 
-    A leaf both declare differently has no merged answer, so it raises rather than keeping one: the survivor
-    would describe a pipeline neither codec implements. Declare the composition as a single value instead.
+    Another leaf that both declare differently has no merged answer, so it raises: the survivor would describe a
+    pipeline that neither codec implements. Declare the composition as a single value instead.
     """
+    needs = joined_needs_entry(left, right)
+    left, right = ({key: value for key, value in meta.items() if key != policy_keys.NEEDS} for meta in (left, right))
     conflicts = _meta_conflicts(left, right)
     if conflicts:
         raise ValueError(f'composed codecs disagree on metadata — {"; ".join(sorted(conflicts))}')
     result: dict[str, Any] = {}
     merge_dicts(result, left)
     merge_dicts(result, right)
-    return result
+    return result | needs
 
 
 class _ComposedCodec(Codec):

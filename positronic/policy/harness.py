@@ -21,7 +21,7 @@ from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import EpisodeWriter
 from positronic.dataset.serializers import Serializer, expand_suffixed
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
@@ -66,13 +66,6 @@ class Rollout:
     # TODO: Let the harness cancel a pending policy start while RemotePolicy opens its session.
     # Once the runtime exposes startup separately from the ready run, remove this callback from Rollout.
     cancelled: Callable[[], bool] | None = None
-
-
-# The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
-_SCHEDULE_ATTRS = {
-    telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS: f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}',
-    telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS: f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}',
-}
 
 
 class _MsCounts:
@@ -249,12 +242,26 @@ class _EpisodeTelemetry:
             encodes.bins[bisect_left(self._SLOW_ENCODE_NS, encode_ns)] += 1
             encodes.sum_ns += encode_ns
 
+    # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
+    _SCHEDULE_ATTRS = {
+        attr: f'{eval_keys.SCHEDULE}.{name}'
+        for attr, name in (
+            (telemetry_keys.ATTR_WAYPOINTS_SCHEDULED, eval_keys.SCHEDULED),
+            (telemetry_keys.ATTR_WAYPOINTS_EMITTED, eval_keys.EMITTED),
+            (telemetry_keys.ATTR_WAYPOINTS_DROPPED, eval_keys.DROPPED),
+            (telemetry_keys.ATTR_WAYPOINTS_LATE_SUM_MS, eval_keys.LATE_SUM_MS),
+            (telemetry_keys.ATTR_WAYPOINTS_LATE_MAX_MS, eval_keys.LATE_MAX_MS),
+            (telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS, eval_keys.HOLD_SUM_MS),
+            (telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS, eval_keys.HOLD_MAX_MS),
+        )
+    }
+
     def describe_schedule(self, policy_meta: dict[str, Any]) -> None:
-        """Copy the schedule's holds from the policy's recorded metadata onto the open episode span."""
+        """Copy the schedule's account from the policy's recorded metadata onto the open episode span."""
         if self._span is None:
             return
-        held = {attr: policy_meta[name] for attr, name in _SCHEDULE_ATTRS.items() if name in policy_meta}
-        telemetry.set_attrs(self._span, **held)
+        account = {attr: policy_meta[name] for attr, name in self._SCHEDULE_ATTRS.items() if name in policy_meta}
+        telemetry.set_attrs(self._span, **account)
 
     @staticmethod
     def _at_or_above(histogram: list[int]) -> list[int]:
@@ -562,6 +569,7 @@ class Harness(pimm.ControlSystem):
         self.between_episodes = pimm.ControlSystemEmitter[bool](self)
         self.robot_meta_in = pimm.DefaultingReceiver(self, default={})
         self.arm_meta_in = pimm.ReceiverDict(self, names=embodiment.arm_meta_sources)
+        self.camera_meta_in = pimm.ReceiverDict(self, names=embodiment.camera_meta_sources)
         self.instruction = pimm.ControlSystemReceiver[str](self)
         self.done = pimm.DefaultingReceiver[dict](self, default={})
 
@@ -609,7 +617,17 @@ class Harness(pimm.ControlSystem):
         yield from self._wait(should_stop, pimm.calls.all_of([self.prepare[name](arg) for name, arg in args.items()]))
 
     def _statics(self) -> dict[str, Any]:
-        return self._embodiment.static_meta | self._static_meta | self.robot_meta_in.value | self._arm_statics()
+        statics = self._embodiment.static_meta | self._static_meta | self.robot_meta_in.value | self._arm_statics()
+        if opened := self._camera_statics():
+            cameras = statics.get(CAMERAS, {})
+            statics[CAMERAS] = cameras | {name: cameras.get(name, {}) | meta for name, meta in opened.items()}
+        return statics
+
+    def _camera_statics(self) -> dict[str, dict[str, Any]]:
+        """The meta that each camera emitted at its last open, keyed by its image signal."""
+        return {
+            name: msg.data for name, receiver in self.camera_meta_in.items() if (msg := receiver.read()) is not None
+        }
 
     def _arm_statics(self) -> dict[str, dict[str, Any]]:
         """The meta that each arm has emitted, in the shape ``Embodiment.arm_meta_sources`` states."""

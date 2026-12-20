@@ -3,6 +3,7 @@
 The server runs in an interpreter of its own: ABC needs MuJoCo 3.8 and positronic locks 3.5.
 """
 
+import json
 import subprocess
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
@@ -55,12 +56,29 @@ def ensure_abc(tasks: Sequence[str] | None) -> Path:
     return python
 
 
-def _spawn(host: str, port: int, tasks: Sequence[str] | None) -> subprocess.Popen:
+def _spawn(
+    host: str,
+    port: int,
+    tasks: Sequence[str] | None,
+    scene_hook: str | None = None,
+    scene_hook_kwargs: dict | None = None,
+) -> subprocess.Popen:
     python = ensure_abc(tasks)
     command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port)]
+    if scene_hook is not None:
+        command += ['--scene-hook', scene_hook, '--scene-hook-kwargs', json.dumps(scene_hook_kwargs or {})]
     return subprocess.Popen(command, env=mujoco_server_env([_ENV_SERVER_DIR, _MAPPING_DIR, _APERTURE_DIR, _ABC_SRC]))
 
 
-def serve_abc(tasks: Sequence[str] | None, host: str = 'localhost') -> AbstractContextManager[tuple[str, int]]:
-    """Run an ABC server for the context's lifetime and yield its address, with ``tasks``' assets prepared."""
-    return serve_subprocess(partial(_spawn, tasks=tasks), host)
+def serve_abc(
+    tasks: Sequence[str] | None,
+    host: str = 'localhost',
+    scene_hook: str | None = None,
+    scene_hook_kwargs: dict | None = None,
+) -> AbstractContextManager[tuple[str, int]]:
+    """Run an ABC server for the context's lifetime and yield its address, with ``tasks``' assets prepared.
+
+    ``scene_hook`` (``<file>.py:<function>``, a file on the server's host) is called with each ABC env the server
+    builds, with ``scene_hook_kwargs``. The file runs in ABC's interpreter."""
+    spawn = partial(_spawn, tasks=tasks, scene_hook=scene_hook, scene_hook_kwargs=scene_hook_kwargs)
+    return serve_subprocess(spawn, host)

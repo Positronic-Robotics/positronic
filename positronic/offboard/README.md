@@ -135,7 +135,7 @@ Rules:
 - **Params cannot change the loaded checkpoint.** The server builds the model once at launch. Session parameters configure the pipeline or the model's session state.
 - **A configured pipeline accepts params.** A `PolicyServer` built from an already-instantiated pipeline rejects every param.
 
-Any violation — including an unknown key — fails at connect: the server sends `{"status": "error", "error": ...}` and ends the session before anything moves, and the Python client raises `RuntimeError`. Overrides apply per session, and the `local_stack` declared in the ready handshake reflects them.
+Any violation — including an unknown key — fails at connect: the server sends `{"status": "error", "error": ...}` and ends the session before anything moves, and the Python client raises `PolicyServerError` (a `RuntimeError` whose `answer` holds the server's text). Overrides apply per session, and the `local_stack` declared in the ready handshake reflects them.
 
 The client names each part: `--policy=.remote --policy.wire=websocket --policy.address.host=gpu-host --policy.address.port=8000
 --policy.address.query='fps=10'`, and forwards the query string verbatim. Credentials stay a
@@ -211,7 +211,8 @@ This metadata tells the client:
   `TrajectoryPlayer` emits their commands as they become due; the harness delivers them immediately.
   A codec outside the scheduler runs on every policy call and decodes each emitted command set,
   preserving the step's wake-up time. A codec inside the scheduler runs with submitted inference
-  and decodes whole chunks. Codec specs also support `"par"` composition.
+  and decodes whole chunks. Declare an image codec inside the scheduler
+  ([Images](../policy/codecs/README.md#images)). Codec specs also support `"par"` composition.
   Processor and codec names and versions resolve only through `COMPONENTS` in
   `positronic.policy.spec`, or through a Processor or Codec class that an installed package declares
   under its `WIRE_NAME` in the `positronic.policy.components` entry-point group. The client imports such a
@@ -288,7 +289,7 @@ After handshake, the client streams observations and receives actions:
 
 **Client → Server (Observation):**
 
-Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
+Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An observation whose key starts with a prefix of `keys.ON_ASK_PREFIXES`, such as a depth image (a `depth.` key), travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). Where the needs name an image, each image travels on ask too. `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
 
 ```json
 {
@@ -358,6 +359,25 @@ The server calls `model.end_session(id)` and acknowledges with the same message.
 closes the connection. The loaded model stays available for other sessions. ACT retains no episode
 state, so its `end_session` does nothing. A disconnected client also triggers session cleanup after
 any running inference finishes. Reconnecting creates a new session ID.
+
+#### Call records
+
+`RemotePolicy` and `RoboarenaPolicy` record each call with `runtime.record`, as series under `call.`. The episode
+keeps them as `policy.log.call.*` ([policy design](../policy/DESIGN.md#recording-and-logging)):
+
+| Series | Holds |
+|---|---|
+| `call.id` | the `call_id` of the observation; a call whose observation has no `call_id` records none. `RoboarenaPolicy` records none: its codec keeps only the keys of the server |
+| `call.sent_ns`, `call.answered_ns` | the episode-clock times of the start of the call and of its answer |
+| `call.elapsed_ms` | the time from the send to the answer |
+| `call.served_ms` | the compute time of a server that reports its timing |
+| `call.uplink_ms`, `call.downlink_ms` | the one-way times of a server that stamps them |
+| `call.answer` | the answer as the wire carried it |
+| `call.request` | the observation as sent, in the encoding of the wire; each bytes value, each array of three or more dimensions and each value in a wire envelope, such as an image, is in place of its shape and the SHA-256 of its encoding |
+| `call.error` | the failure of a call that raised |
+
+`call.answer` keeps each field of the answer, so a server puts a value into the episode as a field of its answer.
+`InferenceSession.infer_reply` and `RoboarenaClient.infer_reply` give the result of a call and the bytes of its answer.
 
 ### Key Benefits
 

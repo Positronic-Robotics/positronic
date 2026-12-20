@@ -24,6 +24,46 @@ def test_binarize_grip_inference():
     assert binarize_low._decode_single({obs_keys.TARGET_GRIP: 0.4}) == {obs_keys.TARGET_GRIP: 1.0}
 
 
+@pytest.mark.parametrize(('grip', 'target'), [(0.9, 1.0), (0.81, 1.0), (0.8, 0.8), (0.3, 0.3), (0.0, 0.0)])
+def test_binarize_grip_inference_close_only_closes_above_the_threshold_and_passes_a_grip_at_or_below_it(
+    grip: float, target: float
+):
+    close_only = BinarizeGripInference(threshold=0.8, close_only=True)
+    assert close_only.decode({obs_keys.TARGET_GRIP: grip}) == {obs_keys.TARGET_GRIP: target}
+
+
+def test_binarize_grip_inference_publishes_version_1_with_the_threshold_and_the_key():
+    spec = BinarizeGripInference(threshold=0.3).to_spec()
+    assert spec == {NAME: 'binarize_grip_inference', VERSION: 1, ARGS: {'threshold': 0.3, 'key': obs_keys.TARGET_GRIP}}
+
+
+def test_binarize_grip_inference_close_only_publishes_version_2():
+    spec = BinarizeGripInference(threshold=0.8, close_only=True).to_spec()
+    assert spec == {
+        NAME: 'binarize_grip_inference',
+        VERSION: 2,
+        ARGS: {'threshold': 0.8, 'key': obs_keys.TARGET_GRIP, 'close_only': True},
+    }
+
+
+@pytest.mark.parametrize(
+    'binarize',
+    [BinarizeGripInference(threshold=0.3), BinarizeGripInference(threshold=0.8, close_only=True)],
+    ids=['v1', 'v2'],
+)
+def test_a_client_builds_each_binarize_grip_inference_version_from_its_spec(binarize: BinarizeGripInference):
+    rebuilt = from_spec(json.loads(json.dumps(binarize.to_spec())))
+    assert isinstance(rebuilt, BinarizeGripInference)
+    assert rebuilt.to_spec() == binarize.to_spec()
+    for grip in (0.2, 0.5, 0.9):
+        assert rebuilt.decode({obs_keys.TARGET_GRIP: grip}) == binarize.decode({obs_keys.TARGET_GRIP: grip})
+
+
+def test_binarize_grip_inference_version_1_refuses_close_only():
+    with pytest.raises(TypeError):
+        from_spec({NAME: 'binarize_grip_inference', VERSION: 1, ARGS: {'close_only': True}})
+
+
 def test_binarize_grip_training():
     ts = [1000, 2000]
     ep = EpisodeContainer({

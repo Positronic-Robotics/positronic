@@ -20,9 +20,18 @@ GUARD_BINDINGS_SUFFIX = '.guard.bindings'
 GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
 GUARD_DEEPEST_SUFFIX = '.guard.deepest'
 GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
+# The report of an arm's joint range brake, per joint: the control ticks that it slowed the reference, the targets
+# that it clamped, and the distance to the nearer limit of the range.
+JOINT_BRAKE_TICKS_SUFFIX = '.joint_brake.braked_ticks'
+JOINT_BRAKE_CLAMPS_SUFFIX = '.joint_brake.clamps'
+JOINT_BRAKE_MARGIN_SUFFIX = '.joint_brake.margin'
+# Per fault that an arm names, how many readings raised it since the connection to the arm.
+FAULT_COUNTS_SUFFIX = '.fault_counts'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
+# The torque in Nm that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it.
+GRIPPER_EFFORT_SUFFIX = '.gripper_effort'
 # The least distance in radians of a joint of an arm to its joint limit, as ``State.joint_limit_margin`` gives it.
 JOINT_LIMIT_MARGIN_SUFFIX = '.joint_limit_margin'
 POSE_SUFFIX = '.pose'
@@ -52,9 +61,10 @@ COMMAND_SUFFIXES = (JOINT_TARGETS_SUFFIX, JOINT_DELTAS_SUFFIX, POSE_SUFFIX, POSE
 TARGET_GRIP = 'target_grip'
 
 # The arm's setpoint channel: the joints and the grip that its driver sent to the arm last, after it converted a
-# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX`` and ``GRIP_SUFFIX``.
+# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX``, ``GRIP_SUFFIX`` and ``FROM_SERVO_SUFFIX``.
 ROBOT_SETPOINT = 'robot_setpoint'
 GRIP_SUFFIX = '.grip'
+FROM_SERVO_SUFFIX = '.from_servo'
 
 
 def is_robot_command(name: str) -> bool:
@@ -95,8 +105,12 @@ def command_channel(signal: str) -> str | None:
 
 
 def is_observation(name: str) -> bool:
-    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip or a camera."""
-    return name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX)) or name.partition('.')[0] == GRIP
+    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip, a camera or the
+    depth of a camera."""
+    return (
+        name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX, DEPTH_PREFIX))
+        or name.partition('.')[0] == GRIP
+    )
 
 
 def arm_channel(channel: str, arm: str | None) -> str:
@@ -104,7 +118,16 @@ def arm_channel(channel: str, arm: str | None) -> str:
     return channel if arm is None else f'{channel}.{arm}'
 
 
-# The arms of a one-arm embodiment: its channels carry no arm name.
+def arm_signal(signal: str, arm: str | None) -> str:
+    """``signal``, a signal of a one-arm robot, as the signal of ``arm``: the arm follows the channel.
+
+    ``arm_signal(JOINTS, 'left')`` is ``robot_state.left.q``.
+    """
+    channel, dot, rest = signal.partition('.')
+    return f'{arm_channel(channel, arm)}{dot}{rest}'
+
+
+# The arms of a one-arm embodiment: its channels carry no arm name. MULTI_ARM.md gives the rule for more arms.
 ONE_ARM: tuple[str | None, ...] = (None,)
 # The arms of a two-arm embodiment, left first.
 LEFT_ARM, RIGHT_ARM = 'left', 'right'
@@ -133,3 +156,13 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 # An upright view from the wrist, and a view from the right side of the hand.
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
+DEPTH_PREFIX = 'depth.'
+# The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
+ON_ASK_PREFIXES = (DEPTH_PREFIX,)
+EXTERIOR_DEPTH = f'{DEPTH_PREFIX}exterior'
+EXTERIOR_DEPTH_2 = f'{DEPTH_PREFIX}exterior_2'
+
+
+def depth_of(image: str) -> str:
+    """The depth key of the camera whose image key is ``image``: ``image.exterior`` gives ``depth.exterior``."""
+    return DEPTH_PREFIX + image.removeprefix(IMAGE_PREFIX)

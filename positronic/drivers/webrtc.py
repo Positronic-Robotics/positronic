@@ -1,13 +1,18 @@
 """The WebRTC peer of a page: it sends a stream of frames to the page as one video track.
 
-The page offers and the peer answers, over a channel that the caller owns (``VideoPeer.signal`` and ``send``). On the
-data channel ``TIMING_CHANNEL`` the page measures the age of each frame and reports it.
+The page offers and the peer answers, over a channel that the caller owns (``VideoPeer.signal`` and ``send``). Before
+that, the peer sends the ICE servers (``IceServers``), and the page makes each peer connection with them. On the data
+channel ``TIMING_CHANNEL`` the page measures the age of each frame and reports it. The caller takes the messages of each
+other data channel that it names.
 """
 
 import asyncio
 import logging
+import math
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 import av
@@ -17,14 +22,18 @@ from aiortc import (
     RTCConfiguration,
     RTCDataChannel,
     RTCIceCandidate,
+    RTCIceServer,
     RTCPeerConnection,
+    RTCRtpCodecParameters,
     RTCSessionDescription,
+    rtcrtpsender,
 )
-from aiortc.codecs import h264, vpx
+from aiortc.codecs import get_encoder, h264, vpx
+from aiortc.codecs.base import Encoder
 from aiortc.exceptions import InvalidAccessError, InvalidStateError
 from aiortc.mediastreams import VIDEO_TIME_BASE, MediaStreamError
 from aiortc.sdp import candidate_from_sdp
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
 import pimm
 
@@ -39,6 +48,97 @@ TIMING_CHANNEL = 'timing'
 _RTP_PAYLOAD_MAX = 1100
 # HACK: aiortc has no option for the RTP packet size. Each of its packetizers reads this module constant.
 h264.PACKET_MAX = vpx.PACKET_MAX = _RTP_PAYLOAD_MAX
+
+
+# Each new codec of the H264 video starts with a keyframe, so the encoder starts a new codec only when the target
+# bitrate moves by this part of the codec bitrate or more.
+_H264_RESTART_CHANGE = 0.5
+
+
+@dataclass(frozen=True)
+class VideoBitrate:
+    """The bitrates of the H264 video, in bits per second: the bitrate at the start, and the lowest and the highest
+    target that the bandwidth estimate of the page can set."""
+
+    start: int = 2_000_000
+    low: int = 1_000_000
+    high: int = 3_000_000
+
+    def __post_init__(self) -> None:
+        if not 0 < self.low <= self.start <= self.high:
+            raise ValueError(f'The video bitrates must be 0 < low <= start <= high, got {self}')
+
+
+class SteadyH264Encoder(h264.H264Encoder):
+    """aiortc's H264 encoder, which keeps its codec through small changes of the target bitrate and logs each start
+    of its codec."""
+
+    def __init__(self, bitrate: VideoBitrate) -> None:
+        super().__init__()
+        self._bitrate = bitrate
+        self._target_bitrate = bitrate.start
+
+    # HACK: aiortc's encoder starts a new codec when ``target_bitrate`` moves by more than 10% from the codec
+    # bitrate, and it has no option for this limit. So the getter gives the codec bitrate until the change is large.
+    # A new codec has no bitrate until aiortc sets it from this getter.
+    @property
+    def target_bitrate(self) -> int:
+        codec_bitrate = self.codec.bit_rate if self.codec is not None else None
+        if codec_bitrate and abs(self._target_bitrate - codec_bitrate) < _H264_RESTART_CHANGE * codec_bitrate:
+            return codec_bitrate
+        return self._target_bitrate
+
+    @target_bitrate.setter
+    def target_bitrate(self, bitrate: int) -> None:
+        self._target_bitrate = max(self._bitrate.low, min(bitrate, self._bitrate.high))
+
+    def _encode_frame(self, frame: av.VideoFrame, force_keyframe: bool) -> Iterator[bytes]:
+        codec = self.codec
+        yield from super()._encode_frame(frame, force_keyframe)
+        if self.codec is not codec:
+            logger.info('The video encoder starts with a keyframe at %d kbps', self.target_bitrate // 1000)
+
+
+# HACK: aiortc's sender calls the encoder factory with the codec only. ``VideoPeer`` sets its bitrates here before its
+# sender starts, and the task of the sender takes a copy of this context.
+_VIDEO_BITRATE: ContextVar[VideoBitrate] = ContextVar('video_bitrate')
+
+
+def _get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
+    if codec.mimeType.lower() != 'video/h264':
+        return get_encoder(codec)
+    bitrate = _VIDEO_BITRATE.get(None)
+    if bitrate is None:
+        raise RuntimeError('An H264 encoder of a sender needs the bitrates of its VideoPeer, and none is set')
+    return SteadyH264Encoder(bitrate)
+
+
+# HACK: aiortc has no option for its encoder. Its sender calls the encoder factory by this module name.
+rtcrtpsender.get_encoder = _get_encoder  # pyright: ignore[reportPrivateImportUsage]
+
+
+class IceServer(BaseModel):
+    """A STUN or TURN server, as an ``RTCIceServer`` of the browser. A TURN server has a ``username`` and a
+    ``credential``."""
+
+    # The credential is a secret, so an error does not show the input.
+    model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
+
+    # A browser takes one URL or a list of URLs.
+    urls: Annotated[list[str], BeforeValidator(lambda urls: [urls] if isinstance(urls, str) else urls)]
+    username: str | None = None
+    credential: str | None = None
+
+
+# A JSON list of ``IceServer``, as ``RTCConfiguration.iceServers`` of the browser.
+ICE_SERVERS: TypeAdapter[list[IceServer]] = TypeAdapter(list[IceServer], config=ConfigDict(hide_input_in_errors=True))
+
+
+class IceServers(BaseModel):
+    """The ICE servers of the peer connections, which the peer sends to the page before all other setup messages."""
+
+    type: Literal['ice_servers'] = 'ice_servers'
+    ice_servers: list[IceServer] = Field(serialization_alias='iceServers')
 
 
 class Offer(BaseModel):
@@ -94,7 +194,9 @@ class FrameSent(BaseModel):
 class VideoReport(BaseModel):
     """What the page measured on the video track in ``seconds``: the number of frames that it showed, the age of each
     frame whose age it knows, and the gap of each stall. An age goes from the time the track gave the frame to the
-    encoder to the time the page showed it. ``packets_lost``, ``nacks`` and ``plis`` count from the connection start.
+    encoder to the time the page showed it. ``packets_lost``, ``nacks``, ``plis``, ``keyframes``, ``freezes`` and
+    ``freeze_ms`` count from the connection start. ``rtt_ms`` and ``path`` are of the candidate pair that the transport
+    selected, and ``path`` is the type of its local candidate, with the protocol to the TURN server for a relay.
     """
 
     seconds: float
@@ -104,7 +206,11 @@ class VideoReport(BaseModel):
     packets_lost: int
     nacks: int
     plis: int
+    keyframes: int
+    freezes: int
+    freeze_ms: float
     rtt_ms: float | None
+    path: str | None
     codec: str | None
 
     def summary(self) -> str:
@@ -117,7 +223,8 @@ class VideoReport(BaseModel):
         rtt = 'RTT unknown' if self.rtt_ms is None else f'RTT {self.rtt_ms:.0f} ms'
         return (
             f'{self.frames} frames in {self.seconds:.1f} s, {age}, {stalls}; since the connect {self.packets_lost} '
-            f'packets lost, {self.nacks} NACK, {self.plis} PLI; {rtt}; {self.codec or "codec unknown"}'
+            f'packets lost, {self.nacks} NACK, {self.plis} PLI, {self.keyframes} keyframes, {self.freezes} freezes '
+            f'({self.freeze_ms:.0f} ms); {rtt}; path {self.path or "unknown"}; {self.codec or "codec unknown"}'
         )
 
 
@@ -189,9 +296,6 @@ class _Timing:
         self._channel: RTCDataChannel | None = None
 
     def attach(self, channel: RTCDataChannel) -> None:
-        if channel.label != TIMING_CHANNEL:
-            logger.warning('The page opened a data channel %r, which the video peer does not use', channel.label)
-            return
         self._channel = channel
         channel.on('message', self._take)
 
@@ -217,20 +321,33 @@ class _Timing:
 
 _PAGE_SIGNAL: TypeAdapter[Offer | Candidate] = TypeAdapter(Annotated[Offer | Candidate, Field(discriminator='type')])
 
+# The handler of the messages of one data channel: it takes a message of the page, and gives the reply or None.
+ChannelHandler = Callable[[str | bytes], str | None]
+
 
 class VideoPeer:
     """The WebRTC peer of one page. It answers each offer of the page with a new peer connection, which sends the frames
     of ``next_frame`` (as ``FrameTrack`` takes them) as one video track. ``send`` carries a setup message to the page.
+    ``channels`` has the handler of each data channel label that the page can open, other than ``TIMING_CHANNEL``. The
+    peer sends each reply of a handler on the channel of the message, and logs when each of these channels opens and
+    closes.
 
-    The peer has no ICE servers, so it offers only the addresses of this computer: the page must reach one of them."""
+    The peer and the page use the STUN and TURN servers ``ice_servers``. With none, the peer offers only the addresses
+    of this computer, and the page must reach one of them. An H264 video uses the bitrates ``bitrate``."""
 
     def __init__(
         self,
         next_frame: Callable[[pimm.Time | None], pimm.Message | None],
         send: Callable[[dict[str, Any]], Awaitable[None]],
+        ice_servers: list[IceServer],
+        channels: Mapping[str, ChannelHandler],
+        bitrate: VideoBitrate,
     ):
         self._next_frame = next_frame
         self._send = send
+        self._ice_servers = ice_servers
+        self._bitrate = bitrate
+        self._channels = channels
         self._connection: RTCPeerConnection | None = None
         self._offer_id: int | None = None
         self._signals: asyncio.Queue[Mapping[str, Any]] = asyncio.Queue()
@@ -250,6 +367,7 @@ class VideoPeer:
             await self._close_connection()
 
     async def _take_signals(self) -> None:
+        await self._send(IceServers(ice_servers=self._ice_servers).model_dump(by_alias=True, exclude_none=True))
         while True:
             message = await self._signals.get()
             try:
@@ -271,13 +389,56 @@ class VideoPeer:
         candidate.sdpMLineIndex = signal.sdp_mline_index
         return candidate
 
+    @staticmethod
+    def _attach(channel: RTCDataChannel, handler: ChannelHandler, offer_id: int) -> None:
+        def log_state() -> None:
+            logger.info(
+                'The data channel %r of the video connection %d of the page is %s',
+                channel.label,
+                offer_id,
+                channel.readyState,
+            )
+
+        # The page opened the channel before the peer gets it
+        log_state()
+        channel.on('close', log_state)
+
+        @channel.on('message')
+        def take(message: str | bytes) -> None:
+            reply = handler(message)
+            if reply is not None and channel.readyState == 'open':
+                channel.send(reply)
+
+    # The span of the sent video that the sender keeps to answer a resend request (NACK) of the page.
+    RTP_HISTORY_SEC = 1.0
+
+    @classmethod
+    def _keep_rtp_history(cls, bitrate: VideoBitrate) -> None:
+        """Keep the RTP packets of the last ``RTP_HISTORY_SEC`` of a video at the highest bitrate of ``bitrate``."""
+        packets = math.ceil(bitrate.high * cls.RTP_HISTORY_SEC / 8 / _RTP_PAYLOAD_MAX)
+        # HACK: aiortc has no option for its RTP history. Its senders read this module constant, so it only grows.
+        # A power of two divides the 65536 sequence numbers, so the history stays whole at their wrap.
+        size = max(rtcrtpsender.RTP_HISTORY_SIZE, 1 << (packets - 1).bit_length())  # pyright: ignore[reportPrivateImportUsage]
+        rtcrtpsender.RTP_HISTORY_SIZE = size  # pyright: ignore[reportPrivateImportUsage]
+
     async def _answer(self, offer: Offer) -> None:
         await self._close_connection()
-        connection = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        _VIDEO_BITRATE.set(self._bitrate)
+        self._keep_rtp_history(self._bitrate)
+        servers = [RTCIceServer(server.urls, server.username, server.credential) for server in self._ice_servers]
+        connection = RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self._connection, self._offer_id = connection, offer.id
         clock = _ConnectionClock()
         timing = _Timing(clock)
-        connection.on('datachannel', timing.attach)
+
+        @connection.on('datachannel')
+        def attach(channel: RTCDataChannel) -> None:
+            if channel.label == TIMING_CHANNEL:
+                timing.attach(channel)
+            elif channel.label in self._channels:
+                self._attach(channel, self._channels[channel.label], offer.id)
+            else:
+                logger.warning('The page opened a data channel %r, which the video peer does not use', channel.label)
 
         @connection.on('connectionstatechange')
         def log_state() -> None:

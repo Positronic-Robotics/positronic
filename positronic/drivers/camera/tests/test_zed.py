@@ -3,8 +3,10 @@
 import enum
 import importlib.util
 import inspect
+import os
 import sys
 import types
+import typing
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -13,7 +15,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -21,6 +23,7 @@ from positronic.tests.testing_coutils import RecordingEmitter
 
 SERIAL = 39567055
 ZED_PATH = Path(__file__).parents[1] / 'zed.py'
+CALIBRATION_SOURCE_ENV = 'ZED_SDK_CALIB_PREFER_DOWNLOAD'
 
 
 class ErrorCode(enum.Enum):
@@ -56,8 +59,7 @@ class FakeSdk:
         return self.reboot_result
 
 
-@pytest.fixture
-def zed_module(monkeypatch):
+def _load_with_fake_sdk(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load `zed.py` under a private name against a fake `pyzed`, so no other test sees the fake."""
     sl = types.ModuleType('pyzed.sl')
     pyzed = types.ModuleType('pyzed')
@@ -69,6 +71,12 @@ def zed_module(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'device_open_lock', nullcontext)
     return module
+
+
+@pytest.fixture
+def zed_module(monkeypatch):
+    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
+    return _load_with_fake_sdk(monkeypatch)
 
 
 def _bind(module, sdk: FakeSdk) -> None:
@@ -87,6 +95,20 @@ def _open(module, sdk: FakeSdk, reboot_serial: int | None = SERIAL) -> list[pimm
 
 
 NOT_DETECTED = ErrorCode.CAMERA_NOT_DETECTED
+
+
+def test_the_driver_has_the_sdk_download_a_missing_calibration_before_it_reads_the_camera(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv(CALIBRATION_SOURCE_ENV, raising=False)
+    _load_with_fake_sdk(monkeypatch)
+    assert os.environ[CALIBRATION_SOURCE_ENV] == '1'
+
+
+def test_the_driver_keeps_a_calibration_source_that_the_environment_sets(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(CALIBRATION_SOURCE_ENV, '0')
+    _load_with_fake_sdk(monkeypatch)
+    assert os.environ[CALIBRATION_SOURCE_ENV] == '0'
 
 
 def test_a_camera_the_sdk_cannot_find_is_rebooted_once_and_opened(zed_module):
@@ -161,6 +183,37 @@ def test_the_world_stopping_while_a_rebooted_camera_is_away_ends_the_open(zed_mo
     assert sdk.list_calls < zed_module.SLCamera.REBOOTED_CAMERA_MAX_POLLS
 
 
+def test_the_meta_of_a_camera_states_the_sdk_driver_and_the_settings_that_it_opens_the_camera_with(zed_module):
+    camera = zed_module.SLCamera(serial_number=SERIAL, fps=30, resolution='hd720', image_enhancement=True)
+
+    assert camera.meta == {
+        'driver': 'sdk',
+        'serial': SERIAL,
+        'resolution': 'hd720',
+        'fps': 30,
+        'view': 'left',
+        'image_enhancement': True,
+        'mono': False,
+        'depth_mode': 'none',
+        'max_depth': 10.0,
+        'depth_size': None,
+        'depth_every': 1,
+        'depth_step_mm': 1,
+        'depth_mask': False,
+    }
+
+
+def test_the_meta_of_a_camera_states_the_size_rate_and_step_of_its_depth(zed_module: types.ModuleType):
+    camera = zed_module.SLCamera(depth_mode='ultra', depth_size=(416, 234), depth_every=2, depth_step_mm=2)
+
+    assert {name: camera.meta[name] for name in ('depth_mode', 'depth_size', 'depth_every', 'depth_step_mm')} == {
+        'depth_mode': 'ultra',
+        'depth_size': [416, 234],
+        'depth_every': 2,
+        'depth_step_mm': 2,
+    }
+
+
 def _noisy_scene(low: int, high: int, shape: tuple[int, int] = (72, 128)) -> np.ndarray:
     """A BGRA image whose colour values spread at random from ``low`` up to ``high``, with opaque alpha."""
     rng = np.random.default_rng(0)
@@ -184,7 +237,7 @@ class DroppingSdk:
     before ``images_stop_at`` grabs with no error from then on, and gives no image. Every image shows ``scene``, a lit
     room by default, and the grabs that ``torn_grabs`` counts from 0 give a torn image. Each image's capture time is
     ``image_age_ns`` before its grab. From ``clock_back_at`` the host clock reads ``clock_back_ns`` earlier, as after a
-    clock correction, while the image clock keeps its course.
+    clock correction, while the image clock keeps its course. Each depth measure gives ``depth``, in metres.
     """
 
     def __init__(
@@ -201,8 +254,10 @@ class DroppingSdk:
         clock_back_at: float = float('inf'),
         clock_back_ns: int = 0,
         model: FakeModel = FakeModel.ZED2i,
+        depth: np.ndarray | None = None,
     ):
         self.model = model
+        self.depth = depth
         self.clock = clock
         self.image_age_ns = image_age_ns
         self.clock_back_at = clock_back_at
@@ -215,8 +270,14 @@ class DroppingSdk:
         self.scene = _noisy_scene(60, 160) if scene is None else scene
         self.torn_grabs = torn_grabs
         self.grab_times: list[float] = []
+        # Whether the SDK computed depth at each grab
+        self.depth_grabs: list[bool] = []
+        # A mono camera (`sl.CameraOne`), whose grab takes no runtime parameters
+        self.mono = False
         self.cameras: list[FakeCamera] = []
         self.reboots: list[int] = []
+        # The view of each image that the SDK gave
+        self.views: list[str] = []
 
     def __call__(self) -> 'FakeCamera':
         camera = FakeCamera(self)
@@ -234,13 +295,31 @@ class DroppingSdk:
         return ErrorCode.INVALID_FUNCTION_CALL
 
 
+# The principal points of the rectified left and right lens that `FakeCamera` gives
+LEFT_CX, RIGHT_CX, CY = 656.0, 640.0, 359.5
+
+
+def _lens(opens: int, cx: float) -> types.SimpleNamespace:
+    """The rectified lens of the SDK at its open number ``opens``: each open adds 0.25 px to the focal length."""
+    focal = 532.0 + 0.25 * opens
+    return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
+
+
+def _right_view(scene: np.ndarray) -> np.ndarray:
+    """``scene`` as the right view sees it: 8 columns to the left."""
+    return np.roll(scene, -8, axis=1)
+
+
 class FakeCamera:
     def __init__(self, sdk: DroppingSdk):
         self._sdk = sdk
+        self._opens = len(sdk.cameras)
         self.opened_at: float | None = None
         self.closed_at: float | None = None
+        self.init_params: FakeInitParameters | None = None
 
-    def open(self, _init_params) -> ErrorCode:
+    def open(self, init_params: 'FakeInitParameters') -> ErrorCode:
+        self.init_params = init_params
         if not self._sdk.is_listed():
             return ErrorCode.CAMERA_NOT_DETECTED
         if self._sdk.clock.now() >= self._sdk.lost_at and self._sdk.failed_reopens > 0:
@@ -249,10 +328,13 @@ class FakeCamera:
         self.opened_at = self._sdk.clock.now()
         return ErrorCode.SUCCESS
 
-    def grab(self) -> ErrorCode:
+    def grab(self, *runtime: 'FakeRuntimeParameters') -> ErrorCode:
         assert self.opened_at is not None and self.closed_at is None, 'grab on a camera that is not open'
         now, sdk = self._sdk.clock.now(), self._sdk
+        assert not (sdk.mono and runtime), '`sl.CameraOne.grab` takes no runtime parameters'
         sdk.grab_times.append(now)
+        # A stereo grab with no runtime parameters computes depth, as the SDK's default parameters do.
+        sdk.depth_grabs.append(not sdk.mono and (not runtime or runtime[0].enable_depth))
         if now < sdk.lost_at or self.opened_at >= sdk.listed_at:
             return ErrorCode.SUCCESS
         if sdk.sdk_recovers_at is not None and now >= sdk.sdk_recovers_at:
@@ -264,7 +346,12 @@ class FakeCamera:
 
     def get_camera_information(self) -> types.SimpleNamespace:
         assert self.opened_at is not None and self.closed_at is None, 'camera information of a camera that is not open'
-        return types.SimpleNamespace(camera_model=self._sdk.model)
+        calibration = types.SimpleNamespace(
+            left_cam=_lens(self._opens, LEFT_CX), right_cam=_lens(self._opens, RIGHT_CX)
+        )
+        return types.SimpleNamespace(
+            camera_model=self._sdk.model, camera_configuration=types.SimpleNamespace(calibration_parameters=calibration)
+        )
 
     def get_timestamp(self, reference) -> types.SimpleNamespace:
         now_ns = self._sdk.clock.now_ns()
@@ -276,16 +363,44 @@ class FakeCamera:
             stamp = now_ns
         return types.SimpleNamespace(get_nanoseconds=lambda: stamp)
 
-    def retrieve_image(self, image: 'FakeMat', _view) -> ErrorCode:
+    def retrieve_measure(
+        self,
+        measure: 'FakeMat',
+        _measure: object = None,
+        _memory: object = None,
+        size: types.SimpleNamespace | None = None,
+    ) -> ErrorCode:
+        """Give the depth at ``size``, by the nearest pixel, or at its own size for no size or 0 by 0, as the SDK."""
+        depth = self._sdk.depth
+        assert self.opened_at is not None and depth is not None
+        if size is None or (size.width == 0 and size.height == 0):
+            measure.data = depth.copy()
+        else:
+            rows = np.arange(size.height) * depth.shape[0] // size.height
+            columns = np.arange(size.width) * depth.shape[1] // size.width
+            measure.data = depth[np.ix_(rows, columns)]
+        return ErrorCode.SUCCESS
+
+    def retrieve_image(self, image: 'FakeMat', view: str) -> ErrorCode:
+        """Give ``scene``, or for the side-by-side view ``scene`` beside its right view."""
         assert self.opened_at is not None
         if self.opened_at < self._sdk.images_stop_at <= self._sdk.clock.now():
             return ErrorCode.FAILURE
+        self._sdk.views.append(view)
         torn = len(self._sdk.grab_times) - 1 in self._sdk.torn_grabs
         image.data = _torn(self._sdk.scene) if torn else self._sdk.scene
+        if view == 'side_by_side':
+            image.data = np.hstack([image.data, _right_view(image.data)])
         return ErrorCode.SUCCESS
 
 
+class FakeRuntimeParameters:
+    enable_depth: bool = True
+
+
 class FakeInitParameters:
+    depth_mode: 'FakeDepthMode'
+
     def set_from_serial_number(self, serial: int) -> None:
         self.serial = serial
 
@@ -295,6 +410,18 @@ class FakeMat:
 
     def get_data(self) -> np.ndarray:
         return self.data
+
+
+class FakeDepthMode(enum.Enum):
+    """The depth modes of the ZED SDK 5.0."""
+
+    NONE = 'NONE'
+    PERFORMANCE = 'PERFORMANCE'
+    QUALITY = 'QUALITY'
+    ULTRA = 'ULTRA'
+    NEURAL_LIGHT = 'NEURAL_LIGHT'
+    NEURAL = 'NEURAL'
+    NEURAL_PLUS = 'NEURAL_PLUS'
 
 
 # The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
@@ -319,20 +446,26 @@ def world():
         yield w
 
 
-def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter):
-    """The driver for the camera `SERIAL`, bound to ``sdk``, sending its frames to ``frames``."""
+def _camera(module, sdk: DroppingSdk, frames: RecordingEmitter, **settings):
+    """The driver for the camera `SERIAL` with ``settings``, bound to ``sdk``, sending its frames to ``frames``."""
     module.sl.__dict__.update(
         ERROR_CODE=ErrorCode,
         Camera=sdk,
         InitParameters=FakeInitParameters,
         Mat=FakeMat,
         RESOLUTION=types.SimpleNamespace(AUTO='auto'),
-        VIEW=types.SimpleNamespace(LEFT='left', LEFT_UNRECTIFIED='left_unrectified'),
-        DEPTH_MODE=types.SimpleNamespace(NONE='none'),
+        VIEW=types.SimpleNamespace(
+            LEFT='left', RIGHT='right', SIDE_BY_SIDE='side_by_side', LEFT_UNRECTIFIED='left_unrectified'
+        ),
+        DEPTH_MODE=FakeDepthMode,
+        MEASURE=types.SimpleNamespace(DEPTH='depth'),
+        MEM=types.SimpleNamespace(CPU='cpu'),
+        Resolution=lambda width, height: types.SimpleNamespace(width=width, height=height),
+        RuntimeParameters=FakeRuntimeParameters,
         UNIT=types.SimpleNamespace(METER='meter'),
         TIME_REFERENCE=types.SimpleNamespace(IMAGE='image', CURRENT='current'),
     )
-    camera = module.SLCamera(serial_number=SERIAL)
+    camera = module.SLCamera(serial_number=SERIAL, **settings)
     camera.frame._bind(frames, clock=sdk.clock)
     return camera
 
@@ -416,6 +549,40 @@ def test_a_ready_call_reopens_a_lost_camera_and_answers_once_a_frame_arrives(zed
     assert lost.closed_at is not None and reopened.opened_at is not None and reopened.opened_at >= 10.0
     assert len(_frame_times(frames)) > sent
     assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
+
+
+def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
+    return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]]}
+
+
+def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
+    zed_module: types.ModuleType, world: pimm.World
+):
+    clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=LOST_AT, listed_at=LISTED_AGAIN_AT)
+    camera = _camera(zed_module, sdk, frames)
+    camera.open_meta._bind(opened, clock=clock)
+    loop = camera.run(stop, clock)
+    _drive(loop, clock, until=10.0)
+    answer = _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+    assert answer.result() is None
+    assert len(sdk.cameras) == 2
+    assert [meta for _, meta in opened.emitted] == [_matrix(532.0, LEFT_CX), _matrix(532.25, LEFT_CX)]
+
+
+@pytest.mark.parametrize(
+    ('view', 'sent'), [('right', [_matrix(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
+)
+def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
+    zed_module: types.ModuleType, view: str, sent: list[dict[str, list[list[float]]]]
+):
+    clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
+    camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, view=view)
+    camera.open_meta._bind(opened, clock=clock)
+    _drive(camera.run(stop, clock), clock, until=0.05)
+    assert _frame_times(frames)
+    assert [meta for _, meta in opened.emitted] == sent
 
 
 def test_a_ready_call_reopens_a_camera_whose_images_stopped_with_no_error(zed_module, world):
@@ -574,6 +741,7 @@ def _rebooting_camera(module, sdk: RebootingSdk, frames: RecordingEmitter, mono:
     module.usb_address = sdk.usb_address
     if not mono:
         return stereo
+    sdk.mono = True
     camera = module.SLCamera(serial_number=SERIAL, mono=True)
     camera.frame._bind(frames, clock=sdk.clock)
     return camera
@@ -884,3 +1052,191 @@ def test_a_camera_reopened_after_a_near_black_fault_gets_the_full_limit_again(ze
 
     assert len(_errors(frames)) == 2
     assert max(_frame_times(frames)) == pytest.approx(reopened_at + zed_module.SLCamera.NEAR_BLACK_FAULT_SEC, abs=0.05)
+
+
+def test_each_depth_mode_that_the_driver_takes_opens_that_mode_of_the_sdk(zed_module):
+    modes = typing.get_args(inspect.signature(zed_module.SLCamera).parameters['depth_mode'].annotation)
+    opened = set()
+    for mode in modes:
+        clock = MockClock()
+        sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+        _drive(_camera(zed_module, sdk, RecordingEmitter(), depth_mode=mode).run(StopFlag(), clock), clock, until=0.1)
+        (camera,) = sdk.cameras
+        assert camera.init_params is not None
+        opened.add(camera.init_params.depth_mode)
+
+    assert opened == set(FakeDepthMode)
+
+
+def test_a_depth_mode_that_the_sdk_does_not_have_raises_when_the_camera_is_made(zed_module):
+    with pytest.raises(ValueError, match="'near'.*neural_light"):
+        zed_module.SLCamera(depth_mode='near')
+
+
+def test_a_max_depth_past_the_millimetres_that_uint16_holds_raises_when_the_camera_is_made(zed_module):
+    with pytest.raises(ValueError, match='65.535'):
+        zed_module.SLCamera(depth_mode='neural', max_depth=70.0)
+
+
+def test_a_camera_with_depth_on_sends_millimetres_with_0_where_the_sdk_measured_no_depth(zed_module):
+    clock, stop, depths = MockClock(), StopFlag(), RecordingEmitter()
+    # Metres as the SDK gives them: NaN where it measured no depth, +inf past its range, -inf nearer than its range
+    measured = np.array([[0.5, 1.2346, np.nan], [np.inf, -np.inf, 12.0]], dtype=np.float32)
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, depth=measured)
+    camera = _camera(zed_module, sdk, RecordingEmitter(), depth_mode='neural', max_depth=10.0)
+    camera.depth._bind(depths, clock=clock)
+
+    _drive(camera.run(stop, clock), clock, until=0.1)
+
+    assert depths.emitted
+    sent = depths.emitted[-1][1].array
+    assert sent.dtype == np.uint16
+    np.testing.assert_array_equal(sent, [[500, 1235, 0], [10000, 0, 10000]])
+
+
+def _depths(
+    zed_module: types.ModuleType, depth: np.ndarray, until: float = 0.5, connect: bool = True, **settings: typing.Any
+) -> tuple:
+    """The depth images that a camera with ``settings`` sends while the SDK measures ``depth``, and the SDK."""
+    clock, depths = MockClock(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, depth=depth)
+    camera = _camera(zed_module, sdk, RecordingEmitter(), depth_mode='neural', **settings)
+    if connect:
+        camera.depth._bind(depths, clock=clock)
+    _drive(camera.run(StopFlag(), clock), clock, until=until)
+    return [data.array for _, data in depths.emitted], sdk
+
+
+def test_a_camera_with_depth_every_2_has_the_sdk_compute_and_send_depth_on_every_second_frame(
+    zed_module: types.ModuleType,
+):
+    sent, sdk = _depths(zed_module, np.ones((2, 3), np.float32), depth_every=2)
+
+    assert sdk.depth_grabs[:4] == [True, False, True, False]
+    assert len(sent) == sum(sdk.depth_grabs) > 1
+
+
+def test_a_camera_with_a_depth_channel_not_connected_has_the_sdk_compute_no_depth(zed_module: types.ModuleType):
+    _, sdk = _depths(zed_module, np.ones((2, 3), np.float32), connect=False)
+
+    assert sdk.grab_times and not any(sdk.depth_grabs)
+
+
+def test_a_camera_with_a_depth_size_sends_depth_images_of_that_width_and_height(zed_module: types.ModuleType):
+    sent, _ = _depths(zed_module, np.ones((8, 12), np.float32), depth_size=(6, 4))
+
+    assert {image.shape for image in sent} == {(4, 6)}
+
+
+def test_a_camera_with_a_depth_step_sends_millimetres_rounded_to_that_step(zed_module: types.ModuleType):
+    sent, _ = _depths(zed_module, np.array([[0.5, 1.2346, 1.2353]], dtype=np.float32), depth_step_mm=2)
+
+    np.testing.assert_array_equal(sent[-1], [[500, 1234, 1236]])
+
+
+def test_a_depth_step_that_does_not_divide_max_depth_sends_no_depth_past_max_depth(zed_module: types.ModuleType):
+    depth = np.array([[9.95, 10.0, np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=600)
+
+    np.testing.assert_array_equal(sent[-1], [[10000, 10000, 10000]])
+
+
+@pytest.mark.parametrize('depth_step_mm', [1, 300, 600])
+def test_a_depth_at_or_past_max_depth_reads_max_depth_with_any_step(zed_module: types.ModuleType, depth_step_mm: int):
+    depth = np.array([[10.0, 12.0, np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=depth_step_mm)
+
+    np.testing.assert_array_equal(sent[-1], [[10000, 10000, 10000]])
+
+
+def test_a_measured_depth_that_the_step_rounds_to_0_reads_one_step(zed_module: types.ModuleType):
+    depth = np.array([[0.001, 0.1, np.nan, -np.inf]], dtype=np.float32)
+    sent, _ = _depths(zed_module, depth, max_depth=10.0, depth_step_mm=300)
+
+    np.testing.assert_array_equal(sent[-1], [[300, 300, 0, 0]])
+
+
+def test_a_depth_step_past_max_depth_raises_when_the_camera_is_made(zed_module: types.ModuleType):
+    with pytest.raises(ValueError, match='depth_step_mm'):
+        zed_module.SLCamera(depth_mode='neural', max_depth=0.5, depth_step_mm=600)
+
+
+@pytest.mark.parametrize('setting', [{'depth_size': (0, 234)}, {'depth_every': 0}, {'depth_step_mm': 0}])
+def test_a_depth_size_rate_or_step_below_1_raises_when_the_camera_is_made(
+    zed_module: types.ModuleType, setting: dict[str, typing.Any]
+):
+    with pytest.raises(ValueError, match='1'):
+        zed_module.SLCamera(depth_mode='neural', **setting)
+
+
+def test_a_bound_stereo_channel_sends_both_views_of_each_sent_frame_side_by_side_in_rgb(zed_module: types.ModuleType):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, torn_grabs=frozenset({2}), image_age_ns=21_000_000)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+
+    _drive(camera.run(StopFlag(), clock), clock, until=0.2)
+
+    assert len(_frame_times(pairs)) > 2
+    assert _frame_times(pairs) == _frame_times(frames)
+    scene_rgb = sdk.scene[:, :, [2, 1, 0]]
+    np.testing.assert_array_equal(pairs.emitted[-1][1].array, np.hstack([scene_rgb, _right_view(scene_rgb)]))
+    frame_handoffs = [time[HANDOFF_TIME] for time, _ in frames.emitted]
+    assert all(pair[HANDOFF_TIME] >= frame for (pair, _), frame in zip(pairs.emitted, frame_handoffs, strict=True))
+
+
+def test_a_camera_with_no_stereo_consumer_has_the_sdk_give_no_side_by_side_view(zed_module: types.ModuleType):
+    clock, frames = MockClock(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+
+    _drive(_camera(zed_module, sdk, frames).run(StopFlag(), clock), clock, until=0.2)
+
+    assert _frame_times(frames)
+    assert 'side_by_side' not in sdk.views
+
+
+def test_a_lost_camera_sends_its_error_on_the_stereo_channel_too(zed_module: types.ModuleType):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=LOST_AT, listed_at=LISTED_AGAIN_AT, sdk_recovers_at=LISTED_AGAIN_AT)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+
+    _drive(camera.run(StopFlag(), clock), clock, until=5.0)
+
+    assert _errors(pairs) == _errors(frames) and len(_errors(pairs)) == 1
+    assert isinstance(pairs.emitted[-1][1], DeviceFault)
+
+
+def test_a_mono_camera_refuses_a_bound_stereo_channel(zed_module: types.ModuleType):
+    clock = MockClock()
+    sdk = RebootingSdk(clock)
+    camera = _rebooting_camera(zed_module, sdk, RecordingEmitter(), mono=True)
+    camera.stereo._bind(RecordingEmitter(), clock=clock)
+
+    with pytest.raises(RuntimeError, match='no stereo channel'):
+        _drive(camera.run(StopFlag(), clock), clock, until=0.1)
+
+
+def test_failed_side_by_side_retrieves_are_logged_once_each_few_failures_and_the_frames_go_on(
+    zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+    retrieve = FakeCamera.retrieve_image
+    monkeypatch.setattr(
+        FakeCamera,
+        'retrieve_image',
+        lambda fake, image, view: ErrorCode.FAILURE if view == 'side_by_side' else retrieve(fake, image, view),
+    )
+
+    camera.STEREO_FAILURE_LOG_EVERY = 3
+
+    _drive(camera.run(StopFlag(), clock), clock, until=0.1)
+
+    assert len(_frame_times(frames)) > 7 and not pairs.emitted
+    logged = [record.getMessage() for record in caplog.records if 'side-by-side' in record.getMessage()]
+    assert logged[:3] == [
+        f'Camera {SERIAL} gave no side-by-side image ({failures} in a row): ErrorCode.FAILURE' for failures in (1, 4, 7)
+    ]

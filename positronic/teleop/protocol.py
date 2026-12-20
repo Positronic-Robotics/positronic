@@ -78,8 +78,10 @@ class Arms(Enum):
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.
 VIEW_SIZE = (640, 480)
 
-# The port of the sessions of a teleop service on a host and a port. The WebXR page is on 5005 and the window on 5006.
+# The port of the sessions of a teleop service on a host and a port. The WebXR page is on 5005.
 DEFAULT_PORT = 5007
+# The port of the window of the teleop service on the loopback address. It also takes the stereo pairs of the run.
+WINDOW_PORT = 5006
 
 
 def default_socket_path() -> Path:
@@ -113,6 +115,8 @@ class SessionParams:
     With a ``limit_cue_deg``, the client sends the joint limit margin of each arm. The view and the controller then mark
     an arm under control while its lead cap holds its target, or while a joint is within ``limit_cue_deg`` of its limit.
     With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
+    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. The run then
+    also feeds the stereo pair of that camera to the service (`StereoFeed`).
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -127,6 +131,7 @@ class SessionParams:
     lead_cap_deg: float | None = None
     limit_cue_deg: float | None = None
     takeover: bool = False
+    stereo_camera: str | None = None
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -155,10 +160,9 @@ class SessionParams:
                 check_finite_positive(value, name)
         if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):
             raise ValueError(f'a camera name must not be a field of a frame request, got {sorted(fields)}')
-        if self.headset_camera is not None and self.headset_camera not in self.cameras:
-            raise ValueError(
-                f'headset_camera must be one of the cameras {list(self.cameras)}, got {self.headset_camera!r}'
-            )
+        for name, camera in (('headset_camera', self.headset_camera), ('stereo_camera', self.stereo_camera)):
+            if camera is not None and camera not in self.cameras:
+                raise ValueError(f'{name} must be one of the cameras {list(self.cameras)}, got {camera!r}')
 
     @classmethod
     def from_json(cls, operator_position: Any, arms: Any, cameras: Any, **params: Any) -> SessionParams:

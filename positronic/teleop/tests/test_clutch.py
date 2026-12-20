@@ -157,7 +157,7 @@ def test_a_lead_cap_with_no_cap_on_a_part_leaves_that_part_as_it_is():
 @pytest.mark.parametrize(
     'cap', [{'shift_m': 0.0}, {'turn_rad': -1.0}, {'shift_m': float('inf')}, {'turn_rad': float('nan')}]
 )
-def test_a_lead_cap_refuses_a_cap_that_is_not_finite_and_positive(cap):
+def test_a_lead_cap_refuses_a_cap_that_is_not_finite_and_positive(cap: dict[str, float]):
     with pytest.raises(ValueError, match='must be finite and positive'):
         LeadCap(**{'shift_m': 0.04, 'turn_rad': 0.2, **cap})
 
