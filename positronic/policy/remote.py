@@ -261,8 +261,8 @@ class RemotePolicy(Policy):
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
     the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. The
-    declared stack gets an observation of ``keys.ON_ASK_PREFIXES`` only where those needs name it. Where those needs
-    name an image, it gets only the images that they name. A server that states usage gives the totals of its latest
+    declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
+    name a camera, it gets only the cameras that they name. A server that states usage gives the totals of its latest
     answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``runtime.record``.
     ``wait_for_server`` waits for the server without a session.
     """
@@ -327,12 +327,11 @@ class RemotePolicy(Policy):
 
     @staticmethod
     def _without_unasked(obs: Obs, asked: Needs) -> Obs:
-        """``obs`` without each observation of ``keys.ON_ASK_PREFIXES`` that ``asked`` does not name, and, where
-        ``asked`` names an image, without each image that it does not name."""
-        on_ask = keys.ON_ASK_PREFIXES
-        if any(name.startswith(keys.IMAGE_PREFIX) for name in asked.observations):
-            on_ask = (*on_ask, keys.IMAGE_PREFIX)
-        unasked = [name for name in obs if name.startswith(on_ask) and name not in asked.observations]
+        """``obs`` without each observation that travels on ask and that ``asked`` does not name, and, where ``asked``
+        names a camera, without each camera that it does not name."""
+        names_a_camera = any(keys.is_camera(name) for name in asked.observations)
+        on_ask = [name for name in obs if keys.travels_on_ask(name) or (names_a_camera and keys.is_camera(name))]
+        unasked = [name for name in on_ask if name not in asked.observations]
         return OverlayMapping(obs, remove=unasked) if unasked else obs
 
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
