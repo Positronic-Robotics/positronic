@@ -231,7 +231,7 @@ class NotWaiting(Exception):
 
 
 class StereoNotFed(Exception):
-    """A session with the stereo camera of the service starts, and no stereo pair of that camera comes."""
+    """A session names a stereo camera, and no stereo pair of that camera comes."""
 
 
 class TrialNotStarted(Exception):
@@ -357,10 +357,9 @@ class TeleopService:
     each arm, and with the force rule on, also for its wrench. `buzzes` then counts the contacts of each arm under
     control, by the controller that drives the arm.
 
-    ``stereo_camera`` names the camera that this host also gives as a stereo pair (`take_stereo`), and
-    ``stereo_pitch_deg`` is its pitch below the horizontal in degrees. A session whose cameras include it starts only
-    when a pair comes within ``STEREO_WAIT_SEC``. While the headset shows that camera, the view has its two eyes side
-    by side.
+    ``stereo_pitch_deg`` is the pitch below the horizontal in degrees of the camera that a session names as its
+    ``stereo_camera``. Such a session starts only when a stereo pair of that camera (`take_stereo`) comes within
+    ``STEREO_WAIT_SEC``. While the headset shows that camera, the view has its two eyes side by side.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -402,7 +401,6 @@ class TeleopService:
         contact_bridge_frames: int = 2,
         grip_catch: float = 0.05,
         intervention_license: str | None = None,
-        stereo_camera: str | None = None,
         stereo_pitch_deg: float = 0.0,
     ):
         limits = (
@@ -461,10 +459,9 @@ class TeleopService:
             )
         self._binds = served_address
         self._auth_token = auth_token
-        self.stereo_camera = stereo_camera
         self.stereo_pitch_deg = stereo_pitch_deg
-        # The last stereo pair of the stereo camera, or None before the first
-        self._stereo: _StereoPair | None = None
+        # The last stereo pair of each camera that sent one
+        self._stereo: dict[str, _StereoPair] = {}
         # The cameras of the station: a session that names no cameras gets these
         self.station_cameras = camera_names(cameras)
         # The axes of the controller in the frame of the headset, or None for the axes of the headset (see `Tracker`)
@@ -522,6 +519,8 @@ class TeleopService:
         self._trial_cameras: tuple[str, ...] = ()
         # The camera that the session of this trial names for the headset. ``None`` is the first camera of the run.
         self._headset_camera: str | None = None
+        # The camera that the session of this trial shows in stereo, or None for no stereo
+        self._stereo_camera: str | None = None
         # The camera that the teleoperator chose on the headset page. It holds over trials, and goes before the camera
         # of the session while the run sends it.
         self._chosen_camera: str | None = None
@@ -789,7 +788,7 @@ class TeleopService:
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters = {}
-        self._headset_camera, self._frames, self._resumable_until = None, 0, None
+        self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
 
     def _forget_what_expired(self) -> None:
@@ -846,40 +845,40 @@ class TeleopService:
 
     def take_stereo(self, name: str, pair: np.ndarray, hfov_deg: float) -> None:
         """Take a stereo pair of camera ``name``: an RGB image with the left eye on the left and the right eye on the
-        right, each ``hfov_deg`` degrees wide. Raise ``ValueError`` for a camera other than the stereo camera."""
-        if name != self.stereo_camera:
-            raise ValueError(f'the teleop service shows {self.stereo_camera} in stereo, not {name}')
+        right, each ``hfov_deg`` degrees wide."""
         if pair.ndim != 3 or pair.shape[2] != 3 or pair.shape[1] % 2:
             raise ValueError(f'a stereo pair is an RGB image of two eyes side by side, got the shape {pair.shape}')
         if not 0 < hfov_deg < 180:
             raise ValueError(f'the field of view of an eye must be between 0 and 180 degrees, got {hfov_deg:g}')
         with self._changed:  # One field write, one count increment, and a notify for `wait_for_stereo`.
-            self._stereo = _StereoPair(pair, hfov_deg, time.monotonic())
-            if self._phase is Phase.RUNNING and self._shown_camera() == self.stereo_camera:
+            self._stereo[name] = _StereoPair(pair, hfov_deg, time.monotonic())
+            if self._phase is Phase.RUNNING and self._shown_camera() == name == self._stereo_camera:
                 self._shown_image_count += 1
             self._changed.notify_all()
 
     def wait_for_stereo(self, settings: SessionParams, cancelled: threading.Event) -> None:
-        """Wait up to ``STEREO_WAIT_SEC`` for a recent stereo pair, when the cameras of ``settings`` include the stereo
-        camera. Raise ``StereoNotFed`` when none comes, and ``PreparationCancelled`` when ``cancelled`` is set or the
-        service stops."""
-        if self.stereo_camera is None or self.stereo_camera not in settings.cameras:
+        """Wait up to ``STEREO_WAIT_SEC`` for a recent stereo pair of the ``stereo_camera`` of ``settings``, when it
+        names one. Raise ``StereoNotFed`` when none comes, and ``PreparationCancelled`` when ``cancelled`` is set or
+        the service stops."""
+        name = settings.stereo_camera
+        if name is None:
             return
         deadline = time.monotonic() + self.STEREO_WAIT_SEC
         with self._changed:
-            while not self._stopping and not cancelled.is_set() and not self._stereo_recent():
+            while not self._stopping and not cancelled.is_set() and not self._stereo_recent(name):
                 if (left := deadline - time.monotonic()) <= 0:
                     raise StereoNotFed(
-                        f'the teleop service shows {self.stereo_camera} in stereo, and no stereo pair of it came in '
-                        f'{self.STEREO_WAIT_SEC:g} s. The run must feed the stereo pair of this camera'
+                        f'the session shows {name} in stereo, and no stereo pair of it came in '
+                        f'{self.STEREO_WAIT_SEC:g} s. The run must feed the stereo pair of this camera (`StereoFeed`)'
                     )
                 self._changed.wait(min(left, self.CANCEL_POLL_SEC))
         if self._stopping or cancelled.is_set():
             raise PreparationCancelled('the session closed before the stereo pair came')
 
-    def _stereo_recent(self) -> bool:
-        """The last stereo pair is younger than ``FEED_SEC``. Hold the lock."""
-        return self._stereo is not None and time.monotonic() - self._stereo.taken_at < self.FEED_SEC
+    def _stereo_recent(self, name: str) -> bool:
+        """The last stereo pair of camera ``name`` is younger than ``FEED_SEC``. Hold the lock."""
+        stereo = self._stereo.get(name)
+        return stereo is not None and time.monotonic() - stereo.taken_at < self.FEED_SEC
 
     def shown_image_count(self) -> int:
         """The count of the images of the shown camera that the service took. It changes with each new one."""
@@ -1045,7 +1044,9 @@ class TeleopService:
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
         takeover: tuple[str, ...]
-        # The last stereo pair. Its left eye is the image of the stereo camera in ``images``.
+        # The camera that the trial shows in stereo, and its last stereo pair. The left eye of the pair is the image of
+        # that camera in ``images``.
+        stereo_camera: str | None
         stereo: _StereoPair | None
 
     def view_text(self, task: bool = True) -> ViewText:
@@ -1068,7 +1069,7 @@ class TeleopService:
         main = shown if shown in names else next(iter(names), None)
         others = [(name, snapshot.images.get(name) if shows_images else None) for name in names if name != main]
         stereo = snapshot.stereo
-        if not shows_images or stereo is None or shown != self.stereo_camera:
+        if not shows_images or stereo is None or shown != snapshot.stereo_camera:
             return HeadsetView(self._view(image, text.lines, text.footer, others), None)
         height, width = stereo.pair.shape[:2]
         layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
@@ -1082,12 +1083,24 @@ class TeleopService:
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
-        images = {name: image for name, image in self._images.items() if name != self.stereo_camera}
-        stereo = self._stereo
-        if self.stereo_camera is not None and stereo is not None:
-            images[self.stereo_camera] = stereo.pair[:, : stereo.pair.shape[1] // 2]
+        stereo_camera = self._stereo_camera
+        images = {name: image for name, image in self._images.items() if name != stereo_camera}
+        stereo = None if stereo_camera is None else self._stereo.get(stereo_camera)
+        if stereo_camera is not None and stereo is not None:
+            images[stereo_camera] = stereo.pair[:, : stereo.pair.shape[1] // 2]
+        takeover = tuple(self._takeover)
         return self._ViewSnapshot(
-            state, shown, answered, controls, connection_lost, names, images, self._help, tuple(self._takeover), stereo
+            state,
+            shown,
+            answered,
+            controls,
+            connection_lost,
+            names,
+            images,
+            self._help,
+            takeover,
+            stereo_camera,
+            stereo,
         )
 
     def _control_lines(
@@ -1187,7 +1200,7 @@ class TeleopService:
             if self._resumable_until is None or settings.takeover:
                 return ResumeOutcome.NO_DROPPED_TRIAL
             self._resumable_until, self._trial_cameras = None, settings.cameras
-            self._headset_camera = settings.headset_camera
+            self._headset_camera, self._stereo_camera = settings.headset_camera, settings.stereo_camera
             self._log('A new session resumed the dropped trial')
             return ResumeOutcome.RESUMED
 
@@ -1206,6 +1219,7 @@ class TeleopService:
                 self._takeover_start = time.monotonic_ns()
             self._ready = None
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
+            self._stereo_camera = settings.stereo_camera
             tracked_at_before = self._tracked_at_ns
         # A second hold, so that the start of the wait is in the log while the wait runs
         with self._locked():

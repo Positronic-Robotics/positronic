@@ -59,6 +59,7 @@ from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
+from positronic.drivers.camera import CAMERA_MATRIX
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -98,7 +99,9 @@ from positronic.teleop.service import (
     TeleopService,
     TrialState,
 )
+from positronic.teleop.stereo import StereoFeed
 from positronic.teleop.tests.conftest import TeleopConnection
+from positronic.teleop.window import Window, window_app
 from positronic.tests.testing_coutils import ManualCommandReceiver, MutableShouldStop, RecordingEmitter
 from positronic.tests.testing_inference import free_port
 from positronic.utils import package_assets_path
@@ -2401,11 +2404,11 @@ def _stereo_pair(left: int, right: int) -> np.ndarray:
 def _stereo_trial(
     socket_path: Path, connect: Callable[..., TeleopConnection]
 ) -> Iterator[tuple[TeleopService, TeleopConnection]]:
-    """A running trial of the exterior camera in stereo and the wrist camera, with one frame of each in mono."""
-    stereo = {'stereo_camera': keys.EXTERIOR_IMAGE, 'stereo_pitch_deg': 30.0}
-    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, **stereo) as service:
+    """A running trial of a session that names the exterior camera as its stereo camera, and the wrist camera, with one
+    frame of each in mono."""
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=30.0) as service:
         service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
-        query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
+        query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
         connection = _readied_connection(service, socket_path, connect, query)
         mono = {keys.EXTERIOR_IMAGE: 150, keys.WRIST_IMAGE: 50}
         images = {name: encode_jpeg(np.full((48, 64, 3), level, np.uint8)) for name, level in mono.items()}
@@ -2452,28 +2455,66 @@ def test_a_new_stereo_pair_of_the_shown_camera_changes_the_view(
         assert service.shown_image_count() == count + 1
 
 
-def test_a_session_with_the_stereo_camera_fails_at_its_start_when_no_stereo_pair_comes(
+def test_a_session_with_a_stereo_camera_fails_at_its_start_when_no_stereo_pair_of_it_comes(
     socket_path: Path, runtime: Executor, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(TeleopService, 'STEREO_WAIT_SEC', 0.2)
-    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_camera=keys.EXTERIOR_IMAGE)
-    refusal = 'shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC)
+    service.take_stereo(keys.WRIST_IMAGE, _stereo_pair(0, 0), 90.0)
+    refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
+    cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
     with service, pytest.raises(RuntimeError, match=refusal):
-        runtime.start(_policy(socket_path, cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]))
+        runtime.start(_policy(socket_path, cameras=cameras, stereo_camera=keys.EXTERIOR_IMAGE))
     assert service.state().phase is Phase.IDLE
 
 
-def test_a_session_with_no_stereo_camera_waits_for_no_stereo_pair(socket_path: Path):
-    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_camera=keys.EXTERIOR_IMAGE)
-    service.wait_for_stereo(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,)), threading.Event())
-
-
-def test_the_service_refuses_a_stereo_pair_of_another_camera_or_of_no_two_eyes_and_a_pitch_out_of_range(
-    socket_path: Path,
+def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
 ):
-    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_camera=keys.EXTERIOR_IMAGE)
-    with pytest.raises(ValueError, match='shows image.exterior in stereo, not image.wrist'):
-        service.take_stereo(keys.WRIST_IMAGE, _stereo_pair(0, 0), 90.0)
+    port, stop = free_port(), MutableShouldStop()
+    feed = StereoFeed(keys.EXTERIOR_IMAGE, port, eye_size=(160, 120))
+    pairs, meta = ManualCommandReceiver(), ManualCommandReceiver()
+    feed.stereo._bind(pairs)
+    feed.meta._bind(meta)
+    # An eye 320 px wide with a focal length of 160 px is 90 degrees wide
+    meta.push({CAMERA_MATRIX: [[160.0, 0.0, 160.0], [0.0, 160.0, 120.0], [0.0, 0.0, 1.0]]})
+    pairs.push(pimm.shared_memory.NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None))
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
+    with service, Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
+        running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+        query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+        connection = _readied_connection(service, socket_path, connect, query)
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+        view = service.view()
+        stop.set(True)
+        running.result(timeout=5)
+        connection.close()
+    assert view.stereo is not None and view.stereo.hfov_deg == pytest.approx(90.0)
+    assert (view.stereo.eye_size, view.stereo.pitch_deg) == ((160, 120), 20.0)
+    assert abs(int(view.image[60, 80, 2]) - 200) < 8 and abs(int(view.image[60, 240, 2]) - 100) < 8
+
+
+def test_a_session_that_names_no_stereo_camera_waits_for_no_stereo_pair_and_shows_mono(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
+        connection = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.full((480, 640, 3), 150, np.uint8))})
+        view = service.view()
+        assert view.stereo is None and _main_level(view.image) == 150
+        connection.close()
+
+
+def test_a_session_with_a_stereo_camera_that_it_does_not_send_is_refused_at_connect(
+    service: TeleopService, socket_path: Path
+):
+    with pytest.raises(RuntimeError, match='stereo_camera must be one of the cameras'):
+        _client(socket_path, 'cameras=["image.wrist"]&stereo_camera="image.exterior"').new_session()
+
+
+def test_the_service_refuses_a_stereo_pair_of_no_two_eyes_and_a_pitch_out_of_range(socket_path: Path):
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC)
     with pytest.raises(ValueError, match='two eyes side by side'):
         service.take_stereo(keys.EXTERIOR_IMAGE, np.zeros((240, 321, 3), np.uint8), 90.0)
     with pytest.raises(ValueError, match='between 0 and 180'):

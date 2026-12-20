@@ -24,7 +24,7 @@ from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES
-from .protocol import DEFAULT_PORT, default_socket_path
+from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
 from .service import Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
 
@@ -267,7 +267,7 @@ network = cfn.Config(ServedHostPort, host='0.0.0.0', port=DEFAULT_PORT)
     webxr=positronic.cfg.webxr.oculus,
     served_address=socket_at.override(uds=str(default_socket_path())),
     ready_limit=120.0,
-    window_port=5006,
+    window_port=WINDOW_PORT,
     notice=desktop_notice,
 )
 def serve(
@@ -296,7 +296,6 @@ def serve(
     contact_approach_sec: float = 0.1,
     contact_bridge_frames: int = 2,
     grip_catch: float = 0.05,
-    stereo_camera: str | None = None,
     stereo_pitch_deg: float = 0.0,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
@@ -326,9 +325,8 @@ def serve(
     straight down to the direction of the target. An arm buzzes again only after ``contact_gap_sec``, and not for
     ``contact_after_error_sec`` after an arm error: an ERROR status, or, with the force rule on, a wrench that reads the
     same for ``contact_frozen_sec``. With both None, no controller buzzes.
-    ``stereo_camera`` names the camera that the run also feeds as a stereo pair, and ``stereo_pitch_deg`` is its pitch
-    below the horizontal in degrees. A session with that camera starts only when its stereo pair comes, and the headset
-    shows its two eyes side by side while it shows that camera.
+    ``stereo_pitch_deg`` is the pitch below the horizontal in degrees of the camera that a session names as its
+    ``stereo_camera``. The run feeds the stereo pairs of that camera to the window (`StereoFeed`).
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -373,7 +371,6 @@ def serve(
         contact_approach_sec=contact_approach_sec,
         contact_bridge_frames=contact_bridge_frames,
         grip_catch=grip_catch,
-        stereo_camera=stereo_camera,
         stereo_pitch_deg=stereo_pitch_deg,
         intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
     )

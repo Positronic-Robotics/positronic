@@ -3,14 +3,17 @@ import re
 import socket
 import time
 from unittest.mock import ANY
+from urllib.parse import urlencode
 
 import httpx
 import numpy as np
 import PIL.Image
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from positronic_model_server.serialization import encode_jpeg
 from positronic_model_server.websocket_wire import ServedUnixSocket
+from starlette.status import WS_1008_POLICY_VIOLATION
 
 from positronic import geom, keys
 from positronic.drivers.webxr import RIGHT, ControllerButtons
@@ -19,6 +22,7 @@ from positronic.policy.keys import END
 from positronic.teleop import protocol
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import Button, Phase, TeleopService
+from positronic.teleop.stereo import STEREO_PATH
 from positronic.teleop.window import STATIC_DIR, Window, WindowStatus, window_app
 from positronic.tests.testing_inference import free_port
 
@@ -213,3 +217,33 @@ def test_the_window_page_reads_the_fields_of_the_status():
     page = (STATIC_DIR / 'window.html').read_text()
     [fields] = re.findall(r'const STATUS_FIELD = \{([^}]*)\};', page)
     assert set(re.findall(r"'(\w+)'", fields)) == set(WindowStatus.model_fields)
+
+
+def _stereo_route(camera: str, hfov_deg: float) -> str:
+    """The stereo route of the window under its trusted host, with a camera and a field of view in its query."""
+    return f'ws://127.0.0.1:5006{STEREO_PATH}?{urlencode({"camera": camera, "hfov_deg": hfov_deg})}'
+
+
+def test_the_window_refuses_a_stereo_feed_from_a_page_and_a_field_of_view_out_of_range(window: TestClient):
+    page = {'origin': 'http://127.0.0.1:5006'}
+    with (
+        pytest.raises(WebSocketDisconnect) as refused,
+        window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 90.0), headers=page),
+    ):
+        pass
+    assert refused.value.reason == 'a page cannot feed stereo pairs'
+    with (
+        pytest.raises(WebSocketDisconnect) as refused,
+        window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 180.0)),
+    ):
+        pass
+    assert refused.value.code == WS_1008_POLICY_VIOLATION
+
+
+def test_the_window_drops_a_stereo_feed_that_sends_no_jpeg(window: TestClient):
+    with (
+        pytest.raises(ValueError, match='no JPEG image'),
+        window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 90.0)) as feed,
+    ):
+        feed.send_bytes(b'no image')
+        feed.receive()
