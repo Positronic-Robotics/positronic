@@ -115,12 +115,6 @@ class SteadyH264Encoder(h264.H264Encoder):
     def target_bitrate(self, bitrate: int) -> None:
         self._target_bitrate = max(self._settings.bitrate.low, min(bitrate, self._settings.bitrate.high))
 
-    def _codec_fits(self, codec: VideoCodecContext, frame: av.VideoFrame) -> bool:
-        bitrate = codec.bit_rate
-        if bitrate is None or (frame.width, frame.height) != (codec.width, codec.height):
-            return False
-        return abs(self._target_bitrate - bitrate) < _H264_RESTART_CHANGE * bitrate
-
     def _new_codec(self, frame: av.VideoFrame) -> VideoCodecContext:
         """A libx264 codec as aiortc makes it, with the preset and the VBV of the settings."""
         codec = av.CodecContext.create('libx264', 'w')
@@ -138,6 +132,12 @@ class SteadyH264Encoder(h264.H264Encoder):
         codec.options = options
         codec.profile = 'Baseline'
         return codec
+
+    def _codec_fits(self, codec: VideoCodecContext, frame: av.VideoFrame) -> bool:
+        bitrate = codec.bit_rate
+        if bitrate is None or (frame.width, frame.height) != (codec.width, codec.height):
+            return False
+        return abs(self._target_bitrate - bitrate) < _H264_RESTART_CHANGE * bitrate
 
     # HACK: aiortc's encoder starts a new codec when the target bitrate moves by more than 10%, and it has no option for
     # this limit or for the libx264 options. So this encoder makes its codec itself.
