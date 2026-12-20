@@ -1,5 +1,6 @@
 import pytest
 from eval_vocabulary.timeline import (
+    HARNESS_STEP,
     HARNESS_WALL,
     HARNESS_WORLD,
     RECEIVED_WORLD,
@@ -10,9 +11,10 @@ from eval_vocabulary.timeline import (
 
 
 def test_the_timeline_names_are_what_recordings_carry():
-    assert (HARNESS_WORLD, HARNESS_WALL, RECEIVED_WORLD, RECORDED_TIME) == (
+    assert (HARNESS_WORLD, HARNESS_WALL, HARNESS_STEP, RECEIVED_WORLD, RECORDED_TIME) == (
         'harness.world',
         'harness.wall',
+        'harness.step',
         'received.world',
         'recorded',
     )

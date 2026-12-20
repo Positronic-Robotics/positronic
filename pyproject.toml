@@ -53,10 +53,10 @@ dependencies = [
     "positronic-wire[websocket,grpc]==0.12.13",
     "positronic-model-server[websocket,grpc]==0.3.23",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
-    "positronic-eval-vocabulary==0.7.8",
+    "positronic-eval-vocabulary==0.7.9",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
     # reads. A workspace member in a clone; pinned exactly for the same reason the client is.
-    "positronic-evals==0.2.29",
+    "positronic-evals==0.2.30",
     "psutil",  # `positronic-dataset-viewer` enumerates local interfaces to name a wildcard bind's addresses
     "pyarrow",
     "pydantic",
