@@ -198,7 +198,7 @@ _HOLD = {protocol.COMMAND_TYPE: protocol.HOLD}
 def test_the_action_holds_each_arm_then_its_grip_in_the_term_order():
     left, right = np.full(6, 0.5, dtype=np.float32), np.full(6, -0.5, dtype=np.float32)
 
-    action, grips = spec.action(
+    action, grips, refused = spec.action(
         _wire(_joint_command(left), _joint_command(right), (1.0, 0.0)), _MEASURED, np.zeros(2), spec.YAMBOX
     )
 
@@ -206,6 +206,7 @@ def test_the_action_holds_each_arm_then_its_grip_in_the_term_order():
     assert [name for name, _ in spec.ACTION_TERMS] == ['left_arm', 'left_gripper', 'right_arm', 'right_gripper']
     np.testing.assert_array_equal(action, np.concatenate([left, [1.0], right, [0.0]]))
     np.testing.assert_array_equal(grips, [1.0, 0.0])
+    assert refused == (False, False)
 
 
 def test_a_joint_delta_moves_from_the_measured_joints_and_a_hold_keeps_them():
@@ -227,15 +228,18 @@ def _joint_delta(dq) -> dict:
     ids=['not finite', 'wrong width', 'delta too wide', 'delta too narrow'],
 )
 def test_an_arm_holds_its_measured_joints_on_a_command_the_rig_refuses_and_a_warning_names_it(command, caplog):
-    action = spec.action(_wire(command, _HOLD), _MEASURED, np.zeros(2), spec.YAMBOX).values
+    act = spec.action(_wire(command, _HOLD), _MEASURED, np.zeros(2), spec.YAMBOX)
 
-    np.testing.assert_array_equal(action[:6], _MEASURED[0])
+    np.testing.assert_array_equal(act.values[:6], _MEASURED[0])
+    assert act.refused == (True, False)
     (record,) = caplog.records
     assert f'the {spec.LEFT} arm holds' in record.getMessage()
 
 
 def test_an_arm_keeps_its_last_grip_when_the_wire_grip_is_not_finite():
-    action, grips = spec.action(_wire(_HOLD, _HOLD, (float('nan'), 1.0)), _MEASURED, np.array([1.0, 0.0]), spec.YAMBOX)
+    action, grips, _ = spec.action(
+        _wire(_HOLD, _HOLD, (float('nan'), 1.0)), _MEASURED, np.array([1.0, 0.0]), spec.YAMBOX
+    )
 
     assert (action[6], action[13]) == (1.0, 1.0)
     np.testing.assert_array_equal(grips, [1.0, 1.0])

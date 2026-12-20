@@ -154,6 +154,8 @@ def test_a_server_on_a_taken_port_fails_as_it_starts():
         '/quest-trigger.js',
         '/press-count.js',
         '/haptics.js',
+        '/trial-cue.js',
+        '/service-link.js',
     ],
 )
 def test_the_headset_page_is_served_from_any_working_directory(tmp_path, monkeypatch, route):

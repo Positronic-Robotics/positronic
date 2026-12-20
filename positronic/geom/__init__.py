@@ -273,12 +273,12 @@ class Rotation(metaclass=RotationMeta):
         return Rotation.from_quat(np.array([w, -x, -y, -z]))
 
     @classmethod
-    def from_quat_xyzw(cls, quat: Sequence[float]) -> Rotation:
+    def from_quat_xyzw(cls, quat: Sequence[float] | np.ndarray) -> Rotation:
         """
         Create a rotation from a 4-element numpy array. The order of the elements is (x, y, z, w).
 
         Args:
-            quat: (Sequence[float]) x, y, z, w elements.
+            quat: (Sequence[float] | np.ndarray) x, y, z, w elements.
 
         Returns:
             Rotation object.

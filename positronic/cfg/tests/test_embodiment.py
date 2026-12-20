@@ -27,9 +27,12 @@ from positronic.drivers.roboarm.command import (
     JointDelta,
     JointPosition,
     PositionControl,
+    in_base_frame,
 )
+from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS, bundled_trossen_model
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.yam import driver as yam_driver
+from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.tests import vendor_stubs
 from positronic.eval import Embodiment, mount_vector, rig_config_meta
 from positronic.eval import keys as eval_keys
@@ -90,6 +93,19 @@ def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
 
     assert isinstance(built, Embodiment)
     assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
+
+
+def test_the_droid_observes_the_depth_of_each_named_camera_under_its_depth_key():
+    cameras = {
+        name: SimpleNamespace(frame=MagicMock(), depth=MagicMock(), ready=MagicMock(), meta={})
+        for name in (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+    }
+
+    built = embodiment.droid.target(MagicMock(), MagicMock(), cameras, depth=(keys.EXTERIOR_IMAGE,))
+
+    assert isinstance(built, Embodiment)
+    assert built.observations[keys.EXTERIOR_DEPTH].source is cameras[keys.EXTERIOR_IMAGE].depth
+    assert keys.depth_of(keys.WRIST_IMAGE) not in built.observations
 
 
 def test_a_single_arm_yam_records_the_meta_of_each_camera_under_its_image_signal():
@@ -272,6 +288,31 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
 
 
+def test_each_yam_arm_stops_at_the_heat_limits_of_its_config(monkeypatch: pytest.MonkeyPatch):
+    limits: dict[str, yam_heat.HeatLimits] = {}
+
+    def robot(channel: str, *, heat_limits: yam_heat.HeatLimits, **_: object) -> MagicMock:
+        limits[channel] = heat_limits
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    hotter = {'heat_limits.rotor_stop_c': 85.0, 'heat_limits.resume_c': 55.0}
+    embodiment.yam_bimanual.override(cameras={}, **hotter).instantiate()
+    roboarm.yam.override(channel='can2', **hotter).instantiate()
+
+    expected = yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=55.0)
+    assert limits == {'can0': expected, 'can1': expected, 'can2': expected}
+    assert roboarm.yam_heat_limits.instantiate() == yam_heat.DEFAULT_HEAT_LIMITS
+
+
+def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
+    arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
+
+    built = embodiment.bimanual('bimanual', arms, {})
+
+    assert built.idle_park_inputs == tuple(arms[side].idle_park_on for side in keys.BIMANUAL_ARMS)
+
+
 def test_bimanual_records_the_rotation_of_each_arm_base():
     facing = geom.Transform3D(np.array([0.6, 0.0, 0.3]), geom.Rotation.from_quat([0.0, 0.0, 0.0, 1.0]))
     arms = {keys.LEFT_ARM: MagicMock(base_pose=geom.Transform3D.identity), keys.RIGHT_ARM: MagicMock(base_pose=facing)}
@@ -297,14 +338,18 @@ TROSSEN_D405_SERIALS = {
 }
 
 
-def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch):
+def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_camera(monkeypatch: pytest.MonkeyPatch):
     for serial_env, serial in TROSSEN_D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
 
     built = embodiment.trossen.instantiate()
 
     arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
-    assert [arm.base_pose.translation.tolist() for arm in arms] == [[0.30, 0.305, 0.30], [0.30, -0.305, 0.30]]
+    turn = np.sqrt(0.5)
+    np.testing.assert_allclose(
+        [mount_vector(arm.base_pose) for arm in arms],
+        [[0.35, 0.44, 0.30, turn, 0.0, 0.0, -turn], [0.35, -0.44, 0.30, turn, 0.0, 0.0, turn]],
+    )
     left, right = arms
     assert built.static_meta[eval_keys.MOUNTS] == {
         keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): mount_vector(left.base_pose),
@@ -320,6 +365,30 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
 
 
+def test_the_trossen_arms_park_when_idle_only_between_episodes(monkeypatch: pytest.MonkeyPatch):
+    for serial_env, serial in TROSSEN_D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
+
+    built = embodiment.trossen.instantiate()
+
+    left, right = (system for system in built.control_systems if isinstance(system, trossen_driver.Robot))
+    assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
+
+
+def test_a_point_ahead_of_each_trossen_arm_lies_between_the_arms():
+    """The arms face each other across the table, so the point 0.2 m ahead of each arm base is 0.2 m in from it."""
+    built = embodiment.trossen.override(cameras={}).instantiate()
+    arms = [system for system in built.control_systems if isinstance(system, trossen_driver.Robot)]
+    ahead = geom.Transform3D(translation=np.array([0.2, 0.0, 0.1]))
+
+    for arm, world in zip(arms, ([0.35, 0.24, 0.40], [0.35, -0.24, 0.40]), strict=True):
+        np.testing.assert_allclose((arm.base_pose * ahead).translation, world, atol=1e-12)
+        target = CartesianPosition(geom.Transform3D(translation=np.array(world)))
+        in_base = in_base_frame(target, arm.base_pose)
+        assert isinstance(in_base, CartesianPosition)
+        np.testing.assert_allclose(in_base.pose.translation, ahead.translation, atol=1e-12)
+
+
 def test_each_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_grippers_open():
     tasks = bimanual_trials(roboarm.TROSSEN_NOMINAL_JOINTS, 'fold the towel', 60.0, 2)
 
@@ -328,6 +397,35 @@ def test_each_trossen_trial_moves_both_arms_to_the_nominal_pose_with_the_gripper
             arm = task.prepare_args[keys.arm_channel(eval_keys.ARM, side)]
             np.testing.assert_array_equal(arm.positions, roboarm.TROSSEN_NOMINAL_JOINTS)
             assert task.prepare_args[keys.arm_channel(eval_keys.GRIPPER, side)] == 0.0
+
+
+def test_the_trossen_arms_keep_apart_on_their_travels_from_rest_to_the_nominal_pose():
+    """Each arm travels in a straight joint line, and the two travels can run out of step, so every point of one travel
+    is checked against every point of the other."""
+    sk = pytest.importorskip('shared_kinematics')
+    model = sk.load_arm(
+        bundled_trossen_model()[roboarm_keys.URDF],
+        sk.arm_table('wxai'),
+        sk.gripper_table('wxai_v0_follower'),
+        [],
+        gripper_self_pairs=True,
+    )
+    built = embodiment.trossen.override(cameras={}).instantiate()
+    left, right = (
+        sk.guard(sk.ArmModel(model.chain, model.bodies, model.self_collision, arm.base_pose.as_matrix), None)
+        for arm in built.control_systems
+        if isinstance(arm, trossen_driver.Robot)
+    )
+    rest, nominal = TROSSEN_REST_JOINTS, np.asarray(roboarm.TROSSEN_NOMINAL_JOINTS)
+    travel = [rest + s * (nominal - rest) for s in np.linspace(0.0, 1.0, 11)]
+
+    gap = min(
+        other.clearance
+        for q_left in travel
+        for q_right in travel
+        for other in left.distances(q_left, [right.capsules_at(q_right)]).others
+    )
+    assert gap >= 0.10
 
 
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
@@ -348,9 +446,11 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
+            heat_limits=MagicMock(),
             stream=MagicMock(),
             motion=MagicMock(),
             obstacles=MagicMock(),
+            attachments=(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(
             '192.168.1.4',
@@ -383,7 +483,12 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
 
 
 def test_the_rig_config_of_each_rig_holds_its_settings_and_the_defaults_as_a_static_value():
-    for config in (embodiment.droid_3cam, embodiment.yam_bimanual, embodiment.yam_bimanual_yambox):
+    for config in (
+        embodiment.droid_3cam,
+        embodiment.yam_bimanual,
+        embodiment.yam_bimanual_yambox,
+        embodiment.yam_bimanual_yambox_d405,
+    ):
         ((name, rendered),) = rig_config_meta(config).items()
 
         assert name == eval_keys.RIG_CONFIG

@@ -20,6 +20,13 @@ GUARD_BINDINGS_SUFFIX = '.guard.bindings'
 GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
 GUARD_DEEPEST_SUFFIX = '.guard.deepest'
 GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
+# The report of an arm's joint range brake, per joint: the control ticks that it slowed the reference, the targets
+# that it clamped, and the distance to the nearer limit of the range.
+JOINT_BRAKE_TICKS_SUFFIX = '.joint_brake.braked_ticks'
+JOINT_BRAKE_CLAMPS_SUFFIX = '.joint_brake.clamps'
+JOINT_BRAKE_MARGIN_SUFFIX = '.joint_brake.margin'
+# Per fault that an arm names, how many readings raised it since the connection to the arm.
+FAULT_COUNTS_SUFFIX = '.fault_counts'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
@@ -96,8 +103,12 @@ def command_channel(signal: str) -> str | None:
 
 
 def is_observation(name: str) -> bool:
-    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip or a camera."""
-    return name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX)) or name.partition('.')[0] == GRIP
+    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip, a camera or the
+    depth of a camera."""
+    return (
+        name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX, DEPTH_PREFIX))
+        or name.partition('.')[0] == GRIP
+    )
 
 
 def arm_channel(channel: str, arm: str | None) -> str:
@@ -143,3 +154,13 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 # An upright view from the wrist, and a view from the right side of the hand.
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
+DEPTH_PREFIX = 'depth.'
+# The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
+ON_ASK_PREFIXES = (DEPTH_PREFIX,)
+EXTERIOR_DEPTH = f'{DEPTH_PREFIX}exterior'
+EXTERIOR_DEPTH_2 = f'{DEPTH_PREFIX}exterior_2'
+
+
+def depth_of(image: str) -> str:
+    """The depth key of the camera whose image key is ``image``: ``image.exterior`` gives ``depth.exterior``."""
+    return DEPTH_PREFIX + image.removeprefix(IMAGE_PREFIX)

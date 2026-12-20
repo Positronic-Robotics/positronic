@@ -3193,10 +3193,10 @@ def test_the_phone_page_reads_fields_of_the_page_state():
     assert set(re.findall(r"'(\w+)'", fields)) <= set(command.PageState.__dataclass_fields__)
 
 
-def test_the_headset_page_names_the_routes_the_page_state_fields_and_the_input_fields_of_the_service():
+def test_the_headset_page_names_the_routes_the_page_state_fields_the_phases_and_the_input_fields_of_the_service():
     page = Path(package_assets_path('assets/webxr/index.html')).read_text()
     routes_and_inputs = [STATE_PATH, INPUT_PATH, command.HEADSET_CAMERA, command.TEXT_ONLY, command.TASK_HIDDEN]
-    contract = [*routes_and_inputs, *command.PageState.__dataclass_fields__]
+    contract = [*routes_and_inputs, *command.PageState.__dataclass_fields__, *Phase]
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
 
 
@@ -3384,6 +3384,95 @@ def test_the_headset_page_takes_the_first_counts_of_a_new_channel_as_its_start()
     # The service started again with the new channel, and counts from zero
     messages = [counts(5, 5), counts(6, 5), 'new channel', counts(1, 0), counts(2, 0)]
     assert _buzzes_of_counts(messages) == [[], [webxr.LEFT], [], [], [webxr.LEFT]]
+
+
+def _trial_cues(steps: Sequence[bool | str]) -> list[list]:
+    """The tones and the controller pulses that ``TrialCue`` of the headset page plays for each of ``steps`` in turn, in
+    a session with a left and a right controller. A step ``True`` or ``False`` tells whether the trial waits for Ready,
+    ``'unlock'`` unlocks the audio, and ``'suspend'`` suspends it."""
+    script = """
+    const { TrialCue } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const played = [];
+    class Node { connect(next) { return next; } }
+    let audio = null;
+    globalThis.AudioContext = class {
+      state = 'suspended';
+      currentTime = 0;
+      destination = new Node();
+      constructor() { audio = this; }
+      resume() { this.state = 'running'; }
+    };
+    globalThis.OscillatorNode = class extends Node {
+      constructor(audio, options) { super(); this.hz = options.frequency; }
+      start() { played.at(-1).push(['tone', this.hz]); }
+      stop() {}
+    };
+    const param = { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} };
+    globalThis.GainNode = class extends Node { gain = param; };
+    const pulse = (hand) => ({ hapticActuators: [{ pulse: (value, ms) => played.at(-1).push([hand, value, ms]) }] });
+    const session = {
+      inputSources: [{ handedness: 'left', gamepad: pulse('left') }, { handedness: 'right', gamepad: pulse('right') }],
+    };
+    const cue = new TrialCue();
+    for (const step of JSON.parse(input)) {
+      played.push([]);
+      if (step === 'unlock') cue.unlockAudio();
+      else if (step === 'suspend') Object.assign(audio, { state: 'suspended', resume() {} });
+      else cue.take(session, step);
+    }
+    console.log(JSON.stringify(played));
+    """
+    return _run_page_module('trial-cue.js', script, steps)
+
+
+@needs_node
+def test_the_headset_page_plays_two_tones_and_pulses_both_controllers_once_each_time_a_trial_starts_to_wait():
+    cue = [['tone', 660], ['tone', 990], [webxr.LEFT, 1.0, 300], [webxr.RIGHT, 1.0, 300]]
+    steps = ['unlock', False, True, True, True, False, True]
+    assert _trial_cues(steps) == [[], [], cue, [], [], [], cue]
+
+
+@needs_node
+def test_the_headset_page_pulses_the_controllers_with_no_tones_while_its_audio_is_locked_or_suspended():
+    pulses = [[webxr.LEFT, 1.0, 300], [webxr.RIGHT, 1.0, 300]]
+    assert _trial_cues([True, False, 'unlock', 'suspend', True]) == [pulses, [], [], [], pulses]
+
+
+def _links_lost(steps: Sequence[tuple[int, bool, bool]]) -> list[bool]:
+    """Whether ``ServiceLink`` of the headset page, with a limit of 2000 ms from 0 ms, is lost after each of ``steps``.
+    A step gives its time in ms, whether ``/state`` answered and whether the server answers the controller socket."""
+    script = """
+    const { ServiceLink } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const link = new ServiceLink(2000, 0);
+    console.log(JSON.stringify(JSON.parse(input).map(([now, answered, socketAnswers]) => {
+      if (answered) link.takeAnswer(now);
+      link.takeSocket(now, socketAnswers);
+      return link.isLostAt(now);
+    })));
+    """
+    return _run_page_module('service-link.js', script, steps)
+
+
+@needs_node
+def test_the_headset_page_shows_no_lost_connection_for_one_slow_state_poll():
+    steps = [(500, True, True), (1000, False, True), (1500, True, True), (3499, False, True)]
+    assert _links_lost(steps) == [False, False, False, False]
+
+
+@needs_node
+def test_the_headset_page_shows_a_lost_connection_after_2_s_with_no_state_answer_until_the_next_answer():
+    steps = [(500, True, True), (2499, False, True), (2500, False, True), (9000, False, True), (9100, True, True)]
+    assert _links_lost(steps) == [False, False, True, True, False]
+
+
+@needs_node
+def test_the_headset_page_shows_a_lost_connection_after_2_s_with_no_answer_on_the_socket_until_the_socket_answers():
+    steps = [(500, True, True), (1000, True, False), (2499, True, False), (2500, True, False), (2600, True, True)]
+    assert _links_lost(steps) == [False, False, False, True, False]
 
 
 def _messages_of_core(messages: list[dict]) -> list:
@@ -3627,6 +3716,56 @@ def test_a_reload_of_a_headset_page_sends_the_stored_key_and_not_the_key_of_its_
 @needs_node
 def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
     assert _keys_of_the_headset_page([_PageEvent.STORE]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
+
+
+def _server_answers_of_the_headset_page(closes: list[int | None]) -> list[bool]:
+    """Whether the server answers the controller socket of the headset page, after the page connects and after each of
+    ``closes`` in turn. A close is the close code of the last socket, or ``None`` for an open of the last socket."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    const sockets = [];
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 0;
+      constructor() { sockets.push(this); }
+      addEventListener() {}
+    };
+    globalThis.window = { location: { protocol: 'http:', host: 'page', hash: '' }, addEventListener() {} };
+    globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
+    const storage = { getItem: () => null, setItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+
+    // `core.js` logs each close
+    const print = console.log;
+    console.log = () => {};
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { startXRApp } = await import(coreUrl);
+    const app = startXRApp({});
+    const answers = [app.serverAnswers];
+    for (const code of JSON.parse(input)) {
+      const socket = sockets.at(-1);
+      if (code === null) {
+        socket.readyState = 1;
+      } else {
+        socket.readyState = 3;
+        socket.onclose({ code });
+      }
+      answers.push(app.serverAnswers);
+    }
+    print(JSON.stringify(answers));
+    """
+    )
+    return _run_page_module('core.js', script, closes)
+
+
+@needs_node
+def test_the_server_answers_the_headset_page_while_its_socket_is_open_or_after_it_refused_the_key():
+    assert _server_answers_of_the_headset_page([None, 1006]) == [False, True, False]
+    assert _server_answers_of_the_headset_page([1008]) == [False, True]
 
 
 def _video_streams_at_each_close() -> list[str | None]:
@@ -4044,6 +4183,74 @@ def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video
     distance = np.linalg.norm(np.subtract(panel['position'], head))
     assert np.degrees(2 * np.arctan(panel['width'] / 2 / distance)) == pytest.approx(50)
     assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
+
+
+def _notices_after_each(steps: list[str | None]) -> list[dict]:
+    """Whether the video panel of the headset page shows its plane, and the lines of the notice in front of the plane or
+    ``None`` for no notice, after each of ``steps``. A step is the text of a notice, ``None`` for no notice, or
+    ``'cycle'`` for the next panel mode. A character of the notice is 20 px wide."""
+    script = """
+    const { WebXRVideoPlayer } = await import(process.argv[1]);
+    // The player logs its steps; the output is only the notices
+    const print = console.log;
+    console.log = () => {};
+    const vector = () => ({ x: 0, y: 0, z: 0, set(x, y, z) { Object.assign(this, { x, y, z }); } });
+    class Object3D {
+      position = vector(); scale = vector(); visible = true; children = [];
+      constructor(geometry, material) { Object.assign(this, { geometry, material }); }
+      add(child) { this.children.push(child); }
+      remove() {}
+    }
+    class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
+    class CanvasTexture { constructor(image) { this.image = image; } }
+    globalThis.THREE = {
+      VideoTexture: Part, ShaderMaterial: Part, MeshBasicMaterial: Part, PlaneGeometry: Part, CanvasTexture,
+      Mesh: Object3D, Group: Object3D,
+    };
+    // The lines of the last notice that the player drew
+    let lines = [];
+    const context = {
+      fillRect() { lines = []; },
+      measureText: text => ({ width: 20 * text.length }),
+      fillText: text => lines.push(text),
+    };
+    const video = { addEventListener() {} };
+    const canvas = { getContext: () => context };
+    globalThis.document = { createElement: tag => (tag === 'canvas' ? canvas : video) };
+    globalThis.RTCRtpReceiver = {};
+    const scene = new Object3D();
+    const player = new WebXRVideoPlayer();
+    await player.init(scene, { isReady: false, iceServers: null, send() {} });
+    const [group] = scene.children;
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const notices = JSON.parse(input).map(step => {
+      if (step === 'cycle') player.cycleMode();
+      else player.showNotice(step);
+      const [plane, notice] = group.children;
+      const shown = group.visible && notice?.visible && notice.position.z > plane.position.z;
+      return { plane: group.visible && plane.visible, notice: shown ? lines : null };
+    });
+    player.dispose();
+    print(JSON.stringify(notices));
+    """
+    return _run_page_module('video-player.js', script, steps)
+
+
+@needs_node
+def test_the_headset_panel_shows_a_notice_in_front_of_its_plane_in_each_mode_until_the_notice_ends():
+    text = 'No connection to the service. Check the network connection of the headset.'
+    lines = ['No connection to the service. Check the network', 'connection of the headset.']
+    steps = [text, 'cycle', 'cycle', 'cycle', None, 'cycle']
+    assert _notices_after_each(steps) == [
+        {'plane': True, 'notice': lines},
+        {'plane': True, 'notice': lines},
+        {'plane': True, 'notice': lines},
+        {'plane': False, 'notice': lines},
+        {'plane': False, 'notice': None},
+        {'plane': True, 'notice': None},
+    ]
 
 
 @pytest.mark.parametrize('terms', [None, 'MIT # research only', '1.3', '@operator'])

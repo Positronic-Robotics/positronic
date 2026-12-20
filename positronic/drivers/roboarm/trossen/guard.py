@@ -30,7 +30,7 @@ class TrossenGuard(ArmGuard):
             bundled_trossen_model()[roboarm_keys.URDF],
             sk.arm_table('wxai'),
             sk.gripper_table('wxai_v0_follower'),
-            shared_attachments(guard),
+            shared_attachments(guard.attachments),
             gripper_self_pairs=guard.clip_self_collision,
         )
         if not guard.clip_self_collision:

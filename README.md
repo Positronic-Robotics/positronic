@@ -16,7 +16,8 @@ Positronic is the open stack behind **[PhAIL](https://phail.ai)** — independen
 
 **→ Evaluating a model? Start here: [docs/evaluation.md](docs/evaluation.md).** Submitting one to
 the platform? [docs/submit-a-policy-image.md](docs/submit-a-policy-image.md) lists five example images
-to start from. Entering the Physical AI Competition? [docs/nebius-competition.md](docs/nebius-competition.md).
+to start from. The Physical AI Competition has ended: [docs/nebius-competition.md](docs/nebius-competition.md)
+tells where its final leaderboards are.
 
 ## The Problem
 

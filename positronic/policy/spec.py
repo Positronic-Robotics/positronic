@@ -9,6 +9,7 @@ from typing import Any, cast
 from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY
 from positronic_model_server.spec import ARGS, LATEST, NAME, PAR, SEQ, VERSION
 
+from positronic import keys
 from positronic.policy.base import Processor
 from positronic.policy.codecs import (
     BinarizeGripInference,
@@ -106,6 +107,10 @@ COMPONENTS.update({
 })
 COMPONENTS[CHUNKED_SCHEDULE] = {2: Version(chunked_schedule_v2), 3: Version(chunked_schedule_v3)}
 COMPONENTS[RTCScheduleV1.WIRE_NAME] = {1: Version(RTCScheduleV1.from_spec_args)}
+# Version 1 has no `close_only` argument and opens the gripper at or below the threshold.
+COMPONENTS[BinarizeGripInference.WIRE_NAME][BinarizeGripInference.BINARY_VERSION] = Version(
+    lambda threshold=0.5, key=keys.TARGET_GRIP: BinarizeGripInference(threshold, key)
+)
 # Version 1 takes no arguments and flips the one-arm channels.
 COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipGrip())
 COMPONENTS[HoldLatestCommands.WIRE_NAME][HoldLatestCommands.ASYNC_VERSION] = Version(
