@@ -25,7 +25,7 @@ from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURC
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
-from positronic.policy.keys import TYPE
+from positronic.policy.keys import CLAIM, TYPE
 from positronic.policy.needs import Needs, needs_entry
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
@@ -285,6 +285,17 @@ def test_a_hand_back_to_a_base_with_no_command_yet_holds_until_its_first_command
     assert _sources(steps) == [B, M, M, NO_SOURCE, NO_SOURCE, B]
     # The cause changes at step 4, to the over-limit command, and the hold keeps its one event
     assert _events(steps) == {3: [{'kind': 'hold', 'source': B, 'cause': 'it has no command yet'}]}
+
+
+def test_a_base_after_a_claim_of_the_manager_with_no_commands_holds_until_its_command_is_within_the_step_limit():
+    claim = {CLAIM: True}
+    # The base moves on while the claim holds the arm at its last target
+    base = [{ROBOT_COMMAND: _joints(0.0, 0.0)}] * 3 + [{ROBOT_COMMAND: _joints(1.0, 1.0)}]
+    steps = _held_steps(base, [{}, claim, claim, {}], [{_Q: [0.0, 0.0]}] * 4)
+    np.testing.assert_allclose(_rig_joints(steps), [[0, 0]] * 4)
+    assert _sources(steps) == [B, NO_SOURCE, NO_SOURCE, NO_SOURCE]
+    claimed = {'kind': 'hold', 'source': M, 'cause': f'the {M} claims the robot and sends no command'}
+    assert _events(steps) == {1: [claimed], 3: [{'kind': 'hold', 'source': B, 'cause': _FAR}]}
 
 
 def test_a_grip_command_of_the_new_owner_within_the_step_limit_does_not_let_its_first_pose_command_pass_unchecked():
