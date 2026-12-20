@@ -46,10 +46,6 @@ def _quat_inv(q: torch.Tensor) -> torch.Tensor:
     return quat_isaaclab_to_wxyz(lab_math.quat_inv(quat_wxyz_to_isaaclab(q)))
 
 
-def _matrix_from_quat(q: torch.Tensor) -> torch.Tensor:
-    return lab_math.matrix_from_quat(quat_wxyz_to_isaaclab(q))
-
-
 def _quat_about_axis(angle: float, axis: int) -> torch.Tensor:
     """Unit wxyz quaternion rotating by ``angle`` radians about world x/y/z (axis 0/1/2)."""
     q = torch.zeros(4)
@@ -62,6 +58,10 @@ def _quat_angle(q1: torch.Tensor, q2: torch.Tensor) -> float:
     """The shortest rotation angle between two wxyz quats, in radians (double-cover safe)."""
     w = _quat_mul(q1.reshape(1, 4), _quat_inv(q2.reshape(1, 4)))[0, 0]
     return 2.0 * math.acos(min(1.0, abs(float(w))))
+
+
+def _matrix_from_quat(q: torch.Tensor) -> torch.Tensor:
+    return lab_math.matrix_from_quat(quat_wxyz_to_isaaclab(q))
 
 
 def _wire_pose(pos: torch.Tensor, quat: torch.Tensor) -> np.ndarray:
