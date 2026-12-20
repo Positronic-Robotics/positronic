@@ -28,6 +28,7 @@ from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, State, command
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S
 from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
@@ -70,7 +71,7 @@ class Faults:
     encoder_offset_rad: tuple[float, ...] = (0.0,) * 6  # each joint sits this far from where it reads
     noise_rad: float = 0.0  # the standard deviation of the noise on each joint reading
     drop_rate: float = 0.0  # the part of the commands that the chain does not take
-    stop_at_s: float | None = None  # the control loop stops this long after the start move, as after an e-stop press
+    stop_at_s: float | None = None  # the control loop stops this long after the start move, as at a power cut
     late_tick_rate: float = 0.0  # the part of the ticks of the driver that come late
     late_tick_s: float = 0.05  # how late a late tick comes
     late_tick_max_s: float | None = None  # a late tick comes ``late_tick_s`` to this late; None: ``late_tick_s``
@@ -329,9 +330,16 @@ def joint_return_case(
 
 
 class _Run:
-    """The driver on its ports, on a mock clock."""
+    """The driver on its ports, on a mock clock, with ``servo_on`` on its input of that name."""
 
-    def __init__(self, case: Case, world: pimm.World, robot_kwargs: dict[str, Any], clock: MockClock | None = None):
+    def __init__(
+        self,
+        case: Case,
+        world: pimm.World,
+        robot_kwargs: dict[str, Any],
+        clock: MockClock | None = None,
+        servo_on: bool = False,
+    ):
         self.clock = MockClock() if clock is None else clock
         self.rng = np.random.default_rng(case.seed + 1)
         self.chain = FaultyChain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
@@ -343,6 +351,11 @@ class _Run:
         self.driver.commands._bind(self.commands)
         self.driver.target_grip._bind(self.grip)
         self.driver.idle_park_on._bind(ManualCommandReceiver())
+        self.power_off = ManualCommandReceiver()
+        self.driver.power_off._bind(self.power_off)
+        servo = ManualCommandReceiver()
+        servo.push(servo_on)
+        self.driver.servo_on._bind(servo)
         self.driver.gripper_force_cap_n._bind(ManualCommandReceiver())
         self.driver.state._bind(self.states, clock=self.clock)
         self.driver.arm_meta._bind(self.arm_metas, clock=self.clock)
@@ -440,17 +453,18 @@ def collect_after(run: Callable[P, T]) -> Callable[P, T]:
 
 
 @collect_after
-def run_case(case: Case, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) -> Trace:
-    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, then stop the driver, which parks the arm.
+def run_case(case: Case, servo_on: bool = False, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) -> Trace:
+    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, with its ``servo_on`` input at ``servo_on``,
+    then stop the driver, which parks the arm.
 
     A ``set_bounds`` call gives the arm ``bounds``, where it is not None, at rest after the start move.
     """
     answers: list[MoveStatus | Exception] = []
     with pimm.World() as world:
-        run = _Run(case, world, robot_kwargs)
+        run = _Run(case, world, robot_kwargs, servo_on=servo_on)
         run.ready()
         if bounds is not None:
-            run.run_for(yam.Robot.BOUNDS_AT_REST_S)
+            run.run_for(BOUNDS_AT_REST_S)
             run.set_bounds(bounds).result()
         start = run.clock.now()
         if case.faults.stop_at_s is not None:

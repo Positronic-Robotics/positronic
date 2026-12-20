@@ -70,7 +70,7 @@ def test_the_scan_reaches_both_trees_and_stops_at_the_engagement_directory():
     assert REPO_ROOT / 'client' / 'platform_client' / 'responses.py' in scanned
     assert CLI_ROOT / 'eval' / 'submissions.py' in scanned
     assert CLI_ROOT / 'examples' / 'walkthrough.py' in scanned
-    assert ENGAGEMENT_DIR / 'submit_sample.py' not in scanned
+    assert ENGAGEMENT_DIR / 'standings.py' not in scanned
 
 
 def test_every_command_that_speaks_to_the_platform_is_scanned():

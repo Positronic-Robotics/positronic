@@ -26,7 +26,7 @@ from positronic.cli.eval.submit import submit
 from positronic.dataset.dataset import DatasetFactory, DatasetWriter
 from positronic.dataset.episode import META_PATH
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter, sync_recording_dir
-from positronic.eval import Embodiment, Eval, InferenceCharge, Task
+from positronic.eval import Embodiment, Eval, InferenceCharge, Task, rig_config_meta
 from positronic.policy import Policy, RemotePolicy
 from positronic.policy.harness import Harness, Rollout
 from positronic.simulator.env_server.telemetry import ATTR_RUN_ID, ENV_RUN_ID, ENV_TELEMETRY_DIR
@@ -128,6 +128,7 @@ def run_world(
     instruction: pimm.ControlSystemEmitter[str] | None = None,
     privileged: dict[str, pimm.ControlSystemEmitter] | None = None,
     done: pimm.ControlSystemEmitter | None = None,
+    static_meta: dict[str, Any] | None = None,
 ) -> None:
     """Wire one embodiment under a fresh Harness + World, and run it until a control system returns.
 
@@ -135,8 +136,9 @@ def run_world(
     caller and an instruction source. The driver supplies the instruction by default. A run can instead wire an
     instruction source from its environment. Each rollout supplies its writer, or ``None`` to write nothing.
     ``done`` ends an episode from outside the policy: the env's terminal in a sim eval, the operator in an attended run.
+    ``static_meta`` goes into the statics of each episode.
     """
-    harness = Harness(embodiment)
+    harness = Harness(embodiment, static_meta=static_meta)
     with (
         telemetry.one_run_id(),
         pimm.World(virtual_time=embodiment.simulated, process_scope=telemetry.bind_from_env) as world,
@@ -229,6 +231,7 @@ def main(
     dataset_factory: DatasetFactory = LocalDatasetWriter,
     packages: Sequence[str] = (),
     max_real_time_factor: float | None = None,
+    static_meta: dict[str, Any] | None = None,
 ) -> list[Path]:
     """Run an unattended sweep: a driver walks each eval's tasks, rebuilding the World per eval.
 
@@ -240,7 +243,8 @@ def main(
     the report, so a real embodiment in a timed sweep is rejected rather than allowed to pollute it.
 
     ``packages`` names the distributions whose revision the run metadata records beside positronic's.
-    ``max_real_time_factor`` caps the rate of the clock in every rollout of the sweep.
+    ``max_real_time_factor`` caps the rate of the clock in every rollout of the sweep. ``static_meta`` goes into the
+    statics of each episode.
     """
     # Validate timing up front, before the policy warmup, so a rejected sweep fails before it spends anything.
     if timing:
@@ -265,6 +269,7 @@ def main(
                     instruction=ev.instruction,
                     privileged=ev.privileged if output_path is not None else None,
                     done=ev.done,
+                    static_meta=static_meta,
                 )
     if output_path is None:
         return []
@@ -396,15 +401,16 @@ def run(
     Here by default: ``--eval`` is an eval config, or the name of a public eval, and ``--policy`` the
     policy that drives it. A public eval runs the config, the arguments and the trials the platform runs
     under that name, on the installed positronic, and warns when that is not the commit the platform runs.
-    With ``--output_dir`` it then prints the score that the platform gives the episodes it recorded.
+    With ``--output_dir`` it then prints the score that the platform gives the episodes it recorded. Each episode
+    that a local run records holds the eval config under ``rig.config``, with the defaults of each target and each
+    secret redacted.
     ``--policy-image`` instead sends the run to the platform, which pulls that image and runs the
     eval of that NAME on the embodiment the eval names — a name the platform offers, not a config,
-    since the platform owns the evals it offers. With no ``--eval``, it runs the eval that the
-    platform's leaderboards rank. ``--from-file`` files an eval plan from a YAML or JSON file. A plan
+    since the platform owns the evals it offers. ``--from-file`` files an eval plan from a YAML or JSON file. A plan
     that names an ``eval`` runs on the platform's simulator. Any other plan runs on the lab rig, and
     two or more endpoints in it make one blind sample. ``--org`` names the
     organisation a private run is for: beside ``--from-file`` it states the plan's request type, and
-    with ``--policy-image`` it makes a private run instead of a `nebius_competition` one. A filed run —
+    ``--policy-image`` needs it, as a run of an image is a private run. A filed run —
     the platform's and the rig's — answers a submission id, which ``positronic eval status`` reads; a
     run here answers the dataset it wrote. ``--registry-username`` and ``--registry-password-file``
     open a registry that serves ``--policy-image`` to no anonymous caller. ``--sample-count`` or
@@ -412,8 +418,7 @@ def run(
     ``--sample-seed`` picks the draw: the same seed draws the same trials. ``--policy-query`` holds the
     params the platform puts on each session URL of ``--policy-image``, for example ``horizon_sec=0.5``.
     ``--min-vram-gb`` is the least GPU memory ``--policy-image`` needs, in GB of 10^9 bytes. With no
-    value the image gets a 24 GB slice. A private run (``--org``) gets the smallest slice that holds the
-    value. Without ``--org``, a value above 25 is refused.
+    value the image gets a 24 GB slice, else the smallest slice that holds the value.
 
     ``timing`` records wall-clock telemetry sidecars under ``output_dir`` (spans + machine-load stats) for a
     simulated eval; reduce them with ``positronic eval timing-report``. ``inference_charge`` is what each model call
@@ -472,9 +477,10 @@ def run(
         definition = None
         if isinstance(selected, str):
             definition = _public_eval_definition(selected)
-            chosen: Eval = _public_eval_config(definition).instantiate()
-        elif isinstance(selected, Eval):
-            chosen = selected
+            config = _public_eval_config(definition)
+            chosen: Eval = config.instantiate()
+        elif isinstance(selected, Eval) and isinstance(eval, cfn.Config):
+            config, chosen = eval, selected
         else:
             raise CommandFailed(
                 f'--eval={selected!r} names nothing to run: pass an eval config, or the name of a public eval',
@@ -489,6 +495,7 @@ def run(
             dataset_factory=dataset_factory,
             packages=packages,
             max_real_time_factor=max_real_time_factor,
+            static_meta=rig_config_meta(config),
         )
         if definition is not None:
             if output_dir is None:
@@ -500,9 +507,11 @@ def run(
     if policy_image is not None:
         # The platform owns its own trial sweep, its own output and its own telemetry.
         _refuse({**local_only, '--from-file': from_file}, 'platform')
-        if selected is None and org is not None:
+        if org is None:
+            raise CommandFailed('a run of a policy image is a private run: pass --org=<org>', Fault.USAGE)
+        if selected is None:
             raise CommandFailed('a private run names its eval: pass --eval=<name>', Fault.USAGE)
-        if selected is not None and not isinstance(selected, str):
+        if not isinstance(selected, str):
             raise CommandFailed(
                 'the platform names its own evals: pass --eval=<name>; a refused run lists the ones on offer',
                 Fault.USAGE,

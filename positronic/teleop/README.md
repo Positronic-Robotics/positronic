@@ -48,9 +48,25 @@ that PC opens the page. The address above is for a service that runs on the same
 address.
 
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
-name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
+name. The URL has the pairing key only when the output is a terminal. A service log keeps its output, so there the
+banner names the key file in place of the key. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
-from the headset in.
+from the headset in. The headset page sends its controller data on a data channel of the video connection, so the data
+takes the path of the video. The channel does not send a lost sample again: the next sample replaces it. Until the video
+connects, the headset page sends no controller data. The phone page has no video, and sends its controller data on the
+socket of the page.
+
+With no STUN or TURN server, the headset must reach an address of the laptop, as on a LAN or a VPN.
+`--webxr.ice_servers_file=<file>` gives the servers. The file is a JSON list in the form of `iceServers` in the browser:
+
+```json
+[{"urls": "stun:stun.example.org:3478"},
+ {"urls": "turn:turn.example.org:3478?transport=udp", "username": "<user>", "credential": "<credential>"}]
+```
+
+The service reads the file when it starts, and sends the list to the page, so the page and the service use the same
+servers. The file holds a credential, so the service refuses a file that all users can read, or that another user can
+change. The service uses only the first STUN URL and the first TURN URL. It uses a `turns:` URL only over TCP.
 
 The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
 with the key. A page with no key or a wrong key shows "This page is not paired". The page moves the key from its URL to
@@ -109,9 +125,21 @@ A real rig uses wall time.
 5. Hold **B** for Complete or hold the stick for Give up.
 
 The headset shows the selected source. The rig can hold a command at a switch.
-Loss of a required controller pose or its buttons fails the trial, even while the model drives.
+The headset sends a missing pose when WebXR marks a grip position as emulated.
+If the service sees a required pose or its buttons missing, it fails the trial even while the model drives.
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
+The headset counts each loss of a controller, and sends the count in each later sample.
+So a loss fails the trial also when its sample does not reach the service.
+A Ready press in the sample that shows a new loss does nothing. Press B again.
+A gap with no samples is not a counted loss. WebXR can also leave an estimate unmarked.
 Each new takeover session waits for Ready, including a reconnect.
+
+### Record operator terms
+
+If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the
+environment of `positronic teleop`. The episode records the exact value in `inference.policy.manager.server.license`.
+Remove the variable before an operator outside the agreement takes over. Restart the service between runs
+after a change. The service states no license by default. A run cannot supply one in its query.
 
 ### Two arms
 
@@ -262,8 +290,18 @@ Conversion for training picks its own keys from the recording.
   session, the page puts the centre of the panel on the line of view of the head, also up or down. The panel faces
   the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
   again. A recenter of the headset does the same.
+- One camera can show in stereo. The session parameter `stereo_camera` names it, and
+  `positronic teleop --stereo_pitch_deg=<degrees>` gives its pitch below the horizontal. The run feeds the stereo
+  pairs of that camera to the window of the service with `positronic.teleop.stereo.StereoFeed`, on the websocket
+  `ws://127.0.0.1:5006/stereo`. The window binds the loopback address and refuses a browser page, so only a process on
+  the same host feeds pairs. While the headset shows that camera, the video has its left eye and its right eye side by
+  side, each with the same text, and the column on the right. The page shows each eye its own half. When the
+  teleoperator selects another camera, the view is mono, and the column shows the left eye of the stereo camera. A
+  session that names a stereo camera fails at its start when no stereo pair of it comes within 5 s. A session that
+  names none is mono and needs no feed.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
-  images came in the last 30 s (also between trials), and the camera that the headset shows.
+  images came in the last 30 s (also between trials), and the camera that the headset shows. During a takeover only
+  images received in the last 2 s of this trial count, starting with an empty list at Ready.
 - In the headset, Y on the left controller works the video panel. On the PlayStation VR2 it is Triangle (△). A press
   of Y makes the next camera whose images come now the main camera. A hold of 1 s cycles the panel: on black with the
   camera, on black with the camera and no task (the control line and the hints stay), the text alone over the room
@@ -276,10 +314,17 @@ Conversion for training picks its own keys from the recording.
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a
   session asks for frames at most `video_fps` times a second, so the target of the robot updates at most that often.
 - `positronic teleop` sends the headset video at up to 30 frames per second, as one WebRTC video track.
-  `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate follows the estimate of the headset
-  browser, so a slow Wi-Fi lowers the quality.
+  `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate starts at 2 Mbps and follows the
+  estimate of the headset browser between 1 and 3 Mbps, so a slow Wi-Fi lowers the quality.
+  `--webxr.video_start_bitrate`, `--webxr.video_min_bitrate` and `--webxr.video_max_bitrate` change these bit rates,
+  in bits per second.
 - Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
-  to the page, and the stalls (`Video over WebRTC: ...`).
+  to the page, and the stalls (`Video over WebRTC: ...`). The same line gives the counts since the connect (lost
+  packets, keyframes, freezes) and the RTT and the path (`host`, `srflx` or `relay udp`) of the selected candidate
+  pair.
+- The service logs each start of the H264 encoder with its target bit rate (`The video encoder starts with a
+  keyframe at ...`). The encoder starts again, with a keyframe, when the bit rate moves by half of its rate or more.
+  A smaller move keeps the rate of the encoder.
 
 ## Collect demonstrations in MuJoCo
 
@@ -369,24 +414,26 @@ A rig run uses the same policy, with the eval of the rig in place of `amazon_abc
 
 ## Collect demonstrations on the Trossen WidowX AI
 
-`teleop_trossen` drives one Trossen WidowX AI arm from the right controller. It sets `operator_position` to `BACK`:
-stand behind the arm and look the way it reaches. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out
-of the target and lags the hand by 32 ms. The station has no camera, so the person sees no video.
+`teleop_trossen` drives the two arms of `cfg.embodiment.trossen`, as `teleop_yam` drives the YAM: stand at the near
+edge of the table. The arms face each other across it. It shows the same three cameras. It sets `hand_cutoff_hz` to 5,
+which takes the shake of the hand out of the target and lags the hand by 32 ms. The embodiment also records
+`image.exterior_2`. The station's environment names the USB serial of each D405 camera in `TROSSEN_TOP_D405_SERIAL`,
+`TROSSEN_BOTTOM_D405_SERIAL`, `TROSSEN_WRIST_LEFT_D405_SERIAL` and `TROSSEN_WRIST_RIGHT_D405_SERIAL`.
 
 1. Start `positronic teleop` with the Quest config, as in MuJoCo.
-2. Start a run on the station, with the address of the arm controller:
+2. Start a run on the station, with the address of each arm controller:
 
    ```bash
-   uv run --locked --extra trossen positronic eval run \
-     --eval=@positronic.cfg.eval.real.trossen.single --eval.trial_count=10 \
-     --eval.embodiment.robot_arm.ip=192.168.1.4 \
+   uv run --locked --extra hardware --extra trossen positronic eval run \
+     --eval=@positronic.cfg.eval.real.trossen.bimanual --eval.trial_count=10 \
+     --eval.embodiment.left_ip=192.168.1.4 --eval.embodiment.right_ip=192.168.1.5 \
      --policy=@positronic.cfg.policy.teleop_trossen \
      --output_dir=~/datasets/trossen_demos
    ```
 
-   Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` and opens the gripper before Ready. At the end of the run
-   the arm goes back to its rest pose, because the controller holds the arm only there.
-3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
+   Each trial moves both arms to `TROSSEN_NOMINAL_JOINTS` and opens the grippers before Ready. At the end of the run
+   the arms go back to their rest pose, because the controller holds an arm only there.
+3. In the headset, use the controls of the bimanual YAM.
 
 ## Time a run with no person
 
@@ -409,8 +456,25 @@ Ready, turns control on, and moves the hand on a circle of 5 cm for 20 s. Then i
 `--rate_hz`, `--trial_sec`, `--radius` and `--circle_sec` change the samples and the motion. When the service runs
 with `--webxr.video_fps`, give the scripted headset the same `--view_fps`. The scripted headset holds each button until
 the page shows the effect of the press. Then it releases the button for at least `--min_hold_sec` (0.2 s): raise it on a
-loaded machine. A press of Ready that the page does not show within 1 s is released and pressed again. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
+loaded machine. A press that the page does not show within `--response_sec` (1 s) is released and pressed again. Raise
+`--response_sec` on a loaded machine too. Use `http` in `--page` for a phone config of the service. The scripted headset does not check the
 self-signed certificate of the page.
+
+For a single-arm [takeover](#take-over-from-a-model), start the scripted headset while the assigned trial waits
+for Ready. Run both on the same host and build. Use the loopback page URL so the script and service share
+the monotonic clock for tracking and image expiry. Isolate the assigned trial on the service until
+the script exits. Use `--trials=1 --handoffs=2` for two corrections in one trial. The script supplies the controller input.
+Configure DAgger on the run itself. On hardware, use the rig owner's approved motion settings and keep a supervisor
+at the stop through the return motion.
+
+The script presses Ready and waits for all camera feeds: 2 s for the first image of each camera, and `--response_sec`
+for the page to show it. It leaves the model selected for
+`--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
+circle for `--trial_sec`, then A selects the model again. The script sends each press once. A press that the page
+does not show within `--response_sec`, lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
+a new press that could approve a request or ready another trial. The service sets the hold duration.
+A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.
+Check `policy.control.source` and measured motion to confirm which corrections reached the arm.
 
 ## Session parameters
 
@@ -425,6 +489,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
+| `stereo_camera` | the camera of `cameras` that the headset shows in stereo, or `None` for no stereo (see [Cameras](#cameras)) | `None` |
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |

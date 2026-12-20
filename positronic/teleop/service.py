@@ -10,6 +10,7 @@ arm.
 
 import _thread
 import logging
+import math
 import os
 import stat
 import threading
@@ -47,6 +48,7 @@ from positronic.policy.codecs import (
     EncodeImages,
     EncodeVideo,
     EndCommand,
+    JpegEncoder,
     StateObservationCodec,
 )
 from positronic.policy.codecs.image import image_observation
@@ -198,6 +200,9 @@ class ButtonMap:
             if answers and button in new_presses:
                 self._used.add(button)
                 events.append(answer)
+        if answers and Button.B in self._down_since:
+            # A hold that spans an approval request must not complete the trial.
+            self._used.add(Button.B)
         if self._is_held(Button.B, now_ns):
             self._used.add(Button.B)
             events.append(Event.COMPLETE)
@@ -226,6 +231,10 @@ class NotWaiting(Exception):
     """No trial waits for Ready."""
 
 
+class StereoNotFed(Exception):
+    """A session names a stereo camera, and no stereo pair of that camera comes."""
+
+
 class TrialNotStarted(Exception):
     """The teleoperator cancelled the trial, or was not ready within the ready limit of the service."""
 
@@ -242,6 +251,10 @@ class TrialState:
     tracked: bool
     # The count of the heads-ups that started
     heads_ups: int
+    # The start of this single-arm takeover on the service clock. No ordinary or bimanual trial has one.
+    takeover: int | None = None
+    # When the tracking or camera evidence of this takeover expires on the service's monotonic clock.
+    valid_until: float | None = None
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -293,12 +306,40 @@ class Badge:
 
 
 @dataclass(frozen=True)
+class StereoLayout:
+    """How the headset page shows a side-by-side view: the horizontal field of view of one rectified eye in degrees, the
+    width and the height of one eye in pixels, and the pitch of the camera below the horizontal in degrees."""
+
+    hfov_deg: float
+    eye_size: tuple[int, int]
+    pitch_deg: float
+
+
+@dataclass(frozen=True)
+class HeadsetView:
+    """The image for the headset, and its stereo layout, or ``None`` for a mono image."""
+
+    image: np.ndarray
+    stereo: StereoLayout | None
+
+
+@dataclass(frozen=True)
 class ViewText:
     """The text of the headset view: the lines at its top, each plain text or a badge, and the smaller lines at its
     bottom."""
 
     lines: tuple[str | Badge, ...]
     footer: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _StereoPair:
+    """The last stereo pair of the stereo camera: the left eye and the right eye side by side, the horizontal field of
+    view of one eye in degrees, and its `time.monotonic()` instant."""
+
+    pair: np.ndarray
+    hfov_deg: float
+    taken_at: float
 
 
 class TeleopService:
@@ -316,6 +357,10 @@ class TeleopService:
     the lag rule (`ContactSense` with the ``contact_*`` values). With a rule on, each session asks for the status of
     each arm, and with the force rule on, also for its wrench. `buzzes` then counts the contacts of each arm under
     control, by the controller that drives the arm.
+
+    ``stereo_pitch_deg`` is the pitch below the horizontal in degrees of the camera that a session names as its
+    ``stereo_camera``. Such a session starts only when a stereo pair of that camera (`take_stereo`) comes within
+    ``STEREO_WAIT_SEC``. While the headset shows that camera, the view has its two eyes side by side.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -329,6 +374,8 @@ class TeleopService:
     FEED_SEC = 2.0
     # The most recent images of one camera that `camera_feeds` counts.
     FEED_MAX_IMAGES = 512
+    # A session with the stereo camera waits this long for a stereo pair younger than `FEED_SEC`.
+    STEREO_WAIT_SEC = 5.0
 
     def __init__(
         self,
@@ -354,6 +401,8 @@ class TeleopService:
         contact_approach_sec: float = 0.1,
         contact_bridge_frames: int = 2,
         grip_catch: float = 0.05,
+        intervention_license: str | None = None,
+        stereo_pitch_deg: float = 0.0,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -377,6 +426,14 @@ class TeleopService:
         for name, value in limits:
             check_finite_positive(value, name)
         check_finite_nonnegative(grip_catch, 'grip_catch')
+        check_finite_nonnegative(stereo_pitch_deg, 'stereo_pitch_deg')
+        if stereo_pitch_deg > 90:
+            raise ValueError(f'stereo_pitch_deg must not exceed 90, got {stereo_pitch_deg:g}')
+        if intervention_license is not None and (
+            not isinstance(intervention_license, str) or not intervention_license.strip()
+        ):
+            raise ValueError('intervention_license must be a nonempty string')
+        self.intervention_license = intervention_license
         if contact_lag_down > 1:
             raise ValueError(f'contact_lag_down is a cosine, so it must not exceed 1, got {contact_lag_down:g}')
         self.contact_force = contact_force
@@ -403,6 +460,9 @@ class TeleopService:
             )
         self._binds = served_address
         self._auth_token = auth_token
+        self.stereo_pitch_deg = stereo_pitch_deg
+        # The last stereo pair of each camera that sent one
+        self._stereo: dict[str, _StereoPair] = {}
         # The cameras of the station: a session that names no cameras gets these
         self.station_cameras = camera_names(cameras)
         # The axes of the controller in the frame of the headset, or None for the axes of the headset (see `Tracker`)
@@ -420,12 +480,16 @@ class TeleopService:
         # The level and the line of each log of a change under `_changed`. `_locked` writes them after the release
         self._log_lines: list[tuple[int, str]] = []
         self._sample = _Sample(0, {}, {})
+        # The loss count of each controller in the last sample that tracks it
+        self._losses: dict[str, int] = {}
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
         self._tracked_at_ns: int | None = None
         self._phase = Phase.IDLE
         self._ready: ReadyAnswer | None = None
         # Each controller required for a takeover and the arm it drives. Empty for ordinary teleop.
         self._takeover: dict[str, str | None] = {}
+        self._takeover_start: int | None = None
+        self.hold_sec = hold_sec
         # The events since the previous frame, each with the controller that made it
         self._events: list[tuple[str, Event]] = []
         # The controllers with a clutch event in ``_events``, so that a sample does not scan the events under the lock
@@ -458,6 +522,8 @@ class TeleopService:
         self._trial_cameras: tuple[str, ...] = ()
         # The camera that the session of this trial names for the headset. ``None`` is the first camera of the run.
         self._headset_camera: str | None = None
+        # The camera that the session of this trial shows in stereo, or None for no stereo
+        self._stereo_camera: str | None = None
         # The camera that the teleoperator chose on the headset page. It holds over trials, and goes before the camera
         # of the session while the run sends it.
         self._chosen_camera: str | None = None
@@ -556,21 +622,12 @@ class TeleopService:
         tracked = {
             name: state for name, state in buttons.items() if state is not None and len(state.values) > max(Button)
         }
-        with self._changed:  # the events, the filters and the sample change as one; two controllers bound the work
+        with self._locked():  # the events, the filters and the sample change as one; two controllers bound the work
+            # A loss count that grew shows a loss of tracking in a sample that did not reach the service
+            lost = {name for name, state in tracked.items() if state.losses > self._losses.get(name, state.losses)}
+            self._losses.update((name, state.losses) for name, state in tracked.items())
             if self._takeover and self._phase is not Phase.ENDED:
-                # Check raw samples before the hand filter can reuse a pose. A later sample must not hide a loss.
-                stale = self._newest_sample() is None
-                for controller, arm in self._takeover.items():
-                    pose = poses.get(controller)
-                    state = tracked.get(controller)
-                    if (
-                        pose is None
-                        or not np.isfinite(pose.as_vector(QUAT)).all()
-                        or (state is not None and not np.isfinite(state.values).all())
-                    ):
-                        tracked.pop(controller, None)
-                    if self._ready is ReadyAnswer.READY and (controller not in tracked or stale):
-                        self._connection_lost.add(arm)
+                self._check_takeover_controllers(poses, tracked, lost)
             if tracked:
                 self._tracked_at_ns = now_ns
             for controller, button_map in self._buttons.items():
@@ -586,6 +643,7 @@ class TeleopService:
                         if (
                             self._newest_sample() is None
                             or not required <= tracked.keys() & self._sample.buttons.keys()
+                            or required & lost
                         ):
                             continue
                     self._ready = answer
@@ -605,6 +663,30 @@ class TeleopService:
                     button_map.observe(state, now_ns)
             self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), self._clutched, now_ns), tracked)
             self._changed.notify_all()
+
+    def _check_takeover_controllers(
+        self, poses: Mapping[str, geom.Transform3D | None], tracked: dict[str, ControllerButtons], lost: Collection[str]
+    ) -> None:
+        """Drop from ``tracked`` each required controller whose pose or buttons are missing or not finite. After Ready,
+        latch the loss of the arm of each required controller that is missing or in ``lost``. Hold the lock."""
+        # Check raw samples before the hand filter can reuse a pose. A later sample must not hide a loss.
+        stale = self._newest_sample() is None
+        for controller, arm in self._takeover.items():
+            pose = poses.get(controller)
+            state = tracked.get(controller)
+            if (
+                pose is None
+                or not np.isfinite(pose.as_vector(QUAT)).all()
+                or (state is not None and not np.isfinite(state.values).all())
+            ):
+                tracked.pop(controller, None)
+            if self._ready is ReadyAnswer.READY and (controller not in tracked or stale or controller in lost):
+                if controller in lost and arm not in self._connection_lost:
+                    self._log(
+                        f'The headset counted a loss of tracking of the {controller} controller in a sample that did '
+                        'not reach the service'
+                    )
+                self._connection_lost.add(arm)
 
     def _filtered(
         self,
@@ -643,6 +725,14 @@ class TeleopService:
             self._forget_what_expired()
             return self._phase
 
+    def _headset_seen(self) -> dict[str, float]:
+        """When the last headset image of each camera came. The stereo pair is the headset image of the stereo camera
+        of the trial. Hold the lock."""
+        seen = {name: seen_at for name, seen_at in self._seen.items() if name != self._stereo_camera}
+        if self._stereo_camera is not None and (stereo := self._stereo.get(self._stereo_camera)) is not None:
+            seen[self._stereo_camera] = stereo.taken_at
+        return seen
+
     def _state(self) -> TrialState:
         """Hold the lock."""
         self._forget_what_expired()
@@ -650,11 +740,38 @@ class TeleopService:
         tracked = (
             self._tracked_at_ns is not None and time.monotonic_ns() - self._tracked_at_ns < self.silence_limit * 1e9
         )
-        return TrialState(self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups)
+        valid_until = None
+        if self._takeover_start is not None:
+            tracked = (
+                tracked
+                and self._sample.taken_ns >= self._takeover_start
+                and RIGHT in self._sample.buttons
+                and not self._connection_lost
+            )
+            valid_until = self._sample.taken_ns / 1e9 + self.silence_limit
+            seen = self._headset_seen()
+            for name in self._trial_cameras:
+                if name in self._images:
+                    valid_until = min(valid_until, seen.get(name, -math.inf) + self.FEED_SEC)
+        return TrialState(
+            self._phase,
+            self._task,
+            control,
+            tuple(self._images),
+            tracked,
+            self._heads_ups,
+            self._takeover_start,
+            valid_until,
+        )
 
     def state(self) -> TrialState:
         with self._locked():
             return self._state()
+
+    def page_snapshot(self) -> tuple[TrialState, CameraState]:
+        """Take the camera list and its expiry in the same trial, without an image arriving between the reads."""
+        with self._locked():
+            return self._state(), self.cameras()
 
     @staticmethod
     def _arm_name(arm: str | None) -> str:
@@ -678,11 +795,12 @@ class TeleopService:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
         self._takeover = {}
+        self._takeover_start = None
         self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters, self._lead_cap = {}, LeadCap()
-        self._headset_camera, self._frames, self._resumable_until = None, 0, None
+        self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
 
     def _forget_what_expired(self) -> None:
@@ -694,11 +812,16 @@ class TeleopService:
             self._clear_trial('the heads-up expired')
 
     def cameras(self) -> CameraState:
-        with self._changed:
-            now = time.monotonic()
-            recent = tuple(name for name, seen_at in self._seen.items() if now - seen_at < self.LIVE_SEC)
+        with self._changed:  # It copies one entry for each camera.
+            now, seen = time.monotonic(), self._headset_seen()
+            recent = tuple(name for name, seen_at in seen.items() if now - seen_at < self.LIVE_SEC)
             # Between trials: the cameras of the station, and the cameras of the last run that are still live
-            names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
+            if self._takeover and self._phase in (Phase.READY_WAIT, Phase.RUNNING):
+                # An empty trial list means no cameras. Never substitute the previous trial's names.
+                names = self._trial_cameras
+                recent = tuple(name for name in self._images if now - seen.get(name, -math.inf) < self.FEED_SEC)
+            else:
+                names = self._trial_cameras or tuple(dict.fromkeys((*self.station_cameras, *recent)))
             live = tuple(name for name in names if name in recent)
             return CameraState(names, live, self._shown_camera(), self._chosen_camera)
 
@@ -725,12 +848,50 @@ class TeleopService:
                 return
             self._images.update(images)
             self._seen.update(dict.fromkeys(images, now))
-            if self._shown_camera() in images:
+            # The stereo pair is the one picture of the stereo camera on the headset, so its mono image does not count.
+            if (shown := self._shown_camera()) in images and shown != self._stereo_camera:
                 self._shown_image_count += 1
         # One append for each camera, to a deque of at most `FEED_MAX_IMAGES`.
         with self._feed_lock:
             for name in images:
                 self._arrivals.setdefault(name, deque(maxlen=self.FEED_MAX_IMAGES)).append(now)
+
+    def take_stereo(self, name: str, pair: np.ndarray, hfov_deg: float) -> None:
+        """Take a stereo pair of camera ``name``: an RGB image with the left eye on the left and the right eye on the
+        right, each ``hfov_deg`` degrees wide."""
+        if pair.ndim != 3 or pair.shape[2] != 3 or pair.shape[1] % 2:
+            raise ValueError(f'a stereo pair is an RGB image of two eyes side by side, got the shape {pair.shape}')
+        if not 0 < hfov_deg < 180:
+            raise ValueError(f'the field of view of an eye must be between 0 and 180 degrees, got {hfov_deg:g}')
+        with self._changed:  # One field write, one count increment, and a notify for `wait_for_stereo`.
+            self._stereo[name] = _StereoPair(pair, hfov_deg, time.monotonic())
+            if self._phase is Phase.RUNNING and self._shown_camera() == name == self._stereo_camera:
+                self._shown_image_count += 1
+            self._changed.notify_all()
+
+    def wait_for_stereo(self, settings: SessionParams, cancelled: threading.Event) -> None:
+        """Wait up to ``STEREO_WAIT_SEC`` for a recent stereo pair of the ``stereo_camera`` of ``settings``, when it
+        names one. Raise ``StereoNotFed`` when none comes, and ``PreparationCancelled`` when ``cancelled`` is set or
+        the service stops."""
+        name = settings.stereo_camera
+        if name is None:
+            return
+        deadline = time.monotonic() + self.STEREO_WAIT_SEC
+        with self._changed:  # Each hold reads one pair; `wait` releases the lock until a new pair or the poll time.
+            while not self._stopping and not cancelled.is_set() and not self._stereo_recent(name):
+                if (left := deadline - time.monotonic()) <= 0:
+                    raise StereoNotFed(
+                        f'the session shows {name} in stereo, and no stereo pair of it came in '
+                        f'{self.STEREO_WAIT_SEC:g} s. The run must feed the stereo pair of this camera (`StereoFeed`)'
+                    )
+                self._changed.wait(min(left, self.CANCEL_POLL_SEC))
+        if self._stopping or cancelled.is_set():
+            raise PreparationCancelled('the session closed before the stereo pair came')
+
+    def _stereo_recent(self, name: str) -> bool:
+        """The last stereo pair of camera ``name`` is younger than ``FEED_SEC``. Hold the lock."""
+        stereo = self._stereo.get(name)
+        return stereo is not None and time.monotonic() - stereo.taken_at < self.FEED_SEC
 
     def shown_image_count(self) -> int:
         """The count of the images of the shown camera that the service took. It changes with each new one."""
@@ -826,18 +987,10 @@ class TeleopService:
         """
         width, height = VIEW_SIZE
         if others:
-            view = np.zeros((height, width + OTHERS_WIDTH, 3), dtype=np.uint8)
+            view = np.zeros((height, width, 3), dtype=np.uint8)
             if image is not None:
-                view[:, :width] = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
-            cell_height = height // len(others)
-            for row, (name, other) in enumerate(others):
-                top = row * cell_height
-                if other is not None:
-                    cell = transform_frame(
-                        other, OTHERS_WIDTH, cell_height, mode=ResizeMode.PAD, resample=Resample.AREA
-                    )
-                    view[top : top + cell_height, width:] = cell
-                cls._text(view, (width + 6, top + 18), name.removeprefix(keys.IMAGE_PREFIX), 0.5)
+                view[:] = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
+            view = np.hstack([view, cls._column(others, height)])
         elif image is None:
             view = np.zeros((height, width, 3), dtype=np.uint8)
         else:
@@ -858,6 +1011,37 @@ class TeleopService:
             cls._text(view, (10, bottom - 10 - 22 * row), line, 0.55)
         return view
 
+    @classmethod
+    def _column(cls, others: Sequence[tuple[str, np.ndarray | None]], height: int) -> np.ndarray:
+        """The column of the view with one named cell for each of ``others``, ``height`` pixels high and as wide as
+        ``OTHERS_WIDTH`` is at the height of ``VIEW_SIZE``."""
+        width = OTHERS_WIDTH * height // VIEW_SIZE[1]
+        column = np.zeros((height, width, 3), dtype=np.uint8)
+        cell_height = height // len(others)
+        for row, (name, other) in enumerate(others):
+            top = row * cell_height
+            if other is not None:
+                cell = transform_frame(other, width, cell_height, mode=ResizeMode.PAD, resample=Resample.AREA)
+                column[top : top + cell_height] = cell
+            cls._text(column, (6, top + 18), name.removeprefix(keys.IMAGE_PREFIX), 0.5)
+        return column
+
+    @classmethod
+    def _stereo_view(
+        cls,
+        pair: np.ndarray,
+        lines: Sequence[str | Badge],
+        footer: Sequence[str],
+        others: Sequence[tuple[str, np.ndarray | None]],
+    ) -> np.ndarray:
+        """The two eyes of ``pair`` side by side, each with the text of `_view` at the same place, and the column of
+        ``others`` on the right."""
+        eye_width = pair.shape[1] // 2
+        parts = [cls._view(pair[:, :eye_width], lines, footer), cls._view(pair[:, eye_width:], lines, footer)]
+        if others:
+            parts.append(cls._column(others, pair.shape[0]))
+        return np.hstack(parts)
+
     @dataclass(frozen=True)
     class _ViewSnapshot:
         """What the headset view shows, read in one hold of the lock."""
@@ -873,6 +1057,9 @@ class TeleopService:
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
         takeover: tuple[str, ...]
+        # The stereo camera of the trial and its last pair, whose left eye is its image in ``images``
+        stereo_camera: str | None
+        stereo: _StereoPair | None
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -880,9 +1067,11 @@ class TeleopService:
             snapshot = self._view_snapshot()
         return self._text_of(snapshot, task)
 
-    def view(self, camera: bool = True, task: bool = True) -> np.ndarray:
-        """The image for the headset: the camera image of a running trial, or black with no ``camera``, with
-        `view_text` on it. With more than one camera, a column on the right shows the other cameras."""
+    def view(self, camera: bool = True, task: bool = True) -> HeadsetView:
+        """The view for the headset: the camera image of a running trial, or black with no ``camera``, with
+        `view_text` on it. With more than one camera, a column on the right shows the other cameras. The stereo camera
+        shows as the last stereo pair: while a running trial shows it, the view has the two eyes side by side, with its
+        `StereoLayout`, and else the column shows its left eye."""
         with self._locked():  # It copies the state that the view shows, with one image reference for each camera.
             snapshot = self._view_snapshot()
         text = self._text_of(snapshot, task)
@@ -891,7 +1080,12 @@ class TeleopService:
         image = snapshot.images.get(shown) if shows_images and shown is not None else None
         main = shown if shown in names else next(iter(names), None)
         others = [(name, snapshot.images.get(name) if shows_images else None) for name in names if name != main]
-        return self._view(image, text.lines, text.footer, others)
+        stereo = snapshot.stereo
+        if not shows_images or stereo is None or shown != snapshot.stereo_camera:
+            return HeadsetView(self._view(image, text.lines, text.footer, others), None)
+        height, width = stereo.pair.shape[:2]
+        layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
+        return HeadsetView(self._stereo_view(stereo.pair, text.lines, text.footer, others), layout)
 
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""
@@ -901,9 +1095,24 @@ class TeleopService:
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
-        images = dict(self._images)
+        stereo_camera = self._stereo_camera
+        images = {name: image for name, image in self._images.items() if name != stereo_camera}
+        stereo = None if stereo_camera is None else self._stereo.get(stereo_camera)
+        if stereo_camera is not None and stereo is not None:
+            images[stereo_camera] = stereo.pair[:, : stereo.pair.shape[1] // 2]
+        takeover = tuple(self._takeover)
         return self._ViewSnapshot(
-            state, shown, answered, controls, connection_lost, names, images, self._help, tuple(self._takeover)
+            state,
+            shown,
+            answered,
+            controls,
+            connection_lost,
+            names,
+            images,
+            self._help,
+            takeover,
+            stereo_camera,
+            stereo,
         )
 
     def _control_lines(
@@ -1003,7 +1212,7 @@ class TeleopService:
             if self._resumable_until is None or settings.takeover:
                 return ResumeOutcome.NO_DROPPED_TRIAL
             self._resumable_until, self._trial_cameras = None, settings.cameras
-            self._headset_camera = settings.headset_camera
+            self._headset_camera, self._stereo_camera = settings.headset_camera, settings.stereo_camera
             self._log('A new session resumed the dropped trial')
             return ResumeOutcome.RESUMED
 
@@ -1018,8 +1227,11 @@ class TeleopService:
             self._clear_trial('a new trial starts')
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
             self._takeover = {ARM_CONTROLLERS[arm]: arm for arm in settings.arms.value} if settings.takeover else {}
+            if self._takeover == {RIGHT: None}:
+                self._takeover_start = time.monotonic_ns()
             self._ready = None
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
+            self._stereo_camera = settings.stereo_camera
             tracked_at_before = self._tracked_at_ns
         # A second hold, so that the start of the wait is in the log while the wait runs
         with self._locked():
@@ -1261,9 +1473,12 @@ class TeleopSession(Session):
         on_close: Callable[[], None],
     ):
         # Each H.264 frame must reach the decoder in the order the client encoded it.
+        license = service.intervention_license
         metadata: dict[str, Any] = {}
         if settings.takeover:
             metadata[LIVE_FRAME_TIMEOUT_S] = service.silence_limit
+            if license is not None:
+                metadata[policy_keys.LICENSE] = license
         super().__init__(client_stack, max_in_flight=1, metadata=metadata)
         self._service = service
         self._cameras = settings.cameras
@@ -1316,7 +1531,7 @@ class TeleopModel(Model):
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
-            images = EncodeImages(quality=settings.jpeg_quality)
+            images = EncodeImages(quality=settings.jpeg_quality, encoder=JpegEncoder.OPENCV)
             fps = cls.FRAME_FPS
         else:
             images = EncodeVideo([[name] for name in settings.cameras], settings.video_bitrate, settings.video_fps)
@@ -1335,7 +1550,7 @@ class TeleopModel(Model):
                 state[keys.arm_channel(field, arm)] = {f'{arm_state}{suffix}': size}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
+            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.LINEAR)
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
@@ -1352,8 +1567,10 @@ class TeleopModel(Model):
         try:
             if self.session_purpose == wire.WARM_UP_PURPOSE:
                 self._service.start_heads_up()
-            elif self._service.resume_dropped_trial(settings) is ResumeOutcome.NO_DROPPED_TRIAL:
-                self._service.wait_for_ready(settings, self.preparation_cancelled)
+            else:
+                self._service.wait_for_stereo(settings, self.preparation_cancelled)
+                if self._service.resume_dropped_trial(settings) is ResumeOutcome.NO_DROPPED_TRIAL:
+                    self._service.wait_for_ready(settings, self.preparation_cancelled)
         except BaseException:
             self._open = False
             raise

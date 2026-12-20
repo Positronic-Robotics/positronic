@@ -88,30 +88,23 @@ def _segment_distances(p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.nd
 
 def touching(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     """For each capsule of ``first``, whether it touches a capsule of ``second``."""
-    touches = np.zeros(len(first), dtype=bool)
     if len(first) == 0 or len(second) == 0:
-        return touches
-    centers = [(c[:, :3] + c[:, 3:6]) / 2 for c in (first, second)]
-    bounds = [np.linalg.norm(c[:, 3:6] - c[:, :3], axis=1) / 2 + c[:, 6] for c in (first, second)]
-    i, j = np.nonzero(cdist(centers[0], centers[1]) < bounds[0][:, None] + bounds[1][None, :])
+        return np.zeros(len(first), dtype=bool)
+    middles = [(c[:, :3] + c[:, 3:6]) / 2 for c in (first, second)]
+    halves = [np.linalg.norm(c[:, 3:6] - c[:, :3], axis=1) / 2 for c in (first, second)]
+    between = cdist(middles[0], middles[1])
+    radii = first[:, 6, None] + second[None, :, 6]
+    # Two axes pass no farther apart than their middles
+    touches = np.any(between < radii, axis=1)
+    i, j = np.nonzero((between < radii + halves[0][:, None] + halves[1][None, :]) & ~touches[:, None])
     gaps = _segment_distances(first[i, :3], first[i, 3:6], second[j, :3], second[j, 3:6])
-    touches[i[gaps < first[i, 6] + second[j, 6]]] = True
+    touches[i[gaps < radii[i, j]]] = True
     return touches
 
 
 def overlap(first: np.ndarray, second: np.ndarray) -> bool:
     """Whether a capsule of ``first`` touches a capsule of ``second``."""
     return bool(np.any(touching(first, second)))
-
-
-def _point_segment_distances(points: np.ndarray, capsules: np.ndarray) -> np.ndarray:
-    """The distance of each point (rows) to the axis of each capsule (columns)."""
-    a, b = capsules[None, :, :3], capsules[None, :, 3:6]
-    d = b - a
-    dd = np.sum(d * d, axis=2)
-    along = np.sum((points[:, None, :] - a) * d, axis=2)
-    t = np.clip(np.where(dd > 0.0, along / np.where(dd > 0.0, dd, 1.0), 0.0), 0.0, 1.0)
-    return np.linalg.norm(points[:, None, :] - a - t[..., None] * d, axis=2)
 
 
 def lies_inside(inner: np.ndarray, outer: np.ndarray) -> bool:
@@ -123,10 +116,17 @@ def lies_inside(inner: np.ndarray, outer: np.ndarray) -> bool:
     # The projection on the axis rounds off at about 1e-16 of the coordinates; with equal radii, room is zero.
     roundoff = 1e-12 * max(np.max(np.abs(inner[:, :6])), np.max(np.abs(outer[:, :6])))
     room = outer[None, :, 6] - inner[:, 6, None] + roundoff
-    ends_in = (_point_segment_distances(inner[:, :3], outer) <= room) & (
-        _point_segment_distances(inner[:, 3:6], outer) <= room
+    # A point is no nearer to an axis than to its middle less half its length
+    middles, halves = (outer[:, :3] + outer[:, 3:6]) / 2, np.linalg.norm(outer[:, 3:6] - outer[:, :3], axis=1) / 2
+    reach = room + halves[None, :] + roundoff
+    i, j = np.nonzero((cdist(inner[:, :3], middles) <= reach) & (cdist(inner[:, 3:6], middles) <= reach))
+    a, b = outer[j, :3], outer[j, 3:6]
+    ends_in = (_segment_point_distances(inner[i, :3], a, b) <= room[i, j]) & (
+        _segment_point_distances(inner[i, 3:6], a, b) <= room[i, j]
     )
-    return bool(np.all(np.any(ends_in, axis=1)))
+    held = np.zeros(len(inner), dtype=bool)
+    held[i[ends_in]] = True
+    return bool(np.all(held))
 
 
 def _overlaps_any(capsules: np.ndarray, others: Sequence[np.ndarray]) -> bool:

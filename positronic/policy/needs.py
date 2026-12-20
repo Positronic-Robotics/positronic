@@ -36,6 +36,11 @@ def needs_entry(needs: Needs) -> dict[str, Any]:
     return {policy_keys.NEEDS: needs.model_dump(mode='json')}
 
 
+def observations_entry(names: Iterable[str]) -> dict[str, Any]:
+    """The ``NEEDS`` entry of a ``meta()`` dict that states each observation of ``names`` once."""
+    return needs_entry(Needs(observations=tuple(dict.fromkeys(names))))
+
+
 def stated_needs(meta: Mapping[str, Any]) -> Needs:
     """The ``Needs`` that the ``NEEDS`` entry of ``meta`` states. A policy with no entry needs nothing."""
     return Needs.model_validate(meta.get(policy_keys.NEEDS, {}))

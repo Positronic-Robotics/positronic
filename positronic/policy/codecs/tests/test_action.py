@@ -480,6 +480,20 @@ def test_absolute_position_action_encode_decode_quat():
     assert np.isclose(target_grip, g[0])
 
 
+@pytest.mark.parametrize('joints, grip', [([0.0] * 6 + [np.inf], [0.5]), ([0.0] * 7, [np.nan])], ids=['joint', 'grip'])
+def test_joint_position_action_refuses_a_value_that_is_not_finite(joints: list[float], grip: list[float]):
+    with pytest.raises(ValueError, match='finite'):
+        JointPositionAction('q', 'g').decode({'q': np.array(joints), 'g': grip})
+
+
+@pytest.mark.parametrize('index', [0, 7], ids=['joint', 'grip'])
+def test_absolute_joints_action_refuses_a_value_that_is_not_finite(index: int):
+    vector = np.zeros(8, dtype=np.float32)
+    vector[index] = np.nan
+    with pytest.raises(ValueError, match='finite'):
+        AbsoluteJointsAction(obs_keys.TARGET_JOINTS, obs_keys.TARGET_GRIP, num_joints=7).decode({ACTION: vector})
+
+
 def test_absolute_joints_action_encode_decode():
     ts = [1000, 2000]
     joints = [np.array([0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7], dtype=np.float32) for _ in ts]

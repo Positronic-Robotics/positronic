@@ -205,6 +205,13 @@ def _nearest_on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> tuple[n
 _FLAT_SIMPLEX_M = 1e-9
 
 
+def _cross(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """``np.cross`` of two 3-vectors in float arithmetic: ``np.cross`` costs about 20 µs on a 3-vector."""
+    ux, uy, uz = u.tolist()
+    vx, vy, vz = v.tolist()
+    return np.array([uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx])
+
+
 def _nearest_on_simplex(points: list[np.ndarray]) -> tuple[np.ndarray, list[np.ndarray]]:
     """The point of the convex hull of ``points`` (1 to 4) nearest to the origin, and the fewest of ``points`` whose
     hull holds it. Inside a tetrahedron the point is the origin."""
@@ -220,10 +227,10 @@ def _nearest_on_simplex(points: list[np.ndarray]) -> tuple[np.ndarray, list[np.n
     best: tuple[np.ndarray, list[np.ndarray]] | None = None
     for k in range(4):
         face = [p for i, p in enumerate(points) if i != k]
-        normal = np.cross(face[1] - face[0], face[2] - face[0])
+        normal = _cross(face[1] - face[0], face[2] - face[0])
         corner_side = normal @ (points[k] - face[0])
         # The origin is past this face when it and the fourth corner lie on opposite sides of it, or the simplex is flat
-        if (normal @ -face[0]) * corner_side < 0 or abs(corner_side) < _FLAT_SIMPLEX_M * np.linalg.norm(normal):
+        if (normal @ -face[0]) * corner_side < 0 or abs(corner_side) < _FLAT_SIMPLEX_M * np.sqrt(normal @ normal):
             found = _nearest_on_triangle(*face)
             if best is None or found[0] @ found[0] < best[0] @ best[0]:
                 best = found
@@ -240,7 +247,7 @@ def hull_distance(first: np.ndarray, second: np.ndarray) -> float:
     simplex: list[np.ndarray] = []
     for _ in range(128):
         w = first[np.argmin(first @ v)] - second[np.argmax(second @ v)]
-        if v @ v - v @ w <= _GJK_TOLERANCE_M2 or any(np.array_equal(w, p) for p in simplex):
+        if v @ v - v @ w <= _GJK_TOLERANCE_M2 or any((w == p).all() for p in simplex):
             break
         v, simplex = _nearest_on_simplex([*simplex, w])
         if v @ v <= _GJK_TOLERANCE_M2 or len(simplex) == 4:
@@ -283,9 +290,18 @@ class MenagerieYamPair:
             start, count = model.mesh_vertadr[model.geom_dataid[g]], model.mesh_vertnum[model.geom_dataid[g]]
             vertices = np.asarray(model.mesh_vert[start : start + count], dtype=np.float64)
             self._corners[g] = vertices[ConvexHull(vertices).vertices]
-        # A sphere about the middle of each hull holds the hull
-        self._middle = {g: (c.min(axis=0) + c.max(axis=0)) / 2 for g, c in self._corners.items()}
-        self._reach = {g: float(np.max(np.linalg.norm(c - self._middle[g], axis=1))) for g, c in self._corners.items()}
+        # A sphere about the middle of each hull holds the hull: per arm, the middle of each hull in the frame of its
+        # geom, and the radius of the sphere
+        self._middles = [
+            np.array([(self._corners[g].min(axis=0) + self._corners[g].max(axis=0)) / 2 for g in geoms])
+            for geoms in self.geoms
+        ]
+        self._reach = [
+            np.array([
+                np.max(np.linalg.norm(self._corners[g] - m, axis=1)) for g, m in zip(geoms, middles, strict=True)
+            ])
+            for geoms, middles in zip(self.geoms, self._middles, strict=True)
+        ]
 
     def pose(self, joints: tuple[np.ndarray, np.ndarray], openings: tuple[float, float]) -> None:
         """Set the arm joints and the fingers of each arm; an opening is the open width as a fraction."""
@@ -303,11 +319,10 @@ class MenagerieYamPair:
         below ``below``; else ``below`` and no parts."""
         first, second = self.geoms
         middles = [
-            np.array([self.data.geom_xmat[g].reshape(3, 3) @ self._middle[g] + self.data.geom_xpos[g] for g in geoms])
-            for geoms in self.geoms
+            np.einsum('nij,nj->ni', self.data.geom_xmat[geoms].reshape(-1, 3, 3), mids) + self.data.geom_xpos[geoms]
+            for geoms, mids in zip(self.geoms, self._middles, strict=True)
         ]
-        reach = [np.array([self._reach[int(g)] for g in geoms]) for geoms in self.geoms]
-        bounds = cdist(middles[0], middles[1]) - reach[0][:, None] - reach[1][None, :]
+        bounds = cdist(middles[0], middles[1]) - self._reach[0][:, None] - self._reach[1][None, :]
         least, parts = below, ('', '')
         for k in np.argsort(bounds, axis=None):
             i, j = np.unravel_index(k, bounds.shape)

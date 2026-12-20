@@ -52,6 +52,17 @@ class SessionOpeningCancelled(Exception):
     """The caller discarded the opening before receiving the session. The last refused attempt is the cause."""
 
 
+class PolicyServerError(RuntimeError):
+    """The policy server answered a request with an error. ``answer`` holds the server's text."""
+
+    def __init__(self, answer: str):
+        super().__init__(answer)
+        self.answer = answer
+
+    def __str__(self) -> str:
+        return f'Server error: {self.answer}'
+
+
 # What ``wire_timing`` reports: the send, and the wait that follows it. The link and the receiver
 # cost the two minus ``served_ms``, because the server's own span sits inside the second one.
 SEND_MS = 'send_ms'
@@ -83,6 +94,13 @@ class Dial(NamedTuple):
 
     endpoint: str
     connect_ms: float
+
+
+class Reply(NamedTuple):
+    """What one inference returned, and the bytes of the answer as the wire carried it."""
+
+    result: Any
+    received: bytes
 
 
 class InferenceSession:
@@ -180,7 +198,7 @@ class InferenceSession:
                     f'Server may have crashed or model loading is taking too long without progress updates.'
                 ) from None
             if protocol.ERROR in response:
-                raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
+                raise PolicyServerError(str(response[protocol.ERROR]))
             try:
                 status = protocol.ServerStatus(response.get(protocol.STATUS))
             except ValueError:
@@ -189,7 +207,7 @@ class InferenceSession:
             if status is protocol.ServerStatus.READY:
                 return deserialise(raw) if response.get(protocol.PROTOCOL_VERSION, 1) in (1, 2) else response
             if status is protocol.ServerStatus.ERROR:
-                raise RuntimeError('Server error: Unknown error')
+                raise PolicyServerError('Unknown error')
 
             message = response.get(legacy_protocol.MESSAGE, status)
             logger.info(f'Server status: [{status}] {message}')
@@ -229,6 +247,10 @@ class InferenceSession:
         The first answer establishes the session before further sends, so a startup reconnect cannot
         lose queued observations.
         """
+        return self.infer_reply(obs).result
+
+    def infer_reply(self, obs: dict[str, Any]) -> Reply:
+        """``infer``, with the bytes of the answer that carried its result."""
         self.served_timing = self.wire_timing = {}
         self.sent_alone = None
         with self._startup:
@@ -236,7 +258,7 @@ class InferenceSession:
                 return self._first_call(obs)
         return self._round_trip(obs)
 
-    def _first_call(self, obs: dict[str, Any]) -> Any:
+    def _first_call(self, obs: dict[str, Any]) -> Reply:
         if self._closed:
             raise wire.PeerDisconnected('The inference session is closed')
         try:
@@ -282,16 +304,14 @@ class InferenceSession:
         reopened.close()
         raise RuntimeError('The inference session is closing')
 
-    def _round_trip(self, obs: dict[str, Any]) -> Any:
+    def _round_trip(self, obs: dict[str, Any]) -> Reply:
         self.served_timing = self.wire_timing = {}
         request = (
             obs
             if self._protocol is protocol.ProtocolVersion.V1
             else {protocol.SESSION_ID: self._session_id, protocol.OBSERVATION: obs}
         )
-        serialised = (
-            serialization.serialise(request) if self._protocol is protocol.ProtocolVersion.V3 else serialise(request)
-        )
+        serialised = self.serialise(request)
         logger.debug('Size of serialised obs: %1.f KiB', len(serialised) / 1024)
         send_attrs: dict[str, Any] = {telemetry_keys.ATTR_WIRE_BYTES: len(serialised)}
         send_started = time.time_ns()
@@ -335,7 +355,7 @@ class InferenceSession:
             if sent_alone and protocol.TIMING_RECEIVED_NS in served and protocol.TIMING_SENT_NS in served:
                 wire_timing[UPLINK_MS] = (served[protocol.TIMING_RECEIVED_NS] - send_started) / 1e6
                 wire_timing[DOWNLINK_MS] = (answered - served[protocol.TIMING_SENT_NS]) / 1e6
-            return result
+            return Reply(result, received)
         except TimeoutError:
             # The observation is in flight but unanswered; the server's late response would sit in the socket and
             # the next ``recv`` would pair it with a future observation. Close so the desynced session can't be
@@ -354,6 +374,10 @@ class InferenceSession:
                 if token in self._pending:
                     self._pending.remove(token)
                 self._responses.notify_all()
+
+    def serialise(self, value: Any) -> bytes:
+        """``value`` in the encoding of this session's protocol."""
+        return serialization.serialise(value) if self._protocol is protocol.ProtocolVersion.V3 else serialise(value)
 
     def _connection_attrs(self) -> dict[str, Any]:
         """The connection's attributes of the send about to go out on it. Call it under the send lock."""
@@ -381,7 +405,7 @@ class InferenceSession:
             if response.get(protocol.STATUS) == protocol.ServerStatus.ERROR:
                 self._closed = True
                 self._conn.close()
-            raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
+            raise PolicyServerError(str(response[protocol.ERROR]))
 
         if (usage := response.get(legacy_protocol.USAGE)) is not None:
             self._usage = usage
@@ -420,7 +444,7 @@ class InferenceSession:
                 serialization.deserialise(raw) if self._protocol is protocol.ProtocolVersion.V3 else deserialise(raw)
             )
             if protocol.ERROR in response:
-                raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
+                raise PolicyServerError(str(response[protocol.ERROR]))
             if response != message:
                 raise RuntimeError(f'Unexpected end-session response: {response}')
         finally:
@@ -543,7 +567,9 @@ class InferenceClient:
                 headers = conn.response_headers(min(STATUS_UPDATE_TIMEOUT_S, time_left(ready_by)))
                 if headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
                     raise RuntimeError('This server does not support session arguments')
-                conn.send(opening_arguments, timeout=time_left(ready_by))
+                # The server can refuse and end the call before the transport confirms the write.
+                with suppress(wire.PeerDisconnected):
+                    conn.send(opening_arguments, timeout=time_left(ready_by))
             return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)
         except BaseException:
             try:

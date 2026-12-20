@@ -2,13 +2,13 @@
 
 from typing import Any
 
-from positronic.drivers.roboarm.command import CartesianDelta, CommandType, JointDelta, interpolate_commands
+from positronic.drivers.roboarm.command import CommandType, DeltaCommand, interpolate_commands
 from positronic.policy.base import Commands
 
 
 def _refuse_unmixable(channel: str, base: Commands, manager: Commands) -> None:
     values = [commands[channel] for commands in (base, manager) if channel in commands]
-    if any(isinstance(value, JointDelta | CartesianDelta) for value in values):
+    if any(isinstance(value, DeltaCommand) for value in values):
         raise ValueError(f'Channel {channel!r} has a delta command, and a delta cannot be mixed')
     if any(isinstance(value, CommandType) for value in values) and len({type(value) for value in values}) > 1:
         raise ValueError(f'Channel {channel!r} has two command types: {[type(value).__name__ for value in values]}')
