@@ -1554,6 +1554,12 @@ async def test_the_video_resends_a_packet_that_the_page_lost_500_ms_ago_at_the_s
                 await asyncio.sleep(0.02)
 
 
+def test_the_service_takes_the_video_preset_as_its_name_and_refuses_an_unknown_one():
+    assert WebXR(port=0, video_preset='veryfast').video_h264.preset is webrtc.X264Preset.VERYFAST
+    with pytest.raises(ValueError, match="'quick' is not a valid X264Preset"):
+        WebXR(port=0, video_preset='quick')
+
+
 @pytest.mark.parametrize('frames', [0.0, -1.0, float('inf'), float('nan')])
 def test_the_service_refuses_a_vbv_buffer_that_is_not_finite_and_positive(frames: float):
     with pytest.raises(ValueError, match='vbv_frames must be finite and positive'):

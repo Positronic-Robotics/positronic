@@ -120,7 +120,7 @@ class SteadyH264Encoder(h264.H264Encoder):
     def target_bitrate(self, bitrate: int) -> None:
         self._target_bitrate = max(self._settings.bitrate.low, min(bitrate, self._settings.bitrate.high))
 
-    def _keeps(self, codec: VideoCodecContext, frame: av.VideoFrame) -> bool:
+    def _codec_fits(self, codec: VideoCodecContext, frame: av.VideoFrame) -> bool:
         bitrate = codec.bit_rate
         if bitrate is None or (frame.width, frame.height) != (codec.width, codec.height):
             return False
@@ -148,7 +148,7 @@ class SteadyH264Encoder(h264.H264Encoder):
     # this limit or for the libx264 options. So this encoder makes its codec itself.
     def _encode_frame(self, frame: av.VideoFrame, force_keyframe: bool) -> Iterator[bytes]:
         codec = self.codec
-        if codec is None or not self._keeps(codec, frame):
+        if codec is None or not self._codec_fits(codec, frame):
             codec = self.codec = self._new_codec(frame)
             logger.info('The video encoder starts with a keyframe at %d kbps', self._target_bitrate // 1000)
         frame.pict_type = PictureType.I if force_keyframe else PictureType.NONE

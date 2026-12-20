@@ -590,7 +590,7 @@ class WebXR(pimm.ControlSystem):
       TCP.
     - video_start_bitrate, video_min_bitrate, video_max_bitrate: the H264 video starts at the first bitrate, in bits per
       second. Then it follows the bandwidth estimate of the page, between the other two.
-    - video_preset: the libx264 preset of the H264 video, an ``X264Preset``.
+    - video_preset: the libx264 preset of the H264 video, a value of ``X264Preset``.
     - video_vbv_frames: the VBV buffer of the H264 video in frame times, which caps the size of each frame, or None for
       no cap.
     """
@@ -611,7 +611,7 @@ class WebXR(pimm.ControlSystem):
         video_start_bitrate: int = VideoBitrate.start,
         video_min_bitrate: int = VideoBitrate.low,
         video_max_bitrate: int = VideoBitrate.high,
-        video_preset: X264Preset = H264Settings.preset,
+        video_preset: str = H264Settings.preset,
         video_vbv_frames: float | None = H264Settings.vbv_frames,
     ):
         utils.check_positive_int(video_fps, 'video_fps')
@@ -655,7 +655,9 @@ class WebXR(pimm.ControlSystem):
             raise ValueError('ice_servers_file must not be empty. Give a path, or None for no ICE servers')
         self.ice_servers_file = None if ice_servers_file is None else Path(ice_servers_file).expanduser()
         self.video_h264 = H264Settings(
-            VideoBitrate(video_start_bitrate, video_min_bitrate, video_max_bitrate), video_preset, video_vbv_frames
+            VideoBitrate(video_start_bitrate, video_min_bitrate, video_max_bitrate),
+            X264Preset(video_preset),
+            video_vbv_frames,
         )
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
