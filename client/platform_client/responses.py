@@ -16,6 +16,7 @@ from platform_client.enums import (
     BoardVisibility,
     CameraVantage,
     EndpointKind,
+    Executor,
     KeyStatus,
     OnExhausted,
     Placement,
@@ -419,11 +420,48 @@ class SubmissionCreateResponse(_ReasonBearing):
     billing: RequestBilling | None = None
 
 
+class Success(BaseModel):
+    """The episodes that a verdict decided, and the ones that it calls a success. `provisional` is true for a run
+    that is not done: more verdicts come, and a label can change one."""
+
+    succeeded: int = Field(ge=0)
+    judged: int = Field(ge=0)
+    provisional: bool
+
+    @property
+    def rate(self) -> float | None:
+        return self.succeeded / self.judged if self.judged else None
+
+
+class Change(BaseModel):
+    """The success rate of a run minus the success rate of `reference`, in percentage points. `reference` is the
+    newest earlier plan that the current report of the run compares with, and that has a judged episode. `alias`
+    and `received_at` name it as its submitter knows it."""
+
+    reference: SubmissionId
+    alias: str | None
+    received_at: AwareDatetime
+    points: float
+
+
+class ReportVersion(BaseModel):
+    """One delivered report of a rig plan: the first report, or a correction. `current` marks the report that the
+    `report` link of the row opens."""
+
+    delivered_at: AwareDatetime
+    current: bool
+
+
 class SubmissionListRow(_ReasonBearing):
     """One row of `submissions.list`. `user_id` attributes it — an admin listing spans users.
 
     `eval` is the name the catalogue expanded, and is absent on a run that stated its own tasks.
     `estimated_end_at` is the platform's estimate of `ended_at`; each time is absent until it is known.
+
+    `kind` names what runs it. `reason` is the text that names why a run failed or what a blocked run waits on.
+    `success` is absent until a verdict can decide an episode. `change` is absent where the run has no report, or its
+    report compares with no plan. `report` and `replay` are the links of a finished run. `report_versions` lists the
+    delivered reports of a rig plan, oldest first. A platform that does not send these fields leaves each one absent.
     """
 
     id: SubmissionId
@@ -435,6 +473,13 @@ class SubmissionListRow(_ReasonBearing):
     started_at: AwareDatetime | None = None
     ended_at: AwareDatetime | None = None
     estimated_end_at: AwareDatetime | None = None
+    kind: Slugged[Executor] | None = None
+    reason: str | None = None
+    success: Success | None = None
+    change: Change | None = None
+    report: ReportLink | None = None
+    replay: ReplayLink | None = None
+    report_versions: list[ReportVersion] = Field(default_factory=list)
 
 
 class SubmissionListResponse(BaseModel):
@@ -478,6 +523,8 @@ class EvalView(BaseModel):
 EVALS_FIELD, EVAL_FIELD = 'evals', 'eval'
 # The fields of a finished view that hold its results, named for the same reason.
 OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD = 'outcome', 'report', 'replay'
+# The field of every view that holds its row of `submissions.list`, named for the same reason.
+SUMMARY_FIELD = 'summary'
 # The fields of an `EvalView` that a platform with no `evals` sends on the view itself.
 _PER_EVAL_FIELDS = frozenset(EvalView.model_fields) - {EVAL_FIELD, STATUS_FIELD}
 
@@ -491,6 +538,9 @@ class _TaggedView(BaseModel):
     read the first entry, and so do `scores` and `artifacts` where a variant has them. They are not serialized. A
     payload with no `evals` comes from an older platform: its `episodes`, `runs`, `scores` and `artifacts` make the
     one entry.
+
+    `summary` is the row of the submission that `submissions.list` gives. It is absent in a payload from a platform
+    that does not send it.
     """
 
     status: Slugged[SubmissionStatus]
@@ -499,6 +549,7 @@ class _TaggedView(BaseModel):
     resolved: ResolvedPlan | None = None
     # The failed run whose remaining trials this run takes (`EvalPlan.resumes`).
     resumes: SubmissionId | None = None
+    summary: SubmissionListRow | None = None
 
     @model_validator(mode='before')
     @classmethod

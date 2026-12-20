@@ -181,6 +181,15 @@ class RequestType(IntEnum):
 
 
 @unique
+class Executor(IntEnum):
+    """What runs a submission: the simulator or a lab rig."""
+
+    INVALID = 0
+    sim = 1
+    rig = 2
+
+
+@unique
 class EndpointKind(IntEnum):
     """Where a policy comes from: an address the caller provides (`remote`), a checkpoint the
     platform serves (`served`), or a container image the platform runs (`image`)."""
