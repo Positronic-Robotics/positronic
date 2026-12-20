@@ -16,7 +16,7 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
 from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
 from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
@@ -708,6 +708,19 @@ def test_a_stereo_pair_carries_the_exposure_of_its_frame_and_a_hand_off_after_th
 
     assert pair_time[CAPTURE_TIME] == frame_time[CAPTURE_TIME] == EXPOSED_AT_US * 1_000
     assert pair_time[HANDOFF_TIME] >= frame_time[HANDOFF_TIME]
+
+
+def test_the_run_sends_the_camera_matrix_of_the_image_as_the_meta_of_the_stereo_pairs(monkeypatch: pytest.MonkeyPatch):
+    matrix = CameraMatrix(Resolution.HD720, 700.5, 701.25, 640.125, 360.0625)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, rectification=Rectification(camera=matrix))
+    clock, stereo_meta = MockClock(), RecordingEmitter()
+    camera.stereo_meta._bind(stereo_meta, clock=clock)
+
+    next(camera.run(StopFlag(), clock))
+
+    expected = [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
+    assert [meta for _, meta in stereo_meta.emitted] == [{CAMERA_MATRIX: expected}]
 
 
 def test_a_camera_with_no_stereo_reading_refuses_a_bound_stereo_channel(monkeypatch: pytest.MonkeyPatch):

@@ -24,6 +24,14 @@ class OpenMetaSource:
     open_meta: pimm.ControlSystemEmitter[dict[str, Any]]
 
 
+class StereoSource:
+    """A camera that sends, on ``stereo``, its two rectified eyes side by side, the left eye on the left. It sends on
+    ``stereo_meta``, after each open, the `CAMERA_MATRIX` of one rectified eye of the pair."""
+
+    stereo: pimm.ControlSystemEmitter
+    stereo_meta: pimm.ControlSystemEmitter[dict[str, Any]]
+
+
 def camera_meta_sources(cameras: Mapping[str, Any]) -> dict[str, pimm.ControlSystemEmitter[dict[str, Any]]]:
     """The ``open_meta`` of each ``OpenMetaSource`` of ``cameras``, under its image signal."""
     return {name: camera.open_meta for name, camera in cameras.items() if isinstance(camera, OpenMetaSource)}
