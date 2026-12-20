@@ -305,6 +305,11 @@ def _lens(opens: int, cx: float) -> types.SimpleNamespace:
     return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
 
 
+def _right_view(scene: np.ndarray) -> np.ndarray:
+    """``scene`` as the right view sees it: 8 columns to the left."""
+    return np.roll(scene, -8, axis=1)
+
+
 class FakeCamera:
     def __init__(self, sdk: DroppingSdk):
         self._sdk = sdk
@@ -417,11 +422,6 @@ class FakeDepthMode(enum.Enum):
     NEURAL_LIGHT = 'NEURAL_LIGHT'
     NEURAL = 'NEURAL'
     NEURAL_PLUS = 'NEURAL_PLUS'
-
-
-def _right_view(scene: np.ndarray) -> np.ndarray:
-    """``scene`` as the right view sees it: 8 columns to the left."""
-    return np.roll(scene, -8, axis=1)
 
 
 # The BGRA pixel that the SDK gives a raw pixel of zeros, as a ZED Mini sent it at the start of a torn frame
