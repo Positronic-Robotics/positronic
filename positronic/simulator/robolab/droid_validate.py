@@ -96,6 +96,9 @@ def _check_obs_contract(env: DroidEnv) -> None:
         protocol.FRAME_DONE,
         protocol.FRAME_SUCCESS,
         protocol.FRAME_CONTROL_DT,
+        protocol.FRAME_REWARD,
+        protocol.FRAME_TERMINATED,
+        protocol.FRAME_TRUNCATED,
     }, f'step keys {sorted(step)}'
     for obs in (out[protocol.FRAME_OBS], step[protocol.FRAME_OBS]):
         for key, (shape, dtype) in _OBS_SPECS.items():
@@ -515,7 +518,14 @@ def _check_batch(num_envs: int) -> None:
     measured = env._measured_q().cpu().numpy()
     assert len(out[protocol.SLOTS]) == num_envs, f'the step answered {len(out[protocol.SLOTS])} of {num_envs} clones'
     for slot, frame in enumerate(out[protocol.SLOTS]):
-        assert frame.keys() == {protocol.FRAME_OBS, protocol.FRAME_DONE, protocol.FRAME_SUCCESS}, sorted(frame)
+        assert frame.keys() == {
+            protocol.FRAME_OBS,
+            protocol.FRAME_DONE,
+            protocol.FRAME_SUCCESS,
+            protocol.FRAME_REWARD,
+            protocol.FRAME_TERMINATED,
+            protocol.FRAME_TRUNCATED,
+        }, sorted(frame)
         observed = frame[protocol.FRAME_OBS][protocol.OBS_JOINT_POS]
         nearest = int(np.argmin(np.abs(measured - observed).max(axis=1)))
         assert nearest == slot, f'slot {slot} answered the joints of clone {nearest}'
