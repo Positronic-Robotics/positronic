@@ -145,7 +145,7 @@ def read_calibration(path: Path, resolution: Resolution, model: DistortionModel 
     )
 
 
-class Eye(Enum):
+class Eye(Enum):  # NOLINT(dup_struct): a sensor of a stereo camera, not an arm side such as ShoulderSide
     """One sensor of a ZED."""
 
     LEFT = auto()

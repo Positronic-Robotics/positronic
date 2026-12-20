@@ -146,7 +146,6 @@ RECTIFICATIONS: dict[str, tuple[Path, Rectification]] = {
     'mini-pinhole': (ZED_MINI, Rectification(model=DistortionModel.PINHOLE)),
     'mini-fisheye-undistort-only': (ZED_MINI, Rectification(stereo=StereoReading.NONE)),
 }
-# The right eye needs a stereo reading
 CASES = [
     pytest.param(path, rectification, eye, id=f'{name}-{eye.name.lower()}')
     for name, (path, rectification) in RECTIFICATIONS.items()
