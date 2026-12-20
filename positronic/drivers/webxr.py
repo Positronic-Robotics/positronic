@@ -494,7 +494,7 @@ class WebXR(pimm.ControlSystem):
                             the ``buzz`` counts of each hand
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`,
-      `/trial-cue.js`
+      `/trial-cue.js`, `/service-link.js`
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
@@ -644,6 +644,7 @@ class WebXR(pimm.ControlSystem):
                 'press-count.js',
                 'haptics.js',
                 'trial-cue.js',
+                'service-link.js',
             ]
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
