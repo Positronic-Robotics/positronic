@@ -54,3 +54,32 @@ def test_the_joints_past_their_trip_are_named_the_fastest_share_first():
 
     assert PACE.tripped(trip) == []
     assert PACE.tripped(np.array([trip[0] * 1.1, -trip[1] * 1.5, trip[2] * 0.5])) == [1, 0]
+
+
+SLOW = trossen_pace.PaceLimits(commanded_share=0.05, move_speed=0.3, grip_brake=5.0, grip_brake_offset=0.02)
+SLOW_PACE = trossen_pace.Pace(
+    VELOCITY_MAX, grip_velocity_max=GRIP_SPEED_M_S, grip_upper=GRIP_UPPER_M, hz=100, limits=SLOW
+)
+
+
+def test_the_pace_limits_set_the_stream_step_the_move_time_and_the_move_timeout():
+    sent = np.zeros(3)
+
+    np.testing.assert_allclose(SLOW_PACE.stream_step(sent, sent, np.ones(3), guard=None), [0.0005, 0.001, 0.002])
+    assert SLOW_PACE.move_time(np.zeros(3), np.array([0.0, 1.2, 0.0])) == pytest.approx(4.0)
+    assert SLOW_PACE.move_timeout_s == pytest.approx(2 * trossen_pace.MOVE_TIMEOUT_S)
+    assert PACE.move_timeout_s == trossen_pace.MOVE_TIMEOUT_S
+
+
+def test_a_smaller_brake_offset_opens_the_fingers_nearer_the_upper_limit():
+    assert PACE.grip_open < SLOW_PACE.grip_open < GRIP_UPPER_M
+
+
+@pytest.mark.parametrize(
+    'fields', [{'commanded_share': trossen_pace.VELOCITY_HEADROOM}, {'move_speed': 0.0}, {'grip_brake': float('nan')}]
+)
+def test_pace_limits_that_reach_the_stand_down_share_or_are_not_finite_and_positive_are_refused(
+    fields: dict[str, float],
+):
+    with pytest.raises(ValueError):
+        trossen_pace.PaceLimits(**fields)

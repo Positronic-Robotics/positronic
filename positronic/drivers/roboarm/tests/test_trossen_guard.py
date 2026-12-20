@@ -4,6 +4,7 @@
 import pickle
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import pytest
@@ -27,7 +28,6 @@ from positronic.drivers.roboarm.guard import (
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _answered, _drain, _held, _homed, _settle
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
-from positronic.drivers.roboarm.trossen import heat as trossen_heat
 from positronic.drivers.roboarm.trossen.guard import TrossenGuard
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.drivers.utils import MoveStatus
@@ -503,15 +503,10 @@ def test_each_arm_of_the_trossen_embodiment_takes_a_box_at_rest(monkeypatch: pyt
     robot = trossen_driver.Robot
 
     def recorded(
-        ip: str,
-        home_joints: Sequence[float],
-        *,
-        base_pose: geom.Transform3D,
-        guard: Guard | None,
-        heat_limits: trossen_heat.HeatLimits,
+        ip: str, home_joints: Sequence[float], *, guard: Guard | None, **settings: Any
     ) -> trossen_driver.Robot:
         guards.append(guard)
-        return robot(ip, home_joints, base_pose=base_pose, guard=guard, heat_limits=heat_limits)
+        return robot(ip, home_joints, guard=guard, **settings)
 
     with monkeypatch.context() as patch:
         patch.setattr(trossen_driver, 'Robot', recorded)
