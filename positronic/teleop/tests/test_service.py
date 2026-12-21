@@ -1280,6 +1280,30 @@ def test_an_arm_meets_its_leader_only_while_it_takes_commands(
         run.close()
 
 
+def test_while_the_key_clutch_holds_the_wait_line_names_the_key_press_that_turns_the_arm_off(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=0.0,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
+        service.press_clutch_key()
+        _assert_no_commands(run, LEADER_OBS)
+        wait = Badge(
+            'Left waits: move the leader to the arm, 0.50 rad apart (press Space: off)', TeleopService.WAIT_COLOUR
+        )
+        assert wait in service.view_text().lines
+        run.close()
+
+
 def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_stops_the_arm_at_once(
     leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
 ):

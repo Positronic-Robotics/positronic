@@ -1203,6 +1203,8 @@ class TeleopService:
         # The stereo camera of the trial and its last pair, whose left eye is its image in ``images``
         stereo_camera: str | None
         stereo: _StereoPair | None
+        # Whether the key clutch holds
+        key_held: bool
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -1258,6 +1260,7 @@ class TeleopService:
             takeover,
             stereo_camera,
             stereo,
+            self._key_clutch.held(time.monotonic_ns()),
         )
 
     def _control_lines(self, snapshot: _ViewSnapshot) -> list[Badge]:
@@ -1270,7 +1273,8 @@ class TeleopService:
             name = self._arm_name(arm)
             clutch = self._clutch_names[RIGHT if self.leaders else ARM_CONTROLLERS[arm]]
             if self.leaders:
-                to_off, to_on = f'release {clutch}', f'hold {clutch}'
+                to_off = f'press {KeyClutch.KEY}' if snapshot.key_held else f'release {clutch}'
+                to_on = f'hold {clutch}'
             else:
                 to_off, to_on = clutch, clutch
             if arm in snapshot.waits:
