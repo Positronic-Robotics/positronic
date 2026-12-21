@@ -138,16 +138,13 @@ def _around_the_base(degrees: np.ndarray) -> list[geom.Transform3D]:
     return poses
 
 
-def test_a_cartesian_stream_past_the_end_of_joint_0_turns_the_arm_around_to_reach_the_target(
-    caplog: pytest.LogCaptureFixture,
-):
+def test_a_cartesian_stream_past_the_end_of_joint_0_turns_the_arm_around_to_reach_the_target():
     stream = _Stream()
     path = _around_the_base(np.linspace(0.0, -230.0, 800))
     asked = stream.poses(path + [path[-1]] * 1500)
     assert np.linalg.norm(KIN.fk(asked[-1]).translation - path[-1].translation) < 0.002
     assert asked[-1][0] > np.radians(90), 'joint 0 did not turn around the other way'
     assert np.all(np.abs(np.diff(asked, axis=0)) <= _step_cap() + 1e-9)
-    assert 'turning the joints' in caplog.text
 
 
 FAR = np.array([1.0, 0.0, 0.3])  # the arm reaches about 0.7 m

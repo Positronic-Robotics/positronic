@@ -94,9 +94,6 @@ _MAX_STEP_RAD = 0.08
 # target drags. Wide enough for the droop, and narrow enough that a target cannot run away from an arm.
 _MAX_STANDOFF_M = 0.08
 _MAX_STANDOFF_RAD = 0.4
-# A folded turn to another posture folds joints 1 to 5 as at rest, which keeps every body of the arm within 0.25 m
-# of the axis of joint 0
-_TUCK = TROSSEN_REST_JOINTS[1:]
 
 
 def _configure(driver: Any, ip: str, timeout_s: float) -> None:
@@ -131,6 +128,10 @@ class _Arm(DriverRun[command.CommandType]):
     reading. A setpoint is written only when something has asked for a new one: a goal time re-sent every
     tick restarts the trajectory it plans, and the arm would never arrive.
     """
+
+    # A folded turn to another posture folds joints 1 to 5 as at rest, which keeps every body of the arm within
+    # 0.25 m of the axis of joint 0
+    _TUCK = TROSSEN_REST_JOINTS[1:]
 
     def __init__(
         self,
@@ -449,7 +450,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._q_upper,
                 self._follow_tuning,
                 self.clock,
-                _TUCK,
+                self._TUCK,
                 lambda q: False,
                 lambda warning: self.complain(warning, key='target out of reach', level=logging.WARNING),
             )
