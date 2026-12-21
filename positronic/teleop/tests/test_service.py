@@ -56,6 +56,7 @@ from pimm.time import EMITTED_WORLD
 from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
+from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.cli.eval.run import main
 from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.episode import Episode
@@ -64,11 +65,13 @@ from positronic.dataset.serializers import Serializers
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
 from positronic.drivers.camera import CAMERA_MATRIX, EYE_SIZE, StereoSource
+from positronic.drivers.pedal import PedalPosition
 from positronic.drivers.roboarm import RobotStatus
+from positronic.drivers.roboarm.command import ControlModeType
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webrtc import VideoReport
-from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
+from positronic.drivers.webxr import INPUT_PATH, LEFT, RIGHT, STATE_PATH, ControllerButtons, WebXR
 from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
@@ -90,15 +93,19 @@ from positronic.policy.spec import from_spec
 from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import OperatorPosition
+from positronic.teleop.controls import Control, ControlSample
 from positronic.teleop.leader import LeaderReading
 from positronic.teleop.protocol import VIEW_SIZE, session_query
 from positronic.teleop.service import (
+    HEADSET_LAYOUT,
     OTHERS_WIDTH,
     Badge,
     Button,
-    ButtonMap,
     CameraState,
+    ControlMap,
     Event,
+    HeadsetControls,
+    NoLeaderTrial,
     Phase,
     ReadyAnswer,
     TeleopModel,
@@ -168,121 +175,157 @@ def _buttons(
     return ControllerButtons(tuple(values), tuple(counts), losses)
 
 
-def _map(*args, **kwargs) -> ButtonMap:
-    """A ``ButtonMap`` that took one sample with no button down, as a page sends before the first press."""
-    button_map = ButtonMap(*args, **kwargs)
-    button_map.observe(_buttons(), 0)
-    return button_map
+def _controls(*down: Control, presses: dict[Control, int] | None = None, restarted: bool = False) -> ControlSample:
+    """A sample of the controls with ``down`` down. With no ``presses``, each control that is down has a press count
+    of 1 and the others of 0. So a sample with a control down after a sample with it up is one press."""
+    counts = {control: int(control in down) for control in Control} if presses is None else dict.fromkeys(Control, 0)
+    counts.update(presses or {})
+    return ControlSample(frozenset(down), counts, restarted)
 
 
-class TestButtonMap:
-    def test_b_and_the_stick_answer_the_wait_for_ready(self):
-        assert _map(HOLD_SEC).ready_answer(_buttons(b=1.0), 0) is ReadyAnswer.READY
-        assert _map(HOLD_SEC).ready_answer(_buttons(stick=1.0), 0) is ReadyAnswer.CANCELLED
-        assert _map(HOLD_SEC).ready_answer(_buttons(), 0) is None
+CLUTCH, CONFIRM, CANCEL = Control.CLUTCH, Control.CONFIRM, Control.CANCEL
+
+
+def _map(hold_sec: float = HOLD_SEC) -> ControlMap:
+    """A ``ControlMap`` that took one sample with no control down, as a device sends before the first press."""
+    control_map = ControlMap(hold_sec)
+    control_map.observe(_controls(), 0)
+    return control_map
+
+
+class TestHeadsetControls:
+    def test_a_button_at_the_hold_threshold_or_above_is_its_control_down(self):
+        right = HeadsetControls(HEADSET_LAYOUT[RIGHT], hold_threshold=0.9)
+        assert right.sample(_buttons(a=0.95, b=0.8)).down == {CLUTCH}
+        assert right.sample(_buttons(stick=1.0, presses={Button.STICK: 3})).presses == {
+            CLUTCH: 0,
+            CONFIRM: 0,
+            CANCEL: 3,
+        }
+
+    def test_the_left_controller_gives_only_the_clutch_with_x(self):
+        assert HeadsetControls(HEADSET_LAYOUT[LEFT]).sample(_buttons(a=1.0, b=1.0)).down == {CLUTCH}
 
     @pytest.mark.parametrize('threshold', [0.0, -0.1, float('nan'), 1.5])
     def test_a_hold_threshold_outside_zero_to_one_is_refused(self, threshold):
         with pytest.raises(ValueError, match='hold_threshold must be in'):
-            ButtonMap(HOLD_SEC, threshold)
+            HeadsetControls(HEADSET_LAYOUT[RIGHT], threshold)
 
-    @pytest.mark.parametrize('hold_sec', [0.0, float('nan'), float('inf')])
-    def test_a_hold_time_that_is_not_finite_and_positive_is_refused(self, hold_sec):
-        with pytest.raises(ValueError, match='hold_sec must be finite and positive'):
-            ButtonMap(hold_sec)
-
-    def test_a_turns_control_on_or_off_at_each_press(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(a=1.0), 0) == [Event.CLUTCH]
-        assert buttons.events(_buttons(a=1.0), 10) == []
-        assert buttons.events(_buttons(), 20) == []
-        assert buttons.events(_buttons(a=1.0), 30) == [Event.CLUTCH]
-
-    def test_a_hold_of_b_completes_once(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(b=1.0), 0) == []
-        assert buttons.events(_buttons(b=1.0), 300_000_000) == [Event.COMPLETE]
-        assert buttons.events(_buttons(b=1.0), 600_000_000) == []
-
-    def test_the_b_press_of_ready_does_not_complete(self):
-        buttons = _map(HOLD_SEC)
-        buttons.ready_answer(_buttons(b=1.0), 0)
-        assert buttons.events(_buttons(b=1.0), 1_000_000_000) == []
-
-    def test_a_hold_of_the_stick_gives_up_once(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(stick=1.0), 0) == []
-        assert buttons.events(_buttons(stick=1.0), 300_000_000) == [Event.GIVE_UP]
-        assert buttons.events(_buttons(stick=1.0), 600_000_000) == []
-
-    def test_a_value_below_the_hold_threshold_holds_nothing(self):
-        buttons = _map(HOLD_SEC, hold_threshold=0.9)
-        assert buttons.events(_buttons(b=0.8), 0) == []
-        assert buttons.events(_buttons(b=0.8), 300_000_000) == []
-        assert buttons.events(_buttons(b=0.95), 310_000_000) == []
-        assert buttons.events(_buttons(b=0.95), 610_000_000) == [Event.COMPLETE]
-
-    def test_a_press_that_went_down_and_up_between_two_samples_turns_control_on(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.A: 1}), 0) == [Event.CLUTCH]
-
-    def test_an_odd_number_of_presses_between_two_samples_is_one_clutch_and_an_even_number_two(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.A: 2}), 0) == [Event.CLUTCH] * 2
-        assert buttons.events(_buttons(presses={Button.A: 5}), 10) == [Event.CLUTCH]
-        assert buttons.events(_buttons(presses={Button.A: 105}), 20) == [Event.CLUTCH] * 2
-
-    def test_the_first_sample_sets_the_press_counts_and_presses_nothing(self):
-        buttons = ButtonMap(HOLD_SEC)
-        assert buttons.ready_answer(_buttons(presses={Button.B: 7}), 0) is None
-        assert buttons.ready_answer(_buttons(presses={Button.B: 8}), 10) is ReadyAnswer.READY
-
-    def test_a_press_count_that_goes_down_presses_nothing(self):
-        """A page that loads again counts from 0."""
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.A: 1}), 0) == [Event.CLUTCH]
-        assert buttons.events(_buttons(presses={Button.A: 0}), 10) == []
-        assert buttons.events(_buttons(presses={Button.A: 1}), 20) == [Event.CLUTCH]
-
-    def test_a_sample_with_any_count_that_went_down_sets_all_the_counts_to_count_from(self):
+    def test_a_sample_with_any_count_that_went_down_restarts_the_counts(self):
         """A page that loads again counts each button from 0, and can count a press of A before its first sample."""
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.TRIGGER: 4}), 0) == []
-        assert buttons.events(_buttons(presses={Button.A: 1}), 10) == []
-        assert buttons.events(_buttons(presses={Button.A: 2}), 20) == [Event.CLUTCH]
+        right = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+        assert right.sample(_buttons()).restarted
+        assert not right.sample(_buttons(presses={Button.TRIGGER: 4})).restarted
+        assert right.sample(_buttons(presses={Button.A: 1})).restarted
+        assert not right.sample(_buttons(presses={Button.A: 2})).restarted
 
     def test_the_indices_match_the_buttons_that_the_phone_page_names(self):
         page = Path(package_assets_path('assets/webxr_phone/index.html')).read_text()
         [layout] = re.findall(r'const BUTTON = \{ trigger: (\d+), stick: (\d+), a: (\d+), b: (\d+) \};', page)
         assert tuple(map(int, layout)) == (Button.TRIGGER, Button.STICK, Button.A, Button.B)
 
-    def test_the_trigger_is_the_grip(self):
-        assert ButtonMap.grip(_buttons(trigger=0.7).values) == 0.7
+
+class TestControlMap:
+    def test_confirm_and_cancel_answer_the_wait_for_ready(self):
+        assert _map().ready_answer(_controls(CONFIRM), 0) is ReadyAnswer.READY
+        assert _map().ready_answer(_controls(CANCEL), 0) is ReadyAnswer.CANCELLED
+        assert _map().ready_answer(_controls(), 0) is None
+
+    @pytest.mark.parametrize('hold_sec', [0.0, float('nan'), float('inf')])
+    def test_a_hold_time_that_is_not_finite_and_positive_is_refused(self, hold_sec):
+        with pytest.raises(ValueError, match='hold_sec must be finite and positive'):
+            ControlMap(hold_sec)
+
+    def test_the_clutch_turns_control_on_or_off_at_each_press(self):
+        controls = _map()
+        assert controls.events(_controls(CLUTCH), 0) == [Event.CLUTCH]
+        assert controls.events(_controls(CLUTCH), 10) == []
+        assert controls.events(_controls(), 20) == []
+        assert controls.events(_controls(CLUTCH), 30) == [Event.CLUTCH]
+
+    def test_a_hold_of_confirm_completes_once(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        assert controls.events(_controls(CONFIRM), 300_000_000) == [Event.COMPLETE]
+        assert controls.events(_controls(CONFIRM), 600_000_000) == []
+
+    def test_the_confirm_press_of_ready_does_not_complete(self):
+        controls = _map()
+        controls.ready_answer(_controls(CONFIRM), 0)
+        assert controls.events(_controls(CONFIRM), 1_000_000_000) == []
+
+    def test_a_hold_of_cancel_gives_up_once(self):
+        controls = _map()
+        assert controls.events(_controls(CANCEL), 0) == []
+        assert controls.events(_controls(CANCEL), 300_000_000) == [Event.GIVE_UP]
+        assert controls.events(_controls(CANCEL), 600_000_000) == []
+
+    def test_a_control_that_a_sample_leaves_out_is_up_and_does_not_hold(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        assert controls.events(ControlSample(frozenset(), {CLUTCH: 0}), 300_000_000) == []
+
+    def test_a_control_that_is_down_across_a_restart_of_its_device_holds_only_after_it_goes_up(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        assert controls.events(_controls(CONFIRM, restarted=True), 300_000_000) == []
+        assert controls.events(_controls(CONFIRM), 600_000_000) == []
+
+    def test_a_press_that_went_down_and_up_between_two_samples_turns_control_on(self):
+        assert _map().events(_controls(presses={CLUTCH: 1}), 0) == [Event.CLUTCH]
+
+    def test_an_odd_number_of_presses_between_two_samples_is_one_clutch_and_an_even_number_two(self):
+        controls = _map()
+        assert controls.events(_controls(presses={CLUTCH: 2}), 0) == [Event.CLUTCH] * 2
+        assert controls.events(_controls(presses={CLUTCH: 5}), 10) == [Event.CLUTCH]
+        assert controls.events(_controls(presses={CLUTCH: 105}), 20) == [Event.CLUTCH] * 2
+
+    def test_the_first_sample_sets_the_press_counts_and_presses_nothing(self):
+        controls = ControlMap(HOLD_SEC)
+        assert controls.ready_answer(_controls(presses={CONFIRM: 7}), 0) is None
+        assert controls.ready_answer(_controls(presses={CONFIRM: 8}), 10) is ReadyAnswer.READY
+
+    def test_a_press_count_that_goes_down_or_restarts_presses_nothing(self):
+        """A page that loads again counts from 0."""
+        controls = _map()
+        assert controls.events(_controls(presses={CLUTCH: 1}), 0) == [Event.CLUTCH]
+        assert controls.events(_controls(presses={CLUTCH: 0}), 10) == []
+        assert controls.events(_controls(presses={CLUTCH: 1}), 20) == [Event.CLUTCH]
+        assert controls.events(_controls(presses={CLUTCH: 2}, restarted=True), 30) == []
+        assert controls.events(_controls(presses={CLUTCH: 3}), 40) == [Event.CLUTCH]
 
     def test_a_hold_does_not_count_the_time_the_controller_is_not_tracked(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(b=1.0), 0) == []
-        buttons.cancel_holds()
-        assert buttons.events(_buttons(b=1.0), 300_000_000) == []
-        assert buttons.events(_buttons(), 310_000_000) == []
-        assert buttons.events(_buttons(b=1.0), 320_000_000) == []
-        assert buttons.events(_buttons(b=1.0), 620_000_000) == [Event.COMPLETE]
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        controls.cancel_holds()
+        assert controls.events(_controls(CONFIRM), 300_000_000) == []
+        assert controls.events(_controls(), 310_000_000) == []
+        assert controls.events(_controls(CONFIRM), 320_000_000) == []
+        assert controls.events(_controls(CONFIRM), 620_000_000) == [Event.COMPLETE]
 
-    def test_with_answers_a_press_of_b_is_yes_and_of_the_stick_is_no_and_neither_press_holds(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(b=1.0), 0, answers=True) == [Event.YES]
-        assert buttons.events(_buttons(b=1.0), 300_000_000, answers=True) == []
-        assert buttons.events(_buttons(), 310_000_000) == []
-        assert buttons.events(_buttons(stick=1.0), 320_000_000, answers=True) == [Event.NO]
-        assert buttons.events(_buttons(stick=1.0), 700_000_000) == []
-        assert buttons.events(_buttons(b=1.0), 710_000_000) == []
+    def test_with_answers_a_press_of_confirm_is_yes_and_of_cancel_is_no_and_neither_press_holds(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0, answers=True) == [Event.YES]
+        assert controls.events(_controls(CONFIRM), 300_000_000, answers=True) == []
+        assert controls.events(_controls(), 310_000_000) == []
+        assert controls.events(_controls(CANCEL), 320_000_000, answers=True) == [Event.NO]
+        assert controls.events(_controls(CANCEL), 700_000_000) == []
+        assert controls.events(_controls(CONFIRM), 710_000_000) == []
 
-    def test_the_map_of_the_left_controller_reads_only_x(self):
-        buttons = _map(HOLD_SEC, buttons=(Button.X,))
-        assert buttons.ready_answer(_buttons(b=1.0), 0) is None
-        assert buttons.ready_answer(_buttons(stick=1.0), 10) is None
-        assert buttons.events(_buttons(a=1.0, b=1.0, stick=1.0), 20) == [Event.CLUTCH]
-        assert buttons.events(_buttons(a=1.0, b=1.0, stick=1.0), 1_000_000_000) == []
+    def test_an_answer_press_that_went_down_and_up_between_two_samples_does_not_stop_the_next_hold(self):
+        controls = _map()
+        assert controls.events(_controls(presses={CONFIRM: 1}), 0, answers=True) == [Event.YES]
+        assert controls.events(_controls(presses={CONFIRM: 1}), 10) == []
+        assert controls.events(_controls(CONFIRM, presses={CONFIRM: 2}), 20) == []
+        assert controls.events(_controls(CONFIRM, presses={CONFIRM: 2}), 320_000_000) == [Event.COMPLETE]
+
+    def test_a_device_with_only_the_clutch_gives_only_clutch_events(self):
+        controls = ControlMap(HOLD_SEC)
+        clutch_only = {CLUTCH: 0}
+        controls.observe(ControlSample(frozenset(), clutch_only), 0)
+        assert controls.ready_answer(ControlSample(frozenset(), clutch_only), 10) is None
+        assert controls.events(ControlSample(frozenset({CLUTCH}), {CLUTCH: 1}), 20) == [Event.CLUTCH]
+        assert controls.events(ControlSample(frozenset({CLUTCH}), {CLUTCH: 1}), 1_000_000_000) == []
 
 
 @pytest.fixture
@@ -547,6 +590,26 @@ class _Grasp(Policy):
         yield
         while True:
             yield Step({keys.TARGET_GRIP: self.grip}, runtime.time_ns + 10_000_000)
+
+
+@pytest.mark.parametrize('mode', [DROID_IMPEDANCE, None], ids=['impedance', 'native_law'])
+@pytest.mark.parametrize('takeover', [False, True], ids=['teleop', 'takeover'])
+def test_each_move_of_the_teleoperator_carries_the_control_mode_of_the_service(
+    socket_path: Path, runtime: Executor, mode: ControlModeType | None, takeover: bool
+):
+    served = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, control_mode=mode)
+    with served, _Headset(served) as headset:
+        operator = _policy(socket_path, takeover=takeover)
+        with _press_in_ready_wait(served, headset, b=1.0):
+            if takeover:
+                limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+                operator = SwitchHold(Dagger(_Grasp(), operator), (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit})
+            run = runtime.start(operator)
+        _drive_until(run, lambda _: served.phase is Phase.RUNNING)
+        headset.press(a=1.0)
+        move = _drive_until(run, _is_move)
+        assert move.commands[keys.ROBOT_COMMAND].mode == mode
+        run.close()
 
 
 def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
@@ -1114,16 +1177,19 @@ def test_with_leader_arms_each_arm_follows_its_leader_from_where_the_leader_meet
         run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
         pedal.hold(a=1.0)
         _assert_no_commands(run, LEADER_OBS)
+        assert (
+            Badge('Left waits: move the leader to the arm, 0.50 rad apart (release A: off)', TeleopService.WAIT_COLOUR)
+            in leader_service.view_text().lines
+        )
+        waits = np.all(leader_service.view(camera=False).image == TeleopService.WAIT_COLOUR, axis=-1)
+        assert waits[:, : VIEW_SIZE[0] - 1].any() and not waits[:, VIEW_SIZE[0] - 1 :].any(), 'the wait line wraps'
 
         leaders[left].joints = FOLLOWER_JOINTS[left] + 0.05
         step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
         np.testing.assert_allclose(_joints(step, left), FOLLOWER_JOINTS[left] + 0.05)
         assert step.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(ARM_GRIPS[left])
         assert ARM_COMMANDS[right] not in step.commands
-        assert (
-            Badge('Left on (release the pedal: off)', TeleopService.CONTROL_ON_COLOUR)
-            in leader_service.view_text().lines
-        )
+        assert Badge('Left on (release A: off)', TeleopService.CONTROL_ON_COLOUR) in leader_service.view_text().lines
 
         leaders[right].joints, leaders[right].grip = FOLLOWER_JOINTS[right], 0.9
         step = _drive_until(run, lambda step: ARM_COMMANDS[right] in step.commands, obs=LEADER_OBS)
@@ -1142,9 +1208,7 @@ def test_with_leader_arms_each_arm_follows_its_leader_from_where_the_leader_meet
         pedal.hold()
         _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
         assert not leader_service.state().control
-        assert (
-            Badge('Left off (hold the pedal: on)', TeleopService.CONTROL_OFF_COLOUR) in leader_service.view_text().lines
-        )
+        assert Badge('Left off (hold A: on)', TeleopService.CONTROL_OFF_COLOUR) in leader_service.view_text().lines
         _assert_no_commands(run, LEADER_OBS)
 
         pedal.buttons = _buttons(b=1.0)
@@ -1238,6 +1302,99 @@ def test_an_arm_meets_its_leader_only_while_it_takes_commands(
         run.close()
 
 
+def test_while_the_key_clutch_holds_the_wait_line_names_the_key_press_that_turns_the_arm_off(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=0.0,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
+        service.press_clutch_key()
+        _assert_no_commands(run, LEADER_OBS)
+        wait = Badge(
+            'Left waits: move the leader to the arm, 0.50 rad apart (press Space: off)', TeleopService.WAIT_COLOUR
+        )
+        assert wait in service.view_text().lines
+        run.close()
+
+
+def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_stops_the_arm_at_once(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    delay_sec, left = 0.6, keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=delay_sec,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        with pytest.raises(NoLeaderTrial):
+            service.press_clutch_key()
+        run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.sending = False
+
+        pressed_at = time.monotonic()
+        service.press_clutch_key()
+        clutch_in = service.state().key_clutch_in
+        assert clutch_in is not None and 0 < clutch_in <= delay_sec
+        _assert_no_commands(run, LEADER_OBS)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        assert time.monotonic() - pressed_at >= delay_sec
+        assert service.state().key_clutch_in == 0.0
+
+        service.press_clutch_key()
+        _drive_until(run, lambda step: not step.commands, seconds=0.3, obs=LEADER_OBS)
+        assert service.state().key_clutch_in is None
+        _assert_no_commands(run, LEADER_OBS)
+        run.close()
+
+
+def test_a_release_and_a_press_of_the_clutch_key_between_two_frames_make_the_arm_meet_its_leader_again(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=0.0,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.sending = False
+        service.press_clutch_key()
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        service.press_clutch_key()
+        service.press_clutch_key()
+        moved = FOLLOWER_JOINTS[left] + 0.05
+        leaders[left].joints = moved
+        _drive_until(
+            run,
+            lambda step: ARM_COMMANDS[left] in step.commands and np.allclose(_joints(step, left), moved),
+            obs=LEADER_OBS,
+        )
+        run.close()
+
+
 @pytest.mark.parametrize('offset', [0.09, -0.09])
 def test_the_first_target_after_a_meet_and_after_a_busy_move_is_within_the_meet_distance_of_the_arm(
     leader_service: TeleopService,
@@ -1256,6 +1413,53 @@ def test_the_first_target_after_a_meet_and_after_a_busy_move_is_within_the_meet_
             step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
             assert np.abs(_joints(step, left) - FOLLOWER_JOINTS[left]).max() <= 0.1
             _drive_until(run, lambda step: ARM_COMMANDS[left] not in step.commands, obs=_with_status(RobotStatus.BUSY))
+        run.close()
+
+
+def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader_trial(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    presses = dict.fromkeys(Control, 0)
+
+    def send(*down: Control, press: Control | None = None) -> None:
+        """A sample of the pedal with ``down`` down, after a press of ``press``."""
+        if press is not None:
+            presses[press] += 1
+        leader_service.take_controls(ControlSample(frozenset(down), dict(presses)))
+
+    def ready() -> None:
+        _until_phase(leader_service, Phase.READY_WAIT, seconds=60)
+        send()
+        send(CONFIRM, press=CONFIRM)
+        send()
+
+    with _in_thread(ready):
+        run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
+    send(CLUTCH, press=CLUTCH)
+    _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+    send()
+    _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
+    send(CONFIRM, press=CONFIRM)
+    time.sleep(2 * HOLD_SEC)
+    send(CONFIRM)
+    _, end = _drive(run, 2.0, LEADER_OBS)
+    assert end is PolicyEnd.COMPLETE
+
+
+def test_each_joint_target_of_a_leader_arm_carries_the_control_mode_of_the_service(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    address = ServedUnixSocket(socket_path)
+    served = TeleopService(address, 60.0, 60.0, HOLD_SEC, leaders=leaders, control_mode=DROID_IMPEDANCE)
+    with served, _pedal(served) as pedal:
+        run = _readied_run(served, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        move = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        assert move.commands[ARM_COMMANDS[left]].mode == DROID_IMPEDANCE
         run.close()
 
 
@@ -1356,6 +1560,24 @@ def test_a_service_with_leader_arms_refuses_a_takeover_and_a_session_of_other_ar
     with pytest.raises(RuntimeError, match=error):
         _client(socket_path, query).new_session()
     assert leader_service.phase is Phase.IDLE
+
+
+def test_a_leader_trial_names_the_controls_by_the_names_it_is_given(
+    socket_path: Path, leaders: dict[str | None, _Leader], connect: Callable[..., Any]
+):
+    names = {CLUTCH: PedalPosition.CENTRE, CONFIRM: PedalPosition.RIGHT}
+    with TeleopService(
+        ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names=names
+    ) as served:
+        connect(socket_path, session_query(arms='BIMANUAL'))
+        _until_phase(served, Phase.READY_WAIT)
+        assert served.view_text().lines == ('Human trial', 'Press the right pedal: Ready')
+        served.cancel_ready_wait()
+
+
+def test_a_leader_service_refuses_control_names_with_no_clutch(socket_path: Path, leaders: dict[str | None, _Leader]):
+    with pytest.raises(ValueError, match='must name the clutch and confirm'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names={})
 
 
 def test_a_service_with_leader_arms_refuses_the_contact_buzz(socket_path: Path, leaders: dict[str | None, _Leader]):
@@ -1892,7 +2114,7 @@ def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_an
     counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     buzzes = RecordingEmitter[dict[str, int]]()
     bridge.buzz._bind(buzzes, clock=SystemClock())
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -1920,7 +2142,7 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
     counts = [{webxr.LEFT: 0, webxr.RIGHT: 0}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     port = free_port()
     served = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
     with pimm.World() as world:
@@ -2067,31 +2289,31 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
     assert {telemetry.component_name(_TELEOP_STACK), telemetry_keys.SPAN_POLICY_INFER} <= names
 
 
-class TestButtonsBetweenTrials:
-    def test_a_button_released_after_the_trial_presses_again_in_the_next(self):
-        buttons = ButtonMap(HOLD_SEC)
-        buttons.events(_buttons(b=1.0), 0)
-        assert buttons.events(_buttons(b=1.0), 500_000_000) == [Event.COMPLETE]
-        buttons.observe(_buttons(), 600_000_000)
-        assert buttons.ready_answer(_buttons(b=1.0), 700_000_000) is ReadyAnswer.READY
+class TestControlsBetweenTrials:
+    def test_a_control_released_after_the_trial_presses_again_in_the_next(self):
+        controls = ControlMap(HOLD_SEC)
+        controls.events(_controls(CONFIRM), 0)
+        assert controls.events(_controls(CONFIRM), 500_000_000) == [Event.COMPLETE]
+        controls.observe(_controls(), 600_000_000)
+        assert controls.ready_answer(_controls(CONFIRM), 700_000_000) is ReadyAnswer.READY
 
-    def test_a_button_held_from_the_last_trial_is_no_ready(self):
-        buttons = ButtonMap(HOLD_SEC)
-        buttons.observe(_buttons(b=1.0), 0)
-        assert buttons.ready_answer(_buttons(b=1.0), 100_000_000) is None
+    def test_a_confirm_held_from_the_last_trial_is_no_ready(self):
+        controls = ControlMap(HOLD_SEC)
+        controls.observe(_controls(CONFIRM), 0)
+        assert controls.ready_answer(_controls(CONFIRM), 100_000_000) is None
 
-    def test_a_stick_held_from_the_last_trial_gives_no_give_up_in_the_next(self):
-        buttons = ButtonMap(HOLD_SEC)
-        assert buttons.events(_buttons(stick=1.0), 0) == []
-        buttons.observe(_buttons(stick=1.0), 100_000_000)
-        assert buttons.ready_answer(_buttons(stick=1.0, b=1.0), 500_000_000) is ReadyAnswer.READY
-        assert buttons.events(_buttons(stick=1.0), 900_000_000) == []
+    def test_a_cancel_held_from_the_last_trial_gives_no_give_up_in_the_next(self):
+        controls = ControlMap(HOLD_SEC)
+        assert controls.events(_controls(CANCEL), 0) == []
+        controls.observe(_controls(CANCEL), 100_000_000)
+        assert controls.ready_answer(_controls(CANCEL, CONFIRM), 500_000_000) is ReadyAnswer.READY
+        assert controls.events(_controls(CANCEL), 900_000_000) == []
 
-    def test_a_stick_held_into_the_ready_wait_gives_no_give_up_in_the_trial(self):
-        buttons = ButtonMap(HOLD_SEC)
-        assert buttons.events(_buttons(stick=1.0), 0) == []
-        assert buttons.ready_answer(_buttons(stick=1.0, b=1.0), 500_000_000) is ReadyAnswer.READY
-        assert buttons.events(_buttons(stick=1.0), 900_000_000) == []
+    def test_a_cancel_held_into_the_ready_wait_gives_no_give_up_in_the_trial(self):
+        controls = ControlMap(HOLD_SEC)
+        assert controls.events(_controls(CANCEL), 0) == []
+        assert controls.ready_answer(_controls(CANCEL, CONFIRM), 500_000_000) is ReadyAnswer.READY
+        assert controls.events(_controls(CANCEL), 900_000_000) == []
 
 
 def _raw_connection(socket_path: Path):
@@ -2259,7 +2481,7 @@ def test_each_takeover_waits_for_ready_and_only_takeovers_get_the_installed_lice
 def test_takeover_waits_for_ready_with_a_tracked_right_controller(service, socket_path, connect, loss):
     connection = connect(socket_path, session_query(takeover=True))
     _until_phase(service, Phase.READY_WAIT)
-    assert 'B: Ready. The model starts.' in service.view_text().lines
+    assert 'Press B: Ready. The model starts.' in service.view_text().lines
     _take(service, _buttons())
     if loss == 'silence':
         _go_silent(service)
@@ -3370,7 +3592,7 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
         return service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
 
     monkeypatch.setattr(service, 'view', view)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
     bridge.controller_positions._bind(ManualCommandReceiver())
@@ -3392,7 +3614,7 @@ def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     monkeypatch.setattr(service, 'camera_feeds', lambda: {keys.EXTERIOR_IMAGE: service_module.CameraFeed(9.5, 0.04)})
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
     for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
@@ -3402,7 +3624,7 @@ def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path
     loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), clock)
     with caplog.at_level(logging.INFO, logger=command.__name__):
         next(loop)
-        now[0] = command._Headset.FEED_LOG_SEC
+        now[0] = command._Bridge.FEED_LOG_SEC
         next(loop)
         next(loop)
     assert [record.getMessage() for record in caplog.records] == [
@@ -3416,7 +3638,7 @@ def _bridge_on_a_fake_clock(socket_path, monkeypatch, view_fps):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     image_count = [0]
     monkeypatch.setattr(service, 'shown_image_count', lambda: image_count[0])
-    bridge = command._Headset(service, view_fps=view_fps)
+    bridge = command._Bridge(service, view_fps=view_fps)
     views = RecordingEmitter[np.ndarray]()
     bridge.view._bind(views, clock=SystemClock())
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -3489,7 +3711,7 @@ def test_the_headset_bridge_takes_the_camera_that_the_page_chose_and_logs_a_came
     socket_path, camera, chosen
 ):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, cameras=[keys.WRIST_IMAGE])
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent = RecordingEmitter[dict]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
@@ -3507,7 +3729,7 @@ def test_the_headset_bridge_takes_the_camera_that_the_page_chose_and_logs_a_came
 @pytest.mark.parametrize('view_fps', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_view_rate_that_is_not_finite_and_positive_is_refused(socket_path, view_fps):
     with pytest.raises(ValueError, match='view_fps must be finite and positive'):
-        command._Headset(TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC), view_fps)
+        command._Bridge(TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC), view_fps)
 
 
 @pytest.mark.parametrize(
@@ -3735,11 +3957,12 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
     # Only the initial Ready counted a B press. A delayed final sample can neither answer Yes nor ready another trial.
     sample = page.completion
     assert sample is not None and sample.presses[Button.B] == 1
-    mapping = _map(HOLD_SEC)
-    mapping.observe(replace(sample, values=_buttons().values), 0)
-    assert mapping.events(sample, 0, answers=True) == []
-    assert mapping.events(sample, 300_000_000) == []
-    assert mapping.ready_answer(sample, 400_000_000) is None
+    headset = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    mapping = _map()
+    mapping.observe(headset.sample(replace(sample, values=_buttons().values)), 0)
+    assert mapping.events(headset.sample(sample), 0, answers=True) == []
+    assert mapping.events(headset.sample(sample), 300_000_000) == []
+    assert mapping.ready_answer(headset.sample(sample), 400_000_000) is None
     assert end is PolicyEnd.COMPLETE
     selected = (step for step in steps if step.outputs[CONTROL_SOURCE] != NO_SOURCE)
     intervals = [
@@ -5245,7 +5468,7 @@ def _poll_through_the_stream(service: TeleopService, polls: list[list[dict]]) ->
     headset bridge of ``service`` read the signals of the ``WebXR`` once after each group. Each signal keeps only its
     last value."""
     served = WebXR(port=0, use_https=False, pairing_key=PAIRING_KEY)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     bridge.page_input._bind(ManualCommandReceiver())
     for emitter in (bridge.buzz, bridge.page_state, bridge.view):
         emitter._bind(RecordingEmitter(), clock=SystemClock())
@@ -5331,7 +5554,7 @@ def test_the_headset_page_bends_only_the_trigger_of_a_quest_controller(case, ben
 
 def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(socket_path):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
@@ -5364,7 +5587,7 @@ def test_the_headset_bridge_sends_the_stereo_layout_of_its_view_in_the_page_stat
     image = np.zeros((240, 800, 3), np.uint8)
     layout = service_module.StereoLayout(90.0, (320, 240), 30.0)
     monkeypatch.setattr(service, 'view', lambda camera, task: service_module.HeadsetView(image, layout))
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
@@ -5379,7 +5602,7 @@ def test_the_headset_bridge_sends_the_stereo_layout_of_its_view_in_the_page_stat
 
 def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socket_path):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 60.0, HOLD_SEC)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent = RecordingEmitter[dict]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
@@ -5420,7 +5643,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
     # two samples can come more than 0.5 s apart. Then control goes off for the rest of the trial, so the silence limit
     # is long too.
     service = TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=HOLD_SEC)
-    headset = command._Headset(service)
+    headset = command._Bridge(service)
     with service, pimm.World() as world, ThreadPoolExecutor(max_workers=3) as pool:
         world.connect(webxr.controller_positions, headset.controller_positions)
         world.connect(webxr.buttons, headset.buttons)
