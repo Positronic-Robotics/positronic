@@ -200,19 +200,21 @@ tasks and the endpoint kinds it may use. The platform refuses a `nebius_competit
 states a `private_eval` on the command line.
 
 `rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
-`yam`, a bimanual YAM, `trossen`, a bimanual Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator,
-`robolab`, the RoboLab simulator, or `abc`, the ABC simulator. The client refuses every other name, and the
-refusal lists these six. `RigShape.is_real_robot` is true for a real robot and false for a simulator.
+`yam`, a bimanual YAM, `yam_d405`, a bimanual YAM with Intel RealSense D405 cameras, `trossen`, a bimanual
+Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, or `abc`, the
+ABC simulator. The client refuses every other name, and the refusal lists these seven.
+`RigShape.is_real_robot` is true for a real robot and false for a simulator. `RigShape.arms` names the shape
+whose arms a rig of that shape has: `yam` for `yam_d405`, and the shape itself for each other shape.
 A plan that names none runs on a `franka`. The platform picks the rig of that shape. A plan that names an eval runs on the
 embodiment the eval pins, and it is refused when it names a `rig_shape` other than `franka`. The
 platform runs every task of a plan on the rig its `rig_shape` names. Each task in `catalog.tasks` lists the shapes it runs on in
-`embodiments`. A plan that states its tasks is refused when its `rig_shape` is not one of a task's
+`embodiments`. A plan that states its tasks is refused when the `arms` of its `rig_shape` is not one of a task's
 `embodiments`, and the error names the task and the shapes it accepts. So a plan of two-arm tasks
-states `rig_shape: yam`.
+states `rig_shape: yam`, or `rig_shape: yam_d405` for the same arms with D405 cameras.
 
 ```yaml
 request_type: {type: private_eval, org: acme}
-rig_shape: franka                        # franka | yam | molmospaces | robolab | abc | trossen
+rig_shape: franka                        # franka | yam | yam_d405 | molmospaces | robolab | abc | trossen
 tasks:
   - eight-spoons-into-grey-tote          # a bare id takes the plan's endpoints and counts
   - task_id: marker-in-mug               # a mapping overrides for that task alone
@@ -245,7 +247,8 @@ ABC sim; or a `yam_<reach>_<height>` pose. The reach (`near`, `mid`, `far`) says
 the grippers sit, and the height (`low`, `raised`, `high`) says how high they sit:
 `yam_near_high`, `yam_near_raised`, `yam_mid_low`, `yam_far_low` and `yam_far_raised`.
 `droid_reset` is a `franka` pose. `abc_init` and each `yam_<reach>_<height>` pose are `yam`
-poses, one per arm. A plan that names none takes the pose of each task's catalogue entry.
+poses, one per arm, and a `yam_d405` plan takes them too. A plan that names none takes the pose of
+each task's catalogue entry.
 
 An endpoint states where its policy comes from (`kind`) and the wire a session runs over (`wire`).
 Every kind names its wire. There is no default.
@@ -406,6 +409,13 @@ the report and the replay as plain lines.
 as the account that filed the plan, or as a member of the organization it was filed for: it gives a
 signed URL for each file. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
+
+Each row of `submissions.list` carries `kind`, `sim` or `rig`, and `success`: the judged episodes and the
+successful ones. `provisional` is true while the run is not done. A rig plan with a report also carries `change`,
+its success rate minus the rate of the earlier plan that the report compares with, in percentage points. The row
+also carries `reason`, `report`, `replay` and `report_versions`, the delivered reports of a rig plan, oldest first. Each view of
+`submissions.get` carries the same row in `summary`. A platform that does not send these fields leaves them absent.
+`positronic eval list` and `positronic eval status` print the success and the change.
 
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
 `episodes_total`, and for each task the count per endpoint, the cap, the preset, each side, the

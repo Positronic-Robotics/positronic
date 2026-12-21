@@ -44,7 +44,18 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
-from ..heat import Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
+from ..heat import (
+    Hold,
+    MissedPark,
+    Overheat,
+    PoweredOff,
+    Stop,
+    StopRule,
+    StopWords,
+    hold_off,
+    open_between_holds,
+    overheat_fault,
+)
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
@@ -1563,22 +1574,26 @@ class _Arm(DriverRun[command.CommandType]):
             return
         self._shutting_down = True
         self._readings_withheld = withhold_readings
-        hold_target = None
-        try:
-            joints, grip, failure = yield from self.park(self.read_grip(self.observations()), interrupt_on_stop=False)
-            if failure is None:
-                if self._arm_to_arm is not None:
-                    self._arm_to_arm.finish()
-                return
-            hold_target = joints, grip
-        # rules-allow: swallowed-error — a failure before a verified park keeps the torque on, unless the loop stopped
-        except Exception:
-            if self._loop_stopped():
-                self._let_go_unparked()
-                return
-            self.moves.errored = True
-            logger.exception('Could not verify parking; keeping the arm powered')
-        yield from self._block_shutdown(hold_target)
+
+        def park() -> Generator[pimm.Command, None, Hold | None]:
+            # rules-allow: swallowed-error — a failure before a verified park keeps the torque on, unless the loop stops
+            try:
+                grip = self.read_grip(self.observations())
+                joints, grip, failure = yield from self.park(grip, interrupt_on_stop=False)
+            except Exception:
+                if self._loop_stopped():
+                    self._let_go_unparked()
+                    return None
+                self.moves.errored = True
+                logger.exception('Could not verify parking; keeping the arm powered')
+                return lambda: self._block_shutdown(None)
+            if failure is not None:
+                return lambda: self._block_shutdown((joints, grip))
+            if self._arm_to_arm is not None:
+                self._arm_to_arm.finish()
+            return None
+
+        yield from self._stops.park_then_let_go(park)
 
     def _reserved(
         self, q: np.ndarray, asked: np.ndarray, target: np.ndarray
@@ -1891,7 +1906,7 @@ class Robot(ParkingArm):
         # False, it opens the chain, moves the arm to the start pose and answers those calls. An arm that does not reach
         # the parking pose stays powered where it stopped and reads ERROR.
         self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
-        self._stops = StopRule(_WORDS, heat_limits, self.power_off, MotorsHot)
+        self._stops = StopRule(_WORDS, heat_limits, self.power_off, MotorsHot, MissedPark.BLOCK)
         # Off until a message says otherwise; a stream of world poses runs on the servo where it was on as the stream
         # started (``yam/README.md``).
         self.servo_on = pimm.DefaultingReceiver[bool](self, default=False)

@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from positronic.drivers.roboarm.guard import Attachment
     from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
+    from positronic.drivers.roboarm.trossen import heat as trossen_heat
+    from positronic.drivers.roboarm.trossen import pace as trossen_pace
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
@@ -47,12 +49,15 @@ if TYPE_CHECKING:
 def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = ()):
     """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras. static_meta records the ``meta`` of each camera
     under its image signal. ``depth`` names the image keys of the cameras whose depth images the embodiment observes,
-    each under its depth key (``keys.depth_of``). Each of these cameras needs a depth mode."""
+    each as the output ``keys.DEPTH`` of its camera. Each of these cameras needs a depth mode."""
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(gripper.grip, None),
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
-        **{keys.depth_of(name): Observation(cameras[name].depth, Serializers.camera_images) for name in depth},
+        **{
+            keys.camera_output(name, keys.DEPTH): Observation(cameras[name].depth, Serializers.camera_images)
+            for name in depth
+        },
     }
     commands = {
         keys.ROBOT_COMMAND: Command(robot_arm.commands, Serializers.robot_command),
@@ -217,6 +222,9 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
         keys.RIGHT_ARM: [0.35, -0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)],
     },
     guard={keys.LEFT_ARM: cfn.Config(Guard), keys.RIGHT_ARM: cfn.Config(Guard)},
+    park_after_idle_s=60.0,
+    heat_limits=positronic.cfg.hardware.roboarm.trossen_heat_limits,
+    pace=positronic.cfg.hardware.roboarm.trossen_pace,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
         keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
@@ -229,12 +237,16 @@ def trossen(
     right_ip: str,
     mounts: dict[str, list[float]],
     guard: dict[str, Guard | None],
+    park_after_idle_s: float | None,
+    heat_limits: 'trossen_heat.HeatLimits',
+    pace: 'trossen_pace.PaceLimits',
     cameras: Mapping[str, Any],
 ):
     """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
 
     The base of each arm stands at ``mounts[side]``, a mount as ``mount_pose`` reads it, and ``guard[side]`` is its
-    workspace guard (see ``trossen.Robot``).
+    workspace guard (see ``trossen.Robot``). ``heat_limits`` are the motor temperatures at which each arm stops, and
+    opens again. Each arm parks at rest after ``park_after_idle_s`` with no command, and ``pace`` sets its speed limits.
     """
     from positronic.drivers.roboarm.trossen import driver as trossen_driver
 
@@ -244,6 +256,9 @@ def trossen(
             positronic.cfg.hardware.roboarm.TROSSEN_NOMINAL_JOINTS,
             base_pose=mount_pose(mounts[side]),
             guard=guard[side],
+            park_after_idle_s=park_after_idle_s,
+            heat_limits=heat_limits,
+            pace=pace,
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }

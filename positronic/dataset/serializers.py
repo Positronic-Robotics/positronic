@@ -5,6 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
+from positronic.drivers.camera import CameraFrame
 from positronic.drivers.roboarm import BoxSide, RobotStatus, Setpoint, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
@@ -128,8 +129,11 @@ class Serializers:
         return Serializers.robot_command(value) if isinstance(value, CommandType) else value
 
     @staticmethod
-    def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray:
-        """Extract array from NumpySMAdapter for storage."""
+    def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray | dict[str, np.ndarray]:
+        """The image of a camera. A ``CameraFrame`` gives its primary output under the signal name, and each other
+        output under the key of that output."""
+        if isinstance(data, CameraFrame):
+            return {'': data.array, **{keys.output_suffix(name): output for name, output in data.outputs.items()}}
         return data.array
 
 

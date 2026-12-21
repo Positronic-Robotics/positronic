@@ -273,7 +273,14 @@ def _check_yam_batch(num_envs: int) -> None:
     measured = env._measured_q().cpu().numpy().reshape(num_envs, -1)
     assert len(out[protocol.SLOTS]) == num_envs, f'the step answered {len(out[protocol.SLOTS])} of {num_envs} clones'
     for slot, frame in enumerate(out[protocol.SLOTS]):
-        assert frame.keys() == {protocol.FRAME_OBS, protocol.FRAME_DONE, protocol.FRAME_SUCCESS}, sorted(frame)
+        assert frame.keys() == {
+            protocol.FRAME_OBS,
+            protocol.FRAME_DONE,
+            protocol.FRAME_SUCCESS,
+            protocol.FRAME_REWARD,
+            protocol.FRAME_TERMINATED,
+            protocol.FRAME_TRUNCATED,
+        }, sorted(frame)
         obs = frame[protocol.FRAME_OBS]
         observed = np.concatenate([obs[protocol.arm_channel(protocol.OBS_JOINT_POS, side)] for side in yam_spec.SIDES])
         nearest = int(np.argmin(np.abs(measured - observed).max(axis=1)))

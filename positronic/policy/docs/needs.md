@@ -89,14 +89,25 @@ The run gives the helpers: none
 A policy that learns its needs only as it starts writes its `needs` entry with `runtime.set_metadata` once,
 before its first yield. Only one run on a runtime may write `needs`: a second write replaces the first.
 `RemotePolicy` writes the needs that its server and the declared client stack state, as one entry, when its session
-opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read. Some observations
-travel on ask: those whose key starts with a prefix of `keys.ON_ASK_PREFIXES`, which holds `keys.DEPTH_PREFIX`. The
-declared stack, and so the server, gets one only where those needs name its key.
-Where those needs name an image (a key that starts with `keys.IMAGE_PREFIX`), each image travels on ask too. A server
-whose needs name no image gets every image. `image_observation` states the cameras that it reads as needs, so a server
-whose codec or client stack holds it gets only those cameras. A codec that reads another camera must state it too, with
-`observations_entry`.
+opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
 Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
+
+Each output of a camera travels on ask (`keys.travels_on_ask`), for example a depth image or a right stereo view. So
+does the meta of a camera, `camera_meta.<camera>`. The declared stack, and so the server, gets an output or a meta only
+where those needs name its key. The key of a camera does not ask
+for its outputs. Where those needs name a camera (`keys.is_camera`), each camera travels on ask too:
+
+| The needs name | Of the cameras and their outputs, the server gets |
+|---|---|
+| no camera and no output | every camera, and no output |
+| `image.exterior` | `image.exterior` |
+| `image.exterior.depth` | every camera, and `image.exterior.depth` |
+| `image.exterior.right` | every camera, and `image.exterior.right` |
+| `image.exterior` and `image.exterior.right` | `image.exterior` and `image.exterior.right` |
+
+[Signals of a camera](../../CAMERA_OUTPUTS.md) gives the keys of the outputs. `image_observation` states the cameras
+that it reads as needs, so a server whose codec or client stack holds it gets only those cameras. A codec that reads
+another camera or an output must state it too, with `observations_entry`.
 
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
 it reads the pose frames. It checks the keys of the first observation before it gives that observation to the
