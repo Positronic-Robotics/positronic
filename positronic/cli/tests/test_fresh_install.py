@@ -231,6 +231,7 @@ DOCUMENTED_COMMANDS = {
         'run',
         '--eval=fake.smoke',
         '--policy-image=org/policy:v1',
+        '--org=acme',
     ],
     'eval-run-on-the-rig': [
         'uv',
@@ -261,13 +262,7 @@ DOCUMENTED_COMMANDS = {
         'positronic/cli/examples/walkthrough.py',
         '--eval=fake.smoke',
         '--policy-image=org/policy@sha256:abc',
-    ],
-    'submit-sample': [
-        'uv',
-        'run',
-        'positronic/cli/examples/nebius_competition/submit_sample.py',
-        '--eval=fake.smoke',
-        '--policy-image=org/policy@sha256:abc',
+        '--org=acme',
     ],
     'standings-list': ['uv', 'run', 'positronic/cli/examples/nebius_competition/standings.py'],
     'standings-board': ['uv', 'run', 'positronic/cli/examples/nebius_competition/standings.py', '--board=fake.smoke'],

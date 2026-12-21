@@ -31,7 +31,10 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS, bundled_trossen_model
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
+from positronic.drivers.roboarm.trossen import heat as trossen_heat
+from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.yam import driver as yam_driver
+from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.tests import vendor_stubs
 from positronic.eval import Embodiment, mount_vector, rig_config_meta
 from positronic.eval import keys as eval_keys
@@ -94,7 +97,7 @@ def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
     assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
 
 
-def test_the_droid_observes_the_depth_of_each_named_camera_under_its_depth_key():
+def test_the_droid_observes_the_depth_of_each_named_camera_as_an_output_of_the_camera():
     cameras = {
         name: SimpleNamespace(frame=MagicMock(), depth=MagicMock(), ready=MagicMock(), meta={})
         for name in (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
@@ -103,8 +106,9 @@ def test_the_droid_observes_the_depth_of_each_named_camera_under_its_depth_key()
     built = embodiment.droid.target(MagicMock(), MagicMock(), cameras, depth=(keys.EXTERIOR_IMAGE,))
 
     assert isinstance(built, Embodiment)
-    assert built.observations[keys.EXTERIOR_DEPTH].source is cameras[keys.EXTERIOR_IMAGE].depth
-    assert keys.depth_of(keys.WRIST_IMAGE) not in built.observations
+    depth = built.observations[keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)]
+    assert depth.source is cameras[keys.EXTERIOR_IMAGE].depth
+    assert keys.camera_output(keys.WRIST_IMAGE, keys.DEPTH) not in built.observations
 
 
 def test_a_single_arm_yam_records_the_meta_of_each_camera_under_its_image_signal():
@@ -127,7 +131,7 @@ ZED_FIXTURES = Path(zed_uvc.__file__).parent / 'tests' / 'fixtures'
 ZED_MINI_SERIAL, ZED_2I_SERIAL = 10000001, 20000001
 
 
-def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_and_camera_matrix_of_each_camera(
+def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_serial_calibration_and_camera_matrix_of_each_camera(
     monkeypatch, tmp_path
 ):
     monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
@@ -151,6 +155,7 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_
         'uvc',
         ZED_2I_SERIAL,
     )
+    assert (wrist['model'], exterior['model']) == ('zed_m', None)
     assert (wrist['calibration']['left']['model'], exterior['calibration']['left']['model']) == ('fisheye', 'rational')
     assert wrist['rectification']['camera'] == {
         'resolution': 'hd720',
@@ -200,7 +205,9 @@ def test_a_yambox_with_d405_cameras_records_and_readies_a_d405_for_each_camera_o
     assert names <= set(built.ready_handlers)
 
 
-def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_and_the_stream_of_each_camera(monkeypatch, tmp_path):
+def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_the_model_and_the_stream_of_each_camera(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     for serial_env, serial in D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
@@ -213,6 +220,7 @@ def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_and_the_strea
     assert recorded.static[CAMERAS] == {
         name: {
             'device': camera.D405_COLOR_DEVICE.format(serial=serial),
+            'model': 'realsense_d405',
             'width': 640,
             'height': 480,
             'fps': 30,
@@ -287,6 +295,31 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
 
 
+def test_each_yam_arm_stops_at_the_heat_limits_of_its_config(monkeypatch: pytest.MonkeyPatch):
+    limits: dict[str, yam_heat.HeatLimits] = {}
+
+    def robot(channel: str, *, heat_limits: yam_heat.HeatLimits, **_: object) -> MagicMock:
+        limits[channel] = heat_limits
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    hotter = {'heat_limits.rotor_stop_c': 85.0, 'heat_limits.resume_c': 55.0}
+    embodiment.yam_bimanual.override(cameras={}, **hotter).instantiate()
+    roboarm.yam.override(channel='can2', **hotter).instantiate()
+
+    expected = yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=55.0)
+    assert limits == {'can0': expected, 'can1': expected, 'can2': expected}
+    assert roboarm.yam_heat_limits.instantiate() == yam_heat.DEFAULT_HEAT_LIMITS
+
+
+def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
+    arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
+
+    built = embodiment.bimanual('bimanual', arms, {})
+
+    assert built.idle_park_inputs == tuple(arms[side].idle_park_on for side in keys.BIMANUAL_ARMS)
+
+
 def test_bimanual_records_the_rotation_of_each_arm_base():
     facing = geom.Transform3D(np.array([0.6, 0.0, 0.3]), geom.Rotation.from_quat([0.0, 0.0, 0.0, 1.0]))
     arms = {keys.LEFT_ARM: MagicMock(base_pose=geom.Transform3D.identity), keys.RIGHT_ARM: MagicMock(base_pose=facing)}
@@ -337,6 +370,92 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(built.ready_handlers) == {*arm_channels, *TROSSEN_D405_SERIALS}
     rig = trossen_eval.bimanual.override(embodiment=built).instantiate()
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
+
+
+def test_each_trossen_arm_takes_the_heat_limits_the_pace_and_the_idle_park_time_of_its_config(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    taken: dict[str, dict[str, object]] = {}
+
+    def robot(ip: str, *_: object, **settings: object) -> MagicMock:
+        taken[ip] = {name: settings[name] for name in ('heat_limits', 'pace', 'park_after_idle_s')}
+        return MagicMock()
+
+    monkeypatch.setattr(trossen_driver, 'Robot', robot)
+    rig = {'heat_limits.rotor_stop_c': 75.0, 'pace.move_speed': 0.3, 'park_after_idle_s': 30.0}
+    embodiment.trossen.override(cameras={}, **rig).instantiate()
+
+    expected = {
+        'heat_limits': trossen_heat.HeatLimits(rotor_stop_c=75.0, mos_stop_c=80.0, resume_c=60.0),
+        'pace': trossen_pace.PaceLimits(move_speed=0.3),
+        'park_after_idle_s': 30.0,
+    }
+    assert taken == {'192.168.1.4': expected, '192.168.1.5': expected}
+    assert roboarm.trossen_heat_limits.instantiate() == trossen_heat.DEFAULT_HEAT_LIMITS
+    assert roboarm.trossen_pace.instantiate() == trossen_pace.DEFAULT_PACE_LIMITS
+
+
+def test_the_rig_config_of_a_trossen_arm_records_each_heat_level_speed_limit_and_idle_park_time_with_no_override():
+    trossen = rig_config_meta(embodiment.trossen)[eval_keys.RIG_CONFIG]
+    yam = rig_config_meta(embodiment.yam_bimanual)[eval_keys.RIG_CONFIG]
+
+    assert {trossen['heat_limits'][level] for level in ('rotor_stop_c', 'mos_stop_c', 'resume_c')} == {80.0, 60.0}
+    assert trossen['pace']['move_speed'] == trossen_pace.DEFAULT_PACE_LIMITS.move_speed
+    assert trossen['park_after_idle_s'] == yam['park_after_idle_s'] == 60.0
+
+
+def test_the_trossen_arms_park_when_idle_only_between_episodes(monkeypatch: pytest.MonkeyPatch):
+    for serial_env, serial in TROSSEN_D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
+
+    built = embodiment.trossen.instantiate()
+
+    left, right = (system for system in built.control_systems if isinstance(system, trossen_driver.Robot))
+    assert built.idle_park_inputs == (left.idle_park_on, right.idle_park_on)
+
+
+YAM_ZED_MODELS = {
+    keys.EXTERIOR_IMAGE: 'zed_x',
+    keys.WRIST_LEFT_IMAGE: 'zed_xone_gs',
+    keys.WRIST_RIGHT_IMAGE: 'zed_xone_gs',
+}
+FRANKA_ZED_SERIAL_ENVS = (
+    camera.FRANKA_WRIST_ZED_SERIAL_ENV,
+    camera.FRANKA_LEFT_ZED_SERIAL_ENV,
+    camera.FRANKA_RIGHT_ZED_SERIAL_ENV,
+)
+FRANKA_FAKES = {'robot_arm': roboarm.franka_fake, 'gripper': gripper.robotiq_fake}
+
+
+@pytest.mark.parametrize(
+    ('rig', 'models'),
+    [
+        (embodiment.yam_bimanual, YAM_ZED_MODELS),
+        (embodiment.yam_bimanual_yambox, YAM_ZED_MODELS),
+        (embodiment.yam_bimanual_yambox_d405, dict.fromkeys(D405_SERIALS, 'realsense_d405')),
+        (embodiment.trossen, dict.fromkeys(TROSSEN_D405_SERIALS, 'realsense_d405')),
+        (embodiment.droid.override(**FRANKA_FAKES), {keys.WRIST_IMAGE: 'zed_m', keys.EXTERIOR_IMAGE: None}),
+        (
+            embodiment.droid_3cam.override(**FRANKA_FAKES),
+            {keys.WRIST_IMAGE: 'zed_m', keys.EXTERIOR_IMAGE: None, keys.EXTERIOR_IMAGE_2: None},
+        ),
+    ],
+    ids=['yam_bimanual', 'yam_bimanual_yambox', 'yam_bimanual_yambox_d405', 'trossen', 'droid', 'droid_3cam'],
+)
+def test_the_statics_of_each_rig_name_the_model_of_each_camera(
+    monkeypatch: pytest.MonkeyPatch, rig: cfn.Config, models: dict[str, str | None]
+):
+    for serial_env, serial in (*D405_SERIALS.values(), *TROSSEN_D405_SERIALS.values()):
+        monkeypatch.setenv(serial_env, serial)
+    for serial_env in FRANKA_ZED_SERIAL_ENVS:
+        monkeypatch.setenv(serial_env, '11')
+    monkeypatch.delenv(camera.FRANKA_ZED_DRIVER_ENV, raising=False)
+    monkeypatch.delenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, raising=False)
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+
+    cameras = rig.instantiate().static_meta[CAMERAS]
+
+    assert {name: meta['model'] for name, meta in cameras.items()} == models
 
 
 def test_a_point_ahead_of_each_trossen_arm_lies_between_the_arms():
@@ -410,15 +529,20 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
+            heat_limits=MagicMock(),
             stream=MagicMock(),
             motion=MagicMock(),
             obstacles=MagicMock(),
+            attachments=(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(
             '192.168.1.4',
             '192.168.1.5',
             mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),
             guard=dict.fromkeys(keys.BIMANUAL_ARMS),
+            park_after_idle_s=None,
+            heat_limits=MagicMock(),
+            pace=MagicMock(),
             cameras={},
         ),
         embodiment.bimanual: embodiment.bimanual('bimanual', {side: MagicMock() for side in keys.BIMANUAL_ARMS}, {}),
@@ -445,7 +569,12 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
 
 
 def test_the_rig_config_of_each_rig_holds_its_settings_and_the_defaults_as_a_static_value():
-    for config in (embodiment.droid_3cam, embodiment.yam_bimanual, embodiment.yam_bimanual_yambox):
+    for config in (
+        embodiment.droid_3cam,
+        embodiment.yam_bimanual,
+        embodiment.yam_bimanual_yambox,
+        embodiment.yam_bimanual_yambox_d405,
+    ):
         ((name, rendered),) = rig_config_meta(config).items()
 
         assert name == eval_keys.RIG_CONFIG

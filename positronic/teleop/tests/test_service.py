@@ -50,31 +50,37 @@ from websockets.sync.server import ServerConnection, serve
 import pimm
 import positronic.cfg.policy
 import positronic.cfg.simulator
+from pimm.shared_memory import NumpySMAdapter
+from pimm.tests.testing import Passive
 from pimm.time import EMITTED_WORLD
 from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dagger.hold import StepLimit, SwitchHold
-from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.episode import Episode
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.dataset.serializers import Serializers
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
+from positronic.drivers.camera import CAMERA_MATRIX, StereoSource
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webrtc import VideoReport
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
-from positronic.eval import InferenceCharge
+from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
+from positronic.policy.harness import Harness, Rollout
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
@@ -98,10 +104,14 @@ from positronic.teleop.service import (
     TeleopService,
     TrialState,
 )
+from positronic.teleop.stereo import StereoFeed, connect_stereo_feed
 from positronic.teleop.tests.conftest import TeleopConnection
+from positronic.teleop.window import Window, window_app
+from positronic.tests import testing_inference
 from positronic.tests.testing_coutils import ManualCommandReceiver, MutableShouldStop, RecordingEmitter
-from positronic.tests.testing_inference import free_port
+from positronic.tests.testing_inference import PageOperator, free_port
 from positronic.utils import package_assets_path
+from positronic.wire import wire_embodiment
 
 HAND = geom.Transform3D(np.array([0.1, 0.2, 1.0]), geom.Rotation.identity)
 LEFT_HAND = geom.Transform3D(np.array([-0.3, 0.2, 1.0]), geom.Rotation.identity)
@@ -789,7 +799,7 @@ def test_the_control_line_of_the_view_is_yellow_while_control_is_off_and_green_w
     service, socket_path, runtime
 ):
     def colours() -> set[str]:
-        view = service.view()
+        view = service.view().image
         shown = {'on': TeleopService.CONTROL_ON_COLOUR, 'off': TeleopService.CONTROL_OFF_COLOUR}
         return {name for name, colour in shown.items() if (view == colour).all(axis=-1).any()}
 
@@ -1041,8 +1051,8 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE], **params)
         # The view is black until the first frame request brings the image. The first H.264 frame writes to new memory
         # of the encoder, and on a loaded host its page faults can take 10 s.
-        _drive_until(run, lambda _: service.view()[height // 2, width // 2].any(), seconds=30.0)
-        view = service.view()
+        _drive_until(run, lambda _: service.view().image[height // 2, width // 2].any(), seconds=30.0)
+        view = service.view().image
         assert view.shape == (height, width, 3)
         assert abs(int(view[height // 2, width // 2, 0]) - 128) < 10
         run.close()
@@ -1538,13 +1548,17 @@ def test_a_session_asks_for_the_status_of_each_arm_with_a_rule_on_and_for_its_wr
     assert all((field in stack) is wrench for field in wrenches)
 
 
+# A mono view for a bridge test that does not look at the view
+_BLANK_VIEW = service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
+
+
 def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_and_at_each_change(
     socket_path, monkeypatch
 ):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
     counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     bridge = command._Headset(service)
     buzzes = RecordingEmitter[dict[str, int]]()
     bridge.buzz._bind(buzzes, clock=SystemClock())
@@ -1572,7 +1586,7 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
     counts = [{webxr.LEFT: 0, webxr.RIGHT: 0}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     bridge = command._Headset(service)
     port = free_port()
     served = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
@@ -2349,7 +2363,7 @@ def test_the_headset_shows_the_first_camera_or_the_one_that_the_session_names(so
         encoded = {name: encode_jpeg(image) for name, image in images.items()}
         connection.frame({**FRAME_REQUEST, **encoded})
         shown = keys.WRIST_IMAGE if headset_camera is None else headset_camera
-        assert _main_level(service.view()) == images[shown][0, 0, 0]
+        assert _main_level(service.view().image) == images[shown][0, 0, 0]
         assert service.state().cameras == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
         connection.close()
 
@@ -2377,25 +2391,300 @@ def test_the_headset_shows_the_other_cameras_in_a_column_beside_the_main_camera(
         connection.frame(frame)
         connection.frame(frame)
         width, height = VIEW_SIZE
-        view = service.view()
+        view = service.view().image
         assert view.shape == (height, width + OTHERS_WIDTH, 3)
         assert _main_level(view) == 200
         assert _column_levels(view, 2) == [50, 120]
         service.choose_camera(keys.WRIST_IMAGE)
-        assert _main_level(service.view()) == 50
-        assert _column_levels(service.view(), 2) == [200, 120]
-        assert _column_levels(service.view(camera=False), 2) == [0, 0], 'a clear panel shows the text alone'
+        assert _main_level(service.view().image) == 50
+        assert _column_levels(service.view().image, 2) == [200, 120]
+        assert _column_levels(service.view(camera=False).image, 2) == [0, 0], 'a clear panel shows the text alone'
         connection.close()
+
+
+def _stereo_pair(left: int, right: int) -> np.ndarray:
+    """A stereo pair of two grey eyes of 320x240, each with its own level of blue."""
+    return np.hstack([np.full((240, 320, 3), (120, 120, level), np.uint8) for level in (left, right)])
+
+
+@contextmanager
+def _stereo_trial(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+) -> Iterator[tuple[TeleopService, TeleopConnection]]:
+    """A running trial of a session that names the exterior camera as its stereo camera, and the wrist camera, with one
+    frame of each in mono."""
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=30.0) as service:
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+        connection = _readied_connection(service, socket_path, connect, query)
+        mono = {keys.EXTERIOR_IMAGE: 150, keys.WRIST_IMAGE: 50}
+        images = {name: encode_jpeg(np.full((48, 64, 3), level, np.uint8)) for name, level in mono.items()}
+        connection.frame({**FRAME_REQUEST, **images})
+        yield service, connection
+        connection.close()
+
+
+def test_the_headset_shows_the_two_eyes_of_the_stereo_camera_side_by_side_with_the_column(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, _):
+        view = service.view()
+        column = OTHERS_WIDTH * 240 // VIEW_SIZE[1]
+        assert view.image.shape == (240, 2 * 320 + column, 3)
+        assert view.stereo == service_module.StereoLayout(90.0, (320, 240), 30.0)
+        left, right = view.image[:, :320], view.image[:, 320:640]
+        assert (left[120, 160, 2], right[120, 160, 2]) == (200, 100)
+        np.testing.assert_array_equal(left[..., 0], right[..., 0], 'each eye has the same text at the same place')
+        assert (left[..., 0] != 120).any()
+        assert view.image[120, 640 + column // 2, 0] == 50, 'the column shows the wrist camera'
+
+
+def test_a_mono_camera_on_the_headset_shows_the_stereo_camera_as_a_mono_cell_of_the_column(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, _):
+        service.choose_camera(keys.WRIST_IMAGE)
+        mono = service.view()
+        width, height = VIEW_SIZE
+        assert mono.stereo is None and mono.image.shape == (height, width + OTHERS_WIDTH, 3)
+        assert _main_level(mono.image) == 50
+        assert mono.image[height // 2, width + OTHERS_WIDTH // 2, 2] == 200, 'the column shows the left eye of the pair'
+        service.choose_camera(keys.EXTERIOR_IMAGE)
+        assert service.view().stereo is not None
+
+
+def test_a_new_stereo_pair_of_the_shown_camera_changes_the_view(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, _):
+        count = service.shown_image_count()
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        assert service.shown_image_count() == count + 1
+
+
+def test_a_mono_image_of_the_shown_stereo_camera_leaves_the_view_as_is(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with _stereo_trial(socket_path, connect) as (service, connection):
+        count = service.shown_image_count()
+        image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image, keys.WRIST_IMAGE: image})
+        assert service.shown_image_count() == count
+        assert service.view().image[120, 160, 2] == 200, 'the stereo pair is the one picture of its camera'
+
+
+def test_a_takeover_sees_the_stereo_camera_stale_when_its_pairs_stop_and_its_mono_frames_go_on(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.3)
+    service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+    query = session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+    connection = _readied_connection(service, socket_path, connect, query)
+    time.sleep(0.4)
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+    assert keys.EXTERIOR_IMAGE not in service.cameras().live
+    valid_until = service.state().valid_until
+    assert valid_until is not None and valid_until < time.monotonic(), 'the shown picture of the camera is stale'
+    connection.close()
+
+
+def test_a_session_with_a_stereo_camera_fails_at_its_start_when_no_stereo_pair_of_it_comes(
+    socket_path: Path, runtime: Executor, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(TeleopService, 'STEREO_WAIT_SEC', 0.2)
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC)
+    service.take_stereo(keys.WRIST_IMAGE, _stereo_pair(0, 0), 90.0)
+    refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
+    cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
+    with service, pytest.raises(RuntimeError, match=refusal):
+        runtime.start(_policy(socket_path, cameras=cameras, stereo_camera=keys.EXTERIOR_IMAGE))
+    assert service.state().phase is Phase.IDLE
+
+
+def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    port, stop = free_port(), MutableShouldStop()
+    feed = StereoFeed(keys.EXTERIOR_IMAGE, port, eye_size=(160, 120))
+    pairs, meta = ManualCommandReceiver(), ManualCommandReceiver()
+    feed.stereo._bind(pairs)
+    feed.meta._bind(meta)
+    # An eye 320 px wide with a focal length of 160 px is 90 degrees wide
+    meta.push({CAMERA_MATRIX: [[160.0, 0.0, 160.0], [0.0, 160.0, 120.0], [0.0, 0.0, 1.0]]})
+    pairs.push(pimm.shared_memory.NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None))
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
+    with service, Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
+        running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+        query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+        connection = _readied_connection(service, socket_path, connect, query)
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+        view = service.view()
+        stop.set(True)
+        running.result(timeout=5)
+        connection.close()
+    assert view.stereo is not None and view.stereo.hfov_deg == pytest.approx(90.0)
+    assert (view.stereo.eye_size, view.stereo.pitch_deg) == ((160, 120), 20.0)
+    assert abs(int(view.image[60, 80, 2]) - 200) < 8 and abs(int(view.image[60, 240, 2]) - 100) < 8
+
+
+# An eye 320 px wide with a focal length of 160 px is 90 degrees wide
+_EYE_MATRIX = [[160.0, 0.0, 160.0], [0.0, 160.0, 120.0], [0.0, 0.0, 1.0]]
+
+
+class _StereoCamera(pimm.ControlSystem, StereoSource):
+    """A camera that sends a black frame each 20 ms, and with it the pair `_stereo_pair(200, 100)` while ``stereo`` is
+    bound. It sends `_EYE_MATRIX` on ``stereo_meta`` at its start."""
+
+    def __init__(self):
+        self.frame = pimm.ControlSystemEmitter[NumpySMAdapter](self)
+        self.stereo = pimm.ControlSystemEmitter[NumpySMAdapter](self)
+        self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self.pairs_sent = 0
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
+        self.stereo_meta.emit({CAMERA_MATRIX: _EYE_MATRIX})
+        frame = NumpySMAdapter.lazy_init(np.zeros((240, 320, 3), np.uint8), None)
+        pair = NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None)
+        while not should_stop.value:
+            self.frame.emit(frame)
+            if self.stereo.num_bound > 0:
+                self.stereo.emit(pair)
+                self.pairs_sent += 1
+            yield pimm.Sleep(0.02)
+
+
+def _stereo_rig(camera: pimm.ControlSystem, frame: pimm.ControlSystemEmitter) -> Embodiment:
+    """A rig that observes ``frame`` of ``camera`` as its exterior image."""
+    return Embodiment(
+        descriptor='stereo_rig',
+        observations={keys.EXTERIOR_IMAGE: Observation(frame, Serializers.camera_images)},
+        commands={},
+        prepare_handlers={},
+        static_meta={'rig': 'stereo'},
+        meta_source=None,
+        control_systems=(camera,),
+    )
+
+
+def test_a_connected_stereo_feed_sends_the_pairs_of_the_driver_of_its_camera_to_the_headset(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    port, camera = free_port(), _StereoCamera()
+    rig, feed = _stereo_rig(camera, camera.frame), StereoFeed(keys.EXTERIOR_IMAGE, port, eye_size=(160, 120))
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
+    with service, Window(window_app(service), port), pimm.World() as world, ThreadPoolExecutor(1) as pool:
+        connect_stereo_feed(world, rig, feed)
+        running = pool.submit(world.run, [camera, feed])
+        try:
+            query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
+            connection = _readied_connection(service, socket_path, connect, query)
+            connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
+            view = service.view()
+            connection.close()
+        finally:
+            world.request_stop()
+            running.result(timeout=5)
+    assert view.stereo is not None and view.stereo.hfov_deg == pytest.approx(90.0)
+    assert abs(int(view.image[60, 80, 2]) - 200) < 8 and abs(int(view.image[60, 240, 2]) - 100) < 8
+
+
+def test_connecting_a_stereo_feed_refuses_a_camera_that_the_rig_does_not_observe_or_whose_driver_sends_no_pairs():
+    camera = _StereoCamera()
+    with pimm.World() as world:
+        with pytest.raises(ValueError, match="'image.wrist' is not an observation of stereo_rig: image.exterior"):
+            connect_stereo_feed(world, _stereo_rig(camera, camera.frame), StereoFeed(keys.WRIST_IMAGE))
+        mono = Passive()
+        rig = _stereo_rig(mono, pimm.ControlSystemEmitter(mono))
+        with pytest.raises(ValueError, match="'image.exterior' sends no stereo pairs: its driver is Passive"):
+            connect_stereo_feed(world, rig, StereoFeed(keys.EXTERIOR_IMAGE))
+
+
+class _Watching(Policy):
+    """A policy that commands nothing and counts the observations that it gets."""
+
+    def __init__(self):
+        self.observations = 0
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        yield
+        while True:
+            self.observations += 1
+            yield Step({}, runtime.time_ns + 20_000_000)
+
+
+def _record_one_episode(output_dir: Path, stereo: bool) -> tuple[Episode, int]:
+    """One episode of `_stereo_rig` that the operator ends after 5 observations, recorded into ``output_dir``, and the
+    count of pairs that the camera sent. With ``stereo``, a `StereoFeed` of the exterior camera runs beside it."""
+    camera, policy = _StereoCamera(), _Watching()
+    rig = _stereo_rig(camera, camera.frame)
+    harness = Harness(rig)
+    writer = LocalDatasetWriter(output_dir)
+    with pimm.World() as world:
+        wire_embodiment(world, harness, rig)
+        caller, done = world.pair(harness.perform_task), world.pair(harness.done)
+        feeds = [StereoFeed(keys.EXTERIOR_IMAGE, free_port())] if stereo else []
+        for feed in feeds:
+            connect_stereo_feed(world, rig, feed)
+
+        def script(clock: pimm.Clock) -> Iterator[pimm.Command]:
+            answer = caller(Rollout(Task('look', None), policy, writer))
+            yield from testing_inference.wait(lambda: policy.observations >= 5 or answer.done(), 'five steps', clock)
+            done.emit({eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True})
+            yield from testing_inference.wait(answer.done, 'the end of the episode', clock)
+            answer.result()
+
+        world.run([harness, camera, *feeds, PageOperator(script)])
+    (episode,) = LocalDataset(output_dir)
+    return episode, camera.pairs_sent
+
+
+def test_a_stereo_feed_leaves_the_signals_and_the_statics_of_a_recorded_episode_as_they_are(tmp_path: Path):
+    mono, no_pairs = _record_one_episode(tmp_path / 'mono', stereo=False)
+    stereo, pairs = _record_one_episode(tmp_path / 'stereo', stereo=True)
+    assert (no_pairs, pairs > 0) == (0, True)
+    assert sorted(stereo.signals) == sorted(mono.signals)
+    assert stereo.static.keys() == mono.static.keys()
+    differ = sorted(name for name in mono.static if stereo.static[name] != mono.static[name])
+    assert differ == []
+
+
+def test_a_session_that_names_no_stereo_camera_waits_for_no_stereo_pair_and_shows_mono(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
+        connection = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
+        connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.full((480, 640, 3), 150, np.uint8))})
+        view = service.view()
+        assert view.stereo is None and _main_level(view.image) == 150
+        connection.close()
+
+
+def test_a_session_with_a_stereo_camera_that_it_does_not_send_is_refused_at_connect(
+    service: TeleopService, socket_path: Path
+):
+    with pytest.raises(RuntimeError, match='stereo_camera must be one of the cameras'):
+        _client(socket_path, 'cameras=["image.wrist"]&stereo_camera="image.exterior"').new_session()
+
+
+def test_the_service_refuses_a_stereo_pair_of_no_two_eyes_and_a_pitch_out_of_range(socket_path: Path):
+    service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC)
+    with pytest.raises(ValueError, match='two eyes side by side'):
+        service.take_stereo(keys.EXTERIOR_IMAGE, np.zeros((240, 321, 3), np.uint8), 90.0)
+    with pytest.raises(ValueError, match='between 0 and 180'):
+        service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(0, 0), 180.0)
+    with pytest.raises(ValueError, match='stereo_pitch_deg must not exceed 90'):
+        TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=91.0)
 
 
 def test_the_headset_view_keeps_its_size_from_the_wait_for_a_trial_to_the_trial(socket_path, connect):
     station = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, cameras=station) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect)
         image = encode_jpeg(np.full((24, 32, 3), 50, np.uint8))
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(station, image)})
-        assert service.view().shape == idle.shape
+        assert service.view().image.shape == idle.shape
         connection.close()
 
 
@@ -2411,12 +2700,12 @@ def test_the_wait_for_ready_shows_the_cameras_of_its_session_and_not_those_of_th
         connection = connect(socket_path, session_query(cameras=cameras))
         _until_phase(service, Phase.READY_WAIT)
         assert service.cameras().names == tuple(cameras)
-        waiting = service.view()
+        waiting = service.view().image
         _take(service, _buttons(b=1.0))
         _take(service, _buttons())
         connection.wait_open()
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(cameras, image)})
-        assert service.view().shape == waiting.shape
+        assert service.view().image.shape == waiting.shape
         connection.close()
 
 
@@ -2446,7 +2735,7 @@ def test_a_session_of_one_camera_shows_that_camera_with_no_column(socket_path, c
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
-        assert service.view().shape == (48, 64, 3)
+        assert service.view().image.shape == (48, 64, 3)
         connection.close()
 
 
@@ -2490,10 +2779,10 @@ def test_the_camera_that_the_teleoperator_chose_goes_before_the_one_of_the_sessi
         connection.frame(frame)
         connection.frame(frame)
         service.choose_camera(keys.EXTERIOR_IMAGE)
-        assert _main_level(service.view()) == 200
+        assert _main_level(service.view().image) == 200
         assert service.cameras().shown == keys.EXTERIOR_IMAGE
         service.choose_camera(None)
-        assert _main_level(service.view()) == 50
+        assert _main_level(service.view().image) == 50
         service.choose_camera(keys.EXTERIOR_IMAGE)
         connection.close()
         _until_cleared(service)
@@ -2508,34 +2797,34 @@ def test_a_view_with_no_camera_shows_the_text_on_black(socket_path, connect):
         connection = _readied_connection(service, socket_path, connect, query)
         bright = np.full((height, width, 3), 200, np.uint8)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(bright)})
-        assert service.view()[height // 2, width // 2].min() > 150
-        assert not service.view(camera=False)[height // 2, width // 2].any()
+        assert service.view().image[height // 2, width // 2].min() > 150
+        assert not service.view(camera=False).image[height // 2, width // 2].any()
         connection.close()
 
 
 def test_a_view_with_no_task_shows_the_control_line_and_not_the_task(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    with_task, no_task = service.view(), service.view(task=False)
+    with_task, no_task = service.view().image, service.view(task=False).image
     other_task = {**FRAME_REQUEST, protocol.TASK: 'Open the drawer and put the cup in it.'}
     connection.frame(other_task)
-    assert not np.array_equal(service.view(), with_task), 'the view with the task shows the new task'
-    np.testing.assert_array_equal(service.view(task=False), no_task, 'the view with no task shows no task')
+    assert not np.array_equal(service.view().image, with_task), 'the view with the task shows the new task'
+    np.testing.assert_array_equal(service.view(task=False).image, no_task, 'the view with no task shows no task')
     _take(service, _buttons(a=1.0))
     _take(service, _buttons())
     connection.frame(other_task)
     assert service.state().control
-    assert not np.array_equal(service.view(task=False), no_task), 'the view with no task shows the control line'
+    assert not np.array_equal(service.view(task=False).image, no_task), 'the view with no task shows the control line'
 
 
 def test_the_bottom_of_the_view_names_the_camera_and_the_use_of_y(socket_path, connect):
     query = session_query(cameras=[keys.WRIST_IMAGE])
     width, height = VIEW_SIZE
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((height, width, 3), np.uint8))})
-        running = service.view(camera=False)
+        running = service.view(camera=False).image
         connection.close()
     # One line of the hint while no camera shows, and the camera above it while one does
     assert idle[height - 26 :].any() and not idle[height - 48 : height - 30].any()
@@ -2550,9 +2839,9 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
     task = 'Pick each cube from the left bin and place it in the right bin, then close the lid of the box.'
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    short = service.view()
+    short = service.view().image
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    long = service.view()
+    long = service.view().image
     assert not long[:, -8:].any(), 'no text reaches the right margin of the view'
     assert text_bottom(long) > text_bottom(short), 'the long task takes more rows'
 
@@ -2564,14 +2853,14 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
 def test_each_row_of_a_long_task_fits_the_width_of_the_main_camera(service, socket_path, connect, task):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    assert not service.view()[:, -8:].any(), 'no text reaches the right margin of the view'
+    assert not service.view().image[:, -8:].any(), 'no text reaches the right margin of the view'
 
 
 def test_a_task_of_many_rows_leaves_the_state_of_the_trial_at_the_top_of_the_view(service, socket_path, connect):
     task = ' '.join(['Pick each cube from the left bin and place it in the right bin.'] * 6)
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    view = service.view()
+    view = service.view().image
     middle = view.shape[0] // 2
     assert not view[middle : middle + 30].any(), 'the task, the control line and the line of the ends stay at the top'
 
@@ -2609,9 +2898,9 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     asked = []
 
-    def view(camera: bool = True, task: bool = True) -> np.ndarray:
+    def view(camera: bool = True, task: bool = True) -> service_module.HeadsetView:
         asked.append((camera, task))
-        return np.zeros((2, 2, 3), np.uint8)
+        return service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
 
     monkeypatch.setattr(service, 'view', view)
     bridge = command._Headset(service)
@@ -2634,7 +2923,7 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
 
 def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path, monkeypatch, caplog):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     monkeypatch.setattr(service, 'camera_feeds', lambda: {keys.EXTERIOR_IMAGE: service_module.CameraFeed(9.5, 0.04)})
     bridge = command._Headset(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -3200,6 +3489,12 @@ def test_the_headset_page_names_the_routes_the_page_state_fields_the_phases_and_
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
 
 
+def test_the_headset_page_reads_each_field_of_the_stereo_layout():
+    page = Path(package_assets_path('assets/webxr/index.html')).read_text()
+    [fields] = re.findall(r'const STEREO_FIELD = \{([^}]*)\};', page)
+    assert set(re.findall(r"'(\w+)'", fields)) == set(service_module.StereoLayout.__dataclass_fields__)
+
+
 # The part of the travel of a Quest 3 trigger that reads 0
 DEAD_ZONE = 0.17
 QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']
@@ -3438,6 +3733,41 @@ def test_the_headset_page_plays_two_tones_and_pulses_both_controllers_once_each_
 def test_the_headset_page_pulses_the_controllers_with_no_tones_while_its_audio_is_locked_or_suspended():
     pulses = [[webxr.LEFT, 1.0, 300], [webxr.RIGHT, 1.0, 300]]
     assert _trial_cues([True, False, 'unlock', 'suspend', True]) == [pulses, [], [], [], pulses]
+
+
+def _links_lost(steps: Sequence[tuple[int, bool, bool]]) -> list[bool]:
+    """Whether ``ServiceLink`` of the headset page, with a limit of 2000 ms from 0 ms, is lost after each of ``steps``.
+    A step gives its time in ms, whether ``/state`` answered and whether the server answers the controller socket."""
+    script = """
+    const { ServiceLink } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const link = new ServiceLink(2000, 0);
+    console.log(JSON.stringify(JSON.parse(input).map(([now, answered, socketAnswers]) => {
+      if (answered) link.takeAnswer(now);
+      link.takeSocket(now, socketAnswers);
+      return link.isLostAt(now);
+    })));
+    """
+    return _run_page_module('service-link.js', script, steps)
+
+
+@needs_node
+def test_the_headset_page_shows_no_lost_connection_for_one_slow_state_poll():
+    steps = [(500, True, True), (1000, False, True), (1500, True, True), (3499, False, True)]
+    assert _links_lost(steps) == [False, False, False, False]
+
+
+@needs_node
+def test_the_headset_page_shows_a_lost_connection_after_2_s_with_no_state_answer_until_the_next_answer():
+    steps = [(500, True, True), (2499, False, True), (2500, False, True), (9000, False, True), (9100, True, True)]
+    assert _links_lost(steps) == [False, False, True, True, False]
+
+
+@needs_node
+def test_the_headset_page_shows_a_lost_connection_after_2_s_with_no_answer_on_the_socket_until_the_socket_answers():
+    steps = [(500, True, True), (1000, True, False), (2499, True, False), (2500, True, False), (2600, True, True)]
+    assert _links_lost(steps) == [False, False, False, True, False]
 
 
 def _messages_of_core(messages: list[dict]) -> list:
@@ -3683,6 +4013,56 @@ def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
     assert _keys_of_the_headset_page([_PageEvent.STORE]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
 
 
+def _server_answers_of_the_headset_page(closes: list[int | None]) -> list[bool]:
+    """Whether the server answers the controller socket of the headset page, after the page connects and after each of
+    ``closes`` in turn. A close is the close code of the last socket, or ``None`` for an open of the last socket."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    const sockets = [];
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 0;
+      constructor() { sockets.push(this); }
+      addEventListener() {}
+    };
+    globalThis.window = { location: { protocol: 'http:', host: 'page', hash: '' }, addEventListener() {} };
+    globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
+    const storage = { getItem: () => null, setItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+
+    // `core.js` logs each close
+    const print = console.log;
+    console.log = () => {};
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { startXRApp } = await import(coreUrl);
+    const app = startXRApp({});
+    const answers = [app.serverAnswers];
+    for (const code of JSON.parse(input)) {
+      const socket = sockets.at(-1);
+      if (code === null) {
+        socket.readyState = 1;
+      } else {
+        socket.readyState = 3;
+        socket.onclose({ code });
+      }
+      answers.push(app.serverAnswers);
+    }
+    print(JSON.stringify(answers));
+    """
+    )
+    return _run_page_module('core.js', script, closes)
+
+
+@needs_node
+def test_the_server_answers_the_headset_page_while_its_socket_is_open_or_after_it_refused_the_key():
+    assert _server_answers_of_the_headset_page([None, 1006]) == [False, True, False]
+    assert _server_answers_of_the_headset_page([1008]) == [False, True]
+
+
 def _video_streams_at_each_close() -> list[str | None]:
     """The stream that the video element of the headset page holds when the page closes each of its video connections.
     The page gets the track of its first connection and then connects again, as it does when the video is lost."""
@@ -3909,11 +4289,13 @@ def test_the_headset_page_reports_the_keyframes_and_the_freezes_of_its_video_sin
     assert (report.keyframes, report.freezes, report.freeze_ms) == (75, 22, 9700)
 
 
-def _panel_after_each(steps: list[dict]) -> list[dict]:
-    """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
-    <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
-    of a new size. A step can also carry ``{'origin': <name>}``, the reference space of its frame, before the head, and
-    ``{'reset': <name>}``, a reset of that space before the frame.
+def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
+    """The place, the size, the three.js layer and the video columns of each shown plane of the video panel of the
+    headset page after each of ``steps``. A step is ``{'head': <viewer pose>}`` for a frame, ``{'recenter': True}`` for
+    a recenter, or ``{'video': [width, height]}`` for a video of a new size. A step can also carry ``{'origin':
+    <name>}``, the reference space of its frame, before the head, and ``{'reset': <name>}``, a reset of that space
+    before the frame. Before the head, ``{'stereo': <layout or None>, 'camera': <name>}`` sets the stereo layout of the
+    camera (see ``setStereo``), and ``{'tilt': <steps>}`` tilts the stereo panel.
 
     A step ``{'xr_frame': {'session': <name>, 'three': <name>, 'presenting': <bool>, 'head': <viewer pose>}}`` is a
     frame of the headset page: the frame of the session whose space is ``session``, with a fake three.js that holds the
@@ -3927,12 +4309,23 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     const turn = () => ({ x: 0, y: 0, z: 0, w: 1, set(x, y, z, w) { Object.assign(this, { x, y, z, w }); } });
     class Object3D {
       position = vector(0, 0, 0); quaternion = turn(); scale = vector(1, 1, 1); visible = true; children = [];
+      layers = { layer: 0, set(layer) { this.layer = layer; } };
       constructor(geometry) { this.geometry = geometry; }
-      add(child) { child.parent = this; this.children.push(child); }
+      add(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
       remove(child) { this.children = this.children.filter(other => other !== child); }
     }
     class Mesh extends Object3D {}
-    class PlaneGeometry { constructor(width, height) { Object.assign(this, { width, height }); } dispose() {} }
+    // The UV x of the corners of a three.js plane: top left, top right, bottom left, bottom right
+    const uv = () => ({ count: 4, x: [0, 1, 0, 1], setX(i, x) { this.x[i] = x; } });
+    class PlaneGeometry {
+      constructor(width, height) { Object.assign(this, { width, height, attributes: { uv: uv() } }); }
+      dispose() {}
+    }
+    const stored = new Map();
+    globalThis.localStorage = {
+      getItem: key => stored.get(key) ?? null,
+      setItem: (key, value) => stored.set(key, value),
+    };
     class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
     globalThis.THREE = { VideoTexture: Part, ShaderMaterial: Part, PlaneGeometry, Mesh, Group: Object3D };
     const listeners = {};
@@ -3943,7 +4336,7 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     const player = new WebXRVideoPlayer();
     await player.init(scene, { isReady: false, iceServers: null, send() {} });
 
-    // The pose and the size in the scene of the one mesh that the scene holds
+    // The pose and the size in the scene of a mesh
     const multiply = (a, b) => ({
       w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
       x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
@@ -3965,7 +4358,10 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
         s: { x: up.s.x * node.scale.x, y: up.s.y * node.scale.y, z: up.s.z * node.scale.z },
       };
     };
-    const meshes = (node) => [...(node instanceof Mesh ? [node] : []), ...node.children.flatMap(meshes)];
+    const shown = (node) => {
+      if (!node.visible) return [];
+      return [...(node instanceof Mesh ? [node] : []), ...node.children.flatMap(shown)];
+    };
 
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
@@ -3976,6 +4372,8 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     const panels = JSON.parse(input).map(step => {
       if (step.reset) space(step.reset).listeners.reset();
       if (step.origin) player.followOrigin(space(step.origin));
+      if ('stereo' in step) player.setStereo(step.stereo, step.camera);
+      if (step.tilt) player.tilt(step.tilt);
       if (step.head) player.update(step.head);
       if (step.xr_frame) {
         const { session, three, presenting, head } = step.xr_frame;
@@ -3993,19 +4391,27 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
         [video.videoWidth, video.videoHeight] = step.video;
         listeners.resize();
       }
-      const [mesh] = meshes(scene);
-      const { p, q, s } = inScene(mesh);
-      return {
-        position: [p.x, p.y, p.z],
-        orientation: [q.x, q.y, q.z, q.w],
-        width: mesh.geometry.width * s.x,
-        height: mesh.geometry.height * s.y,
-      };
+      return shown(scene).map(mesh => {
+        const { p, q, s } = inScene(mesh);
+        return {
+          position: [p.x, p.y, p.z],
+          orientation: [q.x, q.y, q.z, q.w],
+          width: mesh.geometry.width * s.x,
+          height: mesh.geometry.height * s.y,
+          layer: mesh.layers.layer,
+          columns: mesh.geometry.attributes.uv.x.slice(0, 2),
+        };
+      });
     });
     player.dispose();
     print(JSON.stringify(panels));
     """
     return _run_page_module('video-player.js', script, steps)
+
+
+def _panel_after_each(steps: list[dict]) -> list[dict]:
+    """The one shown plane of the video panel of the headset page after each of ``steps``, as ``_planes_after_each``."""
+    return [plane for [plane] in _planes_after_each(steps)]
 
 
 def _head(position: tuple[float, float, float], yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0) -> dict:
@@ -4098,6 +4504,137 @@ def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video
     distance = np.linalg.norm(np.subtract(panel['position'], head))
     assert np.degrees(2 * np.arctan(panel['width'] / 2 / distance)) == pytest.approx(50)
     assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
+
+
+# The stereo layout of a camera whose eyes are 1280 x 720 px and 90 degrees wide, pitched 30 degrees down
+STEREO = {'eyeWidth': 1280, 'eyeHeight': 720, 'hfovDeg': 90, 'pitchDeg': 30}
+
+
+@needs_node
+def test_a_switch_between_mono_cameras_keeps_the_headset_panel_in_its_place():
+    head = (0, 1.6, 0)
+    steps = [
+        {'stereo': None, 'camera': 'top', 'head': _head(head)},
+        {'stereo': None, 'camera': 'wrist', 'head': _head(head, yaw=40)},
+    ]
+    assert [_place(panel) for panel in _panel_after_each(steps)] == [_in_front(head, 0)] * 2
+
+
+@needs_node
+def test_a_stereo_video_shows_each_eye_its_half_with_the_field_of_view_of_the_camera_20_degrees_below_the_horizontal():
+    head = (0, 1.6, 0)
+    steps = [{'video': [2560, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head, yaw=30, pitch=10)}]
+    left, right = _planes_after_each(steps)[-1]
+    assert (left['layer'], left['columns']) == (1, [0, 0.5])
+    assert (right['layer'], right['columns']) == (2, [0.5, 1])
+    for eye in (left, right):
+        assert _place(eye) == _in_front(head, 30, -20)
+        # 90 degrees wide at 2 m, with the aspect of one eye
+        assert (eye['width'], eye['height']) == pytest.approx((4, 2.25))
+
+
+@needs_node
+def test_the_columns_beyond_two_eyes_show_to_both_eyes_beside_the_stereo_panel():
+    head = (0, 1.6, 0)
+    steps = [{'video': [3000, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head)}]
+    left, right, rest = _planes_after_each(steps)[-1]
+    assert (left['columns'], right['columns']) == ([0, 1280 / 3000], [1280 / 3000, 2560 / 3000])
+    assert (rest['layer'], rest['columns']) == (0, [2560 / 3000, 1])
+    assert (rest['width'], rest['height']) == pytest.approx((2.25 * 440 / 720, 2.25))
+    centre = np.array(left['position']) + [(4 + rest['width']) / 2, 0, 0]
+    assert rest['position'] == pytest.approx(centre.tolist())
+
+
+@needs_node
+def test_a_video_narrower_than_two_eyes_shows_on_one_plane():
+    steps = [{'video': [1280, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head((0, 1.6, 0))}]
+    [plane] = _planes_after_each(steps)[-1]
+    assert (plane['layer'], plane['columns']) == (0, [0, 1])
+
+
+@needs_node
+def test_a_stereo_panel_tilts_by_5_degrees_a_step_within_the_camera_pitch_and_keeps_the_tilt_of_each_camera():
+    head = (0, 1.6, 0)
+    steps = [
+        {'video': [2560, 720]},
+        {'stereo': STEREO, 'camera': 'head', 'head': _head(head)},
+        {'tilt': 1, 'head': _head(head)},
+        {'tilt': 3, 'head': _head(head)},
+        {'tilt': -7, 'head': _head(head)},
+        {'stereo': STEREO, 'camera': 'other', 'head': _head(head)},
+        {'stereo': STEREO, 'camera': 'head', 'head': _head(head)},
+    ]
+    places = [_place(left) for [left, _] in _planes_after_each(steps)[1:]]
+    assert places == [_in_front(head, 0, -tilt) for tilt in (20, 25, 30, 0, 20, 0)]
+
+
+def _notices_after_each(steps: list[str | None]) -> list[dict]:
+    """Whether the video panel of the headset page shows its plane, and the lines of the notice in front of the plane or
+    ``None`` for no notice, after each of ``steps``. A step is the text of a notice, ``None`` for no notice, or
+    ``'cycle'`` for the next panel mode. A character of the notice is 20 px wide."""
+    script = """
+    const { WebXRVideoPlayer } = await import(process.argv[1]);
+    // The player logs its steps; the output is only the notices
+    const print = console.log;
+    console.log = () => {};
+    const vector = () => ({ x: 0, y: 0, z: 0, set(x, y, z) { Object.assign(this, { x, y, z }); } });
+    class Object3D {
+      position = vector(); scale = vector(); visible = true; children = [];
+      layers = { set() {} };
+      constructor(geometry, material) { Object.assign(this, { geometry, material }); }
+      add(...children) { this.children.push(...children); }
+      remove() {}
+    }
+    class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
+    class CanvasTexture { constructor(image) { this.image = image; } }
+    globalThis.THREE = {
+      VideoTexture: Part, ShaderMaterial: Part, MeshBasicMaterial: Part, PlaneGeometry: Part, CanvasTexture,
+      Mesh: Object3D, Group: Object3D,
+    };
+    // The lines of the last notice that the player drew
+    let lines = [];
+    const context = {
+      fillRect() { lines = []; },
+      measureText: text => ({ width: 20 * text.length }),
+      fillText: text => lines.push(text),
+    };
+    const video = { addEventListener() {} };
+    const canvas = { getContext: () => context };
+    globalThis.document = { createElement: tag => (tag === 'canvas' ? canvas : video) };
+    globalThis.RTCRtpReceiver = {};
+    const scene = new Object3D();
+    const player = new WebXRVideoPlayer();
+    await player.init(scene, { isReady: false, iceServers: null, send() {} });
+    const [group] = scene.children;
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const notices = JSON.parse(input).map(step => {
+      if (step === 'cycle') player.cycleMode();
+      else player.showNotice(step);
+      const { videoPlane: plane, notice } = player;
+      const shown = group.visible && notice?.visible && notice.position.z > plane.position.z;
+      return { plane: group.visible && plane.visible, notice: shown ? lines : null };
+    });
+    player.dispose();
+    print(JSON.stringify(notices));
+    """
+    return _run_page_module('video-player.js', script, steps)
+
+
+@needs_node
+def test_the_headset_panel_shows_a_notice_in_front_of_its_plane_in_each_mode_until_the_notice_ends():
+    text = 'No connection to the service. Check the network connection of the headset.'
+    lines = ['No connection to the service. Check the network', 'connection of the headset.']
+    steps = [text, 'cycle', 'cycle', 'cycle', None, 'cycle']
+    assert _notices_after_each(steps) == [
+        {'plane': True, 'notice': lines},
+        {'plane': True, 'notice': lines},
+        {'plane': True, 'notice': lines},
+        {'plane': False, 'notice': lines},
+        {'plane': False, 'notice': None},
+        {'plane': True, 'notice': None},
+    ]
 
 
 @pytest.mark.parametrize('terms', [None, 'MIT # research only', '1.3', '@operator'])
@@ -4290,9 +4827,30 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'takeover': None,
         'hold_sec': HOLD_SEC,
         'valid_until': None,
+        'stereo': None,
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str
+
+
+def test_the_headset_bridge_sends_the_stereo_layout_of_its_view_in_the_page_state(
+    socket_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
+    image = np.zeros((240, 800, 3), np.uint8)
+    layout = service_module.StereoLayout(90.0, (320, 240), 30.0)
+    monkeypatch.setattr(service, 'view', lambda camera, task: service_module.HeadsetView(image, layout))
+    bridge = command._Headset(service)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    bridge.controller_positions._bind(ManualCommandReceiver())
+    bridge.buttons._bind(ManualCommandReceiver())
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    [(_, state)] = sent.emitted
+    [(_, view)] = views.emitted
+    assert view is image
+    assert json.loads(json.dumps(state))['stereo'] == {'hfov_deg': 90.0, 'eye_size': [320, 240], 'pitch_deg': 30.0}
 
 
 def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socket_path):
@@ -4567,6 +5125,26 @@ def test_a_session_that_drops_before_its_second_frame_resumes_with_no_second_rea
     websocket, session_id = _raw_session(service, socket_path)
     _frames(websocket, session_id, count=1)
     _drop(websocket)
+    connection = connect(socket_path)
+    connection.wait_open()
+    assert service.phase is Phase.RUNNING
+    assert connection.frame(FRAME_REQUEST) == {}
+
+
+def test_a_session_with_a_stereo_camera_and_no_stereo_pair_fails_and_leaves_the_dropped_trial_to_resume(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    runtime: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(TeleopService, 'STEREO_WAIT_SEC', 0.2)
+    websocket, session_id = _raw_session(service, socket_path)
+    _frames(websocket, session_id, count=1)
+    _drop(websocket)
+    refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
+    with pytest.raises(RuntimeError, match=refusal):
+        runtime.start(_policy(socket_path, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE))
     connection = connect(socket_path)
     connection.wait_open()
     assert service.phase is Phase.RUNNING

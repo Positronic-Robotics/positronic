@@ -136,6 +136,7 @@ def _franka() -> list[types.ModuleType]:
         RealtimeConfig=types.SimpleNamespace(Ignore=object()),
         InternalImpedance=InternalImpedance,
         SoftwareImpedance=SoftwareImpedance,
+        ReferenceEnvelopeError=type('ReferenceEnvelopeError', (Exception,), {}),
     )
     desk = _module(
         f'{FRANKA}.desk',
@@ -206,6 +207,7 @@ def _linuxpy() -> list[types.ModuleType]:
         f'{LINUXPY}.video.device',
         BufferFlag=object,
         Device=object,
+        Frame=object,
         PixelFormat=object,
         V4L2Error=type('V4L2Error', (Exception,), {}),
         VideoCapture=object,

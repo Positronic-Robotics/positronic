@@ -11,11 +11,13 @@ import numpy as np
 from pydantic import TypeAdapter
 
 import pimm
+from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, StereoSource, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
     Device,  # pyright: ignore[reportAttributeAccessIssue]
+    Frame,  # pyright: ignore[reportAttributeAccessIssue]
     PixelFormat,  # pyright: ignore[reportAttributeAccessIssue]
     V4l2Camera,
     _Stream,
@@ -34,6 +36,7 @@ from positronic.drivers.camera.zed_calibration import (
     DEFAULT_RECTIFICATION,
     SDK_CALIBRATION_DIR,
     Array,
+    Eye,
     Rectification,
     Resolution,
     StereoCalibration,
@@ -41,10 +44,11 @@ from positronic.drivers.camera.zed_calibration import (
     calibration_file,
     read_calibration,
     rectification_maps,
-    rectified_left,
+    rectified,
     yuyv_to_yuv,
 )
 from positronic.drivers.camera.zed_isp import GAMMA_PRESETS, ZedRegisters
+from positronic.drivers.faults import DeviceFault
 
 with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
     from linuxpy.video.device import BufferFlag  # pyright: ignore[reportMissingImports]
@@ -149,10 +153,12 @@ def video_node(serial: int) -> Path:
 
 @dataclass(frozen=True)
 class ZedUvcMeta:
-    """What shapes each image of a `ZedUvcCamera`: its stream, its image settings, the factory calibration, the
-    rectification with the camera matrix of the image, the colour conversion and the host sharpening."""
+    """What shapes each image of a `ZedUvcCamera`: the model of the camera, its stream, its image settings, the factory
+    calibration, the rectification with the camera matrix of the image, the colour conversion and the host sharpening.
+    The model is None where the config does not name it."""
 
     driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
+    model: str | None
     serial: int
     resolution: Resolution
     fps: int
@@ -166,13 +172,17 @@ class ZedUvcMeta:
     border_rgb: tuple[int, int, int]
 
 
-class ZedUvcCamera(V4l2Camera):
+class ZedUvcCamera(V4l2Camera, StereoSource):
     """A ZED stereo camera in plain USB video mode, which needs no ZED SDK and no GPU.
 
     The camera sends both images side by side in YUYV. The driver sends the left image, rectified on the CPU from the
-    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. Each open sets the image ``controls``, and
-    the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the camera has.
+    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. While a consumer binds ``stereo``, the driver
+    also sends both rectified images on it, side by side, the left image on the left. Both images have the camera matrix
+    of the left image, which the driver sends on ``stereo_meta`` at the start of its run. Each open sets the image
+    ``controls``, and the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the
+    camera has.
     The driver sharpens the RGB image with the kernel of ``sharpening``, as `SDK_SHARPENING` states. 0 turns it off.
+    ``model`` is the model of the camera, and None names no model.
     """
 
     def __init__(
@@ -187,12 +197,14 @@ class ZedUvcCamera(V4l2Camera):
         controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
         gamma_preset: int | None = SDK_GAMMA_PRESET,
         border_rgb: tuple[int, int, int] = BORDER_RGB,
+        model: str | None = None,
     ):
         if gamma_preset is not None and not 1 <= gamma_preset <= len(GAMMA_PRESETS):
             raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {gamma_preset}')
         width, height = resolution.size
         super().__init__(f'ZED {serial}', 2 * width, height, fps, 'YUYV', controls, buffers=ZED_BUFFERS)
         self.serial = serial
+        self.model = model
         self.gamma_preset = gamma_preset
         self.calibration = read_calibration(
             calibration_file(serial, calibration_dir), resolution, model=rectification.model
@@ -201,8 +213,12 @@ class ZedUvcCamera(V4l2Camera):
         self.colour = colour
         self.sharpening = sharpening
         self.border_rgb = border_rgb
-        # Built in `run`, so the instance stays small to pickle.
+        self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
+        self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self._stereo_adapter: NumpySMAdapter | None = None
+        # Built in `run`, so the instance stays small to pickle. The right maps only while `stereo` is bound.
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
+        self._right_maps: tuple[np.ndarray, np.ndarray] | None = None
         self._yuv_to_rgb = colour.affine()
         self._sharpening_kernel = np.array(
             [[0, -sharpening, 0], [-sharpening, 1 + 4 * sharpening, -sharpening], [0, -sharpening, 0]], np.float32
@@ -212,8 +228,9 @@ class ZedUvcCamera(V4l2Camera):
     @property
     def meta(self) -> dict[str, Any]:
         """The `ZedUvcMeta` of this camera, as JSON values."""
-        _, camera_matrix = rectified_left(self.calibration, self.rectification)
+        _, camera_matrix = rectified(self.calibration, self.rectification)
         meta = ZedUvcMeta(
+            model=self.model,
             serial=self.serial,
             resolution=self.calibration.resolution,
             fps=self.fps,
@@ -264,20 +281,44 @@ class ZedUvcCamera(V4l2Camera):
         capture_ns = stamp.secs * 1_000_000_000 + stamp.usecs * 1_000
         return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: time.monotonic_ns()})
 
-    def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
-        assert self._maps is not None, 'a running camera has its maps'
-        left = yuyv_to_yuv(image[:, : self.width // 2])
-        rectified = cv2.remap(
-            left, *self._maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=self._border_yuv
+    def _hold(self, error: DeviceFault) -> DeviceFault:
+        self.stereo.emit(error)
+        return super()._hold(error)
+
+    def _rectified_rgb(self, yuyv: np.ndarray, maps: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+        """The sharpened RGB image of the raw YUYV image of one sensor, rectified with ``maps``."""
+        yuv = cv2.remap(
+            yuyv_to_yuv(yuyv), *maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=self._border_yuv
         )
-        rgb = cv2.transform(rectified, self._yuv_to_rgb)
+        rgb = cv2.transform(yuv, self._yuv_to_rgb)
         if self.sharpening == 0:
             return rgb
         return cv2.filter2D(rgb, -1, self._sharpening_kernel, borderType=cv2.BORDER_REPLICATE)
+
+    def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
+        assert self._maps is not None, 'a running camera has its maps'
+        return self._rectified_rgb(image[:, : self.width // 2], self._maps)
+
+    def _send(self, image: np.ndarray, frame: Frame) -> None:
+        super()._send(image, frame)
+        if self._right_maps is None:
+            return
+        eye_width = self.width // 2
+        raw = np.frombuffer(frame.data, dtype=np.uint8).reshape(self.height, self.width, 2)
+        if self._stereo_adapter is None:
+            self._stereo_adapter = NumpySMAdapter((self.height, self.width, 3), np.dtype(np.uint8))
+        pair = self._stereo_adapter.array
+        pair[:, :eye_width] = image
+        pair[:, eye_width:] = self._rectified_rgb(raw[:, eye_width:], self._right_maps)
+        self.stereo.emit(self._stereo_adapter, time=self._frame_time(frame))
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
         # 0 runs each OpenCV call on the calling thread, on every OpenCV build. It takes half the CPU time of 8
         # threads for the colour and the remap.
         cv2.setNumThreads(0)
         self._maps = rectification_maps(self.calibration, self.rectification)
+        if self.stereo.num_bound > 0:
+            self._right_maps = rectification_maps(self.calibration, self.rectification, Eye.RIGHT)
+        _, camera_matrix = rectified(self.calibration, self.rectification)
+        self.stereo_meta.emit({CAMERA_MATRIX: camera_matrix.tolist()})
         yield from super().run(should_stop, clock)

@@ -1,13 +1,13 @@
 import struct
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from positronic import geom
 
-from . import BoxSide, GuardReport
+from . import BoxSide, GuardReport, JointBrakeReport
 from . import keys as roboarm_keys
 
 if TYPE_CHECKING:
@@ -78,8 +78,9 @@ class Attachment:
     """A rigid part fixed to an arm link that the arm model does not hold, for example a wrist camera.
 
     The part is the segment ``a``-``b`` grown by ``radius``, m, in the axes of the URDF link ``link``. The guard keeps
-    it inside the box with the margin, and ``self_clearance``, m, from each arm link two or more joints away. None
-    keeps the clearance of the arm's own link pairs.
+    it inside the box with the margin, and ``self_clearance``, m, from the self-collision groups ``pairs_with``. A
+    ``pairs_with`` of None takes each arm link two or more joints away, and a ``self_clearance`` of None the clearance
+    of the arm's own link pairs.
     """
 
     name: str
@@ -89,6 +90,15 @@ class Attachment:
     b: tuple[float, float, float]
     radius: float
     self_clearance: float | None = None
+    pairs_with: tuple[str, ...] | None = None
+
+    def axis_points(self, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+        """Points on ``a``-``b``, n x 3, no farther apart than ``spacing``, m, and the cover of each: the radius, grown
+        so that the points cover the part between them."""
+        a, b = np.asarray(self.a, dtype=np.float64), np.asarray(self.b, dtype=np.float64)
+        length = float(np.linalg.norm(b - a))
+        count = int(np.ceil(length / spacing)) + 1
+        return np.linspace(a, b, count), np.full(count, np.hypot(self.radius, length / max(count - 1, 1) / 2))
 
 
 @dataclass(frozen=True)
@@ -126,11 +136,11 @@ def shared_box(box: WorkspaceBox) -> 'sk.Box':
     )
 
 
-def shared_attachments(guard: Guard) -> list['sk.Attachment']:
-    """The ``attachments`` of ``guard`` as the attachments of ``shared_kinematics``."""
+def shared_attachments(attachments: Iterable[Attachment]) -> list['sk.Attachment']:
+    """``attachments`` as the attachments of ``shared_kinematics``."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return [sk.Attachment.model_validate(a, from_attributes=True) for a in guard.attachments]
+    return [sk.Attachment.model_validate(a, from_attributes=True) for a in attachments]
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
@@ -297,6 +307,21 @@ class ArmGuard:
         return sent + scale * step
 
 
+# A count takes two float32 slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
+COUNT_BASE = 2**24
+
+
+def _put_count(array: np.ndarray, offset: int, count: int) -> None:
+    """Write ``count`` to the two slots of ``array`` from ``offset``."""
+    array[offset : offset + 2] = divmod(count, COUNT_BASE)
+
+
+def _count_at(array: np.ndarray, offset: int) -> int:
+    """The count in the two slots of ``array`` from ``offset``."""
+    high, low = array[offset : offset + 2]
+    return int(high) * COUNT_BASE + int(low)
+
+
 @dataclass(frozen=True)
 class GuardSlots:
     """The slots of a ``GuardReport`` in the float32 array of an arm state, from ``offset``, for an arm of ``joints``
@@ -305,8 +330,6 @@ class GuardSlots:
 
     offset: int
     joints: int
-    # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
-    COUNT_BASE: ClassVar[int] = 2**24
 
     @property
     def _bindings(self) -> int:
@@ -335,8 +358,8 @@ class GuardSlots:
             return
         array[self.offset] = 1.0
         for i, side in enumerate(BoxSide):
-            self._put_count(array, self._bindings + 2 * i, report.bindings[side])
-        self._put_count(array, self._self_bindings, report.self_bindings)
+            _put_count(array, self._bindings + 2 * i, report.bindings[side])
+        _put_count(array, self._self_bindings, report.self_bindings)
         array[self._deepest : self._committed_target] = [report.deepest[side] for side in BoxSide]
         target = report.committed_target
         array[self._committed_target : self.end] = np.nan if target is None else target
@@ -348,17 +371,48 @@ class GuardSlots:
         deepest = array[self._deepest : self._committed_target]
         target = array[self._committed_target : self.end].copy()
         return GuardReport(
-            bindings={side: self._count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
-            self_bindings=self._count_at(array, self._self_bindings),
+            bindings={side: _count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
+            self_bindings=_count_at(array, self._self_bindings),
             deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
             committed_target=None if np.isnan(target).any() else target,
         )
 
-    @staticmethod
-    def _count_at(array: np.ndarray, offset: int) -> int:
-        high, low = array[offset : offset + 2]
-        return int(high) * GuardSlots.COUNT_BASE + int(low)
 
-    @staticmethod
-    def _put_count(array: np.ndarray, offset: int, count: int) -> None:
-        array[offset : offset + 2] = divmod(count, GuardSlots.COUNT_BASE)
+@dataclass(frozen=True)
+class JointBrakeSlots:  # NOLINT(dup_struct): the layout of a JointBrakeReport, where GuardSlots lays out a GuardReport
+    """The slots of a ``JointBrakeReport`` in the float32 array of an arm state, from ``offset``, for an arm of
+    ``joints`` joints: the braked ticks and the clamps of each joint, two slots a count, then the margin of each
+    joint."""
+
+    offset: int
+    joints: int
+
+    @property
+    def _clamps(self) -> int:
+        return self.offset + 2 * self.joints
+
+    @property
+    def _margin(self) -> int:
+        return self._clamps + 2 * self.joints
+
+    @property
+    def end(self) -> int:
+        return self._margin + self.joints
+
+    def write(self, array: np.ndarray, report: JointBrakeReport) -> None:
+        for j in range(self.joints):
+            _put_count(array, self.offset + 2 * j, int(report.braked_ticks[j]))
+            _put_count(array, self._clamps + 2 * j, int(report.clamps[j]))
+        array[self._margin : self.end] = report.margin
+
+    def read(self, array: np.ndarray) -> JointBrakeReport:
+        return JointBrakeReport(
+            braked_ticks=np.array([_count_at(array, self.offset + 2 * j) for j in range(self.joints)], dtype=np.int64),
+            clamps=np.array([_count_at(array, self._clamps + 2 * j) for j in range(self.joints)], dtype=np.int64),
+            margin=array[self._margin : self.end].copy(),
+        )
+
+
+def range_margin(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """The distance of each joint in ``q`` to the nearer limit of its range from ``lower`` to ``upper``."""
+    return np.minimum(q - lower, upper - q)

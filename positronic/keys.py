@@ -20,6 +20,13 @@ GUARD_BINDINGS_SUFFIX = '.guard.bindings'
 GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
 GUARD_DEEPEST_SUFFIX = '.guard.deepest'
 GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
+# The report of an arm's joint range brake, per joint: the control ticks that it slowed the reference, the targets
+# that it clamped, and the distance to the nearer limit of the range.
+JOINT_BRAKE_TICKS_SUFFIX = '.joint_brake.braked_ticks'
+JOINT_BRAKE_CLAMPS_SUFFIX = '.joint_brake.clamps'
+JOINT_BRAKE_MARGIN_SUFFIX = '.joint_brake.margin'
+# Per fault that an arm names, how many readings raised it since the connection to the arm.
+FAULT_COUNTS_SUFFIX = '.fault_counts'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
@@ -96,12 +103,9 @@ def command_channel(signal: str) -> str | None:
 
 
 def is_observation(name: str) -> bool:
-    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip, a camera or the
-    depth of a camera."""
-    return (
-        name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX, DEPTH_PREFIX))
-        or name.partition('.')[0] == GRIP
-    )
+    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip, a camera or an
+    output of a camera."""
+    return name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX)) or name.partition('.')[0] == GRIP
 
 
 def arm_channel(channel: str, arm: str | None) -> str:
@@ -136,8 +140,8 @@ ROBOT_STATUS = f'{ROBOT_STATE}{STATUS_SUFFIX}'
 GRIP = 'grip'
 # The embodiment an observation came from, so a multi-embodiment policy can tell which robot it is driving.
 DESCRIPTOR = 'descriptor'
-# The prefix that identifies a camera on the wire: an embodiment declares its cameras by naming
-# them this way, and every consumer picks them out of the observations by it.
+# The prefix of the key of a camera and of the key of each output of a camera. ``is_camera`` picks the cameras out of
+# a set of keys.
 IMAGE_PREFIX = 'image.'
 WRIST_IMAGE = f'{IMAGE_PREFIX}wrist'
 WRIST_LEFT_IMAGE = f'{IMAGE_PREFIX}wrist_left'
@@ -147,13 +151,44 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 # An upright view from the wrist, and a view from the right side of the hand.
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
-DEPTH_PREFIX = 'depth.'
-# The prefixes of the observations that travel on ask: a remote server gets one only where its needs name its key.
-ON_ASK_PREFIXES = (DEPTH_PREFIX,)
-EXTERIOR_DEPTH = f'{DEPTH_PREFIX}exterior'
-EXTERIOR_DEPTH_2 = f'{DEPTH_PREFIX}exterior_2'
+# The outputs of a camera that hold its depth image and its rectified right stereo view. CAMERA_OUTPUTS.md gives the
+# keys of the outputs of a camera.
+DEPTH = 'depth'
+RIGHT_VIEW = 'right'
+# The dataset stores the frame index of a video signal ``<name>`` as ``<name>.frames``, so no output takes this name.
+FRAMES_INDEX_SUFFIX = '.frames'
 
 
-def depth_of(image: str) -> str:
-    """The depth key of the camera whose image key is ``image``: ``image.exterior`` gives ``depth.exterior``."""
-    return DEPTH_PREFIX + image.removeprefix(IMAGE_PREFIX)
+def is_camera(name: str) -> bool:
+    """Whether ``name`` is the key of a camera: ``image.<camera>``, with one segment after the prefix."""
+    camera = name.removeprefix(IMAGE_PREFIX)
+    return camera != name and camera != '' and '.' not in camera
+
+
+def _is_output_name(output: str) -> bool:
+    return output != '' and '.' not in output and f'.{output}' != FRAMES_INDEX_SUFFIX
+
+
+def camera_output(camera: str, output: str) -> str:
+    """The key of ``output`` of ``camera``: ``camera_output(EXTERIOR_IMAGE, DEPTH)`` is ``image.exterior.depth``."""
+    if not is_camera(camera):
+        raise ValueError(f'{camera!r} is not the key of a camera: {IMAGE_PREFIX}<camera>, with no dot in <camera>')
+    if not _is_output_name(output):
+        raise ValueError(
+            f'{output!r} is not the name of an output: an output name is not empty, holds no dot and is not '
+            f'{FRAMES_INDEX_SUFFIX.removeprefix(".")!r}'
+        )
+    return f'{camera}.{output}'
+
+
+def camera_of(name: str) -> str | None:
+    """The camera key of ``name``, a camera key or the key of an output of a camera, else ``None``."""
+    if is_camera(name):
+        return name
+    camera, _, output = name.rpartition('.')
+    return camera if is_camera(camera) and _is_output_name(output) else None
+
+
+def travels_on_ask(name: str) -> bool:
+    """Whether a remote server gets the observation ``name`` only where its needs name it: an output of a camera."""
+    return camera_of(name) not in (None, name)

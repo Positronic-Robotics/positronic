@@ -9,11 +9,11 @@ import re
 import socket
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -2193,6 +2193,34 @@ def test_a_run_records_the_needs_of_the_model_and_both_sides_of_a_split_deployme
     assert sorted(recorded) == sorted([keys.TASK, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
 
 
+DROID_IMAGES = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+# The field under which `_ReceivedKeys` gives the model the keys of the observation that the server received.
+RECEIVED = 'received'
+
+
+class _ReceivedKeys(Codec):
+    def encode(self, data: dict) -> dict:
+        return {RECEIVED: sorted(data)}
+
+    def decode(self, data: Any) -> Any:
+        return data
+
+
+def test_a_policy_server_gets_only_the_images_that_its_codec_reads(served: Callable[..., tuple], runtime: Executor):
+    images = codecs.image_observation(
+        images={'wrist': (keys.WRIST_IMAGE, (4, 4)), 'top': (keys.EXTERIOR_IMAGE, (4, 4))}
+    )
+    address, model, _ = served(codec=_ReceivedKeys() & images)
+    image = np.full((8, 8, 3), 7, dtype=np.uint8)
+    with closing(runtime.start(RemotePolicy('websocket', address))) as run:
+        run.send({keys.TASK: 'stack the cups', **dict.fromkeys(DROID_IMAGES, image)})
+        assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+    assert [name for name in DROID_IMAGES if name in model.observations[0][RECEIVED]] == [
+        keys.WRIST_IMAGE,
+        keys.EXTERIOR_IMAGE,
+    ]
+
+
 def test_a_server_built_for_the_franka_hand_frame_states_its_poses_at_the_franka_hand_point(served, runtime):
     local = Sequential(
         ChangeEEFrame(cfg_codecs.franka_hand_frame.instantiate()),
@@ -2452,14 +2480,27 @@ def test_a_remote_server_whose_needs_the_run_gives_gets_each_observation():
     assert keys.JOINTS in session.infer.call_args_list[0].args[0]
 
 
-DEPTH = f'{keys.DEPTH_PREFIX}exterior'
+DEPTH = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
+RIGHT_VIEW = keys.camera_output(keys.EXTERIOR_IMAGE, keys.RIGHT_VIEW)
+# An output that no camera of positronic sends, so the tests show that the client knows no output name.
+OTHER_OUTPUT = keys.camera_output(keys.EXTERIOR_IMAGE, 'test_output')
+# The cameras of a DROID rig and the outputs of its exterior cameras.
+DROID_OUTPUTS = tuple(
+    keys.camera_output(camera, output)
+    for camera in (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+    for output in (keys.DEPTH, keys.RIGHT_VIEW)
+)
 
 
-def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: Executor, name: str = DEPTH) -> dict:
-    """The observation that the server gets for one call with a task and an image under ``name``."""
+def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: Executor, *names: str) -> dict:
+    """The observation that the server gets for one call with a task and an image under each of ``names``, by default
+    one depth image."""
     session.infer.return_value = [{keys.TARGET_GRIP: 0.5}]
     with closing(runtime.start(policy)) as run:
-        run.send({keys.TASK: 'stack the cups', name: np.zeros((2, 3), dtype=np.uint16)})
+        run.send({
+            keys.TASK: 'stack the cups',
+            **{name: np.zeros((2, 3), dtype=np.uint16) for name in names or (DEPTH,)},
+        })
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
     return session.infer.call_args_list[0].args[0]
 
@@ -2471,34 +2512,77 @@ def test_a_server_whose_needs_name_no_depth_image_gets_none(runtime: Executor, v
     assert keys.TASK in sent and DEPTH not in sent
 
 
+@pytest.mark.parametrize('output', [DEPTH, RIGHT_VIEW, OTHER_OUTPUT], ids=['depth', 'right', 'other'])
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize('stated_by', ['stack', 'server'])
+def test_a_server_whose_needs_name_an_output_of_a_camera_gets_it(
+    runtime: Executor, output: str, version: protocol.ProtocolVersion, stated_by: str
+):
+    needs = Needs(observations=(output,))
+    policy, session = _policy_stating_needs(*((needs, None) if stated_by == 'stack' else (None, needs)), version)
+    sent = _first_observation_sent(policy, session, runtime, output)
+    assert keys.TASK in sent and output in sent
+
+
+def _keys_sent(runtime: Executor, needs: Needs | None, version: protocol.ProtocolVersion) -> set[str]:
+    """The keys of an observation of a DROID rig with each output of ``DROID_OUTPUTS`` and ``OTHER_OUTPUT`` that a
+    server whose needs are ``needs`` gets."""
+    observed = {keys.TASK, *DROID_IMAGES, *DROID_OUTPUTS, OTHER_OUTPUT}
+    policy, session = _policy_stating_needs(needs, version=version)
+    return observed & set(_first_observation_sent(policy, session, runtime, *(observed - {keys.TASK})))
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize('needs', [None, Needs(observations=(keys.TASK,))], ids=['none', 'no-camera'])
+def test_a_server_whose_needs_name_no_camera_and_no_output_gets_every_camera_and_no_output(
+    runtime: Executor, needs: Needs | None, version: protocol.ProtocolVersion
+):
+    assert _keys_sent(runtime, needs, version) == {keys.TASK, *DROID_IMAGES}
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_a_server_whose_needs_name_only_a_camera_gets_that_camera_and_none_of_its_outputs(
+    runtime: Executor, version: protocol.ProtocolVersion
+):
+    assert _keys_sent(runtime, Needs(observations=(keys.EXTERIOR_IMAGE,)), version) == {keys.TASK, keys.EXTERIOR_IMAGE}
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize('output', [DEPTH, RIGHT_VIEW], ids=['depth', 'right'])
+def test_a_server_whose_needs_name_only_an_output_of_a_camera_gets_every_camera_and_that_output(
+    runtime: Executor, output: str, version: protocol.ProtocolVersion
+):
+    assert _keys_sent(runtime, Needs(observations=(output,)), version) == {keys.TASK, *DROID_IMAGES, output}
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_a_server_whose_needs_name_a_camera_and_its_right_view_gets_these_two(
+    runtime: Executor, version: protocol.ProtocolVersion
+):
+    needs = Needs(observations=(keys.EXTERIOR_IMAGE, RIGHT_VIEW))
+    assert _keys_sent(runtime, needs, version) == {keys.TASK, keys.EXTERIOR_IMAGE, RIGHT_VIEW}
+
+
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
 @pytest.mark.parametrize(
-    'stack_needs, server_needs',
-    [(Needs(observations=(DEPTH,)), None), (None, Needs(observations=(DEPTH,)))],
-    ids=['stack', 'server'],
+    'stack_needs, server_needs', [(WRIST_NEEDS, None), (None, WRIST_NEEDS)], ids=['stack', 'server']
 )
-def test_a_server_whose_needs_name_a_depth_image_gets_it(
+def test_a_server_whose_needs_name_an_image_gets_only_the_images_that_they_name(
     runtime: Executor, version: protocol.ProtocolVersion, stack_needs: Needs | None, server_needs: Needs | None
 ):
     policy, session = _policy_stating_needs(stack_needs, server_needs, version)
-    sent = _first_observation_sent(policy, session, runtime)
-    assert keys.TASK in sent and DEPTH in sent
+    sent = _first_observation_sent(policy, session, runtime, *DROID_IMAGES)
+    assert keys.TASK in sent and [name for name in DROID_IMAGES if name in sent] == [keys.WRIST_IMAGE]
 
 
-# A prefix that no key of positronic starts with, for a second entry of `keys.ON_ASK_PREFIXES`.
-SECOND_ON_ASK_PREFIX = 'on_ask_test.'
-
-
-@pytest.mark.parametrize('asked', [False, True], ids=['unasked', 'asked'])
-def test_each_on_ask_prefix_holds_back_its_observations_alike(
-    runtime: Executor, monkeypatch: pytest.MonkeyPatch, asked: bool
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize('needs', [None, Needs(observations=(keys.TASK,))], ids=['none', 'no-image'])
+def test_a_server_whose_needs_name_no_image_gets_every_image(
+    runtime: Executor, version: protocol.ProtocolVersion, needs: Needs | None
 ):
-    """A second prefix in the list holds back the observations it starts as the depth prefix does."""
-    monkeypatch.setattr(keys, 'ON_ASK_PREFIXES', (*keys.ON_ASK_PREFIXES, SECOND_ON_ASK_PREFIX))
-    name = f'{SECOND_ON_ASK_PREFIX}exterior'
-    policy, session = _policy_stating_needs(Needs(observations=(name,)) if asked else WRIST_NEEDS)
-    sent = _first_observation_sent(policy, session, runtime, name)
-    assert keys.TASK in sent and (name in sent) is asked
+    policy, session = _policy_stating_needs(needs, version=version)
+    sent = _first_observation_sent(policy, session, runtime, *DROID_IMAGES)
+    assert all(name in sent for name in DROID_IMAGES)
 
 
 def test_policy_meta_holds_only_client_values_and_makes_no_call():
