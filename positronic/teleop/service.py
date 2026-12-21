@@ -24,6 +24,7 @@ from enum import Enum, IntEnum, StrEnum
 from functools import partial, reduce
 from operator import and_
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import cv2
@@ -63,6 +64,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
 from .contact import ContactChange, ContactSense
+from .controls import Control, ControlSample
 from .leader import LeaderArm, LeaderFollow
 from .protocol import EE_POSE, EE_WRENCH, GRIP, JOINTS, STATUS, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
@@ -111,115 +113,132 @@ class ResumeOutcome(Enum):
     NO_DROPPED_TRIAL = 'no_dropped_trial'
 
 
-class ButtonMap:
-    """The buttons of one controller as the answers and the events of a session.
+class HeadsetControls:
+    """The controls that the buttons of one controller of the headset give, by ``layout``. A button is down at
+    ``hold_threshold`` or above. A sample with a press count that went down, or with another number of counts, is of a
+    page that loaded again, so its counts are the counts to count from."""
 
-    - A: control on or off.
-    - B: Ready while the service waits for it, and Yes while an approve request waits. A hold of B in the trial is
-      Complete.
-    - The stick: Cancel while the service waits for Ready, and No while an approve request waits. A hold of the stick
-      is Give up.
-    - The trigger: the grip.
-
-    It reads only ``buttons``. A press is a step of the press count of the button, and a hold is a value at
-    ``hold_threshold`` or above for ``hold_sec``.
-    """
-
-    def __init__(
-        self,
-        hold_sec: float,
-        hold_threshold: float = 0.6,
-        buttons: Sequence[Button] = (Button.STICK, Button.A, Button.B),
-    ):
+    def __init__(self, layout: Mapping[Control, Button], hold_threshold: float = 0.6):
         if not 0 < hold_threshold <= 1:
             raise ValueError(f'hold_threshold must be in (0, 1], got {hold_threshold}')
+        self._layout = dict(layout)
+        self._hold_threshold = hold_threshold
+        self._presses: tuple[int, ...] | None = None
+
+    def sample(self, buttons: ControllerButtons) -> ControlSample:
+        previous, self._presses = self._presses, buttons.presses
+        restarted = (
+            previous is None
+            or len(previous) != len(buttons.presses)
+            or any(now < before for now, before in zip(buttons.presses, previous, strict=True))
+        )
+        return ControlSample(
+            frozenset(
+                control for control, button in self._layout.items() if buttons.values[button] >= self._hold_threshold
+            ),
+            {control: buttons.presses[button] for control, button in self._layout.items()},
+            restarted,
+        )
+
+
+# The control that each button of a controller gives, by controller. The headset page uses Y and the stick of the left
+# controller.
+HEADSET_LAYOUT: Mapping[str, Mapping[Control, Button]] = MappingProxyType({
+    RIGHT: MappingProxyType({Control.CLUTCH: Button.A, Control.CONFIRM: Button.B, Control.CANCEL: Button.STICK}),
+    LEFT: MappingProxyType({Control.CLUTCH: Button.X}),
+})
+
+
+def trigger_grip(buttons: Sequence[float]) -> float:
+    """The grip that the trigger of a controller asks for."""
+    return float(buttons[Button.TRIGGER])
+
+
+class ControlMap:
+    """The controls of one device as the answers and the events of a session.
+
+    - The clutch: control on or off.
+    - Confirm: Ready while the service waits for it, and Yes while an approve request waits. A hold in the trial is
+      Complete.
+    - Cancel: Cancel while the service waits for Ready, and No while an approve request waits. A hold is Give up.
+
+    A press is a step of the press count of the control, and a hold is a control that is down for ``hold_sec``.
+    """
+
+    def __init__(self, hold_sec: float):
         check_finite_positive(hold_sec, 'hold_sec')
         self._hold_ns = round(hold_sec * 1e9)
-        # A button whose value is at least this is down for a hold. A press comes from the press count alone.
-        self._hold_threshold = hold_threshold
-        # The time at which each button went down, while it is down.
-        self._down_since: dict[Button, int] = {}
-        # The buttons whose press did something already, until they go up.
-        self._used: set[Button] = set()
-        # The press counts of the previous sample. The first sample sets them, so a page that pressed before it
+        # The time at which each control went down, while it is down.
+        self._down_since: dict[Control, int] = {}
+        # The controls whose press did something already, until they go up.
+        self._used: set[Control] = set()
+        # The press counts of the previous sample. The first sample sets them, so a device that pressed before it
         # connected presses nothing.
-        self._presses: tuple[int, ...] | None = None
-        self._read = tuple(buttons)
+        self._presses: Mapping[Control, int] | None = None
 
-    def _new_presses(self, buttons: ControllerButtons, now_ns: int) -> dict[Button, int]:
-        """Record the state of the buttons, and return the number of presses of each button since the previous
-        sample. A sample with a count that went down, or with another number of counts, is of a page that loaded
-        again: all its counts become the counts to count from, and it presses nothing."""
-        for button in self._read:
-            if buttons.values[button] < self._hold_threshold:
-                self._down_since.pop(button, None)
-                self._used.discard(button)
-            elif button not in self._down_since:
-                self._down_since[button] = now_ns
-        previous, self._presses = self._presses, buttons.presses
-        if previous is None or len(previous) != len(buttons.presses):
+    def _new_presses(self, sample: ControlSample, now_ns: int) -> dict[Control, int]:
+        """Record the state of the controls, and return the number of presses of each control since the previous
+        sample. A sample of a device that counts again, or with a count that went down, presses nothing."""
+        for control in sample.presses:
+            if control not in sample.down:
+                self._down_since.pop(control, None)
+                self._used.discard(control)
+            elif control not in self._down_since:
+                self._down_since[control] = now_ns
+        previous, self._presses = self._presses, sample.presses
+        if previous is None or sample.restarted or previous.keys() != sample.presses.keys():
             return {}
-        if any(now < before for now, before in zip(buttons.presses, previous, strict=True)):
+        if any(count < previous[control] for control, count in sample.presses.items()):
             return {}
         return {
-            button: buttons.presses[button] - previous[button]
-            for button in self._read
-            if buttons.presses[button] > previous[button]
+            control: count - previous[control] for control, count in sample.presses.items() if count > previous[control]
         }
 
-    def observe(self, buttons: ControllerButtons, now_ns: int) -> None:
-        """Record the state of the buttons, outside a trial. A press here does nothing, and a button that is down here
-        does not hold in the next."""
-        self._new_presses(buttons, now_ns)
+    def observe(self, sample: ControlSample, now_ns: int) -> None:
+        """Record the state of the controls, outside a trial. A press here does nothing, and a control that is down
+        here does not hold in the next."""
+        self._new_presses(sample, now_ns)
         self._used.update(self._down_since)
 
     def cancel_holds(self) -> None:
-        """Cancel the holds of the buttons that are down. Each of them holds again only after it goes up."""
+        """Cancel the holds of the controls that are down. Each of them holds again only after it goes up."""
         self._used.update(self._down_since)
 
-    def _is_held(self, button: Button, now_ns: int) -> bool:
-        since = self._down_since.get(button)
-        return since is not None and button not in self._used and now_ns - since >= self._hold_ns
+    def _is_held(self, control: Control, now_ns: int) -> bool:
+        since = self._down_since.get(control)
+        return since is not None and control not in self._used and now_ns - since >= self._hold_ns
 
-    def down(self, buttons: ControllerButtons, button: Button) -> bool:
-        """Whether ``button`` is down in the sample ``buttons``, at ``hold_threshold`` or above."""
-        return buttons.values[button] >= self._hold_threshold
-
-    def ready_answer(self, buttons: ControllerButtons, now_ns: int) -> ReadyAnswer | None:
-        new_presses = self._new_presses(buttons, now_ns)
-        # A button that is down before the trial runs does not hold in it.
+    def ready_answer(self, sample: ControlSample, now_ns: int) -> ReadyAnswer | None:
+        new_presses = self._new_presses(sample, now_ns)
+        # A control that is down before the trial runs does not hold in it.
         self._used.update(self._down_since)
-        if Button.B in new_presses:
+        if Control.CONFIRM in new_presses:
             return ReadyAnswer.READY
-        if Button.STICK in new_presses:
+        if Control.CANCEL in new_presses:
             return ReadyAnswer.CANCELLED
         return None
 
-    def events(self, buttons: ControllerButtons, now_ns: int, answers: bool = False) -> list[Event]:
-        """The events of the sample ``buttons``. An odd number of presses of A since the previous sample gives one
-        clutch event. An even number gives two, so control that is on turns off and on again, at the new place of the
-        hand. With ``answers``, a press of B or of the stick is an answer, and that press does not hold."""
-        new_presses = self._new_presses(buttons, now_ns)
-        presses_of_a = new_presses.get(Button.A, 0)
-        events = [Event.CLUTCH] * (0 if presses_of_a == 0 else 1 if presses_of_a % 2 else 2)
-        for button, answer in ((Button.B, Event.YES), (Button.STICK, Event.NO)):
-            if answers and button in new_presses:
-                self._used.add(button)
+    def events(self, sample: ControlSample, now_ns: int, answers: bool = False) -> list[Event]:
+        """The events of ``sample``. An odd number of presses of the clutch since the previous sample gives one clutch
+        event. An even number gives two, so control that is on turns off and on again, at the new place of the hand.
+        With ``answers``, a press of confirm or cancel is an answer, and that press does not hold."""
+        new_presses = self._new_presses(sample, now_ns)
+        clutches = new_presses.get(Control.CLUTCH, 0)
+        events = [Event.CLUTCH] * (0 if clutches == 0 else 1 if clutches % 2 else 2)
+        for control, answer in ((Control.CONFIRM, Event.YES), (Control.CANCEL, Event.NO)):
+            if answers and control in new_presses:
+                self._used.add(control)
                 events.append(answer)
-        if answers and Button.B in self._down_since:
+        if answers and Control.CONFIRM in self._down_since:
             # A hold that spans an approval request must not complete the trial.
-            self._used.add(Button.B)
-        if self._is_held(Button.B, now_ns):
-            self._used.add(Button.B)
+            self._used.add(Control.CONFIRM)
+        if self._is_held(Control.CONFIRM, now_ns):
+            self._used.add(Control.CONFIRM)
             events.append(Event.COMPLETE)
-        if self._is_held(Button.STICK, now_ns):
-            self._used.add(Button.STICK)
+        if self._is_held(Control.CANCEL, now_ns):
+            self._used.add(Control.CANCEL)
             events.append(Event.GIVE_UP)
         return events
-
-    @staticmethod
-    def grip(buttons: Sequence[float]) -> float:
-        return float(buttons[Button.TRIGGER])
 
 
 class Phase(StrEnum):
@@ -297,12 +316,14 @@ class CameraFeed:
 
 @dataclass(frozen=True)
 class _Sample:
-    """What the headset sent last, by controller, and its `time.monotonic_ns()` instant. A controller that the headset
-    does not track is absent or ``None``."""
+    """What the headset or the pedal sent last, by controller, and its `time.monotonic_ns()` instant: the poses and the
+    buttons of the controllers that the headset tracks, and the controls of each controller. A pedal gives the controls
+    of the right controller, with no pose and no buttons."""
 
     taken_ns: int
     poses: Mapping[str, geom.Transform3D | None]
     buttons: Mapping[str, ControllerButtons]
+    controls: Mapping[str, ControlSample]
 
 
 @dataclass(frozen=True)
@@ -372,9 +393,10 @@ class TeleopService:
     ``STEREO_WAIT_SEC``. While the headset shows that camera, the view has its two eyes side by side.
 
     With ``leaders``, a leader arm drives each arm, by the arm name of its channels, in place of a controller. The
-    buttons of the right controller give Ready, the clutch and the end of the trial. A pedal sends them as a sample
-    with no pose. The clutch is a deadman: a press makes each arm wait for its leader, and a release turns following
-    off. An arm that waits follows once its leader is within ``meet_rad`` of it at each joint (`LeaderFollow`).
+    controls of the right controller give Ready, the clutch and the end of the trial (`Control`). A pedal gives them
+    with no pose (`take_controls`). The clutch is a deadman: a press makes each arm wait for its leader, and a release
+    turns following off. An arm that waits follows once its leader is within ``meet_rad`` of it at each joint
+    (`LeaderFollow`).
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -494,15 +516,12 @@ class TeleopService:
         # The longest time of the heads-up of a run, so the heads-up of a run that stopped ends.
         self.heads_up_limit = heads_up_limit
         self.silence_limit = silence_limit
-        self._buttons = {
-            RIGHT: ButtonMap(hold_sec, hold_threshold),
-            # The headset page uses Y and the stick of the left controller
-            LEFT: ButtonMap(hold_sec, hold_threshold, (Button.X,)),
-        }
+        self._headset = {name: HeadsetControls(layout, hold_threshold) for name, layout in HEADSET_LAYOUT.items()}
+        self._control_maps = {name: ControlMap(hold_sec) for name in HEADSET_LAYOUT}
         self._changed = threading.Condition()
         # The level and the line of each log of a change under `_changed`. `_locked` writes them after the release
         self._log_lines: list[tuple[int, str]] = []
-        self._sample = _Sample(0, {}, {})
+        self._sample = _Sample(0, {}, {}, {})
         # The loss count of each controller in the last sample that tracks it
         self._losses: dict[str, int] = {}
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
@@ -644,7 +663,6 @@ class TeleopService:
     ) -> None:
         """Take one sample of the controllers, by ``LEFT`` and ``RIGHT``. A controller that the headset does not track
         is absent or ``None``."""
-        now_ns = time.monotonic_ns()
         # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. With
         # leader arms, only the right controller counts.
         tracked = {
@@ -652,28 +670,45 @@ class TeleopService:
             for name, state in buttons.items()
             if state is not None and len(state.values) > max(Button) and (not self.leaders or name == RIGHT)
         }
+        self._take(poses, tracked, {})
+
+    def take_controls(self, controls: ControlSample) -> None:
+        """Take one sample of a device that gives only controls, such as a pedal. Its controls are the controls of the
+        right controller, with no pose."""
+        self._take({}, {}, {RIGHT: controls})
+
+    def _take(
+        self,
+        poses: Mapping[str, geom.Transform3D | None],
+        tracked: dict[str, ControllerButtons],
+        given: Mapping[str, ControlSample],
+    ) -> None:
+        """Take one sample: the poses and the buttons of the ``tracked`` controllers of the headset, and the ``given``
+        controls of a device with no buttons."""
+        now_ns = time.monotonic_ns()
         with self._locked():  # the events, the filters and the sample change as one; two controllers bound the work
             # A loss count that grew shows a loss of tracking in a sample that did not reach the service
             lost = {name for name, state in tracked.items() if state.losses > self._losses.get(name, state.losses)}
             self._losses.update((name, state.losses) for name, state in tracked.items())
             if self._takeover and self._phase is not Phase.ENDED:
                 self._check_takeover_controllers(poses, tracked, lost)
-            if tracked:
+            controls = {**given, **{name: self._headset[name].sample(state) for name, state in tracked.items()}}
+            if controls:
                 self._tracked_at_ns = now_ns
-            pedal = tracked.get(RIGHT)
+            pedal = controls.get(RIGHT)
             # No pedal data, a counted loss, or no sample within the silence limit before this one
             silent = now_ns - self._sample.taken_ns > self.silence_limit * 1e9
             pedal_lost = bool(self.leaders) and (pedal is None or RIGHT in lost or silent)
-            if pedal_lost or (self.leaders and pedal is not None and not self._buttons[RIGHT].down(pedal, Button.A)):
+            if pedal_lost or (self.leaders and pedal is not None and Control.CLUTCH not in pedal.down):
                 self._clutch_unheld = True
-            for controller, button_map in self._buttons.items():
-                state = tracked.get(controller)
+            for controller, control_map in self._control_maps.items():
+                state = controls.get(controller)
                 if state is None:
-                    button_map.cancel_holds()
+                    control_map.cancel_holds()
                     continue
                 if self._phase is Phase.READY_WAIT and self._ready is None:
                     # A press counted while any required controller was missing cannot start the model.
-                    answer = button_map.ready_answer(state, now_ns)
+                    answer = control_map.ready_answer(state, now_ns)
                     if answer is ReadyAnswer.READY and self._takeover:
                         required = self._takeover.keys()
                         if (
@@ -685,7 +720,7 @@ class TeleopService:
                     self._ready = answer
                 elif self._phase is Phase.RUNNING:
                     answers = self._help is not None and self._help.request.kind is HelpKind.APPROVE
-                    for event in button_map.events(state, now_ns, answers):
+                    for event in control_map.events(state, now_ns, answers):
                         if event is Event.CLUTCH:
                             if self._takeover and controller != RIGHT:
                                 continue
@@ -696,12 +731,13 @@ class TeleopService:
                         else:
                             self._events.append((controller, event))
                 else:
-                    button_map.observe(state, now_ns)
+                    control_map.observe(state, now_ns)
             if pedal_lost:
                 # A press before a loss of the pedal, or in its sample, does not engage after it
                 self._events = [(source, event) for source, event in self._events if event is not Event.CLUTCH]
                 self._clutched = set()
-            self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), self._clutched, now_ns), tracked)
+            filtered = self._filtered(poses, tracked.keys(), self._clutched, now_ns)
+            self._sample = _Sample(now_ns, filtered, tracked, controls)
             self._changed.notify_all()
 
     def _check_takeover_controllers(
@@ -1366,7 +1402,7 @@ class TeleopService:
         status = RobotStatus(int(np.asarray(request[keys.arm_channel(STATUS, arm)]).item()))
         silence = f'within the silence limit of {self.silence_limit} s'
         cause = None
-        if sample is None or RIGHT not in sample.buttons:
+        if sample is None or RIGHT not in sample.controls:
             self._connection_lost.add(arm)
             cause = f'connection lost, no pedal data {silence}'
         elif reading is None or time.monotonic_ns() - reading.taken_ns > self.silence_limit * 1e9:
@@ -1432,11 +1468,11 @@ class TeleopService:
         if end is not None:
             return end
         element = {} if self._press is None else self._press.to_commands()
-        buttons = None if sample is None else sample.buttons.get(RIGHT)
-        held = buttons is not None and self._buttons[RIGHT].down(buttons, Button.A)
+        pedal = None if sample is None else sample.controls.get(RIGHT)
+        held = pedal is not None and Control.CLUTCH in pedal.down
         pressed = any(event is Event.CLUTCH for _, event in events)
         for arm, follow in self._follows.items():
-            if buttons is not None and (follow.waiting or follow.on) and (unheld or pressed or not held):
+            if pedal is not None and (follow.waiting or follow.on) and (unheld or pressed or not held):
                 if follow.on:
                     self._log(f'{self._arm_name(arm)} off (pedal not held)')
                 follow.turn_off()
@@ -1571,7 +1607,7 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
-            trigger = 0.0 if buttons is None else ButtonMap.grip(buttons.values)
+            trigger = 0.0 if buttons is None else trigger_grip(buttons.values)
             # Each change of control starts the grip again.
             if clutches or arm not in self._grips:
                 start = robot.grip if self._takeover or arm not in self._grips else self._grips[arm].command

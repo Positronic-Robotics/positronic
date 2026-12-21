@@ -68,7 +68,7 @@ from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webrtc import VideoReport
-from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
+from positronic.drivers.webxr import INPUT_PATH, LEFT, RIGHT, STATE_PATH, ControllerButtons, WebXR
 from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
@@ -90,20 +90,24 @@ from positronic.policy.spec import from_spec
 from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import OperatorPosition
+from positronic.teleop.controls import Control, ControlSample
 from positronic.teleop.leader import LeaderReading
 from positronic.teleop.protocol import VIEW_SIZE, session_query
 from positronic.teleop.service import (
+    HEADSET_LAYOUT,
     OTHERS_WIDTH,
     Badge,
     Button,
-    ButtonMap,
     CameraState,
+    ControlMap,
     Event,
+    HeadsetControls,
     Phase,
     ReadyAnswer,
     TeleopModel,
     TeleopService,
     TrialState,
+    trigger_grip,
 )
 from positronic.teleop.stereo import StereoFeed, connect_stereo_feed, connect_stereo_source
 from positronic.teleop.tests.conftest import TeleopConnection
@@ -168,88 +172,49 @@ def _buttons(
     return ControllerButtons(tuple(values), tuple(counts), losses)
 
 
-def _map(*args, **kwargs) -> ButtonMap:
-    """A ``ButtonMap`` that took one sample with no button down, as a page sends before the first press."""
-    button_map = ButtonMap(*args, **kwargs)
-    button_map.observe(_buttons(), 0)
-    return button_map
+def _controls(*down: Control, presses: dict[Control, int] | None = None, restarted: bool = False) -> ControlSample:
+    """A sample of the controls with ``down`` down. With no ``presses``, each control that is down has a press count
+    of 1 and the others of 0. So a sample with a control down after a sample with it up is one press."""
+    counts = {control: int(control in down) for control in Control} if presses is None else dict.fromkeys(Control, 0)
+    counts.update(presses or {})
+    return ControlSample(frozenset(down), counts, restarted)
 
 
-class TestButtonMap:
-    def test_b_and_the_stick_answer_the_wait_for_ready(self):
-        assert _map(HOLD_SEC).ready_answer(_buttons(b=1.0), 0) is ReadyAnswer.READY
-        assert _map(HOLD_SEC).ready_answer(_buttons(stick=1.0), 0) is ReadyAnswer.CANCELLED
-        assert _map(HOLD_SEC).ready_answer(_buttons(), 0) is None
+CLUTCH, CONFIRM, CANCEL = Control.CLUTCH, Control.CONFIRM, Control.CANCEL
+
+
+def _map(hold_sec: float = HOLD_SEC) -> ControlMap:
+    """A ``ControlMap`` that took one sample with no control down, as a device sends before the first press."""
+    control_map = ControlMap(hold_sec)
+    control_map.observe(_controls(), 0)
+    return control_map
+
+
+class TestHeadsetControls:
+    def test_a_button_at_the_hold_threshold_or_above_is_its_control_down(self):
+        right = HeadsetControls(HEADSET_LAYOUT[RIGHT], hold_threshold=0.9)
+        assert right.sample(_buttons(a=0.95, b=0.8)).down == {CLUTCH}
+        assert right.sample(_buttons(stick=1.0, presses={Button.STICK: 3})).presses == {
+            CLUTCH: 0,
+            CONFIRM: 0,
+            CANCEL: 3,
+        }
+
+    def test_the_left_controller_gives_only_the_clutch_with_x(self):
+        assert HeadsetControls(HEADSET_LAYOUT[LEFT]).sample(_buttons(a=1.0, b=1.0)).down == {CLUTCH}
 
     @pytest.mark.parametrize('threshold', [0.0, -0.1, float('nan'), 1.5])
     def test_a_hold_threshold_outside_zero_to_one_is_refused(self, threshold):
         with pytest.raises(ValueError, match='hold_threshold must be in'):
-            ButtonMap(HOLD_SEC, threshold)
+            HeadsetControls(HEADSET_LAYOUT[RIGHT], threshold)
 
-    @pytest.mark.parametrize('hold_sec', [0.0, float('nan'), float('inf')])
-    def test_a_hold_time_that_is_not_finite_and_positive_is_refused(self, hold_sec):
-        with pytest.raises(ValueError, match='hold_sec must be finite and positive'):
-            ButtonMap(hold_sec)
-
-    def test_a_turns_control_on_or_off_at_each_press(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(a=1.0), 0) == [Event.CLUTCH]
-        assert buttons.events(_buttons(a=1.0), 10) == []
-        assert buttons.events(_buttons(), 20) == []
-        assert buttons.events(_buttons(a=1.0), 30) == [Event.CLUTCH]
-
-    def test_a_hold_of_b_completes_once(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(b=1.0), 0) == []
-        assert buttons.events(_buttons(b=1.0), 300_000_000) == [Event.COMPLETE]
-        assert buttons.events(_buttons(b=1.0), 600_000_000) == []
-
-    def test_the_b_press_of_ready_does_not_complete(self):
-        buttons = _map(HOLD_SEC)
-        buttons.ready_answer(_buttons(b=1.0), 0)
-        assert buttons.events(_buttons(b=1.0), 1_000_000_000) == []
-
-    def test_a_hold_of_the_stick_gives_up_once(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(stick=1.0), 0) == []
-        assert buttons.events(_buttons(stick=1.0), 300_000_000) == [Event.GIVE_UP]
-        assert buttons.events(_buttons(stick=1.0), 600_000_000) == []
-
-    def test_a_value_below_the_hold_threshold_holds_nothing(self):
-        buttons = _map(HOLD_SEC, hold_threshold=0.9)
-        assert buttons.events(_buttons(b=0.8), 0) == []
-        assert buttons.events(_buttons(b=0.8), 300_000_000) == []
-        assert buttons.events(_buttons(b=0.95), 310_000_000) == []
-        assert buttons.events(_buttons(b=0.95), 610_000_000) == [Event.COMPLETE]
-
-    def test_a_press_that_went_down_and_up_between_two_samples_turns_control_on(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.A: 1}), 0) == [Event.CLUTCH]
-
-    def test_an_odd_number_of_presses_between_two_samples_is_one_clutch_and_an_even_number_two(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.A: 2}), 0) == [Event.CLUTCH] * 2
-        assert buttons.events(_buttons(presses={Button.A: 5}), 10) == [Event.CLUTCH]
-        assert buttons.events(_buttons(presses={Button.A: 105}), 20) == [Event.CLUTCH] * 2
-
-    def test_the_first_sample_sets_the_press_counts_and_presses_nothing(self):
-        buttons = ButtonMap(HOLD_SEC)
-        assert buttons.ready_answer(_buttons(presses={Button.B: 7}), 0) is None
-        assert buttons.ready_answer(_buttons(presses={Button.B: 8}), 10) is ReadyAnswer.READY
-
-    def test_a_press_count_that_goes_down_presses_nothing(self):
-        """A page that loads again counts from 0."""
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.A: 1}), 0) == [Event.CLUTCH]
-        assert buttons.events(_buttons(presses={Button.A: 0}), 10) == []
-        assert buttons.events(_buttons(presses={Button.A: 1}), 20) == [Event.CLUTCH]
-
-    def test_a_sample_with_any_count_that_went_down_sets_all_the_counts_to_count_from(self):
+    def test_a_sample_with_any_count_that_went_down_restarts_the_counts(self):
         """A page that loads again counts each button from 0, and can count a press of A before its first sample."""
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(presses={Button.TRIGGER: 4}), 0) == []
-        assert buttons.events(_buttons(presses={Button.A: 1}), 10) == []
-        assert buttons.events(_buttons(presses={Button.A: 2}), 20) == [Event.CLUTCH]
+        right = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+        assert right.sample(_buttons()).restarted
+        assert not right.sample(_buttons(presses={Button.TRIGGER: 4})).restarted
+        assert right.sample(_buttons(presses={Button.A: 1})).restarted
+        assert not right.sample(_buttons(presses={Button.A: 2})).restarted
 
     def test_the_indices_match_the_buttons_that_the_phone_page_names(self):
         page = Path(package_assets_path('assets/webxr_phone/index.html')).read_text()
@@ -257,32 +222,92 @@ class TestButtonMap:
         assert tuple(map(int, layout)) == (Button.TRIGGER, Button.STICK, Button.A, Button.B)
 
     def test_the_trigger_is_the_grip(self):
-        assert ButtonMap.grip(_buttons(trigger=0.7).values) == 0.7
+        assert trigger_grip(_buttons(trigger=0.7).values) == 0.7
+
+
+class TestControlMap:
+    def test_confirm_and_cancel_answer_the_wait_for_ready(self):
+        assert _map().ready_answer(_controls(CONFIRM), 0) is ReadyAnswer.READY
+        assert _map().ready_answer(_controls(CANCEL), 0) is ReadyAnswer.CANCELLED
+        assert _map().ready_answer(_controls(), 0) is None
+
+    @pytest.mark.parametrize('hold_sec', [0.0, float('nan'), float('inf')])
+    def test_a_hold_time_that_is_not_finite_and_positive_is_refused(self, hold_sec):
+        with pytest.raises(ValueError, match='hold_sec must be finite and positive'):
+            ControlMap(hold_sec)
+
+    def test_the_clutch_turns_control_on_or_off_at_each_press(self):
+        controls = _map()
+        assert controls.events(_controls(CLUTCH), 0) == [Event.CLUTCH]
+        assert controls.events(_controls(CLUTCH), 10) == []
+        assert controls.events(_controls(), 20) == []
+        assert controls.events(_controls(CLUTCH), 30) == [Event.CLUTCH]
+
+    def test_a_hold_of_confirm_completes_once(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        assert controls.events(_controls(CONFIRM), 300_000_000) == [Event.COMPLETE]
+        assert controls.events(_controls(CONFIRM), 600_000_000) == []
+
+    def test_the_confirm_press_of_ready_does_not_complete(self):
+        controls = _map()
+        controls.ready_answer(_controls(CONFIRM), 0)
+        assert controls.events(_controls(CONFIRM), 1_000_000_000) == []
+
+    def test_a_hold_of_cancel_gives_up_once(self):
+        controls = _map()
+        assert controls.events(_controls(CANCEL), 0) == []
+        assert controls.events(_controls(CANCEL), 300_000_000) == [Event.GIVE_UP]
+        assert controls.events(_controls(CANCEL), 600_000_000) == []
+
+    def test_a_press_that_went_down_and_up_between_two_samples_turns_control_on(self):
+        assert _map().events(_controls(presses={CLUTCH: 1}), 0) == [Event.CLUTCH]
+
+    def test_an_odd_number_of_presses_between_two_samples_is_one_clutch_and_an_even_number_two(self):
+        controls = _map()
+        assert controls.events(_controls(presses={CLUTCH: 2}), 0) == [Event.CLUTCH] * 2
+        assert controls.events(_controls(presses={CLUTCH: 5}), 10) == [Event.CLUTCH]
+        assert controls.events(_controls(presses={CLUTCH: 105}), 20) == [Event.CLUTCH] * 2
+
+    def test_the_first_sample_sets_the_press_counts_and_presses_nothing(self):
+        controls = ControlMap(HOLD_SEC)
+        assert controls.ready_answer(_controls(presses={CONFIRM: 7}), 0) is None
+        assert controls.ready_answer(_controls(presses={CONFIRM: 8}), 10) is ReadyAnswer.READY
+
+    def test_a_press_count_that_goes_down_or_restarts_presses_nothing(self):
+        """A page that loads again counts from 0."""
+        controls = _map()
+        assert controls.events(_controls(presses={CLUTCH: 1}), 0) == [Event.CLUTCH]
+        assert controls.events(_controls(presses={CLUTCH: 0}), 10) == []
+        assert controls.events(_controls(presses={CLUTCH: 1}), 20) == [Event.CLUTCH]
+        assert controls.events(_controls(presses={CLUTCH: 2}, restarted=True), 30) == []
+        assert controls.events(_controls(presses={CLUTCH: 3}), 40) == [Event.CLUTCH]
 
     def test_a_hold_does_not_count_the_time_the_controller_is_not_tracked(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(b=1.0), 0) == []
-        buttons.cancel_holds()
-        assert buttons.events(_buttons(b=1.0), 300_000_000) == []
-        assert buttons.events(_buttons(), 310_000_000) == []
-        assert buttons.events(_buttons(b=1.0), 320_000_000) == []
-        assert buttons.events(_buttons(b=1.0), 620_000_000) == [Event.COMPLETE]
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        controls.cancel_holds()
+        assert controls.events(_controls(CONFIRM), 300_000_000) == []
+        assert controls.events(_controls(), 310_000_000) == []
+        assert controls.events(_controls(CONFIRM), 320_000_000) == []
+        assert controls.events(_controls(CONFIRM), 620_000_000) == [Event.COMPLETE]
 
-    def test_with_answers_a_press_of_b_is_yes_and_of_the_stick_is_no_and_neither_press_holds(self):
-        buttons = _map(HOLD_SEC)
-        assert buttons.events(_buttons(b=1.0), 0, answers=True) == [Event.YES]
-        assert buttons.events(_buttons(b=1.0), 300_000_000, answers=True) == []
-        assert buttons.events(_buttons(), 310_000_000) == []
-        assert buttons.events(_buttons(stick=1.0), 320_000_000, answers=True) == [Event.NO]
-        assert buttons.events(_buttons(stick=1.0), 700_000_000) == []
-        assert buttons.events(_buttons(b=1.0), 710_000_000) == []
+    def test_with_answers_a_press_of_confirm_is_yes_and_of_cancel_is_no_and_neither_press_holds(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0, answers=True) == [Event.YES]
+        assert controls.events(_controls(CONFIRM), 300_000_000, answers=True) == []
+        assert controls.events(_controls(), 310_000_000) == []
+        assert controls.events(_controls(CANCEL), 320_000_000, answers=True) == [Event.NO]
+        assert controls.events(_controls(CANCEL), 700_000_000) == []
+        assert controls.events(_controls(CONFIRM), 710_000_000) == []
 
-    def test_the_map_of_the_left_controller_reads_only_x(self):
-        buttons = _map(HOLD_SEC, buttons=(Button.X,))
-        assert buttons.ready_answer(_buttons(b=1.0), 0) is None
-        assert buttons.ready_answer(_buttons(stick=1.0), 10) is None
-        assert buttons.events(_buttons(a=1.0, b=1.0, stick=1.0), 20) == [Event.CLUTCH]
-        assert buttons.events(_buttons(a=1.0, b=1.0, stick=1.0), 1_000_000_000) == []
+    def test_a_device_with_only_the_clutch_gives_only_clutch_events(self):
+        controls = ControlMap(HOLD_SEC)
+        clutch_only = {CLUTCH: 0}
+        controls.observe(ControlSample(frozenset(), clutch_only), 0)
+        assert controls.ready_answer(ControlSample(frozenset(), clutch_only), 10) is None
+        assert controls.events(ControlSample(frozenset({CLUTCH}), {CLUTCH: 1}), 20) == [Event.CLUTCH]
+        assert controls.events(ControlSample(frozenset({CLUTCH}), {CLUTCH: 1}), 1_000_000_000) == []
 
 
 @pytest.fixture
@@ -1259,6 +1284,38 @@ def test_the_first_target_after_a_meet_and_after_a_busy_move_is_within_the_meet_
         run.close()
 
 
+def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader_trial(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    presses = dict.fromkeys(Control, 0)
+
+    def send(*down: Control, press: Control | None = None) -> None:
+        """A sample of the pedal with ``down`` down, after a press of ``press``."""
+        if press is not None:
+            presses[press] += 1
+        leader_service.take_controls(ControlSample(frozenset(down), dict(presses)))
+
+    def ready() -> None:
+        _until_phase(leader_service, Phase.READY_WAIT, seconds=60)
+        send()
+        send(CONFIRM, press=CONFIRM)
+        send()
+
+    with _in_thread(ready):
+        run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
+    send(CLUTCH, press=CLUTCH)
+    _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+    send()
+    _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
+    send(CONFIRM, press=CONFIRM)
+    time.sleep(2 * HOLD_SEC)
+    send(CONFIRM)
+    _, end = _drive(run, 2.0, LEADER_OBS)
+    assert end is PolicyEnd.COMPLETE
+
+
 def _release_and_hold_a(pedal: _Headset) -> None:
     pedal.hold()
     pedal.hold(a=1.0)
@@ -2067,31 +2124,31 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
     assert {telemetry.component_name(_TELEOP_STACK), telemetry_keys.SPAN_POLICY_INFER} <= names
 
 
-class TestButtonsBetweenTrials:
-    def test_a_button_released_after_the_trial_presses_again_in_the_next(self):
-        buttons = ButtonMap(HOLD_SEC)
-        buttons.events(_buttons(b=1.0), 0)
-        assert buttons.events(_buttons(b=1.0), 500_000_000) == [Event.COMPLETE]
-        buttons.observe(_buttons(), 600_000_000)
-        assert buttons.ready_answer(_buttons(b=1.0), 700_000_000) is ReadyAnswer.READY
+class TestControlsBetweenTrials:
+    def test_a_control_released_after_the_trial_presses_again_in_the_next(self):
+        controls = ControlMap(HOLD_SEC)
+        controls.events(_controls(CONFIRM), 0)
+        assert controls.events(_controls(CONFIRM), 500_000_000) == [Event.COMPLETE]
+        controls.observe(_controls(), 600_000_000)
+        assert controls.ready_answer(_controls(CONFIRM), 700_000_000) is ReadyAnswer.READY
 
-    def test_a_button_held_from_the_last_trial_is_no_ready(self):
-        buttons = ButtonMap(HOLD_SEC)
-        buttons.observe(_buttons(b=1.0), 0)
-        assert buttons.ready_answer(_buttons(b=1.0), 100_000_000) is None
+    def test_a_confirm_held_from_the_last_trial_is_no_ready(self):
+        controls = ControlMap(HOLD_SEC)
+        controls.observe(_controls(CONFIRM), 0)
+        assert controls.ready_answer(_controls(CONFIRM), 100_000_000) is None
 
-    def test_a_stick_held_from_the_last_trial_gives_no_give_up_in_the_next(self):
-        buttons = ButtonMap(HOLD_SEC)
-        assert buttons.events(_buttons(stick=1.0), 0) == []
-        buttons.observe(_buttons(stick=1.0), 100_000_000)
-        assert buttons.ready_answer(_buttons(stick=1.0, b=1.0), 500_000_000) is ReadyAnswer.READY
-        assert buttons.events(_buttons(stick=1.0), 900_000_000) == []
+    def test_a_cancel_held_from_the_last_trial_gives_no_give_up_in_the_next(self):
+        controls = ControlMap(HOLD_SEC)
+        assert controls.events(_controls(CANCEL), 0) == []
+        controls.observe(_controls(CANCEL), 100_000_000)
+        assert controls.ready_answer(_controls(CANCEL, CONFIRM), 500_000_000) is ReadyAnswer.READY
+        assert controls.events(_controls(CANCEL), 900_000_000) == []
 
-    def test_a_stick_held_into_the_ready_wait_gives_no_give_up_in_the_trial(self):
-        buttons = ButtonMap(HOLD_SEC)
-        assert buttons.events(_buttons(stick=1.0), 0) == []
-        assert buttons.ready_answer(_buttons(stick=1.0, b=1.0), 500_000_000) is ReadyAnswer.READY
-        assert buttons.events(_buttons(stick=1.0), 900_000_000) == []
+    def test_a_cancel_held_into_the_ready_wait_gives_no_give_up_in_the_trial(self):
+        controls = ControlMap(HOLD_SEC)
+        assert controls.events(_controls(CANCEL), 0) == []
+        assert controls.ready_answer(_controls(CANCEL, CONFIRM), 500_000_000) is ReadyAnswer.READY
+        assert controls.events(_controls(CANCEL), 900_000_000) == []
 
 
 def _raw_connection(socket_path: Path):
@@ -3735,11 +3792,12 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
     # Only the initial Ready counted a B press. A delayed final sample can neither answer Yes nor ready another trial.
     sample = page.completion
     assert sample is not None and sample.presses[Button.B] == 1
-    mapping = _map(HOLD_SEC)
-    mapping.observe(replace(sample, values=_buttons().values), 0)
-    assert mapping.events(sample, 0, answers=True) == []
-    assert mapping.events(sample, 300_000_000) == []
-    assert mapping.ready_answer(sample, 400_000_000) is None
+    headset = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    mapping = _map()
+    mapping.observe(headset.sample(replace(sample, values=_buttons().values)), 0)
+    assert mapping.events(headset.sample(sample), 0, answers=True) == []
+    assert mapping.events(headset.sample(sample), 300_000_000) == []
+    assert mapping.ready_answer(headset.sample(sample), 400_000_000) is None
     assert end is PolicyEnd.COMPLETE
     selected = (step for step in steps if step.outputs[CONTROL_SOURCE] != NO_SOURCE)
     intervals = [
