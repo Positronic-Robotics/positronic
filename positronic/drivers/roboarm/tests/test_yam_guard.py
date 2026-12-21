@@ -23,7 +23,7 @@ from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, Attachment, SetpointRest, Side, bounds_hash
 from positronic.drivers.roboarm.models import YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK
 from positronic.drivers.roboarm.tests import yam_harness as harness
-from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, MenagerieYam, Source
+from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, MenagerieYam
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation
@@ -276,21 +276,25 @@ def test_the_rest_of_joints_sent_with_a_later_arrival_begins_at_that_arrival():
     assert rest.seconds(3.0) == -1.0
 
 
+def test_the_check_of_the_random_cases_finds_the_moves_past_a_side_of_an_arm_with_no_guard(judge_model: MenagerieYam):
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
+    assert {p.side for p in harness.sent_passes(trace, judge_model)} == {harness.MID_PLANE.name}
+
+
 @pytest.mark.parametrize('seed', range(CASES))
 def test_with_the_guard_no_random_case_sends_the_arm_past_a_side(seed, judge_model):
-    """The judge checks the joints that the driver sent."""
+    """The judge checks each move of the joints that the driver sent, at the opening that it sent with them. A gripper
+    that opens while the arm holds can put a finger past a side: the guard does not limit the gripper itself."""
     trace = harness.run_case(harness.random_case(seed), base_pose=harness.RIGHT_MOUNT, box=BOX)
-    verdict = harness.judge_trace(trace, judge_model)
-    sent = [c for c in verdict.contacts if c.source is Source.SENT]
-    assert not sent, sent[0]
+    passes = harness.sent_passes(trace, judge_model)
+    assert not passes, passes[0]
 
 
 @pytest.mark.parametrize('seed', range(CASES))
 def test_with_a_box_from_a_set_bounds_call_no_random_case_sends_the_arm_past_a_side(seed, judge_model):
     trace = harness.run_case(harness.random_case(seed), bounds=BOX, base_pose=harness.RIGHT_MOUNT)
-    verdict = harness.judge_trace(trace, judge_model)
-    sent = [c for c in verdict.contacts if c.source is Source.SENT]
-    assert not sent, sent[0]
+    passes = harness.sent_passes(trace, judge_model)
+    assert not passes, passes[0]
 
 
 def _at_rest(world: pimm.World, **robot_kwargs) -> harness._Run:
