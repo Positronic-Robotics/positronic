@@ -66,7 +66,7 @@ fineart_vla = hub_model.override(
     subtask_interval=10.0,
 )
 
-# Every pipeline is a subcommand, and so is every deployment — a pipeline and the checkpoint it pairs with.
+# Each subcommand serves a pipeline: `fineart` takes any checkpoint, `fineart_vla` binds FineART-VLA.
 COMMANDS = {
     'fineart': serve.override(model=hub_model.override(arms=keys.BIMANUAL_ARMS), pipeline=fineart),
     'fineart_vla': serve.override(model=fineart_vla, pipeline=fineart),

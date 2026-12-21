@@ -93,7 +93,7 @@ Positronic supports state-of-the-art foundation models with first-class workflow
 
 ### Three LeRobot Versions
 
-Positronic ships three LeRobot integrations because the ecosystem straddles a format transition:
+Positronic ships three LeRobot integrations:
 
 - **LeRobot 0.4.x** (`lerobot-train`, `lerobot-server`, `lerobot-convert`) — latest version with SmolVLA, Diffusion, and ACT support. Uses its own dataset format.
 - **LeRobot 0.7** (`lerobot-0_7-server`) — serves the policy types that only LeRobot 0.7 has, such as FineART-VLA.
