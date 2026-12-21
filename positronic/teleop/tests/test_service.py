@@ -90,6 +90,7 @@ from positronic.policy.spec import from_spec
 from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import OperatorPosition
+from positronic.teleop.leader import LeaderReading
 from positronic.teleop.protocol import VIEW_SIZE, session_query
 from positronic.teleop.service import (
     OTHERS_WIDTH,
@@ -350,6 +351,9 @@ class _Headset:
         self._buttons = _buttons()
         self.left_pose: geom.Transform3D | None = LEFT_HAND
         self._left_buttons = _buttons()
+        # Whether the samples carry the buttons of the right controller, and whether the headset sends samples
+        self.right_buttons_sent = True
+        self.sending = True
         self.sent = 0
         self._stop = threading.Event()
         self._sending = ExitStack()
@@ -373,8 +377,10 @@ class _Headset:
     def _send(self) -> None:
         while not self._stop.is_set():
             poses = {webxr.LEFT: self.left_pose, webxr.RIGHT: self.pose}
-            self._service.take_sample(poses, {webxr.LEFT: self.left_buttons, webxr.RIGHT: self.buttons})
-            self.sent += 1
+            right = self.buttons if self.right_buttons_sent else None
+            if self.sending:
+                self._service.take_sample(poses, {webxr.LEFT: self.left_buttons, webxr.RIGHT: right})
+                self.sent += 1
             time.sleep(0.01)
 
     def __enter__(self) -> '_Headset':
@@ -398,6 +404,17 @@ class _Headset:
         self.buttons = _buttons(trigger, stick, a, b)
         self._samples(3)
         self.buttons = _buttons()
+        self._samples(3)
+
+    def hold(self, trigger: float = 0.0, stick: float = 0.0, a: float = 0.0, b: float = 0.0) -> None:
+        """Hold the buttons of the right controller at these values for a few samples, and keep them there."""
+        self.buttons = _buttons(trigger, stick, a, b)
+        self._samples(3)
+
+    def lose_right_in_a_dropped_sample(self) -> None:
+        """Count one more loss of the right controller, as after a sample without it that did not arrive."""
+        buttons = self._buttons
+        self._buttons = ControllerButtons(buttons.values, buttons.presses, buttons.losses + 1)
         self._samples(3)
 
     def press_a_twice_in_one_sample(self) -> None:
@@ -1034,6 +1051,318 @@ def test_in_a_bimanual_session_in_umi_mode_each_arm_is_at_the_pose_of_its_hand(s
         run.close()
 
 
+FOLLOWER_JOINTS = {
+    keys.LEFT_ARM: np.array([0.0, 0.5, -0.5, 0.0, 0.2, 0.0]),
+    keys.RIGHT_ARM: np.array([0.1, 0.4, -0.4, 0.0, 0.1, 0.0]),
+}
+LEADER_OBS = {
+    keys.TASK: OBS[keys.TASK],
+    **{f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.JOINTS_SUFFIX}': q for arm, q in FOLLOWER_JOINTS.items()},
+    **{keys.arm_channel(keys.GRIP, arm): grip for arm, grip in ARM_GRIPS.items()},
+    **{f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.STATUS_SUFFIX}': RobotStatus.AVAILABLE for arm in ARM_GRIPS},
+}
+
+
+class _Leader:
+    """A leader arm at ``joints`` with ``grip``. A silent leader reports its last change of state a minute ago."""
+
+    joint_count = 6
+
+    def __init__(self, joints: np.ndarray):
+        self.joints, self.grip, self.silent = joints, 0.0, False
+
+    def reading(self) -> LeaderReading:
+        taken_ns = time.monotonic_ns() - (61_000_000_000 if self.silent else 0)
+        return LeaderReading(np.array(self.joints, dtype=float), self.grip, taken_ns)
+
+    def __enter__(self) -> '_Leader':
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+
+@pytest.fixture
+def leaders() -> dict[str | None, _Leader]:
+    return {arm: _Leader(FOLLOWER_JOINTS[arm] + 0.5) for arm in keys.BIMANUAL_ARMS}
+
+
+@pytest.fixture
+def leader_service(socket_path: Path, leaders: dict[str | None, _Leader]) -> Iterator[TeleopService]:
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, leaders=leaders
+    ) as served:
+        yield served
+
+
+def _pedal(service: TeleopService) -> _Headset:
+    """A pedal: it sends the buttons of the right controller with no pose."""
+    pedal = _Headset(service)
+    pedal.pose = pedal.left_pose = None
+    return pedal
+
+
+def _joints(step: Step, arm: str) -> np.ndarray:
+    return step.commands[ARM_COMMANDS[arm]].positions
+
+
+def test_with_leader_arms_each_arm_follows_its_leader_from_where_the_leader_meets_it(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left, right = keys.LEFT_ARM, keys.RIGHT_ARM
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        _assert_no_commands(run, LEADER_OBS)
+
+        leaders[left].joints = FOLLOWER_JOINTS[left] + 0.05
+        step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        np.testing.assert_allclose(_joints(step, left), FOLLOWER_JOINTS[left] + 0.05)
+        assert step.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(ARM_GRIPS[left])
+        assert ARM_COMMANDS[right] not in step.commands
+        assert (
+            Badge('Left on (release the pedal: off)', TeleopService.CONTROL_ON_COLOUR)
+            in leader_service.view_text().lines
+        )
+
+        leaders[right].joints, leaders[right].grip = FOLLOWER_JOINTS[right], 0.9
+        step = _drive_until(run, lambda step: ARM_COMMANDS[right] in step.commands, obs=LEADER_OBS)
+        # The grip waits at the grip of the arm until the leader grip comes to it
+        assert step.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(ARM_GRIPS[right])
+        leaders[right].grip = ARM_GRIPS[right] + 0.02
+        _drive_until(
+            run, lambda step: step.commands.get(ARM_TARGET_GRIPS[right]) == pytest.approx(0.52), obs=LEADER_OBS
+        )
+        leaders[right].joints, leaders[right].grip = FOLLOWER_JOINTS[right] + 0.3, 0.9
+        step = _drive_until(
+            run, lambda step: step.commands.get(ARM_TARGET_GRIPS[right]) == pytest.approx(0.9), obs=LEADER_OBS
+        )
+        np.testing.assert_allclose(_joints(step, right), FOLLOWER_JOINTS[right] + 0.3)
+
+        pedal.hold()
+        _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
+        assert not leader_service.state().control
+        assert (
+            Badge('Left off (hold the pedal: on)', TeleopService.CONTROL_OFF_COLOUR) in leader_service.view_text().lines
+        )
+        _assert_no_commands(run, LEADER_OBS)
+
+        pedal.buttons = _buttons(b=1.0)
+        _, end = _drive(run, 2.0, LEADER_OBS)
+        assert end is PolicyEnd.COMPLETE
+        run.close()
+        _until_cleared(leader_service)
+
+
+def _with_status(status: RobotStatus) -> dict:
+    return {**LEADER_OBS, f'{keys.arm_channel(keys.ROBOT_STATE, keys.LEFT_ARM)}{keys.STATUS_SUFFIX}': status}
+
+
+@pytest.mark.parametrize(
+    ('stop', 'line'),
+    [
+        ('silent_leader', 'Left off: connection lost, no leader data'),
+        ('silent_pedal', 'Left off: connection lost, no pedal data'),
+        ('pedal_gone', 'Left off: connection lost, no pedal data'),
+        ('not_finite', 'Left off: the leader sends a value that is not finite'),
+        ('error', 'Left off: the arm reports an error'),
+    ],
+)
+def test_an_arm_stops_following_its_leader_until_the_pedal_is_pressed_again(
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    runtime: Executor,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+    line: str,
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+
+        obs = LEADER_OBS
+        if stop == 'silent_leader':
+            leaders[left].silent = True
+        elif stop == 'silent_pedal':
+            monkeypatch.setattr(leader_service, 'silence_limit', 0.0)
+        elif stop == 'pedal_gone':
+            pedal.right_buttons_sent = False
+        elif stop == 'not_finite':
+            leaders[left].joints = np.full(6, np.nan)
+        else:
+            obs = _with_status(RobotStatus.ERROR)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] not in step.commands, obs=obs)
+        assert any(record.getMessage().startswith(line) for record in caplog.records)
+        monkeypatch.setattr(leader_service, 'silence_limit', 60.0)
+        leaders[left].joints, leaders[left].silent = FOLLOWER_JOINTS[left], False
+        pedal.right_buttons_sent = True
+        # The pedal is still down, and following needs a new press of the pedal
+        pedal.press_left(a=1.0)
+        _assert_no_commands(run, LEADER_OBS)
+
+        pedal.hold()
+        pedal.hold(a=1.0)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
+def test_an_arm_meets_its_leader_only_while_it_takes_commands(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    """A busy arm runs a move of its driver, so it neither meets its leader nor follows it."""
+    left = keys.LEFT_ARM
+    busy = _with_status(RobotStatus.BUSY)
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        _assert_no_commands(run, busy)
+        leaders[left].joints = FOLLOWER_JOINTS[left] + 0.5
+        _assert_no_commands(run, LEADER_OBS)
+
+        leaders[left].joints = FOLLOWER_JOINTS[left]
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] not in step.commands, obs=busy)
+        leaders[left].joints = FOLLOWER_JOINTS[left] + 0.5
+        _assert_no_commands(run, LEADER_OBS)
+
+        # The pedal is still down, so the arm follows once it meets its leader again
+        leaders[left].joints = FOLLOWER_JOINTS[left]
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
+@pytest.mark.parametrize('offset', [0.09, -0.09])
+def test_the_first_target_after_a_meet_and_after_a_busy_move_is_within_the_meet_distance_of_the_arm(
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    runtime: Executor,
+    offset: float,
+):
+    """The arm starts to follow only near its leader, so its first step is at most ``meet_rad`` at each joint."""
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left] + offset
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        for _ in range(2):
+            step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+            assert np.abs(_joints(step, left) - FOLLOWER_JOINTS[left]).max() <= 0.1
+            _drive_until(run, lambda step: ARM_COMMANDS[left] not in step.commands, obs=_with_status(RobotStatus.BUSY))
+        run.close()
+
+
+def _release_and_hold_a(pedal: _Headset) -> None:
+    pedal.hold()
+    pedal.hold(a=1.0)
+
+
+@pytest.mark.parametrize(
+    'repress', [_release_and_hold_a, _Headset.press_a_twice_in_one_sample], ids=['release_sample', 'count_only']
+)
+def test_a_release_and_a_press_of_the_pedal_between_two_frames_make_the_arm_meet_its_leader_again(
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    runtime: Executor,
+    repress: Callable[[_Headset], None],
+):
+    """A sample of the pedal up, or only a higher press count, shows the release."""
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+
+        leaders[left].joints = FOLLOWER_JOINTS[left] + 0.5
+        repress(pedal)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] not in step.commands, obs=LEADER_OBS)
+        _assert_no_commands(run, LEADER_OBS)
+
+        leaders[left].joints = FOLLOWER_JOINTS[left]
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
+def _gap_in_the_samples(pedal: _Headset) -> None:
+    pedal.right_buttons_sent = False
+    pedal.hold(a=1.0)
+    pedal.right_buttons_sent = True
+    pedal.hold(a=1.0)
+
+
+def _silence_over_the_limit(pedal: _Headset) -> None:
+    pedal.sending = False
+    time.sleep(0.5)
+    pedal.sending = True
+    pedal.hold(a=1.0)
+
+
+def _press_before_a_gap(pedal: _Headset) -> None:
+    pedal.hold()
+    pedal.hold(a=1.0)
+    _gap_in_the_samples(pedal)
+
+
+@pytest.mark.parametrize(
+    'gap',
+    [_gap_in_the_samples, _Headset.lose_right_in_a_dropped_sample, _silence_over_the_limit, _press_before_a_gap],
+    ids=['samples', 'counted_loss', 'silence', 'press_before_gap'],
+)
+def test_a_gap_in_the_pedal_data_between_two_frames_stops_the_arm_until_a_new_press(
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    runtime: Executor,
+    gap: Callable[[_Headset], None],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A press before the gap does not count after it."""
+    monkeypatch.setattr(leader_service, 'silence_limit', 0.3)
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+
+        gap(pedal)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] not in step.commands, obs=LEADER_OBS)
+        _assert_no_commands(run, LEADER_OBS)
+
+        _release_and_hold_a(pedal)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
+@pytest.mark.parametrize(
+    ('query', 'error'),
+    [
+        (session_query(arms='BIMANUAL', takeover=True), 'a takeover needs a controller in the hand'),
+        (session_query(), 'leader arms drive'),
+    ],
+)
+def test_a_service_with_leader_arms_refuses_a_takeover_and_a_session_of_other_arms(
+    leader_service: TeleopService, socket_path: Path, query: str, error: str
+):
+    with pytest.raises(RuntimeError, match=error):
+        _client(socket_path, query).new_session()
+    assert leader_service.phase is Phase.IDLE
+
+
+def test_a_service_with_leader_arms_refuses_the_contact_buzz(socket_path: Path, leaders: dict[str | None, _Leader]):
+    with pytest.raises(ValueError, match='the contact buzz needs a controller in the hand'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, contact_force=10.0)
+
+
 def test_in_a_one_arm_session_the_left_controller_drives_nothing(service, socket_path, runtime):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
@@ -1301,6 +1630,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(arms='BIMANUAL', cameras=[keys.arm_channel(protocol.GRIP, keys.LEFT_ARM)])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(cameras=[protocol.EE_WRENCH])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[keys.arm_channel(protocol.JOINTS, None)])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(cameras=[protocol.STATUS])
     with pytest.raises(ValueError, match='jpeg_quality must be an integer between 0 and 100'):

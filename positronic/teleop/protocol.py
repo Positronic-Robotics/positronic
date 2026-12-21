@@ -33,6 +33,8 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+# The joint positions of an arm in radians, a field of each arm that a leader arm drives, named by `keys.arm_channel`.
+JOINTS = 'joints'
 # The force and the torque on the gripper of each arm that its driver estimates, named by `keys.arm_channel`.
 EE_WRENCH = 'ee_wrench'
 # The `RobotStatus` value of each arm, named by `keys.arm_channel`.
@@ -67,7 +69,9 @@ class Arms(Enum):
 
     def arm_fields(self) -> tuple[str, ...]:
         """The fields of a frame request that carry the state of the arms."""
-        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, EE_WRENCH, STATUS))
+        return tuple(
+            keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, JOINTS, EE_WRENCH, STATUS)
+        )
 
 
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.

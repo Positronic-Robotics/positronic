@@ -47010,14 +47010,6 @@
                     "endColumn": 92,
                     "lineCount": 1
                 }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 76,
-                    "endColumn": 81,
-                    "lineCount": 1
-                }
             }
         ],
         "./positronic/policy/codecs/tests/test_geometry.py": [
