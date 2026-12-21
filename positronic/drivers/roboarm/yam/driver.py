@@ -57,10 +57,10 @@ from ..heat import (
     overheat_fault,
 )
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
-from ..mjcf_kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..motion import Motion
 from ..obstacles import NO_OBSTACLES, Obstacles
+from ..pose_follow import PoseFollow
 from ..servo import Servo
 from . import chain_log
 from .arm_to_arm import Claim
@@ -411,58 +411,6 @@ class _HardwareChain(Protocol):
     motor_chain: _ControlLoop
 
 
-class _Search(NamedTuple):
-    """A search of the postures that runs over ticks, and the arm-base target it searches for."""
-
-    steps: Generator[int, None, np.ndarray | None]  # yields the LM steps of work of each piece; returns the answer
-    target: geom.Transform3D
-
-
-class _Leg(Enum):
-    """The path of a turn to another posture."""
-
-    STRAIGHT = auto()  # straight to the IK answer
-    FOLDED = auto()  # back, fold, turn joint 1, unfold
-    BACK = auto()  # straight back to the joints where the turn started, after the folded path stalled
-
-
-@dataclass
-class _Turn:
-    """A turn of the arm to another posture of the followed target."""
-
-    to: np.ndarray  # the joints of the IK answer that the arm moves to
-    start: np.ndarray  # the joints sent when the turn started
-    target: geom.Transform3D  # the arm-base target that ``to`` is for
-    checked_at: float  # when ``to`` was last solved
-    # When the turn was last checked, the joints sent then, and the joints it moved to then
-    moved: tuple[float, np.ndarray, np.ndarray]
-    via: list[np.ndarray] = field(default_factory=list)  # the joints that the turn passes before ``to``
-    leg: _Leg = _Leg.STRAIGHT  # the path that the turn takes
-
-
-@dataclass
-class _Follow:
-    """The state of a stream of world poses from tick to tick. Joints sent by any other command end it."""
-
-    target: geom.Transform3D | None = None  # the arm-base target of the last step
-    missing_since: float | None = None  # when the followed pose started to miss its target
-    out_of_reach: bool = False  # whether `YamKinematics.reach` last found the followed target out of reach
-    still_near: geom.Transform3D | None = None  # the arm-base target that the stream stays near
-    still_since: float = 0.0  # since when the stream stays near ``still_near``
-    commanded_at: float = -np.inf  # when the stream last sent a command
-    stepped: np.ndarray = field(default_factory=lambda: np.zeros(6))  # the last joint step that the follow took
-    # The move of the target in the last command: its shift and its turn from the target before. It holds over ticks
-    # with no command, so that a stream slower than the control loop still moves on
-    moving: np.ndarray = field(default_factory=lambda: np.zeros(6))
-    stepped_with: np.ndarray = field(default_factory=lambda: np.zeros(6))  # ``moving`` in the tick of ``stepped``
-    turn: _Turn | None = None
-    failed: tuple[np.ndarray, geom.Transform3D] | None = None  # the goal and the arm-base target of a turn that stalled
-    # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
-    # the turn
-    search: _Search | None = None
-    cut_counted: bool = False  # whether the guard counted a cut of the followed joints since the last command
-
-
 class _Hold(Enum):
     """How the driver holds a YAM arm after a fall."""
 
@@ -506,26 +454,8 @@ class _SettleReading(NamedTuple):
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
-    # A followed step that brings the tool nearer by less than this per radian of joint turn is not taken
-    _MIN_PROGRESS_M_PER_RAD = 0.02
-    # A followed pose this far from its target, for `StreamTuning.turn_after_s`, is checked by `YamKinematics.reach`
-    _MISS_M, _MISS_RAD = 0.01, np.radians(5.0)
-    # A target that stays this near one pose for _STILL_S is still: the noise of a sensor, not a move
-    _STILL_M, _STILL_RAD, _STILL_S = 0.005, np.radians(2.0), 0.3
-    # The nearest pose of a stream is found by this many follows at most, to keep a tick short
-    _STREAM_REACH_FOLLOWS = 8
-    # A turn that comes no nearer than this to its next joints in `turn_after_s` stalls. The same turn, to within
-    # _FAILED_TURN_RAD, does not start again for a target within _FAILED_TURN_M and _MISS_RAD of the one it stalled for.
-    _STALLED_RAD = 0.01
-    # A goal of a turn solved again within this of the last one is the same goal, for the stall check
-    _SAME_GOAL_RAD = 0.1
-    _FAILED_TURN_RAD, _FAILED_TURN_M = 0.2, 0.05
     # A posture whose arm goes this far into the clearance of an obstacle is blocked
     _BLOCKED_M = 0.001
-    # A turn to another posture ends this near its joints
-    _TURNED_RAD = 1e-6
-    # A turn that an obstacle stops this near its goal ends there: its fold goes back to where the turn started
-    _FOLD_AFTER_RAD = 0.2
     # A target out of reach, and a hold of a blocked shutdown that keeps failing, are logged at most this often
     _LOG_EVERY_S = 5.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
@@ -601,7 +531,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._obstacles = obstacles
         self._attachments = attachments
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose, attachments) if obstacles.boxes else None
-        self._follow: _Follow | None = None  # None while no stream of world poses runs
+        self._follow: PoseFollow | None = None  # None while no stream of world poses runs
+        self._follow_cut_counted = False  # whether the guard counted a cut of the followed joints since a command
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
         self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
         self._warned_at = -np.inf  # when a target out of reach was last logged
@@ -948,253 +879,32 @@ class _Arm(DriverRun[command.CommandType]):
         if self._servo_streaming or (self._follow is None and self.servo_on):
             self._servo_step(goal, grip, receipt)
             return
-        follow = self._follow or _Follow()
-        if receipt is not None:
-            follow.commanded_at = self.clock.now()
-            follow.cut_counted = False
-            last = follow.target or goal
-            follow.moving = np.concatenate([
-                goal.translation - last.translation,
-                (last.rotation.inv * goal.rotation).as_rotvec,
-            ])
-        turn = follow.turn
-        now = self.clock.now()
-        # A stream that stops holds a turn and a reach toward a target out of reach: its last target is no reason to
-        # swing the arm around unseen, or to move it toward a pose that it never gets to
-        stopped = now - follow.commanded_at > self._stream.turn_after_s
-        if turn is not None:
-            if stopped:
-                turn.moved = (now, sent, turn.via[0] if turn.via else turn.to)  # a held turn does not stall
-            elif (to := self._turn_on(follow, turn, goal, sent)) is None:
-                follow.turn = follow.search = turn = None
-            else:
-                turn.to = to
-        if turn is None:
-            joints = self._followed_joints(follow, goal, sent)  # can start a turn
-            if stopped and (follow.out_of_reach or follow.turn is not None):
-                joints = sent
-        elif stopped:
-            joints = sent
-        else:
-            joints = turn.via[0] if turn.via else turn.to
-        follow.target = goal
+        follow = self._follow
+        if follow is None:
+            follow = PoseFollow(
+                self._kin, *self._joint_range, self._stream, self.clock, self._blocked, self._warn_out_of_reach
+            )
+        if self._follow is None or receipt is not None:
+            self._follow_cut_counted = False
+        joints = follow.step(goal, sent, receipt is not None)
         # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
         # command, so the first cut since each command counts
         asked = np.clip(joints, *self._joint_range)
-        joints = self._guarded(sent, asked, grip, count=not follow.cut_counted)
-        follow.cut_counted |= not np.array_equal(joints, asked)
-        top = None if follow.turn is None else self._stream.turn_speed_rad_s
+        joints = self._guarded(sent, asked, grip, count=not self._follow_cut_counted)
+        self._follow_cut_counted |= not np.array_equal(joints, asked)
+        top = self._stream.turn_speed_rad_s if follow.turning else None
         self.command_step_toward(joints, grip, receipt, top)
         self._follow = follow
 
-    def _followed_joints(self, follow: _Follow, target: geom.Transform3D, sent: np.ndarray) -> np.ndarray:
-        joints = self._kin.follow(target, sent, *self._joint_range, self._stream.follow_iterations)
-        # Near the nearest pose to a target out of reach, the steps turn the joints and bring the tool almost no
-        # nearer, so the arm would keep moving after the target stops, and at full stretch a step can undo the last
-        # one. Such a step is not taken once the target has stayed within the noise of a sensor for ``_STILL_S``, or
-        # where it turns the joints back against the last step taken while the target moves on the same way.
+    def _warn_out_of_reach(self, warning: str) -> None:
+        """Log ``warning`` of a followed target out of reach, at most each ``_LOG_EVERY_S``."""
         now = self.clock.now()
-        if follow.still_near is None or not self._near(follow.still_near, target, self._STILL_M, self._STILL_RAD):
-            follow.still_near, follow.still_since = target, now
-        step = joints - sent
-        undoes = float(step @ follow.stepped) < 0.0 and float(follow.moving @ follow.stepped_with) > 0.0
-        if (
-            follow.out_of_reach
-            and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
-            and (now - follow.still_since >= self._STILL_S or undoes)
-        ):
-            joints = sent
-        elif np.any(step != 0.0):
-            follow.stepped, follow.stepped_with = step, follow.moving
-        return self._checked_reach(follow, target, sent, joints)
-
-    def _checked_reach(
-        self, follow: _Follow, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
-    ) -> np.ndarray:
-        """``joints``, followed toward the arm-base ``target``, or the IK answer in another posture that the
-        arm turns to. A followed pose that misses its target for ``turn_after_s`` starts a search of the postures."""
-        pos, rot = self._kin.miss(target, joints)
-        now = self.clock.now()
-        if pos <= self._MISS_M and rot <= self._MISS_RAD:
-            follow.missing_since, follow.out_of_reach, follow.search = None, False, None
-            return joints
-        if follow.missing_since is None:
-            follow.missing_since = now
-        if follow.search is not None and not self._same_target(follow.search.target, target):
-            follow.search = None  # its answer turns the arm to a pose of a target gone by
-        if follow.search is None and now - follow.missing_since >= self._stream.turn_after_s:
-            follow.missing_since = now
-            follow.search = _Search(self._posture_search(follow, target, sent, joints), target)
-        answer = self._searched(follow)
-        return joints if answer is None else answer
-
-    def _searched(self, follow: _Follow) -> np.ndarray | None:
-        """Run the search of the postures of ``follow`` for ``StreamTuning.search_steps_per_tick``, and return its
-        answer if it ends. The budget keeps a tick from running a whole reach or IK."""
-        spent = 0
-        budget = self._stream.search_steps_per_tick
-        # A piece of work starts only where the largest piece still fits
-        while follow.search is not None and spent + FOLLOW_STEPS <= budget:
-            try:
-                spent += next(follow.search.steps)
-            except StopIteration as done:
-                follow.search = None
-                return done.value
-        return None
-
-    def _same_target(self, one: geom.Transform3D, other: geom.Transform3D) -> bool:
-        """Whether the arm-base targets ``one`` and ``other`` are the same to within the miss of a followed pose, so
-        that an answer for one of them serves the other."""
-        return self._near(one, other, self._MISS_M, self._MISS_RAD)
-
-    @staticmethod
-    def _near(one: geom.Transform3D, other: geom.Transform3D, shift_m: float, turn_rad: float) -> bool:
-        """Whether the arm-base poses ``one`` and ``other`` are within ``shift_m`` and ``turn_rad`` of each other."""
-        shift = float(np.linalg.norm(one.translation - other.translation))
-        return shift <= shift_m and (one.rotation.inv * other.rotation).angle <= turn_rad
-
-    def _posture_search(
-        self, follow: _Follow, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
-    ) -> Generator[int, None, np.ndarray | None]:
-        """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses, the IK
-        answer in another posture. Start a turn to that answer where it costs less, and return it."""
-        joint_range = self._joint_range
-        nearest = yield from self._kin.reach_steps(target, joints, *joint_range, self._STREAM_REACH_FOLLOWS)
-        if self._blocked(nearest):  # an obstacle stops the arm on its way there
-            nearest = sent
-        yield CHECK_STEPS
-        pos, rot = self._kin.miss(target, nearest)
-        follow.out_of_reach = pos > self._MISS_M or rot > self._MISS_RAD
-        if not follow.out_of_reach:  # the followed joints lag the target, and catch up
-            return None
-        answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
-        failed = follow.failed
-        if (
-            answer is not None
-            and failed is not None
-            and np.max(np.abs(answer - failed[0])) < self._FAILED_TURN_RAD
-            and np.linalg.norm(target.translation - failed[1].translation) < self._FAILED_TURN_M
-            and (target.rotation.inv * failed[1].rotation).angle <= self._MISS_RAD
-        ):
-            answer = None  # the same turn stalled for about the same target
-        now = self.clock.now()
-        sent = cast(Setpoint, self._setpoint).q  # the arm followed on while the search ran
-        if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
-            logger.warning(
-                f'{target} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
-                f'turning the joints to {np.round(answer, 3)}, at most '
-                f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
-            )
-            follow.turn = _Turn(answer, sent, target, now, (now, sent, answer))
-            follow.missing_since, follow.out_of_reach = None, False
-            return answer
         if now - self._warned_at >= self._LOG_EVERY_S:
-            where = 'out of reach' if answer is None else 'reached only in a posture that costs more to turn to'
-            logger.warning(
-                f'{target} is {where}; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
-            )
+            logger.warning(warning)
             self._warned_at = now
-        return None
-
-    def _turn_on(self, follow: _Follow, turn: _Turn, target: geom.Transform3D, sent: np.ndarray) -> np.ndarray | None:
-        """The joints that the turn ends at, or None where it ends: it arrives, or it comes no nearer to its next joints
-        for ``turn_after_s`` on its straight path, then on its folded path, then on its way back to where it started, as
-        where an obstacle stops it. A goal solved again elsewhere leaves the folded path."""
-        if turn.via and np.max(np.abs(sent - turn.via[0])) <= self._TURNED_RAD:
-            turn.via.pop(0)
-        now = self.clock.now()
-        turning_to = turn.to
-        ahead = turn.via[0] if turn.via else turning_to
-        checked_at, checked, checked_ahead = turn.moved
-        if np.max(np.abs(ahead - checked_ahead)) > self._SAME_GOAL_RAD:  # a new leg, or a goal that moved
-            turn.moved = (now, sent, ahead)
-        elif now - checked_at >= self._stream.turn_after_s:
-            if np.max(np.abs(ahead - sent)) > np.max(np.abs(ahead - checked)) - self._STALLED_RAD:
-                pos, rot = self._kin.miss(target, sent)
-                if pos <= self._MISS_M and rot <= self._MISS_RAD:  # an obstacle holds it just short of its goal
-                    return None
-                near = np.max(np.abs(turning_to - sent)) <= self._FOLD_AFTER_RAD  # a fold costs more than it can gain
-                turned_from = turn.start
-                if turn.leg is _Leg.STRAIGHT and not near:  # the straight path is blocked: back, fold, turn, unfold
-                    turn.via, turn.leg = self._folded_path(turned_from, turning_to), _Leg.FOLDED
-                    return turning_to
-                if turn.leg is _Leg.FOLDED and not near:  # the arm goes back to where it reached from before the turn
-                    logger.warning(
-                        f'The turn to {np.round(turning_to, 3)} stalls at {np.round(sent, 3)}; going back to '
-                        f'{np.round(turned_from, 3)}'
-                    )
-                    follow.failed, turn.via, turn.leg = (turning_to, target), [], _Leg.BACK
-                    return turned_from
-                way = 'way back' if turn.leg is _Leg.BACK else 'turn'
-                logger.warning(f'The {way} to {np.round(turning_to, 3)} stops at {np.round(sent, 3)}; following')
-                return None
-            turn.moved = (now, sent, ahead)
-        if not turn.via and np.max(np.abs(sent - turning_to)) <= self._TURNED_RAD:
-            return None
-        if turn.leg is _Leg.BACK:  # a goal solved again can be the turn that stalled
-            return turning_to
-        solved = self._turn_goal(follow, turn, target)
-        if turn.via and np.max(np.abs(solved - turning_to)) > self._SAME_GOAL_RAD:
-            turn.via = []  # the turn goes elsewhere, as back to the posture it started from
-        return solved
-
-    # A folded turn folds the arm to joints 2 to 6 of _TUCK, which keep every point of the arm within 0.21 m of the
-    # axis of joint 1
-    _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
-
-    @classmethod
-    def _folded_path(cls, start: np.ndarray, answer: np.ndarray) -> list[np.ndarray]:
-        """The joints that a folded turn passes: the arm goes back to the joints ``start`` where the turn started, then
-        the elbow and the wrist fold, then joint 2, then joint 1 turns, and the arm unfolds, so that it sweeps near the
-        base. The way back opens the gap that the straight turn closed: an arm that rests against an obstacle can come
-        nearer to it as it folds. Folding the elbow first takes the arm nearer to the base."""
-        return [
-            start,
-            np.concatenate([start[:2], cls._TUCK[1:]]),
-            np.concatenate([[start[0]], cls._TUCK]),
-            np.concatenate([[answer[0]], cls._TUCK]),
-        ]
-
-    def _turn_goal(self, follow: _Follow, turn: _Turn, target: geom.Transform3D) -> np.ndarray:
-        """The joints that ``turn``, of ``follow``, moves to: the answer of the last search that ended, also where the
-        target moved on while the search ran. A search starts for ``target`` every ``turn_after_s``, and at once
-        where ``target`` left the target of that answer. Thus the turn does not wait for a moving target to stop."""
-        now = self.clock.now()
-        if follow.search is None and (
-            now - turn.checked_at >= self._stream.turn_after_s or not self._same_target(turn.target, target)
-        ):
-            turn.checked_at = now
-            follow.search = _Search(self._goal_search(turn, target), target)
-        search = follow.search
-        if search is None or (solved := self._searched(follow)) is None:
-            return turn.to
-        turn.target = search.target
-        return solved
-
-    def _goal_search(self, turn: _Turn, target: geom.Transform3D) -> Generator[int, None, np.ndarray]:
-        """Of the IK answer for the arm-base ``target`` from the joints sent and the nearest pose of the posture that
-        ``turn`` started from, the one of least cost."""
-        sent = cast(Setpoint, self._setpoint).q
-        joint_range = self._joint_range
-        back = yield from self._kin.reach_steps(target, turn.start, *joint_range, self._STREAM_REACH_FOLLOWS)
-        blocked = self._blocked(back)
-        yield CHECK_STEPS
-        answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
-        if answer is None:  # the IK from the joints part way through the turn can miss the answer the turn goes to
-            answer = turn.to
-        sent = cast(Setpoint, self._setpoint).q  # the turn went on while the search ran
-        if blocked:  # an obstacle stops the arm on its way back
-            back = sent
-        return back if self._cost(target, back, sent) <= self._cost(target, answer, sent) else answer
 
     def _unblocked(self, q: np.ndarray) -> bool:
         return not self._blocked(q)
-
-    def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
-        """The cost of the posture ``q`` for the arm-base ``target`` from the joints ``sent``."""
-        pos, rot = self._kin.miss(target, q)
-        travel = float(np.max(np.abs(q - sent)))
-        return pos + FOLLOW_ROT_WEIGHT * rot + self._stream.travel_cost_m_per_rad * travel
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""

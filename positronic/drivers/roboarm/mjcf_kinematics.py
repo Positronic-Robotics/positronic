@@ -174,6 +174,11 @@ class MjcfKinematics:
         """More IK warm starts toward arm-base point (x, y), for an IK that is not in a control tick."""
         return []
 
+    @property
+    def tuck(self) -> np.ndarray:
+        """Joints 2 on of a fold of the arm near the axis of joint 1, which a folded turn to another posture passes."""
+        raise NotImplementedError
+
     def ik(
         self,
         target: geom.Transform3D,

@@ -198,6 +198,11 @@ class YamKinematics(MjcfKinematics):
         az = np.arctan2(y, x)
         return [np.array([az, 1.8, 2.2, 0.0, -0.9, 0.0]), np.array([az, 1.2, 1.2, 0.0, 0.6, 0.0])]
 
+    @property
+    def tuck(self) -> np.ndarray:
+        """Joints 2 to 6 that keep every point of the arm within 0.21 m of the axis of joint 1."""
+        return np.array([1.4, 2.4, 0.0, 0.0, 0.0])
+
     def _wide_postures(self, x: float, y: float) -> list[np.ndarray]:
         """More IK warm starts toward arm-base point (x, y), for an IK that is not in a control tick: joint 1 at the
         target's azimuth and half a turn from it, four bends of the arm, three turns of joint 4 and two bends of the
