@@ -5,16 +5,17 @@ import pytest
 from positronic_model_server.websocket_wire import ServedUnixSocket
 
 from positronic import keys
-from positronic.drivers.pedal import Pedal, PedalKey
+from positronic.drivers.pedal import Pedal, PedalKey, PedalPosition
 from positronic.teleop import command
 from positronic.teleop.controls import Control
 
 PATH = Path('/dev/input/teleop-pedal')
 PEDAL = Pedal(
-    PATH, (PedalKey('KEY_A', Control.CLUTCH, 'the left pedal'), PedalKey('KEY_B', Control.CONFIRM, 'the right pedal'))
+    PATH,
+    (PedalKey('KEY_A', Control.CLUTCH, PedalPosition.LEFT), PedalKey('KEY_B', Control.CONFIRM, PedalPosition.RIGHT)),
 )
 # A pedal with a clutch and no Ready
-CLUTCH_ONLY = Pedal(PATH, (PedalKey('KEY_A', Control.CLUTCH, 'the pedal'),))
+CLUTCH_ONLY = Pedal(PATH, (PedalKey('KEY_A', Control.CLUTCH, PedalPosition.CENTRE),))
 
 
 @pytest.mark.parametrize(

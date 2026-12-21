@@ -41,19 +41,24 @@ class LeaderFollow:
         self._meet_rad = meet_rad
         self.waiting = False
         self.on = False
+        # The largest joint gap in radians between the leader and the follower at the last check of a wait
+        self.gap: float | None = None
 
     def wait(self) -> None:
-        self.waiting, self.on = True, False
+        self.waiting, self.on, self.gap = True, False, None
 
     def turn_off(self) -> None:
-        self.waiting, self.on = False, False
+        self.waiting, self.on, self.gap = False, False, None
 
     def meet(self, leader: np.ndarray, follower: np.ndarray) -> None:
         """Start to follow while the follower waits and each joint of ``leader`` is near ``follower``."""
         if len(leader) != len(follower):
             raise ValueError(f'a leader with {len(leader)} joints cannot lead a follower with {len(follower)}')
-        if self.waiting and np.abs(leader - follower).max() <= self._meet_rad:
-            self.waiting, self.on = False, True
+        if not self.waiting:
+            return
+        self.gap = float(np.abs(leader - follower).max())
+        if self.gap <= self._meet_rad:
+            self.waiting, self.on, self.gap = False, True, None
 
 
 class KeyClutch:

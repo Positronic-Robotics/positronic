@@ -8,16 +8,16 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock
 from positronic.drivers import pedal
-from positronic.drivers.pedal import KeysDown, Pedal, PedalKey
+from positronic.drivers.pedal import KeysDown, Pedal, PedalKey, PedalPosition
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.teleop.controls import Control, ControlSample
 from positronic.tests.testing_coutils import RecordingEmitter
 
 PATH = Path('/dev/input/teleop-pedal')
 PEDALS = (
-    PedalKey('KEY_A', Control.CANCEL, 'the left pedal'),
-    PedalKey('KEY_B', Control.CLUTCH, 'the centre pedal'),
-    PedalKey('KEY_C', Control.CONFIRM, 'the right pedal'),
+    PedalKey('KEY_A', Control.CANCEL, PedalPosition.LEFT),
+    PedalKey('KEY_B', Control.CLUTCH, PedalPosition.CENTRE),
+    PedalKey('KEY_C', Control.CONFIRM, PedalPosition.RIGHT),
 )
 CLUTCH, CONFIRM, CANCEL = Control.CLUTCH, Control.CONFIRM, Control.CANCEL
 
@@ -141,7 +141,9 @@ def test_a_pedal_needs_a_key():
         Pedal(PATH, ())
 
 
-def test_a_control_has_the_name_of_its_pedal():
-    reader = Pedal(PATH, PEDALS[1:])
-    assert reader.name_of(CONFIRM) == 'the right pedal'
-    assert reader.name_of(CANCEL) is None
+def test_each_control_has_the_position_of_its_pedal():
+    assert Pedal(PATH, PEDALS).positions() == {
+        CANCEL: PedalPosition.LEFT,
+        CLUTCH: PedalPosition.CENTRE,
+        CONFIRM: PedalPosition.RIGHT,
+    }

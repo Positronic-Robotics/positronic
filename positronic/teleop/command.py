@@ -28,7 +28,7 @@ from .clutch import CONTROLLER_AXES
 from .controls import Control
 from .leader import LeaderArm
 from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
-from .service import Phase, StereoLayout, TeleopService, TrialState
+from .service import HEADSET_CONTROL_NAMES, Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
 
 if TYPE_CHECKING:
@@ -351,14 +351,13 @@ def serve(
     source = webxr if webxr is not None else pedal
     if source is None or (webxr is not None and pedal is not None):
         raise ValueError('the teleop service takes its samples from one of a headset and a pedal')
-    ready_button = 'B on the Quest'
+    control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES
     if pedal is not None:
         if not leaders:
             raise ValueError('a pedal gives only controls, so the teleop service needs leader arms with it')
-        ready_pedal, clutch_pedal = pedal.name_of(Control.CONFIRM), pedal.name_of(Control.CLUTCH)
-        if ready_pedal is None or clutch_pedal is None:
+        control_names = pedal.positions()
+        if Control.CLUTCH not in control_names or Control.CONFIRM not in control_names:
             raise ValueError('the teleop service needs a pedal for confirm (Ready) and a pedal for the clutch')
-        ready_button = ready_pedal
     if webxr is not None and webxr.stale_limit > silence_limit:
         raise ValueError(
             f'the stale_limit of the headset must not exceed silence_limit, got {webxr.stale_limit:g} s and '
@@ -403,8 +402,10 @@ def serve(
         stereo_pitch_deg=stereo_pitch_deg,
         intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
         leaders=leaders,
+        control_names=control_names,
     )
     bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
+    ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
     ready_text = (
         f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press {ready_button}, '
         'or tap Ready on the phone page.'

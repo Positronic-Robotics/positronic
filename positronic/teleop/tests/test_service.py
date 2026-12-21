@@ -64,6 +64,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
 from positronic.drivers.camera import CAMERA_MATRIX, EYE_SIZE, StereoSource
+from positronic.drivers.pedal import PedalPosition
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -1154,16 +1155,19 @@ def test_with_leader_arms_each_arm_follows_its_leader_from_where_the_leader_meet
         run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
         pedal.hold(a=1.0)
         _assert_no_commands(run, LEADER_OBS)
+        assert (
+            Badge('Left waits: move the leader to the arm, 0.50 rad apart (release A: off)', TeleopService.WAIT_COLOUR)
+            in leader_service.view_text().lines
+        )
+        waits = np.all(leader_service.view(camera=False).image == TeleopService.WAIT_COLOUR, axis=-1)
+        assert waits[:, : VIEW_SIZE[0] - 1].any() and not waits[:, VIEW_SIZE[0] - 1 :].any(), 'the wait line wraps'
 
         leaders[left].joints = FOLLOWER_JOINTS[left] + 0.05
         step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
         np.testing.assert_allclose(_joints(step, left), FOLLOWER_JOINTS[left] + 0.05)
         assert step.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(ARM_GRIPS[left])
         assert ARM_COMMANDS[right] not in step.commands
-        assert (
-            Badge('Left on (release the pedal: off)', TeleopService.CONTROL_ON_COLOUR)
-            in leader_service.view_text().lines
-        )
+        assert Badge('Left on (release A: off)', TeleopService.CONTROL_ON_COLOUR) in leader_service.view_text().lines
 
         leaders[right].joints, leaders[right].grip = FOLLOWER_JOINTS[right], 0.9
         step = _drive_until(run, lambda step: ARM_COMMANDS[right] in step.commands, obs=LEADER_OBS)
@@ -1182,9 +1186,7 @@ def test_with_leader_arms_each_arm_follows_its_leader_from_where_the_leader_meet
         pedal.hold()
         _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
         assert not leader_service.state().control
-        assert (
-            Badge('Left off (hold the pedal: on)', TeleopService.CONTROL_OFF_COLOUR) in leader_service.view_text().lines
-        )
+        assert Badge('Left off (hold A: on)', TeleopService.CONTROL_OFF_COLOUR) in leader_service.view_text().lines
         _assert_no_commands(run, LEADER_OBS)
 
         pedal.buttons = _buttons(b=1.0)
@@ -1275,6 +1277,30 @@ def test_an_arm_meets_its_leader_only_while_it_takes_commands(
         # The pedal is still down, so the arm follows once it meets its leader again
         leaders[left].joints = FOLLOWER_JOINTS[left]
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
+def test_while_the_key_clutch_holds_the_wait_line_names_the_key_press_that_turns_the_arm_off(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=0.0,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
+        service.press_clutch_key()
+        _assert_no_commands(run, LEADER_OBS)
+        wait = Badge(
+            'Left waits: move the leader to the arm, 0.50 rad apart (press Space: off)', TeleopService.WAIT_COLOUR
+        )
+        assert wait in service.view_text().lines
         run.close()
 
 
@@ -1497,6 +1523,24 @@ def test_a_service_with_leader_arms_refuses_a_takeover_and_a_session_of_other_ar
     with pytest.raises(RuntimeError, match=error):
         _client(socket_path, query).new_session()
     assert leader_service.phase is Phase.IDLE
+
+
+def test_a_leader_trial_names_the_controls_by_the_names_it_is_given(
+    socket_path: Path, leaders: dict[str | None, _Leader], connect: Callable[..., Any]
+):
+    names = {CLUTCH: PedalPosition.CENTRE, CONFIRM: PedalPosition.RIGHT}
+    with TeleopService(
+        ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names=names
+    ) as served:
+        connect(socket_path, session_query(arms='BIMANUAL'))
+        _until_phase(served, Phase.READY_WAIT)
+        assert served.view_text().lines == ('Human trial', 'Press the right pedal: Ready')
+        served.cancel_ready_wait()
+
+
+def test_a_leader_service_refuses_control_names_with_no_clutch(socket_path: Path, leaders: dict[str | None, _Leader]):
+    with pytest.raises(ValueError, match='must name the clutch and confirm'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names={})
 
 
 def test_a_service_with_leader_arms_refuses_the_contact_buzz(socket_path: Path, leaders: dict[str | None, _Leader]):
@@ -2400,7 +2444,7 @@ def test_each_takeover_waits_for_ready_and_only_takeovers_get_the_installed_lice
 def test_takeover_waits_for_ready_with_a_tracked_right_controller(service, socket_path, connect, loss):
     connection = connect(socket_path, session_query(takeover=True))
     _until_phase(service, Phase.READY_WAIT)
-    assert 'B: Ready. The model starts.' in service.view_text().lines
+    assert 'Press B: Ready. The model starts.' in service.view_text().lines
     _take(service, _buttons())
     if loss == 'silence':
         _go_silent(service)
