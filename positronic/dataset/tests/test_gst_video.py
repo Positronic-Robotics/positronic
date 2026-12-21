@@ -67,16 +67,6 @@ def _fake_tools(directory: Path, absent: set[str]) -> None:
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
-def _launch_that_keeps_its_input(directory: Path) -> None:
-    """A ``gst-launch-1.0`` in ``directory`` that copies its stdin to the file of its ``location=`` argument."""
-    directory.mkdir()
-    launch = directory / GST_LAUNCH
-    launch.write_text(
-        '#!/bin/sh\nfor arg; do case "$arg" in location=*) out="${arg#location=}";; esac; done\ncat > "$out"\n'
-    )
-    launch.chmod(launch.stat().st_mode | stat.S_IXUSR)
-
-
 def test_jetson_command_pins_the_elements_the_caps_and_the_bitrate():
     encoder = jetson_h264.instantiate()
     command = encoder.launch_command(Path('/data/ep/cam.mp4'), 800, 600, 100, 30)
@@ -173,6 +163,16 @@ def test_abort_stops_the_process_and_deletes_the_files(tmp_path):
 
     assert not video.exists()
     assert not index.exists()
+
+
+def _launch_that_keeps_its_input(directory: Path) -> None:
+    """A ``gst-launch-1.0`` in ``directory`` that copies its stdin to the file of its ``location=`` argument."""
+    directory.mkdir()
+    launch = directory / GST_LAUNCH
+    launch.write_text(
+        '#!/bin/sh\nfor arg; do case "$arg" in location=*) out="${arg#location=}";; esac; done\ncat > "$out"\n'
+    )
+    launch.chmod(launch.stat().st_mode | stat.S_IXUSR)
 
 
 @pytest.mark.parametrize('raw_format', list(RawFormat))
