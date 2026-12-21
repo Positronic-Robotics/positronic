@@ -287,7 +287,7 @@ After handshake, the client streams observations and receives actions:
 
 **Client → Server (Observation):**
 
-Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An observation whose key starts with a prefix of `keys.ON_ASK_PREFIXES`, such as a depth image (a `depth.` key), travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). Where the needs name an image, each image travels on ask too. `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
+Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An output of a camera, such as the depth image `image.exterior.depth`, travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). Where the needs name a camera, each camera travels on ask too. `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
 
 ```json
 {

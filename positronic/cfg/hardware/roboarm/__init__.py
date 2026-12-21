@@ -11,6 +11,8 @@ from positronic.drivers.roboarm import BoxSide, command
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 from positronic.drivers.roboarm.motion import Motion
+from positronic.drivers.roboarm.trossen import heat as trossen_heat
+from positronic.drivers.roboarm.trossen import pace as trossen_pace_limits
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -269,6 +271,12 @@ def yam_heat_limits(**fields: float) -> 'HeatLimits':
     from positronic.drivers.roboarm.yam.heat import DEFAULT_HEAT_LIMITS
 
     return dataclasses.replace(DEFAULT_HEAT_LIMITS, **fields)
+
+
+# The motor temperatures at which a Trossen arm stops and opens again, and its speed limits. Each is the dataclass
+# itself, so the config of a rig records each value.
+trossen_heat_limits = cfn.Config(trossen_heat.HeatLimits)
+trossen_pace = cfn.Config(trossen_pace_limits.PaceLimits)
 
 
 @cfn.config()

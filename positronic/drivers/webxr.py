@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 import pimm
 from positronic import geom, utils
-from positronic.drivers.webrtc import ICE_SERVERS, IceServer, VideoBitrate, VideoPeer
+from positronic.drivers.webrtc import ICE_SERVERS, H264Settings, IceServer, VideoBitrate, VideoPeer
 
 logger = logging.getLogger(__name__)
 
@@ -385,17 +385,83 @@ class _ConnectionPresses:
         return replace(buttons, presses=tuple(now - then for now, then in zip(buttons.presses, base, strict=True)))
 
 
+# How often the controller stream of a connection logs how its messages came, in seconds.
+_ARRIVALS_LOG_SEC = 5.0
+
+
+class _MessagePath(StrEnum):
+    """The path of a controller message from the page."""
+
+    CHANNEL = 'channel'
+    SOCKET = 'socket'
+
+
+class _ControllerArrivals:
+    """How the controller messages of one connection came since the last log: the count on each path, the gap between
+    the applied messages on the clock of the service, and their interval on the clock of the page. A gap longer than
+    its interval is a delay after the page sent the message."""
+
+    def __init__(self, start_ms: float) -> None:
+        self._start_ms = start_ms
+        self._counts = dict.fromkeys(_MessagePath, 0)
+        self._applied = 0
+        self._gaps_ms: list[float] = []
+        self._intervals_ms: list[float] = []
+        # The arrival time and the page time of the last applied message
+        self._last_applied: tuple[float, float] | None = None
+
+    def applied(self, received_ms: float, sent_ms: float) -> None:
+        if self._last_applied is not None:
+            last_received_ms, last_sent_ms = self._last_applied
+            self._gaps_ms.append(received_ms - last_received_ms)
+            self._intervals_ms.append(sent_ms - last_sent_ms)
+        self._last_applied = received_ms, sent_ms
+        self._applied += 1
+
+    def came(self, path: _MessagePath, received_ms: float) -> None:
+        """Count a message on ``path``, and log the counts once ``_ARRIVALS_LOG_SEC`` passed since the last log."""
+        self._counts[path] += 1
+        seconds = (received_ms - self._start_ms) / 1000
+        if seconds < _ARRIVALS_LOG_SEC:
+            return
+        logger.info(
+            'Controller messages: %d in %.1f s, %d on the channel, %d on %s, %d applied; gap between applied %s; '
+            'page interval %s',
+            sum(self._counts.values()),
+            seconds,
+            self._counts[_MessagePath.CHANNEL],
+            self._counts[_MessagePath.SOCKET],
+            CONTROLLER_PATH,
+            self._applied,
+            self._spread(self._gaps_ms),
+            self._spread(self._intervals_ms),
+        )
+        self._start_ms = received_ms
+        self._counts = dict.fromkeys(_MessagePath, 0)
+        self._applied = 0
+        self._gaps_ms, self._intervals_ms = [], []
+
+    @staticmethod
+    def _spread(values_ms: list[float]) -> str:
+        if not values_ms:
+            return 'unknown'
+        median, p95 = np.percentile(values_ms, [50, 95])
+        return f'{median:.0f}/{p95:.0f}/{max(values_ms):.0f} ms (median/95th/max)'
+
+
 class _ControllerStream:
     """The controller messages of the page of one connection on ``/ws``, from the socket or from ``CONTROLLER_CHANNEL``
-    of its video peer. ``webxr`` emits the poses and the buttons of each message, and gives the buzz counts."""
+    of its video peer. ``webxr`` emits the poses and the buttons of each message, and gives the buzz counts. The stream
+    logs how the messages came each ``_ARRIVALS_LOG_SEC`` on ``clock``, in monotonic seconds."""
 
     def _buzz_counts(self) -> dict[str, int]:
         """The last count of the buzzes of each hand, or no hand before the first count."""
         message = self._webxr.buzz.read()
         return {} if message is None else dict(message.data)
 
-    def __init__(self, webxr: 'WebXR') -> None:
+    def __init__(self, webxr: 'WebXR', clock: Callable[[], float] = time.monotonic) -> None:
         self._webxr = webxr
+        self._clock = clock
         self._presses = _ConnectionPresses(webxr.stale_limit)
         # A buzz from before the connection does not reach the page
         self._buzzed = self._buzz_counts()
@@ -406,7 +472,7 @@ class _ControllerStream:
         self._newest_channel_ms = -math.inf
         # The last loss count of each controller on this connection
         self._losses: dict[str, int] = {}
-        self._rate = pimm.utils.RateCounter('Controller messages')
+        self._arrivals = _ControllerArrivals(clock() * 1000)
 
     def buzzed_hands(self) -> list[str]:
         """The hands whose buzz count grew since the last call."""
@@ -416,11 +482,12 @@ class _ControllerStream:
         return hands
 
     def take_from_socket(self, data: Mapping[str, Any]) -> None:
+        received_ms = self._clock() * 1000
         if (sent_ms := float(data[_TIMESTAMP])) > self._newest_channel_ms:
-            self._take(data, sent_ms)
+            self._take(data, sent_ms, received_ms)
+        self._arrivals.came(_MessagePath.SOCKET, received_ms)
 
-    def _take(self, data: Mapping[str, Any], sent_ms: float) -> None:
-        received_ms = time.monotonic() * 1000
+    def _take(self, data: Mapping[str, Any], sent_ms: float, received_ms: float) -> None:
         self._newest_ms = max(self._newest_ms, sent_ms)
         controller_positions, buttons = parse_controller_message(data)
         buttons = self._presses.counted(buttons, sent_ms, received_ms)
@@ -433,7 +500,7 @@ class _ControllerStream:
         # A sample with no controller in it tells a reader that the controllers are not tracked
         self._webxr.controller_positions.emit(controller_positions)
         self._webxr.buttons.emit(buttons)
-        self._rate.tick()
+        self._arrivals.applied(received_ms, sent_ms)
 
     def _with_total_losses(self, side: str, buttons: ControllerButtons) -> ControllerButtons:
         """``buttons`` with the losses of ``side`` that the pages counted on all connections. The first message of a
@@ -447,14 +514,16 @@ class _ControllerStream:
     def take_from_channel(self, message: str | bytes) -> str | None:
         """Take a message of ``CONTROLLER_CHANNEL``, and give the reply with the buzz counts, or None before the first
         count."""
+        received_ms = self._clock() * 1000
         try:
             data = json.loads(message)
             if (sent_ms := float(data[_TIMESTAMP])) > self._newest_ms:
                 self._newest_channel_ms = sent_ms
-                self._take(data, sent_ms)
+                self._take(data, sent_ms, received_ms)
         except (ValueError, KeyError, TypeError) as error:
             # The next message replaces a bad message, as it replaces a lost message
             logger.error('The WebXR server cannot use a controller message of the page: %s', error)
+        self._arrivals.came(_MessagePath.CHANNEL, received_ms)
         # The channel can lose this reply, so the socket still gives each buzz that its last reply did not give
         counts = self._buzz_counts()
         return json.dumps({BUZZ_COUNTS_FIELD: counts}) if counts else None
@@ -494,7 +563,7 @@ class WebXR(pimm.ControlSystem):
                             the ``buzz`` counts of each hand
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`,
-      `/trial-cue.js`
+      `/trial-cue.js`, `/service-link.js`
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
@@ -521,6 +590,9 @@ class WebXR(pimm.ControlSystem):
       TCP.
     - video_start_bitrate, video_min_bitrate, video_max_bitrate: the H264 video starts at the first bitrate, in bits per
       second. Then it follows the bandwidth estimate of the page, between the other two.
+    - video_preset: the libx264 preset of the H264 video, such as ``veryfast``.
+    - video_vbv_frames: the VBV buffer of the H264 video in frame times, which caps the size of each frame, or None for
+      no cap.
     """
 
     def __init__(
@@ -539,6 +611,8 @@ class WebXR(pimm.ControlSystem):
         video_start_bitrate: int = VideoBitrate.start,
         video_min_bitrate: int = VideoBitrate.low,
         video_max_bitrate: int = VideoBitrate.high,
+        video_preset: str = H264Settings.preset,
+        video_vbv_frames: float | None = H264Settings.vbv_frames,
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
@@ -580,7 +654,9 @@ class WebXR(pimm.ControlSystem):
         if ice_servers_file == '':
             raise ValueError('ice_servers_file must not be empty. Give a path, or None for no ICE servers')
         self.ice_servers_file = None if ice_servers_file is None else Path(ice_servers_file).expanduser()
-        self.video_bitrate = VideoBitrate(video_start_bitrate, video_min_bitrate, video_max_bitrate)
+        self.video_h264 = H264Settings(
+            VideoBitrate(video_start_bitrate, video_min_bitrate, video_max_bitrate), video_preset, video_vbv_frames
+        )
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
         """The frame the video track sends next. ``None`` while no new frame arrived or the camera is lost."""
@@ -644,6 +720,7 @@ class WebXR(pimm.ControlSystem):
                 'press-count.js',
                 'haptics.js',
                 'trial-cue.js',
+                'service-link.js',
             ]
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
@@ -682,7 +759,7 @@ class WebXR(pimm.ControlSystem):
                 send_signal,
                 ice_servers,
                 {CONTROLLER_CHANNEL: controllers.take_from_channel},
-                self.video_bitrate,
+                self.video_h264,
             )
 
             try:
