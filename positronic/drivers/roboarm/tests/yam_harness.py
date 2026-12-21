@@ -512,6 +512,30 @@ def judge_trace(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] 
     return judge(model, sides, trace.times, trace.sent[:, :6], trace.sent[:, 6], Source.SENT, verdict=verdict)
 
 
+# How much deeper than the joints sent before a part may go past a side, in m: the rounding of the judge
+DEEPER_TOLERANCE_M = 1e-6
+
+
+def sent_passes(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] = RIGHT_ARM_SIDES) -> list[Nearest]:
+    """Each command of ``trace`` whose joints take a part past a side, or deeper past it than the joints sent before,
+    at the opening of that command. The guard does not limit the gripper itself, so a command that holds the joints and
+    opens the gripper can put a finger past a side: such a command is not a pass of the joints."""
+    passes = []
+    for i, (q, opening) in enumerate(zip(trace.sent[:, :6], trace.sent[:, 6], strict=True)):
+        floor = np.zeros((len(model.parts), len(sides)))
+        if i > 0:
+            if np.array_equal(q, trace.sent[i - 1, :6]):
+                continue
+            floor = np.minimum(model.side_distances(trace.sent[i - 1, :6], float(opening), sides), 0.0)
+        after = model.side_distances(q, float(opening), sides)
+        deeper = after < floor - DEEPER_TOLERANCE_M
+        for part, side in zip(*np.nonzero(deeper), strict=True):
+            passes.append(
+                Nearest(sides[side].name, float(after[part, side]), model.parts[part].body, trace.times[i], Source.SENT)
+            )
+    return passes
+
+
 @dataclass(frozen=True)
 class Summary:
     """What the judge found in one case."""

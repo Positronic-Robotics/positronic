@@ -20,6 +20,7 @@ class SettleTuning:
     settle_timeout_s: float  # time to come to rest after the ramp, per pass
     attempts: int  # correction passes before the move fails
     max_correction_rad: float  # the largest distance of the reference past the target, per joint
+    arrive_on_goal_at_timeout: bool  # at the timeout, a chain on goal for still_time_s arrives, still or not
 
 
 # Defaults measured on one arm. The park is tighter, because torque is cut there.
@@ -33,6 +34,7 @@ PARK_SETTLE = SettleTuning(
     settle_timeout_s=8.0,
     attempts=6,
     max_correction_rad=0.05,
+    arrive_on_goal_at_timeout=False,
 )
 MOVE_SETTLE = SettleTuning(
     tolerance_rad=0.02,
@@ -44,4 +46,5 @@ MOVE_SETTLE = SettleTuning(
     settle_timeout_s=1.0,
     attempts=6,
     max_correction_rad=0.05,
+    arrive_on_goal_at_timeout=True,
 )
