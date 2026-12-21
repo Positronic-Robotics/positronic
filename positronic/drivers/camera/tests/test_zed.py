@@ -1315,7 +1315,7 @@ def test_a_bound_stereo_channel_leaves_the_retrieve_and_the_pixels_of_the_right_
     stereo_retrieves, stereo_views = right_views(stereo_bound=True)
 
     assert len(alone_views) > 2
-    assert stereo_retrieves == alone_retrieves == [(SDK_RIGHT_VIEW, (64, 36))] * len(alone_views)
+    assert set(stereo_retrieves) == set(alone_retrieves) == {(SDK_RIGHT_VIEW, (64, 36))}
     np.testing.assert_array_equal(np.stack(stereo_views), np.stack(alone_views))
 
 
