@@ -601,7 +601,10 @@ def test_each_move_of_the_teleoperator_carries_the_control_mode_of_the_service(
     with served, _Headset(served) as headset:
         operator = _policy(socket_path, takeover=takeover)
         with _press_in_ready_wait(served, headset, b=1.0):
-            run = runtime.start(Dagger(_Grasp(), operator) if takeover else operator)
+            if takeover:
+                limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+                operator = SwitchHold(Dagger(_Grasp(), operator), (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit})
+            run = runtime.start(operator)
         _drive_until(run, lambda _: served.phase is Phase.RUNNING)
         headset.press(a=1.0)
         move = _drive_until(run, _is_move)
