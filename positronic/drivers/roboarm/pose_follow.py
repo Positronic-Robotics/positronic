@@ -1,4 +1,4 @@
-"""How an arm follows a stream of arm-base poses on its `MjcfKinematics`, from tick to tick.
+"""How an arm follows a stream of arm-base poses on a `PoseSolver`, from tick to tick.
 
 Each tick follows the target with the damped least squares ``follow`` from the joints sent. At the edge of reach the
 follow holds, and a step that brings the tool almost no nearer is not taken. A target that the posture misses for
@@ -10,20 +10,20 @@ import logging
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 import numpy as np
 
 import pimm
 from positronic import geom
 
-from .mjcf_kinematics import CHECK_STEPS, FOLLOW_ITERATIONS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, MjcfKinematics
+from .mjcf_kinematics import CHECK_STEPS, FOLLOW_ITERATIONS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 
 logger = logging.getLogger(__name__)
 
 # A followed step that brings the tool nearer by less than this per radian of joint turn is not taken
 MIN_PROGRESS_M_PER_RAD = 0.02
-# A followed pose this far from its target, for `FollowTuning.turn_after_s`, is checked by `MjcfKinematics.reach`
+# A followed pose this far from its target, for `FollowTuning.turn_after_s`, is checked by `PoseSolver.reach_steps`
 MISS_M, MISS_RAD = 0.01, np.radians(5.0)
 # A target that stays this near one pose for STILL_S is still: the noise of a sensor, not a move
 STILL_M, STILL_RAD, STILL_S = 0.005, np.radians(2.0), 0.3
@@ -39,6 +39,44 @@ FAILED_TURN_RAD, FAILED_TURN_M = 0.2, 0.05
 TURNED_RAD = 1e-6
 # A turn that an obstacle stops this near its goal ends there: its fold goes back to where the turn started
 FOLD_AFTER_RAD = 0.2
+
+
+class PoseSolver(Protocol):
+    """The IK that `PoseFollow` follows a target with; `MjcfKinematics` is one. A search counts its work in the
+    steps that ``reach_steps`` and ``ik_steps`` yield, in the units of ``FOLLOW_STEPS`` and ``CHECK_STEPS``."""
+
+    def follow(
+        self, target: geom.Transform3D, seed: np.ndarray, lower: np.ndarray, upper: np.ndarray, iterations: int
+    ) -> np.ndarray:
+        """The joints ``iterations`` local steps from ``seed`` toward ``target``, inside ``[lower, upper]``, in the
+        posture of ``seed``."""
+        ...
+
+    def progress_per_rad(self, target: geom.Transform3D, before: np.ndarray, after: np.ndarray) -> float:
+        """How much nearer the joints ``after`` take the tool to ``target`` than ``before``, per radian of the joint
+        that turns farthest; infinite where no joint turns."""
+        ...
+
+    def miss(self, target: geom.Transform3D, q: np.ndarray) -> tuple[float, float]:
+        """How far the tool at joints ``q`` is from ``target``: meters, radians."""
+        ...
+
+    def reach_steps(
+        self, target: geom.Transform3D, seed: np.ndarray, lower: np.ndarray, upper: np.ndarray, follows: int
+    ) -> Generator[int, None, np.ndarray]:
+        """The nearest pose to ``target`` in the posture of ``seed`` that ``follows`` follows find, as steps."""
+        ...
+
+    def ik_steps(
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool],
+    ) -> Generator[int, None, np.ndarray | None]:
+        """An IK answer at ``target`` in any posture that ``accept`` takes, as steps; None where none is found."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -112,7 +150,7 @@ class PoseFollow:
 
     def __init__(
         self,
-        kinematics: MjcfKinematics,
+        kinematics: PoseSolver,
         lower: np.ndarray,
         upper: np.ndarray,
         tuning: FollowTuning,
@@ -131,7 +169,7 @@ class PoseFollow:
         self._sent = np.zeros(len(lower))  # the joints sent before this tick, which a search reads as it runs
         self._target: geom.Transform3D | None = None  # the arm-base target of the last step
         self._missing_since: float | None = None  # when the followed pose started to miss its target
-        self._out_of_reach = False  # whether `MjcfKinematics.reach` last found the followed target out of reach
+        self._out_of_reach = False  # whether `PoseSolver.reach_steps` last found the followed target out of reach
         self._still_near: geom.Transform3D | None = None  # the arm-base target that the stream stays near
         self._still_since = 0.0  # since when the stream stays near ``_still_near``
         self._commanded_at = -np.inf  # when the stream last sent a command
