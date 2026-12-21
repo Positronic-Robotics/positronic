@@ -7,7 +7,7 @@
 - The headset page moves the left eye image and the right eye image of a stereo camera from the centre of the panel as each eye is moved from the middle of the eyes. A point far from the camera shows far away, not on the panel 2 m from the head. The page reads the eye positions from the headset each time it places the panel ([teleop](../positronic/teleop/README.md))
 
 ### Platform client
-- A task of an eval plan can state `prompt`: the instruction that the policy gets in each episode of that task, in place of the instruction of the catalogue task. The operator sets the table up as the catalogue task states. `ResolvedTask.instruction` states the instruction that the policy gets in each task. A dump leaves the field out while it is None ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.72
+- A task of an eval plan can state `prompt`: the instruction that the policy gets in each episode of that task, in place of the instruction of the catalogue task. The operator sets the table up as the catalogue task states. `ResolvedTask.instruction` states the instruction that the policy gets in each task. A dump leaves the field out while it is None ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.73
 
 ### Datasets
 - `GstH264Encoder` converts each RGB frame to the raw format of its `gst-launch-1.0` process with `cv2.cvtColor`, not with a numpy copy of each channel. The process reads the same bytes, and the conversion takes less CPU time

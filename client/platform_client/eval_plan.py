@@ -710,8 +710,7 @@ class TaskNode(Cascade, Generic[EndpointForm]):
 
     task_id: TaskRef
     endpoints: list[EndpointForm] | None = Field(default=None, min_length=1)
-    # The instruction the policy gets in each episode of this node, in place of the catalogue task's. The operator
-    # sets the table up as the catalogue task states.
+    # The instruction the policy gets in each episode of this node, in place of the catalogue task's.
     prompt: (
         Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_PROMPT_CHARS)] | None
     ) = None
