@@ -297,7 +297,10 @@ Conversion for training picks its own keys from the recording.
   the same host feeds pairs. `positronic.teleop.stereo.connect_stereo_feed` connects a feed in the world of the run to
   the driver of its camera, which must be a `StereoSource`: a ZED on `SLCamera` or on `ZedUvcCamera`. It refuses
   another driver, for example the one of a RealSense D405. A ZED X One (`SLCamera` with `mono=True`) refuses a
-  connected feed when the world starts. The feed takes no part in a recording. The feed connects to the window at
+  connected feed when the world starts. A run that reads a camera through a switch of its own, so that no
+  observation names the camera, connects the feed to the driver with `connect_stereo_source`. A run that changes
+  which camera an image name reads sends each feed the new name of its camera on `camera_name`, and the feed connects
+  again under that name. The feed takes no part in a recording. The feed connects to the window at
   the start of the run. While a session that names its camera is open, the window tells the feed to turn the stereo
   pairs on, and the driver then retrieves the second eye. At other times, and while the feed has no connection to
   the service, the pairs are off. So a run with a feed and no stereo session, for example a policy eval, does not

@@ -104,7 +104,7 @@ from positronic.teleop.service import (
     TeleopService,
     TrialState,
 )
-from positronic.teleop.stereo import StereoFeed, connect_stereo_feed
+from positronic.teleop.stereo import StereoFeed, connect_stereo_feed, connect_stereo_source
 from positronic.teleop.tests.conftest import TeleopConnection
 from positronic.teleop.window import Window, window_app
 from positronic.tests import testing_inference
@@ -2656,6 +2656,58 @@ def test_a_stereo_feed_turns_the_pairs_off_when_it_loses_the_service_and_on_when
             finally:
                 world.request_stop()
                 running.result(timeout=5)
+
+
+def test_a_stereo_feed_sends_its_pairs_under_the_camera_name_that_it_reads_last(socket_path: Path):
+    """A run that changes which camera an image name reads gives the feed of each camera its new name. The service
+    then asks the feed of the new name, and no longer the feed of the old one."""
+    port, stop = free_port(), MutableShouldStop()
+    feed = StereoFeed(keys.EXTERIOR_IMAGE, port)
+    meta, names, switches = ManualCommandReceiver(), ManualCommandReceiver(), RecordingEmitter()
+    feed.stereo._bind(ManualCommandReceiver())
+    feed.meta._bind(meta)
+    feed.camera_name._bind(names)
+    feed.stereo_on._bind(switches, clock=SystemClock())
+    meta.push({CAMERA_MATRIX: _EYE_MATRIX, EYE_SIZE: [320, 240]})
+
+    def last_switch() -> bool | None:
+        return switches.emitted[-1][1] if switches.emitted else None
+
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
+        service.ask_for_stereo(keys.EXTERIOR_IMAGE)
+        with Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
+            running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+            try:
+                _until(lambda: last_switch() is True, 'the ask of the exterior camera')
+                names.push(keys.EXTERIOR_IMAGE_2)
+                _until(lambda: last_switch() is False, 'the end of the ask after the new name')
+                service.ask_for_stereo(keys.EXTERIOR_IMAGE_2)
+                _until(lambda: last_switch() is True, 'the ask of the new name')
+            finally:
+                stop.set(True)
+                running.result(timeout=5)
+
+
+def test_a_stereo_feed_connected_to_its_driver_alone_sends_the_pairs_of_that_driver(socket_path: Path):
+    """A run that reads a camera through a switch of its own connects the feed to the camera, which no observation
+    of the rig names."""
+    port, camera = free_port(), _StereoCamera()
+    feed = StereoFeed(keys.EXTERIOR_IMAGE, port)
+    with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
+        service.ask_for_stereo(keys.EXTERIOR_IMAGE)
+        with Window(window_app(service), port), pimm.World() as world, ThreadPoolExecutor(1) as pool:
+            connect_stereo_source(world, camera, feed)
+            running = pool.submit(world.run, [camera, feed])
+            try:
+                _until(lambda: camera.pairs_sent > 0, 'the first pair')
+            finally:
+                world.request_stop()
+                running.result(timeout=5)
+
+
+def test_connecting_a_stereo_source_refuses_a_driver_that_sends_no_pairs():
+    with pimm.World() as world, pytest.raises(ValueError, match='The driver Passive sends no stereo pairs'):
+        connect_stereo_source(world, Passive(), StereoFeed(keys.EXTERIOR_IMAGE))
 
 
 def test_connecting_a_stereo_feed_refuses_a_camera_that_the_rig_does_not_observe_or_whose_driver_sends_no_pairs():
