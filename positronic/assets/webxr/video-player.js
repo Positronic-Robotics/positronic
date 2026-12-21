@@ -205,15 +205,6 @@ export class WebXRVideoPlayer {
         if (this.planes !== null) this.rest.position.x = half + (this.planes.width + this.planes.restWidth) / 2;
     }
 
-    // The distance between the left eye and the right eye of `views` (the views of an `XRViewerPose`), or 0 for views
-    // with no pair of eyes
-    static #eyeSpacing(views) {
-        const eye = side => views.find(view => view.eye === side)?.transform.position;
-        const [left, right] = [eye('left'), eye('right')];
-        if (left === undefined || right === undefined) return 0;
-        return Math.hypot(right.x - left.x, right.y - left.y, right.z - left.z);
-    }
-
     // The key prefix of the tilt that `localStorage` keeps for each camera
     static #TILT_KEY = 'stereoTiltDeg:';
     // A stereo panel is this far below the horizontal, or at the pitch of the camera where that is less
@@ -264,6 +255,15 @@ export class WebXRVideoPlayer {
         this.originSpace = refSpace;
         refSpace.addEventListener('reset', () => this.recenter());
         this.recenter();
+    }
+
+    // The distance between the left eye and the right eye of `views` (the views of an `XRViewerPose`), or 0 for views
+    // with no pair of eyes
+    static #eyeSpacing(views) {
+        const eye = side => views.find(view => view.eye === side)?.transform.position;
+        const [left, right] = [eye('left'), eye('right')];
+        if (left === undefined || right === undefined) return 0;
+        return Math.hypot(right.x - left.x, right.y - left.y, right.z - left.z);
     }
 
     // `head` is the `XRViewerPose` of this frame. The plane keeps its place in the room until a recenter
