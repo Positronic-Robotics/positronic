@@ -129,10 +129,6 @@ class _Arm(DriverRun[command.CommandType]):
     tick restarts the trajectory it plans, and the arm would never arrive.
     """
 
-    # A folded turn to another posture folds joints 1 to 5 as at rest, which keeps every body of the arm within
-    # 0.25 m of the axis of joint 0
-    _TUCK = TROSSEN_REST_JOINTS[1:]
-
     def __init__(
         self,
         driver: Any,
@@ -427,6 +423,10 @@ class _Arm(DriverRun[command.CommandType]):
         beyond = follow is not None and (follow.out_of_reach or follow.turning)
         start = self._anchor if beyond and self._anchor is not None else self.asked_pose
         return self._towards(start, target, _MAX_STEP_M, _MAX_STEP_RAD)
+
+    # A folded turn to another posture folds joints 1 to 5 as at rest, which keeps every body of the arm within
+    # 0.25 m of the axis of joint 0
+    _TUCK = TROSSEN_REST_JOINTS[1:]
 
     # TODO(#685): take which kinematics to use as a constructor argument. The controller solves Cartesian
     # goals itself, through `set_cartesian_positions`, and a station may want that path.
