@@ -5,12 +5,14 @@ import pytest
 
 from pimm.tests.testing import MockClock
 from positronic import geom
-from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _driven
+from positronic.drivers.roboarm import BoxSide, command
+from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
-from positronic.tests.testing_coutils import ManualCommandReceiver
+from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 KIN = TrossenKinematics()
 TICKS_PER_POSE = 10  # each pose of the path is sent on 10 ticks of the 100 Hz loop, as a hand stream sends it
@@ -23,10 +25,12 @@ class _Stream:
     """A homed driver over a fake arm that takes one Cartesian target a tick, on a clock that ticks at the rate of
     the loop."""
 
-    def __init__(self):
+    def __init__(self, guard: Guard | None = None):
         self.arm = FakeArm()
         self.clock = MockClock()
-        driver, _, self.loop = _driven(self.arm, self.clock)
+        driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), guard=guard, connect=lambda ip: self.arm)
+        driver.state._bind(RecordingEmitter(), clock=self.clock)
+        self.loop = driver.run(StopFlag(), self.clock)
         self.commands = ManualCommandReceiver()
         driver.commands._bind(self.commands)
         for _ in range(400):
@@ -145,6 +149,14 @@ def test_a_cartesian_stream_past_the_end_of_joint_0_turns_the_arm_around_to_reac
     assert np.linalg.norm(KIN.fk(asked[-1]).translation - path[-1].translation) < 0.002
     assert asked[-1][0] > np.radians(90), 'joint 0 did not turn around the other way'
     assert np.all(np.abs(np.diff(asked, axis=0)) <= _step_cap() + 1e-9)
+
+
+def test_a_turn_does_not_go_to_a_posture_past_a_side_of_the_guard():
+    left = WorkspaceBox({BoxSide.LEFT: Side('virtual', (0.0, -1.0, 0.0), 0.2)})  # nothing more than 0.2 m to the left
+    stream = _Stream(Guard(left))
+    path = _around_the_base(np.linspace(0.0, -230.0, 800))
+    asked = stream.poses(path + [path[-1]] * 1500)
+    assert np.all(asked[:, 0] <= 0.0), 'the arm turned to a posture past the left side'
 
 
 FAR = np.array([1.0, 0.0, 0.3])  # the arm reaches about 0.7 m

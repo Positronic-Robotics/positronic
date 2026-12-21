@@ -451,7 +451,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._follow_tuning,
                 self.clock,
                 self._TUCK,
-                lambda q: False,
+                lambda q: self._guard is not None and self._guard.blocks(q),
                 lambda warning: self.complain(warning, key='target out of reach', level=logging.WARNING),
             )
         # Followed from the joints last asked for, not from the ones read back: the arm stands off from what
