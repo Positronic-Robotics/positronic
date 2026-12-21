@@ -879,12 +879,10 @@ class _Arm(DriverRun[command.CommandType]):
         if self._servo_streaming or (self._follow is None and self.servo_on):
             self._servo_step(goal, grip, receipt)
             return
-        follow = self._follow
-        if follow is None:
-            follow = PoseFollow(
-                self._kin, *self._joint_range, self._stream, self.clock, self._blocked, self._warn_out_of_reach
-            )
-        if self._follow is None or receipt is not None:
+        follow = self._follow or PoseFollow(
+            self._kin, *self._joint_range, self._stream, self.clock, self._TUCK, self._blocked, self._warn_out_of_reach
+        )
+        if follow is not self._follow or receipt is not None:
             self._follow_cut_counted = False
         joints = follow.step(goal, sent, receipt is not None)
         # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
@@ -895,6 +893,10 @@ class _Arm(DriverRun[command.CommandType]):
         top = self._stream.turn_speed_rad_s if follow.turning else None
         self.command_step_toward(joints, grip, receipt, top)
         self._follow = follow
+
+    # A folded turn folds the arm to joints 2 to 6 of _TUCK, which keep every point of the arm within 0.21 m of the
+    # axis of joint 1
+    _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
 
     def _warn_out_of_reach(self, warning: str) -> None:
         """Log ``warning`` of a followed target out of reach, at most each ``_LOG_EVERY_S``."""

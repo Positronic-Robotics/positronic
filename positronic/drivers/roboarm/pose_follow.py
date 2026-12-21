@@ -104,8 +104,9 @@ class PoseFollow:
     """A stream of arm-base poses that an arm follows from tick to tick, inside the joint range ``[lower, upper]``.
     Joints sent by any other command end it: the caller starts a new one.
 
-    ``blocked`` says whether the arm at some joints is inside the clearance of an obstacle: such a posture counts as a
-    miss. ``warn_out_of_reach`` takes the warning that a target is out of reach, which a search repeats each
+    ``tuck`` holds joints 2 on of a fold of the arm near the axis of joint 1, which a folded turn passes. ``blocked``
+    says whether the arm at some joints is inside the clearance of an obstacle: such a posture counts as a miss.
+    ``warn_out_of_reach`` takes the warning that a target is out of reach, which a search repeats each
     ``turn_after_s``; the caller says how often it logs it.
     """
 
@@ -116,6 +117,7 @@ class PoseFollow:
         upper: np.ndarray,
         tuning: FollowTuning,
         clock: pimm.Clock,
+        tuck: np.ndarray,
         blocked: Callable[[np.ndarray], bool],
         warn_out_of_reach: Callable[[str], None],
     ):
@@ -123,6 +125,7 @@ class PoseFollow:
         self._range = (lower, upper)
         self._tuning = tuning
         self._clock = clock
+        self._tuck = tuck
         self._blocked = blocked
         self._warn_out_of_reach = warn_out_of_reach
         self._sent = np.zeros(len(lower))  # the joints sent before this tick, which a search reads as it runs
@@ -337,12 +340,11 @@ class PoseFollow:
         the elbow and the wrist fold, then joint 2, then joint 1 turns, and the arm unfolds, so that it sweeps near the
         base. The way back opens the gap that the straight turn closed: an arm that rests against an obstacle can come
         nearer to it as it folds. Folding the elbow first takes the arm nearer to the base."""
-        tuck = self._kin.tuck
         return [
             start,
-            np.concatenate([start[:2], tuck[1:]]),
-            np.concatenate([[start[0]], tuck]),
-            np.concatenate([[answer[0]], tuck]),
+            np.concatenate([start[:2], self._tuck[1:]]),
+            np.concatenate([[start[0]], self._tuck]),
+            np.concatenate([[answer[0]], self._tuck]),
         ]
 
     def _turn_goal(self, turn: _Turn, target: geom.Transform3D) -> np.ndarray:
