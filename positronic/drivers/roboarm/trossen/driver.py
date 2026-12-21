@@ -52,7 +52,7 @@ from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_m
 from .guard import TrossenGuard
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import TrossenKinematics
-from .pace import Pace
+from .pace import DEFAULT_PACE_LIMITS, Pace, PaceLimits
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -69,10 +69,6 @@ _HZ = 100
 # next one. At or below 0.001 s it applies the goal as a step instead, and asks the servo for whatever
 # acceleration closes the distance at once.
 _STREAM_GOAL_TIME_S = 1.0 / _HZ
-_MOVE_TIMEOUT_S = 15.0  # the whole range of a joint at `pace.MOVE_SPEED`, and time to settle after it
-# How long the driver keeps trying to park the arm at rest on its way out, after a link that drops or a joint
-# that runs too fast cuts a travel short. Two whole travels, so one retry always has time to finish.
-_PARK_RETRY_S = 2 * _MOVE_TIMEOUT_S
 # The share of the following error the controller allows within which the arm counts as arrived. It holds
 # itself up with that error, so a tolerance tighter than the droop is one no move ever meets.
 _ARRIVED_SHARE = 0.5
@@ -147,6 +143,7 @@ class _Arm(DriverRun[command.CommandType]):
         clock: pimm.Clock,
         base_pose: geom.Transform3D,
         stops: StopRule,
+        pace: PaceLimits,
         guard: TrossenGuard | None = None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
@@ -172,6 +169,7 @@ class _Arm(DriverRun[command.CommandType]):
             float(limits[_GRIPPER_JOINT].velocity_max),
             float(limits[_GRIPPER_JOINT].position_max),
             _HZ,
+            pace,
         )
         # The finger travel that grip is normalized against
         self._grip_closed = float(limits[_GRIPPER_JOINT].position_min)
@@ -591,7 +589,7 @@ class _Arm(DriverRun[command.CommandType]):
         falls. A travel that times out because the arm is blocked is not tried again. Where the guard cuts the
         travel to rest, the arm goes by the pose the run opened at, and then on to rest past the guard.
         """
-        deadline = self.clock.now() + _PARK_RETRY_S
+        deadline = self.clock.now() + 2 * self._pace.move_timeout_s  # two whole travels, so a retry has time to finish
         while True:
             status = yield from self._to_rest(at_teardown=True)
             if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
@@ -630,7 +628,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._goal_time = self._pace.move_time(self.q, target)
         self._arm_unsent = True
         logger.info(f'The arm at {self.ip} travels to {what}, in {self._goal_time:.1f} s')
-        deadline = self.clock.now() + _MOVE_TIMEOUT_S
+        deadline = self.clock.now() + self._pace.move_timeout_s
         try:
             while at_teardown or not self.should_stop.value:
                 self.publish()  # a run says where the arm stands from its first tick, travel or no travel
@@ -673,7 +671,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._anchor = self._travel_to = None
             self._arm_unsent, self._receipt = True, receipt
             arrived = MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED
-            self.moves.accept(call, target, self._arrived_tol, self.clock.now(), _MOVE_TIMEOUT_S, arrived)
+            self.moves.accept(call, target, self._arrived_tol, self.clock.now(), self._pace.move_timeout_s, arrived)
 
     def _grip_metres(self, grip: float) -> float:
         """The gripper joint position that holds the fingers at ``grip``."""
@@ -892,6 +890,7 @@ class Robot(ParkingArm):
         guard: Guard | None = None,
         park_after_idle_s: float | None = 60.0,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
+        pace: PaceLimits = DEFAULT_PACE_LIMITS,
         connect: Callable[[str], Any] = _connect,
     ) -> None:
         """
@@ -911,6 +910,7 @@ class Robot(ParkingArm):
             arrive gets no idle park until a ``ready`` call takes it home.
         :param heat_limits: The motor temperatures at which the driver parks the arm and sets it idle, and opens it
             again: a ready or a recover call takes it home ``recheck_s`` after the stop, once each motor cools.
+        :param pace: The speed of a streamed setpoint and of a planned move, and how the fingers brake short of open.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
@@ -922,6 +922,7 @@ class Robot(ParkingArm):
         if guard is not None:
             TrossenGuard(guard)  # refuses a box that the arm at rest breaks here, not in the run
         self._connect = connect
+        self._pace = pace
         self._base_pose = base_pose if base_pose is not None else geom.Transform3D.identity
         super().__init__(park_after_idle_s)
 
@@ -995,6 +996,7 @@ class Robot(ParkingArm):
                     clock,
                     self._base_pose,
                     self._stops,
+                    self._pace,
                     guard,
                 )
                 session.enter_context(arm)
