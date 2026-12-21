@@ -102,6 +102,7 @@ from positronic.teleop.service import (
     ControlMap,
     Event,
     HeadsetControls,
+    NoLeaderTrial,
     Phase,
     ReadyAnswer,
     TeleopModel,
@@ -1274,6 +1275,75 @@ def test_an_arm_meets_its_leader_only_while_it_takes_commands(
         # The pedal is still down, so the arm follows once it meets its leader again
         leaders[left].joints = FOLLOWER_JOINTS[left]
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
+def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_stops_the_arm_at_once(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    delay_sec, left = 0.6, keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=delay_sec,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        with pytest.raises(NoLeaderTrial):
+            service.press_clutch_key()
+        run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.sending = False
+
+        pressed_at = time.monotonic()
+        service.press_clutch_key()
+        clutch_in = service.state().key_clutch_in
+        assert clutch_in is not None and 0 < clutch_in <= delay_sec
+        _assert_no_commands(run, LEADER_OBS)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        assert time.monotonic() - pressed_at >= delay_sec
+        assert service.state().key_clutch_in == 0.0
+
+        service.press_clutch_key()
+        _drive_until(run, lambda step: not step.commands, seconds=0.3, obs=LEADER_OBS)
+        assert service.state().key_clutch_in is None
+        _assert_no_commands(run, LEADER_OBS)
+        run.close()
+
+
+def test_a_release_and_a_press_of_the_clutch_key_between_two_frames_make_the_arm_meet_its_leader_again(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=0.0,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.sending = False
+        service.press_clutch_key()
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        service.press_clutch_key()
+        service.press_clutch_key()
+        moved = FOLLOWER_JOINTS[left] + 0.05
+        leaders[left].joints = moved
+        _drive_until(
+            run,
+            lambda step: ARM_COMMANDS[left] in step.commands and np.allclose(_joints(step, left), moved),
+            obs=LEADER_OBS,
+        )
         run.close()
 
 

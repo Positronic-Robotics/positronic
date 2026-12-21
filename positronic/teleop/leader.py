@@ -6,7 +6,7 @@ from typing import Protocol
 
 import numpy as np
 
-from positronic.utils import check_finite_positive
+from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 
 @dataclass(frozen=True)
@@ -54,3 +54,30 @@ class LeaderFollow:
             raise ValueError(f'a leader with {len(leader)} joints cannot lead a follower with {len(follower)}')
         if self.waiting and np.abs(leader - follower).max() <= self._meet_rad:
             self.waiting, self.on = False, True
+
+
+class KeyClutch:
+    """A clutch that one key turns on and off, for a station with no pedal. A press arms it, and it holds ``delay_sec``
+    later, so the operator can walk from the key to the leader arms. The next press releases it at once, also in the
+    countdown."""
+
+    def __init__(self, delay_sec: float):
+        check_finite_nonnegative(delay_sec, 'delay_sec')
+        self._delay_ns = round(delay_sec * 1e9)
+        # The instant at which the clutch holds, from a press until the next press
+        self._holds_at_ns: int | None = None
+
+    def press(self, now_ns: int) -> None:
+        self._holds_at_ns = now_ns + self._delay_ns if self._holds_at_ns is None else None
+
+    def release(self) -> None:
+        self._holds_at_ns = None
+
+    def held(self, now_ns: int) -> bool:
+        return self._holds_at_ns is not None and now_ns >= self._holds_at_ns
+
+    def seconds_left(self, now_ns: int) -> float | None:
+        """The time until the clutch holds, 0 while it holds, or None while it is off."""
+        if self._holds_at_ns is None:
+            return None
+        return max(0.0, (self._holds_at_ns - now_ns) / 1e9)

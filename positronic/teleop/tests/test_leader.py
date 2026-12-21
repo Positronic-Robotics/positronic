@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from positronic.teleop.leader import LeaderFollow
+from positronic.teleop.leader import KeyClutch, LeaderFollow
 
 FOLLOWER = np.array([0.0, 0.5, -0.5, 0.0, 0.2, 0.0])
 
@@ -42,3 +42,26 @@ def test_a_leader_with_another_joint_count_is_refused():
 def test_a_meet_distance_that_is_not_finite_and_positive_is_refused(meet_rad: float):
     with pytest.raises(ValueError, match='meet_rad must be finite and positive'):
         LeaderFollow(meet_rad)
+
+
+def test_a_key_clutch_holds_after_its_delay_and_the_next_press_releases_it_also_in_the_countdown():
+    clutch = KeyClutch(delay_sec=10.0)
+    assert not clutch.held(0) and clutch.seconds_left(0) is None
+
+    clutch.press(1_000_000_000)
+    assert not clutch.held(10_999_999_999)
+    assert clutch.seconds_left(6_000_000_000) == pytest.approx(5.0)
+    assert clutch.held(11_000_000_000) and clutch.seconds_left(12_000_000_000) == 0.0
+
+    clutch.press(12_000_000_000)
+    assert not clutch.held(12_000_000_000) and clutch.seconds_left(12_000_000_000) is None
+
+    clutch.press(13_000_000_000)
+    clutch.press(14_000_000_000)
+    assert not clutch.held(30_000_000_000)
+
+
+@pytest.mark.parametrize('delay_sec', [-1.0, float('nan'), float('inf')])
+def test_a_key_delay_that_is_not_finite_and_nonnegative_is_refused(delay_sec: float):
+    with pytest.raises(ValueError, match='delay_sec'):
+        KeyClutch(delay_sec)

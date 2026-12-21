@@ -2,7 +2,8 @@
 
 It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. It also tells each stereo
 feed of the run (`StereoFeed`) whether the service asks for its pairs, and takes the pairs, on a websocket. Ready comes
-only from the headset or the phone.
+only from the headset or the phone. With leader arms, the space key turns the clutch on and off
+(`TeleopService.press_clutch_key`).
 """
 
 import asyncio
@@ -23,7 +24,7 @@ from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.status import WS_1008_POLICY_VIOLATION
 
-from .service import NotWaiting, Phase, TeleopService
+from .service import NoLeaderTrial, NotWaiting, Phase, TeleopService
 from .stereo import STEREO_PATH, StereoMeta, StereoSwitch
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
@@ -38,6 +39,18 @@ class WindowStatus(BaseModel):
     control: bool
     cameras: list[str]
     tracked: bool
+    # Whether leader arms drive the arms, so the space key is the clutch
+    clutch_key: bool
+    # The time until the key clutch holds, 0 while it holds, or None while it is off
+    clutch_in: float | None
+
+
+def _decoded_rgb(jpeg: bytes) -> np.ndarray:
+    """The RGB image of ``jpeg``. Raise ``ValueError`` for bytes that are no JPEG image."""
+    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError('a stereo feed sent a message that is no JPEG image')
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
 async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, camera: str) -> None:
@@ -70,7 +83,8 @@ def window_app(service: TeleopService) -> FastAPI:
         return await call_next(request)
 
     @app.exception_handler(NotWaiting)
-    async def conflict(request: Request, exc: NotWaiting):
+    @app.exception_handler(NoLeaderTrial)
+    async def conflict(request: Request, exc: NotWaiting | NoLeaderTrial):
         return await http_exception_handler(request, HTTPException(409, str(exc)))
 
     def status() -> WindowStatus:
@@ -81,6 +95,8 @@ def window_app(service: TeleopService) -> FastAPI:
             control=state.control,
             cameras=list(state.cameras),
             tracked=state.tracked,
+            clutch_key=bool(service.leaders),
+            clutch_in=state.key_clutch_in,
         )
 
     @app.get('/')
@@ -96,6 +112,11 @@ def window_app(service: TeleopService) -> FastAPI:
         service.cancel_ready_wait()
         return status()
 
+    @app.post('/clutch')
+    async def clutch() -> WindowStatus:
+        service.press_clutch_key()
+        return status()
+
     @app.get('/camera/{name}.jpg')
     async def camera(name: str) -> Response:
         try:
@@ -105,13 +126,6 @@ def window_app(service: TeleopService) -> FastAPI:
         encoded, jpeg = cv2.imencode('.jpg', cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
         assert encoded, 'OpenCV encodes an RGB image as JPEG'
         return Response(jpeg.tobytes(), media_type='image/jpeg', headers={'cache-control': 'no-store'})
-
-    def decoded_rgb(jpeg: bytes) -> np.ndarray:
-        """The RGB image of ``jpeg``. Raise ``ValueError`` for bytes that are no JPEG image."""
-        bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise ValueError('a stereo feed sent a message that is no JPEG image')
-        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
     @app.websocket(STEREO_PATH)
     async def stereo(websocket: WebSocket, meta: Annotated[StereoMeta, Query()]) -> None:
@@ -126,7 +140,7 @@ def window_app(service: TeleopService) -> FastAPI:
         switching = asyncio.create_task(_switch_stereo_feed(service, websocket, meta.camera))
         try:
             async for jpeg in websocket.iter_bytes():
-                pair = await run_in_threadpool(decoded_rgb, jpeg)
+                pair = await run_in_threadpool(_decoded_rgb, jpeg)
                 service.take_stereo(meta.camera, pair, meta.hfov_deg)
         finally:
             switching.cancel()

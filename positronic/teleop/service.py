@@ -65,7 +65,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
 from .contact import ContactChange, ContactSense
 from .controls import Control, ControlSample
-from .leader import LeaderArm, LeaderFollow
+from .leader import KeyClutch, LeaderArm, LeaderFollow
 from .protocol import EE_POSE, EE_WRENCH, GRIP, JOINTS, STATUS, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
@@ -253,6 +253,10 @@ class NotWaiting(Exception):
     """No trial waits for Ready."""
 
 
+class NoLeaderTrial(Exception):
+    """No trial that leader arms drive runs."""
+
+
 class StereoNotFed(Exception):
     """A session names a stereo camera, and no stereo pair of that camera comes."""
 
@@ -279,6 +283,8 @@ class TrialState:
     takeover: int | None = None
     # When the tracking or camera evidence of this takeover expires on the service's monotonic clock.
     valid_until: float | None = None
+    # The time until the key clutch holds, 0 while it holds, or None while it is off (`KeyClutch`)
+    key_clutch_in: float | None = None
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -393,7 +399,8 @@ class TeleopService:
     controls of the right controller give Ready, the clutch and the end of the trial (`Control`). A pedal gives them
     with no pose (`take_controls`). The clutch is a deadman: a press makes each arm wait for its leader, and a release
     turns following off. An arm that waits follows once its leader is within ``meet_rad`` of it at each joint
-    (`LeaderFollow`).
+    (`LeaderFollow`). A station with no pedal turns the clutch on and off with a key in the window
+    (`press_clutch_key`): the clutch holds ``key_delay_sec`` after a press, and the next press releases it at once.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -438,6 +445,7 @@ class TeleopService:
         stereo_pitch_deg: float = 0.0,
         leaders: Mapping[str | None, LeaderArm] | None = None,
         meet_rad: float = 0.1,
+        key_delay_sec: float = 10.0,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -498,6 +506,9 @@ class TeleopService:
             raise ValueError('the contact buzz needs a controller in the hand, and leader arms drive this service')
         check_finite_positive(meet_rad, 'meet_rad')
         self._meet_rad = meet_rad
+        self._key_clutch = KeyClutch(key_delay_sec)
+        # Whether the key clutch held at the previous frame
+        self._key_held = False
         self._binds = served_address
         self._auth_token = auth_token
         self.stereo_pitch_deg = stereo_pitch_deg
@@ -840,6 +851,7 @@ class TeleopService:
             self._remote,
             self._takeover_start,
             valid_until,
+            self._key_clutch.seconds_left(time.monotonic_ns()) if self.leaders else None,
         )
 
     def state(self) -> TrialState:
@@ -876,6 +888,8 @@ class TeleopService:
         self._takeover_start = None
         self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
         self._clutch_unheld = False
+        self._key_clutch.release()
+        self._key_held = False
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters, self._follows = {}, {}
@@ -1015,6 +1029,25 @@ class TeleopService:
                 raise NotWaiting('no trial waits for Ready')
             self._ready = ReadyAnswer.CANCELLED
             self._changed.notify_all()
+
+    def press_clutch_key(self) -> None:
+        """Arm the key clutch of the running trial that leader arms drive, or release it, from the window on the
+        station screen (`KeyClutch`). A release turns following off at once."""
+        with self._locked():  # One change of the key clutch, and the follows of at most two arms.
+            if not self.leaders or self._phase is not Phase.RUNNING:
+                raise NoLeaderTrial('no trial that leader arms drive runs')
+            was_off = self._key_clutch.seconds_left(time.monotonic_ns()) is None
+            self._key_clutch.press(time.monotonic_ns())
+            if was_off:
+                self._log(f'The clutch key holds in {self._key_clutch.seconds_left(time.monotonic_ns()):g} s')
+                return
+            self._log('The clutch key is released')
+            # So the next hold is a press, also when no frame sees the release
+            self._key_held = False
+            for arm, follow in self._follows.items():
+                if follow.on:
+                    self._log(f'{self._arm_name(arm)} off (clutch key released)')
+                follow.turn_off()
 
     @staticmethod
     def _text(view: np.ndarray, origin: tuple[int, int], line: str, scale: float) -> None:
@@ -1387,11 +1420,11 @@ class TeleopService:
             return self.command
 
     def _drive_leader(
-        self, arm: str | None, follow: LeaderFollow, sample: _Sample | None, request: Mapping[str, Any]
+        self, arm: str | None, follow: LeaderFollow, sample: _Sample | None, request: Mapping[str, Any], key_held: bool
     ) -> np.ndarray | None:
-        """The joints and the grip of the leader of ``arm`` while ``arm`` follows it. Following stops when the pedal or
-        the leader goes silent, or when the arm reports an error. A busy arm waits to meet its leader again. Hold the
-        lock."""
+        """The joints and the grip of the leader of ``arm`` while ``arm`` follows it. Following stops when the pedal
+        goes silent while ``key_held`` is false, when the leader goes silent, or when the arm reports an error. A busy
+        arm waits to meet its leader again. Hold the lock."""
         if not (follow.waiting or follow.on):
             return None
         name = self._arm_name(arm)
@@ -1399,7 +1432,7 @@ class TeleopService:
         status = RobotStatus(int(np.asarray(request[keys.arm_channel(STATUS, arm)]).item()))
         silence = f'within the silence limit of {self.silence_limit} s'
         cause = None
-        if sample is None or RIGHT not in sample.controls:
+        if not key_held and (sample is None or RIGHT not in sample.controls):
             self._connection_lost.add(arm)
             cause = f'connection lost, no pedal data {silence}'
         elif reading is None or time.monotonic_ns() - reading.taken_ns > self.silence_limit * 1e9:
@@ -1426,7 +1459,7 @@ class TeleopService:
             if not follow.on:
                 return None
             self._grips[arm] = self._Grip(robot_grip, reading.grip, self._grip_catch)
-            self._log(f'{name} on (pedal held)')
+            self._log(f'{name} on (clutch held)')
         return np.append(reading.joints, self._grips[arm].update(reading.grip))
 
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
@@ -1460,25 +1493,28 @@ class TeleopService:
     ) -> dict[str, Any]:
         """The frame element of ``events`` and the leader arms: the joints and the grip of the leader of each arm
         that follows its leader. ``unheld`` tells whether a sample since the previous frame had the clutch up or no
-        pedal data. A press of the clutch also shows a release between two samples. Hold the lock."""
+        pedal data. A press of the clutch also shows a release between two samples. While the key clutch holds, the
+        pedal does not count, and the start of its hold is a press. Hold the lock."""
         end = self._answer(events, asked)
         if end is not None:
             return end
         element = {} if self._press is None else self._press.to_commands()
         pedal = None if sample is None else sample.controls.get(RIGHT)
-        held = pedal is not None and Control.CLUTCH in pedal.down
-        pressed = any(event is Event.CLUTCH for _, event in events)
+        key_held = self._key_clutch.held(time.monotonic_ns())
+        key_pressed, self._key_held = key_held and not self._key_held, key_held
+        held = key_held or (pedal is not None and Control.CLUTCH in pedal.down)
+        pressed = key_pressed or (not key_held and any(event is Event.CLUTCH for _, event in events))
         for arm, follow in self._follows.items():
-            if pedal is not None and (follow.waiting or follow.on) and (unheld or pressed or not held):
+            if pedal is not None and not key_held and (follow.waiting or follow.on) and (unheld or pressed or not held):
                 if follow.on:
                     self._log(f'{self._arm_name(arm)} off (pedal not held)')
                 follow.turn_off()
             if pressed and held and not (follow.waiting or follow.on):
                 follow.wait()
                 self._connection_lost.discard(arm)
-                self._log(f'{self._arm_name(arm)} waits for its leader (pedal held)')
+                self._log(f'{self._arm_name(arm)} waits for its leader (clutch held)')
         for arm, follow in self._follows.items():
-            joints = self._drive_leader(arm, follow, sample, request)
+            joints = self._drive_leader(arm, follow, sample, request, key_held)
             if joints is not None:
                 element[keys.arm_channel(ACTION, arm)] = joints
         return element
