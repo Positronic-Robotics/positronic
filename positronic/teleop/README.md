@@ -134,6 +134,20 @@ A Ready press in the sample that shows a new loss does nothing. Press B again.
 A gap with no samples is not a counted loss. WebXR can also leave an estimate unmarked.
 Each new takeover session waits for Ready, including a reconnect.
 
+### Take over with leader arms
+
+A service with leader arms also takes over from a model, with the pedal. Its session needs the `SwitchHold` wrapper,
+as a takeover with controllers does.
+
+1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
+2. Hold **A** to take the arms. The model stops, and each arm holds its target while its leader moves to it. The
+   record marks these steps as a hold (`policy.manager.hold`), so they are no correction. An arm follows its leader
+   once the leader meets it.
+3. Release **A** to hold the arms again. Hold **A** again to drive.
+4. Press **B** to hand the arms back to the model. Hold **B** for Complete or hold the stick for Give up.
+
+A loss of the pedal, or of a leader that the arm follows, fails the trial.
+
 ### Record operator terms
 
 If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the
