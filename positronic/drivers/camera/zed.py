@@ -9,7 +9,16 @@ import numpy as np
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, OpenMetaSource, StereoSource, ZedDriver
+from positronic.drivers.camera import (
+    BASELINE,
+    CAMERA_MATRIX,
+    CAPTURE_TIME,
+    EYE_SIZE,
+    HANDOFF_TIME,
+    OpenMetaSource,
+    StereoSource,
+    ZedDriver,
+)
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -149,13 +158,17 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self.depth_mask: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._depth_mask_adapter = None  # Lazy init
 
-        # Both rectified views side by side, the left view on the left. The SDK gives them only while it is bound.
+        # Both rectified views side by side, the left view on the left. The SDK gives them only while `stereo` is
+        # bound and `stereo_on` is on.
         self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._stereo_adapter: NumpySMAdapter | None = None
+        self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
 
-        # The `CAMERA_MATRIX` that the SDK gives at each open of a stereo camera that sends the left or the right view
+        # The `CAMERA_MATRIX` and the `BASELINE` that the SDK gives at each open of a stereo camera that sends the left
+        # or the right view
         self.open_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
-        # The `CAMERA_MATRIX` of the left eye of `stereo` that the SDK gives at each open of a stereo camera
+        # The `CAMERA_MATRIX` and the `EYE_SIZE` of the left eye of `stereo` that the SDK gives at each open of a stereo
+        # camera
         self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
@@ -317,8 +330,13 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             calibration = information.camera_configuration.calibration_parameters
             if self._view_name != 'side_by_side':
                 lens = calibration.left_cam if self._view_name == 'left' else calibration.right_cam
-                self.open_meta.emit({CAMERA_MATRIX: self._camera_matrix(lens)})
-            self.stereo_meta.emit({CAMERA_MATRIX: self._camera_matrix(calibration.left_cam)})
+                self.open_meta.emit({
+                    CAMERA_MATRIX: self._camera_matrix(lens),
+                    BASELINE: calibration.get_camera_baseline(),
+                })
+            left = calibration.left_cam
+            eye_size = [left.image_size.width, left.image_size.height]
+            self.stereo_meta.emit({CAMERA_MATRIX: self._camera_matrix(left), EYE_SIZE: eye_size})
         self._error = None
         self._near_black_since = None
 
@@ -592,7 +610,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
 
         if runtime.enable_depth:
             self._emit_depth(camera, capture_ns)
-        if self.stereo.num_bound > 0:
+        if self.stereo.num_bound > 0 and self.stereo_on.value:
             self._emit_stereo(camera, capture_ns)
         return GrabOutcome.SENT
 

@@ -15,8 +15,16 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock
-from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
+from positronic.drivers.camera import (
+    CAMERA_MATRIX,
+    CAPTURE_TIME,
+    EYE_SIZE,
+    HANDOFF_TIME,
+    linux_video,
+    usb,
+    zed_isp,
+    zed_uvc,
+)
 from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
 from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
@@ -33,7 +41,7 @@ from positronic.drivers.camera.zed_calibration import (
 )
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.tests.testing_coutils import RecordingEmitter
+from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 ZED_2I_SERIAL = 20000001
@@ -485,7 +493,7 @@ def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]
         images = [(stamp, data) for stamp, data in frames.emitted if not isinstance(data, pimm.SignalError)]
         if images:
             stamp, data = images[0]
-            return stamp, Serializers.camera_images(data)
+            return stamp, data.array
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
         assert clock.now() < 1.0, 'no image in 1 s'
@@ -646,21 +654,54 @@ def test_a_point_of_the_raw_left_image_is_where_the_calibration_puts_it_in_the_i
     assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
 
 
+def _stereo_switch(camera: zed_uvc.ZedUvcCamera) -> ManualCommandReceiver[bool]:
+    """The input that turns the stereo pairs of ``camera`` on and off, with no message yet."""
+    switch = ManualCommandReceiver[bool]()
+    camera.stereo_on._bind(switch)
+    return switch
+
+
 def _first_frame_and_pair(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time, np.ndarray], ...]:
-    """The time and the image of the first frame and of the first stereo pair, with ``stereo`` bound."""
+    """The time and the image of the first frame and of the first stereo pair, with ``stereo`` bound and on."""
     clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
     assert isinstance(camera.frame, pimm.ControlSystemEmitter)
     camera.frame._bind(frames, clock=clock)
     camera.stereo._bind(pairs, clock=clock)
+    _stereo_switch(camera).push(True)
     for command in camera.run(StopFlag(), clock):
         if pairs.emitted:
-            return tuple(
-                (stamp, Serializers.camera_images(data).copy()) for stamp, data in (frames.emitted[0], pairs.emitted[0])
-            )
+            return tuple((stamp, data.array.copy()) for stamp, data in (frames.emitted[0], pairs.emitted[0]))
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
         assert clock.now() < 1.0, 'no stereo pair in 1 s'
     raise AssertionError('the loop ended before it sent a stereo pair')
+
+
+def test_a_bound_stereo_channel_sends_pairs_only_while_it_is_on_and_the_frames_go_on(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    camera.stereo._bind(pairs, clock=clock)
+    switch = _stereo_switch(camera)
+    loop = camera.run(StopFlag(), clock)
+
+    def drive(more_frames: int) -> None:
+        until = len(frames.emitted) + more_frames
+        while len(frames.emitted) < until:
+            command = next(loop)
+            assert isinstance(command, pimm.Sleep)
+            clock.advance(command.seconds)
+
+    drive(3)
+    assert not pairs.emitted
+    switch.push(True)
+    drive(3)
+    sent = len(pairs.emitted)
+    assert sent >= 2
+    switch.push(False)
+    drive(3)
+    assert len(pairs.emitted) == sent
 
 
 def test_a_bound_stereo_channel_sends_the_image_of_the_frame_on_the_left_and_the_right_image_beside_it(
@@ -710,7 +751,9 @@ def test_a_stereo_pair_carries_the_exposure_of_its_frame_and_a_hand_off_after_th
     assert pair_time[HANDOFF_TIME] >= frame_time[HANDOFF_TIME]
 
 
-def test_the_run_sends_the_camera_matrix_of_the_image_as_the_meta_of_the_stereo_pairs(monkeypatch: pytest.MonkeyPatch):
+def test_the_run_sends_the_camera_matrix_and_the_size_of_the_image_as_the_meta_of_the_stereo_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+):
     matrix = CameraMatrix(Resolution.HD720, 700.5, 701.25, 640.125, 360.0625)
     frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
     camera, _ = _camera(monkeypatch, frame, rectification=Rectification(camera=matrix))
@@ -720,7 +763,7 @@ def test_the_run_sends_the_camera_matrix_of_the_image_as_the_meta_of_the_stereo_
     next(camera.run(StopFlag(), clock))
 
     expected = [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
-    assert [meta for _, meta in stereo_meta.emitted] == [{CAMERA_MATRIX: expected}]
+    assert [meta for _, meta in stereo_meta.emitted] == [{CAMERA_MATRIX: expected, EYE_SIZE: [WIDTH, HEIGHT]}]
 
 
 def test_a_camera_with_no_stereo_reading_refuses_a_bound_stereo_channel(monkeypatch: pytest.MonkeyPatch):

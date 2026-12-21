@@ -15,11 +15,11 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
-from positronic.tests.testing_coutils import RecordingEmitter
+from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 SERIAL = 39567055
 ZED_PATH = Path(__file__).parents[1] / 'zed.py'
@@ -306,12 +306,17 @@ class DroppingSdk:
 
 # The principal points of the rectified left and right lens that `FakeCamera` gives
 LEFT_CX, RIGHT_CX, CY = 656.0, 640.0, 359.5
+# The image size of each rectified lens that `FakeCamera` gives
+LENS_SIZE = (1280, 720)
+# The distance between the lenses that the fake SDK calibrates, in metres
+BASELINE_M = 0.12
 
 
 def _lens(opens: int, cx: float) -> types.SimpleNamespace:
     """The rectified lens of the SDK at its open number ``opens``: each open adds 0.25 px to the focal length."""
     focal = 532.0 + 0.25 * opens
-    return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY)
+    size = types.SimpleNamespace(width=LENS_SIZE[0], height=LENS_SIZE[1])
+    return types.SimpleNamespace(fx=focal, fy=focal, cx=cx, cy=CY, image_size=size)
 
 
 def _right_view(scene: np.ndarray) -> np.ndarray:
@@ -356,7 +361,9 @@ class FakeCamera:
     def get_camera_information(self) -> types.SimpleNamespace:
         assert self.opened_at is not None and self.closed_at is None, 'camera information of a camera that is not open'
         calibration = types.SimpleNamespace(
-            left_cam=_lens(self._opens, LEFT_CX), right_cam=_lens(self._opens, RIGHT_CX)
+            left_cam=_lens(self._opens, LEFT_CX),
+            right_cam=_lens(self._opens, RIGHT_CX),
+            get_camera_baseline=lambda: BASELINE_M,
         )
         return types.SimpleNamespace(
             camera_model=self._sdk.model, camera_configuration=types.SimpleNamespace(calibration_parameters=calibration)
@@ -564,7 +571,11 @@ def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
     return {CAMERA_MATRIX: [[focal, 0.0, cx], [0.0, focal, CY], [0.0, 0.0, 1.0]]}
 
 
-def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
+def _open_meta(focal: float, cx: float) -> dict[str, typing.Any]:
+    return {**_matrix(focal, cx), BASELINE: BASELINE_M}
+
+
+def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_at_that_open(
     zed_module: types.ModuleType, world: pimm.World
 ):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
@@ -577,14 +588,14 @@ def test_each_open_sends_the_camera_matrix_that_the_sdk_gives_at_that_open(
     _drive(loop, clock, until=clock.now() + 0.01)
     assert answer.result() is None
     assert len(sdk.cameras) == 2
-    assert [meta for _, meta in opened.emitted] == [_matrix(532.0, LEFT_CX), _matrix(532.25, LEFT_CX)]
+    assert [meta for _, meta in opened.emitted] == [_open_meta(532.0, LEFT_CX), _open_meta(532.25, LEFT_CX)]
 
 
 @pytest.mark.parametrize(
-    ('view', 'sent'), [('right', [_matrix(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
+    ('view', 'sent'), [('right', [_open_meta(532.0, RIGHT_CX)]), ('side_by_side', [])], ids=['right', 'side_by_side']
 )
 def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
-    zed_module: types.ModuleType, view: str, sent: list[dict[str, list[list[float]]]]
+    zed_module: types.ModuleType, view: str, sent: list[dict[str, typing.Any]]
 ):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
     camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, view=view)
@@ -595,7 +606,7 @@ def test_the_camera_matrix_is_of_the_one_view_that_the_camera_sends(
 
 
 @pytest.mark.parametrize('view', ['left', 'right', 'side_by_side'])
-def test_each_open_sends_the_camera_matrix_of_the_left_eye_of_the_stereo_pair_for_each_view(
+def test_each_open_sends_the_camera_matrix_and_the_size_of_the_left_eye_of_the_stereo_pair_for_each_view(
     zed_module: types.ModuleType, world: pimm.World, view: str
 ):
     clock, stop, frames, stereo_meta = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
@@ -607,7 +618,8 @@ def test_each_open_sends_the_camera_matrix_of_the_left_eye_of_the_stereo_pair_fo
     answer = _readier(world, camera)(None)
     _drive(loop, clock, until=clock.now() + 0.01)
     assert answer.result() is None
-    assert [meta for _, meta in stereo_meta.emitted] == [_matrix(532.0, LEFT_CX), _matrix(532.25, LEFT_CX)]
+    eye = [{**_matrix(focal, LEFT_CX), EYE_SIZE: list(LENS_SIZE)} for focal in (532.0, 532.25)]
+    assert [meta for _, meta in stereo_meta.emitted] == eye
 
 
 def test_a_ready_call_reopens_a_camera_whose_images_stopped_with_no_error(zed_module, world):
@@ -1194,11 +1206,21 @@ def test_a_depth_size_rate_or_step_below_1_raises_when_the_camera_is_made(
         zed_module.SLCamera(depth_mode='neural', **setting)
 
 
-def test_a_bound_stereo_channel_sends_both_views_of_each_sent_frame_side_by_side_in_rgb(zed_module: types.ModuleType):
+def _stereo_switch(camera: typing.Any) -> ManualCommandReceiver[bool]:
+    """The input that turns the stereo pairs of ``camera`` on and off, with no message yet."""
+    switch = ManualCommandReceiver[bool]()
+    camera.stereo_on._bind(switch)
+    return switch
+
+
+def test_a_bound_stereo_channel_that_is_on_sends_both_views_of_each_sent_frame_side_by_side_in_rgb(
+    zed_module: types.ModuleType,
+):
     clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, torn_grabs=frozenset({2}), image_age_ns=21_000_000)
     camera = _camera(zed_module, sdk, frames)
     camera.stereo._bind(pairs, clock=clock)
+    _stereo_switch(camera).push(True)
 
     _drive(camera.run(StopFlag(), clock), clock, until=0.2)
 
@@ -1218,6 +1240,29 @@ def test_a_camera_with_no_stereo_consumer_has_the_sdk_give_no_side_by_side_view(
 
     assert _frame_times(frames)
     assert 'side_by_side' not in sdk.views
+
+
+def test_a_bound_stereo_channel_has_the_sdk_give_the_side_by_side_view_only_while_it_is_on(
+    zed_module: types.ModuleType,
+):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    camera = _camera(zed_module, sdk, frames)
+    camera.stereo._bind(pairs, clock=clock)
+    switch = _stereo_switch(camera)
+    loop = camera.run(StopFlag(), clock)
+
+    _drive(loop, clock, until=0.1)
+    assert _frame_times(frames) and not pairs.emitted and 'side_by_side' not in sdk.views
+    switch.push(True)
+    _drive(loop, clock, until=0.2)
+    sent = len(pairs.emitted)
+    assert sent > 2 and sdk.views.count('side_by_side') == sent
+    switch.push(False)
+    frames_before = len(_frame_times(frames))
+    _drive(loop, clock, until=0.3)
+    assert len(_frame_times(frames)) > frames_before
+    assert len(pairs.emitted) == sdk.views.count('side_by_side') == sent
 
 
 def test_a_lost_camera_sends_its_error_on_the_stereo_channel_too(zed_module: types.ModuleType):
@@ -1249,6 +1294,7 @@ def test_failed_side_by_side_retrieves_are_logged_once_each_few_failures_and_the
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
     camera = _camera(zed_module, sdk, frames)
     camera.stereo._bind(pairs, clock=clock)
+    _stereo_switch(camera).push(True)
     retrieve = FakeCamera.retrieve_image
     monkeypatch.setattr(
         FakeCamera,

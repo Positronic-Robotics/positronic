@@ -189,7 +189,8 @@ While a trial waits for Ready, the service shows a dialog with a sound on the sc
 comes also when the window is not open, and the service closes it when the wait ends. On macOS the service uses
 `osascript` and `afplay`, and the dialog is in the centre of the screen. On Linux it uses `zenity` on `DISPLAY`, and
 plays the sound with `paplay`. The window manager puts the dialog, for example in the top left corner.
-`--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off.
+`--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off. A session with the session
+parameter `remote` shows no dialog and plays no sound, because its teleoperator is away from that screen.
 
 A run can open a warm-up session before its episodes, with the session header `positronic-session-purpose: warm-up`.
 A warm-up session starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
@@ -297,8 +298,14 @@ Conversion for training picks its own keys from the recording.
   the same host feeds pairs. `positronic.teleop.stereo.connect_stereo_feed` connects a feed in the world of the run to
   the driver of its camera, which must be a `StereoSource`: a ZED on `SLCamera` or on `ZedUvcCamera`. It refuses
   another driver, for example the one of a RealSense D405. A ZED X One (`SLCamera` with `mono=True`) refuses a
-  connected feed when the world starts. The feed takes no part in a recording, and a world that connects no feed
-  gets no stereo pair from a driver. While the headset shows that camera, the video has its left eye and its right eye side by
+  connected feed when the world starts. A run that reads a camera through a switch of its own, so that no
+  observation names the camera, connects the feed to the driver with `connect_stereo_source`. A run that changes
+  which camera an image name reads sends each feed the new name of its camera on `camera_name`, and the feed connects
+  again under that name. The feed takes no part in a recording. The feed connects to the window at
+  the start of the run. While a session that names its camera is open, the window tells the feed to turn the stereo
+  pairs on, and the driver then retrieves the second eye. At other times, and while the feed has no connection to
+  the service, the pairs are off. So a run with a feed and no stereo session, for example a policy eval, does not
+  retrieve the second eye. While the headset shows that camera, the video has its left eye and its right eye side by
   side, each with the same text, and the column on the right. The page shows each eye its own half. When the
   teleoperator selects another camera, the view is mono, and the column shows the left eye of the stereo camera. A
   session that names a stereo camera fails at its start when no stereo pair of it comes within 5 s. A session that
@@ -497,6 +504,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
 | `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
+| `remote` | the teleoperator is away from the computer of the service, so the dialog of the trial and of the heads-up does not show there | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
 | `stereo_camera` | the camera of `cameras` that the headset shows in stereo, or `None` for no stereo (see [Cameras](#cameras)) | `None` |

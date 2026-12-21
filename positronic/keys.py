@@ -157,6 +157,8 @@ DEPTH = 'depth'
 RIGHT_VIEW = 'right'
 # The dataset stores the frame index of a video signal ``<name>`` as ``<name>.frames``, so no output takes this name.
 FRAMES_INDEX_SUFFIX = '.frames'
+# The prefix of the meta of a camera, which the episode statics hold under the key of the camera.
+CAMERA_META_PREFIX = 'camera_meta.'
 
 
 def is_camera(name: str) -> bool:
@@ -169,16 +171,31 @@ def _is_output_name(output: str) -> bool:
     return output != '' and '.' not in output and f'.{output}' != FRAMES_INDEX_SUFFIX
 
 
-def camera_output(camera: str, output: str) -> str:
-    """The key of ``output`` of ``camera``: ``camera_output(EXTERIOR_IMAGE, DEPTH)`` is ``image.exterior.depth``."""
-    if not is_camera(camera):
-        raise ValueError(f'{camera!r} is not the key of a camera: {IMAGE_PREFIX}<camera>, with no dot in <camera>')
+def output_suffix(output: str) -> str:
+    """The suffix that the key of ``output`` puts after the camera key: ``output_suffix(DEPTH)`` is ``.depth``."""
     if not _is_output_name(output):
         raise ValueError(
             f'{output!r} is not the name of an output: an output name is not empty, holds no dot and is not '
             f'{FRAMES_INDEX_SUFFIX.removeprefix(".")!r}'
         )
-    return f'{camera}.{output}'
+    return f'.{output}'
+
+
+def _check_camera(camera: str) -> None:
+    if not is_camera(camera):
+        raise ValueError(f'{camera!r} is not the key of a camera: {IMAGE_PREFIX}<camera>, with no dot in <camera>')
+
+
+def camera_output(camera: str, output: str) -> str:
+    """The key of ``output`` of ``camera``: ``camera_output(EXTERIOR_IMAGE, DEPTH)`` is ``image.exterior.depth``."""
+    _check_camera(camera)
+    return camera + output_suffix(output)
+
+
+def camera_meta_of(camera: str) -> str:
+    """The key of the meta of ``camera``: ``camera_meta_of(EXTERIOR_IMAGE)`` is ``camera_meta.exterior``."""
+    _check_camera(camera)
+    return CAMERA_META_PREFIX + camera.removeprefix(IMAGE_PREFIX)
 
 
 def camera_of(name: str) -> str | None:
@@ -190,5 +207,6 @@ def camera_of(name: str) -> str | None:
 
 
 def travels_on_ask(name: str) -> bool:
-    """Whether a remote server gets the observation ``name`` only where its needs name it: an output of a camera."""
-    return camera_of(name) not in (None, name)
+    """Whether a remote server gets the observation ``name`` only where its needs name it: an output or the meta of a
+    camera."""
+    return camera_of(name) not in (None, name) or name.startswith(CAMERA_META_PREFIX)

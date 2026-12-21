@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "positronic"
-version = "0.4.19"
+version = "0.4.20"
 description = "Positronic robotics project"
 requires-python = ">=3.11, <3.14"
 readme = { file = "README.md", content-type = "text/markdown" }
@@ -137,7 +137,7 @@ lance = [
 yam = [
     "i2rt",  # i2rt YAM arm: joint-space position-PD + gravity-comp over CAN; not on PyPI, see [tool.uv.sources]
     # The arm model that the YAM guard needs, and the joint stream of the YAM driver.
-    "shared-kinematics>=0.1.9",
+    "shared-kinematics>=0.1.12",
 ]
 trossen = [
     # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
@@ -187,7 +187,7 @@ dev = [
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
     "positronic[scenes]",  # the type check reads the scene builder's imports
-    "shared-kinematics>=0.1.9",  # the guard tests build the arm models
+    "shared-kinematics>=0.1.12",  # the guard tests build the arm models
 ]
 
 [tool.uv.workspace]

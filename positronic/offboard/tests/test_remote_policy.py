@@ -2486,6 +2486,7 @@ DROID_OUTPUTS = tuple(
     for camera in (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
     for output in (keys.DEPTH, keys.RIGHT_VIEW)
 )
+DROID_CAMERA_METAS = tuple(keys.camera_meta_of(camera) for camera in DROID_IMAGES)
 
 
 def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: Executor, *names: str) -> dict:
@@ -2521,9 +2522,9 @@ def test_a_server_whose_needs_name_an_output_of_a_camera_gets_it(
 
 
 def _keys_sent(runtime: Executor, needs: Needs | None, version: protocol.ProtocolVersion) -> set[str]:
-    """The keys of an observation of a DROID rig with each output of ``DROID_OUTPUTS`` and ``OTHER_OUTPUT`` that a
-    server whose needs are ``needs`` gets."""
-    observed = {keys.TASK, *DROID_IMAGES, *DROID_OUTPUTS, OTHER_OUTPUT}
+    """The keys of an observation of a DROID rig with each output of ``DROID_OUTPUTS``, ``OTHER_OUTPUT`` and the
+    meta of each camera that a server whose needs are ``needs`` gets."""
+    observed = {keys.TASK, *DROID_IMAGES, *DROID_OUTPUTS, OTHER_OUTPUT, *DROID_CAMERA_METAS}
     policy, session = _policy_stating_needs(needs, version=version)
     return observed & set(_first_observation_sent(policy, session, runtime, *(observed - {keys.TASK})))
 
@@ -2552,11 +2553,12 @@ def test_a_server_whose_needs_name_only_an_output_of_a_camera_gets_every_camera_
 
 
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
-def test_a_server_whose_needs_name_a_camera_and_its_right_view_gets_these_two(
+def test_a_server_whose_needs_name_a_camera_its_right_view_and_its_meta_gets_these_three(
     runtime: Executor, version: protocol.ProtocolVersion
 ):
-    needs = Needs(observations=(keys.EXTERIOR_IMAGE, RIGHT_VIEW))
-    assert _keys_sent(runtime, needs, version) == {keys.TASK, keys.EXTERIOR_IMAGE, RIGHT_VIEW}
+    meta = keys.camera_meta_of(keys.EXTERIOR_IMAGE)
+    needs = Needs(observations=(keys.EXTERIOR_IMAGE, RIGHT_VIEW, meta))
+    assert _keys_sent(runtime, needs, version) == {keys.TASK, keys.EXTERIOR_IMAGE, RIGHT_VIEW, meta}
 
 
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
