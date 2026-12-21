@@ -115,7 +115,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             right_size: (width, height) of the rectified right view that each frame also carries. Each frame is then
                         a ``CameraFrame`` that holds the left view and, as the output ``keys.RIGHT_VIEW``, the right
                         view of one grab. The SDK resizes the right view on the GPU. None sends the left view alone. A
-                        grab whose right view the SDK does not give sends no frame.
+                        grab whose right view the SDK does not give sends no frame, and still sends its ``stereo`` pair.
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
             model: The model of the camera that the meta names. None names no model.
@@ -633,16 +633,16 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         # Consumer is responsible for splitting if needed
         if self._right_size is None:
             frame = self._frame_adapter = NumpySMAdapter.lazy_init(np_image, self._frame_adapter)
-        elif (frame := self._frame_with_right_view(camera, np_image, self._right_size)) is None:
-            return GrabOutcome.NO_IMAGE
-        self.frame.emit(frame, time=self._frame_time(camera, capture_ns))
-        self._frame_at = clock.now()
-
-        if runtime.enable_depth:
-            self._emit_depth(camera, capture_ns)
+        else:
+            frame = self._frame_with_right_view(camera, np_image, self._right_size)
+        if frame is not None:
+            self.frame.emit(frame, time=self._frame_time(camera, capture_ns))
+            self._frame_at = clock.now()
+            if runtime.enable_depth:
+                self._emit_depth(camera, capture_ns)
         if self.stereo.num_bound > 0 and self.stereo_on.value:
             self._emit_stereo(camera, capture_ns)
-        return GrabOutcome.SENT
+        return GrabOutcome.NO_IMAGE if frame is None else GrabOutcome.SENT
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         fps_counter = pimm.utils.RateCounter('Camera')

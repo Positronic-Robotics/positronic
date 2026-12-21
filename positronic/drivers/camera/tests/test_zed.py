@@ -1288,6 +1288,69 @@ def test_a_camera_with_no_right_size_sends_the_left_view_alone_and_retrieves_no_
     assert SDK_RIGHT_VIEW not in sdk.views
 
 
+def test_a_bound_stereo_channel_leaves_the_retrieve_and_the_pixels_of_the_right_view_as_they_are(
+    zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+):
+    retrieves: list[tuple[str, tuple[int, int] | None]] = []
+    retrieve = FakeCamera.retrieve_image
+
+    def recording(
+        fake: FakeCamera, image: 'FakeMat', view: str, memory: object = None, size: types.SimpleNamespace | None = None
+    ) -> ErrorCode:
+        retrieves.append((view, None if size is None else (size.width, size.height)))
+        return retrieve(fake, image, view, memory, size)
+
+    monkeypatch.setattr(FakeCamera, 'retrieve_image', recording)
+
+    def right_views(stereo_bound: bool) -> tuple[list[tuple[str, tuple[int, int] | None]], list[np.ndarray]]:
+        retrieves.clear()
+        clock, frames = MockClock(), _StereoCopies()
+        camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=(64, 36))
+        if stereo_bound:
+            camera.stereo._bind(RecordingEmitter(), clock=clock)
+        _drive(camera.run(StopFlag(), clock), clock, until=0.2)
+        return [call for call in retrieves if call[0] == SDK_RIGHT_VIEW], [right for _, right in frames.views]
+
+    alone_retrieves, alone_views = right_views(stereo_bound=False)
+    stereo_retrieves, stereo_views = right_views(stereo_bound=True)
+
+    assert len(alone_views) > 2
+    assert stereo_retrieves == alone_retrieves == [(SDK_RIGHT_VIEW, (64, 36))] * len(alone_views)
+    np.testing.assert_array_equal(np.stack(stereo_views), np.stack(alone_views))
+
+
+def test_a_grab_whose_stereo_pair_the_sdk_does_not_give_still_sends_its_frame_with_the_right_view(
+    zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+):
+    clock, frames, pairs = MockClock(), _StereoCopies(), RecordingEmitter()
+    camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=(64, 36))
+    camera.stereo._bind(pairs, clock=clock)
+    retrieve = FakeCamera.retrieve_image
+    monkeypatch.setattr(
+        FakeCamera,
+        'retrieve_image',
+        lambda fake, image, view, *args: (
+            ErrorCode.FAILURE if view == 'side_by_side' else retrieve(fake, image, view, *args)
+        ),
+    )
+
+    _drive(camera.run(StopFlag(), clock), clock, until=0.2)
+
+    assert len(frames.views) > 2 and len(frames.views) == len(frames.emitted) and not pairs.emitted
+
+
+def test_a_grab_whose_right_view_the_sdk_does_not_give_still_sends_its_stereo_pair(zed_module: types.ModuleType):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER)
+    sdk.right_fails = True
+    camera = _camera(zed_module, sdk, frames, right_size=(64, 36))
+    camera.stereo._bind(pairs, clock=clock)
+
+    _drive(camera.run(StopFlag(), clock), clock, until=0.2)
+
+    assert not frames.emitted and len(_frame_times(pairs)) > 2
+
+
 @pytest.mark.parametrize(
     'setting',
     [{'right_size': (0, 360)}, {'right_size': (640, 360), 'view': 'right'}, {'right_size': (640, 360), 'mono': True}],
