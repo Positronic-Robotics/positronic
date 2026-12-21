@@ -306,7 +306,10 @@ Conversion for training picks its own keys from the recording.
   pairs on, and the driver then retrieves the second eye. At other times, and while the feed has no connection to
   the service, the pairs are off. So a run with a feed and no stereo session, for example a policy eval, does not
   retrieve the second eye. While the headset shows that camera, the video has its left eye and its right eye side by
-  side, each with the same text, and the column on the right. The page shows each eye its own half. When the
+  side, each with the same text, and the column on the right. The page shows each eye its own half. The image of
+  each eye fills the field of view of the camera, 2 m from the head. Each image is moved from the centre of the panel
+  as its eye is moved from the middle of the eyes, also when the head leans to a side. The page reads the eye
+  positions from the headset each time it places the panel. So a point far from the camera shows far away. When the
   teleoperator selects another camera, the view is mono, and the column shows the left eye of the stereo camera. A
   session that names a stereo camera fails at its start when no stereo pair of it comes within 5 s. A session that
   names none is mono and needs no feed.
