@@ -142,7 +142,7 @@ def test_a_pedal_needs_a_key():
 
 
 def test_each_control_has_the_position_of_its_pedal():
-    assert Pedal(PATH, PEDALS).names() == {
+    assert Pedal(PATH, PEDALS).positions() == {
         CANCEL: PedalPosition.LEFT,
         CLUTCH: PedalPosition.CENTRE,
         CONFIRM: PedalPosition.RIGHT,

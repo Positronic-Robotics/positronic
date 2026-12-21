@@ -355,7 +355,7 @@ def serve(
     if pedal is not None:
         if not leaders:
             raise ValueError('a pedal gives only controls, so the teleop service needs leader arms with it')
-        control_names = pedal.names()
+        control_names = pedal.positions()
         if Control.CLUTCH not in control_names or Control.CONFIRM not in control_names:
             raise ValueError('the teleop service needs a pedal for confirm (Ready) and a pedal for the clutch')
     if webxr is not None and webxr.stale_limit > silence_limit:

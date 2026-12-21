@@ -73,7 +73,7 @@ class Pedal(pimm.ControlSystem):
         self._open = open_pedal
         self.controls = pimm.ControlSystemEmitter(self)
 
-    def names(self) -> dict[Control, PedalPosition]:
+    def positions(self) -> dict[Control, PedalPosition]:
         """The pedal that gives each control."""
         return {pedal.control: pedal.position for pedal in self._pedals}
 

@@ -1298,20 +1298,20 @@ class TeleopService:
 
     def _ready_lines(self) -> tuple[str, ...]:
         """The lines of a trial that waits for Ready."""
-        stick = self._control_names.get(Control.CANCEL)
-        cancel = () if stick is None else (f'Press {stick}: Cancel',)
+        cancel_name = self._control_names.get(Control.CANCEL)
+        cancel = () if cancel_name is None else (f'Press {cancel_name}: Cancel',)
         return (f'Press {self._control_names[Control.CONFIRM]}: Ready', *cancel)
 
     def _answer_line(self) -> str:
         """The line that tells how to answer an approve request."""
-        stick = self._control_names.get(Control.CANCEL)
-        no = '' if stick is None else f'. Press {stick}: No'
+        cancel_name = self._control_names.get(Control.CANCEL)
+        no = '' if cancel_name is None else f'. Press {cancel_name}: No'
         return f'Press {self._control_names[Control.CONFIRM]}: Yes{no}'
 
     def _end_line(self) -> str:
         """The line of a running trial that tells how to end it."""
-        stick = self._control_names.get(Control.CANCEL)
-        give_up = '' if stick is None else f'. Hold {stick}: Give up'
+        cancel_name = self._control_names.get(Control.CANCEL)
+        give_up = '' if cancel_name is None else f'. Hold {cancel_name}: Give up'
         return f'Hold {self._control_names[Control.CONFIRM]}: Complete{give_up}'
 
     def _text_of(self, snapshot: _ViewSnapshot, task: bool) -> ViewText:
