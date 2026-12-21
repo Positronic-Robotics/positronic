@@ -37,6 +37,7 @@ from positronic_wire import wire
 from positronic import geom, keys
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers.roboarm import RobotStatus
+from positronic.drivers.roboarm.command import ControlModeType
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import LEFT, RIGHT, ControllerButtons
 from positronic.gui.video_stream import AnnexBDecoder
@@ -51,6 +52,7 @@ from positronic.policy.codecs import (
     EncodeVideo,
     EndCommand,
     JpegEncoder,
+    SetControlMode,
     StateObservationCodec,
 )
 from positronic.policy.codecs.image import image_observation
@@ -410,6 +412,8 @@ class TeleopService:
     (`LeaderFollow`). A station with no pedal turns the clutch on and off with a key in the window
     (`press_clutch_key`): the clutch holds ``key_delay_sec`` after a press, and the next press releases it at once.
     ``control_names`` names each control in the view, such as the pedal that gives it.
+
+    Each arm command carries ``control_mode``. With None, the arm runs its native law.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -456,6 +460,7 @@ class TeleopService:
         meet_rad: float = 0.1,
         key_delay_sec: float = 10.0,
         control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES,
+        control_mode: ControlModeType | None = None,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -511,6 +516,7 @@ class TeleopService:
                 approach_sec=contact_approach_sec,
                 bridge_frames=contact_bridge_frames,
             )
+        self.control_mode = control_mode
         self.leaders = dict(leaders or {})
         if self.leaders and self._new_contact_sense is not None:
             raise ValueError('the contact buzz needs a controller in the hand, and leader arms drive this service')
@@ -1804,10 +1810,14 @@ class TeleopModel(Model):
 
     @staticmethod
     def _leader_stack(
-        settings: SessionParams, joint_counts: Mapping[str | None, int], images: EncodeImages | EncodeVideo, fps: float
+        settings: SessionParams,
+        joint_counts: Mapping[str | None, int],
+        images: EncodeImages | EncodeVideo,
+        fps: float,
+        control_mode: ControlModeType | None,
     ) -> dict[str, Any]:
-        """The client stack of a session that leader arms drive, with the ``joint_counts`` of the arms, and the
-        ``images`` codec that sends the images at ``fps``."""
+        """The client stack of a session that leader arms drive, with the ``joint_counts`` of the arms, the
+        ``control_mode`` of their commands, and the ``images`` codec that sends the images at ``fps``."""
         state = {}
         for arm in settings.arms.value:
             arm_state = keys.arm_channel(keys.ROBOT_STATE, arm)
@@ -1822,6 +1832,8 @@ class TeleopModel(Model):
             (AbsoluteJointsAction(num_joints=joint_counts[arm], channel_suffix=arm) for arm in settings.arms.value),
         )
         codec = (observation & action & EndCommand() & HelpFields()) | images
+        if control_mode is not None:
+            codec = SetControlMode(control_mode) | codec
         return Sequential(EndOnField(), HoldLatestCommands(fps, synchronous=False), codec).to_spec()
 
     @classmethod
@@ -1830,11 +1842,13 @@ class TeleopModel(Model):
         settings: SessionParams,
         contact_fields: Collection[str] = (),
         leader_joints: Mapping[str | None, int] | None = None,
+        control_mode: ControlModeType | None = None,
     ) -> dict[str, Any]:
         """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE`` and the
         images of the robot, the targets as commands, and the end of the trial. The state of each arm also has the
         ``contact_fields`` (`CONTACT_FIELDS`). With ``leader_joints``, the joint count of each arm, the state of each
-        arm is its joints, its grip and its status, and the targets are joint targets."""
+        arm is its joints, its grip and its status, and the targets are joint targets. Each arm command carries the
+        ``control_mode``."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -1844,7 +1858,7 @@ class TeleopModel(Model):
             images = EncodeVideo([[name] for name in settings.cameras], settings.video_bitrate, settings.video_fps)
             fps = settings.video_fps
         if leader_joints is not None:
-            return cls._leader_stack(settings, leader_joints, images, fps)
+            return cls._leader_stack(settings, leader_joints, images, fps, control_mode)
         state, poses = {}, []
         for arm in settings.arms.value:
             arm_state = keys.arm_channel(keys.ROBOT_STATE, arm)
@@ -1864,6 +1878,8 @@ class TeleopModel(Model):
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand() & HelpFields()) | images
+        if control_mode is not None:
+            codec = SetControlMode(control_mode) | codec
         return Sequential(EndOnField(), HoldLatestCommands(fps, synchronous=settings.takeover), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
@@ -1891,7 +1907,7 @@ class TeleopModel(Model):
             self._release()
             raise
         joint_counts = {arm: leader.joint_count for arm, leader in leaders.items()} if leaders else None
-        stack = self.client_stack(settings, self._service.contact_fields, joint_counts)
+        stack = self.client_stack(settings, self._service.contact_fields, joint_counts, self._service.control_mode)
         return TeleopSession(self._service, settings, stack, self._release)
 
     def _release(self) -> None:
