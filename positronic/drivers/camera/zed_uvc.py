@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME, StereoSource, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
     Device,  # pyright: ignore[reportAttributeAccessIssue]
@@ -153,10 +153,12 @@ def video_node(serial: int) -> Path:
 
 @dataclass(frozen=True)
 class ZedUvcMeta:
-    """What shapes each image of a `ZedUvcCamera`: its stream, its image settings, the factory calibration, the
-    rectification with the camera matrix of the image, the colour conversion and the host sharpening."""
+    """What shapes each image of a `ZedUvcCamera`: the model of the camera, its stream, its image settings, the factory
+    calibration, the rectification with the camera matrix of the image, the colour conversion and the host sharpening.
+    The model is None where the config does not name it."""
 
     driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
+    model: str | None
     serial: int
     resolution: Resolution
     fps: int
@@ -170,15 +172,18 @@ class ZedUvcMeta:
     border_rgb: tuple[int, int, int]
 
 
-class ZedUvcCamera(V4l2Camera):
+class ZedUvcCamera(V4l2Camera, StereoSource):
     """A ZED stereo camera in plain USB video mode, which needs no ZED SDK and no GPU.
 
     The camera sends both images side by side in YUYV. The driver sends the left image, rectified on the CPU from the
-    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. While a consumer binds ``stereo``, the driver
-    also sends both rectified images on it, side by side, the left image on the left. Each open sets the image
+    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. While a consumer binds ``stereo`` and
+    ``stereo_on`` is on, the driver also sends both rectified images on it, side by side, the left image on the left.
+    Both images have the camera matrix of the left image, which the driver sends on ``stereo_meta`` with the size of one
+    image at the start of its run. Each open sets the image
     ``controls``, and the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the
     camera has.
     The driver sharpens the RGB image with the kernel of ``sharpening``, as `SDK_SHARPENING` states. 0 turns it off.
+    ``model`` is the model of the camera, and None names no model.
     """
 
     def __init__(
@@ -193,12 +198,14 @@ class ZedUvcCamera(V4l2Camera):
         controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
         gamma_preset: int | None = SDK_GAMMA_PRESET,
         border_rgb: tuple[int, int, int] = BORDER_RGB,
+        model: str | None = None,
     ):
         if gamma_preset is not None and not 1 <= gamma_preset <= len(GAMMA_PRESETS):
             raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {gamma_preset}')
         width, height = resolution.size
         super().__init__(f'ZED {serial}', 2 * width, height, fps, 'YUYV', controls, buffers=ZED_BUFFERS)
         self.serial = serial
+        self.model = model
         self.gamma_preset = gamma_preset
         self.calibration = read_calibration(
             calibration_file(serial, calibration_dir), resolution, model=rectification.model
@@ -208,6 +215,8 @@ class ZedUvcCamera(V4l2Camera):
         self.sharpening = sharpening
         self.border_rgb = border_rgb
         self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
+        self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
         self._stereo_adapter: NumpySMAdapter | None = None
         # Built in `run`, so the instance stays small to pickle. The right maps only while `stereo` is bound.
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
@@ -223,6 +232,7 @@ class ZedUvcCamera(V4l2Camera):
         """The `ZedUvcMeta` of this camera, as JSON values."""
         _, camera_matrix = rectified(self.calibration, self.rectification)
         meta = ZedUvcMeta(
+            model=self.model,
             serial=self.serial,
             resolution=self.calibration.resolution,
             fps=self.fps,
@@ -293,7 +303,7 @@ class ZedUvcCamera(V4l2Camera):
 
     def _send(self, image: np.ndarray, frame: Frame) -> None:
         super()._send(image, frame)
-        if self._right_maps is None:
+        if self._right_maps is None or not self.stereo_on.value:
             return
         eye_width = self.width // 2
         raw = np.frombuffer(frame.data, dtype=np.uint8).reshape(self.height, self.width, 2)
@@ -311,4 +321,6 @@ class ZedUvcCamera(V4l2Camera):
         self._maps = rectification_maps(self.calibration, self.rectification)
         if self.stereo.num_bound > 0:
             self._right_maps = rectification_maps(self.calibration, self.rectification, Eye.RIGHT)
+        _, camera_matrix = rectified(self.calibration, self.rectification)
+        self.stereo_meta.emit({CAMERA_MATRIX: camera_matrix.tolist(), EYE_SIZE: list(self.calibration.resolution.size)})
         yield from super().run(should_stop, clock)

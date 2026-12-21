@@ -1,9 +1,11 @@
 """The window of the teleop service on the station screen: a page that a browser on the station shows.
 
-It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. It also takes the stereo
-pairs of the run (`StereoFeed`) on a websocket. Ready comes only from the headset or the phone.
+It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. It also tells each stereo
+feed of the run (`StereoFeed`) whether the service asks for its pairs, and takes the pairs, on a websocket. Ready comes
+only from the headset or the phone.
 """
 
+import asyncio
 import threading
 import time
 from pathlib import Path
@@ -13,7 +15,7 @@ from urllib.parse import urlparse
 import cv2
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, Response
@@ -22,10 +24,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.status import WS_1008_POLICY_VIOLATION
 
 from .service import NotWaiting, Phase, TeleopService
-from .stereo import STEREO_PATH, StereoMeta
+from .stereo import STEREO_PATH, StereoMeta, StereoSwitch
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
 _HOST = '127.0.0.1'
+# How often the window reads whether the service asks a stereo feed for its pairs
+STEREO_SWITCH_POLL_SEC = 0.05
 
 
 class WindowStatus(BaseModel):
@@ -34,6 +38,20 @@ class WindowStatus(BaseModel):
     control: bool
     cameras: list[str]
     tracked: bool
+
+
+async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, camera: str) -> None:
+    """Send the feed of ``camera`` a `StereoSwitch` now and at each change of the ask of ``service``, until the feed
+    closes."""
+    sent: bool | None = None
+    while True:
+        if (on := service.asks_for_stereo(camera)) != sent:
+            try:
+                await websocket.send_text(StereoSwitch(on=on).model_dump_json())
+            except WebSocketDisconnect:
+                return  # A closed feed needs no switch.
+            sent = on
+        await asyncio.sleep(STEREO_SWITCH_POLL_SEC)
 
 
 def window_app(service: TeleopService) -> FastAPI:
@@ -97,16 +115,21 @@ def window_app(service: TeleopService) -> FastAPI:
 
     @app.websocket(STEREO_PATH)
     async def stereo(websocket: WebSocket, meta: Annotated[StereoMeta, Query()]) -> None:
-        """Take each message, a JPEG of a stereo pair of ``meta.camera``, until the feed closes."""
+        """Tell the feed of ``meta.camera`` whether the service asks for its pairs, and take each message, a JPEG of a
+        stereo pair, until the feed closes."""
         # A page in a browser of this host sends `Origin`, and `StereoFeed` sends none. So only a process of this host
         # feeds pairs.
         if websocket.headers.get('origin') is not None:
             await websocket.close(WS_1008_POLICY_VIOLATION, 'a page cannot feed stereo pairs')
             return
         await websocket.accept()
-        async for jpeg in websocket.iter_bytes():
-            pair = await run_in_threadpool(decoded_rgb, jpeg)
-            service.take_stereo(meta.camera, pair, meta.hfov_deg)
+        switching = asyncio.create_task(_switch_stereo_feed(service, websocket, meta.camera))
+        try:
+            async for jpeg in websocket.iter_bytes():
+                pair = await run_in_threadpool(decoded_rgb, jpeg)
+                service.take_stereo(meta.camera, pair, meta.hfov_deg)
+        finally:
+            switching.cancel()
 
     return app
 

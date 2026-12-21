@@ -22,7 +22,7 @@ from positronic.policy.keys import END
 from positronic.teleop import protocol
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import Button, Phase, TeleopService
-from positronic.teleop.stereo import STEREO_PATH
+from positronic.teleop.stereo import STEREO_PATH, StereoSwitch
 from positronic.teleop.window import STATIC_DIR, Window, WindowStatus, window_app
 from positronic.tests.testing_inference import free_port
 
@@ -245,5 +245,18 @@ def test_the_window_drops_a_stereo_feed_that_sends_no_jpeg(window: TestClient):
         pytest.raises(ValueError, match='no JPEG image'),
         window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 90.0)) as feed,
     ):
+        StereoSwitch.model_validate_json(feed.receive_text())
         feed.send_bytes(b'no image')
         feed.receive()
+
+
+def test_the_window_tells_a_stereo_feed_at_its_connect_and_at_each_change_whether_the_service_asks_for_its_pairs(
+    window: TestClient, service: TeleopService
+):
+    service.ask_for_stereo(keys.WRIST_IMAGE)
+    with window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 90.0)) as feed:
+        switches = [StereoSwitch.model_validate_json(feed.receive_text())]
+        for camera in (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, None):
+            service.ask_for_stereo(camera)
+            switches.append(StereoSwitch.model_validate_json(feed.receive_text()))
+    assert [switch.on for switch in switches] == [False, True, False, True, False]

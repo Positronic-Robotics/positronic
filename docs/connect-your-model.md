@@ -132,11 +132,13 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 | `robot_state.status` | int | scalar | The arm's status: `0` available, `1` busy, `3` error. `2` is also accepted and read as available — an arm travelling towards a setpoint still takes commands. The measurements above come on every sample whatever the status; this is what says whether a command you send will reach the arm |
 | `grip` | float32 | scalar | Gripper closure in `[0, 1]`: 0 = open, 1 = closed |
 | `image.<name>` | uint8 | (H, W, 3) | Camera RGB. Every eval target — PhAIL and each sim — sends `image.exterior` and `image.wrist`, whatever the underlying benchmark calls those cameras, so one codec reads them all; a target with more views adds its own names beside them (the MuJoCo sim adds `image.agent_view`) |
+| `image.<name>.<output>` | — | — | Another output of the camera `image.<name>`, such as its depth image `image.exterior.depth` (uint16 millimetres, (H, W)) or its right stereo view `image.exterior.right` (uint8, (H, W, 3)). The server gets an output only when its `needs` entry names the key of the output ([Signals of a camera](../positronic/CAMERA_OUTPUTS.md)) |
+| `camera_meta.<name>` | dict | — | The meta of the camera `image.<name>` that the episode records in its static meta, such as `camera_matrix` (3x3, in pixels of the image) and, for a stereo camera, `baseline` (m). It is not a recorded signal. The server gets it only when its `needs` entry names its key |
 | `task` | str | — | Language instruction for the episode |
 | `descriptor` | str | — | Embodiment the observation came from (e.g. `mujoco.franka`); empty string when unset. Lets a multi-embodiment policy adapt to the current robot |
 | `workspace_bounds` | dict | — | The workspace box of each arm that holds one, keyed by the joint signal of the arm (`robot_state.q` on a single-arm rig). A box has `hash` (16 hex digits), `base_pose` (4x4, the arm base in the rig frame) and `sides`. Each side has `name`, `kind` (`surface` or `virtual`), `normal`, `offset` (a point `x` is inside when `normal · x + offset >= 0`), `pad_allowance` and `rigid_allowance` (m). The value is the box that the episode records in its static meta. It is not a recorded signal. A rig with no box sends no such key |
 
-Your server receives every key each step. It gets no pose whose frame it does not state. It gets a depth image only when its `needs` entry names it. When that entry names an image, it gets only the images that the entry names. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
+Your server receives every key each step. It gets no pose whose frame it does not state. It gets an output of a camera only when its `needs` entry names the key of the output. When that entry names a camera, it gets only the cameras that the entry names. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
 
 On the Franka DROID rig of an eval plan, each call carries `image.wrist`, `image.exterior` and `image.exterior_2`.
 The plan sets which side camera is `image.exterior` ([Eval plans](../client/README.md#eval-plans)).
@@ -231,8 +233,9 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
 
 A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
 with `UnmetNeeds` before the first command when it lacks an observation that the entry names
-([What a policy needs](../positronic/policy/docs/needs.md)). An entry that names an image also makes the client send
-only the images that it names. An entry that names no image keeps every image.
+([What a policy needs](../positronic/policy/docs/needs.md)). An entry that names a camera also makes the client send
+only the cameras that it names. An entry that names no camera keeps every camera. The client sends an output of a
+camera, such as `image.exterior.depth`, only when the entry names its key.
 
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:

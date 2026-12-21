@@ -34,6 +34,8 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+# The joint positions of an arm in radians, a field of each arm that a leader arm drives, named by `keys.arm_channel`.
+JOINTS = 'joints'
 # The force and the torque on the gripper of each arm that its driver estimates, named by `keys.arm_channel`.
 EE_WRENCH = 'ee_wrench'
 # The `RobotStatus` value of each arm, named by `keys.arm_channel`.
@@ -68,7 +70,9 @@ class Arms(Enum):
 
     def arm_fields(self) -> tuple[str, ...]:
         """The fields of a frame request that carry the state of the arms."""
-        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, EE_WRENCH, STATUS))
+        return tuple(
+            keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, JOINTS, EE_WRENCH, STATUS)
+        )
 
 
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.
@@ -109,8 +113,9 @@ class SessionParams:
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     A ``LeadCap`` holds the target of each arm at most ``lead_cap_m`` and ``lead_cap_deg`` from the pose of the arm.
     With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
-    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. The run then
-    also feeds the stereo pair of that camera to the service (`StereoFeed`).
+    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
+    session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
+    ``remote`` says that the teleoperator is away from the computer of the service, so no notice shows there.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -125,6 +130,7 @@ class SessionParams:
     lead_cap_deg: float | None = None
     takeover: bool = False
     stereo_camera: str | None = None
+    remote: bool = False
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -136,6 +142,8 @@ class SessionParams:
             raise ValueError(f'arms must be one of {", ".join(Arms.__members__)}, got {self.arms!r}')
         if not isinstance(self.takeover, bool):
             raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
+        if not isinstance(self.remote, bool):
+            raise ValueError(f'remote must be a boolean, got {self.remote!r}')
         if self.takeover and self.operator_position is None:
             raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
