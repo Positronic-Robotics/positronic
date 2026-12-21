@@ -4762,7 +4762,8 @@ def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
     a recenter, or ``{'video': [width, height]}`` for a video of a new size. A step can also carry ``{'origin':
     <name>}``, the reference space of its frame, before the head, and ``{'reset': <name>}``, a reset of that space
     before the frame. Before the head, ``{'stereo': <layout or None>, 'camera': <name>}`` sets the stereo layout of the
-    camera (see ``setStereo``), and ``{'tilt': <steps>}`` tilts the stereo panel.
+    camera (see ``setStereo``), and ``{'tilt': <steps>}`` tilts the stereo panel. After the head, ``{'notice': <text or
+    None>}`` shows a notice. ``depth`` is the place of a plane along the normal of the panel, toward the head.
 
     A step ``{'xr_frame': {'session': <name>, 'three': <name>, 'presenting': <bool>, 'head': <viewer pose>}}`` is a
     frame of the headset page: the frame of the session whose space is ``session``, with a fake three.js that holds the
@@ -4777,7 +4778,7 @@ def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
     class Object3D {
       position = vector(0, 0, 0); quaternion = turn(); scale = vector(1, 1, 1); visible = true; children = [];
       layers = { layer: 0, set(layer) { this.layer = layer; } };
-      constructor(geometry) { this.geometry = geometry; }
+      constructor(geometry, material) { Object.assign(this, { geometry, material }); }
       add(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
       remove(child) { this.children = this.children.filter(other => other !== child); }
     }
@@ -4794,10 +4795,16 @@ def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
       setItem: (key, value) => stored.set(key, value),
     };
     class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
-    globalThis.THREE = { VideoTexture: Part, ShaderMaterial: Part, PlaneGeometry, Mesh, Group: Object3D };
+    class CanvasTexture { constructor(image) { this.image = image; } }
+    globalThis.THREE = {
+      VideoTexture: Part, ShaderMaterial: Part, MeshBasicMaterial: Part, CanvasTexture, PlaneGeometry, Mesh,
+      Group: Object3D,
+    };
     const listeners = {};
     const video = { videoWidth: 0, videoHeight: 0, addEventListener(type, listener) { listeners[type] = listener; } };
-    globalThis.document = { createElement: () => video };
+    const context = { fillRect() {}, fillText() {}, measureText: text => ({ width: 20 * text.length }) };
+    const canvas = { getContext: () => context };
+    globalThis.document = { createElement: tag => (tag === 'canvas' ? canvas : video) };
     globalThis.RTCRtpReceiver = {};
     const scene = new Object3D();
     const player = new WebXRVideoPlayer();
@@ -4854,6 +4861,7 @@ def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
         player.placeInFrame(xr, frame);
       }
       if (step.recenter) player.recenter();
+      if ('notice' in step) player.showNotice(step.notice);
       if (step.video) {
         [video.videoWidth, video.videoHeight] = step.video;
         listeners.resize();
@@ -4867,6 +4875,7 @@ def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
           height: mesh.geometry.height * s.y,
           layer: mesh.layers.layer,
           columns: mesh.geometry.attributes.uv.x.slice(0, 2),
+          depth: mesh.position.z,
         };
       });
     });
@@ -5035,6 +5044,15 @@ def test_a_stereo_video_shows_each_eye_its_half_with_the_field_of_view_of_the_ca
     for eye in (left, right):
         # 90 degrees wide at 2 m, with the aspect of one eye
         assert (eye['width'], eye['height']) == pytest.approx((4, 2.25))
+
+
+@needs_node
+def test_the_notice_shows_in_front_of_both_eye_planes_for_a_head_that_leans_to_a_side():
+    viewer = _head((0, 1.6, 0), pitch=10, roll=90, eye_spacing=0.064)
+    steps = [{'video': [2560, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': viewer, 'notice': 'Connection lost'}]
+    left, right, notice = _planes_after_each(steps)[-1]
+    assert max(left['depth'], right['depth']) > 0.005
+    assert notice['depth'] > max(left['depth'], right['depth'])
 
 
 @needs_node

@@ -205,6 +205,7 @@ export class WebXRVideoPlayer {
         this.leftEye.position.set(-x, -y, -z);
         this.rightEye.position.set(x, y, z);
         if (this.planes !== null) this.rest.position.set(x + (this.planes.width + this.planes.restWidth) / 2, y, z);
+        this.#placeNotice();
     }
 
     // The key prefix of the tilt that `localStorage` keeps for each camera
@@ -307,16 +308,22 @@ export class WebXRVideoPlayer {
         this.videoMaterial.uniforms.clearBlack.value = this.mode === PANEL_MODE.CLEAR_BLACK ? 1.0 : 0.0;
     }
 
-    // A plane in front of the video plane, with a canvas of 800 px a meter
+    // The notice is this far in front of the nearest plane
+    static #NOTICE_AHEAD_M = 0.01;
+
+    // A plane in front of the video plane, with a canvas of 800 px a meter. `#placeNotice` gives its depth
     static #noticeMesh() {
         const [width, height, pxPerM] = [1.4, 0.35, 800];
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(width * pxPerM);
         canvas.height = Math.round(height * pxPerM);
         const material = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(canvas) });
-        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
-        mesh.position.z = 0.01;
-        return mesh;
+        return new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
+    }
+
+    // The notice in front of each plane, also of an eye plane that the eye offset moves forward
+    #placeNotice() {
+        if (this.notice !== null) this.notice.position.z = Math.abs(this.halfEyes.z) + WebXRVideoPlayer.#NOTICE_AHEAD_M;
     }
 
     // Draw `text` on the canvas of `texture`: dark text on yellow, as the notices of the page, with a line break before
@@ -352,6 +359,7 @@ export class WebXRVideoPlayer {
         if (this.notice === null) {
             this.notice = WebXRVideoPlayer.#noticeMesh();
             this.videoGroup.add(this.notice);
+            this.#placeNotice();
         }
         this.notice.visible = text !== null;
         if (text !== null) WebXRVideoPlayer.#drawNotice(this.notice.material.map, text);
