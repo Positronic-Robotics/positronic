@@ -1,19 +1,52 @@
 """Whole-robot selection between a base policy and an intervening manager."""
 
 from collections.abc import Callable, Mapping
+from typing import Any
 
-from positronic.policy.base import Policy, Step
-from positronic.policy.keys import CLAIM
+from attr import evolve
+
+from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.needs import stated_needs
 from positronic.policy.selector import Mix, Role, Selector, Source
 
 BASE = 'base'
 MANAGER = 'manager'
+# The field of a manager command that marks a step where the manager holds the robot at its last target and makes no
+# correction. Its record is the output `manager.hold`.
+HOLD = 'hold'
+
+
+class _HoldMark(Policy):
+    """Run ``manager``, and move the ``HOLD`` field of its commands to its outputs."""
+
+    def __init__(self, manager: Policy):
+        self._manager = manager
+
+    def meta(self) -> dict[str, Any]:
+        return self._manager.meta()
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        run = runtime.start(self._manager)
+        try:
+            obs = yield
+            while True:
+                try:
+                    step = run.send(obs)
+                except StopIteration as end:
+                    return end.value
+                if step is not None and HOLD in step.commands:
+                    commands = dict(step.commands)
+                    outputs = {**step.outputs, HOLD: True} if commands.pop(HOLD) else step.outputs
+                    step = evolve(step, commands=commands, outputs=outputs)
+                obs = yield step
+        finally:
+            run.close()
 
 
 class Dagger(Selector):
-    """A selector of a ``base`` driver and a ``manager`` helper. The manager drives a step when it sends commands or
-    claims the robot (``keys.CLAIM``). A claim with no commands holds the robot."""
+    """A selector of a ``base`` driver and a ``manager`` helper. The manager drives a step when it sends commands. A
+    manager command with ``HOLD`` true marks a step where the manager only holds the robot: the record keeps the mark as
+    the output ``manager.hold``, and that step is no correction."""
 
     TYPE = 'dagger'
 
@@ -22,8 +55,8 @@ class Dagger(Selector):
             raise ValueError('The manager picks who drives with its commands, so it must not pause')
         super().__init__(
             Source(BASE, Role.DRIVER, base),
-            Source(MANAGER, Role.HELPER, manager),
-            pick=lambda steps: MANAGER if steps[MANAGER].commands or steps[MANAGER].outputs.get(CLAIM) else BASE,
+            Source(MANAGER, Role.HELPER, _HoldMark(manager)),
+            pick=lambda steps: MANAGER if steps[MANAGER].commands else BASE,
         )
 
 

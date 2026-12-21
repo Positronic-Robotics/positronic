@@ -28,8 +28,8 @@ request, moves = Help.from_commands(commands)  # request is None when the field 
 
 ## The action codec
 
-`keys.RESERVED_FIELDS` holds `end`, `help`, `answer` and `claim`. `AbsolutePositionAction` decodes an element that holds
-only reserved fields to no command. So a model can send an element with a request and no move.
+`keys.RESERVED_FIELDS` holds `end`, `help` and `answer`. `AbsolutePositionAction` decodes an element that holds only
+reserved fields to no command. So a model can send an element with a request and no move.
 
 TODO: Carry `help` from a model answer into the commands with a codec, as `EndCommand` carries `end`. Until then, only
 a local base can send a request.

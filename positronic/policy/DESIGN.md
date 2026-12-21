@@ -450,10 +450,10 @@ and the rig gets the mixed commands. A rule cannot change the order or the ends.
 To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
 
 `Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
-Its rule is "the manager drives when it sends commands or claims the robot".
-A manager claims the robot with the reserved field `claim` (`keys.CLAIM`) in its commands, and the selector moves the
-claim to the outputs of the step. A claim with no commands holds the robot: the step records the source `none` and a
-`hold` event at the start of the claim, so it is no step of the manager.
+Its rule is "the manager drives when it sends commands".
+A manager that only holds the robot at its last target sends that target with the field `hold` (`dagger.HOLD`) set
+to true. `Dagger` moves the field to the outputs of the manager, so the record keeps it as `manager.hold`, and the
+DAgger reader counts that step as no correction.
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.

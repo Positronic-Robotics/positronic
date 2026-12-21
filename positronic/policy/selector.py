@@ -268,14 +268,11 @@ class Selector(Policy):
         steps: dict[str, Step], asked: dict[str, Help | None], pressed: dict[str, AnswerPress | None]
     ) -> None:
         """Move the help fields out of the commands of each step that ``asked`` does not hold yet, into ``asked`` (the
-        request) and ``pressed`` (the answer press), and a claim into the outputs of the step."""
+        request) and ``pressed`` (the answer press)."""
         for name in [name for name in steps if name not in asked]:
             asked[name], commands = Help.from_commands(steps[name].commands)
             pressed[name], commands = AnswerPress.from_commands(commands)
-            outputs = steps[name].outputs
-            if keys.CLAIM in commands:
-                outputs = {**outputs, keys.CLAIM: bool(commands.pop(keys.CLAIM))}
-            steps[name] = evolve(steps[name], commands=commands, outputs=outputs)
+            steps[name] = evolve(steps[name], commands=commands)
 
     def _choose(
         self,
@@ -320,8 +317,6 @@ class Selector(Policy):
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._runs(runtime) as started:
             owner: str | None = None
-            # The source whose claim with no commands holds the robot
-            claimer: str | None = None
             ended: dict[str, PolicyEnd] = {}
             requests = Requests()
             helped = False
@@ -347,13 +342,7 @@ class Selector(Policy):
                     helping = any(self._sources[name].role is Role.HELPER for name in turn.uses)
                     held, help_values = self._take_help(requests, turn, () if helping else turn.uses, helped)
                     helped = helping
-                claimed = source in turn.steps and turn.steps[source].outputs.get(keys.CLAIM) and not turn.commands()
-                if claimed and source != claimer:
-                    cause = f'the {source} claims the robot and sends no command'
-                    event = control.Event(kind='hold', source=source, cause=cause)
-                    help_values = {**help_values, control.CONTROL_EVENT: control.encode_events([event])}
-                claimer = source if claimed else None
-                if held or claimed:
+                if held:
                     source = control.NO_SOURCE
                 values = self._recorded(turn, source, held) | help_values
                 if source in ended:

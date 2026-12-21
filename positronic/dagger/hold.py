@@ -120,8 +120,6 @@ class _Hold:
         # The newest absolute command on each channel that the owner sent during the hold
         self._withheld: dict[str, Any] = {}
         self._holding = False
-        # Another source held the robot since the owner drove, so the next step of the owner is a switch
-        self._released = False
         # The log has the over-limit cause of the hold
         self._hold_logged = False
 
@@ -151,10 +149,6 @@ class _Hold:
             else:
                 targets[channel] = command
 
-    def release(self) -> None:
-        """Another source holds the robot: the next step that names an owner is a switch, also to the same owner."""
-        self._released = True
-
     def step(self, commands: Commands, owner: str | None, obs: Mapping[str, Any]) -> _RigCommands:
         """The commands that the rig gets for ``commands``, the commands of the owner. ``owner`` is the source that the
         outputs of the step name, or ``None`` when they name none. At a step of ``NO_SOURCE`` the policy gives the rig
@@ -163,10 +157,10 @@ class _Hold:
         if owner == control.NO_SOURCE:
             self._merge(self._sent, commands)
             return _RigCommands(dict(commands))
-        switched = owner is not None and (self._released or (self._owner is not None and owner != self._owner))
+        switched = owner is not None and self._owner is not None and owner != self._owner
         was_holding, cause = self._holding, None
         if owner is not None:
-            self._owner, self._released = owner, False
+            self._owner = owner
         if switched:
             self._unchecked, self._hold_logged, self._withheld = set(self._limited), False, {}
         targets = self._targets.setdefault(self._owner, {})
@@ -208,8 +202,8 @@ class SwitchHold(Policy):
     """Run ``policy``, which names its owner in ``control.source``, and give the rig the commands of the owner.
     ``channels`` are the command channels of the rig. After a switch, the rig gets no command while the commands of the
     new owner are over the step limit of an arm in ``step_limits``, by the arm name of its channels, or while the new
-    owner has no command yet, also when the owner drives again after a claim of another source that held the robot.
-    ``policy`` also observes ``CONTROL_GRIP``. A source that pauses while it does not drive is not supported."""
+    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``. A source that pauses while it does not drive
+    is not supported."""
 
     def __init__(self, policy: Policy, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
         # TODO: Support a source that pauses. The selector calls it at each held step, because it does not know about
@@ -239,11 +233,7 @@ class SwitchHold(Policy):
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
-                owner = step.outputs.get(control.CONTROL_SOURCE)
-                # An event of the policy is a hold, of a source that claims the robot
-                if owner == control.NO_SOURCE and control.CONTROL_EVENT in step.outputs:
-                    hold.release()
-                rig = hold.step(step.commands, owner, obs)
+                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), obs)
                 outputs = dict(step.outputs)
                 if rig.held_back is not None:
                     outputs[control.CONTROL_SOURCE] = control.NO_SOURCE

@@ -41,11 +41,8 @@ END = 'end'
 # The reserved fields of a command element that hold a ``help.Help`` of a base and a ``help.AnswerPress`` of a manager.
 HELP = 'help'
 ANSWER = 'answer'
-# The reserved field of a command element of a helper that keeps the robot while it sends no action. A selector moves
-# it to the outputs of the step under the same name.
-CLAIM = 'claim'
 # An element that holds only reserved fields has no action.
-RESERVED_FIELDS = frozenset({END, HELP, ANSWER, CLAIM})
+RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
 
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'

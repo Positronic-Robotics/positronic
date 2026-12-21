@@ -35,7 +35,7 @@ NO_SOURCE = 'none'
 CONTROL_USES = f'{CONTROL}.uses'
 # The share of the second source of the mix in the command samples, on each step that a pick rule mixes.
 CONTROL_WEIGHT = f'{CONTROL}.weight'
-# The events of a step, as a JSON list of at least one ``Event``. A step with no event has no sample.
+# The events of a step, as a JSON list of ``Event``. A step with no event has no sample.
 CONTROL_EVENT = f'{CONTROL}.event'
 # The JSON of the ``Help`` that starts to wait at this step.
 CONTROL_HELP = f'{CONTROL}.help'
