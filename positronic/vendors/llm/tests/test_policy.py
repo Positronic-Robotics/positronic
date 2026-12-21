@@ -26,6 +26,7 @@ from pydantic_ai.settings import ModelSettings
 
 from pimm.world import VirtualClock
 from positronic import geom, keys
+from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
@@ -668,6 +669,19 @@ def test_an_observation_reports_the_remaining_rotation_and_its_twist_about_hand_
     if arm is not None:
         held = observed['arms'][keys.RIGHT_ARM]
         assert (held['remaining_rotation_rad'], held['remaining_twist_rad']) == pytest.approx((0, 0))
+
+
+@pytest.mark.parametrize('mode', [None, DROID_IMPEDANCE])
+def test_every_arm_command_of_a_path_and_its_gripper_hold_carries_the_control_mode(mode):
+    policy = llm_bimanual(model='test', control_mode=mode)
+    path = move_arms({'left': (0.01, 0.3), 'right': (0.01, -0.3)}, {'left': (0.02, 0.3)})
+    for waypoint in path.parts[0].args['waypoints']:
+        waypoint['left']['gripper'] = 1
+    parts = decide(Conversation(policy, Mock()), bimanual_observation(), path)
+    channels = [keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in keys.BIMANUAL_ARMS]
+    assert len(parts) == 3
+    assert all(command[channel].mode == mode for part in parts for command in part for channel in channels)
+    assert parts[-1][-1][keys.arm_channel(keys.TARGET_GRIP, 'left')] == 1
 
 
 def test_a_path_with_an_unknown_arm_is_rejected():
