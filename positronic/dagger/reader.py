@@ -24,17 +24,6 @@ from positronic.teleop.protocol import TAKEOVER
 RECORD_UID = 'record_uid'
 
 
-def _held_steps(record: Episode) -> frozenset[int]:
-    """The steps of ``record`` that the manager marks as a hold, by their ``harness.step``."""
-    name = f'{OUTPUT_PREFIX}{MANAGER}.{HOLD}'
-    if name not in record:
-        return frozenset()
-    signal = record[name]
-    return frozenset(
-        int(step) for step, marked in zip(signal.timestamps(HARNESS_STEP), signal.values(), strict=True) if marked
-    )
-
-
 class DaggerDataset(Dataset):
     """One episode per run of a single instruction under human control in verified station records."""
 
@@ -83,6 +72,17 @@ class DaggerDataset(Dataset):
             case _:
                 return False
 
+    @staticmethod
+    def _held_steps(record: Episode) -> frozenset[int]:
+        """The steps of ``record`` that the manager marks as a hold, by their ``harness.step``."""
+        name = f'{OUTPUT_PREFIX}{MANAGER}.{HOLD}'
+        if name not in record:
+            return frozenset()
+        signal = record[name]
+        return frozenset(
+            int(step) for step, marked in zip(signal.timestamps(HARNESS_STEP), signal.values(), strict=True) if marked
+        )
+
     def _runs(self, record: Episode) -> Iterator[tuple[range, str]]:
         static = record.static
         if not self._is_finished_takeover(static):
@@ -109,7 +109,7 @@ class DaggerDataset(Dataset):
         values = instructions.values()
         indices = np.searchsorted(steps, np.arange(len(sources)), side='right') - 1
         tasks = [values[i] if i >= 0 else None for i in indices]
-        held = _held_steps(record)
+        held = self._held_steps(record)
         for (source, task), group in groupby(
             range(len(sources)), key=lambda i: (NO_SOURCE if i in held else sources[i], tasks[i])
         ):
