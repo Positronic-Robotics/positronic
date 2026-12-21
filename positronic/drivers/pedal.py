@@ -105,6 +105,7 @@ class Pedal(pimm.ControlSystem):
             if was_down is not None:
                 for control in down - was_down:
                     presses[control] += 1
+            # The first sample after an open is a restart, so a control that is down holds only after it goes up
+            self.controls.emit(ControlSample(down, dict(presses), restarted=was_down is None))
             was_down = down
-            self.controls.emit(ControlSample(down, dict(presses)))
             yield limiter.wait()

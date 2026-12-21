@@ -115,6 +115,20 @@ def test_an_unplugged_pedal_sends_nothing_until_it_opens_again_and_keeps_its_pre
     assert reader.last() == _sample(CONFIRM, confirm=1)
 
 
+def test_the_first_sample_after_each_open_of_the_pedal_is_a_restart():
+    """So a pedal that comes back with a key down does not hold its control from before the gap."""
+    fake = FakePedal()
+    reader = Reader(fake)
+    reader.step()
+    reader.step()
+    fake.plugged = False
+    reader.step()
+    fake.plugged = True
+    reader.step()
+    reader.step()
+    assert [sample.restarted for _, sample in reader.samples.emitted] == [True, False, True, False]
+
+
 def test_a_pedal_needs_a_key():
     with pytest.raises(ValueError, match='at least one key'):
         Pedal(PATH, ())
