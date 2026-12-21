@@ -83,8 +83,6 @@ class Pace:
         self._speed = velocity_max * limits.commanded_share
         self._range = (lower, upper)
         self._top: float | None = None
-        # Each tick asks the firmware for a goal time of one tick, so the stream counts ticks, not the time it reads
-        self._ticks = 0
         self._stream: sk.JointStream = sk.JointStream(self._stream_limits(None), rest_after=1.0 / hz)
         # The whole finger travel asked for at once is metres a second past the limit, and that faults a joint
         fingers = sk.RateLimits(
@@ -119,19 +117,16 @@ class Pace:
     ) -> np.ndarray:
         """The joints a streamed setpoint sends this tick toward ``wanted``, from the joints ``sent`` last and read at
         ``read``: a step of the shared joint stream on the line to ``wanted``, also to the speed ``top`` in rad/s where
-        it is given, which ``guard`` stops or slows and keeps the direction of. Joints that another command sent start
-        the stream again from them."""
-        stream, self._ticks = self._stream, self._ticks + 1
-        now = self._ticks / self._hz
-        if not stream.started or not np.array_equal(stream.sent, sent):
-            stream.reset(sent, now - 1.0 / self._hz)
+        it is given, which ``guard`` stops or slows and keeps the direction of."""
         if top != self._top:
-            stream.set_limits(self._stream_limits(top))
+            self._stream.set_limits(self._stream_limits(top))
             self._top = top
-        target = np.asarray(stream.step(wanted, now).q)
+        # A tick asks the firmware for a goal time of one tick from the joints sent, and with no acceleration cap the
+        # speed of the step before changes nothing
+        self._stream.reset(sent, 0.0)
+        target = np.asarray(self._stream.step(wanted, 1.0 / self._hz).q)
         if np.any(target - sent) and guard is not None:
             target = guard.step(sent, read, target, 1.0 / self._hz)
-        stream.commit(target)
         return target
 
     def finger_step(self, sent: float, wanted: float) -> float:
