@@ -184,7 +184,8 @@ class EpisodeWriter(AbstractContextManager, ABC, Generic[T]):
 
     @abstractmethod
     def append(self, signal_name: str, data: T, timestamps: Time) -> None:
-        """Append a sample for the named signal."""
+        """Append a sample for the named signal. The writer writes nothing into ``data``, and the caller can change
+        ``data`` after the call returns."""
         pass
 
     @abstractmethod
