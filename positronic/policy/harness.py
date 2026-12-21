@@ -683,7 +683,7 @@ class Harness(pimm.ControlSystem):
             return
         with timing():
             for name, value in values.items():
-                self._writer.append(name, value.copy() if isinstance(value, np.ndarray) else value, timestamps)
+                self._writer.append(name, value, timestamps)
                 self._recorded_signals.add(name)
 
     def _harness_coordinates(self, world_ns: int, wall_ns: int) -> dict[str, int]:
@@ -898,7 +898,11 @@ class Harness(pimm.ControlSystem):
                 step_ms[telemetry_keys.ATTR_STEP_EMIT_MS] = (time.perf_counter_ns() - emit_started_ns) / 1e6
                 if self._writer is not None:
                     if output_time is not None:
-                        outputs = {f'{policy_keys.OUTPUT_PREFIX}{k}': v for k, v in step.outputs.items()}
+                        # The policy can write into its output arrays after the step.
+                        outputs = {
+                            f'{policy_keys.OUTPUT_PREFIX}{k}': v.copy() if isinstance(v, np.ndarray) else v
+                            for k, v in step.outputs.items()
+                        }
                         self._append(outputs, output_time)
                     for name, message in messages.items():
                         self._convert_and_record(name, message, self._embodiment.commands[name].serializer)
