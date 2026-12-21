@@ -132,6 +132,7 @@ STATION_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: True,
     roboarm_keys.COULOMB_FRICTION: [*STATION_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
 }
 I2RT_ARM_META = {
     roboarm_keys.ATTACHMENTS: [],
@@ -140,6 +141,7 @@ I2RT_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: False,
     roboarm_keys.COULOMB_FRICTION: [*I2RT_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
 }
 
 
@@ -4319,7 +4321,7 @@ def test_the_state_of_a_chain_that_reads_no_gripper_torque_gives_none():
 
 def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
     rig.raise_arm()
-    rig.vendor.temp_rotor[:] = 89.0
+    rig.vendor.temp_rotor[:] = 84.0
     rig.vendor.temp_mos[:] = 109.0
     rig.commands.push(command.JointPosition(_REACH))
     rig.tick(1)
@@ -4332,7 +4334,7 @@ def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
 @pytest.mark.parametrize(
     ('rotor', 'mos', 'reading'),
     [
-        (90.0, 40.0, 'rotor 90 C, at or above its stop level 90 C'),
+        (85.0, 40.0, 'rotor 85 C, at or above its stop level 85 C'),
         (40.0, 110.0, 'MOS 110 C, at or above its stop level 110 C'),
     ],
     ids=['rotor', 'mos'],
@@ -4361,7 +4363,7 @@ def test_a_blocking_move_whose_motor_reaches_its_stop_level_is_answered_with_the
     _until_answered(rig, answer)
 
     with pytest.raises(
-        DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 90 C'
+        DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 85 C'
     ) as fault:
         answer.result()
     assert fault.value.kind is FaultKind.OVERHEAT
@@ -4626,7 +4628,7 @@ def test_a_heat_recheck_wait_that_is_negative_or_not_finite_is_refused(recheck_s
         yam_heat.HeatLimits(recheck_s=recheck_s)
 
 
-_LIMITS = yam_heat.HeatLimits(rotor_stop_c=90.0, mos_stop_c=110.0, resume_c=60.0)
+_LIMITS = yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=60.0)
 
 
 def _readings(rotor: dict[str, float], mos: dict[str, float]) -> list[yam_heat.MotorReading]:
@@ -4645,7 +4647,7 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
     assert [(one.motor, one.sensor) for one in readings] == [
         (motor, sensor) for motor in yam_heat.MOTORS for sensor in (yam_heat.Sensor.ROTOR, yam_heat.Sensor.MOS)
     ]
-    assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 90.0, yam_heat.Heat.COOL)
+    assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 85.0, yam_heat.Heat.COOL)
     assert readings[-1] == yam_heat.MotorReading('gripper', yam_heat.Sensor.MOS, 36.0, 110.0, yam_heat.Heat.COOL)
 
 
@@ -4654,9 +4656,9 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
     [
         (yam_heat.Sensor.ROTOR, 59.0, yam_heat.Heat.COOL),
         (yam_heat.Sensor.ROTOR, 60.0, yam_heat.Heat.WARM),
-        (yam_heat.Sensor.ROTOR, 89.0, yam_heat.Heat.WARM),
-        (yam_heat.Sensor.ROTOR, 90.0, yam_heat.Heat.HOT),
-        (yam_heat.Sensor.MOS, 90.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 84.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 85.0, yam_heat.Heat.HOT),
+        (yam_heat.Sensor.MOS, 85.0, yam_heat.Heat.WARM),
         (yam_heat.Sensor.MOS, 110.0, yam_heat.Heat.HOT),
     ],
     ids=lambda value: value.name if isinstance(value, Enum) else f'{value:g}',
@@ -7496,7 +7498,22 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
         roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7,
         roboarm_keys.EE_MASS: None,
         roboarm_keys.ATTACHMENTS: [],
+        roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
     }
+
+
+def test_the_arm_meta_carries_the_heat_limits_of_the_config_that_the_arm_runs_with():
+    limits = []
+    for config in (roboarm_cfg.yam, roboarm_cfg.yam.override(**{'heat_limits.rotor_stop_c': 80.0})):
+        rig = Rig(driver=config.instantiate())
+        rig.driver._connect = lambda channel, sim, compensation, vendor=rig.vendor: vendor
+        rig.ready()
+        limits.append(_last(rig.arm_metas)[roboarm_keys.HEAT_LIMITS])
+        rig.loop.close()
+    assert limits == [
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=80.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
+    ]
 
 
 def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:

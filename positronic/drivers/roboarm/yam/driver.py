@@ -625,14 +625,15 @@ class _Arm(DriverRun[command.CommandType]):
         """Emit the settings that the chain reports it runs this arm with, and the ``ee_mass`` it was opened with, which
         it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
         tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
-        and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear, and
-        a guard with a box adds the box."""
+        and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear and
+        the heat limits that the arm stops at, and a guard with a box adds the box."""
         self._reported_force_cap_n = self._force_cap_n
         info = self._robot_info
         meta = {
             roboarm_keys.GRAVITY_COMP_FACTOR: np.asarray(info[_GRAVITY_COMP_FACTOR], np.float64).tolist(),
             roboarm_keys.EE_MASS: self._ee_mass,
             roboarm_keys.ATTACHMENTS: [asdict(part) for part in self._attachments],
+            roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
         }
         if _LIMIT_GRIPPER_EFFORT in info:
             meta[roboarm_keys.GRIPPER_FORCE_CAP] = self._reported_force_cap_n

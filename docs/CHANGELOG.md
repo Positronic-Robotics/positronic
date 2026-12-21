@@ -8,6 +8,9 @@
 ### Datasets
 - The meta of each camera in the `cameras` static of an episode holds `model`, the model of the camera. The camera config names it, and a ZED model has the lower-case name of its model in the ZED SDK. Each RealSense D405 config names `realsense_d405`. The ZED cameras of the YAM stations name `zed_x` on top and `zed_xone_gs` on each wrist, and the DROID wrist camera names `zed_m`. A DROID sideview config names no model, so its `model` is null. `LinuxVideo`, `SLCamera` and `ZedUvcCamera` take `model` ([cameras](../positronic/drivers/camera/README.md#model))
 
+### Hardware
+- A YAM arm parks and powers off when the rotor of a motor reads 85 C. Before, the level was 90 C. The park can heat a rotor by 11 C, and from 90 C a rotor went past its cutoff: the motor stopped, and the arm fell. The MOS stop level (110 C) and the resume level (60 C) do not change. A rig sets the rotor stop level in its config with `heat_limits.rotor_stop_c`, and `positronic.cfg.hardware.roboarm.yam_heat_limits` sets the other levels. The arm meta of a YAM arm holds `heat_limits`, the levels that the arm runs with, so the `heat_limits` static of each episode records them for the joint signal of each arm
+
 ## [0.4.19] - 2026-12-20
 
 Client 0.47.70 reads the success of each run, and its change against the plan that its report compares with, in `submissions.list` and `submissions.get`. `positronic eval list` and `positronic eval status` print them. `positronic eval run --policy-image` needs `--org` and `--eval`, and the `competition-enter` command is removed. The release also carries the shared heat guard, stop rule and park of the YAM and Trossen arms, the joint range brake and the fault counts of a Franka arm, and the MolmoSpaces evals on episode sets (`positronic-evals` 0.2.30). On aarch64, `positronic[hardware]` installs `pyzed` 5.6, so a Jetson host needs ZED SDK 5.6 before it syncs this release.
