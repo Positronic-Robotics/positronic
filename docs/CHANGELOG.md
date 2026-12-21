@@ -9,6 +9,7 @@
 - A signal writer keeps the times of its unwritten rows in int64 arrays, not in lists of Python integers. A full pass of the garbage collector stops each thread of the process. It visited each of these times, so it took longer as an episode went on. Now it does not visit them, and the write of a chunk does not convert each time from a Python integer. The files that the writers write do not change
 
 ### Hardware
+- A V4L2 camera, such as a RealSense D405, runs each OpenCV call on the thread that calls it, as a ZED camera over UVC did. A pool of OpenCV threads took more CPU time for the colour conversion of each frame. The images do not change
 - A YAM move to a joint target, and the move to the start pose, end at the settle timeout when each joint stayed within the tolerance of the target for `still_time_s` but the arm is not still. The driver logs a warning that names the joint that moved most, how far and how fast. Before, the move failed, and the arm read ERROR until a recover. A move that is out of the tolerance at the timeout still fails, and its error names that joint too. A park still ends only on a still arm, because the shutdown cuts the torque after it. `SettleTuning.arrive_on_goal_at_timeout` sets the rule for each tuning
 
 ## [0.4.20] - 2026-12-21
