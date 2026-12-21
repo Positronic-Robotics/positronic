@@ -251,6 +251,8 @@ class TrialState:
     tracked: bool
     # The count of the heads-ups that started
     heads_ups: int
+    # The teleoperator is away from the computer of the service (`SessionParams.remote`)
+    remote: bool = False
     # The start of this single-arm takeover on the service clock. No ordinary or bimanual trial has one.
     takeover: int | None = None
     # When the tracking or camera evidence of this takeover expires on the service's monotonic clock.
@@ -525,6 +527,8 @@ class TeleopService:
         self._headset_camera: str | None = None
         # The camera that the session of this trial shows in stereo, or None for no stereo
         self._stereo_camera: str | None = None
+        # The session of this trial says that its teleoperator is away from the computer of the service.
+        self._remote = False
         # The camera that the teleoperator chose on the headset page. It holds over trials, and goes before the camera
         # of the session while the run sends it.
         self._chosen_camera: str | None = None
@@ -761,6 +765,7 @@ class TeleopService:
             tuple(self._images),
             tracked,
             self._heads_ups,
+            self._remote,
             self._takeover_start,
             valid_until,
         )
@@ -802,6 +807,7 @@ class TeleopService:
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters = {}
         self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
+        self._remote = False
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
 
     def _forget_what_expired(self) -> None:
@@ -1208,11 +1214,12 @@ class TeleopService:
                 return name
         return next(iter(self._trial_cameras), None)
 
-    def start_heads_up(self) -> None:
+    def start_heads_up(self, settings: SessionParams) -> None:
         """Start the heads-up of a run that has a teleop episode, in place of the trial that the service kept."""
         with self._locked():  # Field writes only: no reader sees the heads-up with the fields of the old trial.
             self._clear_trial('a warm-up session starts')
             self._set_phase(Phase.HEADS_UP, 'a warm-up session starts')
+            self._remote = settings.remote
             self._heads_up_until = time.monotonic() + self.heads_up_limit
             self._heads_ups += 1
 
@@ -1227,6 +1234,7 @@ class TeleopService:
                 return ResumeOutcome.NO_DROPPED_TRIAL
             self._resumable_until, self._trial_cameras = None, settings.cameras
             self._headset_camera, self._stereo_camera = settings.headset_camera, settings.stereo_camera
+            self._remote = settings.remote
             self._log('A new session resumed the dropped trial')
             return ResumeOutcome.RESUMED
 
@@ -1246,6 +1254,7 @@ class TeleopService:
             self._ready = None
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             self._stereo_camera = settings.stereo_camera
+            self._remote = settings.remote
             tracked_at_before = self._tracked_at_ns
         # A second hold, so that the start of the wait is in the log while the wait runs
         with self._locked():
@@ -1578,7 +1587,7 @@ class TeleopModel(Model):
         self._open = True
         try:
             if self.session_purpose == wire.WARM_UP_PURPOSE:
-                self._service.start_heads_up()
+                self._service.start_heads_up(settings)
             else:
                 self._service.ask_for_stereo(settings.stereo_camera)
                 self._service.wait_for_stereo(settings, self.preparation_cancelled)
