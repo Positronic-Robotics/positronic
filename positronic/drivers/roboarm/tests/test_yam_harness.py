@@ -5,21 +5,26 @@
 
 import dataclasses
 import os
+from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
 import pytest
+from shared_kinematics import hull_distance  # pyright: ignore[reportMissingImports]
 
 from positronic import geom
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests import yam_harness as harness
-from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source, _nearest_on_simplex
+from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
+
+if TYPE_CHECKING:
+    from shared_kinematics import Opening
 
 CASES = int(os.environ.get('YAM_HARNESS_CASES', '8'))
 # The grip point of the bundled YAM model (``GRIPPER_SITE``) in the ``link_6`` frame of the Menagerie model
@@ -70,19 +75,15 @@ def test_the_judge_measures_each_moving_body_and_no_camera_that_the_rigs_lack(ju
     assert all(judge_model.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH for p in judge_model.parts for g in p.geoms)
 
 
-def test_a_flat_simplex_off_the_origin_gives_the_point_of_its_plane_nearest_to_the_origin():
-    """Rounding can make the 4-point simplex of GJK flat; the origin is then not inside it."""
-    square = [np.array([x, y, 1.0]) for x, y in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))]
-    nearest, held_by = _nearest_on_simplex(square)
-    np.testing.assert_allclose(nearest, [0.0, 0.0, 1.0])
-    assert len(held_by) == 1
+def test_a_flat_hull_off_a_point_is_as_far_as_its_plane():
+    """Rounding can make the 4-point simplex of GJK flat; the point is then not inside it."""
+    square = np.array([[x, y, 1.0] for x, y in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))])
+    assert hull_distance(square, np.zeros((1, 3))) == pytest.approx(1.0)
 
 
-def test_a_simplex_around_the_origin_gives_the_origin():
-    corners = [np.array(p) for p in ((1.0, 0.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, -1.0), (0.0, 0.0, 1.0))]
-    nearest, held_by = _nearest_on_simplex(corners)
-    np.testing.assert_array_equal(nearest, np.zeros(3))
-    assert len(held_by) == 4
+def test_a_hull_around_a_point_is_at_no_distance_from_it():
+    corners = np.array([(1.0, 0.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, -1.0), (0.0, 0.0, 1.0)])
+    assert hull_distance(corners, np.zeros((1, 3))) == 0.0
 
 
 def test_with_no_guard_a_target_across_the_mid_plane_takes_the_arm_past_it(judge_model):
@@ -172,8 +173,8 @@ def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
         taken = arm._setpoint.q.copy()
         steps.append(_StreamStep(from_s, arm._sent_at, sent, taken, np.array(target), any(changed)))
 
-    def watched(guard, sent, read, target, dt):
-        out = guard_step(guard, sent, read, target, dt)
+    def watched(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
+        out = guard_step(guard, sent, read, target, dt, opening)
         changed.append(not np.allclose(out, target, rtol=0.0, atol=1e-9))
         return out
 

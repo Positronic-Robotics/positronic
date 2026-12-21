@@ -1,5 +1,6 @@
 import logging
 import struct
+from array import array
 from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -22,7 +23,14 @@ from positronic.utils import check_rgb_frame
 
 from .signal import EncodeThread, IndicesLike, Kind, Signal, SignalMeta, SignalWriter
 from .time import Time, TimeBounds
-from .vector import SIGNAL_VERSION, SIGNAL_VERSION_KEY, ParquetTimeIndex, parquet_write_options, timestamp_table
+from .vector import (
+    SIGNAL_VERSION,
+    SIGNAL_VERSION_KEY,
+    ParquetTimeIndex,
+    parquet_write_options,
+    stamp_columns,
+    timestamp_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +195,7 @@ class VideoSignalWriter(SignalWriter[np.ndarray]):
 
         self._session: VideoEncoderSession | None = None
         self._frame_size: FrameSize | None = None
-        self._frame_timestamps: dict[str, list[int]] = {}
+        self._frame_timestamps: dict[str, array] = {}
 
         self._encoder_thread: EncodeThread[tuple[np.ndarray, int]] | None = None
 
@@ -234,7 +242,7 @@ class VideoSignalWriter(SignalWriter[np.ndarray]):
             raise RuntimeError('Video encoding failed') from self._encoder_thread.error
 
         if not self._frame_timestamps:
-            self._frame_timestamps = {name: [] for name in timestamps}
+            self._frame_timestamps = stamp_columns(timestamps)
         for name, coordinate in timestamps.items():
             self._frame_timestamps[name].append(coordinate)
 

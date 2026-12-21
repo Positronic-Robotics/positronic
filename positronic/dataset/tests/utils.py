@@ -1,3 +1,4 @@
+import gc
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -13,6 +14,20 @@ from positronic.dataset.signal import IndicesLike, Signal
 from positronic.dataset.time import TimeArray
 from positronic.dataset.transforms import Elementwise, EpisodeTransform
 from positronic.dataset.vector import RECORDED_TIME
+
+
+def references_a_collector_follows(state: object) -> int:
+    """The references that a full collector pass follows inside the containers that ``state`` holds."""
+    count, seen, pending = 0, set(), [state]
+    while pending:
+        held = pending.pop()
+        if id(held) in seen or not isinstance(held, dict | list | tuple | set) or not gc.is_tracked(held):
+            continue
+        seen.add(id(held))
+        referents = gc.get_referents(held)
+        count += len(referents)
+        pending.extend(referents)
+    return count
 
 
 class DummySignal(Signal[Any]):

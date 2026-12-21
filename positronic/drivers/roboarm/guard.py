@@ -261,10 +261,16 @@ class ArmGuard:
         """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no side."""
         return self._bounds_meta
 
-    def record_depth(self, q: np.ndarray) -> None:
-        """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q``."""
+    @staticmethod
+    def _opening_kwargs(opening: 'sk.Opening | float | None') -> dict[str, 'sk.Opening | float']:
+        """``opening`` as the keyword argument of a ``shared_kinematics`` guard call: none for None, every opening."""
+        return {} if opening is None else {'opening': opening}
+
+    def record_depth(self, q: np.ndarray, opening: 'sk.Opening | float | None' = None) -> None:
+        """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q`` and the gripper
+        ``opening``, 0 closed to 1 open; None is every opening."""
         if self._tally is not None:
-            self._tally.record_depth(self._guard.distances(q))
+            self._tally.record_depth(self._guard.distances(q, **self._opening_kwargs(opening)))
 
     def _bodies(self, others: Sequence[np.ndarray]) -> list[list['sk.WorldCapsule']]:
         """``others`` as the other bodies of ``shared_kinematics``; the last ones are kept, as they seldom change."""
@@ -276,34 +282,57 @@ class ArmGuard:
             self._others = (list(others), bodies)
         return bodies
 
-    def clip(self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = ()) -> np.ndarray:
+    def clip(
+        self,
+        q_from: np.ndarray,
+        q_to: np.ndarray,
+        others: Sequence[np.ndarray] = (),
+        opening: 'sk.Opening | float | None' = None,
+    ) -> np.ndarray:
         """The joints on the straight move from ``q_from`` toward ``q_to`` where the first check stops it.
 
-        ``others`` are capsule sets of other bodies, as ``yam.arm_to_arm`` gives them.
+        ``others`` are capsule sets of other bodies, as ``yam.arm_to_arm`` gives them. ``opening`` is the gripper
+        opening over the move, 0 closed to 1 open; None is every opening.
         """
-        return np.asarray(self._guard.clip(q_from, q_to, self._bodies(others)).q, dtype=np.float64)
+        clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
+        return np.asarray(clip.q, dtype=np.float64)
 
     def commit(
-        self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = (), *, count: bool = True
+        self,
+        q_from: np.ndarray,
+        q_to: np.ndarray,
+        others: Sequence[np.ndarray] = (),
+        *,
+        count: bool = True,
+        opening: 'sk.Opening | float | None' = None,
     ) -> np.ndarray:
         """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
         counts the cut."""
-        clip = self._guard.clip(q_from, q_to, self._bodies(others))
+        clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
         if self._tally is None:
             return np.asarray(clip.q, dtype=np.float64)
         return self._tally.commit(q_to, clip, count=count)
 
-    def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
-        """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last.
+    def step(
+        self,
+        sent: np.ndarray,
+        read: np.ndarray,
+        target: np.ndarray,
+        dt: float,
+        opening: 'sk.Opening | float | None' = None,
+    ) -> np.ndarray:
+        """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last, at the gripper
+        ``opening`` of ``clip``.
 
         The step slows near a side at the joints sent and at the joints read, so a joint that sags past a floor does
         not step farther out.
         """
-        clipped = self.clip(sent, target)
+        clipped = self.clip(sent, target, opening=opening)
         step = clipped - sent
         if not np.any(step):
             return clipped
-        scale = min(self._guard.speed_scale(sent, step, dt).s, self._guard.speed_scale(read, step, dt).s)
+        at = self._opening_kwargs(opening)
+        scale = min(self._guard.speed_scale(sent, step, dt, **at).s, self._guard.speed_scale(read, step, dt, **at).s)
         return sent + scale * step
 
 

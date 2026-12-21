@@ -303,11 +303,11 @@ def test_each_yam_arm_stops_at_the_heat_limits_of_its_config(monkeypatch: pytest
         return MagicMock()
 
     monkeypatch.setattr(yam_driver, 'Robot', robot)
-    hotter = {'heat_limits.rotor_stop_c': 85.0, 'heat_limits.resume_c': 55.0}
+    hotter = {'heat_limits.rotor_stop_c': 80.0, 'heat_limits.resume_c': 55.0}
     embodiment.yam_bimanual.override(cameras={}, **hotter).instantiate()
     roboarm.yam.override(channel='can2', **hotter).instantiate()
 
-    expected = yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=55.0)
+    expected = yam_heat.HeatLimits(rotor_stop_c=80.0, mos_stop_c=110.0, resume_c=55.0)
     assert limits == {'can0': expected, 'can1': expected, 'can2': expected}
     assert roboarm.yam_heat_limits.instantiate() == yam_heat.DEFAULT_HEAT_LIMITS
 
