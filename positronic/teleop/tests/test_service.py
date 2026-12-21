@@ -4848,7 +4848,7 @@ def _planes_after_each(steps: list[dict]) -> list[list[dict]]:
         const frame = {
           getViewerPose(refSpace) {
             if (refSpace !== space(session)) throw new Error('The space is not of the session of the frame');
-            return { transform: head };
+            return head;
           },
         };
         player.placeInFrame(xr, frame);
@@ -4881,25 +4881,49 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     return [plane for [plane] in _planes_after_each(steps)]
 
 
-def _head(position: tuple[float, float, float], yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0) -> dict:
+def _head(
+    position: tuple[float, float, float],
+    yaw: float = 0.0,
+    pitch: float = 0.0,
+    roll: float = 0.0,
+    eye_spacing: float | None = None,
+) -> dict:
     """A viewer pose at ``position``, turned by ``yaw`` degrees to the left, then by ``pitch`` degrees up, then by
-    ``roll`` degrees to the left about the line of view. With no turn it looks along minus z."""
+    ``roll`` degrees to the left about the line of view. With no turn it looks along minus z. Its views are a left eye
+    and a right eye ``eye_spacing`` meters apart on the right axis of the head, or for ``None`` one view at the head."""
     turn = geom.Rotation.from_rotvec(np.array([0, np.radians(yaw), 0]))
     rotation = turn * geom.Rotation.from_rotvec(np.array([np.radians(pitch), 0, 0]))
     rotation = rotation * geom.Rotation.from_rotvec(np.array([0, 0, np.radians(roll)]))
     x, y, z, w = rotation.as_quat_xyzw
-    return {'position': dict(zip('xyz', position, strict=True)), 'orientation': {'x': x, 'y': y, 'z': z, 'w': w}}
+    orientation = {'x': x, 'y': y, 'z': z, 'w': w}
+
+    def view(eye: str, right_m: float) -> dict:
+        place = np.asarray(position) + rotation(np.array([right_m, 0.0, 0.0]))
+        return {'eye': eye, 'transform': {'position': dict(zip('xyz', place, strict=True)), 'orientation': orientation}}
+
+    views = (
+        [view('none', 0.0)] if eye_spacing is None else [view('left', -eye_spacing / 2), view('right', eye_spacing / 2)]
+    )
+    return {
+        'transform': {'position': dict(zip('xyz', position, strict=True)), 'orientation': orientation},
+        'views': views,
+    }
 
 
-def _in_front(position: tuple[float, float, float], yaw: float, pitch: float = 0.0) -> dict:
+def _in_front(position: tuple[float, float, float], yaw: float, pitch: float = 0.0, right_m: float = 0.0) -> dict:
     """The place of a panel 2 m along the view of a head at ``position`` that looks ``yaw`` degrees to the left and
-    ``pitch`` degrees up. The panel faces the head, with its top edge level."""
+    ``pitch`` degrees up, moved ``right_m`` meters to its right. The panel faces the head, with its top edge level."""
     yaw, pitch = np.radians(yaw), np.radians(pitch)
     x, y, z = position
     cy, sy, cp, sp = np.cos(yaw / 2), np.sin(yaw / 2), np.cos(pitch / 2), np.sin(pitch / 2)
     return {
         'position': pytest.approx(
-            [x - 2 * np.cos(pitch) * np.sin(yaw), y + 2 * np.sin(pitch), z - 2 * np.cos(pitch) * np.cos(yaw)], abs=1e-9
+            [
+                x - 2 * np.cos(pitch) * np.sin(yaw) + right_m * np.cos(yaw),
+                y + 2 * np.sin(pitch),
+                z - 2 * np.cos(pitch) * np.cos(yaw) - right_m * np.sin(yaw),
+            ],
+            abs=1e-9,
         ),
         'orientation': pytest.approx([cy * sp, sy * cp, -sy * sp, cy * cp], abs=1e-9),
     }
@@ -4988,14 +5012,20 @@ def test_a_switch_between_mono_cameras_keeps_the_headset_panel_in_its_place():
 
 
 @needs_node
-def test_a_stereo_video_shows_each_eye_its_half_with_the_field_of_view_of_the_camera_20_degrees_below_the_horizontal():
+@pytest.mark.parametrize(('eye_spacing', 'offset'), [(0.064, 0.032), (None, 0.0)])
+def test_a_stereo_video_shows_each_eye_its_half_with_the_field_of_view_of_the_camera_20_degrees_below_the_horizontal(
+    eye_spacing: float | None, offset: float
+):
     head = (0, 1.6, 0)
-    steps = [{'video': [2560, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head, yaw=30, pitch=10)}]
+    viewer = _head(head, yaw=30, pitch=10, roll=25, eye_spacing=eye_spacing)
+    steps = [{'video': [2560, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': viewer}]
     left, right = _planes_after_each(steps)[-1]
     assert (left['layer'], left['columns']) == (1, [0, 0.5])
     assert (right['layer'], right['columns']) == (2, [0.5, 1])
+    # Each eye plane is half the eye spacing to its side, on the horizontal axis of the panel
+    assert _place(left) == _in_front(head, 30, -20, right_m=-offset)
+    assert _place(right) == _in_front(head, 30, -20, right_m=offset)
     for eye in (left, right):
-        assert _place(eye) == _in_front(head, 30, -20)
         # 90 degrees wide at 2 m, with the aspect of one eye
         assert (eye['width'], eye['height']) == pytest.approx((4, 2.25))
 
@@ -5003,20 +5033,22 @@ def test_a_stereo_video_shows_each_eye_its_half_with_the_field_of_view_of_the_ca
 @needs_node
 def test_the_columns_beyond_two_eyes_show_to_both_eyes_beside_the_stereo_panel():
     head = (0, 1.6, 0)
-    steps = [{'video': [3000, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head)}]
+    steps = [{'video': [3000, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head, eye_spacing=0.064)}]
     left, right, rest = _planes_after_each(steps)[-1]
     assert (left['columns'], right['columns']) == ([0, 1280 / 3000], [1280 / 3000, 2560 / 3000])
     assert (rest['layer'], rest['columns']) == (0, [2560 / 3000, 1])
     assert (rest['width'], rest['height']) == pytest.approx((2.25 * 440 / 720, 2.25))
-    centre = np.array(left['position']) + [(4 + rest['width']) / 2, 0, 0]
+    centre = np.array(right['position']) + [(4 + rest['width']) / 2, 0, 0]
     assert rest['position'] == pytest.approx(centre.tolist())
 
 
 @needs_node
 def test_a_video_narrower_than_two_eyes_shows_on_one_plane():
-    steps = [{'video': [1280, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head((0, 1.6, 0))}]
+    head = (0, 1.6, 0)
+    steps = [{'video': [1280, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': _head(head, eye_spacing=0.064)}]
     [plane] = _planes_after_each(steps)[-1]
     assert (plane['layer'], plane['columns']) == (0, [0, 1])
+    assert _place(plane) == _in_front(head, 0, -20)
 
 
 @needs_node

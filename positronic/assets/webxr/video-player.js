@@ -70,6 +70,8 @@ export class WebXRVideoPlayer {
         this.rest = null;
         // The `#stereoPlanes` that the planes show, or null for one plane with the whole video
         this.planes = null;
+        // The distance in meters between the eyes of the head at the last place of the plane
+        this.eyeSpacing = 0;
     }
 
     // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js), and the video connection
@@ -190,10 +192,26 @@ export class WebXRVideoPlayer {
         WebXRVideoPlayer.#showColumns(this.rest, ...planes.rest);
         this.leftEye.scale.set(planes.width, planes.height, 1);
         this.rightEye.scale.set(planes.width, planes.height, 1);
-        if (planes.restWidth > 0) {
-            this.rest.scale.set(planes.restWidth, planes.height, 1);
-            this.rest.position.x = (planes.width + planes.restWidth) / 2;
-        }
+        if (planes.restWidth > 0) this.rest.scale.set(planes.restWidth, planes.height, 1);
+        this.#placeEyes();
+    }
+
+    // Each eye plane is half the eye spacing to its side of the centre, so a point at infinity shows at infinity. The
+    // rest is beside the right eye plane
+    #placeEyes() {
+        const half = this.eyeSpacing / 2;
+        this.leftEye.position.x = -half;
+        this.rightEye.position.x = half;
+        if (this.planes !== null) this.rest.position.x = half + (this.planes.width + this.planes.restWidth) / 2;
+    }
+
+    // The distance between the left eye and the right eye of `views` (the views of an `XRViewerPose`), or 0 for views
+    // with no pair of eyes
+    static #eyeSpacing(views) {
+        const eye = side => views.find(view => view.eye === side)?.transform.position;
+        const [left, right] = [eye('left'), eye('right')];
+        if (left === undefined || right === undefined) return 0;
+        return Math.hypot(right.x - left.x, right.y - left.y, right.z - left.z);
     }
 
     // The key prefix of the tilt that `localStorage` keeps for each camera
@@ -248,12 +266,14 @@ export class WebXRVideoPlayer {
         this.recenter();
     }
 
-    // `head` is the pose of the viewer in this frame. The plane keeps its place in the room until a recenter
+    // `head` is the `XRViewerPose` of this frame. The plane keeps its place in the room until a recenter
     update(head) {
         if (!this.videoGroup || this.placed) return;
-        const { position, orientation } = WebXRVideoPlayer.#panelInFront(head, this.tiltDeg);
+        const { position, orientation } = WebXRVideoPlayer.#panelInFront(head.transform, this.tiltDeg);
         this.videoGroup.position.set(position.x, position.y, position.z);
         this.videoGroup.quaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
+        this.eyeSpacing = WebXRVideoPlayer.#eyeSpacing(head.views);
+        this.#placeEyes();
         this.placed = true;
     }
 
@@ -264,7 +284,7 @@ export class WebXRVideoPlayer {
         const space = xr.getReferenceSpace();
         this.followOrigin(space);
         const head = frame.getViewerPose(space);
-        if (head) this.update(head.transform);
+        if (head) this.update(head);
     }
 
     // A hidden plane keeps its group, so the notice shows in each mode
