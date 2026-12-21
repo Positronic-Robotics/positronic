@@ -551,6 +551,23 @@ def test_a_streamed_joint_target_is_stepped_on_the_straight_joint_line_to_it():
     assert shares[-1, 0] > 0.0
 
 
+def test_a_streamed_joint_target_speeds_up_from_tick_to_tick_at_the_acceleration_cap():
+    arm = FakeArm()
+    driver, _, loop = _driven(arm, pace=trossen_pace.PaceLimits(stream_accel=2.0))
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    arm.goals.clear()
+
+    commands.push(command.JointPosition(HOME + 0.5))
+    for _ in range(10):
+        next(loop)
+
+    path = np.array([HOME, *(goal[:ARM] for goal in arm.goals)])
+    travel = np.diff(path[:, 0])
+    assert np.all(np.diff(travel[travel > 0]) > 0), travel
+
+
 def test_a_joint_target_outside_the_range_is_clipped_to_it_and_said_so(caplog):
     """The second joint has no negative half, and a target below it is held at the limit, not refused. A
     leader pushed past the follower's range carries it as far as the range goes, and says where it stopped."""
