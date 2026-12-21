@@ -1,0 +1,110 @@
+"""A USB foot pedal that presents as a keyboard, read as the controls of the operator."""
+
+import contextlib
+import logging
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import pimm
+from positronic.drivers import vendor_import
+from positronic.teleop.controls import Control, ControlSample
+
+with vendor_import('linuxpy', 'Linux input devices', platforms=('linux',)):
+    # `linuxpy` is in the `hardware` extra, which the type check venv does not install.
+    from linuxpy.input.device import Device  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
+
+# The names of the keys that are down, as the Linux input layer names them, such as `KEY_A`
+KeysDown = Callable[[], set[str]]
+
+
+@dataclass(frozen=True)
+class PedalKey:
+    """One pedal: the key that it sends, as the Linux input layer names it, the control that it gives, and its name for
+    the operator."""
+
+    key: str
+    control: Control
+    name: str
+
+
+@contextlib.contextmanager
+def _grabbed(path: Path) -> Iterator[KeysDown]:
+    """The keys that are down on the pedal at ``path``. The grab keeps its keys from all other programs."""
+    with Device(path, read_write=False) as device:
+        device.grab()
+        yield lambda: {key.name for key in device.active_keys}
+
+
+class Pedal(pimm.ControlSystem):
+    """Each ``1 / hz`` s, send the state of the pedal at ``path`` as a ``ControlSample`` on ``controls``.
+
+    ``pedals`` gives the control of each key. A press is a key that goes down between two reads of one open. While
+    the pedal cannot be read, the reader sends nothing.
+    """
+
+    # How long the reader waits before it opens again a pedal that it cannot read
+    REOPEN_SEC = 1.0
+
+    def __init__(
+        self,
+        path: Path,
+        pedals: Sequence[PedalKey],
+        hz: float = 100.0,
+        open_pedal: Callable[[Path], contextlib.AbstractContextManager[KeysDown]] = _grabbed,
+    ):
+        if not pedals:
+            raise ValueError('a pedal needs at least one key')
+        self._path = path
+        self._pedals = tuple(pedals)
+        self._controls = {pedal.key: pedal.control for pedal in pedals}
+        self._hz = hz
+        self._open = open_pedal
+        self.controls = pimm.ControlSystemEmitter(self)
+
+    def name_of(self, control: Control) -> str | None:
+        """The name of the pedal that gives ``control``, or None when no pedal gives it."""
+        return next((pedal.name for pedal in self._pedals if pedal.control is control), None)
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
+        presses = dict.fromkeys(self._controls.values(), 0)
+        limiter = pimm.RateLimiter(clock, hz=self._hz)
+        reported = False
+        while not should_stop.value:
+            try:
+                with self._open(self._path) as keys_down:
+                    logger.info('The pedal at %s is open', self._path)
+                    reported = False
+                    yield from self._send(keys_down, presses, limiter, should_stop)
+            # rules-allow: swallowed-error — the samples stop while the pedal is out of reach
+            except OSError as exc:
+                if not reported:
+                    logger.error(
+                        'The pedal at %s is not read. The reader opens it again each %g s: %s',
+                        self._path,
+                        self.REOPEN_SEC,
+                        exc,
+                    )
+                    reported = True
+                yield pimm.Sleep(self.REOPEN_SEC)
+
+    def _send(
+        self,
+        keys_down: KeysDown,
+        presses: dict[Control, int],
+        limiter: pimm.RateLimiter,
+        should_stop: pimm.SignalReceiver,
+    ) -> Iterator[pimm.Command]:
+        """Send a sample each tick of ``limiter`` while the pedal is open, and count the presses into ``presses``."""
+        # A key that is down at the open is no press
+        was_down = None
+        while not should_stop.value:
+            down = frozenset(self._controls[key] for key in keys_down() if key in self._controls)
+            if was_down is not None:
+                for control in down - was_down:
+                    presses[control] += 1
+            was_down = down
+            self.controls.emit(ControlSample(down, dict(presses)))
+            yield limiter.wait()

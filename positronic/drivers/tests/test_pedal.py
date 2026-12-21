@@ -1,0 +1,126 @@
+import contextlib
+import logging
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+import pimm
+from pimm.tests.testing import MockClock
+from positronic.drivers import pedal
+from positronic.drivers.pedal import KeysDown, Pedal, PedalKey
+from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.teleop.controls import Control, ControlSample
+from positronic.tests.testing_coutils import RecordingEmitter
+
+PATH = Path('/dev/input/teleop-pedal')
+PEDALS = (
+    PedalKey('KEY_A', Control.CANCEL, 'the left pedal'),
+    PedalKey('KEY_B', Control.CLUTCH, 'the centre pedal'),
+    PedalKey('KEY_C', Control.CONFIRM, 'the right pedal'),
+)
+CLUTCH, CONFIRM, CANCEL = Control.CLUTCH, Control.CONFIRM, Control.CANCEL
+
+
+def _sample(*down: Control, clutch: int = 0, confirm: int = 0) -> ControlSample:
+    return ControlSample(frozenset(down), {CANCEL: 0, CLUTCH: clutch, CONFIRM: confirm})
+
+
+class FakePedal:
+    """A pedal whose keys the test puts down and lifts, and that the test can unplug."""
+
+    def __init__(self):
+        self.down: set[str] = set()
+        self.plugged = True
+        self.opens = 0
+
+    def _keys_down(self) -> set[str]:
+        if not self.plugged:
+            raise OSError(19, 'No such device')
+        return set(self.down)
+
+    @contextlib.contextmanager
+    def open(self, path: Path) -> Iterator[KeysDown]:
+        assert path == PATH
+        if not self.plugged:
+            raise FileNotFoundError(2, 'No such file or directory')
+        self.opens += 1
+        yield self._keys_down
+
+
+class Reader:
+    """The pedal reader on a mock clock, with the samples that it sends."""
+
+    def __init__(self, fake: FakePedal):
+        self.clock = MockClock()
+        self.samples = RecordingEmitter()
+        reader = Pedal(PATH, PEDALS, hz=100.0, open_pedal=fake.open)
+        assert isinstance(reader.controls, pimm.ControlSystemEmitter)
+        reader.controls._bind(self.samples, clock=self.clock)
+        self._loop = reader.run(StopFlag(), self.clock)
+
+    def step(self) -> None:
+        command = next(self._loop)
+        if isinstance(command, pimm.Sleep):
+            self.clock.advance(command.seconds)
+
+    def last(self) -> ControlSample:
+        return self.samples.emitted[-1][1]
+
+
+def test_a_key_gives_one_press_of_its_control_and_holds_it_down_while_it_is_down():
+    fake = FakePedal()
+    reader = Reader(fake)
+    reader.step()
+    fake.down = {'KEY_B'}
+    reader.step()
+    reader.step()
+    assert reader.last() == _sample(CLUTCH, clutch=1)
+    fake.down = set()
+    reader.step()
+    fake.down = {'KEY_B', 'KEY_C', 'KEY_Z'}
+    reader.step()
+    assert reader.last() == _sample(CLUTCH, CONFIRM, clutch=2, confirm=1)
+
+
+def test_a_key_that_is_down_when_the_pedal_opens_is_no_press():
+    fake = FakePedal()
+    fake.down = {'KEY_B'}
+    reader = Reader(fake)
+    reader.step()
+    reader.step()
+    assert reader.last() == _sample(CLUTCH)
+
+
+def test_an_unplugged_pedal_sends_nothing_until_it_opens_again_and_keeps_its_press_counts(
+    caplog: pytest.LogCaptureFixture,
+):
+    fake = FakePedal()
+    reader = Reader(fake)
+    reader.step()
+    fake.down = {'KEY_C'}
+    reader.step()
+    sent = len(reader.samples.emitted)
+    fake.plugged = False
+    with caplog.at_level(logging.ERROR, logger=pedal.__name__):
+        for _ in range(3):
+            reader.step()
+    assert len(reader.samples.emitted) == sent
+    assert len(caplog.records) == 1
+    # The pedal comes back with its key still down, so the key is no new press
+    fake.plugged = True
+    reader.step()
+    reader.step()
+    assert fake.opens == 2
+    assert reader.last() == _sample(CONFIRM, confirm=1)
+
+
+def test_a_pedal_needs_a_key():
+    with pytest.raises(ValueError, match='at least one key'):
+        Pedal(PATH, ())
+
+
+def test_a_control_has_the_name_of_its_pedal():
+    reader = Pedal(PATH, PEDALS[1:])
+    assert reader.name_of(CONFIRM) == 'the right pedal'
+    assert reader.name_of(CANCEL) is None
