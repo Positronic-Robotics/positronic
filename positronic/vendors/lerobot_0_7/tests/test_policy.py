@@ -8,7 +8,7 @@ from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.factory import make_pre_post_processors
 from lerobot.utils.constants import ACTION as LEROBOT_ACTION
-from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
+from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE, TASK
 
 from positronic import keys
 from positronic.policy import keys as policy_keys
@@ -106,7 +106,7 @@ def subtasks(monkeypatch) -> tuple[list[str], list[str], _Clock]:
         return f'subtask {len(questions)}'
 
     def predict_action_chunk(policy, batch, **kwargs):
-        instructions.append(batch['task'][0])
+        instructions.append(batch[TASK][0])
         return predict(policy, batch, **kwargs)
 
     monkeypatch.setattr(ACTPolicy, 'supports_text_generation', lambda _policy: True)
