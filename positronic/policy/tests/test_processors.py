@@ -57,7 +57,6 @@ from positronic.policy.codecs.geometry import ConvertPose
 from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
-    PassObservation,
     RenameObservationFields,
     SelectObservationFields,
     StateObservationCodec,
@@ -2771,8 +2770,9 @@ def test_wire_names_match_the_registered_components():
         'split_action_chunk': SplitActionChunk(),
         'rtc_schedule': RTCScheduleV1(fps=10, call_after_sec=0.5, latency_estimate=DelayEstimate.max().to_spec()),
         'state_observation': StateObservationCodec(state={}),
-        'select_observation_fields': SelectObservationFields(mapping={}),
-        'pass_observation': PassObservation(),
+        'select_observation_fields': SelectObservationFields(
+            mapping={policy_keys.REPLAN_NOW: policy_keys.REPLAN_NOW}, optional=[policy_keys.REPLAN_NOW]
+        ),
         'changes_only': ChangesOnly(['prompt']),
         'rename_observation_fields': RenameObservationFields({'state': 'input'}),
         'absolute_position_action': AbsolutePositionAction(keys.TARGET_EE_POSE, keys.TARGET_GRIP),

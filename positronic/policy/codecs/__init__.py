@@ -29,7 +29,6 @@ from .observation import (
     TASK_FIELD,
     ChangesOnly,
     PackFields,
-    PassObservation,
     RenameObservationFields,
     SelectObservationFields,
     StateObservationCodec,
