@@ -1042,6 +1042,51 @@ def test_a_move_the_servo_holds_short_of_its_tolerance_settles_onto_its_target(w
     assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+class CreepingJoint:
+    """Readings in which joint 6 rests ``gap_rad`` off its command and creeps on at 15 mrad/s, back by 4 mrad at each
+    slip: no window of the still rule is still."""
+
+    JOINT, RATE_RAD_S, SLIP_RAD = 5, 0.015, 0.004
+
+    def __init__(self, rig: Rig, monkeypatch: pytest.MonkeyPatch, gap_rad: float):
+        self.read, self.clock, self.gap_rad = rig.vendor.get_observations, rig.clock, gap_rad
+        monkeypatch.setattr(rig.vendor, 'get_observations', self)
+
+    def __call__(self) -> dict[str, np.ndarray]:
+        obs = self.read()
+        obs[yam._JOINT_POS][self.JOINT] += self.gap_rad + (self.RATE_RAD_S * self.clock.now()) % self.SLIP_RAD
+        return obs
+
+
+def test_a_blocking_move_on_its_target_that_is_not_still_by_the_timeout_arrives_and_names_the_joint(
+    world: pimm.World, rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Joint 6 rests 8 mrad off, inside the 20 mrad tolerance, and moves more than the 2 mrad per 0.2 s of a still
+    arm."""
+    rig.rest()
+    CreepingJoint(rig, monkeypatch, gap_rad=0.008)
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+    _until_answered(rig, answer)
+    assert answer.result() is MoveStatus.ARRIVED
+    assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(YAM_JOINT_NAMES[CreepingJoint.JOINT] in message for message in warnings), warnings
+
+
+def test_a_blocking_move_off_its_target_that_is_not_still_by_the_timeout_faults_and_names_the_joint(
+    world: pimm.World, rig: Rig, monkeypatch: pytest.MonkeyPatch
+):
+    rig.rest()
+    CreepingJoint(rig, monkeypatch, gap_rad=yam.MOVE_SETTLE.tolerance_rad + 0.005)
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+    _until_answered(rig, answer)
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert isinstance(answered.value.__cause__, TimeoutError)
+    assert YAM_JOINT_NAMES[CreepingJoint.JOINT] in str(answered.value.__cause__)
+    assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
+
+
 @pytest.mark.parametrize('distance', [0.5, 1.047, 2.0])
 def test_a_blocking_move_is_paced_by_the_distance_it_travels(world, rig, monkeypatch, distance):
     rig.rest()
