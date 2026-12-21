@@ -54,6 +54,8 @@ GRIPPER_FORCE_CAP = 'gripper_force_cap'
 GRIPPER_GRASP_TUNING = 'gripper_grasp_tuning'
 # The force that an arm's controller holds a stalled gripper with, in newtons, as the controller reports it.
 GRIPPER_STALL_FORCE_LIMIT = 'gripper_stall_force_limit'
+# The motor temperatures at which an arm's driver stops the arm and opens it again, as a dumped ``heat.HeatLimits``.
+HEAT_LIMITS = 'heat_limits'
 
 # The factor in (0, 1] that an arm's controller scales its speed, acceleration and jerk limits with.
 RELATIVE_DYNAMICS_FACTOR = 'relative_dynamics_factor'

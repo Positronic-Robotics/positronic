@@ -132,6 +132,7 @@ STATION_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: True,
     roboarm_keys.COULOMB_FRICTION: [*STATION_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
 }
 I2RT_ARM_META = {
     roboarm_keys.ATTACHMENTS: [],
@@ -140,6 +141,7 @@ I2RT_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: False,
     roboarm_keys.COULOMB_FRICTION: [*I2RT_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
 }
 
 
@@ -7496,7 +7498,22 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
         roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7,
         roboarm_keys.EE_MASS: None,
         roboarm_keys.ATTACHMENTS: [],
+        roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
     }
+
+
+def test_the_arm_meta_carries_the_heat_limits_of_the_config_that_the_arm_runs_with():
+    limits = []
+    for config in (roboarm_cfg.yam, roboarm_cfg.yam.override(**{'heat_limits.rotor_stop_c': 80.0})):
+        rig = Rig(driver=config.instantiate())
+        rig.driver._connect = lambda channel, sim, compensation, vendor=rig.vendor: vendor
+        rig.ready()
+        limits.append(_last(rig.arm_metas)[roboarm_keys.HEAT_LIMITS])
+        rig.loop.close()
+    assert limits == [
+        {'rotor_stop_c': 85.0, 'mos_stop_c': 110.0, 'resume_c': 60.0, 'recheck_s': 60.0},
+        {'rotor_stop_c': 80.0, 'mos_stop_c': 110.0, 'resume_c': 60.0, 'recheck_s': 60.0},
+    ]
 
 
 def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
