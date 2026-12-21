@@ -10,10 +10,4 @@ Install the extra `lerobot_0_7`. It needs Python 3.12 or later:
 uv sync --locked --python 3.13 --extra lerobot_0_7
 ```
 
-`LerobotModel` loads a checkpoint directory and its saved processors. Each session runs its own LeRobot
-`PolicyRunner` over one copy of the weights, and each call returns the whole action chunk.
-
-- `arms` splits each action row into equal parts, one for each arm, in the order of the arms.
-- `subtask_interval` is for a policy that generates text, such as `fineart_vla`. The policy names the next subtask
-  of the task at that interval in seconds, and its actions follow that subtask. The policy also names a new
-  subtask when the task changes.
+`policy.LerobotModel` serves a checkpoint, and its docstring states what a session does.
