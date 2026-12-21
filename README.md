@@ -91,11 +91,12 @@ Positronic supports state-of-the-art foundation models with first-class workflow
 
 **Recommendation**: Start with ACT if you want something quick and low-cost. Progress to GR00T or OpenPI if you need more capable models. Positronic makes switching easy.
 
-### Two LeRobot Versions
+### Three LeRobot Versions
 
-Positronic ships two LeRobot integrations because the ecosystem straddles a format transition:
+Positronic ships three LeRobot integrations because the ecosystem straddles a format transition:
 
 - **LeRobot 0.4.x** (`lerobot-train`, `lerobot-server`, `lerobot-convert`) — latest version with SmolVLA, Diffusion, and ACT support. Uses its own dataset format.
+- **LeRobot 0.7** (`lerobot-0_7-server`) — serves the policy types that only LeRobot 0.7 has, such as FineART-VLA.
 - **LeRobot 0.3.3** (`lerobot-0_3_3-train`, `lerobot-0_3_3-server`, `lerobot-0_3_3-convert`) — stable ACT training. Also provides dataset conversion for **all other vendors** (GR00T, OpenPI) since their training scripts expect the 0.3.3 LeRobot dataset format.
 
 Use `lerobot-convert` for 0.4.x training, `lerobot-0_3_3-convert` for everything else (0.3.3, GR00T, OpenPI).

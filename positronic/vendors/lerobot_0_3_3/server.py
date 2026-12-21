@@ -9,13 +9,13 @@ from lerobot.policies.act.modeling_act import ACTPolicy
 from pimm.logging import init_logging
 from positronic import keys
 from positronic.cfg import codecs
-from positronic.drivers.roboarm.models import TROSSEN_FINGER_TRAVEL, TROSSEN_JOINT_NAMES, EEFrame
+from positronic.drivers.roboarm.models import EEFrame
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import run_with_progress, warmup
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Codec, Sequential
 from positronic.policy import keys as policy_keys
-from positronic.policy.codecs import GripOpening, ResizeMode, TransformImages
+from positronic.policy.codecs import ResizeMode, TransformImages
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.utils.checkpoints import resolve_checkpoint
 from positronic.vendors.lerobot_0_3_3.backbone import register_all
@@ -145,21 +145,13 @@ TROSSEN_STATIONARY_VIEWS = {
 @cfn.config(views=TROSSEN_STATIONARY_VIEWS, fps=30.0, horizon_sec=1.0)
 def trossen_stationary(views: dict[str, str], fps: float, horizon_sec: float | None) -> PolicyDeployment:
     """The two-arm Trossen pipeline. ``views`` maps each image feature of the checkpoint to a camera of the rig."""
-    state = {}
-    for arm in keys.BIMANUAL_ARMS:
-        state[keys.arm_signal(keys.JOINTS, arm)] = len(TROSSEN_JOINT_NAMES)
-        state[keys.arm_channel(keys.GRIP, arm)] = 1
-    obs = codecs.general_obs(
-        state_name='observation.state', state_features=state, image_mappings=views, image_size=(640, 480)
-    )
-    action = codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, len(TROSSEN_JOINT_NAMES))
     return PolicyDeployment(
         local=Sequential(
             TrajectoryPlayer(replan_on_error=True),
             ChunkedSchedule(fps=fps, horizon_sec=horizon_sec),
             TransformImages(640, 480, mode=ResizeMode.BOUND),
         ),
-        codec=GripOpening(TROSSEN_FINGER_TRAVEL, keys.BIMANUAL_ARMS) | (obs & action),
+        codec=codecs.trossen_bimanual(views, (640, 480)),
     )
 
 
