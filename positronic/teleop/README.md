@@ -202,6 +202,22 @@ A Linux service that runs as a user other than the user at the screen shows the 
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
 
+### Control mode
+
+By default, the arm commands of the teleoperator carry no control mode, so each arm runs its native law. The native law
+of the Franka is a stiff position loop. In that loop, the driver keeps the fingers above the bottom side of the
+workspace box, so the teleoperator cannot reach a low or flat object. On a Franka with a workspace box, start the service
+with the DROID impedance:
+
+```bash
+uv run positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE
+```
+
+Each arm command of each session then carries this mode, also after a takeover from a model. The fingers can press as
+far below the bottom side as the box allows. The arm feels softer, and it can follow the hand with more lag. The YAM,
+the Trossen, the SO101 and the Kinova take no control mode, and their drivers refuse a command with one. So do not set
+it on a service that drives them.
+
 ### Contact buzz
 
 The Quest controller of an arm under control buzzes when a contact of the arm starts. A contact starts by the force rule
