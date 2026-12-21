@@ -56,6 +56,7 @@ from pimm.time import EMITTED_WORLD
 from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
+from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.cli.eval.run import main
 from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.episode import Episode
@@ -66,6 +67,7 @@ from positronic.drivers import webxr
 from positronic.drivers.camera import CAMERA_MATRIX, EYE_SIZE, StereoSource
 from positronic.drivers.pedal import PedalPosition
 from positronic.drivers.roboarm import RobotStatus
+from positronic.drivers.roboarm.command import ControlModeType
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webrtc import VideoReport
@@ -588,6 +590,23 @@ class _Grasp(Policy):
         yield
         while True:
             yield Step({keys.TARGET_GRIP: self.grip}, runtime.time_ns + 10_000_000)
+
+
+@pytest.mark.parametrize('mode', [DROID_IMPEDANCE, None], ids=['impedance', 'native_law'])
+@pytest.mark.parametrize('takeover', [False, True], ids=['teleop', 'takeover'])
+def test_each_move_of_the_teleoperator_carries_the_control_mode_of_the_service(
+    socket_path: Path, runtime: Executor, mode: ControlModeType | None, takeover: bool
+):
+    served = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, control_mode=mode)
+    with served, _Headset(served) as headset:
+        operator = _policy(socket_path, takeover=takeover)
+        with _press_in_ready_wait(served, headset, b=1.0):
+            run = runtime.start(Dagger(_Grasp(), operator) if takeover else operator)
+        _drive_until(run, lambda _: served.phase is Phase.RUNNING)
+        headset.press(a=1.0)
+        move = _drive_until(run, _is_move)
+        assert move.commands[keys.ROBOT_COMMAND].mode == mode
+        run.close()
 
 
 def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
@@ -1424,6 +1443,21 @@ def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader
     send(CONFIRM)
     _, end = _drive(run, 2.0, LEADER_OBS)
     assert end is PolicyEnd.COMPLETE
+
+
+def test_each_joint_target_of_a_leader_arm_carries_the_control_mode_of_the_service(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    address = ServedUnixSocket(socket_path)
+    served = TeleopService(address, 60.0, 60.0, HOLD_SEC, leaders=leaders, control_mode=DROID_IMPEDANCE)
+    with served, _pedal(served) as pedal:
+        run = _readied_run(served, pedal, runtime, socket_path, arms='BIMANUAL')
+        pedal.hold(a=1.0)
+        move = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        assert move.commands[ARM_COMMANDS[left]].mode == DROID_IMPEDANCE
+        run.close()
 
 
 def _release_and_hold_a(pedal: _Headset) -> None:

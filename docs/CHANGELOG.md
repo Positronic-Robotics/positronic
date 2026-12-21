@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Teleop
+- `positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE` sets the control mode of each arm command that the teleoperator sends, also in a takeover from a model. With the DROID impedance, the fingers of a Franka can press below the bottom side of its workspace box, as far as the box allows. Before, each command ran under the stiff native law of the arm, which keeps the fingers above that side. The default is the native law, as before ([teleop](../positronic/teleop/README.md#control-mode))
 - The headset page moves the left eye image and the right eye image of a stereo camera from the centre of the panel as each eye is moved from the middle of the eyes. A point far from the camera shows far away, not on the panel 2 m from the head. The page reads the eye positions from the headset each time it places the panel ([teleop](../positronic/teleop/README.md))
 
 ### Datasets

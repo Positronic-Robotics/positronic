@@ -20,6 +20,7 @@ from positronic_model_server.server_wire import ServedAddress, ServedHostPort
 import pimm
 import positronic.cfg.webxr
 from positronic import geom
+from positronic.drivers.roboarm.command import ControlModeType
 from positronic.drivers.webxr import WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
@@ -311,6 +312,7 @@ def serve(
     stereo_pitch_deg: float = 0.0,
     pedal: 'Pedal | None' = None,
     leaders: Mapping[str | None, LeaderArm] | None = None,
+    control_mode: ControlModeType | None = None,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -346,6 +348,9 @@ def serve(
     control off, so its presses must do nothing.
     ``--webxr=None --pedal=@positronic.cfg.hardware.pedal.triple`` takes the controls from a foot pedal in place of
     the headset. A pedal needs ``leaders``: a leader arm for each arm name (`TeleopService`).
+    ``control_mode`` is the control mode of each arm command, for example
+    ``--control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE`` on a Franka. With None, the arm runs its native
+    law. An arm whose driver takes no control mode refuses a command with one.
     """
     # The sender of the samples of the operator
     source = webxr if webxr is not None else pedal
@@ -403,6 +408,7 @@ def serve(
         intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
         leaders=leaders,
         control_names=control_names,
+        control_mode=control_mode,
     )
     bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
     ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
