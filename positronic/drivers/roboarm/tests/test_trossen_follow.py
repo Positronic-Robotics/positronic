@@ -19,6 +19,35 @@ STEP_M = 0.02  # a straight path at 0.2 m/s
 NEAR_M = 0.01  # how much nearer to the pose the posture of the arm may reach than the arm does
 
 
+class _Stream:
+    """A homed driver over a fake arm that takes one Cartesian target a tick, on a clock that ticks at the rate of
+    the loop."""
+
+    def __init__(self):
+        self.arm = FakeArm()
+        self.clock = MockClock()
+        driver, _, self.loop = _driven(self.arm, self.clock)
+        self.commands = ManualCommandReceiver()
+        driver.commands._bind(self.commands)
+        for _ in range(400):
+            self._tick()
+
+    def _tick(self) -> None:
+        next(self.loop)
+        self.clock.advance(1.0 / trossen_driver._HZ)
+
+    def poses(self, poses: list[geom.Transform3D], every: int = 1) -> np.ndarray:
+        """Tick once for each of ``poses``, push the pose of every ``every``-th tick, and return the arm setpoint after
+        each tick."""
+        held = []
+        for i, pose in enumerate(poses):
+            if i % every == 0:
+                self.commands.push(command.CartesianPosition(pose))
+            self._tick()
+            held.append(self.arm.goals[-1][:ARM])
+        return np.asarray(held)
+
+
 def _streamed(path: list[geom.Transform3D]) -> tuple[np.ndarray, np.ndarray]:
     """The setpoint of each tick while the driver follows ``path``, and the joints it holds at the end."""
     poses = [
@@ -97,35 +126,6 @@ def test_a_recorded_path_past_the_reach_of_the_wrist_and_back_moves_the_arm_back
     corners = [geom.Transform3D.from_vector(np.array(row), geom.Rotation.Representation.QUAT) for row in DRAWER]
     path = [pose for start, goal in zip([KIN.fk(HOME), *corners], corners, strict=False) for pose in _line(start, goal)]
     _assert_smooth_and_near(path)
-
-
-class _Stream:
-    """A homed driver over a fake arm that takes one Cartesian target a tick, on a clock that ticks at the rate of
-    the loop."""
-
-    def __init__(self):
-        self.arm = FakeArm()
-        self.clock = MockClock()
-        driver, _, self.loop = _driven(self.arm, self.clock)
-        self.commands = ManualCommandReceiver()
-        driver.commands._bind(self.commands)
-        for _ in range(400):
-            self._tick()
-
-    def _tick(self) -> None:
-        next(self.loop)
-        self.clock.advance(1.0 / trossen_driver._HZ)
-
-    def poses(self, poses: list[geom.Transform3D], every: int = 1) -> np.ndarray:
-        """Tick once for each of ``poses``, push the pose of every ``every``-th tick, and return the arm setpoint after
-        each tick."""
-        held = []
-        for i, pose in enumerate(poses):
-            if i % every == 0:
-                self.commands.push(command.CartesianPosition(pose))
-            self._tick()
-            held.append(self.arm.goals[-1][:ARM])
-        return np.asarray(held)
 
 
 def _around_the_base(degrees: np.ndarray) -> list[geom.Transform3D]:
