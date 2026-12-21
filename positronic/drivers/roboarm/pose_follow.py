@@ -109,6 +109,10 @@ class FollowTuning:
                 raise ValueError(f'a count of steps needs an int of {least} or more, not {count!r}')
 
 
+# The follow defaults
+DEFAULT_FOLLOW = FollowTuning()
+
+
 class _Search(NamedTuple):
     """A search of the postures that runs over ticks, and the arm-base target it searches for."""
 
@@ -184,6 +188,11 @@ class PoseFollow:
         # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the
         # goal of the turn
         self._search: _Search | None = None
+
+    @property
+    def out_of_reach(self) -> bool:
+        """Whether the last search of the postures found the target out of reach of the posture of the arm."""
+        return self._out_of_reach
 
     @property
     def turning(self) -> bool:

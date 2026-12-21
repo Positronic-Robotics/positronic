@@ -47,8 +47,8 @@ from ..arm_state import SixJointState
 from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
 from ..heat import Hold, MissedPark, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
-from ..mjcf_kinematics import IK_POS_TOL, IK_ROT_TOL
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
+from ..pose_follow import DEFAULT_FOLLOW, FollowTuning, PoseFollow
 from .guard import TrossenGuard
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import TrossenKinematics
@@ -94,6 +94,9 @@ _MAX_STEP_RAD = 0.08
 # target drags. Wide enough for the droop, and narrow enough that a target cannot run away from an arm.
 _MAX_STANDOFF_M = 0.08
 _MAX_STANDOFF_RAD = 0.4
+# A folded turn to another posture folds joints 1 to 5 as at rest, which keeps every body of the arm within 0.25 m
+# of the axis of joint 0
+_TUCK = TROSSEN_REST_JOINTS[1:]
 
 
 def _configure(driver: Any, ip: str, timeout_s: float) -> None:
@@ -145,8 +148,12 @@ class _Arm(DriverRun[command.CommandType]):
         stops: StopRule,
         pace: PaceLimits,
         guard: TrossenGuard | None = None,
+        follow: FollowTuning = DEFAULT_FOLLOW,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
+        self._follow_tuning = follow
+        self._follow: PoseFollow | None = None  # None while no stream of Cartesian targets runs
+        self._follow_cut_counted = False  # whether the guard counted a cut of the followed joints since a command
         self._stops = stops
         self.fingers = fingers
         self._guard = guard
@@ -294,7 +301,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._note_link(self.clock.now())
             return
         self.controlled = True
-        self._anchor = None  # wherever the arm is now is what a Cartesian target steps on from
+        self._anchor = self._follow = None  # wherever the arm is now is what a Cartesian target steps on from
         self._travel_to = None  # and nothing is owed the rest of a travel across a new session
         self._arm_unsent, self._grip_unsent = True, True
         self.write()
@@ -371,18 +378,21 @@ class _Arm(DriverRun[command.CommandType]):
             self._finger_target, self._grip_unsent = finger, True
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
-        target = self._pace.stream_step(self._target, self.q, self._wanted, self._guard)
+        top = self._follow_tuning.turn_speed_rad_s if self._follow is not None and self._follow.turning else None
+        target = self._pace.stream_step(self._target, self.q, self._wanted, self._guard, top)
         if not np.array_equal(target, self._target):
             self._target, self._arm_unsent = target, True
 
     @property
     def asked_pose(self) -> geom.Transform3D:
-        """The pose the arm was last asked to hold.
+        """The pose the arm was last asked to hold, pulled back to within the standoff of the pose it reads.
 
         Not the pose it reads: it stands off from what it is given. A step measured from the reading and
         solved from the joints last asked for spans that standoff, and asks for a jump a step never needs.
+        The standoff is bounded, so a target cannot run away from an arm that is held up.
         """
-        return self._anchor if self._anchor is not None else self._kin.fk(self._target)
+        asked = self._anchor if self._anchor is not None else self._kin.fk(self._target)
+        return self._towards(self.ee_pose, asked, _MAX_STANDOFF_M, _MAX_STANDOFF_RAD)
 
     @staticmethod
     def _apart(frm: geom.Transform3D, to: geom.Transform3D) -> tuple[float, float]:
@@ -408,11 +418,14 @@ class _Arm(DriverRun[command.CommandType]):
         holds itself up with, and that standoff grows as the arm reaches further out — so a target measured
         from the reading walks itself outwards, further every tick.
 
-        The standoff is bounded instead: the pose stepped on from is first pulled back to within reach of
-        the arm, so a target still cannot run away from one that is held up.
+        The step goes on from ``asked_pose``, inside the standoff. While the target is out of reach of the
+        posture of the arm, or the arm turns to another posture, it goes on from the last pose asked for: the
+        follow holds the arm at the edge of reach, and a search of the postures needs the target itself.
         """
-        anchor = self._towards(self.ee_pose, self.asked_pose, _MAX_STANDOFF_M, _MAX_STANDOFF_RAD)
-        return self._towards(anchor, target, _MAX_STEP_M, _MAX_STEP_RAD)
+        follow = self._follow
+        beyond = follow is not None and (follow.out_of_reach or follow.turning)
+        start = self._anchor if beyond and self._anchor is not None else self.asked_pose
+        return self._towards(start, target, _MAX_STEP_M, _MAX_STEP_RAD)
 
     # TODO(#685): take which kinematics to use as a constructor argument. The controller solves Cartesian
     # goals itself, through `set_cartesian_positions`, and a station may want that path.
@@ -428,16 +441,21 @@ class _Arm(DriverRun[command.CommandType]):
             if solution is None:
                 raise ValueError(f'{pose} is out of reach')
             return solution
+        self._anchor = self._stepped(pose)
+        if self._follow is None:
+            self._follow = PoseFollow(
+                self._kin,
+                self._q_lower,
+                self._q_upper,
+                self._follow_tuning,
+                self.clock,
+                _TUCK,
+                lambda q: False,
+                lambda warning: self.complain(warning, key='target out of reach', level=logging.WARNING),
+            )
         # Followed from the joints last asked for, not from the ones read back: the arm stands off from what
         # it is given, and a follow from the reading would have to cover that standoff too.
-        stepped = self._stepped(pose)
-        solution = self._kin.follow(stepped, self._target, self._q_lower, self._q_upper)
-        # TODO(Positronic-Robotics/internal#1012): hold at the edge of reach with the shared pose pacer, as the YAM does
-        # The next step goes on from the pose the arm is asked for: past the reach of the arm, that is short of
-        # the step, so the target cannot walk on out of reach
-        position, turn = self._kin.miss(stepped, solution)
-        self._anchor = stepped if position < IK_POS_TOL and turn < IK_ROT_TOL else self._kin.fk(solution)
-        return solution
+        return self._follow.step(self._anchor, self._target, True)
 
     def _target_of(self, cmd: command.CommandType, *, streamed: bool = True) -> np.ndarray:
         """The joints ``cmd`` asks the arm to hold, clipped to the range the controller reports."""
@@ -457,7 +475,7 @@ class _Arm(DriverRun[command.CommandType]):
         if isinstance(cmd, command.JointPosition | command.JointDelta):
             # A joint-space target moves the arm off whatever pose a Cartesian stream last asked for, so
             # the anchor the next Cartesian step measures from is where those joints put the end effector.
-            self._anchor = None
+            self._anchor = self._follow = None
         clipped = np.clip(target, self._q_lower, self._q_upper)
         # The nearest joints the arm can hold are still worth moving to -- a leader pushed past the
         # follower's range should carry it as far as the range goes -- but the operator hears about it.
@@ -475,9 +493,10 @@ class _Arm(DriverRun[command.CommandType]):
         """``target``, cut where the guard stops the straight move to it from the setpoint."""
         return target if self._guard is None else self._guard.clip(self._target, target)
 
-    def _guarded(self, target: np.ndarray) -> np.ndarray:
-        """``_clipped`` for the target of a move that the arm takes, which the report of the guard counts."""
-        return target if self._guard is None else self._guard.commit(self._target, target)
+    def _guarded(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
+        """``_clipped`` for the target of a move that the arm takes, which the report of the guard keeps, and with
+        ``count`` counts."""
+        return target if self._guard is None else self._guard.commit(self._target, target, count=count)
 
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
         return np.clip(np.asarray(joints, dtype=np.float64), self._q_lower, self._q_upper)
@@ -497,7 +516,9 @@ class _Arm(DriverRun[command.CommandType]):
         # Composed before `_target_of`, which steps the anchor a delta is measured from, and kept only
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
-        self._wanted = self._guarded(self._target_of(cmd))
+        asked = self._target_of(cmd)
+        self._wanted = self._guarded(asked)
+        self._follow_cut_counted = not np.array_equal(self._wanted, asked)
         self._travel_to = goal
         self._goal_time = _STREAM_GOAL_TIME_S
         self._receipt = receipt
@@ -521,6 +542,15 @@ class _Arm(DriverRun[command.CommandType]):
         except ValueError as exc:
             self._travel_to = None
             self.complain(f'The arm at {self.ip} stopped short of {goal}: {exc}', key='travel refused')
+
+    def follow_on(self) -> None:
+        """Follow the pose that a Cartesian stream last asked for one more tick, where a stream runs and no command
+        came. The guard counts the first cut of the followed joints since the last command."""
+        if self._follow is None or self._anchor is None or self._goal_time != _STREAM_GOAL_TIME_S:
+            return
+        asked = self._within_limits(self._follow.step(self._anchor, self._target, False))
+        self._wanted = self._guarded(asked, count=not self._follow_cut_counted)
+        self._follow_cut_counted |= not np.array_equal(self._wanted, asked)
 
     def taking_control(
         self, until: float | None = None, while_faulted: Callable[[], None] = lambda: None
@@ -624,7 +654,7 @@ class _Arm(DriverRun[command.CommandType]):
             target = wanted
         arrived = MoveStatus.ARRIVED if np.array_equal(target, joints) else MoveStatus.BOUNDED
         self._target = self._wanted = target
-        self._anchor = self._travel_to = None
+        self._anchor = self._travel_to = self._follow = None
         self._goal_time = self._pace.move_time(self.q, target)
         self._arm_unsent = True
         logger.info(f'The arm at {self.ip} travels to {what}, in {self._goal_time:.1f} s')
@@ -668,7 +698,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._target = self._wanted = target
             # The arm ends this move where the plan puts it, so that is what the next Cartesian step
             # measures from, and nothing is owed the rest of a travel the move interrupted.
-            self._anchor = self._travel_to = None
+            self._anchor = self._travel_to = self._follow = None
             self._arm_unsent, self._receipt = True, receipt
             arrived = MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED
             self.moves.accept(call, target, self._arrived_tol, self.clock.now(), self._pace.move_timeout_s, arrived)
@@ -780,8 +810,10 @@ class _Arm(DriverRun[command.CommandType]):
             # this one
             except Exception as exc:
                 self.complain(f'{asked} not applied: {exc}', key='setpoint refused')
-        else:
+        elif self._travel_to is not None:
             self.walk()  # a delta asked for a travel, and nothing has superseded it
+        else:
+            self.follow_on()
         self.advance()
         self.write()
         if grip is not None or asked is not None or self.moves.active or self.fingers.active:
@@ -798,7 +830,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._target = self._wanted = self.q
         # Where the arm reads is what the next Cartesian step measures from: it is not where it was asked
         # to be, and nothing is owed the rest of a travel it was stopped in.
-        self._anchor = self._travel_to = None
+        self._anchor = self._travel_to = self._follow = None
         self._goal_time, self._arm_unsent = _STREAM_GOAL_TIME_S, True
         self.write()
 
@@ -891,6 +923,7 @@ class Robot(ParkingArm):
         park_after_idle_s: float | None = 60.0,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         pace: PaceLimits = DEFAULT_PACE_LIMITS,
+        follow: FollowTuning = DEFAULT_FOLLOW,
         connect: Callable[[str], Any] = _connect,
     ) -> None:
         """
@@ -911,9 +944,12 @@ class Robot(ParkingArm):
         :param heat_limits: The motor temperatures at which the driver parks the arm and sets it idle, and opens it
             again: a ready or a recover call takes it home ``recheck_s`` after the stop, once each motor cools.
         :param pace: The speed of a streamed setpoint and of a planned move, and how the fingers brake short of open.
+        :param follow: How the arm follows a streamed Cartesian target, holds at the edge of reach, and turns to
+            the IK answer in another posture. A turn moves no joint faster than ``pace`` allows.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
+        self._follow_tuning = follow
         self._home_joints = np.asarray(home_joints, dtype=np.float64)
         if self._home_joints.shape != (_ARM_JOINTS,) or not np.all(np.isfinite(self._home_joints)):
             raise ValueError(f'home_joints {home_joints} are not six finite joints')
@@ -998,6 +1034,7 @@ class Robot(ParkingArm):
                     self._stops,
                     self._pace,
                     guard,
+                    self._follow_tuning,
                 )
                 session.enter_context(arm)
             except Exception as exc:
