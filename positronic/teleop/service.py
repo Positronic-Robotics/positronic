@@ -1273,7 +1273,7 @@ class TeleopService:
             name = self._arm_name(arm)
             clutch = self._clutch_names[RIGHT if self.leaders else ARM_CONTROLLERS[arm]]
             if self.leaders:
-                to_off = f'press {KeyClutch.KEY}' if snapshot.key_held else f'release {clutch}'
+                to_off = 'press Space' if snapshot.key_held else f'release {clutch}'
                 to_on = f'hold {clutch}'
             else:
                 to_off, to_on = clutch, clutch

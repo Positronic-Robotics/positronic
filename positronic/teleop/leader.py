@@ -66,9 +66,6 @@ class KeyClutch:
     later, so the operator can walk from the key to the leader arms. The next press releases it at once, also in the
     countdown."""
 
-    # The key of the operator window that presses the clutch
-    KEY = 'Space'
-
     def __init__(self, delay_sec: float):
         check_finite_nonnegative(delay_sec, 'delay_sec')
         self._delay_ns = round(delay_sec * 1e9)
