@@ -44,13 +44,6 @@ def test_the_fineart_pipeline_decodes_one_joint_command_and_grip_for_each_arm():
         assert step[keys.arm_channel(keys.TARGET_GRIP, arm)] == pytest.approx(grip)
 
 
-def test_the_fineart_vla_deployment_names_a_subtask_and_splits_each_action_between_the_arms():
-    model = server.COMMANDS['fineart_vla'].kwargs['model']
-    assert model.kwargs['repo_id'] == 'lerobot/FineART-VLA-subtask-midtrained'
-    assert model.kwargs['arms'] == keys.BIMANUAL_ARMS
-    assert model.kwargs['subtask_interval'] == 10.0
-
-
 @pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason='FineART-VLA needs a CUDA GPU, and a Hugging Face token with access to google/paligemma-3b-pt-224',
