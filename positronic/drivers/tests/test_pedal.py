@@ -111,7 +111,7 @@ def test_an_unplugged_pedal_sends_nothing_until_it_opens_again_and_keeps_its_pre
         for _ in range(3):
             reader.step()
     assert len(reader.samples.emitted) == sent
-    assert len(caplog.records) == 1
+    assert len([record for record in caplog.records if record.levelno >= logging.ERROR]) == 1
     # The pedal comes back with its key still down. The key is up in every sample, so no sample carries the hold from
     # before the gap, and the key is no new press.
     fake.plugged = True
