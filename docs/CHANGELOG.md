@@ -5,6 +5,9 @@
 ### Teleop
 - The headset page moves the left eye image and the right eye image of a stereo camera from the centre of the panel as each eye is moved from the middle of the eyes. A point far from the camera shows far away, not on the panel 2 m from the head. The page reads the eye positions from the headset each time it places the panel ([teleop](../positronic/teleop/README.md))
 
+### Datasets
+- A signal writer keeps the times of its unwritten rows in int64 arrays, not in lists of Python integers. A full pass of the garbage collector stops each thread of the process. It visited each of these times, so it took longer as an episode went on. Now it does not visit them, and the write of a chunk does not convert each time from a Python integer. The files that the writers write do not change
+
 ### Hardware
 - A YAM move to a joint target, and the move to the start pose, end at the settle timeout when each joint stayed within the tolerance of the target for `still_time_s` but the arm is not still. The driver logs a warning that names the joint that moved most, how far and how fast. Before, the move failed, and the arm read ERROR until a recover. A move that is out of the tolerance at the timeout still fails, and its error names that joint too. A park still ends only on a still arm, because the shutdown cuts the torque after it. `SettleTuning.arrive_on_goal_at_timeout` sets the rule for each tuning
 
