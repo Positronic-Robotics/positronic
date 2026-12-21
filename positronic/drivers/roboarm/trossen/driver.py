@@ -170,6 +170,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._fault_upper = np.array([limit.position_max + limit.position_tolerance for limit in limits])
         self._pace = Pace(
             np.array([limits[i].velocity_max for i in range(_ARM_JOINTS)]),
+            self._q_lower,
+            self._q_upper,
             float(limits[_GRIPPER_JOINT].velocity_max),
             float(limits[_GRIPPER_JOINT].position_max),
             _HZ,
