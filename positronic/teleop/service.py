@@ -178,13 +178,15 @@ class ControlMap:
 
     def _new_presses(self, sample: ControlSample, now_ns: int) -> dict[Control, int]:
         """Record the state of the controls, and return the number of presses of each control since the previous
-        sample. A sample of a device that counts again, or with a count that went down, presses nothing."""
-        for control in sample.presses:
-            if control not in sample.down:
-                self._down_since.pop(control, None)
-                self._used.discard(control)
-            elif control not in self._down_since:
-                self._down_since[control] = now_ns
+        sample. A sample of a device that counts again, or with a count that went down, presses nothing. A control that
+        is down across a restart of its device holds only after it goes up."""
+        for control in self._down_since.keys() - sample.down:
+            del self._down_since[control]
+            self._used.discard(control)
+        for control in sample.down - self._down_since.keys():
+            self._down_since[control] = now_ns
+        if sample.restarted:
+            self._used.update(self._down_since)
         previous, self._presses = self._presses, sample.presses
         if previous is None or sample.restarted or previous.keys() != sample.presses.keys():
             return {}

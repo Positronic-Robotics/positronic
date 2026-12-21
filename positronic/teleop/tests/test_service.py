@@ -260,6 +260,17 @@ class TestControlMap:
         assert controls.events(_controls(CANCEL), 300_000_000) == [Event.GIVE_UP]
         assert controls.events(_controls(CANCEL), 600_000_000) == []
 
+    def test_a_control_that_a_sample_leaves_out_is_up_and_does_not_hold(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        assert controls.events(ControlSample(frozenset(), {CLUTCH: 0}), 300_000_000) == []
+
+    def test_a_control_that_is_down_across_a_restart_of_its_device_holds_only_after_it_goes_up(self):
+        controls = _map()
+        assert controls.events(_controls(CONFIRM), 0) == []
+        assert controls.events(_controls(CONFIRM, restarted=True), 300_000_000) == []
+        assert controls.events(_controls(CONFIRM), 600_000_000) == []
+
     def test_a_press_that_went_down_and_up_between_two_samples_turns_control_on(self):
         assert _map().events(_controls(presses={CLUTCH: 1}), 0) == [Event.CLUTCH]
 
