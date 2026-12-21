@@ -495,6 +495,14 @@ class _ArmHold:
         self.state = _Hold.HELD
 
 
+class _SettleReading(NamedTuple):
+    """One reading of the chain after the ramp of a settle pass."""
+
+    elapsed: float  # seconds since the pass started
+    joints: np.ndarray
+    on_goal: bool
+
+
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
@@ -1305,23 +1313,23 @@ class _Arm(DriverRun[command.CommandType]):
         obs: dict[str, np.ndarray],
         goal: np.ndarray,
         grip: float,
-        window: deque[tuple[float, np.ndarray, bool]],
+        window: deque[_SettleReading],
         elapsed: float,
         tuning: SettleTuning,
     ) -> MoveStatus:
         """ARRIVED, with a warning, where ``tuning.arrive_on_goal_at_timeout`` holds and the chain stayed on ``goal``
         for ``still_time_s``; else raise the ``TimeoutError``. Both name the joint that moved most in ``window``."""
-        spread = np.ptp(np.stack([q for _, q, _ in window]), axis=0)
+        spread = np.ptp(np.stack([reading.joints for reading in window]), axis=0)
         joint = int(np.argmax(spread))
-        span_s = window[-1][0] - window[0][0]
+        span_s = window[-1].elapsed - window[0].elapsed
         speed = spread[joint] / span_s if span_s > 0 else 0.0
         moved = (
             f'{YAM_JOINT_NAMES[joint]} moved {spread[joint]:.4f} rad in {span_s:.3f}s ({speed:.4f} rad/s), and a still '
             f'joint moves at most {tuning.still_position_rad:.4f} rad in {tuning.still_time_s:g}s'
         )
         joint_error = np.max(np.abs(obs[_JOINT_POS] - goal))
-        stayed_on_goal = window[0][0] <= elapsed - tuning.still_time_s and all(on_goal for _, _, on_goal in window)
-        if not (tuning.arrive_on_goal_at_timeout and stayed_on_goal):
+        full_window = window[0].elapsed <= elapsed - tuning.still_time_s
+        if not (tuning.arrive_on_goal_at_timeout and full_window and all(reading.on_goal for reading in window)):
             raise TimeoutError(
                 f'joint error {joint_error:.4f} rad (tolerance {tuning.tolerance_rad:.4f}) after {elapsed:g}s; '
                 f'target={goal}, measured={obs[_JOINT_POS]}, '
@@ -1369,8 +1377,9 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> Generator[pimm.Command, None, tuple[dict[str, np.ndarray], MoveStatus] | None]:
         """Ramp to ``reference``, wait until the chain is still, and return the reading and how the pass ended:
         ARRIVED on ``goal``, or GAVE_UP still and short of it. The ramp starts at the joints sent, which a stream
-        before it brought to rest, so that no command moves the arm back to where it reads. ``_end_at_timeout`` ends a
-        pass that is not still by the timeout.
+        before it brought to rest, so that no command moves the arm back to where it reads. With
+        ``tuning.arrive_on_goal_at_timeout``, a chain on ``goal`` for ``still_time_s`` at the timeout arrives, still or
+        not.
 
         The chain is still when each joint's position spans at most ``still_position_rad`` over ``still_time_s``.
         The velocity readings are not used: a real chain reports speed spikes at rest. Return None on a stop.
@@ -1380,7 +1389,7 @@ class _Arm(DriverRun[command.CommandType]):
         travel_s = max(tuning.min_ramp_s, float(np.max(np.abs(reference - start))) / tuning.max_speed_rad_s)
         # When the joints sent reach ``reference``: later than ``travel_s`` where an obstacle held them back
         ramp_end_s = None
-        window: deque[tuple[float, np.ndarray, bool]] = deque()  # (elapsed, joints, on goal) since the ramp ended
+        window: deque[_SettleReading] = deque()  # the readings since the ramp ended
         started = self.clock.now()
         while True:
             if self.should_stop.value and interrupt_on_stop:
@@ -1395,17 +1404,17 @@ class _Arm(DriverRun[command.CommandType]):
             ramp_end = min(2 * travel_s, elapsed if ramp_end_s is None else ramp_end_s)
 
             if elapsed >= travel_s:
-                window.append((
-                    elapsed,
-                    np.asarray(obs[_JOINT_POS], dtype=np.float64),
-                    self._arrived(obs, goal, grip, tuning),
-                ))
-                while len(window) > 1 and window[1][0] <= elapsed - tuning.still_time_s:
+                window.append(
+                    _SettleReading(
+                        elapsed, np.asarray(obs[_JOINT_POS], dtype=np.float64), self._arrived(obs, goal, grip, tuning)
+                    )
+                )
+                while len(window) > 1 and window[1].elapsed <= elapsed - tuning.still_time_s:
                     window.popleft()
                 if self._still(window, elapsed, tuning):
-                    if all(on_goal for _, _, on_goal in window):
+                    if all(reading.on_goal for reading in window):
                         return obs, MoveStatus.ARRIVED
-                    if not window[-1][2]:
+                    if not window[-1].on_goal:
                         return obs, MoveStatus.GAVE_UP
             if elapsed > ramp_end + tuning.settle_timeout_s:
                 return obs, self._end_at_timeout(obs, goal, grip, window, elapsed, tuning)
@@ -1414,11 +1423,11 @@ class _Arm(DriverRun[command.CommandType]):
             yield self.limiter.wait()
 
     @staticmethod
-    def _still(window: deque[tuple[float, np.ndarray, bool]], elapsed: float, tuning: SettleTuning) -> bool:
+    def _still(window: deque[_SettleReading], elapsed: float, tuning: SettleTuning) -> bool:
         """Whether the window spans ``still_time_s`` and each joint's spread is within ``still_position_rad``."""
-        if window[0][0] > elapsed - tuning.still_time_s:
+        if window[0].elapsed > elapsed - tuning.still_time_s:
             return False
-        joints = np.stack([q for _, q, _ in window])
+        joints = np.stack([reading.joints for reading in window])
         return bool(np.all(np.ptp(joints, axis=0) <= tuning.still_position_rad))
 
     def _brake_to_rest(self, grip: float, receipt: CommandReceipt | None) -> Generator[pimm.Command, None, None]:
