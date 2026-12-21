@@ -7511,8 +7511,8 @@ def test_the_arm_meta_carries_the_heat_limits_of_the_config_that_the_arm_runs_wi
         limits.append(_last(rig.arm_metas)[roboarm_keys.HEAT_LIMITS])
         rig.loop.close()
     assert limits == [
-        {'rotor_stop_c': 85.0, 'mos_stop_c': 110.0, 'resume_c': 60.0, 'recheck_s': 60.0},
-        {'rotor_stop_c': 80.0, 'mos_stop_c': 110.0, 'resume_c': 60.0, 'recheck_s': 60.0},
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=80.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
     ]
 
 
