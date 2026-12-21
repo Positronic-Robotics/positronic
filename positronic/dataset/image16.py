@@ -4,6 +4,7 @@ The file has the layout of a ``SimpleSignal`` file, with a binary value column t
 schema metadata has ``VALUE_ENCODING_KEY`` set to ``PNG16``, so a reader knows to decode the values.
 """
 
+from array import array
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from positronic.utils.lazy import LazySequence
 
 from .signal import EncodeThread, IndicesLike, Signal, SignalWriter
 from .time import Time, TimeBounds
-from .vector import ParquetTimeIndex, parquet_write_options, timestamp_table
+from .vector import ParquetTimeIndex, parquet_write_options, stamp_columns, timestamp_table
 
 VALUE_ENCODING_KEY = b'positronic.value_encoding'
 PNG16 = b'png16'
@@ -46,7 +47,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         self._aborted = False
         self._thread: EncodeThread[tuple[np.ndarray, Time]] | None = None
         self._pngs: list[bytes] = []
-        self._timestamps: dict[str, list[int]] = {}
+        self._timestamps: dict[str, array] = {}
         self._writer: pq.ParquetWriter | None = None
 
     def append(self, data: np.ndarray, timestamps: Time) -> None:
@@ -77,7 +78,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
             raise ValueError(f'OpenCV cannot encode a uint16 image of shape {image.shape} as a PNG')
         self._pngs.append(png.tobytes())
         if not self._timestamps:
-            self._timestamps = {name: [] for name in timestamps}
+            self._timestamps = stamp_columns(timestamps)
         for name, coordinate in timestamps.items():
             self._timestamps[name].append(coordinate)
         if len(self._pngs) >= self.chunk_size:
@@ -92,7 +93,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         pngs, timestamps = self._pngs, self._timestamps
         if not pngs:
             return
-        self._pngs, self._timestamps = [], {name: [] for name in timestamps}
+        self._pngs, self._timestamps = [], stamp_columns(timestamps)
         table = self._table(timestamps, pngs)
         if self._writer is None:
             self._writer = pq.ParquetWriter(self.filepath, table.schema, **parquet_write_options(table.schema))

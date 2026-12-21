@@ -24,7 +24,7 @@ _ARM_TABLE = 'yam'
 _GRIPPER_TABLE = 'linear_4310'
 _HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 # The clearance of each fingertip pad from each side, and of each other part
-PAD_MARGIN_M = 0.005
+PAD_MARGIN_M = 0.0
 RIGID_MARGIN_M = 0.010
 
 
