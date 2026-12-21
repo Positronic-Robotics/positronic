@@ -99,7 +99,7 @@ class Pace:
 
     def _stream_limits(self, top: float | None) -> 'sk.RateLimits':
         """The caps of a streamed step: the share of the velocity limit of each joint, and the speed ``top`` where it is
-        given. The arm has no acceleration cap yet."""
+        given. The arm has no acceleration cap."""
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
         speed = self._speed if top is None else np.minimum(self._speed, top)
