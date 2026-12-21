@@ -35,7 +35,7 @@ from platform_client.terms import Program, ProgramEntry, ProgramEntryResponse, T
 
 from positronic.cli import _internal_main as positronic_main
 from positronic.cli.examples import walkthrough
-from positronic.cli.examples.nebius_competition import standings, submit_sample
+from positronic.cli.examples.nebius_competition import standings
 from positronic.cli.examples.nebius_competition.leaderboards import LEADERBOARD_TAG
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -279,13 +279,12 @@ DOCUMENTED_COMMANDS = {
 
 # One command for each entry point runs through a bare `uv`. That proves `uv run` builds the environment for the
 # entry point. The other commands of an entry point use the same environment, so they run in this process.
-FROM_A_CLEAN_ENVIRONMENT = ('account-register', 'walkthrough', 'submit-sample', 'standings-list')
+FROM_A_CLEAN_ENVIRONMENT = ('account-register', 'walkthrough', 'standings-list')
 
 # The function that each entry point of a documented command calls.
 ENTRY_POINTS = {
     'positronic': positronic_main,
     'positronic/cli/examples/walkthrough.py': walkthrough.main,
-    'positronic/cli/examples/nebius_competition/submit_sample.py': submit_sample.main,
     'positronic/cli/examples/nebius_competition/standings.py': standings.main,
 }
 
