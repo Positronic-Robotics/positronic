@@ -318,9 +318,10 @@ yambox_table = box.override(lower=[0.07, -0.60, 0.258], upper=[1.47, 0.60, 0.30]
 yambox_wall_right = box.override(lower=[-0.5, -0.97, 0.0], upper=[1.62, -0.82, 2.5])
 yambox_wall_left = box.override(lower=[-0.5, 0.82, 0.0], upper=[1.62, 0.97, 2.5])
 yambox_wall_front = box.override(lower=[1.47, -0.97, 0.0], upper=[1.62, 0.97, 2.5])
-# The stand of the top camera, 50 mm wide and 30 mm deep, behind the middle of the back edge of the plate. The camera
-# is at 1.19 m, above the reach of the arms.
-yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025, 1.2])
+# The stand of the top camera, 50 mm wide and 30 mm deep, behind the middle of the back edge of the plate. A bracket on
+# its top holds the camera in front of the stand, with the lens at z 1.25 (measured 2026-12-21). The box goes up to the
+# top of the bracket. The bracket and the camera are above the reach of the arms.
+yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025, 1.3])
 # A floor at z 0, 0.30 m under the table top. The floor of the room is lower, and the arm has no work under the table.
 yambox_floor = box.override(lower=[-0.5, -0.97, -0.1], upper=[1.62, 0.97, 0.0])
 # The stand under the plate and the table. Behind the back edge of the plate the stand is not measured, so this box
