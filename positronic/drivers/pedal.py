@@ -97,15 +97,18 @@ class Pedal(pimm.ControlSystem):
         limiter: pimm.RateLimiter,
         should_stop: pimm.SignalReceiver,
     ) -> Iterator[pimm.Command]:
-        """Send a sample each tick of ``limiter`` while the pedal is open, and count the presses into ``presses``."""
-        # A key that is down at the open is no press
+        """Send a sample each tick of ``limiter`` while the pedal is open, and count the presses into ``presses``. A
+        control that is down at the open is up in each sample until it goes up, so no sample holds it across a gap."""
         was_down = None
+        held_at_open: frozenset[Control] | None = None
         while not should_stop.value:
-            down = frozenset(self._controls[key] for key in keys_down() if key in self._controls)
+            pressed = frozenset(self._controls[key] for key in keys_down() if key in self._controls)
+            held_at_open = pressed if held_at_open is None else held_at_open & pressed
+            down = pressed - held_at_open
             if was_down is not None:
                 for control in down - was_down:
                     presses[control] += 1
-            # The first sample after an open is a restart, so a control that is down holds only after it goes up
+            # The first sample after an open is a restart
             self.controls.emit(ControlSample(down, dict(presses), restarted=was_down is None))
             was_down = down
             yield limiter.wait()

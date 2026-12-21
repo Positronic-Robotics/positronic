@@ -83,13 +83,18 @@ def test_a_key_gives_one_press_of_its_control_and_holds_it_down_while_it_is_down
     assert reader.last() == _sample(CLUTCH, CONFIRM, clutch=2, confirm=1)
 
 
-def test_a_key_that_is_down_when_the_pedal_opens_is_no_press():
+def test_a_key_that_is_down_when_the_pedal_opens_is_up_until_it_goes_up_and_down_again():
     fake = FakePedal()
     fake.down = {'KEY_B'}
     reader = Reader(fake)
     reader.step()
     reader.step()
-    assert reader.last() == _sample(CLUTCH)
+    assert reader.last() == _sample()
+    fake.down = set()
+    reader.step()
+    fake.down = {'KEY_B'}
+    reader.step()
+    assert reader.last() == _sample(CLUTCH, clutch=1)
 
 
 def test_an_unplugged_pedal_sends_nothing_until_it_opens_again_and_keeps_its_press_counts(
@@ -107,12 +112,14 @@ def test_an_unplugged_pedal_sends_nothing_until_it_opens_again_and_keeps_its_pre
             reader.step()
     assert len(reader.samples.emitted) == sent
     assert len(caplog.records) == 1
-    # The pedal comes back with its key still down, so the key is no new press
+    # The pedal comes back with its key still down. The key is up in every sample, so no sample carries the hold from
+    # before the gap, and the key is no new press.
     fake.plugged = True
-    reader.step()
-    reader.step()
+    sent = len(reader.samples.emitted)
+    for _ in range(3):
+        reader.step()
     assert fake.opens == 2
-    assert reader.last() == _sample(CONFIRM, confirm=1)
+    assert [sample for _, sample in reader.samples.emitted[sent + 1 :]] == [_sample(confirm=1)] * 2
 
 
 def test_the_first_sample_after_each_open_of_the_pedal_is_a_restart():
