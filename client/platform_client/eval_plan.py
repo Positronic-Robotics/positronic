@@ -36,6 +36,7 @@ from pydantic import (
     SerializationInfo,
     SerializerFunctionWrapHandler,
     StrictBool,
+    StringConstraints,
     field_serializer,
     model_serializer,
     model_validator,
@@ -694,6 +695,9 @@ class Sample(BaseModel):
         return self
 
 
+MAX_PROMPT_CHARS = 500
+
+
 class TaskNode(Cascade, Generic[EndpointForm]):
     """One task of a plan, by its catalogue id, and what this plan changes for it.
 
@@ -702,8 +706,15 @@ class TaskNode(Cascade, Generic[EndpointForm]):
     by its place in the plan's list, not by `task_id`: a plan may carry two nodes of one task.
     """
 
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'prompt')
+
     task_id: TaskRef
     endpoints: list[EndpointForm] | None = Field(default=None, min_length=1)
+    # The instruction the policy gets in each episode of this node, in place of the catalogue task's. The operator
+    # sets the table up as the catalogue task states.
+    prompt: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_PROMPT_CHARS)] | None
+    ) = None
 
     @model_validator(mode='before')
     @classmethod
