@@ -27,14 +27,6 @@ from positronic.policy.codecs.observation import TASK_FIELD
 logger = logging.getLogger(__name__)
 
 
-def _feature_spec(name: str, feature: PolicyFeature) -> FeatureSpec:
-    """The input that a `PolicyRunner` takes for a feature of the checkpoint. Images are channels-last."""
-    if feature.type is FeatureType.VISUAL:
-        channels, height, width = feature.shape
-        return FeatureSpec(name, (height, width, channels), 'uint8', kind='rgb', semantics=feature.type.value)
-    return FeatureSpec(name, tuple(feature.shape), 'float32', semantics=feature.type.value)
-
-
 @dataclass
 class _Session:
     """The runner of one session, and the subtask that its actions follow."""
@@ -52,6 +44,14 @@ class LerobotModel(Model):
     another, in equal parts, and the chunk returns each part as the action of its arm. With ``subtask_interval``, the
     policy names the next subtask of the task at that interval in seconds, and its actions follow that subtask.
     """
+
+    @staticmethod
+    def _feature_spec(name: str, feature: PolicyFeature) -> FeatureSpec:
+        """The input that a `PolicyRunner` takes for a feature of the checkpoint. Images are channels-last."""
+        if feature.type is FeatureType.VISUAL:
+            channels, height, width = feature.shape
+            return FeatureSpec(name, (height, width, channels), 'uint8', kind='rgb', semantics=feature.type.value)
+        return FeatureSpec(name, tuple(feature.shape), 'float32', semantics=feature.type.value)
 
     def __init__(
         self,
@@ -75,7 +75,9 @@ class LerobotModel(Model):
         self._processors = make_pre_post_processors(
             config, pretrained_path=checkpoint, preprocessor_overrides={'device_processor': {'device': device}}
         )
-        self._features = tuple(_feature_spec(name, feature) for name, feature in (config.input_features or {}).items())
+        self._features = tuple(
+            self._feature_spec(name, feature) for name, feature in (config.input_features or {}).items()
+        )
         # Only some policy configs declare the names of their action values. lerobot reads the field the same way.
         names = getattr(config, 'action_feature_names', None) or ()
         shape = tuple(config.action_feature.shape)
