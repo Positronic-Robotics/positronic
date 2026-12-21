@@ -29,7 +29,7 @@ from .controller import (
     grip_of,
     opened,
 )
-from .pace import MOVE_TIMEOUT_S, Pace
+from .pace import Pace
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -62,6 +62,12 @@ class _Arm:
         limits = driver.get_joint_limits()
         self._lower = np.array([limits[i].position_min for i in range(ARM_JOINTS)])
         self._upper = np.array([limits[i].position_max for i in range(ARM_JOINTS)])
+        self._pace = Pace(
+            np.array([limits[i].velocity_max for i in range(ARM_JOINTS)]),
+            float(limits[GRIPPER_JOINT].velocity_max),
+            float(limits[GRIPPER_JOINT].position_max),
+            HZ,
+        )
         self._grip_closed = float(limits[GRIPPER_JOINT].position_min)
         self._grip_travel = float(limits[GRIPPER_JOINT].position_max) - self._grip_closed
         tolerance = min(limits[i].position_tolerance for i in range(ARM_JOINTS))
@@ -145,8 +151,8 @@ class _Arm:
         logger.info(f'The leader at {self._ip} travels to {what}')
         try:
             self._driver.set_arm_modes(trossen_arm.Mode.position)
-            self._driver.set_arm_positions(target.tolist(), Pace.move_time(self.q, target), False)
-            deadline = self._clock.now() + MOVE_TIMEOUT_S
+            self._driver.set_arm_positions(target.tolist(), self._pace.move_time(self.q, target), False)
+            deadline = self._clock.now() + self._pace.move_timeout_s
             while True:
                 yield self.limiter.wait()
                 self.read()

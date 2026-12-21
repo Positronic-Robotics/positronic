@@ -13,7 +13,7 @@ from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import GRIP_TRAVEL_M, FakeArm
 from positronic.drivers.roboarm.trossen import controller as trossen_controller
 from positronic.drivers.roboarm.trossen import leader as trossen_leader
-from positronic.drivers.roboarm.trossen.pace import MOVE_TIMEOUT_S, Pace
+from positronic.drivers.roboarm.trossen.pace import DEFAULT_PACE_LIMITS, MIN_MOVE_TIME_S, MOVE_TIMEOUT_S
 from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import RecordingEmitter
 
@@ -127,7 +127,9 @@ def test_a_move_drives_the_arm_joints_at_the_pace_of_a_planned_move_and_frees_th
 
     assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(bench.arm.arm_goals[-1], START)
-    assert bench.arm.goal_times[-1] == pytest.approx(Pace.move_time(HELD, START))
+    assert bench.arm.goal_times[-1] == pytest.approx(
+        max(MIN_MOVE_TIME_S, np.max(np.abs(START - HELD)) / DEFAULT_PACE_LIMITS.move_speed)
+    )
     np.testing.assert_allclose(bench.joints.emitted[-1][1], START, atol=0.1)
     assert bench.arm.mode is Mode.external_effort
     assert bench.arm.external_efforts[-1] == [0.0] * 7
