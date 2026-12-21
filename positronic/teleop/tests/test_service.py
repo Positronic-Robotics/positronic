@@ -107,7 +107,6 @@ from positronic.teleop.service import (
     TeleopModel,
     TeleopService,
     TrialState,
-    trigger_grip,
 )
 from positronic.teleop.stereo import StereoFeed, connect_stereo_feed, connect_stereo_source
 from positronic.teleop.tests.conftest import TeleopConnection
@@ -220,9 +219,6 @@ class TestHeadsetControls:
         page = Path(package_assets_path('assets/webxr_phone/index.html')).read_text()
         [layout] = re.findall(r'const BUTTON = \{ trigger: (\d+), stick: (\d+), a: (\d+), b: (\d+) \};', page)
         assert tuple(map(int, layout)) == (Button.TRIGGER, Button.STICK, Button.A, Button.B)
-
-    def test_the_trigger_is_the_grip(self):
-        assert trigger_grip(_buttons(trigger=0.7).values) == 0.7
 
 
 class TestControlMap:

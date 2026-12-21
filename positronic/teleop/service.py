@@ -149,11 +149,6 @@ HEADSET_LAYOUT: Mapping[str, Mapping[Control, Button]] = MappingProxyType({
 })
 
 
-def trigger_grip(buttons: Sequence[float]) -> float:
-    """The grip that the trigger of a controller asks for."""
-    return float(buttons[Button.TRIGGER])
-
-
 class ControlMap:
     """The controls of one device as the answers and the events of a session.
 
@@ -1609,7 +1604,7 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
-            trigger = 0.0 if buttons is None else trigger_grip(buttons.values)
+            trigger = 0.0 if buttons is None else float(buttons.values[Button.TRIGGER])
             # Each change of control starts the grip again.
             if clutches or arm not in self._grips:
                 start = robot.grip if self._takeover or arm not in self._grips else self._grips[arm].command
