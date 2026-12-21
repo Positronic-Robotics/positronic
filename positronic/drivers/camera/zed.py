@@ -116,6 +116,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
                         a ``CameraFrame`` that holds the left view and, as the output ``keys.RIGHT_VIEW``, the right
                         view of one grab. The SDK resizes the right view on the GPU. None sends the left view alone. A
                         grab whose right view the SDK does not give sends no frame, and still sends its ``stereo`` pair.
+                        The SDK gives the right view on each grab and does not wait for a teleop session to ask for the
+                        ``stereo`` pair.
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
             model: The model of the camera that the meta names. None names no model.
