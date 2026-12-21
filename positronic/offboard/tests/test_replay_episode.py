@@ -11,6 +11,7 @@ from positronic import geom, keys
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
+from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAMERAS
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -183,6 +184,24 @@ def test_the_replay_of_an_episode_with_no_box_gives_the_policy_no_box():
     play(_episode(), policy, out=lambda _: None)
 
     assert [roboarm_keys.WORKSPACE_BOUNDS in obs for obs in policy.seen] == [False] * 3
+
+
+def test_the_replay_gives_the_policy_the_meta_of_each_camera_of_its_static_meta_under_its_camera_meta_key():
+    policy = _Local()
+    meta = {
+        keys.EXTERIOR_IMAGE: {
+            CAMERA_MATRIX: [[700.0, 0.0, 640.0], [0.0, 700.0, 360.0], [0.0, 0.0, 1.0]],
+            BASELINE: 0.12,
+        },
+        keys.WRIST_IMAGE: {BASELINE: 0.063},
+    }
+
+    play(_episode(static={CAMERAS: meta}), policy, out=lambda _: None)
+
+    assert [
+        {name: obs[keys.camera_meta_of(name)] for name in meta if keys.camera_meta_of(name) in obs}
+        for obs in policy.seen
+    ] == [meta] * 3
 
 
 def test_a_policy_that_states_another_site_than_the_recording_raises():
