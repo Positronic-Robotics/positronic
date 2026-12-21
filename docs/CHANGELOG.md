@@ -10,6 +10,7 @@
 
 ### Hardware
 - A YAM move to a joint target, and the move to the start pose, end at the settle timeout when each joint stayed within the tolerance of the target for `still_time_s` but the arm is not still. The driver logs a warning that names the joint that moved most, how far and how fast. Before, the move failed, and the arm read ERROR until a recover. A move that is out of the tolerance at the timeout still fails, and its error names that joint too. A park still ends only on a still arm, because the shutdown cuts the torque after it. `SettleTuning.arrive_on_goal_at_timeout` sets the rule for each tuning
+- The ZED driver `SLCamera` with a `right_size` sends each frame as a `CameraFrame`: the left view, and the rectified right view of the same grab as the output `keys.RIGHT_VIEW`, in one message, with one capture time. A policy and the record get the right view under `image.<camera>.right`. The SDK resizes the right view to `right_size` on the GPU. A grab whose right view the SDK does not give sends no frame, and still sends its `stereo` pair where a consumer binds it and `stereo_on` is on. The SDK gives the right view on each grab and does not wait for a teleop session to ask for the `stereo` pair. A camera that sends no left view, or a mono camera, refuses `right_size`. With no `right_size`, a frame holds the left view alone, as before. The camera meta states `right_size`.
 
 ## [0.4.20] - 2026-12-21
 
