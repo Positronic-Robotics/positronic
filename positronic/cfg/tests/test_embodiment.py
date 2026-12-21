@@ -31,6 +31,7 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS, bundled_trossen_model
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
+from positronic.drivers.roboarm.trossen import heat as trossen_heat
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.tests import vendor_stubs
@@ -370,6 +371,21 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
 
 
+def test_each_trossen_arm_stops_at_the_heat_limits_of_its_config(monkeypatch: pytest.MonkeyPatch):
+    limits: dict[str, trossen_heat.HeatLimits] = {}
+
+    def robot(ip: str, *_: object, heat_limits: trossen_heat.HeatLimits, **__: object) -> MagicMock:
+        limits[ip] = heat_limits
+        return MagicMock()
+
+    monkeypatch.setattr(trossen_driver, 'Robot', robot)
+    embodiment.trossen.override(cameras={}, **{'heat_limits.rotor_stop_c': 75.0}).instantiate()
+
+    expected = trossen_heat.HeatLimits(rotor_stop_c=75.0, mos_stop_c=80.0, resume_c=60.0)
+    assert limits == {'192.168.1.4': expected, '192.168.1.5': expected}
+    assert roboarm.trossen_heat_limits.instantiate() == trossen_heat.DEFAULT_HEAT_LIMITS
+
+
 def test_the_trossen_arms_park_when_idle_only_between_episodes(monkeypatch: pytest.MonkeyPatch):
     for serial_env, serial in TROSSEN_D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
@@ -506,6 +522,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             '192.168.1.5',
             mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),
             guard=dict.fromkeys(keys.BIMANUAL_ARMS),
+            heat_limits=MagicMock(),
             cameras={},
         ),
         embodiment.bimanual: embodiment.bimanual('bimanual', {side: MagicMock() for side in keys.BIMANUAL_ARMS}, {}),
