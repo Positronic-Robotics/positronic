@@ -258,6 +258,9 @@ class V4l2Camera(pimm.ControlSystem):
             call.set_exception(error)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
+        # 0 runs each OpenCV call on the calling thread, on every OpenCV build. One thread takes less CPU time than a
+        # pool for the colour and the remap of a frame.
+        cv2.setNumThreads(0)
         self._open(clock)
         try:
             while not should_stop.value:

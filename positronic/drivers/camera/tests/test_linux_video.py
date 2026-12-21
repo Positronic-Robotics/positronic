@@ -8,6 +8,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
+import cv2
 import numpy as np
 import pytest
 
@@ -219,6 +220,16 @@ def test_each_yuyv_frame_is_sent_as_an_rgb_image_that_the_recorder_reads(monkeyp
     assert np.ptp(stored) == 0 and abs(int(stored[0, 0, 0]) - GREY) <= 2
     (device,) = fake.devices
     assert device.format == ('capture', WIDTH, HEIGHT, 'YUYV') and device.fps == FPS
+
+
+def test_the_camera_runs_opencv_on_one_thread(monkeypatch: pytest.MonkeyPatch):
+    clock, frames = MockClock(), RecordingEmitter()
+    loop = _camera(monkeypatch, FakeCamera(clock), frames).run(StopFlag(), clock)
+    cv2.setNumThreads(4)
+
+    _drive_to_next_image(loop, clock, frames)
+
+    assert cv2.getNumThreads() == 1
 
 
 def test_a_frame_whose_size_is_not_one_image_is_dropped(monkeypatch):

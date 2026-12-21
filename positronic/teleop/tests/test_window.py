@@ -65,6 +65,9 @@ def test_the_window_says_when_no_trial_waits(window):
         'control': False,
         'cameras': [],
         'tracked': False,
+        'clutch_key': False,
+        'clutch_in': None,
+        'lines': ['Waiting for a trial'],
     }
 
 
@@ -93,7 +96,9 @@ def _ready_from_the_headset(service, waiting) -> None:
 def test_the_window_offers_no_ready(window, waiting):
     assert window.post('/ready').status_code in (404, 405)
     assert 'id="ready"' not in window.get('/').text
-    assert window.get('/status').json()['phase'] == 'ready_wait'
+    status = window.get('/status').json()
+    assert status['phase'] == 'ready_wait'
+    assert status['lines'] == ['Human trial', 'Press B: Ready', 'Press the stick: Cancel']
 
 
 def test_cancel_from_the_window_cancels_the_trial(window, waiting):
@@ -107,6 +112,12 @@ def test_cancel_with_no_trial_that_waits_is_refused(window):
     answer = window.post('/cancel')
     assert answer.status_code == 409
     assert answer.json()['detail'] == 'no trial waits for Ready'
+
+
+def test_the_clutch_key_with_no_trial_that_leader_arms_drive_is_refused(window: TestClient):
+    answer = window.post('/clutch')
+    assert answer.status_code == 409
+    assert answer.json()['detail'] == 'no trial that leader arms drive runs'
 
 
 def test_a_page_on_another_site_cannot_cancel_a_trial(window, waiting):
@@ -187,6 +198,9 @@ def test_a_policy_that_leaves_mid_trial_leaves_no_old_task_in_the_window(window,
         'control': False,
         'cameras': [],
         'tracked': ANY,
+        'clutch_key': False,
+        'clutch_in': None,
+        'lines': ['Waiting for a trial'],
     }
 
 
@@ -210,6 +224,9 @@ def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(win
         'control': False,
         'cameras': [],
         'tracked': ANY,
+        'clutch_key': False,
+        'clutch_in': None,
+        'lines': ['Waiting for a trial'],
     }
 
 

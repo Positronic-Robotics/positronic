@@ -315,9 +315,6 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(frame))
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
-        # 0 runs each OpenCV call on the calling thread, on every OpenCV build. It takes half the CPU time of 8
-        # threads for the colour and the remap.
-        cv2.setNumThreads(0)
         self._maps = rectification_maps(self.calibration, self.rectification)
         if self.stereo.num_bound > 0:
             self._right_maps = rectification_maps(self.calibration, self.rectification, Eye.RIGHT)

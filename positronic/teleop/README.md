@@ -202,6 +202,22 @@ A Linux service that runs as a user other than the user at the screen shows the 
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
 
+### Control mode
+
+By default, the arm commands of the teleoperator carry no control mode, so each arm runs its native law. The native law
+of the Franka is a stiff position loop. In that loop, the driver keeps the fingers above the bottom side of the
+workspace box, so the teleoperator cannot reach a low or flat object. On a Franka with a workspace box, start the service
+with the DROID impedance:
+
+```bash
+uv run positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE
+```
+
+Each arm command of each session then carries this mode, also after a takeover from a model. The fingers can press as
+far below the bottom side as the box allows. The arm feels softer, and it can follow the hand with more lag. The YAM,
+the Trossen, the SO101 and the Kinova take no control mode, and their drivers refuse a command with one. So do not set
+it on a service that drives them.
+
 ### Contact buzz
 
 The Quest controller of an arm under control buzzes when a contact of the arm starts. A contact starts by the force rule
@@ -305,10 +321,11 @@ Conversion for training picks its own keys from the recording.
   the start of the run. While a session that names its camera is open, the window tells the feed to turn the stereo
   pairs on, and the driver then retrieves the second eye. At other times, and while the feed has no connection to
   the service, the pairs are off. So a run with a feed and no stereo session, for example a policy eval, does not
-  retrieve the second eye. While the headset shows that camera, the video has its left eye and its right eye side by
-  side, each with the same text, and the column on the right. The page shows each eye its own half. The image of
-  each eye fills the field of view of the camera, 2 m from the head. Each image is moved from the centre of the panel
-  as its eye is moved from the middle of the eyes, also when the head leans to a side. The page reads the eye
+  retrieve the second eye. A ZED camera whose rig config sets `right_size` still reads the right view on each grab,
+  whatever a teleop session asks. While the headset shows that camera, the video has its left eye and its right eye
+  side by side, each with the same text, and the column on the right. The page shows each eye its own half. The image
+  of each eye fills the field of view of the camera, 2 m from the head. Each image is moved from the centre of the
+  panel as its eye is moved from the middle of the eyes, also when the head leans to a side. The page reads the eye
   positions from the headset each time it places the panel. So a point far from the camera shows far away. When the
   teleoperator selects another camera, the view is mono, and the column shows the left eye of the stereo camera. A
   session that names a stereo camera fails at its start when no stereo pair of it comes within 5 s. A session that

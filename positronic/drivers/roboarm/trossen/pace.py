@@ -94,10 +94,14 @@ class Pace:
         # Where an open lands, which the travel of the fingers ends at; from the fingers a metre inside the limit
         self.grip_open = float(self._fingers.goal_within_range([grip_upper - 1.0], [grip_upper])[0])
 
-    def stream_step(self, sent: np.ndarray, read: np.ndarray, wanted: np.ndarray, guard: ArmGuard | None) -> np.ndarray:
+    def stream_step(
+        self, sent: np.ndarray, read: np.ndarray, wanted: np.ndarray, guard: ArmGuard | None, top: float | None = None
+    ) -> np.ndarray:
         """The joints a streamed setpoint sends this tick toward ``wanted``, from the joints ``sent`` last and read at
-        ``read``: a capped step, which ``guard`` stops or slows and keeps the direction of."""
-        step = np.clip(wanted - sent, -self._step_max, self._step_max)
+        ``read``: a capped step, also to the speed ``top`` in rad/s where it is given, which ``guard`` stops or slows
+        and keeps the direction of."""
+        step_max = self._step_max if top is None else np.minimum(self._step_max, top / self._hz)
+        step = np.clip(wanted - sent, -step_max, step_max)
         if not np.any(step) or guard is None:
             return sent + step
         return guard.step(sent, read, sent + step, 1.0 / self._hz)
