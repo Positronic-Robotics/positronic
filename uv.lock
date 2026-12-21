@@ -5947,7 +5947,7 @@ provides-extras = ["websocket", "grpc"]
 
 [[package]]
 name = "positronic-platform-client"
-version = "0.47.71"
+version = "0.47.72"
 source = { editable = "client" }
 dependencies = [
     { name = "httpx" },
