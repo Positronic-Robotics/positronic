@@ -78,7 +78,7 @@ def test_a_stream_step_after_a_gap_longer_than_a_hold_starts_from_rest():
     pace = _streaming(np.zeros(3), ACCEL)
     path = [pace.stream_step(np.zeros(3), np.ones(3), guard=None, now=tick * TICK) for tick in range(1, 6)]
     sent = path[-1]
-    late = 5 * TICK + trossen_pace.STREAM_REST_AFTER_S + TICK
+    late = 5 * TICK + ACCEL.stream_rest_s + TICK
 
     after_gap = pace.stream_step(np.zeros(3), np.ones(3), guard=None, now=late)
 
@@ -175,6 +175,7 @@ def test_a_smaller_brake_offset_opens_the_fingers_nearer_the_upper_limit():
         {'move_speed': 0.0},
         {'grip_brake': float('nan')},
         {'stream_accel': 0.0},
+        {'stream_rest_s': -1.0},
     ],
 )
 def test_pace_limits_that_reach_the_stand_down_share_or_are_not_finite_and_positive_are_refused(

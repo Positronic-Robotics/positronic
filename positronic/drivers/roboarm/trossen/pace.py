@@ -20,7 +20,6 @@ VELOCITY_HEADROOM = 0.8
 MIN_MOVE_TIME_S = 1.0  # the least goal time of a planned move
 # How long a planned move at the default move speed may take: the whole range of a joint, and time to settle after it
 MOVE_TIMEOUT_S = 15.0
-STREAM_REST_AFTER_S = 0.04  # a streamed step later than this comes after a hold, so it starts from rest
 
 
 @dataclass(frozen=True)
@@ -39,7 +38,8 @@ class PaceLimits:
     brake of the shared rate limiter: at ``grip_brake``, in m/s^2, and with ``grip_brake_offset`` of its speed curve,
     in m/s. An open lands short of the limit by offset^2 / (2 grip_brake) + offset / hz, which is 1 mm at 100 Hz.
 
-    A streamed setpoint changes the speed of each joint by at most ``stream_accel``, in rad/s^2; no cap by default.
+    A streamed setpoint changes the speed of each joint by at most ``stream_accel``, in rad/s^2; no cap by default. A
+    streamed step more than ``stream_rest_s`` after the last one, or after a hold, starts from rest.
     """
 
     commanded_share: float = 0.1
@@ -47,9 +47,10 @@ class PaceLimits:
     grip_brake: float = 2.5
     grip_brake_offset: float = 0.05
     stream_accel: float = math.inf
+    stream_rest_s: float = 0.04
 
     def __post_init__(self) -> None:
-        values = (self.commanded_share, self.move_speed, self.grip_brake, self.grip_brake_offset)
+        values = (self.commanded_share, self.move_speed, self.grip_brake, self.grip_brake_offset, self.stream_rest_s)
         if not all(math.isfinite(value) and value > 0 for value in values):
             raise ValueError(f'{self} needs finite limits above zero')
         if not self.stream_accel > 0:
@@ -89,7 +90,7 @@ class Pace:
         self._speed = velocity_max * limits.commanded_share
         self._range = (lower, upper)
         self._top: float | None = None
-        rest_after = max(STREAM_REST_AFTER_S, 1.0 / hz)
+        rest_after = max(limits.stream_rest_s, 1.0 / hz)
         self._stream: sk.JointStream = sk.JointStream(self._stream_limits(None), rest_after=rest_after)
         self._stream_at = -math.inf  # the time of the last step or hold of the stream, in s
         # The whole finger travel asked for at once is metres a second past the limit, and that faults a joint
