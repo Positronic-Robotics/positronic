@@ -312,6 +312,13 @@ class TestControlMap:
         assert controls.events(_controls(CANCEL), 700_000_000) == []
         assert controls.events(_controls(CONFIRM), 710_000_000) == []
 
+    def test_an_answer_press_that_went_down_and_up_between_two_samples_does_not_stop_the_next_hold(self):
+        controls = _map()
+        assert controls.events(_controls(presses={CONFIRM: 1}), 0, answers=True) == [Event.YES]
+        assert controls.events(_controls(presses={CONFIRM: 1}), 10) == []
+        assert controls.events(_controls(CONFIRM, presses={CONFIRM: 2}), 20) == []
+        assert controls.events(_controls(CONFIRM, presses={CONFIRM: 2}), 320_000_000) == [Event.COMPLETE]
+
     def test_a_device_with_only_the_clutch_gives_only_clutch_events(self):
         controls = ControlMap(HOLD_SEC)
         clutch_only = {CLUTCH: 0}

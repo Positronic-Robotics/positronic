@@ -182,7 +182,7 @@ class ControlMap:
         is down across a restart of its device holds only after it goes up."""
         for control in self._down_since.keys() - sample.down:
             del self._down_since[control]
-            self._used.discard(control)
+        self._used &= sample.down
         for control in sample.down - self._down_since.keys():
             self._down_since[control] = now_ns
         if sample.restarted:
