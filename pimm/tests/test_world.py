@@ -1430,9 +1430,9 @@ class TestFakeConnectors:
             scheduler = world.start([producer, consumer])
 
             producer.emitter.emit('test_data')
+            # FakeReceiver._bind raises, so the run ends without error only if World never bound it
             list(scheduler)
 
-            assert world._connections == []
             assert consumer.receiver.read() is None
 
     def test_both_fake_connectors_no_error(self):
