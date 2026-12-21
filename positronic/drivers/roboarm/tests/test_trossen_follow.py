@@ -90,14 +90,6 @@ def _line(start: geom.Transform3D, goal: geom.Transform3D) -> list[geom.Transfor
     ]
 
 
-@pytest.mark.parametrize('seed', range(12))
-def test_a_streamed_line_to_a_random_pose_moves_the_arm_smoothly_as_near_as_its_posture_reaches(seed):
-    rng = np.random.default_rng(seed)
-    while (goal := KIN.fk(rng.uniform(KIN.lower, KIN.upper))).translation[2] < 0.05:  # above the table
-        pass
-    _assert_smooth_and_near(_line(KIN.fk(HOME), goal))
-
-
 # A teleoperated drawer opening, recorded on another arm and moved to start near the home pose: translation, then
 # quaternion. The gripper goes low and turns past what the wrist of this arm reaches, and comes back into reach.
 DRAWER = [

@@ -32706,16 +32706,6 @@
                 }
             }
         ],
-        "./positronic/drivers/roboarm/tests/test_trossen_follow.py": [
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 96,
-                    "endColumn": 100,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./positronic/drivers/roboarm/tests/test_trossen_guard.py": [
             {
                 "code": "reportMissingParameterType",
