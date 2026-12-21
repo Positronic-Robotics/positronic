@@ -692,7 +692,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.ERROR if self.moves.errored else RobotStatus.AVAILABLE
         q = obs[_JOINT_POS]
         if self._guard is not None:
-            self._guard.record_depth(q)
+            self._guard.record_depth(q, obs[_GRIPPER_POS][0])
         report = None if self._guard is None else self._guard.report
         temperatures = self._temperatures(obs)
         effort = float(obs[_GRIPPER_EFF][0]) if _GRIPPER_EFF in obs else None
@@ -718,12 +718,16 @@ class _Arm(DriverRun[command.CommandType]):
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
         if self._guard is not None:
-            read = self.observations()[_JOINT_POS]
+            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+            obs = self.observations()
+            read = obs[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
-                guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ)
+                opening = sk.Opening(obs[_GRIPPER_POS][0], open_width)
+                guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ, opening)
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
                 joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
@@ -905,7 +909,7 @@ class _Arm(DriverRun[command.CommandType]):
 
         def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
             asked = np.clip(joints, *self._joint_range)
-            guarded = self._guarded(start, asked, count=not self._servo_cut_counted)
+            guarded = self._guarded(start, asked, grip, count=not self._servo_cut_counted)
             self._servo_cut_counted |= not np.array_equal(guarded, asked)
             return guarded
 
@@ -969,7 +973,7 @@ class _Arm(DriverRun[command.CommandType]):
         # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
         # command, so the first cut since each command counts
         asked = np.clip(joints, *self._joint_range)
-        joints = self._guarded(sent, asked, count=not follow.cut_counted)
+        joints = self._guarded(sent, asked, grip, count=not follow.cut_counted)
         follow.cut_counted |= not np.array_equal(joints, asked)
         top = None if follow.turn is None else self._stream.turn_speed_rad_s
         self.command_step_toward(joints, grip, receipt, top)
@@ -1265,20 +1269,23 @@ class _Arm(DriverRun[command.CommandType]):
             ik=lambda pose: self._ik(pose, q),
         )
 
-    def _guarded(self, q: np.ndarray, target: np.ndarray, *, count: bool = True) -> np.ndarray:
+    def _guarded(self, q: np.ndarray, target: np.ndarray, grip: float, *, count: bool = True) -> np.ndarray:
         """``target`` inside the joint range, cut where the guard stops the straight move to it from the joints sent
-        last, or from ``q`` before the first command. The report of the guard keeps it, and with ``count`` counts the
-        cut."""
+        last, or from ``q`` before the first command, while the gripper moves from the measured opening to ``grip``.
+        The report of the guard keeps it, and with ``count`` counts the cut."""
         target = np.clip(target, *self._joint_range)
         if self._guard is None:
             return target
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
         start = q if self._setpoint is None else self._setpoint.q
         others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
-        return self._guard.commit(start, target, others, count=count)
+        opening = sk.Opening(self.observations()[_GRIPPER_POS][0], aperture.flip_grip(grip))
+        return self._guard.commit(start, target, others, count=count, opening=opening)
 
-    def streamed_goal(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray | geom.Transform3D:
-        """The goal of a streamed command: joints, guarded, or an arm-base pose that ``step_toward`` follows. Reject
-        one that is not a finite joint position or a finite pose."""
+    def streamed_goal(self, cmd: command.CommandType, q: np.ndarray, grip: float) -> np.ndarray | geom.Transform3D:
+        """The goal of a streamed command: joints, guarded for the gripper move to ``grip``, or an arm-base pose that
+        ``step_toward`` follows. Reject one that is not a finite joint position or a finite pose."""
         command.require_native_mode(cmd, 'YAM')
         cmd = command.in_base_frame(cmd, self._base_pose)
         pose = command.pose_target(cmd, lambda: self._kin.fk(q))
@@ -1286,7 +1293,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._check_reach(pose)
             return pose.copy()  # the driver keeps the pose it checked, whatever the sender does with its own
         asked = np.clip(self.to_joints(cmd, q), *self._joint_range)
-        return self._guarded(q, asked)
+        return self._guarded(q, asked, grip)
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
@@ -1605,7 +1612,7 @@ class _Arm(DriverRun[command.CommandType]):
             if self._setpoint is not None:
                 self.command_target(self._setpoint.q, self.read_grip(obs), goal=target)
             yield self.limiter.wait()
-            target = self._guarded(q, asked, count=False)  # the first target of the move counted the cut
+            target = self._guarded(q, asked, _OPEN_GRIP, count=False)  # the first target of the move counted the cut
         return target
 
     def sync_move(
@@ -1628,7 +1635,7 @@ class _Arm(DriverRun[command.CommandType]):
             # The stream comes to rest first: the guard checks the move from the joints the ramp starts at, and a hold
             # for the claim does not stop the stream at once
             yield from self._brake_to_rest(_OPEN_GRIP, receipt)
-            target = self._guarded(q, asked)
+            target = self._guarded(q, asked, _OPEN_GRIP)
             target = yield from self._reserved(q, asked, target)
             reference = yield from self._settle_onto(
                 target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
@@ -2309,7 +2316,7 @@ class Robot(ParkingArm):
             serving.idle.commanded(clock.now())
         elif asked is not None:
             with log_failure(asked):
-                serving.goal = arm.streamed_goal(asked, q)
+                serving.goal = arm.streamed_goal(asked, q, serving.grip_target)
                 taken = receipt
             serving.idle.commanded(clock.now())
         elif serving.failed_move is None and serving.idle.due(clock.now(), self._park_after_idle_s):

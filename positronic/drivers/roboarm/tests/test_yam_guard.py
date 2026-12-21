@@ -5,7 +5,7 @@ independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``ya
 import dataclasses
 import itertools
 from collections.abc import Generator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mujoco
 import numpy as np
@@ -13,7 +13,7 @@ import pytest
 
 import pimm
 from pimm.tests.testing import wire_call
-from positronic import keys
+from positronic import geom, keys
 from positronic.cfg import embodiment as embodiment_cfg
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.faults import DeviceFault
@@ -31,6 +31,9 @@ from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, Y
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 from positronic.utils import package_assets_path
+
+if TYPE_CHECKING:
+    from shared_kinematics import Opening
 
 sk = pytest.importorskip('shared_kinematics')
 
@@ -67,6 +70,19 @@ def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived():
     inside = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
     trace = harness.run_case(_one_step(inside, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.answers == [MoveStatus.ARRIVED]
+
+
+# The grip point 0.1 m under the desk top, the grip down and tilted 0.3 rad about x
+TILTED_BELOW_DESK = command.CartesianPosition(
+    geom.Transform3D(np.array([0.65, -0.30, harness.DESK_Z - 0.1]), geom.Rotation.from_euler([np.pi - 0.3, 0.0, 0.0]))
+)
+
+
+def test_a_tilted_closed_gripper_stops_with_its_fingertips_at_the_desk(judge_model: MenagerieYam):
+    case = harness.Case(0, (harness.Step(0.0, harness.Kind.POSE, TILTED_BELOW_DESK, grip=1.0),), harness.Faults(), 4.0)
+    nearest = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), judge_model).nearest
+    assert 'finger' in nearest[harness.DESK_TOP.name].part
+    assert 0.0 <= nearest[harness.DESK_TOP.name].distance < 0.002
 
 
 def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
@@ -458,8 +474,8 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     floor = 0.02  # where the guard holds joint 2, within a park correction of the stop
     step = YamGuard.step
 
-    def held_above_the_stop(guard, sent, read, target, dt):
-        joints = step(guard, sent, read, target, dt).copy()
+    def held_above_the_stop(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
+        joints = step(guard, sent, read, target, dt, opening).copy()
         joints[harness.SAG_JOINT] = max(joints[harness.SAG_JOINT], floor)
         return joints
 
@@ -486,11 +502,11 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
     held_from, held_steps = -0.2, 10  # the guard holds the arm for 10 ticks once joint 1 passes held_from
     step, held = YamGuard.step, []
 
-    def held_for_a_while(guard, sent, read, target, dt):
+    def held_for_a_while(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
         if sent[0] < held_from and len(held) < held_steps:
             held.append(sent)
             return sent.copy()
-        return step(guard, sent, read, target, dt)
+        return step(guard, sent, read, target, dt, opening)
 
     monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
     away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm

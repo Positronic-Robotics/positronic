@@ -38674,40 +38674,6 @@
                 }
             }
         ],
-        "./positronic/drivers/roboarm/tests/test_yam_clearance.py": [
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 78,
-                    "endColumn": 82,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 84,
-                    "endColumn": 89,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 91,
-                    "endColumn": 102,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 92,
-                    "endColumn": 103,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./positronic/drivers/roboarm/tests/test_yam_guard.py": [
             {
                 "code": "reportMissingParameterType",
