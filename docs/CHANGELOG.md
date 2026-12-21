@@ -19,6 +19,9 @@
 ### Vendors
 - `positronic.vendors.foveavla` encodes a FoveaVLA-Single request from a positronic observation, as FoveaVLA's DROID client builds it. `foveavla_obs` fits the left view of `image.exterior` into 224x224 with black bands, sends the left view and the right view (`image.exterior.right`) at 640x360, and takes fx and the stereo baseline from the camera meta, with the joints, the grip and the prompt. It refuses fx at or below 0 and a baseline outside 0.05-0.2 m. Its `meta` names the views, the camera meta, the joints, the grip and the task as needs, so a remote server gets the right view and the camera meta through them. `droid` decodes each step into absolute joint targets, and closes the gripper above 0.5.
 
+### Inference
+- The harness gives the recorder the copy of each updated observation array that the policy reads. Before, it gave the recorder a second copy. Each signal writer of a local dataset takes its own copy, so a policy that writes into its observation does not change the record. The harness still copies each output array of a policy, which the policy can write into after the step
+
 ## [0.4.20] - 2026-12-21
 
 Client 0.47.71 adds the `yam_d405` rig shape: a bimanual YAM with Intel RealSense D405 cameras. A `yam_d405` plan runs each `yam` task. The meta of each camera names the model of the camera. A YAM arm parks and powers off when the rotor of a motor reads 85 C. The release also carries the `image.<camera>.<output>` keys of the outputs of a camera, the outputs of one camera grab in one message, and the meta of each camera for a policy. They also include the heat guard of a Trossen arm, the pace and the idle park of a Trossen rig in its config, and the `remote` session parameter of the teleop service. The depth of a DROID exterior camera moves from `depth.<camera>` to `image.<camera>.depth`. An episode recorded with `depth.<camera>` plays in `replay_episode` with no depth.
