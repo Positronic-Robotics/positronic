@@ -107,8 +107,8 @@ class SessionParams:
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
-    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. The run then
-    also feeds the stereo pair of that camera to the service (`StereoFeed`).
+    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
+    session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
