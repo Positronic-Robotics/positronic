@@ -9,7 +9,16 @@ import numpy as np
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, OpenMetaSource, ZedDriver
+from positronic.drivers.camera import (
+    BASELINE,
+    CAMERA_MATRIX,
+    CAPTURE_TIME,
+    EYE_SIZE,
+    HANDOFF_TIME,
+    OpenMetaSource,
+    StereoSource,
+    ZedDriver,
+)
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -63,7 +72,7 @@ DepthModeName = Literal['none', 'performance', 'quality', 'ultra', 'neural_light
 MAX_UINT16_DEPTH_M = np.iinfo(np.uint16).max / 1000
 
 
-class SLCamera(pimm.ControlSystem, OpenMetaSource):
+class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
     def __init__(
         self,
         serial_number: int | None = None,
@@ -80,6 +89,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         depth_mask: bool = False,
         image_enhancement: bool = False,
         mono: bool = False,
+        model: str | None = None,
     ):
         """
         StereoLabs camera driver.
@@ -101,6 +111,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
             depth_mask: (bool) If True, will also generate image with 0 set to NaNs pixels, and 1 set to valid pixels
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
+            model: The model of the camera that the meta names. None names no model.
         """
         super().__init__()
         if depth_mode not in get_args(DepthModeName):
@@ -127,6 +138,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         self._image_enhancement = image_enhancement
         self._depth_mask_requested = depth_mask
         self._mono = mono
+        self._model_name = model
 
         self.max_depth = max_depth
         self._depth_size = depth_size
@@ -146,12 +158,18 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         self.depth_mask: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._depth_mask_adapter = None  # Lazy init
 
-        # Both rectified views side by side, the left view on the left. The SDK gives them only while it is bound.
+        # Both rectified views side by side, the left view on the left. The SDK gives them only while `stereo` is
+        # bound and `stereo_on` is on.
         self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self._stereo_adapter: NumpySMAdapter | None = None
+        self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
 
-        # The `CAMERA_MATRIX` that the SDK gives at each open of a stereo camera that sends the left or the right view
+        # The `CAMERA_MATRIX` and the `BASELINE` that the SDK gives at each open of a stereo camera that sends the left
+        # or the right view
         self.open_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        # The `CAMERA_MATRIX` and the `EYE_SIZE` of the left eye of `stereo` that the SDK gives at each open of a stereo
+        # camera
+        self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Releases the camera, reboots it and opens it again, where the SDK reboots the model
@@ -172,10 +190,11 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
 
     @property
     def meta(self) -> dict[str, Any]:
-        """The settings that this camera opens with, as JSON values. For the resolution `auto` and the frame rate None,
-        the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
+        """The model of this camera and the settings that it opens with, as JSON values. For the resolution `auto` and
+        the frame rate None, the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
         return {
             'driver': ZedDriver.SDK.value,
+            'model': self._model_name,
             'serial': self._serial_number,
             'resolution': self._resolution_name,
             'fps': self._fps,
@@ -308,15 +327,22 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
         if not self._mono:
             information = camera.get_camera_information()
             self._model = information.camera_model
+            calibration = information.camera_configuration.calibration_parameters
             if self._view_name != 'side_by_side':
-                self.open_meta.emit({CAMERA_MATRIX: self._camera_matrix(information)})
+                lens = calibration.left_cam if self._view_name == 'left' else calibration.right_cam
+                self.open_meta.emit({
+                    CAMERA_MATRIX: self._camera_matrix(lens),
+                    BASELINE: calibration.get_camera_baseline(),
+                })
+            left = calibration.left_cam
+            eye_size = [left.image_size.width, left.image_size.height]
+            self.stereo_meta.emit({CAMERA_MATRIX: self._camera_matrix(left), EYE_SIZE: eye_size})
         self._error = None
         self._near_black_since = None
 
-    def _camera_matrix(self, information: 'sl.CameraInformation') -> list[list[float]]:
-        """The camera matrix of the rectified image of the view, as the SDK calibrated it at this open."""
-        calibration = information.camera_configuration.calibration_parameters
-        lens = calibration.left_cam if self._view_name == 'left' else calibration.right_cam
+    @staticmethod
+    def _camera_matrix(lens: 'sl.CameraParameters') -> list[list[float]]:
+        """The camera matrix of the rectified image of ``lens``, as the SDK calibrated it at this open."""
         return [[lens.fx, 0.0, lens.cx], [0.0, lens.fy, lens.cy], [0.0, 0.0, 1.0]]
 
     def _grab_until_not_torn(self, clock: pimm.Clock) -> GrabOutcome:
@@ -584,7 +610,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource):
 
         if runtime.enable_depth:
             self._emit_depth(camera, capture_ns)
-        if self.stereo.num_bound > 0:
+        if self.stereo.num_bound > 0 and self.stereo_on.value:
             self._emit_stereo(camera, capture_ns)
         return GrabOutcome.SENT
 

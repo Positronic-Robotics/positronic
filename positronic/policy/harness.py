@@ -535,6 +535,15 @@ class Harness(pimm.ControlSystem):
         names = [*embodiment.observations, *embodiment.commands]
         if len(names) != len(set(names)):
             raise ValueError('Observation and command signal names must be distinct')
+        if unowned := sorted(
+            name
+            for name in embodiment.observations
+            if name.startswith(keys.IMAGE_PREFIX) and keys.camera_of(name) not in embodiment.observations
+        ):
+            raise ValueError(
+                f'The observations {unowned} are neither a camera nor an output of a camera that the embodiment '
+                'observes'
+            )
         self._recording_period_ns = round(1e9 / recording_hz)
         self._writer: EpisodeWriter | None = None
         self._recorded_signals: set[str] = set()
@@ -768,7 +777,7 @@ class Harness(pimm.ControlSystem):
                     self._ending_fault = error
             else:
                 emitted_ns = message.time.get(EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL)
-                is_frame = name.startswith(keys.IMAGE_PREFIX)
+                is_frame = keys.is_camera(name)
                 if is_frame:
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
@@ -790,11 +799,13 @@ class Harness(pimm.ControlSystem):
 
         Copy updated arrays because devices may reuse their buffers while inference still reads them.
         Return ``None`` if a required signal has no message, or after the episode read a fault of ``_ENDING_FAULTS``.
-        Raise the ``pimm.SignalError`` a signal carries.
+        Raise the ``pimm.SignalError`` a signal carries, and ``ValueError`` when two observations give one key.
         Conversion errors propagate.
         Put each signal's read and conversion durations into ``step_ms``.
         Record the latest instruction for this episode when a returned observation uses it for the first time.
         Add the workspace box of each arm that holds one, keyed by its joint signal. It is not a recorded signal.
+        Add the meta of each camera of the statics under its camera meta key (``keys.camera_meta_of``). It is not a
+        recorded signal either.
         """
         if (instruction := pimm.value_updated(self.instruction)) is not None:
             self._instruction = instruction
@@ -803,12 +814,14 @@ class Harness(pimm.ControlSystem):
             return None
         inputs: dict[str, Any] = {}
         complete = True
-        for values in self._obs_by_signal.values():
+        for name, values in self._obs_by_signal.items():
             if isinstance(values, pimm.SignalError):
                 # Repeated raises of a cached error must not accumulate traceback frames.
                 raise values.with_traceback(None)
             if values is None:
                 complete = False
+            elif shared := sorted(inputs.keys() & values.keys()):
+                raise ValueError(f'The observation {name} gives the keys {shared}, and another observation gives them')
             else:
                 inputs.update(values)
         if not complete:
@@ -821,6 +834,8 @@ class Harness(pimm.ControlSystem):
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         if (bounds := self._arm_statics().get(WORKSPACE_BOUNDS)) is not None:
             inputs[WORKSPACE_BOUNDS] = bounds
+        for image, meta in self._statics().get(CAMERAS, {}).items():
+            inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
 
     def _step(

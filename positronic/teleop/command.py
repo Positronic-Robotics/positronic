@@ -185,7 +185,7 @@ class Notice(Protocol):
 
 class _PhaseNotice(pimm.ControlSystem):
     """Show the text of each phase in ``texts`` with ``notice`` while the trial that ``state`` gives is in that phase.
-    Each new heads-up shows its text again."""
+    Each new heads-up shows its text again. A trial of a remote teleoperator shows no text."""
 
     def __init__(self, notice: Notice, texts: Mapping[Phase, NoticeText], state: Callable[[], TrialState]):
         self._notice = notice
@@ -205,7 +205,7 @@ class _PhaseNotice(pimm.ControlSystem):
         try:
             while not should_stop.value:
                 state = self._state()
-                text = self._texts.get(state.phase)
+                text = None if state.remote else self._texts.get(state.phase)
                 if text != shown or state.heads_ups != heads_ups:
                     self._switch(shown, text)
                     shown, heads_ups = text, state.heads_ups
@@ -308,7 +308,8 @@ def serve(
     ``AUTH_TOKEN_ENV``, and serves open when that is unset. A run sets the parameters of its session (``SessionParams``)
     in the query of its address.
     ``notice`` shows on this computer while a trial waits for Ready, and in the heads-up of a run that has a teleop
-    episode. ``--notice=None`` turns it off. The heads-up shows for ``heads_up_limit`` seconds at most.
+    episode, unless the session is ``remote``. ``--notice=None`` turns it off. The heads-up shows for
+    ``heads_up_limit`` seconds at most.
     ``cameras`` names the cameras of the station, such as ``'["image.exterior", "image.wrist"]'``. A run whose address
     names no cameras sends these, and the headset page offers them.
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the

@@ -272,10 +272,11 @@ class V4l2Camera(pimm.ControlSystem):
 
 @dataclass(frozen=True)
 class LinuxVideoMeta:
-    """What shapes each image of a `LinuxVideo`: its device node, its stream and the V4L2 controls that each open
-    sets."""
+    """What shapes each image of a `LinuxVideo`: its device node, the model of the camera, its stream and the V4L2
+    controls that each open sets. The model is None where the config does not name it."""
 
     device: Path
+    model: str | None
     width: int
     height: int
     fps: int
@@ -284,16 +285,21 @@ class LinuxVideoMeta:
 
 
 class LinuxVideo(V4l2Camera):
-    """The V4L2 camera at ``device_path``."""
+    """The V4L2 camera at ``device_path``. ``model`` is the model of the camera, and None names no model."""
 
-    def __init__(self, device_path: str, width: int, height: int, fps: int, pixel_format: str):
+    def __init__(
+        self, device_path: str, width: int, height: int, fps: int, pixel_format: str, model: str | None = None
+    ):
         super().__init__(device_path, width, height, fps, pixel_format)
         self.device_path = device_path
+        self.model = model
 
     @property
     def meta(self) -> dict[str, Any]:
         """The `LinuxVideoMeta` of this camera, as JSON values."""
-        meta = LinuxVideoMeta(self._device_node(), self.width, self.height, self.fps, self.pixel_format, self.controls)
+        meta = LinuxVideoMeta(
+            self._device_node(), self.model, self.width, self.height, self.fps, self.pixel_format, self.controls
+        )
         return TypeAdapter(LinuxVideoMeta).dump_python(meta, mode='json')
 
     def _device_node(self) -> Path:

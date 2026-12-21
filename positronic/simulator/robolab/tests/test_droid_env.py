@@ -49,6 +49,7 @@ def droid(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     _stub(monkeypatch, 'robolab.registrations.droid', camera_presets=None)
     _stub(monkeypatch, 'robolab.registrations.droid.auto_env_registrations_jointpos', auto_register_droid_envs=None)
     _stub(monkeypatch, 'robolab.robots.droid', EEF_OFFSET_ROT=None, DroidCfg=None)
+    _stub(monkeypatch, 'robolab.core.utils.isaaclab_compat', as_torch=torch.as_tensor, quat_wxyz_to_isaaclab=None)
     return _load('droid_env', _ROBOLAB_DIR / 'droid_env.py')
 
 

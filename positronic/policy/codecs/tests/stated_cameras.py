@@ -1,7 +1,7 @@
-"""A check that each codec preset of a module states, as needs, each camera that its encoding reads.
+"""A check that each codec preset of a module states, as needs, each camera and camera output that its encoding reads.
 
-Where the needs of a server name an image, the client drops each image that they do not name. Call ``check_presets``
-from the tests of each module of codec presets.
+Where the needs of a server name a camera, the client drops each camera that they do not name, and it drops each output
+of a camera that they do not name. Call ``check_presets`` from the tests of each module of codec presets.
 """
 
 import inspect
@@ -39,7 +39,8 @@ def presets(module: ModuleType) -> dict[str, cfn.Config]:
 
 
 def observation(task: str = DEFAULT_TASK) -> dict[str, Any]:
-    """An observation of every camera and depth key of ``keys``, with the state of a one-arm and of a two-arm rig."""
+    """An observation of every camera of ``keys`` and of the depth of each exterior camera, with the state of a one-arm
+    and of a two-arm rig."""
     rng = np.random.default_rng(0)
     pose = np.array([0.4, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0])
     result: dict[str, Any] = {
@@ -54,10 +55,10 @@ def observation(task: str = DEFAULT_TASK) -> dict[str, Any]:
         result[keys.arm_signal(keys.JOINTS, arm)] = np.zeros(6)
         result[keys.arm_channel(keys.GRIP, arm)] = 0.0
     for name in vars(keys).values():
-        if isinstance(name, str) and name.startswith(keys.IMAGE_PREFIX) and name != keys.IMAGE_PREFIX:
+        if isinstance(name, str) and keys.is_camera(name):
             result[name] = rng.integers(0, 256, (240, 320, 3), dtype=np.uint8)
-    for name in (keys.EXTERIOR_DEPTH, keys.EXTERIOR_DEPTH_2):
-        result[name] = rng.random((240, 320)).astype(np.float32)
+    for camera in (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2):
+        result[keys.camera_output(camera, keys.DEPTH)] = rng.random((240, 320)).astype(np.float32)
     return result
 
 
@@ -80,16 +81,13 @@ def _encodes_as(preset: cfn.Config, data: dict[str, Any], dropped: set[str], exp
     return _same(encoded, expected)
 
 
-def _is_camera(name: str) -> bool:
-    return name.startswith((keys.IMAGE_PREFIX, *keys.ON_ASK_PREFIXES))
-
-
 def unstated_reads(preset: cfn.Config, data: dict[str, Any]) -> list[str]:
-    """The cameras of ``data`` that ``preset`` does not state and whose absence changes its encoding of ``data``."""
+    """The cameras and camera outputs of ``data`` that ``preset`` does not state and whose absence changes its encoding
+    of ``data``."""
     codec = preset.instantiate()
     stated = stated_needs(codec.meta).observations
     expected = codec.encode(data)
-    unstated = sorted(key for key in data if _is_camera(key) and key not in stated)
+    unstated = sorted(key for key in data if keys.camera_of(key) is not None and key not in stated)
     read = [key for key in unstated if not _encodes_as(preset, data, {key}, expected)]
     if not read and not _encodes_as(preset, data, set(unstated), expected):
         return unstated
