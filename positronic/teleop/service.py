@@ -1373,18 +1373,6 @@ class TeleopService:
         not_ready = 'the teleoperator was not ready within the ready limit of the service'
         raise TrialNotStarted(not_ready if tracked_in_wait else f'{not_ready}, and no controller data came in the wait')
 
-    def _limit_cued(self, request: Mapping[str, Any], capped: frozenset[str | None]) -> frozenset[str | None]:
-        """The arms under control that are in ``capped``, or that have a joint within the limit cue of its limit in
-        ``request``; no arm in a session with no limit cue. Hold the lock."""
-        if self._limit_cue is None:
-            return frozenset()
-        cue = self._limit_cue
-        return frozenset(
-            arm
-            for arm, tracker in self._trackers.items()
-            if tracker.on and (arm in capped or np.asarray(request[keys.arm_channel(LIMIT_MARGIN, arm)]).item() < cue)
-        )
-
     class _Grip:
         """The grip command of one arm while its control is on: ``start`` when control came on, until the trigger comes
         within ``catch`` of it or passes it, and then the trigger."""
@@ -1498,6 +1486,18 @@ class TeleopService:
             if joints is not None:
                 element[keys.arm_channel(ACTION, arm)] = joints
         return element
+
+    def _limit_cued(self, request: Mapping[str, Any], capped: frozenset[str | None]) -> frozenset[str | None]:
+        """The arms under control that are in ``capped``, or that have a joint within the limit cue of its limit in
+        ``request``; no arm in a session with no limit cue. Hold the lock."""
+        if self._limit_cue is None:
+            return frozenset()
+        cue = self._limit_cue
+        return frozenset(
+            arm
+            for arm, tracker in self._trackers.items()
+            if tracker.on and (arm in capped or np.asarray(request[keys.arm_channel(LIMIT_MARGIN, arm)]).item() < cue)
+        )
 
     def next_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Take the state of the arms in ``request``, and answer with the element of the next frame: the target of the
