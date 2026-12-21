@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from positronic.drivers.roboarm.guard import ArmGuard
 from positronic.drivers.roboarm.trossen import pace as trossen_pace
 
 VELOCITY_MAX = np.array([1.0, 2.0, 4.0])
@@ -24,10 +25,12 @@ def _streaming(sent: np.ndarray, limits: trossen_pace.PaceLimits = trossen_pace.
     return pace
 
 
-class _Stop:
+class _Stop(ArmGuard):
     """A guard that stops every step."""
 
-    def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
+    def step(
+        self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float, opening: object = None
+    ) -> np.ndarray:
         return sent
 
 
@@ -103,7 +106,7 @@ def test_a_stream_goes_on_from_the_joints_that_the_guard_stops_it_at():
     for tick in range(1, 6):
         pace.stream_step(np.zeros(3), np.ones(3), guard=None, now=tick * TICK)
 
-    stopped = pace.stream_step(np.zeros(3), np.ones(3), guard=_Stop(), now=6 * TICK)  # pyright: ignore[reportArgumentType]
+    stopped = pace.stream_step(np.zeros(3), np.ones(3), guard=_Stop(), now=6 * TICK)
 
     first = _streaming(stopped, ACCEL).stream_step(stopped, np.ones(3), guard=None, now=TICK)
     np.testing.assert_allclose(pace.stream_step(stopped, np.ones(3), guard=None, now=7 * TICK), first)
