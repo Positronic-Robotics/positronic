@@ -4,7 +4,7 @@
 
 ## [0.4.20] - 2026-12-21
 
-Client 0.47.71 adds the `yam_d405` rig shape: a bimanual YAM with Intel RealSense D405 cameras. A `yam_d405` plan runs each `yam` task. The meta of each camera names the model of the camera. A YAM arm parks and powers off when the rotor of a motor reads 85 C. The release also carries changes that have their entries under 0.4.19, but that 0.4.19 does not hold. These are the `image.<camera>.<output>` keys of the outputs of a camera, the outputs of one camera grab in one message, and the meta of each camera for a policy. They also include the heat guard of a Trossen arm, the pace and the idle park of a Trossen rig in its config, and the `remote` session parameter of the teleop service. The depth of a DROID exterior camera moves from `depth.<camera>` to `image.<camera>.depth`. An episode recorded with `depth.<camera>` plays in `replay_episode` with no depth.
+Client 0.47.71 adds the `yam_d405` rig shape: a bimanual YAM with Intel RealSense D405 cameras. A `yam_d405` plan runs each `yam` task. The meta of each camera names the model of the camera. A YAM arm parks and powers off when the rotor of a motor reads 85 C. The release also carries the `image.<camera>.<output>` keys of the outputs of a camera, the outputs of one camera grab in one message, and the meta of each camera for a policy. They also include the heat guard of a Trossen arm, the pace and the idle park of a Trossen rig in its config, and the `remote` session parameter of the teleop service. The depth of a DROID exterior camera moves from `depth.<camera>` to `image.<camera>.depth`. An episode recorded with `depth.<camera>` plays in `replay_episode` with no depth.
 
 | Distribution | Version |
 |---|---|
