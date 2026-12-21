@@ -55,7 +55,7 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
+from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
@@ -2213,30 +2213,73 @@ def test_the_timing_report_reads_the_account_of_the_schedule_from_the_episode_sp
     assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == recorded(eval_keys.HOLD_MAX_MS)
 
 
-def test_a_submitted_call_carries_the_age_of_the_oldest_camera_frame(tmp_path):
-    class SubmitOnce(Policy):
-        def run(self, runtime):
-            yield
-            runtime.submit(lambda: None)
-            while True:
-                yield Step({}, runtime.time_ns + 10_000_000)
+class _SubmitOnce(Policy):
+    def run(self, runtime: Runtime) -> PolicyRun:
+        yield
+        runtime.submit(lambda: None)
+        while True:
+            yield Step({}, runtime.time_ns + 10_000_000)
 
+
+def _age_of_submitted_call(tmp_path: Path, first: str, second: str) -> float:
+    """The observation age of a call that a policy submits 30 ms after ``first`` sends and 20 ms after ``second``."""
     with (
-        _episode_ports(observed=(keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)) as h,
+        _episode_ports(observed=(first, second)) as h,
         telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-obs-age'),
     ):
-        h.device_observations[keys.EXTERIOR_IMAGE].emit(np.zeros(1))
+        h.device_observations[first].emit(np.zeros(1))
         h.world.clock.advance_to_ns(10_000_000)
-        h.device_observations[keys.WRIST_IMAGE].emit(np.zeros(1))
+        h.device_observations[second].emit(np.zeros(1))
         h.world.clock.advance_to_ns(30_000_000)
         h.observation.emit(1)
-        h.caller(Rollout(Task('move', None), SubmitOnce(), None))
+        h.caller(Rollout(Task('move', None), _SubmitOnce(), None))
         next(h.loop)
         h.world.request_stop()
         list(h.loop)
     spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
     [submit] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
-    assert submit.attrs[telemetry_keys.ATTR_OBS_AGE_MS] == pytest.approx(30.0)
+    return submit.attrs[telemetry_keys.ATTR_OBS_AGE_MS]
+
+
+def test_a_submitted_call_carries_the_age_of_the_oldest_camera_frame(tmp_path: Path):
+    assert _age_of_submitted_call(tmp_path, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE) == pytest.approx(30.0)
+
+
+def test_an_output_of_a_camera_on_a_port_of_its_own_is_not_a_camera_frame(tmp_path: Path):
+    depth = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
+    assert _age_of_submitted_call(tmp_path, depth, keys.EXTERIOR_IMAGE) == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize(
+    'name',
+    [
+        keys.camera_output(keys.WRIST_IMAGE, keys.DEPTH),
+        f'{keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)}.{keys.DEPTH}',
+        keys.IMAGE_PREFIX,
+    ],
+    ids=['output-of-no-observed-camera', 'three-segments', 'no-camera-name'],
+)
+def test_a_harness_refuses_an_image_observation_that_is_no_camera_and_no_output_of_an_observed_camera(name: str):
+    with pytest.raises(ValueError, match=re.escape(name)):
+        with _episode_ports(observed=(keys.EXTERIOR_IMAGE, name)):
+            pass
+
+
+def test_two_observations_that_give_one_key_fail_the_first_step():
+    class Move(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            yield
+            while True:
+                yield Step({MOTOR: 1}, runtime.time_ns + 100_000_000)
+
+    shared = f'{POSITION}.shared'
+    with _episode_ports(observed=(shared,)) as h:
+        h.observation.emit({'': 1, shared.removeprefix(POSITION): 2})
+        h.device_observations[shared].emit(3)
+        answer = h.caller(Rollout(Task('move', 2.0), Move(), None))
+        with pytest.raises(ValueError, match=re.escape(f"['{shared}']")):
+            _until_answered(h, answer)
+        assert h.commands.values == []
 
 
 def test_a_step_span_carries_the_age_of_each_camera_frame_in_two_parts(tmp_path):

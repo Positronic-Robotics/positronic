@@ -3,6 +3,8 @@ import pytest
 
 from positronic import keys
 from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
+from positronic.policy.codecs.tests.stated_cameras import check_presets
+from positronic.policy.needs import stated_needs
 from positronic.vendors.galaxea import codecs, protocol
 
 
@@ -88,6 +90,12 @@ def test_camera_keys_are_configurable(observation):
     assert encoded[protocol.IMAGES][protocol.WRIST_IMAGE].shape == (3, 4, 5)
 
 
+def test_the_droid_codec_states_the_cameras_that_it_reads_as_needs():
+    assert stated_needs(codecs.droid().meta).observations == (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)
+    configured = codecs.DroidCodec(exterior_camera='front', wrist_camera='hand')
+    assert stated_needs(configured.meta).observations == ('front', 'hand')
+
+
 @pytest.mark.parametrize('image', [np.zeros((2, 2), dtype=np.uint8), np.zeros((2, 2, 3)), np.zeros((0, 2, 3))])
 def test_invalid_camera_input_fails(observation, image):
     observation[keys.WRIST_IMAGE] = image
@@ -112,3 +120,7 @@ def test_full_chunk_uses_droid_control_mode(observation):
         assert action[keys.ROBOT_COMMAND].mode == DROID_IMPEDANCE
         assert action[keys.TARGET_GRIP] == pytest.approx(1.0 if 1 - i / 31 > 0.8 else 1 - i / 31, abs=1e-7)
     assert codec.encode(observation)[protocol.FREQUENCY] == 10
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)

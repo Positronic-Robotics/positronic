@@ -2,7 +2,6 @@ import dataclasses
 import hashlib
 import importlib.util
 import logging
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -124,6 +123,8 @@ class _ArmState:
     deepest: dict[str, float] = field(default_factory=dict)
     committed_target: np.ndarray | None = None
     robot_mode: _MemberFromCpp = field(default_factory=lambda: _MemberFromCpp(franka.pf.RobotMode.Idle))
+    reference_braked_ticks: np.ndarray = field(default_factory=lambda: np.zeros(7, dtype=np.int64))
+    reference_band_clamps: np.ndarray = field(default_factory=lambda: np.zeros(7, dtype=np.int64))
 
 
 class _SideKind(Enum):
@@ -184,6 +185,9 @@ class FakeArm:
     recovery takes the arm out of ``Reflex``. ``during_recovery``, once set, runs inside each ``recover_from_errors``,
     as the time that a recovery blocks the caller. ``recover_waits_for``, once set, is an event that
     ``recover_from_errors`` waits on for up to ``RECOVERY_WAIT_LIMIT_S``, as a control box that does not answer.
+    ``mode_raises``, once set, is what ``set_control_mode`` raises for a ``SoftwareImpedance`` mode, with the mode in
+    force unchanged. ``robot_curve_travel_s``, once set, is the reference travel that ``reference_travel_s`` answers
+    after a ``SoftwareImpedance`` mode has read the speed curve of the robot.
     """
 
     def __init__(self, q, *, polls_to_reach: int = 2, goal_status: 'franka.pf.GoalStatus | None' = None):
@@ -212,6 +216,9 @@ class FakeArm:
         self.bindings: dict[str, int] = {}
         self.deepest: dict[str, float] = {}
         self.committed_target: np.ndarray | None = None
+        # What the joint range brake reports in each state.
+        self.reference_braked_ticks = np.zeros(7, dtype=np.int64)
+        self.reference_band_clamps = np.zeros(7, dtype=np.int64)
         self.ik_targets: list[np.ndarray] = []
         # The joint speeds every state reports, and what only the forward kinematics raises.
         self.dq = np.zeros(7)
@@ -219,6 +226,9 @@ class FakeArm:
         # The arguments of the last `set_collision_behavior` and `set_load` calls.
         self.collision_thresholds: dict[str, list[float]] = {}
         self.load: tuple = ()
+        self.mode_raises: Exception | None = None
+        self.robot_curve_travel_s: float | None = None
+        self._robot_curve_read = False
 
     def _record(self, call: Call) -> None:
         self.calls.append(call)
@@ -242,6 +252,8 @@ class FakeArm:
             dict(self.deepest),
             self.committed_target,
             _MemberFromCpp(self.robot_mode),
+            self.reference_braked_ticks.copy(),
+            self.reference_band_clamps.copy(),
         )
 
     def goal(self) -> _Goal:
@@ -300,7 +312,19 @@ class FakeArm:
 
     def set_control_mode(self, mode) -> None:
         self._record(Call.SET_CONTROL_MODE)
+        if isinstance(mode, franka.pf.SoftwareImpedance):
+            if self.mode_raises is not None:
+                raise self.mode_raises
+            self._robot_curve_read = True
         self.modes.append(mode)
+
+    def reference_travel_s(self, q_from: np.ndarray, target: np.ndarray, mode: Any) -> float:
+        """The time in which the reference of ``mode`` moves from ``q_from`` to ``target``: at the flat speed cap of
+        ``mode``, or ``robot_curve_travel_s`` once a ``SoftwareImpedance`` mode has read the curve of the robot."""
+        if self._robot_curve_read and self.robot_curve_travel_s is not None:
+            return self.robot_curve_travel_s
+        step = np.abs(np.asarray(target, dtype=np.float64) - np.asarray(q_from, dtype=np.float64))
+        return float(np.max(step / np.asarray(mode.max_reference_speed)))
 
     def set_load(self, *load) -> None:
         self._record(Call.SET_LOAD)
@@ -1062,9 +1086,8 @@ def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
     assert 'reached [0.000, -0.310, 0.000, -1.650, 0.000, 1.522, 0.000] rad' in caplog.text
 
 
-def test_a_bounded_move_held_by_the_box_needs_no_shared_kinematics(world, monkeypatch):
-    """A hold by the box alone builds no arm model, so it needs no `shared-kinematics`."""
-    monkeypatch.setitem(sys.modules, 'shared_kinematics', None)
+def test_a_bounded_move_held_by_the_box_builds_no_arm_model(world: pimm.World, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(franka.Robot, '_arm_model', lambda _guard: pytest.fail('the driver built an arm model'))
 
     hold = _bounded_hold(world, FakeArm(PARK, polls_to_reach=1), BoxSide.DESK.value, guard=GUARD)
 
@@ -1173,6 +1196,38 @@ def test_a_sync_move_the_arm_cannot_make_fails_the_asker(world):
         answer.result()
     assert answered.value.kind is FaultKind.ARM
     assert isinstance(answered.value.__cause__, RuntimeError)
+
+
+def test_a_sync_move_whose_mode_the_speed_curve_of_the_robot_refuses_fails_the_asker_and_keeps_the_connection(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch
+):
+    """pf refuses a torque loop whose reference does not fit the speed curve of the robot, and keeps the mode in
+    force; the driver answers the move with that cause, and the next move needs no new connection."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(2):  # through the opening move
+        next(loop)
+    monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected again'))
+    refusal = franka.pf.ReferenceEnvelopeError('joint 3: the reference reaches 0.85 of the speed curve of the robot')
+    arm.mode_raises = refusal
+    move = _mover(world, driver)
+
+    refused = move(command.JointPosition(JOGGED, mode=IMPEDANCE))
+    for _ in range(20):
+        if refused.done():
+            break
+        next(loop)
+    with pytest.raises(DeviceFault, match='0.85') as answered:
+        refused.result()
+    assert answered.value.__cause__ is refusal
+
+    arrived = move(command.JointPosition(JOGGED))
+    for _ in range(20):
+        if arrived.done():
+            break
+        next(loop)
+    assert arrived.result() is MoveStatus.ARRIVED
 
 
 def test_a_sync_move_with_a_malformed_command_answers_its_own_error_and_not_a_device_fault(world):
@@ -1873,6 +1928,40 @@ def test_an_impedance_move_gets_the_time_its_reference_speed_cap_needs(desk):
     next(_move_under_a_slow_reference(IMPEDANCE))  # still in flight, not stopped short
 
 
+def _move_under_a_braked_reference(**driver_kwargs: Any) -> tuple[Iterator[pimm.Command], MockClock]:
+    """A move of 0.5 rad on joint 1 under ``IMPEDANCE`` on a fresh connection, never arriving, whose reference takes
+    20 s on the speed curve of the robot. At the flat speed cap of 1 rad/s it takes 0.5 s."""
+    arm = FakeArm(PARK, polls_to_reach=10**9)
+    arm.robot_curve_travel_s = 20.0
+    driver = _driver(arm, **driver_kwargs)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    travel = _connected_arm(driver, clock, _safe_inputs(driver)).move_to(JOGGED, IMPEDANCE)
+    next(travel)  # the first poll: the goal is in flight
+    return travel, clock
+
+
+def test_an_impedance_move_gets_the_time_its_reference_takes_on_the_speed_curve_of_the_robot(desk: FakeDesk):
+    travel, clock = _move_under_a_braked_reference(max_gripper_point_speed=None)
+
+    clock.advance(24.9)  # the 20 s of the reference and the 5 s of grace
+    next(travel)  # still in flight, not stopped short
+    clock.advance(0.2)
+    with pytest.raises(TimeoutError, match='stopped short'):
+        next(travel)
+
+
+def test_an_impedance_move_adds_the_time_of_the_gripper_point_cap_to_the_travel_of_its_reference(desk: FakeDesk):
+    # 1.15 m of reach times the 0.5 rad of the move, at 0.1 m/s of the gripper point: 5.75 s
+    travel, clock = _move_under_a_braked_reference(max_gripper_point_speed=0.1)
+
+    clock.advance(30.7)
+    next(travel)  # still in flight, not stopped short
+    clock.advance(0.1)
+    with pytest.raises(TimeoutError, match='stopped short'):
+        next(travel)
+
+
 @pytest.mark.parametrize('mode', [None, command.PositionControl()], ids=['no mode', 'position control'])
 def test_a_move_under_no_impedance_keeps_the_time_its_dynamics_factor_allows(desk, mode):
     with pytest.raises(TimeoutError, match='stopped short'):
@@ -2525,7 +2614,96 @@ def test_a_guard_report_of_a_side_that_is_no_box_side_is_refused():
     state.bounds_enabled, state.bindings = True, {'ceiling': 1}
 
     with pytest.raises(ValueError, match='ceiling'):
-        franka.FrankaState().encode(state, RobotStatus.AVAILABLE)
+        franka.FrankaState().encode(
+            state,
+            RobotStatus.AVAILABLE,
+            _driver(FakeArm(PARK), manage_desk=False)._joint_speed_limits,
+            np.zeros(len(franka.FrankaFault)),
+        )
+
+
+def _published_state(fake: FakeArm) -> franka.FrankaState:
+    """The state that the arm of a driver over ``fake`` publishes from one reading, with no move before it."""
+    driver = _driver(fake, manage_desk=False)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    arm = _arm(driver, clock)
+    arm.publish(arm.robot.state())
+    return states.emitted[-1][1]
+
+
+# The upper ends of the joint 1 and joint 4 ranges of the FR3 joint speed curve.
+FR3_J1_RANGE_UPPER = 2.7501
+FR3_J4_RANGE_UPPER = -0.1458
+
+
+def test_the_arm_state_carries_the_report_of_the_joint_range_brake():
+    arm = FakeArm(_park_with_j4(FR3_J4_RANGE_UPPER - 0.002))
+    arm.reference_braked_ticks = np.array([0, 0, 0, 120, 0, 0, 0])
+    arm.reference_band_clamps = np.array([0, 0, 0, 1, 0, 0, 0])
+
+    report = _published_state(arm).joint_brake
+
+    np.testing.assert_array_equal(report.braked_ticks, [0, 0, 0, 120, 0, 0, 0])
+    np.testing.assert_array_equal(report.clamps, [0, 0, 0, 1, 0, 0, 0])
+    assert report.margin[3] == pytest.approx(0.002, abs=1e-6)
+    assert report.margin[0] == pytest.approx(FR3_J1_RANGE_UPPER, abs=1e-6)
+
+
+def _fault_counts(arm: FakeArm, readings: list[tuple[int, str]]) -> np.ndarray:
+    """The fault counts in the state that the arm publishes after each reading of ``readings``: the error flag and the
+    error text that the arm reports in it."""
+    driver = _driver(arm, manage_desk=False)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    published = _arm(driver, clock)
+    for arm.error, arm.error_message in readings:
+        published.publish(published.robot.state())
+    return states.emitted[-1][1].fault_counts
+
+
+def test_the_arm_state_counts_each_fault_once_per_reading_that_raises_it():
+    counts = _fault_counts(
+        FakeArm(PARK),
+        [
+            (1, '["cartesian_reflex"]'),
+            (1, '["cartesian_reflex"]'),  # the same fault, held
+            (0, ''),
+            (1, '["cartesian_reflex", "joint_position_limits_violation", "tau_J_range_violation"]'),
+        ],
+    )
+
+    assert counts[franka.FrankaFault.CARTESIAN_REFLEX] == 2
+    assert counts[franka.FrankaFault.JOINT_POSITION_LIMITS_VIOLATION] == 1
+    assert counts[franka.FrankaFault.TAU_J_RANGE_VIOLATION] == 1
+    assert counts.sum() == 4
+
+
+def test_the_arm_state_counts_a_fault_that_names_no_known_flag_as_invalid():
+    counts = _fault_counts(
+        FakeArm(PARK), [(1, '["base_acceleration_invalid_reading"]'), (0, ''), (1, 'no robot state')]
+    )
+
+    assert counts[franka.FrankaFault.INVALID] == 2
+    assert counts.sum() == 2
+
+
+def test_the_arm_state_counts_a_reflex_with_no_error_flag():
+    arm = FakeArm(PARK)
+    arm.robot_mode = franka.pf.RobotMode.Reflex
+
+    counts = _fault_counts(arm, [(0, '')])
+
+    assert counts[franka.FrankaFault.EMPTY_REFLEX] == 1
+
+
+def test_the_arm_state_carries_braked_ticks_past_the_integers_that_float32_holds():
+    arm = FakeArm(PARK)
+    arm.reference_braked_ticks = np.array([0, 0, 0, 2**24 + 1, 0, 0, 0])
+
+    assert _last_state(arm).joint_brake.braked_ticks[3] == 2**24 + 1
 
 
 def test_the_arm_state_carries_the_release_instruction_once_while_the_emergency_stop_is_pressed(desk):
@@ -4184,6 +4362,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
             'b': [0.0, 0.0, 0.2],
             'radius': 0.02,
             'self_clearance': None,
+            'pairs_with': None,
         }
     ]
 
@@ -4212,11 +4391,34 @@ def _built_arm(monkeypatch, **kwargs) -> _BuiltArm:
     return franka.Robot('192.0.2.1', manage_desk=False, **kwargs)._robot
 
 
+@needs_arm_model
 def test_a_driver_with_no_guard_builds_the_arm_with_no_guard_arguments(monkeypatch):
     built = _built_arm(monkeypatch)
 
     assert built.args == ('192.0.2.1',)
-    assert built.kwargs == {'realtime_config': franka.pf.RealtimeConfig.Ignore, 'relative_dynamics_factor': 0.2}
+    assert built.kwargs.keys() == {'realtime_config', 'relative_dynamics_factor', 'joint_speed_limits'}
+    assert built.kwargs['realtime_config'] is franka.pf.RealtimeConfig.Ignore
+    assert built.kwargs['relative_dynamics_factor'] == 0.2
+
+
+@needs_arm_model
+@pytest.mark.parametrize('guard', [None, Guard()], ids=['no guard', 'guard'])
+def test_the_driver_gives_the_arm_the_fr3_joint_speed_curve_for_the_brake_of_its_torque_loop(
+    monkeypatch: pytest.MonkeyPatch, guard: Guard | None
+):
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    limits = _built_arm(monkeypatch, guard=guard).kwargs['joint_speed_limits']
+
+    fr3 = sk.arm_table('fr3').joint_speed
+    assert fr3 is not None
+    expected = fr3.limits()
+    np.testing.assert_array_equal(limits.max_speed, expected.max_speed)
+    np.testing.assert_array_equal(limits.lower, expected.lower)
+    np.testing.assert_array_equal(limits.upper, expected.upper)
+    np.testing.assert_array_equal(limits.brake.accel, expected.brake.accel)
+    np.testing.assert_array_equal(limits.brake.offset, expected.brake.offset)
+    assert limits.tolerance == expected.tolerance
 
 
 @needs_arm_model

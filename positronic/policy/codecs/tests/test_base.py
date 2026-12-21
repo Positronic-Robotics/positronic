@@ -1,3 +1,6 @@
+import operator
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 from positronic_model_server import serialization
@@ -26,6 +29,7 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs.action import AbsoluteJointsAction, AbsolutePositionAction
 from positronic.policy.codecs.observation import StateObservationCodec
+from positronic.policy.needs import Needs, needs_entry, stated_needs
 
 
 class _TaggingCodec(Codec):
@@ -409,6 +413,14 @@ class TestCodecComposition:
         composed = Metadata({'action_fps': 10.0}) & Metadata({'action_fps': 5.0})
         with pytest.raises(ValueError, match='action_fps'):
             _ = composed.meta
+
+    @pytest.mark.parametrize('compose', [operator.or_, operator.and_], ids=['|', '&'])
+    def test_the_needs_of_both_codecs_join(self, compose: Callable[[Codec, Codec], Codec]):
+        wrist = Metadata(needs_entry(Needs(observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK), helpers=('manager',))))
+        exterior = Metadata(needs_entry(Needs(observations=(obs_keys.EXTERIOR_IMAGE, obs_keys.TASK))))
+        assert stated_needs(compose(wrist, exterior).meta) == Needs(
+            observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK, obs_keys.EXTERIOR_IMAGE), helpers=('manager',)
+        )
 
     def test_two_frame_codecs_refuse_to_advertise_one_frame(self):
         """Poses come out at the product of both transforms, which neither codec's declaration names."""

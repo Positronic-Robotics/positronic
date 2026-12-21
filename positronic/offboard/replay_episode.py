@@ -137,9 +137,7 @@ class _Recording:
         not state.
         """
         samples = self.samples(rig.sent, time_ns)
-        runtime.start_tick(
-            min((stamp for name, (_, stamp) in samples.items() if name.startswith(keys.IMAGE_PREFIX)), default=None)
-        )
+        runtime.start_tick(min((stamp for name, (_, stamp) in samples.items() if keys.is_camera(name)), default=None))
         obs = {
             **{name: value for name, (value, _) in samples.items()},
             keys.TASK: self.instruction(time_ns),

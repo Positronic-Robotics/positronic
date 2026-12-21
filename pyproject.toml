@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "positronic"
-version = "0.4.18"
+version = "0.4.19"
 description = "Positronic robotics project"
 requires-python = ">=3.11, <3.14"
 readme = { file = "README.md", content-type = "text/markdown" }
@@ -46,7 +46,7 @@ dependencies = [
     # (.github/workflows/release.yaml). Pinned exactly, because that package guarantees no
     # backwards compatibility: a floating requirement would let a fresh install of THIS release
     # resolve a contract it was never built against.
-    "positronic-platform-client==0.47.68",
+    "positronic-platform-client==0.47.71",
     # The client side of every wire and the facts both ends share. A workspace member in a clone;
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
@@ -56,7 +56,7 @@ dependencies = [
     "positronic-eval-vocabulary==0.7.8",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
     # reads. A workspace member in a clone; pinned exactly for the same reason the client is.
-    "positronic-evals==0.2.29",
+    "positronic-evals==0.2.30",
     "psutil",  # `positronic-dataset-viewer` enumerates local interfaces to name a wildcard bind's addresses
     "pyarrow",
     "pydantic",
@@ -74,8 +74,6 @@ dependencies = [
 positronic="positronic.cli:_internal_main"
 positronic-dataset-viewer="positronic.dataset_viewer.web_app:_internal_main"
 positronic-inference="positronic.inference:_internal_main"
-# The one engagement command, kept in the engagement's own directory (positronic/cli/tests/test_vocabulary.py).
-competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 
 
 [project.entry-points."positronic.policy.components"]
@@ -101,9 +99,9 @@ hardware = [
 # The Franka arm, apart from `hardware`, because `positronic-franka` ships no wheel: it builds against a
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
-    "positronic-franka>=0.12.20; sys_platform == 'linux'",
-    # The arm model that a guard of the arm needs.
-    "shared-kinematics>=0.1.9",
+    "positronic-franka>=0.12.22; sys_platform == 'linux'",
+    # The arm model that a guard of the arm needs, and the FR3 joint speed curve of the torque loop reference.
+    "shared-kinematics>=0.1.10",
 ]
 # The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
 # needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
@@ -144,8 +142,8 @@ yam = [
 trossen = [
     # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
     "trossen-arm>=1.11,<1.12",
-    # The arm model that the Trossen guard needs.
-    "shared-kinematics>=0.1.9",
+    # The arm model that the Trossen guard needs, and the range brake of the gripper.
+    "shared-kinematics>=0.1.10",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
@@ -430,12 +428,12 @@ github-macos = 2.25
 # (607s total across 257 files; heaviest unpinned file `pimm/tests/test_world.py` at 9.4s).
 # Lower each pin as the file gets faster; remove it once it falls below the default cap.
 [tool.time_budget.file_allowance]
-"positronic/drivers/roboarm/tests/test_yam.py" = 160
-"positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py" = 115
+"positronic/drivers/roboarm/tests/test_yam.py" = 130
+"positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py" = 58
 "positronic/dataset_viewer/tests/test_static_export.py" = 52
 "positronic/drivers/roboarm/tests/test_yam_guard.py" = 34
 "positronic/drivers/roboarm/tests/test_yam_harness.py" = 32
-"positronic/drivers/roboarm/tests/test_cron.py" = 30
+"positronic/drivers/roboarm/tests/test_cron.py" = 17
 "positronic/cli/tests/test_fresh_install.py" = 28
 "positronic/tests/test_inference.py" = 20
 "positronic/cli/eval/tests/test_run_on_the_rig.py" = 20

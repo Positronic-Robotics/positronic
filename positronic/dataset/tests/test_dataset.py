@@ -172,3 +172,14 @@ def test_writer_presets_survive_process_transfer_and_reach_the_episode(tmp_path,
     recorded = LocalDataset(tmp_path)[0]
     assert recorded.meta['writer'][META_WRITER_VIDEO_ENCODER] == repr(encoder)
     assert checked == [encoder]
+
+
+def test_the_nvenc_preset_writes_at_the_cq_that_the_caller_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    checked = []
+    monkeypatch.setattr(LibavEncoder, 'ensure_available', lambda self: checked.append(self))
+    factory = pickle.loads(pickle.dumps(dataset_writer.nvenc.override(**{'video_encoder.cq': 30.25}).instantiate()))
+    with factory(tmp_path) as dataset, dataset.new_episode() as episode:
+        episode.append('value', 1, Time(tick=0))
+    (encoder,) = checked
+    assert (encoder.codec, dict(encoder.options)['cq']) == ('h264_nvenc', '30.25')
+    assert LocalDataset(tmp_path)[0].meta['writer'][META_WRITER_VIDEO_ENCODER] == repr(encoder)

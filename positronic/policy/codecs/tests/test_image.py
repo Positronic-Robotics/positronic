@@ -36,6 +36,7 @@ from positronic.policy.codecs import image as image_codecs
 from positronic.policy.codecs.image import image_observation as image_inference
 from positronic.policy.executor import Executor
 from positronic.policy.keys import RTC
+from positronic.policy.needs import Needs, needs_entry, stated_needs
 from positronic.policy.sequential import Sequential
 
 
@@ -74,7 +75,7 @@ def test_image_observations_preserve_pixels_training_timelines_and_metadata(shap
     assert list(columns['video'].timestamps(RECEIVED_WORLD)) == [10, 20]
     assert list(columns['video'].timestamps(RECEIVED_WALL)) == [100, 200]
     np.testing.assert_array_equal(columns['video'].values(), np.stack([expected, expected]), strict=True)
-    assert codec.meta == {}
+    assert codec.meta == needs_entry(Needs(observations=('camera',)))
     assert recipe.meta == {
         LEROBOT_FEATURES: {'video': {'shape': (6, 6, 3), 'names': ['height', 'width', 'channel'], 'dtype': 'video'}}
     }
@@ -96,6 +97,15 @@ def test_image_observations_accept_lists_and_noncontiguous_frames(as_list):
     codec = image_observation(images={'image': ('camera', (6, 4))})
     expected = frame.astype(np.int64) if as_list else frame
     np.testing.assert_array_equal(codec.encode({'camera': data})['image'], expected, strict=True)
+
+
+def test_an_image_observation_states_each_camera_that_it_reads_once_as_needs():
+    codec = image_inference({
+        'wrist': (keys.WRIST_IMAGE, (8, 6)),
+        'top': (keys.EXTERIOR_IMAGE, (8, 6)),
+        'small_top': (keys.EXTERIOR_IMAGE, (4, 3)),
+    })
+    assert stated_needs(codec.meta) == Needs(observations=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE))
 
 
 def test_image_observations_require_rgb_images():
@@ -175,7 +185,7 @@ def test_image_observations_support_different_camera_sizes_and_no_images():
     encoded = codec.encode({'a': frame, 'b': frame})
     assert encoded['front'].shape == (6, 8, 3)
     assert encoded['wrist'].shape == (4, 4, 3)
-    assert codec.meta == {}
+    assert codec.meta == needs_entry(Needs(observations=('a', 'b')))
     empty = image_observation(images={})
     assert empty.encode({'unused': 1}) == {}
     assert empty.meta == {}

@@ -96,6 +96,11 @@ from robolab.core.task.instruction import (  # noqa: E402  # pyright: ignore[rep
 )
 from robolab.core.task.task import resolve_instruction  # noqa: E402  # pyright: ignore[reportMissingImports]
 from robolab.core.utils.function_loader import get_callable_info  # noqa: E402  # pyright: ignore[reportMissingImports]
+from robolab.core.utils.isaaclab_compat import (  # noqa: E402  # pyright: ignore[reportMissingImports]
+    as_torch,
+    scene_state_from_isaaclab,
+    scene_state_to_isaaclab,
+)
 from robolab.core.world.world_state import get_world  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 # Both flags gate recorder construction in the env cfg's ``__post_init__``, so they are set before any
@@ -321,8 +326,8 @@ class RobolabEnv(EnvProtocol):
         data = self._robot.data
         return arm_fault.arm_faults(
             self._measured_q().cpu().numpy(),
-            data.joint_vel[:, self._joint_ids].cpu().numpy(),
-            data.joint_pos_limits[:, self._joint_ids].cpu().numpy(),
+            as_torch(data.joint_vel)[:, self._joint_ids].cpu().numpy(),
+            as_torch(data.joint_pos_limits)[:, self._joint_ids].cpu().numpy(),
             self._control_dt,
         )
 
@@ -383,12 +388,10 @@ class RobolabEnv(EnvProtocol):
         obs, _extras = self._env.reset()
         state = token.get(keys.TOKEN_STATE)
         if state is not None:
-            # Exact-state replay (a demo's own scene). RoboLab records states env-origin relative
-            # (``scene.get_state(is_relative=True)``), so restore them the same way. The recorded entries
-            # overlay the scene's own post-reset state: ``reset_to`` wants every scene entity, and a
-            # recording may predate entities that never move (e.g. the table joined the scene's rigid
-            # objects for contact sensing after the shipped demos were recorded).
-            merged = self._merged_state(self._env.scene.get_state(is_relative=True), state)
+            # A recording is env-origin relative and wxyz. It overlays the post-reset state, because
+            # ``reset_to`` wants every entity and an older recording can lack the static ones (the table).
+            live = scene_state_from_isaaclab(self._env.scene.get_state(is_relative=True))
+            merged = scene_state_to_isaaclab(self._merged_state(live, state))
             obs, _extras = self._env.reset_to(merged, None, is_relative=True)
         self._faults = self._arm_faults()
         # Zero progress: the recorder's infos still hold the prior trial until a step refreshes them.
@@ -513,7 +516,7 @@ class RobolabEnv(EnvProtocol):
 
     def _measured_q(self) -> torch.Tensor:
         """Every slot's measured arm joints, ``(num_envs, len(_joint_ids))``."""
-        return self._robot.data.joint_pos[:, self._joint_ids]
+        return as_torch(self._robot.data.joint_pos)[:, self._joint_ids]
 
     def _merged_state(self, base: Any, overlay: Any) -> Any:
         """The scene's live state tree with the recording's entries written over it, as device tensors.

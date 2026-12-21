@@ -19,17 +19,20 @@ export class WebXRVideoPlayer {
         return { width, height: width / aspect };
     }
 
-    // The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): on the line
-    // of view of the head, turned to the head, with its top edge level
-    static #panelInFront(head) {
+    // The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`), at the yaw
+    // of the head and turned to the head, with its top edge level. With no `tiltDeg` it is on the line of view of the
+    // head, else `tiltDeg` below the horizontal
+    static #panelInFront(head, tiltDeg = null) {
         const { x, y, z, w } = head.orientation;
         // The third and the first column of the rotation matrix. The view looks along minus the third column
-        const back = { x: 2 * (x * z + w * y), y: 2 * (y * z - w * x), z: 1 - 2 * (x * x + y * y) };
+        const view = { x: 2 * (x * z + w * y), y: 2 * (y * z - w * x), z: 1 - 2 * (x * x + y * y) };
         const right = { x: 1 - 2 * (y * y + z * z), z: 2 * (x * z - w * y) };
-        const level = Math.hypot(back.x, back.z);
+        const level = Math.hypot(view.x, view.z);
         // A head that looks straight up or down has no horizontal direction of view: its right side gives the turn
-        const yaw = level > 1e-6 ? Math.atan2(back.x, back.z) : Math.atan2(-right.z, right.x);
-        const pitch = Math.atan2(-back.y, level);
+        const yaw = level > 1e-6 ? Math.atan2(view.x, view.z) : Math.atan2(-right.z, right.x);
+        const pitch = tiltDeg === null ? Math.atan2(-view.y, level) : -tiltDeg * Math.PI / 180;
+        // The unit vector from the plane to the head
+        const back = { x: Math.cos(pitch) * Math.sin(yaw), y: -Math.sin(pitch), z: Math.cos(pitch) * Math.cos(yaw) };
         const [cy, sy, cp, sp] = [Math.cos(yaw / 2), Math.sin(yaw / 2), Math.cos(pitch / 2), Math.sin(pitch / 2)];
         return {
             position: {
@@ -47,6 +50,9 @@ export class WebXRVideoPlayer {
         this.videoMaterial = null;
         this.videoPlane = null;
         this.videoGroup = null;
+        // The notice over the plane and the text that it shows, or null for no notice
+        this.notice = null;
+        this.noticeText = null;
         this.video = null;
         this.rtc = null;
         this.scene = null;
@@ -54,6 +60,16 @@ export class WebXRVideoPlayer {
         this.placed = false;
         // The reference space that the plane follows
         this.originSpace = null;
+        // The stereo layout of the video and its camera (see `setStereo`), and the tilt of the stereo panel in degrees
+        this.stereo = null;
+        this.camera = null;
+        this.tiltDeg = null;
+        // The planes of a stereo video: each eye, and the remaining columns at the right
+        this.leftEye = null;
+        this.rightEye = null;
+        this.rest = null;
+        // The `#stereoPlanes` that the planes show, or null for one plane with the whole video
+        this.planes = null;
     }
 
     // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js), and the video connection
@@ -112,9 +128,21 @@ export class WebXRVideoPlayer {
         const { width, height } = WebXRVideoPlayer.#panelSize(4 / 3);
         this.videoPlane.scale.set(width, height, 1);
 
-        // Create a group to hold the video plane
+        // In an XR session, three.js draws layer 1 only to the left eye and layer 2 only to the right eye
+        const LEFT_EYE_LAYER = 1;
+        const RIGHT_EYE_LAYER = 2;
+        const plane = (layer) => {
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.videoMaterial);
+            mesh.layers.set(layer);
+            return mesh;
+        };
+        this.leftEye = plane(LEFT_EYE_LAYER);
+        this.rightEye = plane(RIGHT_EYE_LAYER);
+        this.rest = plane(0);
+
+        // Create a group to hold the video planes
         this.videoGroup = new THREE.Group();
-        this.videoGroup.add(this.videoPlane);
+        this.videoGroup.add(this.videoPlane, this.leftEye, this.rightEye, this.rest);
         this.scene.add(this.videoGroup);
         this.mode = PANEL_MODE.ON_BLACK;
         this.applyMode();
@@ -123,10 +151,87 @@ export class WebXRVideoPlayer {
         this.rtc = new WebRTCVideo(signaling, this.video, controllerChannel);
     }
 
+    // The eye planes and their video columns for the layout `stereo` (see `setStereo`), or null for one plane, as for a
+    // video narrower than two eyes
+    static #stereoPlanes(stereo, videoWidth, videoHeight) {
+        if (stereo === null || videoHeight === 0) return null;
+        const eyeColumns = videoHeight * stereo.eyeWidth / stereo.eyeHeight;
+        if (2 * eyeColumns > videoWidth + 1) return null;
+        const width = 2 * PANEL_DISTANCE_M * Math.tan(stereo.hfovDeg * Math.PI / 360);
+        const height = width * stereo.eyeHeight / stereo.eyeWidth;
+        const eye = Math.min(eyeColumns / videoWidth, 0.5);
+        return {
+            width, height,
+            left: [0, eye], right: [eye, 2 * eye], rest: [2 * eye, 1],
+            restWidth: height * Math.max(videoWidth - 2 * eyeColumns, 0) / videoHeight,
+        };
+    }
+
+    // Show the columns `from` to `to` of the video, as fractions of its width, on the plane of `mesh`
+    static #showColumns(mesh, from, to) {
+        const uv = mesh.geometry.attributes.uv;
+        for (let i = 0; i < uv.count; i++) uv.setX(i, i % 2 === 0 ? from : to);
+        uv.needsUpdate = true;
+    }
+
     fitPlane() {
-        if (this.video.videoHeight === 0) return;
-        const { width, height } = WebXRVideoPlayer.#panelSize(this.video.videoWidth / this.video.videoHeight);
-        this.videoPlane.scale.set(width, height, 1);
+        const { videoWidth, videoHeight } = this.video;
+        if (videoHeight === 0) return;
+        const planes = WebXRVideoPlayer.#stereoPlanes(this.stereo, videoWidth, videoHeight);
+        this.planes = planes;
+        this.applyMode();
+        if (planes === null) {
+            const { width, height } = WebXRVideoPlayer.#panelSize(videoWidth / videoHeight);
+            this.videoPlane.scale.set(width, height, 1);
+            return;
+        }
+        WebXRVideoPlayer.#showColumns(this.leftEye, ...planes.left);
+        WebXRVideoPlayer.#showColumns(this.rightEye, ...planes.right);
+        WebXRVideoPlayer.#showColumns(this.rest, ...planes.rest);
+        this.leftEye.scale.set(planes.width, planes.height, 1);
+        this.rightEye.scale.set(planes.width, planes.height, 1);
+        if (planes.restWidth > 0) {
+            this.rest.scale.set(planes.restWidth, planes.height, 1);
+            this.rest.position.x = (planes.width + planes.restWidth) / 2;
+        }
+    }
+
+    // The key prefix of the tilt that `localStorage` keeps for each camera
+    static #TILT_KEY = 'stereoTiltDeg:';
+    // A stereo panel is this far below the horizontal, or at the pitch of the camera where that is less
+    static #DEFAULT_TILT_DEG = 20;
+
+    // The tilt that `localStorage` keeps for `camera`, within 0 to `pitchDeg`, or the default
+    static #storedTilt(camera, pitchDeg) {
+        const stored = Number.parseFloat(globalThis.localStorage?.getItem(WebXRVideoPlayer.#TILT_KEY + camera) ?? '');
+        const tilt = Number.isFinite(stored) ? stored : WebXRVideoPlayer.#DEFAULT_TILT_DEG;
+        return Math.min(Math.max(tilt, 0), pitchDeg);
+    }
+
+    // Show the video of `camera` as left eye, right eye and rest side by side, or as one plane for a null `stereo`.
+    // `stereo` holds one eye's `eyeWidth`, `eyeHeight` (pixels) and `hfovDeg`, and the camera's `pitchDeg` down.
+    // A new layout or stereo camera places the panel again; a switch between mono cameras keeps its place
+    setStereo(stereo, camera) {
+        const stereoCamera = stereo === null ? null : camera;
+        if (JSON.stringify([stereo, stereoCamera]) === JSON.stringify([this.stereo, this.camera])) return;
+        this.stereo = stereo;
+        this.camera = stereoCamera;
+        this.tiltDeg = stereo === null ? null : WebXRVideoPlayer.#storedTilt(camera, stereo.pitchDeg);
+        this.fitPlane();
+        this.recenter();
+    }
+
+    // One step of the tilt of a stereo panel
+    static #TILT_STEP_DEG = 5;
+
+    // Tilt the stereo panel by `steps` of #TILT_STEP_DEG further down, within 0 to the camera pitch, keep the tilt for
+    // the camera, and place the panel again
+    tilt(steps) {
+        if (this.stereo === null) return;
+        const tiltDeg = this.tiltDeg + steps * WebXRVideoPlayer.#TILT_STEP_DEG;
+        this.tiltDeg = Math.min(Math.max(tiltDeg, 0), this.stereo.pitchDeg);
+        globalThis.localStorage?.setItem(WebXRVideoPlayer.#TILT_KEY + this.camera, String(this.tiltDeg));
+        this.recenter();
     }
 
     // Place the plane in front of the head at the next `update`
@@ -146,7 +251,7 @@ export class WebXRVideoPlayer {
     // `head` is the pose of the viewer in this frame. The plane keeps its place in the room until a recenter
     update(head) {
         if (!this.videoGroup || this.placed) return;
-        const { position, orientation } = WebXRVideoPlayer.#panelInFront(head);
+        const { position, orientation } = WebXRVideoPlayer.#panelInFront(head, this.tiltDeg);
         this.videoGroup.position.set(position.x, position.y, position.z);
         this.videoGroup.quaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
         this.placed = true;
@@ -162,10 +267,64 @@ export class WebXRVideoPlayer {
         if (head) this.update(head.transform);
     }
 
+    // A hidden plane keeps its group, so the notice shows in each mode
     applyMode() {
         if (!this.videoGroup) return;
-        this.videoGroup.visible = this.mode !== PANEL_MODE.HIDDEN;
+        const shown = this.mode !== PANEL_MODE.HIDDEN;
+        this.videoPlane.visible = shown && this.planes === null;
+        this.leftEye.visible = this.rightEye.visible = shown && this.planes !== null;
+        this.rest.visible = shown && this.planes !== null && this.planes.restWidth > 0;
         this.videoMaterial.uniforms.clearBlack.value = this.mode === PANEL_MODE.CLEAR_BLACK ? 1.0 : 0.0;
+    }
+
+    // A plane in front of the video plane, with a canvas of 800 px a meter
+    static #noticeMesh() {
+        const [width, height, pxPerM] = [1.4, 0.35, 800];
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(width * pxPerM);
+        canvas.height = Math.round(height * pxPerM);
+        const material = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(canvas) });
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
+        mesh.position.z = 0.01;
+        return mesh;
+    }
+
+    // Draw `text` on the canvas of `texture`: dark text on yellow, as the notices of the page, with a line break before
+    // each word that does not fit
+    static #drawNotice(texture, text) {
+        const [fontPx, paddingPx] = [48, 40];
+        const canvas = texture.image;
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#fff1c2';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.font = `600 ${fontPx}px system-ui, sans-serif`;
+        const lines = [];
+        for (const word of text.trim().split(/\s+/)) {
+            const line = lines.length ? `${lines.at(-1)} ${word}` : word;
+            if (lines.length && context.measureText(line).width <= canvas.width - 2 * paddingPx) {
+                lines[lines.length - 1] = line;
+            } else {
+                lines.push(word);
+            }
+        }
+        const lineHeight = fontPx * 1.3;
+        const top = (canvas.height - lines.length * lineHeight) / 2;
+        context.fillStyle = '#5c3d00';
+        context.textBaseline = 'middle';
+        lines.forEach((line, index) => context.fillText(line, paddingPx, top + (index + 0.5) * lineHeight));
+        texture.needsUpdate = true;
+    }
+
+    // Show `text` in a notice over the plane, or no notice for null
+    showNotice(text) {
+        if (!this.videoGroup || text === this.noticeText) return;
+        this.noticeText = text;
+        if (this.notice === null) {
+            this.notice = WebXRVideoPlayer.#noticeMesh();
+            this.videoGroup.add(this.notice);
+        }
+        this.notice.visible = text !== null;
+        if (text !== null) WebXRVideoPlayer.#drawNotice(this.notice.material.map, text);
     }
 
     // The next mode in PANEL_CYCLE: on black, on black with no task, with black clear, hidden, and on black again.
@@ -200,8 +359,8 @@ export class WebXRVideoPlayer {
         if (this.videoMaterial) {
             this.videoMaterial.dispose();
         }
-        if (this.videoPlane) {
-            this.videoPlane.geometry.dispose();
+        for (const mesh of [this.videoPlane, this.leftEye, this.rightEye, this.rest]) {
+            if (mesh) mesh.geometry.dispose();
         }
         if (this.videoGroup && this.scene) {
             this.scene.remove(this.videoGroup);

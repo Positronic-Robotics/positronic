@@ -36,7 +36,11 @@ def _streamed(path: list[geom.Transform3D]) -> tuple[np.ndarray, np.ndarray]:
 
 def _step_cap() -> np.ndarray:
     limits = FakeArm().get_joint_limits()
-    return np.array([limits[i].velocity_max for i in range(ARM)]) * trossen_pace.COMMANDED_SHARE / trossen_driver._HZ
+    return (
+        np.array([limits[i].velocity_max for i in range(ARM)])
+        * trossen_pace.DEFAULT_PACE_LIMITS.commanded_share
+        / trossen_driver._HZ
+    )
 
 
 def _assert_smooth_and_near(path: list[geom.Transform3D]) -> None:

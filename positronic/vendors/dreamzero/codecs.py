@@ -24,6 +24,7 @@ from positronic.policy.codecs import (
     lerobot_vector,
 )
 from positronic.policy.codecs.action import AbsoluteJointsAction, IKJointsAction
+from positronic.policy.needs import observations_entry
 from positronic.vendors.dreamzero import roboarena
 
 IMAGE_WIDTH = 320
@@ -40,7 +41,7 @@ class DreamZeroObservationCodec(Codec):
     For training (training_encoder): outputs flat LeRobot keys (state.joint_position,
     state.gripper_position, video columns).
     For inference (encode): outputs roboarena keys (observation/joint_position, etc.)
-    with images resized to 320x176.
+    with images resized to 320x176. ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -127,6 +128,10 @@ class DreamZeroObservationCodec(Codec):
             obs[roboarena.PROMPT] = inputs[keys.TASK]
 
         return obs
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        return observations_entry((self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2))
 
     @property
     def training_encoder(self):

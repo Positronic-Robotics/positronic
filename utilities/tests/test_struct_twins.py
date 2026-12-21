@@ -303,7 +303,7 @@ def test_a_file_deleted_in_the_work_tree_keeps_its_classes_at_the_revision(tmp_p
     (repo / 'pkg/arm.py').unlink()
     tree = struct_twins.Tree(repo, base, [PurePosixPath('pkg/arm.py')])
     assert tree.touched()
-    assert [str(ref) for ref in tree.structs(tree.at_rev)] == ['app:pkg/arm.py:Arm']
+    assert [str(ref) for ref in tree.structs_at_rev()] == ['app:pkg/arm.py:Arm']
 
 
 def test_a_file_that_git_cannot_read_at_the_revision_raises(tmp_path: Path):
