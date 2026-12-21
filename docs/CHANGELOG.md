@@ -7,6 +7,7 @@
 - The headset page moves the left eye image and the right eye image of a stereo camera from the centre of the panel as each eye is moved from the middle of the eyes. A point far from the camera shows far away, not on the panel 2 m from the head. The page reads the eye positions from the headset each time it places the panel ([teleop](../positronic/teleop/README.md))
 
 ### Datasets
+- `GstH264Encoder` converts each RGB frame to the raw format of its `gst-launch-1.0` process with `cv2.cvtColor`, not with a numpy copy of each channel. The process reads the same bytes, and the conversion takes less CPU time
 - A signal writer keeps the times of its unwritten rows in int64 arrays, not in lists of Python integers. A full pass of the garbage collector stops each thread of the process. It visited each of these times, so it took longer as an episode went on. Now it does not visit them, and the write of a chunk does not convert each time from a Python integer. The files that the writers write do not change
 
 ### Hardware
