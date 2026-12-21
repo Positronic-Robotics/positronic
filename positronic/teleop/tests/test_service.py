@@ -1963,7 +1963,7 @@ def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_an
     counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     buzzes = RecordingEmitter[dict[str, int]]()
     bridge.buzz._bind(buzzes, clock=SystemClock())
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -1991,7 +1991,7 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
     counts = [{webxr.LEFT: 0, webxr.RIGHT: 0}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     port = free_port()
     served = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
     with pimm.World() as world:
@@ -3441,7 +3441,7 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
         return service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
 
     monkeypatch.setattr(service, 'view', view)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
     bridge.controller_positions._bind(ManualCommandReceiver())
@@ -3463,7 +3463,7 @@ def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: _BLANK_VIEW)
     monkeypatch.setattr(service, 'camera_feeds', lambda: {keys.EXTERIOR_IMAGE: service_module.CameraFeed(9.5, 0.04)})
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
     for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
@@ -3473,7 +3473,7 @@ def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path
     loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), clock)
     with caplog.at_level(logging.INFO, logger=command.__name__):
         next(loop)
-        now[0] = command._Headset.FEED_LOG_SEC
+        now[0] = command._Bridge.FEED_LOG_SEC
         next(loop)
         next(loop)
     assert [record.getMessage() for record in caplog.records] == [
@@ -3487,7 +3487,7 @@ def _bridge_on_a_fake_clock(socket_path, monkeypatch, view_fps):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     image_count = [0]
     monkeypatch.setattr(service, 'shown_image_count', lambda: image_count[0])
-    bridge = command._Headset(service, view_fps=view_fps)
+    bridge = command._Bridge(service, view_fps=view_fps)
     views = RecordingEmitter[np.ndarray]()
     bridge.view._bind(views, clock=SystemClock())
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -3560,7 +3560,7 @@ def test_the_headset_bridge_takes_the_camera_that_the_page_chose_and_logs_a_came
     socket_path, camera, chosen
 ):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, cameras=[keys.WRIST_IMAGE])
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent = RecordingEmitter[dict]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
@@ -3578,7 +3578,7 @@ def test_the_headset_bridge_takes_the_camera_that_the_page_chose_and_logs_a_came
 @pytest.mark.parametrize('view_fps', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_view_rate_that_is_not_finite_and_positive_is_refused(socket_path, view_fps):
     with pytest.raises(ValueError, match='view_fps must be finite and positive'):
-        command._Headset(TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC), view_fps)
+        command._Bridge(TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC), view_fps)
 
 
 @pytest.mark.parametrize(
@@ -5317,7 +5317,7 @@ def _poll_through_the_stream(service: TeleopService, polls: list[list[dict]]) ->
     headset bridge of ``service`` read the signals of the ``WebXR`` once after each group. Each signal keeps only its
     last value."""
     served = WebXR(port=0, use_https=False, pairing_key=PAIRING_KEY)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     bridge.page_input._bind(ManualCommandReceiver())
     for emitter in (bridge.buzz, bridge.page_state, bridge.view):
         emitter._bind(RecordingEmitter(), clock=SystemClock())
@@ -5403,7 +5403,7 @@ def test_the_headset_page_bends_only_the_trigger_of_a_quest_controller(case, ben
 
 def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(socket_path):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
@@ -5436,7 +5436,7 @@ def test_the_headset_bridge_sends_the_stereo_layout_of_its_view_in_the_page_stat
     image = np.zeros((240, 800, 3), np.uint8)
     layout = service_module.StereoLayout(90.0, (320, 240), 30.0)
     monkeypatch.setattr(service, 'view', lambda camera, task: service_module.HeadsetView(image, layout))
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
@@ -5451,7 +5451,7 @@ def test_the_headset_bridge_sends_the_stereo_layout_of_its_view_in_the_page_stat
 
 def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socket_path):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 60.0, HOLD_SEC)
-    bridge = command._Headset(service)
+    bridge = command._Bridge(service)
     sent = RecordingEmitter[dict]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
@@ -5492,7 +5492,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
     # two samples can come more than 0.5 s apart. Then control goes off for the rest of the trial, so the silence limit
     # is long too.
     service = TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=HOLD_SEC)
-    headset = command._Headset(service)
+    headset = command._Bridge(service)
     with service, pimm.World() as world, ThreadPoolExecutor(max_workers=3) as pool:
         world.connect(webxr.controller_positions, headset.controller_positions)
         world.connect(webxr.buttons, headset.buttons)

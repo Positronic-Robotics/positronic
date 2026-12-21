@@ -7,10 +7,11 @@ import subprocess
 import sys
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import configuronic as cfn
 from platform_client.policy_container import AUTH_TOKEN_ENV
@@ -24,9 +25,14 @@ from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES
+from .controls import Control
+from .leader import LeaderArm
 from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
 from .service import Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
+
+if TYPE_CHECKING:
+    from positronic.drivers.pedal import Pedal
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +72,9 @@ TEXT_ONLY = 'headset_text_only'
 TASK_HIDDEN = 'headset_task_hidden'
 
 
-class _Headset(pimm.ControlSystem):
-    """Pass the samples of the headset to the service, and the view of the service to the headset.
+class _Bridge(pimm.ControlSystem):
+    """Pass the controller samples of the headset or the pedal to the service, and the view of the service to the
+    headset.
 
     The bridge sends the view on a new image of the shown camera or a change that the page asks for, and else once each
     `REFRESH_PERIODS` view periods. It sends at most one view each view period, so a new image that comes sooner waits
@@ -87,6 +94,8 @@ class _Headset(pimm.ControlSystem):
         self._view_period_sec = 1 / view_fps
         self.controller_positions = pimm.ControlSystemReceiver(self)
         self.buttons = pimm.ControlSystemReceiver(self)
+        # The controls of a pedal, as a `ControlSample`
+        self.controls = pimm.ControlSystemReceiver(self)
         # What the headset page asks for, as a JSON object
         self.page_input = pimm.ControlSystemReceiver(self)
         self._text_only = False
@@ -115,6 +124,9 @@ class _Headset(pimm.ControlSystem):
             if positions is not None:
                 buttons = self.buttons.read()
                 self._service.take_sample(positions.data, {} if buttons is None else buttons.data)
+            controls = pimm.read_updated(self.controls)
+            if controls is not None:
+                self._service.take_controls(controls.data)
             page_input = pimm.read_updated(self.page_input)
             if page_input is not None and HEADSET_CAMERA in page_input.data:
                 camera = page_input.data[HEADSET_CAMERA]
@@ -271,7 +283,7 @@ network = cfn.Config(ServedHostPort, host='0.0.0.0', port=DEFAULT_PORT)
     notice=desktop_notice,
 )
 def serve(
-    webxr: WebXR,
+    webxr: WebXR | None,
     served_address: ServedAddress,
     ready_limit: float,
     window_port: int,
@@ -297,6 +309,8 @@ def serve(
     contact_bridge_frames: int = 2,
     grip_catch: float = 0.05,
     stereo_pitch_deg: float = 0.0,
+    pedal: 'Pedal | None' = None,
+    leaders: Mapping[str | None, LeaderArm] | None = None,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -330,8 +344,22 @@ def serve(
     ``stereo_camera``. The run feeds the stereo pairs of that camera to the window (`StereoFeed`).
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
+    ``--webxr=None --pedal=@positronic.cfg.hardware.pedal.triple`` takes the controls from a foot pedal in place of
+    the headset. A pedal needs ``leaders``: a leader arm for each arm name (`TeleopService`).
     """
-    if webxr.stale_limit > silence_limit:
+    # The sender of the samples of the operator
+    source = webxr if webxr is not None else pedal
+    if source is None or (webxr is not None and pedal is not None):
+        raise ValueError('the teleop service takes its samples from one of a headset and a pedal')
+    ready_button = 'B on the Quest'
+    if pedal is not None:
+        if not leaders:
+            raise ValueError('a pedal gives only controls, so the teleop service needs leader arms with it')
+        ready_pedal, clutch_pedal = pedal.name_of(Control.CONFIRM), pedal.name_of(Control.CLUTCH)
+        if ready_pedal is None or clutch_pedal is None:
+            raise ValueError('the teleop service needs a pedal for confirm (Ready) and a pedal for the clutch')
+        ready_button = ready_pedal
+    if webxr is not None and webxr.stale_limit > silence_limit:
         raise ValueError(
             f'the stale_limit of the headset must not exceed silence_limit, got {webxr.stale_limit:g} s and '
             f'{silence_limit:g} s'
@@ -374,10 +402,11 @@ def serve(
         grip_catch=grip_catch,
         stereo_pitch_deg=stereo_pitch_deg,
         intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
+        leaders=leaders,
     )
-    headset = _Headset(service, webxr.video_fps)
+    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
     ready_text = (
-        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B on the Quest, '
+        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press {ready_button}, '
         'or tap Ready on the phone page.'
     )
     texts = {
@@ -387,14 +416,20 @@ def serve(
         Phase.READY_WAIT: NoticeText('Teleoperation trial', ready_text),
     }
     phase_notice = None if notice is None else _PhaseNotice(notice, texts, service.state)
-    with service, Window(window_app(service), window_port) as window, pimm.World() as world:
-        world.connect(webxr.controller_positions, headset.controller_positions)
-        world.connect(webxr.buttons, headset.buttons)
-        world.connect(webxr.page_input, headset.page_input)
-        world.connect(headset.view, webxr.frame)
-        world.connect(headset.page_state, webxr.page_state)
-        world.connect(headset.buzz, webxr.buzz)
-        logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
-        if open_window:
-            webbrowser.open(window.url)
-        world.run([headset, phase_notice], [webxr])
+    with ExitStack() as arms:
+        for leader in (leaders or {}).values():
+            arms.enter_context(leader)
+        with service, Window(window_app(service), window_port) as window, pimm.World() as world:
+            if pedal is not None:
+                world.connect(pedal.controls, bridge.controls)
+            if webxr is not None:
+                world.connect(webxr.controller_positions, bridge.controller_positions)
+                world.connect(webxr.buttons, bridge.buttons)
+                world.connect(webxr.page_input, bridge.page_input)
+                world.connect(bridge.view, webxr.frame)
+                world.connect(bridge.page_state, webxr.page_state)
+                world.connect(bridge.buzz, webxr.buzz)
+            logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
+            if open_window:
+                webbrowser.open(window.url)
+            world.run([bridge, phase_notice], [source])
