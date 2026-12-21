@@ -8,7 +8,9 @@
     #state { font-size: 28px; margin-bottom: 8px; }
     #state.task-running { display: inline-block; padding: 4px 12px; background: #06d6a0; color: #111; }
     #control { font-size: 20px; margin-bottom: 8px; }
+    #clutch-key { font-size: 28px; margin-bottom: 8px; }
     #task { font-size: 20px; margin-bottom: 16px; }
+    #lines { font-size: 20px; margin-bottom: 16px; }
     #no-controller-data { font-size: 22px; margin-bottom: 16px; padding: 8px 12px; background: #ffd166; color: #111; }
     button { font-size: 22px; padding: 12px 28px; margin-right: 12px; }
     #error { color: #f88; min-height: 1.5em; }
@@ -21,7 +23,9 @@
 <body>
   <div id="state">Waiting for a trial</div>
   <div id="control"></div>
+  <div id="clutch-key"></div>
   <div id="task"></div>
+  <div id="lines"></div>
   <div id="no-controller-data" hidden>
     The service gets no controller data from the headset or the phone. On its page, press ENTER VR. If the page shows
     EXIT VR, press it, reload the page, and press ENTER VR again.
@@ -33,19 +37,21 @@
     const ROUTES = {
       status: '/status',
       cancel: '/cancel',
+      clutch: '/clutch',
       camera: (name) => `/camera/${encodeURIComponent(name)}.jpg`,
     };
     const PHASE = { idle: 'idle', headsUp: 'heads_up', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
     const STATE = {
       [PHASE.idle]: 'Waiting for a trial',
       [PHASE.headsUp]: 'Waiting for a trial',
-      [PHASE.readyWait]: 'Human trial: put on the headset, then press Ready on the headset or the phone',
+      [PHASE.readyWait]: 'Human trial',
       [PHASE.running]: 'Task running',
       [PHASE.ended]: 'The trial ended: give the verdict on the console',
     };
     // The fields of `/status`, as the server names them. `parseStatus` reads them once.
     const STATUS_FIELD = {
-      phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked',
+      phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked', lines: 'lines',
+      clutchKey: 'clutch_key', clutchIn: 'clutch_in',
     };
     function parseStatus(json) {
       return Object.fromEntries(Object.entries(STATUS_FIELD).map(([name, field]) => [name, json[field]]));
@@ -72,7 +78,16 @@
       state.textContent = STATE[status.phase];
       state.className = running ? 'task-running' : '';
       document.getElementById('control').textContent = !running ? '' : status.control ? 'Control on' : 'Control off';
+      document.getElementById('clutch-key').textContent = !(running && status.clutchKey) ? ''
+        : status.clutchIn === null ? 'Space: the clutch holds after a countdown'
+        : status.clutchIn > 0 ? `The clutch holds in ${Math.ceil(status.clutchIn)} s. Space: off`
+        : 'The clutch holds. Space: off';
       document.getElementById('task').textContent = status.task;
+      document.getElementById('lines').replaceChildren(...status.lines.map((line) => {
+        const row = document.createElement('div');
+        row.textContent = line;
+        return row;
+      }));
       const waiting = status.phase === PHASE.readyWait;
       document.getElementById('cancel').disabled = !waiting;
       document.getElementById('no-controller-data').hidden = !(waiting || running) || status.tracked;
@@ -120,6 +135,12 @@
     }
 
     document.getElementById('cancel').onclick = () => post(ROUTES.cancel);
+    document.addEventListener('keydown', (event) => {
+      if (event.code === 'Space' && !event.repeat) {
+        event.preventDefault();
+        post(ROUTES.clutch);
+      }
+    });
     poll();
   </script>
 </body>

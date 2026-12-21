@@ -238,17 +238,18 @@ policy_preset: production
 tote_placement: random                   # left | right | random | none
 external_cameras: {side: random}         # per mount, by the task's name for it
 scene_seed: spoons-scene-a               # the organization's later plans with this seed replay the recorded parts
-start_pose: droid_reset                  # nominal | droid_reset | abc_init | yam_<reach>_<height>
+start_pose: droid_reset                  # nominal | droid_reset | abc_init | yam_<reach>_<height> | trossen_staged
 ```
 
 `start_pose` names where the arm starts each episode: `nominal`, the rig's own pose;
 `droid_reset`, the reset pose of the DROID data collection; `abc_init`, the start pose of the
-ABC sim; or a `yam_<reach>_<height>` pose. The reach (`near`, `mid`, `far`) says how far forward
+ABC sim; a `yam_<reach>_<height>` pose; or `trossen_staged`, the staged pose of the Trossen
+WidowX AI follower. The reach (`near`, `mid`, `far`) says how far forward
 the grippers sit, and the height (`low`, `raised`, `high`) says how high they sit:
 `yam_near_high`, `yam_near_raised`, `yam_mid_low`, `yam_far_low` and `yam_far_raised`.
 `droid_reset` is a `franka` pose. `abc_init` and each `yam_<reach>_<height>` pose are `yam`
-poses, one per arm, and a `yam_d405` plan takes them too. A plan that names none takes the pose of
-each task's catalogue entry.
+poses, one per arm, and a `yam_d405` plan takes them too. `trossen_staged` is a `trossen` pose,
+the same for both arms. A plan that names none takes the pose of each task's catalogue entry.
 
 An endpoint states where its policy comes from (`kind`) and the wire a session runs over (`wire`).
 Every kind names its wire. There is no default.

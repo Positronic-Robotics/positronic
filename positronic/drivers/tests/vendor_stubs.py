@@ -202,7 +202,7 @@ def _pyzed() -> list[types.ModuleType]:
 
 
 def _linuxpy() -> list[types.ModuleType]:
-    """The names the Linux video driver imports. It reaches them only inside ``run``."""
+    """The names the Linux video driver and the pedal reader import. They reach them only inside ``run``."""
     device = _module(
         f'{LINUXPY}.video.device',
         BufferFlag=object,
@@ -213,7 +213,9 @@ def _linuxpy() -> list[types.ModuleType]:
         VideoCapture=object,
     )
     video = _module(f'{LINUXPY}.video', device=device)
-    return [_module(LINUXPY, video=video), video, device]
+    input_device = _module(f'{LINUXPY}.input.device', Device=object)
+    input_ = _module(f'{LINUXPY}.input', device=input_device)
+    return [_module(LINUXPY, video=video, input=input_), video, device, input_, input_device]
 
 
 def _dearpygui() -> list[types.ModuleType]:
