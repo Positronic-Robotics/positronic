@@ -70,8 +70,9 @@ export class WebXRVideoPlayer {
         this.rest = null;
         // The `#stereoPlanes` that the planes show, or null for one plane with the whole video
         this.planes = null;
-        // The distance in meters between the eyes of the head at the last place of the plane
-        this.eyeSpacing = 0;
+        // Half the vector from the left eye to the right eye of the head at the last place of the plane, in the frame
+        // of the plane
+        this.halfEyes = { x: 0, y: 0, z: 0 };
     }
 
     // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js), and the video connection
@@ -196,13 +197,14 @@ export class WebXRVideoPlayer {
         this.#placeEyes();
     }
 
-    // Each eye plane is half the eye spacing to its side of the centre, so a point at infinity shows at infinity. The
-    // rest is beside the right eye plane
+    // Each eye plane is moved from the centre as its eye is moved from the middle of the eyes, so the rays of the two
+    // eyes to a pixel and its pair are parallel, and a point at infinity shows at infinity. The rest is beside the right
+    // eye plane
     #placeEyes() {
-        const half = this.eyeSpacing / 2;
-        this.leftEye.position.x = -half;
-        this.rightEye.position.x = half;
-        if (this.planes !== null) this.rest.position.x = half + (this.planes.width + this.planes.restWidth) / 2;
+        const { x, y, z } = this.halfEyes;
+        this.leftEye.position.set(-x, -y, -z);
+        this.rightEye.position.set(x, y, z);
+        if (this.planes !== null) this.rest.position.set(x + (this.planes.width + this.planes.restWidth) / 2, y, z);
     }
 
     // The key prefix of the tilt that `localStorage` keeps for each camera
@@ -257,13 +259,21 @@ export class WebXRVideoPlayer {
         this.recenter();
     }
 
-    // The distance between the left eye and the right eye of `views` (the views of an `XRViewerPose`), or 0 for views
-    // with no pair of eyes
-    static #eyeSpacing(views) {
+    // Half the vector from the left eye to the right eye of `views` (the views of an `XRViewerPose`), turned into the
+    // frame of `orientation`, or a zero vector for views with no pair of eyes
+    static #halfEyes(views, orientation) {
         const eye = side => views.find(view => view.eye === side)?.transform.position;
         const [left, right] = [eye('left'), eye('right')];
-        if (left === undefined || right === undefined) return 0;
-        return Math.hypot(right.x - left.x, right.y - left.y, right.z - left.z);
+        if (left === undefined || right === undefined) return { x: 0, y: 0, z: 0 };
+        const v = { x: (right.x - left.x) / 2, y: (right.y - left.y) / 2, z: (right.z - left.z) / 2 };
+        // The turn of `v` by the inverse of `orientation`: v + w t + u x t, with t = 2 u x v and u = -(x, y, z)
+        const u = { x: -orientation.x, y: -orientation.y, z: -orientation.z };
+        const cross = (a, b) => ({ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x });
+        const c = cross(u, v);
+        const t = { x: 2 * c.x, y: 2 * c.y, z: 2 * c.z };
+        const ut = cross(u, t);
+        const w = orientation.w;
+        return { x: v.x + w * t.x + ut.x, y: v.y + w * t.y + ut.y, z: v.z + w * t.z + ut.z };
     }
 
     // `head` is the `XRViewerPose` of this frame. The plane keeps its place in the room until a recenter
@@ -272,7 +282,7 @@ export class WebXRVideoPlayer {
         const { position, orientation } = WebXRVideoPlayer.#panelInFront(head.transform, this.tiltDeg);
         this.videoGroup.position.set(position.x, position.y, position.z);
         this.videoGroup.quaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
-        this.eyeSpacing = WebXRVideoPlayer.#eyeSpacing(head.views);
+        this.halfEyes = WebXRVideoPlayer.#halfEyes(head.views, orientation);
         this.#placeEyes();
         this.placed = true;
     }

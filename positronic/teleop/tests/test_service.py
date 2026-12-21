@@ -5012,19 +5012,26 @@ def test_a_switch_between_mono_cameras_keeps_the_headset_panel_in_its_place():
 
 
 @needs_node
-@pytest.mark.parametrize(('eye_spacing', 'offset'), [(0.064, 0.032), (None, 0.0)])
+@pytest.mark.parametrize('eye_spacing', [0.064, None])
+@pytest.mark.parametrize('roll', [0, 25, 90])
 def test_a_stereo_video_shows_each_eye_its_half_with_the_field_of_view_of_the_camera_20_degrees_below_the_horizontal(
-    eye_spacing: float | None, offset: float
+    eye_spacing: float | None, roll: float
 ):
     head = (0, 1.6, 0)
-    viewer = _head(head, yaw=30, pitch=10, roll=25, eye_spacing=eye_spacing)
+    viewer = _head(head, yaw=30, pitch=10, roll=roll, eye_spacing=eye_spacing)
     steps = [{'video': [2560, 720]}, {'stereo': STEREO, 'camera': 'head', 'head': viewer}]
     left, right = _planes_after_each(steps)[-1]
     assert (left['layer'], left['columns']) == (1, [0, 0.5])
     assert (right['layer'], right['columns']) == (2, [0.5, 1])
-    # Each eye plane is half the eye spacing to its side, on the horizontal axis of the panel
-    assert _place(left) == _in_front(head, 30, -20, right_m=-offset)
-    assert _place(right) == _in_front(head, 30, -20, right_m=offset)
+    # Each eye plane is moved from the centre of the panel as its eye is from the middle of the eyes, also for a head
+    # that leans to a side, so the rays of the two eyes to a pixel and its pair are parallel
+    eyes = {view['eye']: np.array([view['transform']['position'][a] for a in 'xyz']) for view in viewer['views']}
+    half = (eyes['right'] - eyes['left']) / 2 if eye_spacing is not None else np.zeros(3)
+    panel = _in_front(head, 30, -20)
+    centre = np.array(panel['position'].expected)
+    for plane, sign in ((left, -1), (right, 1)):
+        assert plane['orientation'] == panel['orientation']
+        assert plane['position'] == pytest.approx((centre + sign * half).tolist(), abs=1e-9)
     for eye in (left, right):
         # 90 degrees wide at 2 m, with the aspect of one eye
         assert (eye['width'], eye['height']) == pytest.approx((4, 2.25))
