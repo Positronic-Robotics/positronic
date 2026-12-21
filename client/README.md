@@ -590,6 +590,11 @@ A command that fails exits with a status that tells whose fault the failure is:
 | 2 | usage | the arguments are wrong before any call: an id that is not hexadecimal, a plan file that does not parse |
 | 3 | the platform | a 5xx, an `internal_error` or `upstream_unavailable` code, no answer, a timeout, an answer the client cannot read, a replayed run that ended for a platform reason, an identity provider that is unreachable or unavailable, a platform that takes no sign-in this client can run |
 
+Give each `eval run` that files on the platform a `--transaction-key`, or state `transaction_key` in the plan file.
+The command can exit with status 3 after the platform filed the run, for example when the answer comes after
+the client's timeout. Run the command again with the same key: the platform returns the run that it filed. A run
+again without a key files a second run. The same key with a different request is refused as a conflict.
+
 The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, and `account credits account`,
 `get-purchase` and `list-purchases`. They print the data as JSON on stdout. `eval list --json` prints every
 page as one page, with `next` null. `eval catalog --json` prints the evals and the tasks as one object, with
