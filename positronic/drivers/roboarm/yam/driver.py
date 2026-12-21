@@ -1300,17 +1300,39 @@ class _Arm(DriverRun[command.CommandType]):
             return False
         return abs(self.read_grip(obs) - grip) < tuning.grip_tolerance
 
-    def _move_timeout(
-        self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, timeout_s: float, tolerance_rad: float
-    ) -> TimeoutError:
-        joint_error = np.max(np.abs(obs[_JOINT_POS] - target))
-        joint_speed = np.max(np.abs(obs[_JOINT_VEL]))
-        return TimeoutError(
-            f'joint error {joint_error:.4f} rad (tolerance {tolerance_rad:.4f}) after '
-            f'{timeout_s:g}s; target={target}, measured={obs[_JOINT_POS]}, '
-            f'max joint speed={joint_speed:.4f} rad/s; '
-            f'grip target={grip:.3f}, measured={self.read_grip(obs):.3f}'
+    def _end_at_timeout(
+        self,
+        obs: dict[str, np.ndarray],
+        goal: np.ndarray,
+        grip: float,
+        window: deque[tuple[float, np.ndarray, bool]],
+        elapsed: float,
+        tuning: SettleTuning,
+    ) -> MoveStatus:
+        """ARRIVED, with a warning, where ``tuning.arrive_on_goal_at_timeout`` holds and the chain stayed on ``goal``
+        for ``still_time_s``; else raise the ``TimeoutError``. Both name the joint that moved most in ``window``."""
+        spread = np.ptp(np.stack([q for _, q, _ in window]), axis=0)
+        joint = int(np.argmax(spread))
+        span_s = window[-1][0] - window[0][0]
+        speed = spread[joint] / span_s if span_s > 0 else 0.0
+        moved = (
+            f'{YAM_JOINT_NAMES[joint]} moved {spread[joint]:.4f} rad in {span_s:.3f}s ({speed:.4f} rad/s), and a still '
+            f'joint moves at most {tuning.still_position_rad:.4f} rad in {tuning.still_time_s:g}s'
         )
+        joint_error = np.max(np.abs(obs[_JOINT_POS] - goal))
+        stayed_on_goal = window[0][0] <= elapsed - tuning.still_time_s and all(on_goal for _, _, on_goal in window)
+        if not (tuning.arrive_on_goal_at_timeout and stayed_on_goal):
+            raise TimeoutError(
+                f'joint error {joint_error:.4f} rad (tolerance {tuning.tolerance_rad:.4f}) after {elapsed:g}s; '
+                f'target={goal}, measured={obs[_JOINT_POS]}, '
+                f'max joint speed={np.max(np.abs(obs[_JOINT_VEL])):.4f} rad/s; {moved}; '
+                f'grip target={grip:.3f}, measured={self.read_grip(obs):.3f}'
+            )
+        logger.warning(
+            f'The arm is on its goal but not still after {elapsed:g}s, and the move ends: {moved}; joint error '
+            f'{joint_error:.4f} rad (tolerance {tuning.tolerance_rad:.4f}), goal={goal}, measured={obs[_JOINT_POS]}'
+        )
+        return MoveStatus.ARRIVED
 
     def _ramp(
         self,
@@ -1347,7 +1369,8 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> Generator[pimm.Command, None, tuple[dict[str, np.ndarray], MoveStatus] | None]:
         """Ramp to ``reference``, wait until the chain is still, and return the reading and how the pass ended:
         ARRIVED on ``goal``, or GAVE_UP still and short of it. The ramp starts at the joints sent, which a stream
-        before it brought to rest, so that no command moves the arm back to where it reads.
+        before it brought to rest, so that no command moves the arm back to where it reads. ``_end_at_timeout`` ends a
+        pass that is not still by the timeout.
 
         The chain is still when each joint's position spans at most ``still_position_rad`` over ``still_time_s``.
         The velocity readings are not used: a real chain reports speed spikes at rest. Return None on a stop.
@@ -1370,8 +1393,6 @@ class _Arm(DriverRun[command.CommandType]):
                 ramp_end_s = elapsed
             # An obstacle can hold the ramp back to twice its travel time
             ramp_end = min(2 * travel_s, elapsed if ramp_end_s is None else ramp_end_s)
-            if elapsed > ramp_end + tuning.settle_timeout_s:
-                raise self._move_timeout(obs, goal, grip, elapsed, tuning.tolerance_rad)
 
             if elapsed >= travel_s:
                 window.append((
@@ -1386,6 +1407,8 @@ class _Arm(DriverRun[command.CommandType]):
                         return obs, MoveStatus.ARRIVED
                     if not window[-1][2]:
                         return obs, MoveStatus.GAVE_UP
+            if elapsed > ramp_end + tuning.settle_timeout_s:
+                return obs, self._end_at_timeout(obs, goal, grip, window, elapsed, tuning)
 
             self._ramp(start, reference, grip, elapsed / travel_s, obs, receipt, tuning.max_speed_rad_s)
             yield self.limiter.wait()
