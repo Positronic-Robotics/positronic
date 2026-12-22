@@ -5,26 +5,28 @@ import math
 import os
 import pathlib
 import pickle
+import signal
 import socket
 import stat
 import threading
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import Self
 from unittest.mock import MagicMock, patch
 
 import configuronic as cfn
 import pytest
 from platform_client.policy_container import AUTH_TOKEN_ENV
+from positronic_model_server import grpc_wire, protocol, server_wire, websocket_wire
 from positronic_model_server import keys as offboard_keys
-from positronic_model_server import protocol, server_wire, websocket_wire
 from positronic_model_server.spec import ARGS, SEQ
 from positronic_wire import registry, wire
 from positronic_wire import websocket as client_websocket
+from positronic_wire.grpc import GrpcClientWire
 from positronic_wire.websocket import WebsocketClientConnection
 from websockets.client import ClientProtocol
 from websockets.datastructures import Headers
@@ -312,6 +314,71 @@ def test_an_idle_server_stops_itself(make_mock_model):
     serving.start()
     serving.join(timeout=_A_MOMENT_IDLE * 20)
     assert not serving.is_alive(), 'the idle watchdog left the server running'
+
+
+@pytest.fixture
+def ending() -> Generator[list[str], None, None]:
+    """What ends in turn. SIGTERM adds ``terminated``, and then raises ``SystemExit`` as the end of this process."""
+    events: list[str] = []
+
+    def terminate(signum: int, _frame: FrameType | None) -> None:
+        events.append('terminated')
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield events
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.timeout(30.0)
+@pytest.mark.parametrize(
+    'served, client',
+    [(websocket_wire.WebsocketWire, client_websocket.WebsocketClientWire), (grpc_wire.GrpcWire, GrpcClientWire)],
+)
+def test_sigterm_closes_the_model_before_it_reaches_the_process(
+    make_mock_model: Callable[..., MagicMock],
+    ending: list[str],
+    served: Callable[[server_wire.ServedHostPort], server_wire.Wire],
+    client: Callable[[], wire.ClientWire[wire.HostPortAddress]],
+):
+    """A model can own a child process, which lives on when SIGTERM ends the server before the model closes."""
+    model = make_mock_model([], {})
+    model.close.side_effect = lambda: ending.append('closed')
+    server = PolicyServer(
+        lambda: model, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
+    )
+    bound = served(server_wire.ServedHostPort('127.0.0.1', 0))
+
+    def terminate_with_a_session_open():
+        address = bound.served_address
+        assert isinstance(address, server_wire.ServedHostPort)
+        InferenceClient(client(), wire.HostPortAddress('127.0.0.1', address.port, wire.SESSION_PATH, '')).new_session()
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    with pytest.raises(SystemExit):
+        server.serve([bound], on_ready=threading.Thread(target=terminate_with_a_session_open, daemon=True).start)
+
+    assert ending == ['closed', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_during_the_load_closes_the_loaded_model(make_mock_model: Callable[..., MagicMock], ending: list[str]):
+    model = make_mock_model([], {})
+    model.close.side_effect = lambda: ending.append('closed')
+
+    def load() -> Model:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return model
+
+    server = PolicyServer(
+        load, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
+    )
+    with pytest.raises(SystemExit):
+        server.serve([websocket_wire.WebsocketWire(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert ending == ['closed', 'terminated']
 
 
 @pytest.fixture

@@ -6,6 +6,8 @@ import hmac
 import logging
 import math
 import os
+import signal
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
@@ -13,6 +15,7 @@ from contextlib import contextmanager
 from functools import partial
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from uuid import uuid4
 
@@ -319,8 +322,33 @@ class PolicyServer:
     def _load(self) -> None:
         self._model = self._build_model()
 
+    @contextmanager
+    def _sigterm_ends_serve(self) -> Iterator[None]:
+        """SIGTERM ends ``serve`` within the block, and reaches the handler that it had before once the block ends.
+
+        Uvicorn raises SIGTERM again as it stops, and the default handler would end the process there.
+        """
+        # Python sets a signal handler on the main thread only.
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        received = False
+
+        def end_serve(_signum: int, _frame: FrameType | None) -> None:
+            nonlocal received
+            received = True
+            self.shutdown()
+
+        previous = signal.signal(signal.SIGTERM, end_serve)
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        if received:
+            signal.raise_signal(signal.SIGTERM)
+
     def serve(self, wires: Sequence[server_wire.Wire], on_ready: Callable[[], None] | None = None):
-        """Serve sessions on every wire in ``wires``, until one of them ends or the server goes idle.
+        """Serve sessions on every wire in ``wires``, until one of them ends, the server goes idle or SIGTERM arrives.
 
         Every wire shares this server's model and inference lock. ``on_ready`` runs on the server's
         own loop once every wire has bound; a caller that asked for port 0 reads the port there.
@@ -358,15 +386,16 @@ class PolicyServer:
 
             self._raise_first_wire_failure(started, outcomes)
 
-        try:
-            asyncio.run(_run())
-        except KeyboardInterrupt:
-            logger.info('Server stopped by user')
-        finally:
-            self._loop, self._stop = None, None
-            if self._model is not None:
-                self._model.close()
-                self._model = None
+        with self._sigterm_ends_serve():
+            try:
+                asyncio.run(_run())
+            except KeyboardInterrupt:
+                logger.info('Server stopped by user')
+            finally:
+                self._loop, self._stop = None, None
+                if self._model is not None:
+                    self._model.close()
+                    self._model = None
 
     def shutdown(self):
         """Ask a running ``serve`` to end, from any thread. A server that is not serving ignores it."""

@@ -25,6 +25,7 @@
 
 ### Inference
 - The harness gives the recorder the copy of each updated observation array that the policy reads. Before, it gave the recorder a second copy. Each signal writer of a local dataset takes its own copy, so a policy that writes into its observation does not change the record. The harness still copies each output array of a policy, which the policy can write into after the step
+- A policy server that gets SIGTERM closes its model before the process ends, as it does on Ctrl-C. A model that runs its backend in a child process stops that process there. Before, SIGTERM ended the server first, so the child kept its port and its GPU memory. SIGTERM during the load of the model ends the server when the load ends. The exit status stays the one of SIGTERM
 
 ## [0.4.20] - 2026-12-21
 
