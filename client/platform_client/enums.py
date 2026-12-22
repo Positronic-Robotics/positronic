@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from enum import IntEnum, unique
+from enum import IntEnum, StrEnum, unique
 from typing import ClassVar, get_type_hints
 
 from positronic_evals.slug import Name
@@ -190,6 +190,13 @@ class Executor(IntEnum):
     INVALID = 0
     sim = 1
     rig = 2
+
+
+class ListOrder(StrEnum):
+    """The order of a list that the platform answers page by page."""
+
+    oldest_first = 'oldest_first'
+    newest_first = 'newest_first'
 
 
 @unique

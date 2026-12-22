@@ -47,6 +47,7 @@ TERMS_GET = f'{API_PREFIX}/terms.get'
 PROGRAMS_ENTRY = f'{API_PREFIX}/programs.entry'
 PLATFORM_ACCEPT_TERMS = f'{API_PREFIX}/platform.accept_terms'
 
+PRICING_GET = f'{API_PREFIX}/pricing.get'
 BILLING_ACCOUNT = f'{API_PREFIX}/billing.account'
 BILLING_PURCHASES_CREATE = f'{API_PREFIX}/billing.purchases.create'
 BILLING_PURCHASES_GET = f'{API_PREFIX}/billing.purchases.get'

@@ -1,7 +1,7 @@
-# Read the credit history, and turn the emails about runs off
+# Read the credit history and the prices, and turn the emails about runs off
 
-The commands need the API key of the account. `ledger` and `expiry` use the sole organization of the account when you
-give no `--org`.
+Each command but `pricing` needs the API key of the account. `ledger` and `expiry` use the sole organization of the
+account when you give no `--org`.
 
 ## The credit history
 
@@ -32,6 +32,15 @@ uv run positronic account credits expiry --org=<org>
 
 The command prints the available credits and the time in UTC at which they expire. Credits that you add before that time
 move it.
+
+## The prices
+
+```bash
+uv run positronic account credits pricing
+```
+
+The command prints the public price list: a credit, an episode on a rig or on a simulator, and the most that some full
+runs cost. It needs no key.
 
 ## The emails about runs
 
