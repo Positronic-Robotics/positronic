@@ -16,6 +16,7 @@ from positronic.policy.codecs import (
     BinarizeGripTraining,
     ChangeEEFrame,
     Codec,
+    EncodeDepth,
     EncodeImages,
     EncodeVideo,
     EndCommand,
@@ -65,6 +66,7 @@ ComponentFactory = Callable[..., Processor | Codec | dict[str, Any]]
 COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
     component.WIRE_NAME: {component.WIRE_VERSION: Version(component.from_spec_args)}
     for component in (
+        EncodeDepth,
         EncodeImages,
         EncodeVideo,
         EndCommand,

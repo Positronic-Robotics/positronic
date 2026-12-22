@@ -40,6 +40,7 @@ a camera that the embodiment observes. It fails the first step when two observat
 An output of a camera goes to a remote server only when the needs of the server name its key.
 [What a policy needs](policy/docs/needs.md#the-check-in-a-run) gives the rule. A codec that reads an output states its
 key as needs. `image_observation` does this for an output with three colour channels, such as a right view.
+`encode_depth` does this for a depth image.
 
 The meta of a camera, for example its camera matrix, travels on ask too. A policy gets it under
 `keys.camera_meta_of(camera)`, for example `camera_meta.exterior`. The episode statics hold the same meta under the key

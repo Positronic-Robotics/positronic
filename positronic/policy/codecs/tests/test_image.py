@@ -20,11 +20,13 @@ from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.transforms.image import transform_frame
 from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
+from positronic.policy import keys as policy_keys
 from positronic.policy import spec, training
 from positronic.policy.base import Policy, Processor, Runtime, Step
 from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
+    EncodeDepth,
     EncodeImages,
     EncodeVideo,
     JpegEncoder,
@@ -783,3 +785,85 @@ class TestEncodeVideo:
     def test_a_bit_rate_or_frame_rate_that_is_not_a_positive_integer_is_refused(self, name, value):
         with pytest.raises(ValueError, match=f'{name} must be a positive integer'):
             EncodeVideo([['cam']], **{'bitrate': 500_000, 'fps': 15, name: value})
+
+
+_DEPTH_SIZE = (416, 234)
+_EXTERIOR_DEPTH = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
+_EXTERIOR_DEPTH_2 = keys.camera_output(keys.EXTERIOR_IMAGE_2, keys.DEPTH)
+
+
+def _sent_depths(encoded: dict) -> dict:
+    """``encoded`` as the server reads it off the wire."""
+    return serialization.deserialise(serialization.serialise(encoded))
+
+
+def test_a_depth_image_at_its_size_reaches_the_server_with_each_value():
+    rng = np.random.default_rng(0)
+    depth = rng.integers(0, 65536, (_DEPTH_SIZE[1], _DEPTH_SIZE[0]), dtype=np.uint16)
+    codec = EncodeDepth({'exterior_depth': (_EXTERIOR_DEPTH, _DEPTH_SIZE)})
+
+    sent = _sent_depths(codec.encode({_EXTERIOR_DEPTH: depth, keys.EXTERIOR_IMAGE: np.zeros((2, 2, 3), np.uint8)}))
+
+    assert list(sent) == ['exterior_depth']
+    assert sent['exterior_depth'].dtype == np.uint16
+    np.testing.assert_array_equal(sent['exterior_depth'], depth)
+
+
+def test_a_fitted_depth_image_holds_only_measured_depths_and_zero():
+    depth = np.arange(1, 8 * 16 + 1, dtype=np.uint16).reshape(8, 16) * 7
+
+    fitted = image_codecs.fitted_depth(depth, 12, 12)
+
+    assert fitted.shape == (12, 12) and fitted.dtype == np.uint16
+    assert set(np.unique(fitted)) <= set(np.unique(depth)) | {0}
+
+
+def test_a_fitted_depth_image_covers_the_pixels_of_the_fitted_image_of_its_camera():
+    """A server that takes an image and a depth of one camera gets each depth on the pixel of its colour."""
+    width, height = 224, 224
+    image = np.full((_DEPTH_SIZE[1], _DEPTH_SIZE[0], 3), 255, dtype=np.uint8)
+    depth = np.full((_DEPTH_SIZE[1], _DEPTH_SIZE[0]), 1000, dtype=np.uint16)
+
+    image_pixels = transform_frame(image, width, height, mode=ResizeMode.PAD).any(axis=2)
+
+    np.testing.assert_array_equal(image_codecs.fitted_depth(depth, width, height) > 0, image_pixels)
+
+
+def test_a_depth_codec_states_its_depth_keys_as_needs():
+    codec = EncodeDepth({
+        'left': (_EXTERIOR_DEPTH, _DEPTH_SIZE),
+        'right': (_EXTERIOR_DEPTH_2, _DEPTH_SIZE),
+        'left_small': (_EXTERIOR_DEPTH, (64, 36)),
+    })
+
+    assert stated_needs(codec.meta) == Needs(observations=(_EXTERIOR_DEPTH, _EXTERIOR_DEPTH_2))
+    assert list(codec.meta) == [policy_keys.NEEDS]
+
+
+def test_a_depth_codec_from_its_wire_spec_encodes_as_the_codec():
+    codec = EncodeDepth({'exterior_depth': (_EXTERIOR_DEPTH, (8, 6))})
+    depth = np.arange(6 * 8, dtype=np.uint16).reshape(6, 8)
+
+    built = spec.from_spec(json.loads(json.dumps(codec.to_spec())))
+
+    assert isinstance(built, EncodeDepth)
+    assert built.meta == codec.meta
+    np.testing.assert_array_equal(
+        _sent_depths(built.encode({_EXTERIOR_DEPTH: depth}))['exterior_depth'],
+        _sent_depths(codec.encode({_EXTERIOR_DEPTH: depth}))['exterior_depth'],
+    )
+
+
+@pytest.mark.parametrize('depths', [{}, {'exterior_depth': (_EXTERIOR_DEPTH, (0, 6))}])
+def test_a_depth_codec_needs_a_field_of_a_positive_size(depths: dict[str, tuple[str, tuple[int, int]]]):
+    with pytest.raises(ValueError):
+        EncodeDepth(depths)
+
+
+def test_a_fitted_depth_image_takes_the_depth_nearest_to_the_centre_of_each_pixel():
+    """An 8 by 8 depth fitted to 3 by 3 takes rows and columns 1, 4 and 6, as a colour image fits."""
+    depth = (np.arange(8, dtype=np.uint16)[:, None] * 10 + np.arange(8, dtype=np.uint16) + 1).astype(np.uint16)
+
+    fitted = image_codecs.fitted_depth(depth, 3, 3)
+
+    np.testing.assert_array_equal(fitted, depth[np.ix_([1, 4, 6], [1, 4, 6])])
