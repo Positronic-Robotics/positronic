@@ -534,6 +534,7 @@ def test_robot_state_serializer_records_the_report_of_the_guard_in_the_order_of_
         deepest={**dict.fromkeys(BoxSide, 0.0), BoxSide.LEFT: 0.004},
         committed_target=target,
         ik_holds={**dict.fromkeys(BoxSide, 0), BoxSide.FRONT: 5},
+        self_ik_holds=6,
     )
     state = FakeRobotState(np.zeros(7), np.zeros(7), pose, RobotStatus.AVAILABLE, guard=guard)
 
@@ -542,6 +543,7 @@ def test_robot_state_serializer_records_the_report_of_the_guard_in_the_order_of_
     np.testing.assert_array_equal(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_BINDINGS_SUFFIX}'][0], [3, 0, 0, 0, 1])
     assert by_name[f'{keys.ROBOT_STATE}{keys.GUARD_SELF_BINDINGS_SUFFIX}'] == [2]
     np.testing.assert_array_equal(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_IK_HOLDS_SUFFIX}'][0], [0, 5, 0, 0, 0])
+    assert by_name[f'{keys.ROBOT_STATE}{keys.GUARD_SELF_IK_HOLDS_SUFFIX}'] == [6]
     np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_DEEPEST_SUFFIX}'][0], [0, 0, 0.004, 0, 0])
     np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_COMMITTED_TARGET_SUFFIX}'][0], target)
 

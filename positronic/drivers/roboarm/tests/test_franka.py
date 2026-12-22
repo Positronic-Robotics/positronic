@@ -229,7 +229,8 @@ class FakeArm:
         self.reference_braked_ticks = np.zeros(7, dtype=np.int64)
         self.reference_band_clamps = np.zeros(7, dtype=np.int64)
         self.ik_targets: list[np.ndarray] = []
-        # The sides that hold each IK answer short of its pose, those of the last target, and the runs of held targets.
+        # The sides, or 'self', that hold each IK answer short of its pose, those of the last target, and the runs of
+        # held targets.
         self.ik_held_by: list[str] = []
         self.target_held_by: list[str] = []
         self.ik_holds: dict[str, int] = {}
@@ -277,16 +278,17 @@ class FakeArm:
             return _Goal(self.goal_status, 'scripted')
         if self._polls >= self.polls_to_reach:
             self.q = self.targets[-1].copy()
-            settled = franka.pf.GoalStatus.BOUNDED if self.target_held_by else franka.pf.GoalStatus.REACHED
+            at_a_side = any(key != 'self' for key in self.target_held_by)
+            settled = franka.pf.GoalStatus.BOUNDED if at_a_side else franka.pf.GoalStatus.REACHED
             return _Goal(settled, None)
         return _Goal(franka.pf.GoalStatus.IN_FLIGHT, None)
 
     def set_target_joints(self, target: np.ndarray, *, held_by: Sequence[str] = ()) -> None:
-        """Take ``target``, and count a hold at each side of ``held_by`` that did not hold the target before."""
+        """Take ``target``, and count a hold at each key of ``held_by`` that did not hold the target before."""
         self._record(Call.SET_TARGET_JOINTS)
-        for side in held_by:
-            if side not in self.target_held_by:
-                self.ik_holds[side] = self.ik_holds.get(side, 0) + 1
+        for key in held_by:
+            if key not in self.target_held_by:
+                self.ik_holds[key] = self.ik_holds.get(key, 0) + 1
         self.target_held_by = list(held_by)
         self.targets.append(np.asarray(target, dtype=np.float64))
         self._polls = 0
@@ -1117,11 +1119,13 @@ def test_a_bounded_move_held_by_the_box_builds_no_arm_model(world: pimm.World, m
 BELOW_THE_DESK = command.CartesianPosition(geom.Transform3D(np.array([0.5, 0.0, -0.1]), TURN))
 
 
-def test_a_pose_that_the_ik_holds_at_the_desk_answers_bounded_and_names_the_desk_each_time(world: pimm.World):
-    """The guard counts one hold for the whole run, so the count of the second move does not rise."""
+def _moves_below_the_desk(
+    world: pimm.World, held_by: list[str], guard: Guard | None = None
+) -> tuple[list[MoveStatus], list[MoveHold]]:
+    """The answers of two moves to ``BELOW_THE_DESK`` by an arm whose IK ``held_by`` holds, and the holds it names."""
     arm = FakeArm(PARK, polls_to_reach=1)
-    arm.ik_held_by = [BoxSide.DESK.value]
-    driver = _driver(arm, manage_desk=False, guard=GUARD)
+    arm.ik_held_by = held_by
+    driver = _driver(arm, manage_desk=False, guard=guard or GUARD)
     holds = RecordingEmitter()
     clock = MockClock()
     driver.move_holds._bind(holds, clock=clock)
@@ -1130,19 +1134,39 @@ def test_a_pose_that_the_ik_holds_at_the_desk_answers_bounded_and_names_the_desk
     for _ in range(2):  # through the opening move
         next(loop)
 
+    answers = []
     for _ in range(2):
         answer = move(BELOW_THE_DESK)
         for _ in range(20):
             if answer.done():
                 break
             next(loop)
-        assert answer.result() is MoveStatus.BOUNDED
+        answers.append(answer.result())
+    return answers, [hold for _, hold in holds.emitted]
 
-    assert [hold.sides for _, hold in holds.emitted] == [(BoxSide.DESK,)] * 2
+
+def test_a_pose_that_the_ik_holds_at_the_desk_answers_bounded_and_names_the_desk_each_time(world: pimm.World):
+    """The guard counts one hold for the whole run, so the count of the second move does not rise."""
+    answers, holds = _moves_below_the_desk(world, [BoxSide.DESK.value])
+    assert answers == [MoveStatus.BOUNDED] * 2
+    assert [hold.sides for hold in holds] == [(BoxSide.DESK,)] * 2
+
+
+def test_a_pose_that_the_ik_holds_only_to_keep_the_links_apart_arrives_and_names_no_hold(world: pimm.World):
+    assert _moves_below_the_desk(world, ['self']) == ([MoveStatus.ARRIVED] * 2, [])
+
+
+@needs_arm_model
+def test_a_pose_that_the_ik_holds_at_the_desk_and_to_keep_the_links_apart_names_both(world: pimm.World):
+    answers, holds = _moves_below_the_desk(
+        world, [BoxSide.DESK.value, 'self'], guard=roboarm_cfg.droid_guard.instantiate()
+    )
+    assert answers == [MoveStatus.BOUNDED] * 2
+    assert all(hold.sides == (BoxSide.DESK,) and hold.self_pair is not None for hold in holds)
 
 
 def _holds_after(held_by: list[str], cmd: command.CommandType) -> GuardReport:
-    """The report of the guard after ``cmd`` streams ten times to an arm whose IK the sides ``held_by`` hold."""
+    """The report of the guard after ``cmd`` streams ten times to an arm whose IK ``held_by`` holds."""
     arm = FakeArm(PARK, polls_to_reach=1)
     arm.ik_held_by = held_by
     arm.workspace_bounds = DESK_AND_BACK
@@ -1166,11 +1190,21 @@ def test_a_streamed_pose_that_the_ik_holds_at_the_desk_reports_one_hold_there():
     report = _holds_after([BoxSide.DESK.value], BELOW_THE_DESK)
     assert report.ik_holds == {**dict.fromkeys(BoxSide, 0), BoxSide.DESK: 1}
     assert report.bindings == dict.fromkeys(BoxSide, 0)
+    assert report.self_ik_holds == 0
+
+
+def test_a_streamed_pose_that_the_ik_holds_to_keep_the_links_apart_reports_one_self_hold():
+    report = _holds_after(['self'], BELOW_THE_DESK)
+    assert report.self_ik_holds == 1
+    assert report.self_bindings == 0
+    assert report.ik_holds == dict.fromkeys(BoxSide, 0)
 
 
 def test_a_streamed_command_that_no_side_holds_reports_no_hold():
-    assert _holds_after([], BELOW_THE_DESK).ik_holds == dict.fromkeys(BoxSide, 0)
-    assert _holds_after([BoxSide.DESK.value], command.JointPosition(JOGGED)).ik_holds == dict.fromkeys(BoxSide, 0)
+    for held_by, cmd in (([], BELOW_THE_DESK), ([BoxSide.DESK.value, 'self'], command.JointPosition(JOGGED))):
+        report = _holds_after(held_by, cmd)
+        assert report.ik_holds == dict.fromkeys(BoxSide, 0)
+        assert report.self_ik_holds == 0
 
 
 def _built_guard(guard: Guard):
@@ -2644,7 +2678,7 @@ def test_the_arm_state_carries_the_report_of_the_guard_while_the_arm_holds_a_box
     arm = FakeArm(PARK)
     arm.workspace_bounds = DESK_AND_BACK
     arm.bindings = {'desk': 3, 'back': 1, 'self': 2}
-    arm.ik_holds = {'desk': 4}
+    arm.ik_holds = {'desk': 4, 'self': 5}
     arm.deepest = {'desk': 0.004}
     arm.committed_target = JOGGED
 
@@ -2654,6 +2688,7 @@ def test_the_arm_state_carries_the_report_of_the_guard_while_the_arm_holds_a_box
     assert report.bindings == {BoxSide.DESK: 3, BoxSide.FRONT: 0, BoxSide.LEFT: 0, BoxSide.RIGHT: 0, BoxSide.BACK: 1}
     assert report.self_bindings == 2
     assert report.ik_holds == {side: 4 if side is BoxSide.DESK else 0 for side in BoxSide}
+    assert report.self_ik_holds == 5
     assert report.deepest == pytest.approx({side: 0.004 if side is BoxSide.DESK else 0.0 for side in BoxSide})
     assert report.committed_target is not None
     np.testing.assert_allclose(report.committed_target, JOGGED, atol=1e-6)
@@ -2663,7 +2698,7 @@ def test_the_arm_state_carries_binding_counts_past_the_integers_that_float32_hol
     arm = FakeArm(PARK)
     arm.workspace_bounds = DESK_AND_BACK
     arm.bindings = {'desk': 2**24 + 1, 'self': 2**40 + 3}
-    arm.ik_holds = {'back': 2**24 + 3}
+    arm.ik_holds = {'back': 2**24 + 3, 'self': 2**24 + 5}
 
     report = _last_state(arm).guard
 
@@ -2671,6 +2706,7 @@ def test_the_arm_state_carries_binding_counts_past_the_integers_that_float32_hol
     assert report.bindings[BoxSide.DESK] == 2**24 + 1
     assert report.self_bindings == 2**40 + 3
     assert report.ik_holds[BoxSide.BACK] == 2**24 + 3
+    assert report.self_ik_holds == 2**24 + 5
 
 
 def test_the_arm_state_holds_no_committed_target_before_the_first_move_under_a_box():

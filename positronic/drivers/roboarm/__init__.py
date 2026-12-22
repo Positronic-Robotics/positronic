@@ -62,6 +62,8 @@ class GuardReport:
     # Per side, how many times the IK held the arm there, short of the commanded pose, with no cut of the guard. A run
     # of commands that the side holds counts once. Only the IK of a Franka arm holds at a side.
     ik_holds: dict[BoxSide, int] = field(default_factory=lambda: dict.fromkeys(BoxSide, 0))
+    # The same count for the holds that keep the arm links apart. Only the IK of a Franka arm holds to do so.
+    self_ik_holds: int = 0
 
 
 @dataclass(frozen=True)
@@ -106,7 +108,7 @@ class MoveHold:
     reached: np.ndarray
     # Each side of the box that held the move
     sides: tuple[BoxSide, ...]
-    # Where the guard held the move to keep the parts of the arm apart: the pair of parts nearest to its least
+    # Where the guard or the IK held the move to keep the parts of the arm apart: the pair of parts nearest to its least
     # distance at ``reached``
     self_pair: SelfPairDistance | None
 

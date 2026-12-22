@@ -59,6 +59,7 @@ class Serializers:
                 keys.GUARD_BINDINGS_SUFFIX: np.array([guard.bindings[side] for side in BoxSide], dtype=np.int64),
                 keys.GUARD_SELF_BINDINGS_SUFFIX: guard.self_bindings,
                 keys.GUARD_IK_HOLDS_SUFFIX: np.array([guard.ik_holds[side] for side in BoxSide], dtype=np.int64),
+                keys.GUARD_SELF_IK_HOLDS_SUFFIX: guard.self_ik_holds,
                 keys.GUARD_DEEPEST_SUFFIX: np.array([guard.deepest[side] for side in BoxSide]),
                 keys.GUARD_COMMITTED_TARGET_SUFFIX: guard.committed_target,
             }
