@@ -3,14 +3,27 @@
 ## [Unreleased]
 
 ### Teleop
+- `positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE` sets the control mode of each arm command that the teleoperator sends, also in a takeover from a model. With the DROID impedance, the fingers of a Franka can press below the bottom side of its workspace box, as far as the box allows. Before, each command ran under the stiff native law of the arm, which keeps the fingers above that side. The default is the native law, as before ([teleop](../positronic/teleop/README.md#control-mode))
 - The headset page moves the left eye image and the right eye image of a stereo camera from the centre of the panel as each eye is moved from the middle of the eyes. A point far from the camera shows far away, not on the panel 2 m from the head. The page reads the eye positions from the headset each time it places the panel ([teleop](../positronic/teleop/README.md))
 
+### Platform client
+- A task of an eval plan can state `prompt`: the instruction that the policy gets in each episode of that task, in place of the instruction of the catalogue task. The operator sets the table up as the catalogue task states. `ResolvedTask.instruction` states the instruction that the policy gets in each task. A dump leaves the field out while it is None ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.73
+
 ### Datasets
+- `GstH264Encoder` converts each RGB frame to the raw format of its `gst-launch-1.0` process with `cv2.cvtColor`, not with a numpy copy of each channel. The process reads the same bytes, and the conversion takes less CPU time
 - A signal writer keeps the times of its unwritten rows in int64 arrays, not in lists of Python integers. A full pass of the garbage collector stops each thread of the process. It visited each of these times, so it took longer as an episode went on. Now it does not visit them, and the write of a chunk does not convert each time from a Python integer. The files that the writers write do not change
 
 ### Hardware
+- A V4L2 camera, such as a RealSense D405, runs each OpenCV call on the thread that calls it, as a ZED camera over UVC did. A pool of OpenCV threads took more CPU time for the colour conversion of each frame. The images do not change
 - A YAM move to a joint target, and the move to the start pose, end at the settle timeout when each joint stayed within the tolerance of the target for `still_time_s` but the arm is not still. The driver logs a warning that names the joint that moved most, how far and how fast. Before, the move failed, and the arm read ERROR until a recover. A move that is out of the tolerance at the timeout still fails, and its error names that joint too. A park still ends only on a still arm, because the shutdown cuts the torque after it. `SettleTuning.arrive_on_goal_at_timeout` sets the rule for each tuning
 - The ZED driver `SLCamera` with a `right_size` sends each frame as a `CameraFrame`: the left view, and the rectified right view of the same grab as the output `keys.RIGHT_VIEW`, in one message, with one capture time. A policy and the record get the right view under `image.<camera>.right`. The SDK resizes the right view to `right_size` on the GPU. A grab whose right view the SDK does not give sends no frame, and still sends its `stereo` pair where a consumer binds it and `stereo_on` is on. The SDK gives the right view on each grab and does not wait for a teleop session to ask for the `stereo` pair. A camera that sends no left view, or a mono camera, refuses `right_size`. With no `right_size`, a frame holds the left view alone, as before. The camera meta states `right_size`.
+- A three-camera DROID rig gets the rectified right view of its two exterior cameras where `FRANKA_ZED_RIGHT_VIEW` is `1`. Each frame of an exterior camera then holds the right view of its grab at 640x360, so the policy and the record get it under `image.exterior.right` and `image.exterior_2.right` (`keys.camera_output(camera, keys.RIGHT_VIEW)`), with the left view of the same grab. A remote server gets a right view only where its needs name its key. With the setting unset or `0`, no camera sends a right view, as before. The plain USB video driver refuses a right view.
+
+### Vendors
+- `positronic.vendors.foveavla` encodes a FoveaVLA-Single request from a positronic observation, as FoveaVLA's DROID client builds it. `foveavla_obs` fits the left view of `image.exterior` into 224x224 with black bands, sends the left view and the right view (`image.exterior.right`) at 640x360, and takes fx and the stereo baseline from the camera meta, with the joints, the grip and the prompt. It refuses fx at or below 0 and a baseline outside 0.05-0.2 m. Its `meta` names the views, the camera meta, the joints, the grip and the task as needs, so a remote server gets the right view and the camera meta through them. `droid` decodes each step into absolute joint targets, and closes the gripper above 0.5.
+
+### Inference
+- The harness gives the recorder the copy of each updated observation array that the policy reads. Before, it gave the recorder a second copy. Each signal writer of a local dataset takes its own copy, so a policy that writes into its observation does not change the record. The harness still copies each output array of a policy, which the policy can write into after the step
 
 ## [0.4.20] - 2026-12-21
 

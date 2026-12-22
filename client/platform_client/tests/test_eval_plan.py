@@ -15,6 +15,7 @@ from platform_client.eval_plan import (
     _PER_TASK_ONLY,
     ADDRESS_OF_WIRE,
     MAX_BEARER_TOKEN_LENGTH,
+    MAX_PROMPT_CHARS,
     REVEAL_SECRETS,
     SESSION_ROUTE,
     Cascade,
@@ -949,6 +950,39 @@ def test_clutter_objects_name_each_object_once_and_name_at_least_one(names: list
         a_plan(clutter_objects=names)
     with pytest.raises(ValidationError, match=match):
         a_plan(tasks=[{'task_id': SPOONS, 'clutter_objects': names}])
+
+
+A_PROMPT = 'Put the steel spoon in the grey tote'
+
+
+def test_a_task_node_states_its_own_prompt_and_a_dump_sends_it_on_that_node_alone():
+    plan = a_plan(tasks=[SPOONS, {'task_id': SPOONS, 'prompt': A_PROMPT}])
+    assert (plan.tasks[0].prompt, plan.tasks[1].prompt) == (None, A_PROMPT)
+    for mode in ('python', 'json'):
+        sent = plan.model_dump(mode=mode)
+        assert 'prompt' not in sent['tasks'][0] and sent['tasks'][1]['prompt'] == A_PROMPT
+    assert EvalPlan.model_validate(plan.model_dump(mode='json')) == plan
+
+
+def test_a_prompt_drops_its_outer_whitespace():
+    plan = a_plan(tasks=[{'task_id': SPOONS, 'prompt': f'  {A_PROMPT}\n'}])
+    assert plan.tasks[0].prompt == A_PROMPT
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'match'),
+    [('', 'at least 1 character'), ('   ', 'at least 1 character'), ('x' * (MAX_PROMPT_CHARS + 1), 'at most')],
+)
+def test_a_prompt_states_some_words_and_stays_under_the_bound(prompt: str, match: str):
+    with pytest.raises(ValidationError, match=match):
+        a_plan(tasks=[{'task_id': SPOONS, 'prompt': prompt}])
+
+
+def test_only_a_task_node_states_a_prompt():
+    with pytest.raises(ValidationError, match='prompt'):
+        a_plan(prompt=A_PROMPT)
+    with pytest.raises(ValidationError, match='prompt'):
+        a_plan(endpoints=[{**BASELINE, 'prompt': A_PROMPT}, CANDIDATE])
 
 
 # No assertion below may find this value in a rendering of a plan.
