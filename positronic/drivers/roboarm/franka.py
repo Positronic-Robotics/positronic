@@ -11,7 +11,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future, wait
 from enum import IntEnum, StrEnum, unique
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeAlias, cast
 
 import numpy as np
 
@@ -69,7 +69,9 @@ logger = logging.getLogger(__name__)
 
 _QUAT = geom.Rotation.Representation.QUAT
 # The key of the self-collision check in the counts of ``pf.State`` and in ``held_by``.
-_SELF_COLLISION = 'self'
+_SELF_COLLISION: Final = 'self'
+# What can hold the IK short of a pose.
+_HeldBy: TypeAlias = BoxSide | Literal['self']
 
 
 @functools.cache
@@ -455,7 +457,7 @@ class _JointTarget(NamedTuple):
     ``_SELF_COLLISION``."""
 
     q: np.ndarray
-    held_by: tuple[str, ...]
+    held_by: tuple[_HeldBy, ...]
 
 
 class _Arm(DriverRun[command.CommandType]):
@@ -787,7 +789,7 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray,
         mode: command.ControlModeType | None,
         *,
-        held_by: Sequence[str] = (),
+        held_by: Sequence[_HeldBy] = (),
         receipt: CommandReceipt | None = None,
     ) -> None:
         """Put the arm under ``mode`` and publish ``target`` to it, in that order with nothing in between.
@@ -914,7 +916,7 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray,
         mode: command.ControlModeType | None,
         *,
-        held_by: Sequence[str] = (),
+        held_by: Sequence[_HeldBy] = (),
         at_teardown: bool = False,
         receipt: CommandReceipt | None = None,
     ) -> Generator[pimm.Command, None, MoveStatus]:
@@ -983,7 +985,7 @@ class _Arm(DriverRun[command.CommandType]):
     def _joints(q: np.ndarray) -> str:
         return '[' + ', '.join(f'{v:.3f}' for v in q) + ']'
 
-    def _hold(self, target: np.ndarray, held_by: Sequence[str], before: 'pf.State', after: 'pf.State') -> MoveHold:
+    def _hold(self, target: np.ndarray, held_by: Sequence[_HeldBy], before: 'pf.State', after: 'pf.State') -> MoveHold:
         """What held the move to ``target``: each key of ``held_by``, which held the IK, and each key that the guard
         counted from ``before`` to ``after``."""
         held = {*held_by, *(key for key, count in after.bindings.items() if count > before.bindings.get(key, 0))}
@@ -1066,13 +1068,13 @@ class _Arm(DriverRun[command.CommandType]):
         self._to_pf_mode(cmd.mode)  # refuses a mode the arm cannot run
         # The robot raises on a bad target too late to name the command; the joints of the model set the width.
         joints = len(self._joint_names)
-        held_by: tuple[str, ...] = ()
+        held_by: tuple[_HeldBy, ...] = ()
 
         def ik(pose: geom.Transform3D) -> np.ndarray:
             """The joints that put ``GRIPPER_SITE`` at ``pose``, within the arm's limits."""
             nonlocal held_by
             answer = self.robot.solve_pose((pose * _flange_to_gripper().inv).as_vector(_QUAT))
-            held_by = tuple(answer.held_by)
+            held_by = tuple(_SELF_COLLISION if key == _SELF_COLLISION else BoxSide(key) for key in answer.held_by)
             return answer.q
 
         target = command.joint_target(cmd, joints, self._delta_start_joints, self._delta_start_pose, ik)
