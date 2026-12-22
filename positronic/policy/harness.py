@@ -813,15 +813,10 @@ class Harness(pimm.ControlSystem):
                     if first_read:
                         self._privileged_faults[name] = self._privileged_faults.get(name, 0) + 1
                     continue
-                self._close_privileged_fault(name, now_ns)
+                if (since_ns := self._privileged_fault_since_ns.pop(name, None)) is not None:
+                    self._privileged_fault_ns[name] = self._privileged_fault_ns.get(name, 0) + now_ns - since_ns
                 if first_read:
                     self._convert_and_record(name, message, None, timing=timing)
-
-    def _close_privileged_fault(self, name: str, now_ns: int) -> None:
-        """Add the time since ``name`` began to hold an error, if it holds one, to its episode's fault time."""
-        since_ns = self._privileged_fault_since_ns.pop(name, None)
-        if since_ns is not None:
-            self._privileged_fault_ns[name] = self._privileged_fault_ns.get(name, 0) + now_ns - since_ns
 
     def read_obs(self, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
         """Read sensors, reusing each signal's serialized fields until a new message arrives. Leave out every pose
