@@ -31,6 +31,7 @@ __all__ = [
     'Fault',
     'gateway',
     'one_line',
+    'parse_count',
     'parse_id',
     'refusing_bad_input',
 ]
@@ -129,3 +130,10 @@ def parse_id(token: object, kind: type[ID]) -> ID:
         return kind.parse(token)
     except ValueError as exc:
         raise CommandFailed(f'not an id: {exc}', Fault.USAGE) from exc
+
+
+def parse_count(token: object, flag: str) -> int:
+    """One whole number from 1 off the command line. A bare flag arrives as True, which is no number."""
+    if type(token) is not int or token < 1:
+        raise CommandFailed(f'{flag} is a whole number from 1, not {token!r}', Fault.USAGE)
+    return token

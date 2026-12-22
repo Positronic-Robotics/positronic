@@ -18,6 +18,10 @@ SUBMISSIONS_LIST = f'{API_PREFIX}/submissions.list'
 SUBMISSIONS_GET = f'{API_PREFIX}/submissions.get'
 SUBMISSIONS_CANCEL = f'{API_PREFIX}/submissions.cancel'
 SUBMISSIONS_ARTIFACTS = f'{API_PREFIX}/submissions.artifacts'
+SUBMISSIONS_REPORT = f'{API_PREFIX}/submissions.report'
+SUBMISSIONS_INTERIM_REPORT = f'{API_PREFIX}/submissions.interim_report'
+SUBMISSIONS_EPISODES = f'{API_PREFIX}/submissions.episodes'
+SUBMISSIONS_REPLAY = f'{API_PREFIX}/submissions.replay'
 RANKINGS_GET = f'{API_PREFIX}/rankings.get'
 RANKINGS_LIST = f'{API_PREFIX}/rankings.list'
 # The published leaderboards. Every one of these routes needs no key.
@@ -27,9 +31,11 @@ LEADERBOARDS_CHARTS = f'{API_PREFIX}/leaderboards.charts'
 LEADERBOARDS_EPISODES = f'{API_PREFIX}/leaderboards.episodes'
 LEADERBOARDS_PROGRESS = f'{API_PREFIX}/leaderboards.progress'
 LEADERBOARDS_MODELS = f'{API_PREFIX}/leaderboards.models'
-# What the platform offers the caller: the evals a plan may name, and the tasks it may compose.
+# What the platform offers the caller: the evals a plan may name, the tasks it may compose, and the real robots it
+# may run on.
 CATALOG_EVALS = f'{API_PREFIX}/catalog.evals'
 CATALOG_TASKS = f'{API_PREFIX}/catalog.tasks'
+CATALOG_EMBODIMENTS = f'{API_PREFIX}/catalog.embodiments'
 
 # The terms of a program, the caller's entry in it, and the acceptance of the platform terms. `terms.get` needs no key.
 TERMS_GET = f'{API_PREFIX}/terms.get'

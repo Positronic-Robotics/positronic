@@ -70,6 +70,7 @@ class Faults:
     sag_rad: float = 0.0  # joint 2 sits this far from its command, to the side that lowers the grip point
     encoder_offset_rad: tuple[float, ...] = (0.0,) * 6  # each joint sits this far from where it reads
     noise_rad: float = 0.0  # the standard deviation of the noise on each joint reading
+    grip_offset: float = 0.0  # the open width reads this far from where the gripper is, also past 0 and 1
     drop_rate: float = 0.0  # the part of the commands that the chain does not take
     stop_at_s: float | None = None  # the control loop stops this long after the start move, as at a power cut
     late_tick_rate: float = 0.0  # the part of the ticks of the driver that come late
@@ -130,6 +131,7 @@ class FaultyChain(yam._FakeYam):
         read = self.arm.copy()
         read[:6] += np.asarray(self._faults.encoder_offset_rad)
         read[:6] += self._rng.normal(0.0, self._faults.noise_rad, 6) if self._faults.noise_rad > 0 else 0.0
+        read[6] += self._faults.grip_offset
         self._pos = read
         return super().get_observations()
 

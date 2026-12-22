@@ -58,7 +58,7 @@ from ..heat import (
     overheat_fault,
 )
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
-from ..models import YAM_JOINT_NAMES, bundled_yam_model
+from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
 from ..pose_follow import PoseFollow
@@ -79,8 +79,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Joints 2 and 3 rest on their lower mechanical stops at zero.
-_PARK_JOINTS = np.zeros(6)
 # The menagerie "home" keyframe, folded up and back.
 _START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 _OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
@@ -622,6 +620,18 @@ class _Arm(DriverRun[command.CommandType]):
         """Convert measured open width to the closed-fraction grip convention."""
         return aperture.flip_grip(obs[_GRIPPER_POS][0])
 
+    @classmethod
+    def _measured_opening(cls, obs: dict[str, np.ndarray]) -> float:
+        """The gripper opening for the guard, 0 closed to 1 open. The chain can read a little past either
+        end, which counts as that end."""
+        return aperture.flip_grip(cls.read_grip(obs))
+
+    def _opening_to(self, obs: dict[str, np.ndarray], grip: float) -> 'sk.Opening':
+        """The openings that the gripper passes from the measured one to ``grip``."""
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        return sk.Opening(self._measured_opening(obs), aperture.flip_grip(grip))
+
     def publish(self, obs: dict[str, np.ndarray], status: RobotStatus | None = None) -> None:
         """Publish the measured state: ERROR after a failed move, else AVAILABLE, the setpoint once the chain received
         a command, and the arm meta when the gripper force cap changed. Each control step of each move publishes. In
@@ -632,7 +642,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.ERROR if self.moves.errored else RobotStatus.AVAILABLE
         q = obs[_JOINT_POS]
         if self._guard is not None:
-            self._guard.record_depth(q, obs[_GRIPPER_POS][0])
+            self._guard.record_depth(q, self._measured_opening(obs))
         report = None if self._guard is None else self._guard.report
         temperatures = self._temperatures(obs)
         effort = float(obs[_GRIPPER_EFF][0]) if _GRIPPER_EFF in obs else None
@@ -657,16 +667,15 @@ class _Arm(DriverRun[command.CommandType]):
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
+        grip = aperture.flip_grip(open_width)
         if self._guard is not None:
-            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
             obs = self.observations()
             read = obs[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
-                opening = sk.Opening(obs[_GRIPPER_POS][0], open_width)
+                opening = self._opening_to(obs, grip)
                 guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ, opening)
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
@@ -675,7 +684,7 @@ class _Arm(DriverRun[command.CommandType]):
         sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
-        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo)
+        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), grip, from_servo)
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
         self._follow = None
@@ -928,7 +937,7 @@ class _Arm(DriverRun[command.CommandType]):
         except ChainFault:
             self.hold.holds()
             raise
-        if np.all(np.abs(joints - _PARK_JOINTS) <= parked_within_rad):
+        if np.all(np.abs(joints - YAM_PARK_JOINTS) <= parked_within_rad):
             return None
         self.hold.holds()
         return 'the YAM arm lies away from its parking pose, as after a fall'
@@ -996,11 +1005,9 @@ class _Arm(DriverRun[command.CommandType]):
         target = np.clip(target, *self._joint_range)
         if self._guard is None:
             return target
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
         start = q if self._setpoint is None else self._setpoint.q
         others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
-        opening = sk.Opening(self.observations()[_GRIPPER_POS][0], aperture.flip_grip(grip))
+        opening = self._opening_to(self.observations(), grip)
         return self._guard.commit(start, target, others, count=count, opening=opening)
 
     def streamed_goal(self, cmd: command.CommandType, q: np.ndarray, grip: float) -> np.ndarray | geom.Transform3D:
@@ -1214,7 +1221,7 @@ class _Arm(DriverRun[command.CommandType]):
         logger.info('Moving the arm to the parking pose')
         try:
             reference = yield from self._settle_onto(
-                _PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
+                YAM_PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
             )
         except (ChainFault, Stop):
             raise
