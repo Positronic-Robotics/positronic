@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from positronic import geom
+from positronic.drivers.gripper import aperture
 
 from . import BoxSide, GuardReport, JointBrakeReport
 from . import keys as roboarm_keys
@@ -205,6 +206,14 @@ def workspace_bounds_meta(
             for plane in _in_name_order(planes)
         ],
     }
+
+
+def gripper_report(grip: float, wanted: float, at: float) -> 'sk.GripperReport':
+    """The report that gives the checks of an ``ArmGuard`` their opening, for a gripper that reads ``grip`` at the clock
+    time ``at`` and moves to ``wanted``, both 0 open to 1 closed. A reading past either end counts as that end."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.GripperReport(aperture.flip_grip(grip), aperture.flip_grip(wanted), at)
 
 
 class GuardTally:

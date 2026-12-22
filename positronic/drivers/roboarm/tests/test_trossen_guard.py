@@ -648,3 +648,15 @@ def test_with_the_telemetry_stopped_the_deepest_pass_is_that_of_the_lowest_finge
     clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
     next(loop)
     assert states.emitted[-1][1].guard.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, 0.0), abs=1e-4)
+
+
+@pytest.mark.usefixtures('fingertip_table')
+def test_a_read_that_fails_once_leaves_the_deepest_pass_at_the_opening_read_just_before():
+    states, clock = RecordingEmitter(), MockClock()
+    arm = FakeArm([*BELOW, GRIP_OPEN_M])
+    _, loop = _driven(arm, Guard(DESK), clock, states=states)
+    next(loop)
+    arm.raises = trossen_driver.trossen_arm.RuntimeError('the link dropped one read')
+    clock.advance(0.01)
+    next(loop)
+    assert states.emitted[-1][1].guard.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, 1.0), abs=1e-4)
