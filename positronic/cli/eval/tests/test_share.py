@@ -98,6 +98,18 @@ def test_create_shares_the_latest_or_the_named_report(
     assert (body['kind'], body['report_version'], body['ends_at']) == ('report', sent, None)
 
 
+def test_a_repeat_of_a_latest_report_names_the_report_that_it_shared(
+    platform: StubPlatform, run_command: RunCommand, capsys: Capture
+):
+    platform.answer_by_route({
+        routes.SUBMISSIONS_GET: _run_with_reports(FIRST_ID, LAST_ID),
+        routes.SHARES_CREATE: (refusal(ErrorCode.upstream_unavailable), 502),
+    })
+    with pytest.raises(CommandFailed):
+        run_command(create, id=ID, report=True, transaction_key='k-1')
+    assert f'--report={LAST_ID} --transaction-key=k-1' in capsys.readouterr().err
+
+
 def test_create_refuses_a_report_that_an_older_platform_gives_no_id(platform: StubPlatform, run_command: RunCommand):
     platform.answer_by_route({routes.SUBMISSIONS_GET: _run_with_reports(None)})
     with pytest.raises(CommandFailed, match='share: not available: this platform does not') as refused:

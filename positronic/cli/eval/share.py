@@ -72,7 +72,7 @@ def _share_route(client: PlatformClient, *, not_found: str, unconfirmed: str | N
 
 
 def _print_json(answer: BaseModel) -> None:
-    """Print `answer` with each link. The output of a command is the one place that shows a link."""
+    """Print `answer` with each link in plain text."""
     print(answer.model_dump_json(indent=2, context={REVEAL_SECRETS: True}))
 
 
@@ -117,11 +117,13 @@ def create(
         raise CommandFailed(f'--transaction-key is text, not {transaction_key!r}', Fault.USAGE)
     key = TransactionKey(transaction_key) if transaction_key is not None else new_transaction_key()
     with gateway(platform_url, refusal_as_json=json) as client:
-        version = None
+        version, repeat = None, f'--transaction-key={key}'
         if kind is ShareKind.report:
             version = pick_version(row_of(client, run).report_versions, named).id
             if version is None:
                 raise not_available('share', 'give an id to this report')
+            # A later report can come before the repeat.
+            repeat = f'--report={version} {repeat}'
         request = ShareCreateRequest(
             transaction_key=key,
             submission_id=run,
@@ -135,7 +137,7 @@ def create(
             client,
             not_found='No such page to share. A replay link needs a private replay of the run, and only a member of '
             'the organization of the run makes a link.',
-            unconfirmed=f'To send the same request again, repeat the command with --transaction-key={key}',
+            unconfirmed=f'To send the same request again, repeat the command with {repeat}',
         ):
             share = client.create_share(request)
     _print_json(share) if json else _print_share(share)

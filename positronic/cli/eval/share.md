@@ -27,8 +27,8 @@ share 2a live: episode 3 of run 5f3a91c2b7d40e18, by Ada, ends 2026-03-18 05:06
 - `--ends-at` is a date or a time. It is in UTC where you give no offset. The platform limits how late it is. With no
   `--ends-at`, the platform gives the end.
 
-The platform can stop before it confirms the link. The command then prints a `--transaction-key`. Repeat the command
-with that key: the platform answers the link that it made first, and makes no second one.
+The platform can stop before it confirms the link. The command then prints a `--transaction-key`, and for a report also
+its id. Repeat the command with these flags: the platform answers the link that it made first, and makes no second one.
 
 An organization and a run each have a limit of links that can open. At the limit, the command prints `quota_exceeded`.
 Close a link that you do not need.
