@@ -33,11 +33,14 @@ from platform_client.enums import (
     QuotaSubject,
     ReasonCode,
     RigShape,
+    ShareKind,
+    ShareState,
     SubmissionStatus,
     Wire,
 )
 from platform_client.errors import EMBODIMENTS_DETAIL, EVALS_DETAIL, REASON_CODE_DETAIL, TASKS_DETAIL, PlatformError
 from platform_client.eval_plan import (
+    REVEAL_SECRETS,
     Endpoint,
     EvalPlan,
     HostPortAddress,
@@ -55,6 +58,7 @@ from platform_client.ids import (
     PackageId,
     PurchaseId,
     ReportVersionId,
+    ShareId,
     SubmissionId,
     TransactionKey,
 )
@@ -72,7 +76,7 @@ from platform_client.leaderboards import (
     LeaderboardTaskId,
 )
 from platform_client.policy_images import PolicyImage
-from platform_client.requests import BillingPurchaseCreateRequest, CancelRequest, RegisterRequest
+from platform_client.requests import BillingPurchaseCreateRequest, CancelRequest, RegisterRequest, ShareCreateRequest
 from platform_client.responses import (
     QUOTA_SUBMISSIONS_DAY,
     ArtifactListResponse,
@@ -790,6 +794,64 @@ def test_a_run_with_no_private_replay_raises_the_refusal_of_the_platform(status:
     assert (refused.value.http_status, refused.value.code.name) == (status, code)
 
 
+SHARE_LINK = 'https://share.example/s/placeholder-secret/'
+SHARE = {
+    'id': '2a',
+    'submission_id': '1f',
+    'kind': 'episode',
+    'report_version': None,
+    'eval': 'fake.smoke',
+    'episode': 3,
+    'state': 'live',
+    'url': SHARE_LINK,
+    'created_by': 'a0',
+    'created_by_name': 'Ada',
+    'created_at': AT,
+    'ends_at': AT,
+    'revoked_at': None,
+}
+
+
+def test_a_share_request_keeps_its_transaction_key_when_it_is_sent_again():
+    gateway = Gateway(200, SHARE)
+    client = make_client(gateway)
+    request = ShareCreateRequest(submission_id=SubmissionId(0x1F), kind=ShareKind.episode, episode=3)
+
+    client.create_share(request)
+    first = gateway.body()
+    client.create_share(request)
+
+    assert gateway.body() == first
+    assert (first['submission_id'], first['kind'], first['episode']) == ('1f', 'episode', 3)
+    other = ShareCreateRequest(submission_id=SubmissionId(0x1F), kind=ShareKind.replay)
+    assert other.transaction_key != request.transaction_key
+
+
+def test_a_share_shows_its_link_only_in_a_dump_that_asks_for_it():
+    gateway = Gateway(200, {'shares': [SHARE], 'next': '2a'})
+
+    page = make_client(gateway).list_shares(SubmissionId(0x1F), after=ShareId(0x2B), limit=1)
+
+    assert dict(gateway.request().url.params) == {'submission_id': '1f', 'after': '2b', 'limit': '1'}
+    (share,) = page.shares
+    assert share.url is not None and share.url.get_secret_value() == SHARE_LINK
+    assert all(SHARE_LINK not in shown for shown in (repr(page), str(share), page.model_dump_json()))
+    assert SHARE_LINK in page.model_dump_json(context={REVEAL_SECRETS: True})
+
+
+def test_a_share_that_cannot_be_read_does_not_show_its_link():
+    with pytest.raises(ValidationError) as refused:
+        make_client(Gateway(200, {'shares': [{'url': SHARE_LINK}], 'next': None})).list_shares()
+    assert SHARE_LINK not in str(refused.value)
+
+
+def test_a_revoked_share_has_no_link():
+    gateway = Gateway(200, SHARE | {'state': 'revoked', 'url': None, 'revoked_at': AT})
+    share = make_client(gateway).revoke_share(ShareId(0x2A))
+    assert gateway.body() == {'id': '2a'}
+    assert (share.state, share.url) == (ShareState.revoked, None)
+
+
 def _pages_client(status: int, asked: list[httpx.Request]) -> PlatformClient:
     """A client of a pages host that answers `status` to each read."""
 
@@ -1312,6 +1374,9 @@ def test_every_endpoint_has_exactly_one_method():
         'get_interim_report',
         'list_episodes',
         'get_replay_grant',
+        'create_share',
+        'list_shares',
+        'revoke_share',
         'billing_account',
         'create_purchase',
         'get_purchase',

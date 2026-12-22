@@ -307,3 +307,25 @@ class TeleopOperator(IntEnum):
     INVALID = 0
     rig_operator = 1
     remote = 2
+
+
+@unique
+class ShareKind(IntEnum):
+    """What a share link opens: one report, a replay, or one episode of a replay."""
+
+    INVALID = 0
+    report = 1
+    replay = 2
+    episode = 3
+
+
+@unique
+class ShareState(IntEnum):
+    """Where a share link is. A `pending` link has no address yet. A `revoking` link can still open."""
+
+    INVALID = 0
+    pending = 1
+    live = 2
+    revoking = 3
+    revoked = 4
+    ended = 5
