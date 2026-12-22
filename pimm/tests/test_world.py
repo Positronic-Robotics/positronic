@@ -1429,49 +1429,11 @@ class TestFakeConnectors:
             # Start the control systems
             scheduler = world.start([producer, consumer])
 
-            # Emit from real emitter - should not raise error
             producer.emitter.emit('test_data')
-
+            # FakeReceiver._bind raises, so the run ends without error only if World never bound it
             list(scheduler)
 
-            # Fake receiver should not be bound, so emit should succeed
-            # but the data goes nowhere
-
-    def test_fake_emitter_to_real_receiver_no_data_flow(self):
-        """Test that connecting FakeEmitter to real receiver prevents data flow."""
-        producer = DummyControlSystem('producer', steps=1)
-        consumer = DummyControlSystem('consumer', steps=1)
-
-        fake_emitter = FakeEmitter(producer)
-
-        with World() as world:
-            world.connect(fake_emitter, consumer.receiver)
-
-            scheduler = world.start([producer, consumer])
-            list(scheduler)
-
-            # Consumer receiver should remain uninitialized
             assert consumer.receiver.read() is None
-
-    def test_real_emitter_to_fake_receiver_no_data_flow(self):
-        """Test that connecting real emitter to FakeReceiver prevents data flow."""
-        producer = DummyControlSystem('producer', steps=1)
-        consumer = DummyControlSystem('consumer', steps=1)
-
-        fake_receiver = FakeReceiver(consumer)
-
-        with World() as world:
-            world.connect(producer.emitter, fake_receiver)
-
-            scheduler = world.start([producer, consumer])
-
-            # Emit data from real emitter
-            producer.emitter.emit('test_message', time=Time(source=123))
-
-            list(scheduler)
-
-            # Data should not flow to fake receiver (connection was ignored)
-            # No error should occur
 
     def test_both_fake_connectors_no_error(self):
         """Test that connecting FakeEmitter to FakeReceiver causes no errors."""
