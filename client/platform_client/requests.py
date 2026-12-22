@@ -17,6 +17,7 @@ from platform_client.ids import (
     OrgSlug,
     PackageId,
     PurchaseId,
+    ReportVersionId,
     SubmissionId,
     TransactionKey,
 )
@@ -87,6 +88,15 @@ class SubmissionArtifactsQuery(BaseModel):
     prefix: str | None = None
     after: str | None = None
     limit: int | None = Field(default=None, gt=0)
+
+
+class SubmissionReportQuery(BaseModel):
+    """`submissions.report` — one delivered report of a run, by the `id` of its entry in `report_versions`."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: SubmissionId
+    version: ReportVersionId = Field(min_length=1)
 
 
 class RankingsQuery(BaseModel):

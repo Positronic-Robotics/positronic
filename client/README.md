@@ -445,6 +445,12 @@ also carries `reason`, `report`, `replay` and `report_versions`, the delivered r
 `submissions.get` carries the same row in `summary`. A platform that does not send these fields leaves them absent.
 `positronic eval list` and `positronic eval status` print the success and the change.
 
+`console_url` is the address of a page on the console, which asks for a sign-in. The answer to `submissions.create`, each
+row of `submissions.list` and each entry of `report_versions` carry it. An entry of `report_versions` also carries its
+`id`, `what_changed`, the changes of a correction in plain sentences, and `link`, the page of that one report.
+`PlatformClient.get_report(id, version)` answers the HTML document of one report. `version` is the `id` of an entry, and
+the last entry is the latest report. A script reads a report with this method, and not from the address in `report.url`.
+
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
 `episodes_total`, and for each task the count per endpoint, the cap, the preset, each side, the
 vantage, the clutter objects and the episode order. An endpoint that states its own cap or preset
@@ -610,6 +616,7 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir>
 
 `positronic/cli/examples/` runs the whole flow end to end.
 `eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
+`eval report` and `eval open` read the reports of a run and open its pages ([usage](../positronic/cli/eval/pages.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 
@@ -624,8 +631,8 @@ The command can exit with status 3 after the platform filed the run, for example
 the client's timeout. Run the command again with the same key: the platform returns the run that it filed. A run
 again without a key files a second run. The same key with a different request is refused as a conflict.
 
-The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, and `account credits account`,
-`get-purchase` and `list-purchases`. They print the data as JSON on stdout. `eval list --json` prints every
+The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, `eval report`, and
+`account credits account`, `get-purchase` and `list-purchases`. They print the data as JSON on stdout. `eval list --json` prints every
 page as one page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one
 object. `tasks` and `embodiments` are null where the key may compose no plan, and `embodiments` is also null where
 the platform does not list them. A refusal by the platform prints its error envelope as JSON on
