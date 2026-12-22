@@ -154,7 +154,10 @@ def _reserved_port() -> Iterator[int]:
 def serve_subprocess(
     spawn: Callable[[str, int], subprocess.Popen], host: str, bind_deadline: float = _BIND_DEADLINE
 ) -> Iterator[tuple[str, int]]:
-    """Yield the server's (host, port) once it accepts TCP connections; terminate the process on exit."""
+    """Yield the server's (host, port) once it accepts TCP connections; terminate the process on exit.
+
+    SIGTERM skips that exit unless the program handles the signal, as ``pimm.World`` and ``sigterm_calls`` do.
+    """
     with _reserved_port() as port:
         proc = spawn(host, port)
         try:

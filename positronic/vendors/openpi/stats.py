@@ -1,6 +1,5 @@
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -39,7 +38,7 @@ def main(input_path: str, config_name: str, output_path: str):
         env = os.environ.copy()
         env['HF_LEROBOT_HOME'] = local_input_dir.parent.as_posix()
         print(f'Running command: `{" ".join(command)}`\n with env: {env}')
-        subprocess.run(command, env=env, check=True, cwd=openpi_root)
+        utils.run_and_pass_sigterm(command, env=env, cwd=openpi_root)
 
         # Move the 'assets' directory and its contents from openpi_root to output_dir
         dst_assets_dir = output_dir / 'assets'
