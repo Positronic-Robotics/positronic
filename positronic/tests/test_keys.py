@@ -157,6 +157,18 @@ def test_the_key_of_an_output_of_a_camera_is_the_camera_key_and_the_output_name(
     assert keys.camera_output(keys.WRIST_IMAGE, OUTPUT) == f'{keys.WRIST_IMAGE}.{OUTPUT}'
 
 
+def test_the_suffix_of_an_output_follows_the_camera_key_in_the_key_of_the_output():
+    assert keys.WRIST_IMAGE + keys.output_suffix(OUTPUT) == keys.camera_output(keys.WRIST_IMAGE, OUTPUT)
+
+
+@pytest.mark.parametrize(
+    'output', ['', f'{OUTPUT}.{OUTPUT}', keys.FRAMES_INDEX_SUFFIX.removeprefix('.')], ids=['empty', 'dotted', 'frames']
+)
+def test_the_suffix_of_an_output_needs_an_output_name_of_one_segment(output: str):
+    with pytest.raises(ValueError, match='is not the name of an output'):
+        keys.output_suffix(output)
+
+
 @pytest.mark.parametrize(
     'camera, output',
     [
@@ -192,9 +204,23 @@ def test_the_camera_of_a_camera_key_or_an_output_key_is_the_camera_key():
     assert keys.camera_of(keys.JOINTS) is None
 
 
-def test_only_an_output_of_a_camera_travels_on_ask():
+def test_the_meta_key_of_a_camera_follows_its_camera_key():
+    assert keys.camera_meta_of(keys.EXTERIOR_IMAGE) == 'camera_meta.exterior'
+    assert keys.camera_meta_of(keys.EXTERIOR_IMAGE_2) == 'camera_meta.exterior_2'
+
+
+@pytest.mark.parametrize(
+    'name', [keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT), keys.JOINTS], ids=['output', 'not-a-camera']
+)
+def test_only_a_camera_has_a_meta_key(name: str):
+    with pytest.raises(ValueError, match='is not the key of a camera'):
+        keys.camera_meta_of(name)
+
+
+def test_only_an_output_and_the_meta_of_a_camera_travel_on_ask():
     assert keys.travels_on_ask(keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH))
     assert keys.travels_on_ask(keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT))
+    assert keys.travels_on_ask(keys.camera_meta_of(keys.EXTERIOR_IMAGE))
     assert not keys.travels_on_ask(keys.EXTERIOR_IMAGE)
     assert not keys.travels_on_ask(keys.JOINTS)
 

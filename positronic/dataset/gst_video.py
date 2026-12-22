@@ -7,6 +7,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from .video import VideoEncoderSession
@@ -74,8 +75,9 @@ class GstH264Encoder:
 class _GstSession:
     def __init__(self, command: list[str], width: int, height: int, encoder: GstH264Encoder):
         self._timeout_s = encoder.finish_timeout_s
-        self._swap_red_blue = encoder.raw_format is RawFormat.BGRX
-        self._pixels = np.full((height, width, 4), 255, dtype=np.uint8)
+        # Each conversion to four bytes a pixel sets the fourth byte to 255.
+        self._conversion = cv2.COLOR_RGB2BGRA if encoder.raw_format is RawFormat.BGRX else cv2.COLOR_RGB2RGBA
+        self._pixels = np.empty((height, width, 4), dtype=np.uint8)
         # A file, not a pipe: nothing reads stderr before the process exits, and a full pipe would stall it.
         self._stderr = tempfile.TemporaryFile()
         # Unbuffered, so a killed process leaves no pending bytes for ``close`` to flush.
@@ -84,7 +86,7 @@ class _GstSession:
         )
 
     def write(self, frame: np.ndarray, index: int) -> None:
-        self._pixels[..., :3] = frame[..., ::-1] if self._swap_red_blue else frame
+        cv2.cvtColor(frame, self._conversion, dst=self._pixels)
         stdin = self._process.stdin
         assert stdin is not None
         pending = self._pixels.data.cast('B')

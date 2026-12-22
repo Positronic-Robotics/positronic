@@ -1,5 +1,6 @@
 import copy
-from collections.abc import Mapping, Sequence
+from array import array
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import cached_property
 from pathlib import Path
@@ -22,10 +23,17 @@ SIGNAL_VERSION = b'2'
 DEFAULT_CHUNK_SIZE = 10_000
 
 
+def stamp_columns(timelines: Iterable[str]) -> dict[str, array]:
+    """An empty column of int64 times for each of ``timelines``, for a writer to append its pending rows to."""
+    # An array holds no object for each row, so a collector pass and the table build do not visit the rows.
+    return {name: array('q') for name in timelines}
+
+
 def timestamp_table(columns: Mapping[str, Sequence[int]]) -> pa.Table:
     fields = [pa.field(TIMESTAMP_COLUMN_PREFIX + name, pa.int64(), nullable=False) for name in columns]
     schema = pa.schema(fields, metadata={SIGNAL_VERSION_KEY: SIGNAL_VERSION})
-    return pa.table({TIMESTAMP_COLUMN_PREFIX + name: values for name, values in columns.items()}, schema=schema)
+    arrays = {TIMESTAMP_COLUMN_PREFIX + name: np.asarray(values, dtype=np.int64) for name, values in columns.items()}
+    return pa.table(arrays, schema=schema)
 
 
 def parquet_write_options(schema: pa.Schema) -> dict[str, Any]:
@@ -204,7 +212,7 @@ class SimpleSignalWriter(SignalWriter[T]):
         self.filepath = filepath
         self.chunk_size = chunk_size
         self._writer: pq.ParquetWriter | None = None
-        self._timestamps: dict[str, list[int]] = {}
+        self._timestamps: dict[str, array] = {}
         self._values: list[object] = []
         self._finished = False
         self._aborted = False
@@ -222,7 +230,7 @@ class SimpleSignalWriter(SignalWriter[T]):
             self._write_chunk(timestamps, values)
         else:
             self._chunk_in_flight = self._chunk_writer.submit(self._write_chunk, timestamps, values)
-        self._timestamps, self._values = {name: [] for name in timestamps}, []
+        self._timestamps, self._values = stamp_columns(timestamps), []
 
     def _write_chunk(self, timestamps: Mapping[str, Sequence[int]], values: Sequence[object]) -> None:
         table = timestamp_table(timestamps).append_column(VALUE_COLUMN, pa.array(values))
@@ -304,7 +312,7 @@ class SimpleSignalWriter(SignalWriter[T]):
 
         self._last_time = timestamps
         if not self._timestamps:
-            self._timestamps = {name: [] for name in timestamps}
+            self._timestamps = stamp_columns(timestamps)
 
         self._values.append(value)
         for name, coordinate in timestamps.items():

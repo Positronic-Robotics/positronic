@@ -22,6 +22,8 @@ from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME, SIGNAL_VERSION, SIGNAL_VERSION_KEY
 from positronic.dataset.video import FrameSize, LibavEncoder, VideoSignal, VideoSignalWriter, preferred_or_fallback
 
+from .utils import references_a_collector_follows
+
 
 @pytest.fixture
 def video_paths(tmp_path):
@@ -245,6 +247,15 @@ class TestVideoEncoderSeam:
         assert encoder.opened == [(8, 6, 50, 12)]
         assert encoder.sessions[0].writes == [(0, 0), (1, 1), (2, 2)]
         assert encoder.sessions[0].ended == 'finish'
+
+    def test_the_times_of_pending_frames_add_no_reference_for_a_collector_pass_to_follow(
+        self, video_paths: dict[str, Path]
+    ):
+        frames = 100
+        with VideoSignalWriter(video_paths['video'], video_paths['frames'], FakeEncoder()) as w:
+            for i in range(frames):
+                w.append(create_frame(i % 256, (6, 8, 3)), Time(world=10 * i, wall=1000 + i, step=i))
+            assert references_a_collector_follows(vars(w)) < frames
 
     def test_empty_writer_never_opens_the_encoder(self, video_paths):
         encoder = FakeEncoder()

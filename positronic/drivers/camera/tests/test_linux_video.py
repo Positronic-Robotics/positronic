@@ -8,6 +8,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
+import cv2
 import numpy as np
 import pytest
 
@@ -214,11 +215,21 @@ def test_each_yuyv_frame_is_sent_as_an_rgb_image_that_the_recorder_reads(monkeyp
     images = _images(frames)
     assert 25 <= len(images) <= FPS + 1
     stored = Serializers.camera_images(images[-1])
-    assert stored.shape == (HEIGHT, WIDTH, 3) and stored.dtype == np.uint8
+    assert isinstance(stored, np.ndarray) and stored.shape == (HEIGHT, WIDTH, 3) and stored.dtype == np.uint8
     # Y = U = V = 128 is a neutral grey; the limited-range conversion takes its level from 128 to 130.
     assert np.ptp(stored) == 0 and abs(int(stored[0, 0, 0]) - GREY) <= 2
     (device,) = fake.devices
     assert device.format == ('capture', WIDTH, HEIGHT, 'YUYV') and device.fps == FPS
+
+
+def test_the_camera_runs_opencv_on_one_thread(monkeypatch: pytest.MonkeyPatch):
+    clock, frames = MockClock(), RecordingEmitter()
+    loop = _camera(monkeypatch, FakeCamera(clock), frames).run(StopFlag(), clock)
+    cv2.setNumThreads(4)
+
+    _drive_to_next_image(loop, clock, frames)
+
+    assert cv2.getNumThreads() == 1
 
 
 def test_a_frame_whose_size_is_not_one_image_is_dropped(monkeypatch):
@@ -366,10 +377,10 @@ def test_a_reopened_compressed_camera_sends_the_images_of_its_new_stream_only(mo
     camera = _camera(monkeypatch, fake, frames)
     loop = camera.run(StopFlag(), clock)
     _drive(loop, clock, until=5.0)
-    assert abs(int(Serializers.camera_images(_images(frames)[-1])[0, 0, 0]) - old) <= 8
+    assert abs(int(_images(frames)[-1].array[0, 0, 0]) - old) <= 8
 
     answer = _readier(world, camera)(None)
-    first = Serializers.camera_images(_drive_to_next_image(loop, clock, frames))
+    first = _drive_to_next_image(loop, clock, frames).array
     assert abs(int(first[0, 0, 0]) - new) <= 8
     _drive(loop, clock, until=clock.now() + 0.1)
     assert answer.result() is None

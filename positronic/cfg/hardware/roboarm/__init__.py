@@ -1,11 +1,12 @@
 import dataclasses
+from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
 import numpy as np
 
 import positronic.cfg.hardware.motors
-from positronic import geom
+from positronic import geom, keys
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import BoxSide, command
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
+    from positronic.drivers.roboarm.trossen.leader import TrossenLeader
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
@@ -209,6 +211,15 @@ def trossen(ip: str, home_joints: list[float], guard: Guard | None = None, base_
     from positronic.drivers.roboarm.trossen.driver import Robot
 
     return Robot(ip, home_joints, base_pose=base_pose, guard=guard)
+
+
+# TODO: Check on the bench which leader stands at the left arm, and which at the right.
+@cfn.config(left_ip='192.168.1.2', right_ip='192.168.1.3')
+def trossen_leaders(left_ip: str, right_ip: str) -> dict[str, 'TrossenLeader']:
+    """The two Trossen leader arms of a bimanual station, by the name of the arm that each one drives."""
+    from positronic.drivers.roboarm.trossen.leader import TrossenLeader
+
+    return {keys.LEFT_ARM: TrossenLeader(IPv4Address(left_ip)), keys.RIGHT_ARM: TrossenLeader(IPv4Address(right_ip))}
 
 
 @cfn.config()

@@ -282,7 +282,7 @@ class AbsoluteJointsAction(CommandsPathCodec):
         return {self._action: _with_grip(_joint_targets(values, self._command, self.num_joints), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._action):
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(data, self._channel_suffix, self._action):
             return {}
         action_vector = np.asarray(data[self._action])
         if action_vector.shape != (self.num_joints + 1,):
