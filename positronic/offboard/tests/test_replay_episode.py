@@ -11,6 +11,7 @@ from positronic import geom, keys
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
+from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAMERAS
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -183,6 +184,24 @@ def test_the_replay_of_an_episode_with_no_box_gives_the_policy_no_box():
     play(_episode(), policy, out=lambda _: None)
 
     assert [roboarm_keys.WORKSPACE_BOUNDS in obs for obs in policy.seen] == [False] * 3
+
+
+def test_the_replay_gives_the_policy_the_meta_of_each_camera_of_its_static_meta_under_its_camera_meta_key():
+    policy = _Local()
+    meta = {
+        keys.EXTERIOR_IMAGE: {
+            CAMERA_MATRIX: [[700.0, 0.0, 640.0], [0.0, 700.0, 360.0], [0.0, 0.0, 1.0]],
+            BASELINE: 0.12,
+        },
+        keys.WRIST_IMAGE: {BASELINE: 0.063},
+    }
+
+    play(_episode(static={CAMERAS: meta}), policy, out=lambda _: None)
+
+    assert [
+        {name: obs[keys.camera_meta_of(name)] for name in meta if keys.camera_meta_of(name) in obs}
+        for obs in policy.seen
+    ] == [meta] * 3
 
 
 def test_a_policy_that_states_another_site_than_the_recording_raises():
@@ -368,11 +387,13 @@ def test_a_run_that_returns_no_policy_end_raises():
 
 
 class _KeepsEachStep(Policy):
-    """A policy that asks to resume 1 s after each observation, and keeps the joints, the grip and the capture time."""
+    """A policy that asks to resume 1 s after each observation, and keeps the joints, the grip, the capture time and
+    the keys of the observation."""
 
     def __init__(self):
         self.seen: list[tuple[float, float]] = []
         self.observed_ns: list[int | None] = []
+        self.names: list[set[str]] = []
 
     def meta(self) -> dict[str, Any]:
         return {}
@@ -382,6 +403,7 @@ class _KeepsEachStep(Policy):
         while True:
             self.seen.append((float(obs[keys.JOINTS][0]), float(obs[keys.GRIP])))
             self.observed_ns.append(runtime.observed_ns)
+            self.names.append(set(obs))
             obs = yield Step({}, runtime.time_ns + round(1e9))
 
 
@@ -406,6 +428,36 @@ def test_a_tick_is_observed_at_the_capture_of_its_oldest_frame():
     play(_episode(signals={keys.WRIST_IMAGE: wrist, keys.EXTERIOR_IMAGE: exterior}), policy, out=lambda _: None)
 
     assert policy.observed_ns == [0, round(0.5e9), round(0.9e9), round(2.5e9)]
+
+
+def _depth(times_ns: list[int]) -> DummySignal:
+    return DummySignal(times_ns, [np.zeros((2, 2), dtype=np.uint16)] * len(times_ns), timelines=(HARNESS_WORLD,))
+
+
+def test_a_tick_is_observed_at_the_capture_of_its_oldest_camera_frame_whatever_the_age_of_an_output():
+    wrist = _frames([0, round(0.5e9), round(1.5e9), round(2.5e9)])
+    depth = _depth([0])
+    policy = _KeepsEachStep()
+
+    play(
+        _episode(signals={keys.WRIST_IMAGE: wrist, keys.camera_output(keys.WRIST_IMAGE, keys.DEPTH): depth}),
+        policy,
+        out=lambda _: None,
+    )
+
+    assert policy.observed_ns == [0, round(0.5e9), round(1.5e9), round(2.5e9)]
+
+
+# The depth key of a camera in the form that some recorded episodes hold.
+RECORDED_DEPTH = 'depth.wrist'
+
+
+def test_an_episode_with_a_depth_key_outside_its_camera_plays_without_the_depth():
+    policy = _KeepsEachStep()
+
+    play(_episode(signals={keys.WRIST_IMAGE: _frames([0]), RECORDED_DEPTH: _depth([0])}), policy, out=lambda _: None)
+
+    assert all(keys.WRIST_IMAGE in names and RECORDED_DEPTH not in names for names in policy.names)
 
 
 def test_a_tick_without_a_frame_has_no_capture_time():

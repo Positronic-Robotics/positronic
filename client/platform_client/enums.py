@@ -181,6 +181,15 @@ class RequestType(IntEnum):
 
 
 @unique
+class Executor(IntEnum):
+    """What runs a submission: the simulator or a lab rig."""
+
+    INVALID = 0
+    sim = 1
+    rig = 2
+
+
+@unique
 class EndpointKind(IntEnum):
     """Where a policy comes from: an address the caller provides (`remote`), a checkpoint the
     platform serves (`served`), or a container image the platform runs (`image`)."""
@@ -232,7 +241,8 @@ class CameraVantage(IntEnum):
 class RigShape(IntEnum):
     """The embodiment a rig plan runs on.
 
-    It is a single-arm Franka, a bimanual YAM, a bimanual Trossen WidowX AI, or one of three simulators.
+    It is a single-arm Franka, a bimanual YAM, a bimanual YAM with Intel RealSense D405 cameras, a bimanual Trossen
+    WidowX AI, or one of three simulators.
     """
 
     INVALID = 0
@@ -243,14 +253,21 @@ class RigShape(IntEnum):
     robolab = 5
     abc = 6
     trossen = 7
+    yam_d405 = 8
 
     @property
     def is_real_robot(self) -> bool:
         """Whether the shape is a robot on a rig. A simulator is not, and `INVALID`, an unread shape, is not."""
         return self is not RigShape.INVALID and self not in _SIMULATOR_RIG_SHAPES
 
+    @property
+    def arms(self) -> RigShape:
+        """The shape whose arms a rig of this shape has: `yam` for `yam_d405`, and the shape itself for each other."""
+        return _ARMS_OF_A_CAMERA_SETUP.get(self, self)
+
 
 _SIMULATOR_RIG_SHAPES = frozenset({RigShape.molmospaces, RigShape.robolab, RigShape.abc})
+_ARMS_OF_A_CAMERA_SETUP = {RigShape.yam_d405: RigShape.yam}
 
 
 @unique
@@ -259,7 +276,8 @@ class StartPose(IntEnum):
 
     `nominal` is the rig's own pose. `droid_reset` is the reset pose of the DROID data collection, a
     Franka pose. `abc_init` is the start pose of the ABC sim, a two-arm YAM pose. Each `yam_<reach>_<height>`
-    is a two-arm YAM pose, named by how far forward and how high the grippers sit.
+    is a two-arm YAM pose, named by how far forward and how high the grippers sit. `trossen_staged` is the staged
+    pose of the Trossen WidowX AI follower, a two-arm Trossen pose.
     """
 
     INVALID = 0
@@ -271,6 +289,7 @@ class StartPose(IntEnum):
     yam_near_high = 6
     yam_mid_low = 7
     yam_far_raised = 8
+    trossen_staged = 9
 
 
 @unique

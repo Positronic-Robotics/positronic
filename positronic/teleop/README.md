@@ -102,6 +102,10 @@ confirms that the person holds the controller. The window on the laptop offers o
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
 
+While control of an arm is on, the service logs the hand pose and the target of the arm (`Hand pose: ...`). It logs
+one line at each press of the clutch, one at each release, and one each 0.5 s between them. The episode does not
+record these poses.
+
 When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
 command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
 or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
@@ -133,6 +137,36 @@ So a loss fails the trial also when its sample does not reach the service.
 A Ready press in the sample that shows a new loss does nothing. Press B again.
 A gap with no samples is not a counted loss. WebXR can also leave an estimate unmarked.
 Each new takeover session waits for Ready, including a reconnect.
+
+### Take over with leader arms
+
+A service with leader arms also takes over from a model, with the pedal. Its session needs the `SwitchHold` wrapper,
+as a takeover with controllers does.
+
+1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
+2. Hold **A** to take the arms. The model stops, and each arm holds its target. Each leader travels by its motors to
+   the joints of its arm, at most 0.5 rad/s and 1 rad/s² at each joint, and holds there. A new target waits for the
+   end of the travel. Keep the hands off the leaders until it arrives. The record marks these steps as a hold
+   (`policy.manager.hold`), so they are no correction. Once a leader meets its arm, the leader is free, and the arm
+   follows it.
+3. Release **A** to hold the arms again. Hold **A** again to drive.
+4. Press **B** to hand the arms back to the model. Hold **B** for Complete or hold the stick for Give up.
+
+A loss of the pedal, or of a leader that the arm follows, fails the trial.
+
+### Leader arms with no pedal
+
+Run `positronic teleop --webxr=None` with `--leaders` and no `--pedal`. The keys of the window then give the controls:
+
+| Key | Press | Hold |
+|---|---|---|
+| **Space** | The clutch holds after a countdown. The next press releases it at once. | |
+| **Enter** | Ready, or Yes to an approve request | Complete |
+| **Escape** | Cancel, or No to an approve request | Give up |
+
+The window must have the focus. When it loses the focus, each key goes up. The page sends the keys 10 times a second.
+When no keys come in the silence limit, for example from a closed page, the clutch key goes off and the arms stop. A
+new press of Space turns the clutch on again.
 
 ### Record operator terms
 
@@ -189,7 +223,8 @@ While a trial waits for Ready, the service shows a dialog with a sound on the sc
 comes also when the window is not open, and the service closes it when the wait ends. On macOS the service uses
 `osascript` and `afplay`, and the dialog is in the centre of the screen. On Linux it uses `zenity` on `DISPLAY`, and
 plays the sound with `paplay`. The window manager puts the dialog, for example in the top left corner.
-`--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off.
+`--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off. A session with the session
+parameter `remote` shows no dialog and plays no sound, because its teleoperator is away from that screen.
 
 A run can open a warm-up session before its episodes, with the session header `positronic-session-purpose: warm-up`.
 A warm-up session starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
@@ -200,6 +235,22 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Control mode
+
+By default, the arm commands of the teleoperator carry no control mode, so each arm runs its native law. The native law
+of the Franka is a stiff position loop. In that loop, the driver keeps the fingers above the bottom side of the
+workspace box, so the teleoperator cannot reach a low or flat object. On a Franka with a workspace box, start the service
+with the DROID impedance:
+
+```bash
+uv run positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE
+```
+
+Each arm command of each session then carries this mode, also after a takeover from a model. The fingers can press as
+far below the bottom side as the box allows. The arm feels softer, and it can follow the hand with more lag. The YAM,
+the Trossen, the SO101 and the Kinova take no control mode, and their drivers refuse a command with one. So do not set
+it on a service that drives them.
 
 ### Contact buzz
 
@@ -290,6 +341,29 @@ Conversion for training picks its own keys from the recording.
   session, the page puts the centre of the panel on the line of view of the head, also up or down. The panel faces
   the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
   again. A recenter of the headset does the same.
+- One camera can show in stereo. The session parameter `stereo_camera` names it, and
+  `positronic teleop --stereo_pitch_deg=<degrees>` gives its pitch below the horizontal. The run feeds the stereo
+  pairs of that camera to the window of the service with `positronic.teleop.stereo.StereoFeed`, on the websocket
+  `ws://127.0.0.1:5006/stereo`. The window binds the loopback address and refuses a browser page, so only a process on
+  the same host feeds pairs. `positronic.teleop.stereo.connect_stereo_feed` connects a feed in the world of the run to
+  the driver of its camera, which must be a `StereoSource`: a ZED on `SLCamera` or on `ZedUvcCamera`. It refuses
+  another driver, for example the one of a RealSense D405. A ZED X One (`SLCamera` with `mono=True`) refuses a
+  connected feed when the world starts. A run that reads a camera through a switch of its own, so that no
+  observation names the camera, connects the feed to the driver with `connect_stereo_source`. A run that changes
+  which camera an image name reads sends each feed the new name of its camera on `camera_name`, and the feed connects
+  again under that name. The feed takes no part in a recording. The feed connects to the window at
+  the start of the run. While a session that names its camera is open, the window tells the feed to turn the stereo
+  pairs on, and the driver then retrieves the second eye. At other times, and while the feed has no connection to
+  the service, the pairs are off. So a run with a feed and no stereo session, for example a policy eval, does not
+  retrieve the second eye. A ZED camera whose rig config sets `right_size` still reads the right view on each grab,
+  whatever a teleop session asks. While the headset shows that camera, the video has its left eye and its right eye
+  side by side, each with the same text, and the column on the right. The page shows each eye its own half. The image
+  of each eye fills the field of view of the camera, 2 m from the head. Each image is moved from the centre of the
+  panel as its eye is moved from the middle of the eyes, also when the head leans to a side. The page reads the eye
+  positions from the headset each time it places the panel. So a point far from the camera shows far away. When the
+  teleoperator selects another camera, the view is mono, and the column shows the left eye of the stereo camera. A
+  session that names a stereo camera fails at its start when no stereo pair of it comes within 5 s. A session that
+  names none is mono and needs no feed.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
   images came in the last 30 s (also between trials), and the camera that the headset shows. During a takeover only
   images received in the last 2 s of this trial count, starting with an empty list at Ready.
@@ -309,6 +383,12 @@ Conversion for training picks its own keys from the recording.
   estimate of the headset browser between 1 and 3 Mbps, so a slow Wi-Fi lowers the quality.
   `--webxr.video_start_bitrate`, `--webxr.video_min_bitrate` and `--webxr.video_max_bitrate` change these bit rates,
   in bits per second.
+- The H264 encoder uses the libx264 preset `--webxr.video_preset`, `medium` by default. A faster preset takes less CPU
+  time and gives less quality at one bit rate. `--webxr.video_vbv_frames=<frames>` caps the size of each frame, also a
+  keyframe, at that many frame times of the bit rate. With no cap, a keyframe can be 20 times as large as the other
+  frames, and on a slow link it freezes the video.
+- `--webxr=@positronic.cfg.webxr.oculus_stereo` sets the video for one camera in stereo: 5 Mbps, the preset
+  `veryfast`, and a cap of 2 frames.
 - Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
   to the page, and the stalls (`Video over WebRTC: ...`). The same line gives the counts since the connect (lost
   packets, keyframes, freezes) and the RTT and the path (`host`, `srflx` or `relay udp`) of the selected candidate
@@ -478,8 +558,10 @@ one service serves runs with different parameters. A parameter that the run does
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
 | `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
+| `remote` | the teleoperator is away from the computer of the service, so the dialog of the trial and of the heads-up does not show there | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |
+| `stereo_camera` | the camera of `cameras` that the headset shows in stereo, or `None` for no stereo (see [Cameras](#cameras)) | `None` |
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |

@@ -1,16 +1,19 @@
 """The heat guard that the arm drivers share: the motor temperatures at which a driver stops an arm, and opens it
-again, and the hold of an arm while its motors cool. Each driver gives the temperatures of its motors."""
+again, the stop of an arm in a move and its fault, the hold of an arm while its motors cool, and the run that opens an
+arm between holds. Each driver gives the temperatures of its motors, its words, and how it opens, parks and lets go of
+its arm."""
 
 import logging
 import math
 from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass
-from enum import IntEnum
-from typing import Any, ClassVar, NamedTuple
+from enum import Enum, IntEnum, auto
+from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
 
 import pimm
+from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.utils import Moves
 
 from . import MotorTemperatures
@@ -114,6 +117,92 @@ class HeatLimits:
         return self._first_at(mos, rotor, Heat.WARM)
 
 
+class Stop(RuntimeError):
+    """A reason to stop an arm in a move. A move must not catch it."""
+
+
+class Overheat(Stop):
+    """A motor at a stop level of the ``HeatLimits``, or at the resume level as the arm opens."""
+
+
+class PoweredOff(Stop):
+    """The ``power_off`` input is on: the arm parks as for an overheat, with no fault."""
+
+
+class MissedPark(Enum):
+    """What a driver does after it holds an arm whose park stopped short of rest."""
+
+    BLOCK = auto()  # the hold ends only with the control loop of the arm, and the arm is let go where it holds
+    HOLD_THEN_PARK_AGAIN = auto()  # the hold ends with the run, and the arm parks once more before it is let go
+
+
+Hold = Callable[[], Iterator[pimm.Command]]  # keeps an arm where its park stopped short of rest
+
+
+@dataclass(frozen=True)
+class StopWords:
+    """How the faults and the refusals of an embodiment name its arm."""
+
+    arm: str  # the subject of a fault, as 'The YAM arm'
+    let_go: str  # what the arm does at rest to cool, as 'powers off'
+    powered_off: str  # the refusal of a move while ``power_off`` is on
+
+
+@dataclass(frozen=True)
+class StopRule:
+    """The stop conditions of an arm: a motor at a stop level of ``limits``, and ``power_off``.
+
+    A driver must call ``check`` on each step of each move, except in the park that answers a stop. A driver whose
+    error paths carry their own type of overheat names it as ``overheat``.
+    """
+
+    words: StopWords
+    limits: HeatLimits
+    power_off: pimm.SignalReceiver[bool]
+    overheat: type[Overheat]
+    missed_park: MissedPark
+
+    def check(self, temperatures: MotorTemperatures | None) -> None:
+        """Raise ``overheat`` for a motor at a stop level. ``temperatures`` is None for an arm that reads none."""
+        if temperatures is not None and (reason := self.limits.stop_reason(temperatures.mos, temperatures.rotor)):
+            raise self.overheat(reason)
+
+    def check_open(self, temperatures: MotorTemperatures | None) -> None:
+        """Raise ``overheat`` for a motor at or above the resume level: the arm opens only once each motor cools."""
+        if temperatures is not None and (reason := self.limits.open_refusal(temperatures.mos, temperatures.rotor)):
+            raise self.overheat(reason)
+
+    def check_power_off(self) -> None:
+        """Raise the ``power_off`` refusal while ``power_off`` is on."""
+        if self.power_off.value:
+            raise self.refusal()
+
+    def fault(self, exc: Exception) -> DeviceFault | None:
+        """The ``OVERHEAT`` fault of an ``Overheat``; None for any other error."""
+        return overheat_fault(self.words, exc) if isinstance(exc, Overheat) else None
+
+    def refusal(self) -> PoweredOff:
+        """The refusal of a move while ``power_off`` is on."""
+        return PoweredOff(self.words.powered_off)
+
+    def park_then_let_go(
+        self, park: Callable[[], Generator[pimm.Command, None, Hold | None]]
+    ) -> Iterator[pimm.Command]:
+        """Park the arm at rest before the driver lets it go: let go away from rest, the arm falls. Where ``park``
+        answers a ``Hold``, the hold keeps the arm where it stopped, and then the arm parks again as ``missed_park``
+        says."""
+        if (hold := (yield from park())) is None:
+            return
+        yield from hold()
+        if self.missed_park is MissedPark.HOLD_THEN_PARK_AGAIN:
+            yield from park()
+
+
+def overheat_fault(words: StopWords, hot: Overheat) -> DeviceFault:
+    """The ``OVERHEAT`` fault of ``hot``, in the words of its embodiment."""
+    return device_fault(hot, FaultKind.OVERHEAT, f'{words.arm} parks and {words.let_go} to cool: {hot}')
+
+
 def hold_off(
     refusal: BaseException,
     asked: list[pimm.calls.Call[None, None]],
@@ -158,3 +247,38 @@ def hold_off(
     for call in asked:
         call.set_exception(refusal)
     return []
+
+
+L = TypeVar('L')  # what a driver keeps of the fault that ends an open
+
+
+def open_between_holds(
+    open_arm: Callable[[list[pimm.calls.Call[None, None]]], Generator[pimm.Command, None, L | None]],
+    hold: Callable[
+        [L | None, list[pimm.calls.Call[None, None]], float | None],
+        Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]],
+    ],
+    fault: Callable[[L], DeviceFault],
+    *,
+    recheck_s: float,
+    power_off: pimm.SignalReceiver[bool],
+    should_stop: pimm.SignalReceiver,
+    clock: pimm.Clock,
+) -> Generator[pimm.Command, None, None]:
+    """Run an arm one open at a time until the world stops, and hold it off between opens.
+
+    ``open_arm`` takes the ready and recover calls that wait, opens the arm, serves it, and parks it. It returns None,
+    or what the driver kept of the ``fault`` that ended the open. ``hold`` holds the arm off as ``hold_off`` does,
+    with no fault while ``power_off`` is on, and returns the calls that wait. After a fault it holds until a call, and
+    after an ``OVERHEAT`` also until ``recheck_s`` has passed, so that the motors cool.
+    """
+    asked: list[pimm.calls.Call[None, None]] = []
+    while not should_stop.value:
+        if power_off.value:
+            asked = yield from hold(None, asked, None)
+            continue
+        lost = yield from open_arm(asked)
+        asked = []
+        if lost is not None:
+            hot = fault(lost).kind is FaultKind.OVERHEAT
+            asked = yield from hold(lost, asked, clock.now() + recheck_s if hot else None)

@@ -4,6 +4,7 @@
 import pickle
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import pytest
@@ -404,6 +405,20 @@ def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of
     assert bench.report == GuardReport(dict.fromkeys(BoxSide, 0), 0, dict.fromkeys(BoxSide, 0.0), None)
 
 
+def test_the_box_of_a_set_bounds_call_holds_across_a_power_off(world: pimm.World):
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    switch = ManualCommandReceiver()
+    bench.driver.power_off._bind(switch)
+    bench.set_bounds(DESK).result()
+
+    switch.push(True)
+    bench.run_for(6.0)
+    switch.push(False)
+    bench.run_for(6.0)
+
+    assert bench.arm_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == DESK_HASH
+
+
 def test_the_command_after_a_set_bounds_call_stops_the_arm_short_of_the_desk(world):
     bench = _Bench(world, Guard(box=None)).at_rest()
     bench.set_bounds(DESK).result()
@@ -488,10 +503,10 @@ def test_each_arm_of_the_trossen_embodiment_takes_a_box_at_rest(monkeypatch: pyt
     robot = trossen_driver.Robot
 
     def recorded(
-        ip: str, home_joints: Sequence[float], *, base_pose: geom.Transform3D, guard: Guard | None
+        ip: str, home_joints: Sequence[float], *, guard: Guard | None, **settings: Any
     ) -> trossen_driver.Robot:
         guards.append(guard)
-        return robot(ip, home_joints, base_pose=base_pose, guard=guard)
+        return robot(ip, home_joints, guard=guard, **settings)
 
     with monkeypatch.context() as patch:
         patch.setattr(trossen_driver, 'Robot', recorded)
@@ -531,3 +546,12 @@ def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box(w
         bench.commands.push(hold)
         bench.run_for(0.01)
     assert answer.result() == DESK_HASH
+
+
+def test_the_guard_blocks_joints_past_a_side_or_with_a_self_pair_too_near():
+    guard = TrossenGuard(Guard(DESK))
+
+    assert guard.blocks(BELOW)
+    assert not guard.blocks(ABOVE)
+    gripper_on_upper_arm = np.array([0.0, 0.75, 0.6, -1.28, -0.73, 1.58])
+    assert TrossenGuard(Guard(None)).blocks(gripper_on_upper_arm)

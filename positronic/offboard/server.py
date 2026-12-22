@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import configuronic as cfn
 from platform_client.policy_container import AUTH_TOKEN_ENV
-from positronic_model_server import grpc_wire, protocol, server_wire, spec, websocket_wire
+from positronic_model_server import grpc_wire, protocol, server_wire, spec, termination, websocket_wire
 from positronic_model_server import keys as offboard_keys
 from positronic_model_server.protocol import AUTH_HEADER, bearer
 from positronic_wire import wire
@@ -121,9 +121,8 @@ class PolicyServer:
         # connections. A model whose sessions share state, such as one backend client, serializes them here.
         self._infer_lock = asyncio.Lock()
 
-        # Set while ``serve`` runs; ``shutdown`` reaches the loop from another thread.
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._stop: asyncio.Event | None = None
+        # Set while ``serve`` runs; ``shutdown`` cancels it from any thread.
+        self._stop: Future[None] | None = None
 
         # ``None`` serves open, so a broken secret must not reach that path by accident. Empty would read
         # as open; anything an ``Authorization`` header cannot carry — a newline off the end of a file, a
@@ -320,7 +319,7 @@ class PolicyServer:
         self._model = self._build_model()
 
     def serve(self, wires: Sequence[server_wire.Wire], on_ready: Callable[[], None] | None = None):
-        """Serve sessions on every wire in ``wires``, until one of them ends or the server goes idle.
+        """Serve sessions on every wire in ``wires``, until one of them ends, the server goes idle or SIGTERM arrives.
 
         Every wire shares this server's model and inference lock. ``on_ready`` runs on the server's
         own loop once every wire has bound; a caller that asked for port 0 reads the port there.
@@ -328,13 +327,14 @@ class PolicyServer:
         if not wires:
             raise ValueError('wires must hold at least one wire; a server with none binds nothing and answers nobody')
 
+        self._stop = stop = Future()
+
         async def _run():
-            self._loop, self._stop = asyncio.get_running_loop(), asyncio.Event()
             await asyncio.to_thread(self._load)
             # A wire binds when it starts; the ``finally`` stops every started one, even when a later one cannot bind.
             started: list[server_wire.Wire] = []
             serving: list[asyncio.Task] = []
-            ending: list[asyncio.Task] = []
+            ending: list[asyncio.Future] = []
             try:
                 for w in wires:
                     await w.start(self._serve_session, self._keepalive, self._authorized, accept_arguments=False)
@@ -344,7 +344,7 @@ class PolicyServer:
                     on_ready()
                 serving = [asyncio.create_task(w.serve()) for w in started]
                 # What else ends the server: a caller's ``shutdown``, and the idle timeout.
-                ending = [asyncio.create_task(self._stop.wait())]
+                ending = [asyncio.wrap_future(stop)]
                 if self._idle_timeout_s() is not None:
                     ending.append(asyncio.create_task(self._idle_watchdog()))
                 await asyncio.wait(serving + ending, return_when=asyncio.FIRST_COMPLETED)
@@ -358,21 +358,22 @@ class PolicyServer:
 
             self._raise_first_wire_failure(started, outcomes)
 
-        try:
-            asyncio.run(_run())
-        except KeyboardInterrupt:
-            logger.info('Server stopped by user')
-        finally:
-            self._loop, self._stop = None, None
-            if self._model is not None:
-                self._model.close()
-                self._model = None
+        with termination.sigterm_calls(self.shutdown):
+            try:
+                asyncio.run(_run())
+            except KeyboardInterrupt:
+                logger.info('Server stopped by user')
+            finally:
+                self._stop = None
+                if self._model is not None:
+                    self._model.close()
+                    self._model = None
 
     def shutdown(self):
         """Ask a running ``serve`` to end, from any thread. A server that is not serving ignores it."""
-        loop, stop = self._loop, self._stop
-        if loop is not None and stop is not None:
-            loop.call_soon_threadsafe(stop.set)
+        stop = self._stop
+        if stop is not None:
+            stop.cancel()
 
 
 # Named rather than positional: configuronic addresses an override by parameter name.
