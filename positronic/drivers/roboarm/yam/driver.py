@@ -528,6 +528,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
+        self.posture_turns_on = True  # whether a stream may turn the arm to another posture
         self._motion = motion
         self._obstacles = obstacles
         self._attachments = attachments
@@ -891,7 +892,7 @@ class _Arm(DriverRun[command.CommandType]):
         )
         if follow is not self._follow or receipt is not None:
             self._follow_cut_counted = False
-        joints = follow.step(goal, sent, receipt is not None)
+        joints = follow.step(goal, sent, receipt is not None, turns_on=self.posture_turns_on)
         # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
         # command, so the first cut since each command counts
         asked = np.clip(joints, *self._joint_range)
@@ -1652,6 +1653,8 @@ class Robot(ParkingArm):
         # Off until a message says otherwise; a stream of world poses runs on the servo where it was on as the stream
         # started (``yam/README.md``).
         self.servo_on = pimm.DefaultingReceiver[bool](self, default=False)
+        # On until a message says otherwise; off, a stream keeps the arm in its posture (``yam/README.md``).
+        self.posture_turns_on = pimm.DefaultingReceiver[bool](self, default=True)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
         self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](self, default=self._gripper_force_cap_n)
@@ -2014,14 +2017,15 @@ class Robot(ParkingArm):
     def _take_request(
         self, arm: _Arm, fingers: Moves[float], serving: _Serving, clock: pimm.Clock
     ) -> tuple[pimm.calls.Call | command.CommandType | None, CommandReceipt | None, np.ndarray]:
-        """Read the grip, the next request, ``idle_park_on`` and ``servo_on``, and return the request with its receipt
-        and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
+        """Read the grip, the next request, ``idle_park_on``, ``servo_on`` and ``posture_turns_on``, and return the
+        request with its receipt and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
         asked = arm.moves.next_request()
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             idle_park_off = not self.idle_park_on.value
             arm.servo_on = self.servo_on.value
+            arm.posture_turns_on = self.posture_turns_on.value
             if serving.parking is not None and (grip is not None or asked is not None or idle_park_off):
                 serving.parking.close()
                 serving.parking = None

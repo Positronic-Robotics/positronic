@@ -171,6 +171,7 @@ class PoseFollow:
         self._blocked = blocked
         self._warn_out_of_reach = warn_out_of_reach
         self._sent = np.zeros(len(lower))  # the joints sent before this tick, which a search reads as it runs
+        self._turns_on = True  # whether a turn may start in this tick, which a search reads as it runs
         self._target: geom.Transform3D | None = None  # the arm-base target of the last step
         self._missing_since: float | None = None  # when the followed pose started to miss its target
         self._out_of_reach = False  # whether `PoseSolver.reach_steps` last found the followed target out of reach
@@ -199,12 +200,12 @@ class PoseFollow:
         """Whether the arm turns to another posture, at ``FollowTuning.turn_speed_rad_s``."""
         return self._turn is not None
 
-    def step(self, goal: geom.Transform3D, sent: np.ndarray, commanded: bool) -> np.ndarray:
+    def step(self, goal: geom.Transform3D, sent: np.ndarray, commanded: bool, *, turns_on: bool = True) -> np.ndarray:
         """The joints toward the arm-base ``goal`` from the joints ``sent``, for one tick. ``commanded`` says whether a
         command asked for ``goal`` in this tick. A turn to another posture, and a followed pose whose target the search
         of the postures found out of reach, move only while commands come: they hold after ``turn_after_s`` with no
-        command."""
-        self._sent = sent
+        command. With ``turns_on`` off, no turn starts: the arm reaches toward ``goal`` in its posture."""
+        self._sent, self._turns_on = sent, turns_on
         now = self._clock.now()
         if commanded:
             self._commanded_at = now
@@ -303,8 +304,9 @@ class PoseFollow:
     def _posture_search(
         self, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
     ) -> Generator[int, None, np.ndarray | None]:
-        """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses, the IK
-        answer in another posture. Start a turn to that answer where it costs less, and return it."""
+        """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses and
+        turns are on, the IK answer in another posture. Start a turn to that answer where it costs less, and return
+        it."""
         nearest = yield from self._kin.reach_steps(target, joints, *self._range, REACH_FOLLOWS)
         if self._blocked(nearest):  # an obstacle stops the arm on its way there
             nearest = sent
@@ -313,7 +315,10 @@ class PoseFollow:
         self._out_of_reach = pos > MISS_M or rot > MISS_RAD
         if not self._out_of_reach:  # the followed joints lag the target, and catch up
             return None
-        answer = yield from self._kin.ik_steps(target, sent, *self._range, accept=self._unblocked)
+        answer = None
+        if self._turns_on:
+            answer = yield from self._kin.ik_steps(target, sent, *self._range, accept=self._unblocked)
+        turns_on = self._turns_on  # turns can go off while the search runs
         failed = self._failed
         if (
             answer is not None
@@ -325,7 +330,7 @@ class PoseFollow:
             answer = None  # the same turn stalled for about the same target
         now = self._clock.now()
         sent = self._sent  # the arm followed on while the search ran
-        if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
+        if turns_on and answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
             logger.warning(
                 f'{target} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
                 f'turning the joints to {np.round(answer, 3)}, at most '
@@ -334,7 +339,12 @@ class PoseFollow:
             self._turn = _Turn(answer, sent, target, now, (now, sent, answer))
             self._missing_since, self._out_of_reach = None, False
             return answer
-        where = 'out of reach' if answer is None else 'reached only in a posture that costs more to turn to'
+        if not turns_on:
+            where = 'out of reach of this posture, and posture turns are off'
+        elif answer is None:
+            where = 'out of reach'
+        else:
+            where = 'reached only in a posture that costs more to turn to'
         self._warn_out_of_reach(
             f'{target} is {where}; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
         )

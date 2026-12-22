@@ -30,6 +30,11 @@ parameter of its own: `motion`, `stream` and `obstacles`. The configs are in
 | `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. This long after the last command, a turn holds, and so does a followed target that the check found out of reach. |
 | `travel_cost_m_per_rad` | 0.02 | The cost of joint travel when the arm chooses a posture. A 300° turn costs as much as a miss of 10 cm. A higher value turns less often. |
 
+The `posture_turns_on` input of the driver switches the posture turns of a stream. It is on until a message says
+otherwise, and a run can switch it between episodes. Off, a followed target out of reach of the posture of the arm does
+not turn the arm to another posture: the arm reaches toward the target in its posture and stops at the joint limits.
+The driver logs that the target is out of reach of this posture. A blocking move turns the posture either way.
+
 The `servo_on` input of the driver chooses how a stream of world poses moves the arm. It is off until a message says
 otherwise. A stream that starts while it is on runs on the servo that `StreamTuning.servo` tunes, in place of the
 follow and the posture turn. The stream keeps this choice until the driver sends a joint target, a blocking

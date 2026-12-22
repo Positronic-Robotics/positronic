@@ -247,6 +247,7 @@ class Site(Enum):
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
+    POSTURE_TURNS_READ = ('posture_turns_on', 'read')
     POWER_OFF_READ = ('power_off', 'read')
     SERVO_ON_READ = ('servo_on', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
@@ -313,6 +314,7 @@ class Rig:
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.idle_park_on = ManualCommandReceiver()
+        self.posture_turns_on = ManualCommandReceiver()
         self.power_off = ManualCommandReceiver()
         self.servo_on = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
@@ -322,6 +324,7 @@ class Rig:
             'commands': self.commands,
             'target_grip': self.grip,
             'idle_park_on': self.idle_park_on,
+            'posture_turns_on': self.posture_turns_on,
             'power_off': self.power_off,
             'servo_on': self.servo_on,
             'gripper_force_cap_n': self.gripper_force_cap,
@@ -356,6 +359,7 @@ class Rig:
         self.driver.commands._bind(ports['commands'])
         self.driver.target_grip._bind(ports['target_grip'])
         self.driver.idle_park_on._bind(ports['idle_park_on'])
+        self.driver.posture_turns_on._bind(ports['posture_turns_on'])
         self.driver.power_off._bind(ports['power_off'])
         self.driver.servo_on._bind(ports['servo_on'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
@@ -1497,6 +1501,63 @@ def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reac
     turn_step = StreamTuning().turn_speed_rad_s / yam._CONTROL_HZ
     assert np.max(np.diff(asked[:, 0])) <= turn_step * (1 + 1e-9), 'joint 1 turned faster than the turn speed'
     assert 'turning the joints' in caplog.text
+
+
+def test_a_cartesian_stream_past_the_end_of_joint_1_with_posture_turns_off_stops_joint_1_at_its_limit(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+):
+    rig.posture_turns_on.push(False)
+    rig.ready()
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 500
+    asked = _stream_poses(rig, poses)
+    assert 'turning the joints' not in caplog.text
+    assert 'posture turns are off' in caplog.text
+    assert asked[-1][0] == pytest.approx(I2RT_YAM_RANGES[0, 0])
+    np.testing.assert_array_equal(asked[-100:], np.tile(asked[-1], (100, 1)))
+
+
+def test_a_search_of_the_postures_that_the_switch_turns_off_part_way_starts_no_turn(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    # rules-allow: implementation-bound-tests — the switch goes off while the IK search of the other postures runs
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))
+    ik_steps = YamKinematics.ik_steps
+    settled = False
+
+    def ik_steps_with_the_switch_off(
+        self: YamKinematics, *args: Any, **kwargs: Any
+    ):  # each step takes two ticks, so the search spans ticks
+        if settled:
+            rig.posture_turns_on.push(False)
+        steps = ik_steps(self, *args, **kwargs)
+        while True:
+            try:
+                spent = next(steps)
+            except StopIteration as done:
+                return done.value
+            yield spent
+            yield spent
+
+    monkeypatch.setattr(YamKinematics, 'ik_steps', ik_steps_with_the_switch_off)
+    try:
+        rig.ready()
+        _stream_poses(rig, _around_the_base(np.linspace(0.0, -230.0, 800)))
+        assert 'turning the joints' not in caplog.text, 'the turn started while the target moved'
+        settled = True
+        _stream_poses(rig, [_around_the_base(np.array([-230.0]))[-1]] * 1000)
+        assert 'turning the joints' not in caplog.text
+        assert 'posture turns are off' in caplog.text
+    finally:
+        rig.loop.close()
+
+
+def test_a_blocking_move_with_posture_turns_off_still_turns_the_arm_to_another_posture(world: pimm.World, rig: Rig):
+    rig.posture_turns_on.push(False)
+    rig.ready()
+    answer = _sync_caller(world, rig)(command.CartesianPosition(_around_the_base(np.array([-230.0]))[-1]))
+    _until_answered(rig, answer)
+    answer.result()
+    assert rig.vendor._pos[0] > np.radians(120), 'joint 1 did not turn around the other way'
 
 
 def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_its_target_settles(caplog):
@@ -4995,6 +5056,7 @@ def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
         'commands': lambda: rig.commands.push(command.JointPosition(RAISED)),
         'sync_move': lambda: mover(command.JointPosition(RAISED)),
         'servo_on': lambda: (rig.servo_on.push(True), rig.commands.push(command.JointPosition(RAISED))),
+        'posture_turns_on': lambda: (rig.posture_turns_on.push(False), rig.posture_turns_on.push(True)),
         'target_grip': lambda: rig.grip.push(0.7),
         'sync_grip': lambda: gripper(0.3),
         'idle_park_on': lambda: (rig.idle_park_on.push(False), rig.idle_park_on.push(True)),

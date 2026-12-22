@@ -14,7 +14,8 @@ class StreamTuning(FollowTuning):
     the acceleration limit of each joint, over one control tick at most. With no acceleration limit, the default of
     ``Robot.motion``, a step keeps the speed limit alone. A joint that moves faster as a turn starts slows to the turn
     speed within the acceleration limit, and never moves faster than its speed limit. ``FollowTuning`` sets how the
-    arm follows a Cartesian target and turns to another posture.
+    arm follows a Cartesian target and turns to another posture. It turns only while the ``posture_turns_on`` input of
+    the driver is on.
 
     ``servo`` tunes the shared servo (``positronic.drivers.roboarm.servo``). A Cartesian stream that starts while the
     ``servo_on`` input of the driver is on runs on the servo in place of the follow and the turn. Its output
