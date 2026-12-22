@@ -5,7 +5,7 @@ from typing import Annotated, Self
 
 from platform_client.enums import BillingMode, BillingRole, BillingState
 from platform_client.ids import INT64_MAX as INT64_MAX
-from platform_client.ids import OrgSlug, PackageId, PurchaseId, UserId
+from platform_client.ids import OrgSlug, PackageId, PurchaseId, SubmissionId, UserId
 from positronic_evals.slug import Slugged
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field, model_validator
 
@@ -164,3 +164,40 @@ class CouponRedemption(BaseModel):
 class PurchaseListResponse(BaseModel):
     purchases: list[PurchaseView]
     next: PurchaseId | None
+
+
+class LedgerEntry(BaseModel):
+    """One entry of the credit ledger of an organization. Each delta is in credit units, and can be negative.
+
+    `posted_delta` changes the credits of the organization: a purchase adds, and a charge subtracts. `reserved_delta`
+    changes the credits on hold for a run. `kind` is `purchase`, `coupon`, `adjustment`, `expiry`, `rig_hold`,
+    `rig_settlement`, `sim_hold`, `sim_settlement` or `other`. A platform can add a kind. `submission` is the run that
+    the entry holds credits for or charges.
+    """
+
+    id: int
+    created_at: AwareDatetime
+    kind: str
+    posted_delta: int
+    reserved_delta: int
+    submission: SubmissionId | None = None
+
+
+class LedgerListResponse(BaseModel):
+    """`billing.ledger.list` — one page, newest first. `next` is the `before` of the page after it."""
+
+    entries: list[LedgerEntry]
+    next: int | None
+
+
+class ExpiringCredits(BaseModel):
+    """`units` are the available credits of an organization. They expire at `at`, unless credits are added before."""
+
+    at: AwareDatetime
+    units: CreditUnits
+
+
+class CreditExpiry(BaseModel):
+    """`billing.credits.expiry`. `expiring` is None for an organization with no available credits."""
+
+    expiring: ExpiringCredits | None

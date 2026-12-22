@@ -87,6 +87,7 @@ from platform_client.responses import (
     ResolvedPlan,
     SubmissionCreateResponse,
     SubmissionListResponse,
+    UserSettings,
 )
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
@@ -661,6 +662,50 @@ def test_a_platform_that_serves_no_report_raises_its_refusal():
     with pytest.raises(PlatformError) as refused:
         make_client(gateway).get_report(SubmissionId(0x1F), REPORT_VERSION)
     assert (refused.value.http_status, refused.value.code) == (404, ErrorCode.not_found)
+
+
+LEDGER_CHARGE = {
+    'id': 41,
+    'created_at': AT,
+    'kind': 'a kind of a newer platform',
+    'posted_delta': -90_000_000_000,
+    'reserved_delta': -120_000_000_000,
+    'submission': '1f',
+}
+
+
+def test_list_ledger_reads_a_charge_and_the_page_before_an_entry():
+    gateway = Gateway(200, {'entries': [LEDGER_CHARGE], 'next': 41})
+
+    page = make_client(gateway).list_ledger(OrgSlug('acme'), before=60, limit=1)
+
+    assert gateway.request().url.path == routes.BILLING_LEDGER_LIST
+    assert dict(gateway.request().url.params) == {'org': 'acme', 'before': '60', 'limit': '1'}
+    (entry,) = page.entries
+    assert (entry.kind, entry.posted_delta, entry.submission) == (LEDGER_CHARGE['kind'], -90_000_000_000, 0x1F)
+    assert page.next == 41
+
+
+@pytest.mark.parametrize(
+    ('answer', 'units'), [({'at': AT, 'units': 60_000_000_000}, 60_000_000_000), (None, None)], ids=['credits', 'none']
+)
+def test_credit_expiry_reads_the_credits_that_expire(answer: dict[str, object] | None, units: int | None):
+    gateway = Gateway(200, {'expiring': answer})
+    expiring = make_client(gateway).credit_expiry(OrgSlug('acme')).expiring
+    assert dict(gateway.request().url.params) == {'org': 'acme'}
+    assert (expiring.units if expiring is not None else None) == units
+
+
+def test_the_settings_of_a_user_are_read_and_changed():
+    gateway = Gateway(200, {'run_emails': False})
+    client = make_client(gateway)
+
+    assert client.user_settings() == UserSettings(run_emails=False)
+    assert gateway.request().url.path == routes.USERS_SETTINGS_GET
+
+    assert client.set_user_settings(UserSettings(run_emails=False)) == UserSettings(run_emails=False)
+    assert gateway.request().url.path == routes.USERS_SETTINGS_SET
+    assert json.loads(gateway.request().content) == {'run_emails': False}
 
 
 @pytest.mark.parametrize(('dark', 'sent'), [(False, 'false'), (True, 'true')])
@@ -1271,6 +1316,10 @@ def test_every_endpoint_has_exactly_one_method():
         'create_purchase',
         'get_purchase',
         'list_purchases',
+        'list_ledger',
+        'credit_expiry',
+        'user_settings',
+        'set_user_settings',
         'program_terms',
         'program_entry',
         'accept_platform_terms',
