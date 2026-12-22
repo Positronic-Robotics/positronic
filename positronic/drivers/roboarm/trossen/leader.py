@@ -23,6 +23,8 @@ from ipaddress import IPv4Address
 
 import numpy as np
 
+from pimm.logging import LogEvery
+from pimm.time import SystemClock
 from positronic.drivers import vendor_import
 from positronic.teleop.leader import LeaderReading
 
@@ -108,7 +110,7 @@ class TrossenLeader:
         self._thread: threading.Thread | None = None
         # The instant of the last failed read, while the link is down
         self._failed_at: float | None = None
-        self._complained_at = -_COMPLAIN_EVERY_S
+        self._complaints = LogEvery(logger, SystemClock(), _COMPLAIN_EVERY_S)
         self._exits = contextlib.ExitStack()
         # The target that the caller asked for last, a new array at each ask, and the one that the arm runs; None frees
         # the arm
@@ -283,7 +285,5 @@ class TrossenLeader:
         # rules-allow: swallowed-error — the reading ages, and its age shows the loss
         except trossen_arm.RuntimeError as exc:
             self._failed_at = now
-            if now - self._complained_at >= _COMPLAIN_EVERY_S:
-                self._complained_at = now
-                logger.error(f'The leader at {self._ip} is not read: {exc}')
+            self._complaints.error(f'The leader at {self._ip} is not read: {exc}', key='not read')
             return None
