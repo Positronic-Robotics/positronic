@@ -62,15 +62,13 @@ def _document(client: PlatformClient, run: SubmissionId, version: ReportVersion)
         raise refusal from exc
 
 
-def _write(document: str, output: str) -> Path:
-    """Write `document` to the file `output`, and make its directory."""
-    target = Path(output).expanduser()
+def _write(document: str, target: Path) -> None:
+    """Write `document` to `target`, and make its directory."""
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(document, encoding='utf-8')
     except OSError as exc:
         raise CommandFailed(f'{target}: {exc.strerror}', Fault.USAGE) from exc
-    return target
 
 
 def _version_lines(version: ReportVersion) -> list[str]:
@@ -97,7 +95,9 @@ def report(
         versions = _row_of(client, run).report_versions
         if output is not None:
             picked = _pick(versions, named)
-            print(f'{_write(_document(client, run, picked), str(output))}: report {picked.id}')
+            target = Path(str(output)).expanduser()
+            _write(_document(client, run, picked), target)
+            print(f'{target}: report {picked.id}')
             return
     if json:
         print(TypeAdapter(list[ReportVersion]).dump_json(versions, indent=2).decode())

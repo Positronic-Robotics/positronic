@@ -14,7 +14,7 @@ from platform_client.responses import BlockedSubmissionView, ReportVersion, Subm
 
 from positronic.cli import _internal_main
 from positronic.cli.account.gateway import CommandFailed, Fault
-from positronic.cli.conftest import ID, SUBMISSION, USER, WHEN, Html, StubPlatform, refusal
+from positronic.cli.conftest import ID, SUBMISSION, USER, WHEN, StubPlatform, refusal
 from positronic.cli.eval.pages import open_page, report
 
 RunCommand = Callable[..., object]
@@ -31,7 +31,6 @@ LAST = ReportVersion(
     console_url=f'{REQUEST_URL}/report/{LAST_ID}',
     what_changed='The verdict of 1 episode changed.',
 )
-DOCUMENT = '<!doctype html><title>Überblick</title>'
 
 
 def _run(*versions: ReportVersion, console_url: str | None = REQUEST_URL) -> tuple[BlockedSubmissionView, int]:
@@ -92,6 +91,9 @@ def test_report_json_prints_the_versions_and_an_empty_list_for_a_run_with_none(
     assert json.loads(capsys.readouterr().out) == []
 
 
+DOCUMENT = '<!doctype html><title>Überblick</title>'
+
+
 @pytest.mark.parametrize(('named', 'fetched'), [({}, LAST_ID), ({'version': FIRST_ID}, FIRST_ID)])
 def test_report_writes_the_document_of_the_latest_or_the_named_version(
     platform: StubPlatform,
@@ -104,10 +106,7 @@ def test_report_writes_the_document_of_the_latest_or_the_named_version(
     # The last entry is the latest report also where `current` marks another one.
     first, last = FIRST.model_copy(), LAST.model_copy()
     first.current, last.current = True, False
-    platform.answer_by_route({
-        routes.SUBMISSIONS_GET: _run(first, last),
-        routes.SUBMISSIONS_REPORT: (Html(DOCUMENT), 200),
-    })
+    platform.answer_by_route({routes.SUBMISSIONS_GET: _run(first, last), routes.SUBMISSIONS_REPORT: (DOCUMENT, 200)})
     target = tmp_path / 'new' / 'report.html'
 
     run_command(report, id=ID, output=str(target), **named)
