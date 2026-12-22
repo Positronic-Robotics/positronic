@@ -4331,7 +4331,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
         collision_coeff=3.0,
         max_reference_speed=0.5,
         max_gripper_point_speed=None,
-        guard=Guard(attachments=(CAMERA,)),
+        guard=Guard(attachments=(CAMERA,), gripper_hulls=True),
     )
     [meta] = [data for _, data in _start_run(world, driver).arm_meta.emitted]
 
@@ -4376,6 +4376,12 @@ def test_an_arm_with_no_load_and_no_guard_sends_the_zero_load_that_it_runs_with_
     assert franka.Load(**meta[roboarm_keys.LOAD]) == arm.load
     assert meta[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [40.0] * 7
     assert (meta[roboarm_keys.CLIP_SELF_COLLISION], meta[roboarm_keys.ATTACHMENTS]) == (False, [])
+    assert meta[roboarm_keys.GRIPPER_HULLS] is False
+
+
+def test_the_meta_of_a_guard_that_does_not_name_the_gripper_shape_states_the_capsules(desk, world):
+    [meta] = [data for _, data in _start_run(world, _driver(FakeArm(PARK), guard=Guard())).arm_meta.emitted]
+
     assert meta[roboarm_keys.GRIPPER_HULLS] is False
 
 
@@ -4475,7 +4481,7 @@ def test_a_guard_with_no_box_gives_the_arm_no_box(monkeypatch):
 
 
 @needs_arm_model
-def test_a_side_meets_the_gripper_at_its_hulls_unless_the_guard_turns_them_off(monkeypatch: pytest.MonkeyPatch):
+def test_a_side_meets_the_gripper_at_its_capsules_unless_the_guard_turns_the_hulls_on(monkeypatch: pytest.MonkeyPatch):
     import shared_kinematics as sk  # noqa: PLC0415
 
     desk = shared_box(WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)}))
@@ -4485,7 +4491,7 @@ def test_a_side_meets_the_gripper_at_its_hulls_unless_the_guard_turns_them_off(m
         model = _built_arm(monkeypatch, guard=guard).kwargs['arm_model']
         return min(row.distance for row in sk.guard(model, desk).distances(hand_down, opening=1.0).planes)
 
-    assert lowest(Guard()) - lowest(Guard(gripper_hulls=False)) == pytest.approx(0.019, abs=0.001)
+    assert lowest(Guard(gripper_hulls=True)) - lowest(Guard()) == pytest.approx(0.019, abs=0.001)
 
 
 @needs_arm_model
