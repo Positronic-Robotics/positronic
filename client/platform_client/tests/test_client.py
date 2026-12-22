@@ -839,6 +839,14 @@ def test_a_share_shows_its_link_only_in_a_dump_that_asks_for_it():
     assert SHARE_LINK in page.model_dump_json(context={REVEAL_SECRETS: True})
 
 
+@pytest.mark.parametrize(
+    ('sent', 'read'), [({'is_rebuilding': True}, True), ({'is_rebuilding': False}, False), ({}, False)]
+)
+def test_a_share_says_that_its_replay_is_built_again(sent: dict[str, bool], read: bool):
+    page = make_client(Gateway(200, {'shares': [SHARE | sent], 'next': None})).list_shares()
+    assert page.shares[0].is_rebuilding is read
+
+
 def test_a_share_that_cannot_be_read_does_not_show_its_link():
     with pytest.raises(ValidationError) as refused:
         make_client(Gateway(200, {'shares': [{'url': SHARE_LINK}], 'next': None})).list_shares()

@@ -27,6 +27,8 @@ class ShareView(BaseModel):
     episode: int | None = None
     state: Slugged[ShareState]
     url: SecretStr | None = None
+    # True while the replay of a `live` link is built again: `url` then opens a notice.
+    is_rebuilding: bool = False
     created_by: UserId
     created_by_name: str | None = None
     created_at: AwareDatetime

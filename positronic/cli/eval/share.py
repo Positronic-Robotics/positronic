@@ -78,7 +78,8 @@ def _print_json(answer: BaseModel) -> None:
 
 def _print_share(share: ShareView) -> None:
     """The line of one link, and its address where it opens."""
-    parts = [f'share {share.id.to_str()} {slug_of(share.state)}: {slug_of(share.kind)}']
+    rebuilding = ' (its replay is being built again)' if share.is_rebuilding else ''
+    parts = [f'share {share.id.to_str()} {slug_of(share.state)}{rebuilding}: {slug_of(share.kind)}']
     parts += [str(part) for part in (share.report_version, share.episode) if part is not None]
     parts += [f'of {share.eval}'] if share.eval is not None else []
     maker = share.created_by_name or f'user {share.created_by.to_str()}'

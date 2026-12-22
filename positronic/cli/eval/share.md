@@ -52,6 +52,9 @@ state, what it opens, who made it and its end. A link that opens also has its ad
 | `revoked` | It is closed. |
 | `ended` | It is past its end. |
 
+`live (its replay is being built again)` marks a link that opens a notice until the new replay is there. The link stays
+the same.
+
 ## Close a link
 
 ```bash

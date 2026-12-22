@@ -167,6 +167,15 @@ def test_list_shows_what_each_link_opens_and_who_made_it(
     assert json.loads(capsys.readouterr().out)['shares'][0]['url'] == LINK
 
 
+def test_list_says_why_a_live_link_shows_no_replay(platform: StubPlatform, run_command: RunCommand, capsys: Capture):
+    rebuilding = LIVE.model_dump(mode='json', context={REVEAL_SECRETS: True}) | {'is_rebuilding': True}
+    platform.answer({'shares': [rebuilding], 'next': None})
+    run_command(list_shares)
+    line, link = capsys.readouterr().out.splitlines()
+    assert line.startswith('share 2a live (its replay is being built again): episode 3 of fake.smoke of run')
+    assert link == f'  {LINK}'
+
+
 def test_list_says_that_there_are_no_links(platform: StubPlatform, run_command: RunCommand, capsys: Capture):
     platform.answer(ShareListResponse(shares=[], next=None))
     run_command(list_shares)
