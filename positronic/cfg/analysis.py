@@ -154,7 +154,8 @@ def _signals_for_timing(ep: Episode) -> Episode:
     return EpisodeContainer({name: signal for name, signal in ep.signals.items() if not is_joint_request(name)})
 
 
-def _duration_s(ep: Episode) -> float:
+def recording_duration_s(ep: Episode) -> float:
+    """Recording span in seconds, excluding sparse driver requests from both bounds."""
     signals = _signals_for_timing(ep)
     first, last = signals.bounds(recording_timeline(signals.timelines))
     return (last - first) / 1e9
@@ -164,7 +165,7 @@ def uph(ep: Episode) -> float | None:
     u = units(ep)
     if not u:
         return None
-    return u / (_duration_s(ep) / 3600)
+    return u / (recording_duration_s(ep) / 3600)
 
 
 ########################
@@ -197,7 +198,7 @@ def unified_uph(ep: Episode) -> float | None:
         items = ep['eval.successful_items']
         if items == 0:
             return None
-        return items / (_duration_s(ep) / 3600)
+        return items / (recording_duration_s(ep) / 3600)
     if 'stacking_success' in ep:
         t = success_time(ep)
         if t is None:
@@ -262,7 +263,7 @@ def episodes_table():
 def checkpoint_table():
     def group_fn(episodes: list[Episode]):
         count = len(episodes)
-        total_duration = sum(_duration_s(ep) for ep in episodes)
+        total_duration = sum(recording_duration_s(ep) for ep in episodes)
 
         if 'stacking_success' in episodes[0]:
             successful_count = sum(1 for ep in episodes if success(ep))
@@ -464,7 +465,7 @@ def _effective_duration(key: str, ep: Episode) -> float:
     t = ep.get(key)
     if t is not None:
         return t
-    return _duration_s(ep)
+    return recording_duration_s(ep)
 
 
 @cfn.config()
@@ -653,7 +654,7 @@ def phail_uph(ep: Episode) -> float | None:
     items = ep.get('eval.successful_items', 0)
     if not items:
         return None
-    duration = ep.get(eval_keys.DURATION) or _duration_s(ep)
+    duration = ep.get(eval_keys.DURATION) or recording_duration_s(ep)
     if not duration:
         return None
     return items / (duration / 3600)
@@ -717,7 +718,7 @@ phail_inference = base_cfg.transform.override(
 def _baseline_uph(ep: Episode, items: int) -> float | None:
     if not items:
         return None
-    return items / (_duration_s(ep) / 3600)
+    return items / (recording_duration_s(ep) / 3600)
 
 
 _PHAIL_BASELINE = {
