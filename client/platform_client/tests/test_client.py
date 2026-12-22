@@ -83,6 +83,7 @@ from platform_client.responses import (
     PendingSubmissionView,
     RankingsResponse,
     RegisterResponse,
+    ReplayGrant,
     ResolvedPlan,
     SubmissionCreateResponse,
     SubmissionListResponse,
@@ -660,6 +661,147 @@ def test_a_platform_that_serves_no_report_raises_its_refusal():
     assert (refused.value.http_status, refused.value.code) == (404, ErrorCode.not_found)
 
 
+@pytest.mark.parametrize(('dark', 'sent'), [(False, 'false'), (True, 'true')])
+def test_get_interim_report_answers_the_document_in_the_palette_asked_for(dark: bool, sent: str):
+    asked: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(200, html='<p>Interim</p>', headers=SERVES_THIS_CLIENT)
+
+    http = httpx.Client(base_url=BASE, transport=httpx.MockTransport(answer))
+    report = PlatformClient(client=http, api_key=KEY).get_interim_report(SubmissionId(0x1F), dark=dark)
+
+    assert report == '<p>Interim</p>'
+    assert asked[0].url.path == routes.SUBMISSIONS_INTERIM_REPORT
+    assert dict(asked[0].url.params) == {'id': '1f', 'dark': sent}
+
+
+def test_list_episodes_reads_an_episode_with_a_result_and_one_with_none():
+    page = 'https://replays.example/r/token/episode/0'
+    gateway = Gateway(
+        200,
+        {
+            'episodes': [
+                {
+                    'eval': None,
+                    'number': 1,
+                    'task': 'stack-the-cubes',
+                    'endpoint': 'baseline',
+                    'outcome': 'an outcome of a newer platform',
+                    'duration_s': 12.5,
+                    'replay': {'url': page, 'expires_at': AT},
+                    'console_url': 'https://console.example/requests/1f/episodes/1',
+                },
+                {
+                    'eval': 'fake.smoke',
+                    'number': 2,
+                    'task': 'stack-the-cubes',
+                    'endpoint': 'baseline',
+                    'outcome': None,
+                    'duration_s': None,
+                    'replay': None,
+                },
+            ]
+        },
+    )
+
+    first, second = make_client(gateway).list_episodes(SubmissionId(0x1F)).episodes
+
+    assert dict(gateway.request().url.params) == {'id': '1f'}
+    assert (first.number, first.outcome, first.duration_s) == (1, 'an outcome of a newer platform', 12.5)
+    assert first.replay is not None and first.replay.url == page
+    assert (second.eval, second.outcome, second.replay, second.console_url) == ('fake.smoke', None, None, None)
+
+
+REPLAY_PAGE = 'https://pages.example/p/30d/token/episode/2'
+GRANT = 'eyJhbGciOiJFZERTQSJ9.placeholder.signature'
+GRANT_ANSWER = {'url': REPLAY_PAGE, 'grant': GRANT, 'grant_expires_at': AT}
+
+
+def test_a_replay_grant_names_the_episode_and_hides_the_grant():
+    gateway = Gateway(200, GRANT_ANSWER)
+
+    grant = make_client(gateway).get_replay_grant(SubmissionId(0x1F), eval=EvalRef('fake.smoke'), episode=3)
+
+    assert dict(gateway.request().url.params) == {'id': '1f', 'eval': 'fake.smoke', 'episode': '3'}
+    assert (grant.url, grant.grant.get_secret_value()) == (REPLAY_PAGE, GRANT)
+    assert all(GRANT not in shown for shown in (repr(grant), str(grant), grant.model_dump_json()))
+
+
+def test_a_replay_grant_that_cannot_be_read_does_not_show_the_grant():
+    with pytest.raises(ValidationError) as refused:
+        make_client(Gateway(200, {'grant': GRANT})).get_replay_grant(SubmissionId(0x1F))
+    assert GRANT not in str(refused.value)
+
+
+@pytest.mark.parametrize(('status', 'code'), [(404, 'not_found'), (503, 'upstream_unavailable')])
+def test_a_run_with_no_private_replay_raises_the_refusal_of_the_platform(status: int, code: str):
+    gateway = Gateway(status, {'error': {'code': code, 'message': 'refused'}})
+    with pytest.raises(PlatformError) as refused:
+        make_client(gateway).get_replay_grant(SubmissionId(0x1F))
+    assert (refused.value.http_status, refused.value.code.name) == (status, code)
+
+
+def _pages_client(status: int, asked: list[httpx.Request]) -> PlatformClient:
+    """A client of a pages host that answers `status` to each read."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(status, content=b'recording', headers={'location': 'https://other.example/'})
+
+    http = httpx.Client(base_url=BASE, transport=httpx.MockTransport(answer), follow_redirects=True)
+    return PlatformClient(client=http, api_key=KEY)
+
+
+@pytest.mark.parametrize(
+    ('address', 'read'),
+    [
+        (None, REPLAY_PAGE),
+        ('/p/30d/token/episodes/2.rrd', 'https://pages.example/p/30d/token/episodes/2.rrd'),
+        ('https://pages.example/p/30d/token/', 'https://pages.example/p/30d/token/'),
+    ],
+)
+def test_read_replay_sends_the_grant_and_not_the_key_to_the_host_of_the_replay(address: str | None, read: str):
+    asked: list[httpx.Request] = []
+
+    content = _pages_client(200, asked).read_replay(ReplayGrant.model_validate(GRANT_ANSWER), address)
+
+    assert content == b'recording'
+    (request,) = asked
+    assert str(request.url) == read
+    assert request.headers[AUTH_HEADER] == f'Bearer {GRANT}'
+    assert not [value for value in request.headers.values() if KEY in value]
+
+
+@pytest.mark.parametrize(
+    ('url', 'address'),
+    [
+        (REPLAY_PAGE, 'https://other.example/p/30d/token/'),
+        (REPLAY_PAGE, '//other.example/p/30d/token/'),
+        (REPLAY_PAGE, 'https://pages.example:8443/p/30d/token/'),
+        (REPLAY_PAGE, 'http://pages.example/p/30d/token/'),
+        ('http://pages.example/p/30d/token/', None),
+    ],
+)
+def test_read_replay_sends_the_grant_to_no_other_host_and_not_in_clear(url: str, address: str | None):
+    asked: list[httpx.Request] = []
+    grant = ReplayGrant.model_validate({**GRANT_ANSWER, 'url': url})
+    with pytest.raises(ValueError, match='https') as refused:
+        _pages_client(200, asked).read_replay(grant, address)
+    assert asked == [] and GRANT not in str(refused.value)
+
+
+@pytest.mark.parametrize('status', [302, 403])
+def test_a_replay_file_that_the_host_does_not_give_is_a_failure_without_the_grant(status: int):
+    asked: list[httpx.Request] = []
+    with pytest.raises(PlatformError, match=f'pages.example answered HTTP {status}') as refused:
+        _pages_client(status, asked).read_replay(ReplayGrant.model_validate(GRANT_ANSWER))
+    assert refused.value.http_status == status
+    assert GRANT not in str(refused.value)
+    assert len(asked) == 1
+
+
 def test_a_redirect_is_a_failure_rather_than_a_body_to_parse():
     # httpx follows no redirect by default, so a 3xx arrives here with a body that is not an envelope.
     gateway = Gateway(302, {'error': {'code': 'not_found', 'message': 'moved'}})
@@ -1116,6 +1258,9 @@ def test_every_endpoint_has_exactly_one_method():
         'catalog_tasks',
         'catalog_embodiments',
         'get_report',
+        'get_interim_report',
+        'list_episodes',
+        'get_replay_grant',
         'billing_account',
         'create_purchase',
         'get_purchase',

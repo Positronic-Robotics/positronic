@@ -36,8 +36,10 @@ from positronic_evals.slug import Slugged, slug_of
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    ConfigDict,
     Discriminator,
     Field,
+    SecretStr,
     SerializerFunctionWrapHandler,
     Tag,
     model_serializer,
@@ -711,6 +713,42 @@ SubmissionView = Annotated[
     | Annotated[BlockedSubmissionView, Tag(slug_of(SubmissionStatus.blocked))],
     Discriminator(_status_tag),
 ]
+
+
+class SubmissionEpisode(BaseModel):
+    """One episode of a run. `number` is its place from 1 in its `eval`, or in the rig plan, where `eval` is None.
+
+    `outcome` is `success`, `failure`, `timeout` or `safety` where the episode judges the policy, `error` for a fault of
+    the system, `discarded` where its setup or its task was invalid, and `unlabeled` while it waits for its label. It is
+    None for an episode that did not run, or whose attempt does not count. A platform can add an outcome. `replay` is
+    the page of this one episode, and `console_url` is the address of the episode on the console.
+    """
+
+    eval: EvalRef | None = None
+    number: int = Field(ge=1)
+    task: str
+    endpoint: str
+    outcome: str | None = None
+    duration_s: float | None = None
+    replay: ReplayLink | None = None
+    console_url: str | None = None
+
+
+class SubmissionEpisodesResponse(BaseModel):
+    """`submissions.episodes` — every episode of a run, in the order of the plan."""
+
+    episodes: list[SubmissionEpisode] = Field(default_factory=list)
+
+
+class ReplayGrant(BaseModel):
+    """`submissions.replay` — the address of a private replay page, and the grant that opens each file of that replay
+    until `grant_expires_at`. The grant is a credential: no dump, repr or validation error shows it."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    url: str
+    grant: SecretStr
+    grant_expires_at: AwareDatetime
 
 
 class CancelResponse(BaseModel):
