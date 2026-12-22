@@ -1155,6 +1155,14 @@ def test_a_slower_move_speed_plans_a_longer_move_and_waits_longer_before_it_give
         answer.result()
 
 
+def _power_off(arm: FakeArm, clock: MockClock, loop: Iterator[pimm.Command]) -> None:
+    """Power the arm off by hand, as a person does for an arm that holds short of rest, and run the loop to its end."""
+    arm.frozen = True
+    next(loop)
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    _drain(loop)
+
+
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
     arm = FakeArm()
     clock = MockClock()
@@ -1170,9 +1178,9 @@ def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
     stop.stopped = True
     next(loop)  # the run leaves its loop and starts resting the arm
     clock.advance(trossen_pace.MOVE_TIMEOUT_S + 1)  # an arm that cannot move cannot be rested either
-    _drain(loop)
-
+    _settle(loop, 5)
     assert answer.done()
+    _power_off(arm, clock, loop)
     with pytest.raises(MoveAbandoned):
         answer.result()
 
@@ -1224,8 +1232,8 @@ def test_a_park_that_the_link_drops_in_is_tried_again_on_a_new_session():
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle
 
 
-def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
-    """A blocked arm cannot be parked, and holding it on past the time limit only keeps the run from ending."""
+def test_a_park_that_stays_blocked_holds_the_arm_until_its_link_drops():
+    """Let go away from rest, the arm falls: the run holds it where it stopped until a person powers it off."""
     arm = FakeArm()
     clock = MockClock()
     stop = StopFlag()
@@ -1235,10 +1243,13 @@ def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
     arm.blocked = True
     stop.stopped = True
     next(loop)
-    clock.advance(trossen_pace.MOVE_TIMEOUT_S + 1)
-    _drain(loop)
+    clock.advance(2 * trossen_pace.MOVE_TIMEOUT_S + 1)
+    _settle(loop, 600)
 
-    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position, 'the run holds the arm, and does not let it go'
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+    _power_off(arm, clock, loop)
     assert arm.cleaned_up
 
 
