@@ -919,9 +919,11 @@ def test_the_hand_pose_and_its_target_go_to_the_log_at_each_clutch_press_and_onc
     _press_a(service, connection)
     _, held, off = _hand_lines(caplog)
     assert (held['control'], off['control']) == ('held', 'off'), 'one line in a span, and one at the release'
-    for line in (held, off):
-        np.testing.assert_allclose(_logged_pose(line, 'hand'), _vector(_raised(HAND)), atol=5e-4)
-        np.testing.assert_allclose(_logged_pose(line, 'target'), moved, atol=5e-4)
+    np.testing.assert_allclose(_logged_pose(held, 'hand'), _vector(_raised(HAND)), atol=5e-4)
+    np.testing.assert_allclose(_logged_pose(held, 'target'), moved, atol=5e-4)
+    # The sample of the release has the hand back at its pose of the press
+    np.testing.assert_allclose(_logged_pose(off, 'hand'), _vector(HAND), atol=5e-4)
+    np.testing.assert_allclose(_logged_pose(off, 'target'), _vector(ROBOT_POSE), atol=5e-4)
     connection.close()
 
 
