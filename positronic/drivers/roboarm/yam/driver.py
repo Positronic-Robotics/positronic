@@ -43,7 +43,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
+from ..guard import Attachment, SetpointRest, refuse_box_while_moving
 from ..heat import (
     Hold,
     MissedPark,
@@ -1928,15 +1928,13 @@ class Robot(ParkingArm):
         before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
         error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
         with pimm.calls.raise_to(call):
-            if serving.parking is not None or arm.rest_s() < BOUNDS_AT_REST_S:
-                raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
+            refuse_box_while_moving(arm.rest_s(), moving=serving.parking is not None)
             self._take_box(call.request)
             if call.request is not None:
                 self._guard_box = call.request
             self._bounds_off = call.request is None
             arm.take_guard(self._guard)
-            meta = None if self._guard is None else self._guard.bounds_meta
-            call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
+            call.set_result(None if self._guard is None else self._guard.box_hash)
 
     def _serve(
         self, arm: _Arm, serving: _Serving, should_stop: pimm.SignalReceiver, clock: pimm.Clock

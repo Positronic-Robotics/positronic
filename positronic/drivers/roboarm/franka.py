@@ -39,6 +39,7 @@ from .guard import (
     JointBrakeSlots,
     WorkspaceBox,
     range_margin,
+    refuse_box_without_guard,
     shared_attachments,
     shared_box,
     workspace_bounds_meta,
@@ -1515,8 +1516,7 @@ class Robot(pimm.ControlSystem):
         """Give the arm the box of ``call``, send the box on ``arm_meta``, and answer its hash, or None for no box."""
         box = call.request
         with pimm.calls.raise_to(call):
-            if box is not None and self._guard is None:
-                raise ValueError('a workspace box needs a guard in the arm config')
+            refuse_box_without_guard(box, self._guard)
             if not arm.connected:
                 raise arm.no_connection_fault()
             arm.robot.set_workspace_bounds(None if box is None else self._workspace_bounds(box))
