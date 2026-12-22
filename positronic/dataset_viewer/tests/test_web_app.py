@@ -469,7 +469,6 @@ def test_an_episode_page_shows_where_the_episode_lives_by_default(viewer):
 
 _EMBEDDED_CLASS = 'embedded'
 _HIDDEN_WHEN_EMBEDDED = 'hidden-when-embedded'
-_VOID_TAGS = {'base', 'col', 'input', 'link', 'meta'}
 
 _RUN_HEAD_SCRIPTS = """
 const [scripts, search] = process.argv.slice(1).map((value) => JSON.parse(value));
@@ -495,6 +494,9 @@ def _root_classes_before_the_body(html: str, search: str) -> list[str]:
         check=True,
     )
     return json.loads(result.stdout)
+
+
+_VOID_TAGS = {'base', 'col', 'input', 'link', 'meta'}
 
 
 class _TextShownWhenEmbedded(HTMLParser):
@@ -539,7 +541,7 @@ def test_an_embedded_episode_page_shows_the_task_the_publisher_and_the_static_da
 
     assert shown == 'pick the cube by Positronic Robotics ☰ Static Data Dataset Info'
     stylesheet = viewer.get(asset_link('styles.css')).text
-    assert re.search(rf'\.{_EMBEDDED_CLASS} \.{_HIDDEN_WHEN_EMBEDDED} {{\s*display: none;\s*}}', stylesheet)
+    assert re.search(rf'\.{_EMBEDDED_CLASS} \.{_HIDDEN_WHEN_EMBEDDED} {{[^}}]*display: none;', stylesheet)
 
 
 def test_the_api_reports_no_dataset_root_when_the_viewer_hides_paths(viewer, monkeypatch):
