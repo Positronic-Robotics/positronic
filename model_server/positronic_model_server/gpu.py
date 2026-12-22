@@ -33,17 +33,6 @@ class _Card:
         return entry == self.index or (entry.startswith('GPU-') and self.uuid.startswith(entry))
 
 
-def _cuda_visible(cards: list[_Card], entries: list[str]) -> list[_Card]:
-    """The cards that ``CUDA_VISIBLE_DEVICES`` exposes: CUDA reads the entries up to the first that names no card."""
-    visible = []
-    for entry in entries:
-        card = next((card for card in cards if card.is_named_by(entry)), None)
-        if card is None:
-            break
-        visible.append(card)
-    return visible
-
-
 def _nvidia_smi(*args: str) -> str | None:
     """The output of ``nvidia-smi`` with these arguments, or None where it is missing or fails."""
     try:
@@ -74,6 +63,17 @@ def _mig_uuids_by_card() -> dict[str, tuple[str, ...]] | None:
         elif (mig := _LISTED_MIG.match(line)) and card_uuid is not None:
             slices[card_uuid].append(mig.group(1))
     return {uuid: tuple(migs) for uuid, migs in slices.items()}
+
+
+def _cuda_visible(cards: list[_Card], entries: list[str]) -> list[_Card]:
+    """The cards that ``CUDA_VISIBLE_DEVICES`` exposes: CUDA reads the entries up to the first that names no card."""
+    visible = []
+    for entry in entries:
+        card = next((card for card in cards if card.is_named_by(entry)), None)
+        if card is None:
+            break
+        visible.append(card)
+    return visible
 
 
 def visible_gpus() -> list[str] | None:
