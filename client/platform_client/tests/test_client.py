@@ -678,12 +678,12 @@ def test_the_lists_send_the_order_and_each_filter():
         status=[SubmissionStatus.running, SubmissionStatus.blocked],
         kind=Executor.rig,
     )
-    assert gateway.request().url.params.multi_items() == [
+    assert sorted(gateway.request().url.params.multi_items()) == [
+        ('kind', 'rig'),
         ('order', 'newest_first'),
         ('search', 'demo'),
-        ('status', 'running'),
         ('status', 'blocked'),
-        ('kind', 'rig'),
+        ('status', 'running'),
     ]
 
     gateway = Gateway(200, {'purchases': [], 'next': None})

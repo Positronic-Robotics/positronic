@@ -132,16 +132,6 @@ def status(id: str, platform_url: str | None = None, json: bool = False):
             print(f'  {line}')
 
 
-def _matches(row: SubmissionListRow, query: SubmissionListQuery) -> bool:
-    """Whether `row` is one that the filters of `query` keep."""
-    names = [name.lower() for name in (row.eval, row.alias) if name is not None]
-    return (
-        (query.search is None or any(query.search.lower() in name for name in names))
-        and (query.status is None or row.status in query.status)
-        and (query.kind is None or row.kind is query.kind)
-    )
-
-
 def _every_submission(client: PlatformClient, query: SubmissionListQuery) -> list[SubmissionListRow]:
     """Every run that `query` keeps, in its order. A platform that ignores a filter or the order is refused."""
     rows: list[SubmissionListRow] = []
@@ -150,7 +140,11 @@ def _every_submission(client: PlatformClient, query: SubmissionListQuery) -> lis
         page = client.list_submissions(
             after=cursor, order=query.order, search=query.search, status=query.status, kind=query.kind
         )
-        if not all(_matches(row, query) for row in page.submissions):
+        if any(
+            (query.status is not None and row.status not in query.status)
+            or (query.kind is not None and row.kind is not query.kind)
+            for row in page.submissions
+        ):
             raise not_available('filter', 'filter the list of runs')
         rows += page.submissions
         if page.next is None:
@@ -186,6 +180,9 @@ def list_submissions(
         raise CommandFailed(one_line(exc), Fault.USAGE) from exc
     with gateway(platform_url, refusal_as_json=json) as client:
         rows = _every_submission(client, query)
+    # A note and no refusal: the platform owns what a search compares.
+    if search is not None and any(search.lower() not in f'{row.eval or ""}\n{row.alias or ""}'.lower() for row in rows):
+        print('some runs do not show the text: a platform that is too old to search lists each run', file=sys.stderr)
     if json:
         print(SubmissionListResponse(submissions=rows).model_dump_json(indent=2))
         return

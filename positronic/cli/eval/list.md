@@ -19,5 +19,6 @@ uv run positronic eval list --status=running,blocked --kind=rig
 - `--json` prints the runs as JSON. Each run then also has its `phase`, what it does now, the `filed_by` name and the
   `charge` in credit units. `positronic eval status` prints these three for one run.
 
-A platform that is older than a filter ignores it. The command sees this in the answer. It then prints
-`filter: not available: this platform does not filter the list of runs` and exits with status 3.
+A platform that is older than a filter ignores it. For `--status` and `--kind`, the command then prints
+`filter: not available: this platform does not filter the list of runs` and exits with status 3. For `--search`, it
+lists the runs and prints a note.

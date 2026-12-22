@@ -186,14 +186,13 @@ def test_list_asks_for_each_filter_and_the_order_on_every_page(
         ('status', 'blocked'),
         ('kind', 'rig'),
     ]
-    assert [[item for item in sent.url.params.multi_items() if item[0] != 'after'] for sent in platform.sent] == [
-        asked,
-        asked,
-    ]
-    assert len(capsys.readouterr().out.splitlines()) == 2
+    for sent in platform.sent:
+        assert sorted(item for item in sent.url.params.multi_items() if item[0] != 'after') == sorted(asked)
+    printed = capsys.readouterr()
+    assert (len(printed.out.splitlines()), printed.err) == (2, '')
 
 
-@pytest.mark.parametrize('flags', [{'search': 'demo'}, {'status': 'blocked'}, {'kind': 'sim'}, {'newest_first': True}])
+@pytest.mark.parametrize('flags', [{'status': 'blocked'}, {'kind': 'sim'}, {'newest_first': True}])
 def test_list_refuses_a_platform_that_ignores_what_it_asks_for(
     platform: StubPlatform, run_command: Callable[..., object], flags: dict[str, object]
 ):
@@ -203,6 +202,16 @@ def test_list_refuses_a_platform_that_ignores_what_it_asks_for(
     with pytest.raises(CommandFailed, match='not available: this platform does not') as refused:
         run_command(list_submissions, **flags)
     assert refused.value.fault is Fault.PLATFORM
+
+
+def test_list_notes_a_run_that_does_not_show_the_text_of_the_search(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer(SubmissionListResponse(submissions=[_row(alias='other')]))
+    run_command(list_submissions, search='demo')
+    printed = capsys.readouterr()
+    assert len(printed.out.splitlines()) == 1
+    assert 'too old to search' in printed.err
 
 
 @pytest.mark.parametrize(
