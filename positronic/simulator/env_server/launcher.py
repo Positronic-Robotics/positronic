@@ -12,8 +12,10 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+
+import psutil
 
 # What ``server`` and ``protocol`` import beyond the benchmark's own dependencies.
 SERVER_DEPS = ('websockets>=15.0.1', 'msgpack')
@@ -121,12 +123,26 @@ def mujoco_server_env(pythonpath: Sequence[Path]) -> dict[str, str]:
     }
 
 
+# How long a process has to end on SIGTERM, in seconds.
+_STOP_DEADLINE = 10.0
+
+
 def terminate(proc: subprocess.Popen) -> None:
+    """End ``proc`` with SIGTERM. At the deadline, kill it and each process below it.
+
+    ``proc`` can be ``uv``, which passes SIGTERM on to its server and cannot pass SIGKILL on.
+    """
     proc.terminate()
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=_STOP_DEADLINE)
     except subprocess.TimeoutExpired:
+        below: list[psutil.Process] = []
+        with suppress(psutil.NoSuchProcess):  # It can end between the deadline and this line.
+            below = psutil.Process(proc.pid).children(recursive=True)
         proc.kill()
+        for process in below:
+            with suppress(psutil.NoSuchProcess):
+                process.kill()
 
 
 # Server startup can include shader compilation and asset loading.
