@@ -4379,7 +4379,9 @@ def test_an_arm_with_no_load_and_no_guard_sends_the_zero_load_that_it_runs_with_
     assert meta[roboarm_keys.GRIPPER_HULLS] is False
 
 
-def test_the_meta_of_a_guard_that_does_not_name_the_gripper_shape_states_the_capsules(desk, world):
+def test_the_meta_of_a_guard_that_does_not_name_the_gripper_shape_states_the_capsules(
+    desk: FakeDesk, world: pimm.World
+):
     [meta] = [data for _, data in _start_run(world, _driver(FakeArm(PARK), guard=Guard())).arm_meta.emitted]
 
     assert meta[roboarm_keys.GRIPPER_HULLS] is False
