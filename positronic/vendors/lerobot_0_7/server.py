@@ -21,17 +21,29 @@ from positronic.vendors.lerobot_0_7.policy import LerobotModel
 logger = logging.getLogger(__name__)
 
 
-@cfn.config(device=None, arms=(), subtask_interval=None)
+@cfn.config(device=None, arms=(), subtask_interval=None, trust_remote_code=False)
 def hub_model(
-    repo_id: str, revision: str, device: str | None, arms: Sequence[str], subtask_interval: float | None
+    repo_id: str,
+    revision: str,
+    device: str | None,
+    arms: Sequence[str],
+    subtask_interval: float | None,
+    trust_remote_code: bool,
 ) -> Model:
     """A LeRobot 0.7 checkpoint of the Hugging Face Hub at ``revision``. See ``LerobotModel`` for the other
-    arguments."""
+    arguments. Set ``trust_remote_code`` only with a ``revision`` whose code you have read."""
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
     logger.info(f'Loading {repo_id} at {revision}')
     local = run_with_progress(lambda: snapshot_download(repo_id, revision=revision), f'Downloading {repo_id}')
     meta = {policy_keys.CHECKPOINT_PATH: repo_id, policy_keys.CHECKPOINT_ID: revision, 'device': device}
-    model = LerobotModel(Path(local), device, arms=arms, subtask_interval=subtask_interval, extra_meta=meta)
+    model = LerobotModel(
+        Path(local),
+        device,
+        arms=arms,
+        subtask_interval=subtask_interval,
+        trust_remote_code=trust_remote_code,
+        extra_meta=meta,
+    )
     warmup(model, model.warm_observation())
     return model
 
@@ -59,9 +71,11 @@ def fineart(views: dict[str, str], fps: float, horizon_sec: float | None) -> Pol
 
 
 # FineART-VLA mid-trained on FineART. Its policy names the next subtask every 10 s, as LeRobot's own rollout does.
+# Its action tokenizer is Python code in the checkpoint, trusted at this revision only.
 fineart_vla = hub_model.override(
     repo_id='lerobot/FineART-VLA-subtask-midtrained',
     revision='b6cf4faf2630f971dd390bc32365e9d9c330da8e',
+    trust_remote_code=True,
     arms=keys.BIMANUAL_ARMS,
     subtask_interval=10.0,
 )

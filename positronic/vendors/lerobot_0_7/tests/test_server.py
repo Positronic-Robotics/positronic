@@ -44,6 +44,36 @@ def test_the_fineart_pipeline_decodes_one_joint_command_and_grip_for_each_arm():
         assert step[keys.arm_channel(keys.TARGET_GRIP, arm)] == pytest.approx(grip)
 
 
+def _model_arguments(model_config, monkeypatch, tmp_path) -> dict:
+    """The arguments with which ``model_config`` builds its ``LerobotModel``, with no download."""
+    built = {}
+
+    class _Model:
+        def __init__(self, checkpoint, device, **kwargs):
+            built.update(kwargs, checkpoint=checkpoint)
+
+        def warm_observation(self):
+            return {}
+
+    monkeypatch.setattr(server, 'snapshot_download', lambda repo_id, revision: str(tmp_path / repo_id / revision))
+    monkeypatch.setattr(server, 'LerobotModel', _Model)
+    monkeypatch.setattr(server, 'warmup', lambda model, obs: None)
+    model_config.override(device='cpu').instantiate()
+    return built
+
+
+def test_fineart_vla_trusts_the_code_of_its_checkpoint_at_its_fixed_revision(monkeypatch, tmp_path):
+    built = _model_arguments(server.fineart_vla, monkeypatch, tmp_path)
+    assert built['trust_remote_code'] is True
+    revision = 'b6cf4faf2630f971dd390bc32365e9d9c330da8e'
+    assert built['checkpoint'] == tmp_path / 'lerobot/FineART-VLA-subtask-midtrained' / revision
+
+
+def test_another_hub_checkpoint_runs_no_code_of_the_checkpoint(monkeypatch, tmp_path):
+    model_config = server.hub_model.override(repo_id='org/model', revision='abc', arms=keys.BIMANUAL_ARMS)
+    assert _model_arguments(model_config, monkeypatch, tmp_path)['trust_remote_code'] is False
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason='FineART-VLA needs a CUDA GPU, and a Hugging Face token with access to google/paligemma-3b-pt-224',

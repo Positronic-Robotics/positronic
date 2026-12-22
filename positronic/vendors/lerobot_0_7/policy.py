@@ -43,6 +43,7 @@ class LerobotModel(Model):
     A call returns the whole action chunk. With ``arms``, each action row holds the actions of those arms one after
     another, in equal parts, and the chunk returns each part as the action of its arm. With ``subtask_interval``, the
     policy names the next subtask of the task at that interval in seconds, and its actions follow that subtask.
+    With ``trust_remote_code``, the processors may import the Python code that the checkpoint carries.
     """
 
     @staticmethod
@@ -60,6 +61,7 @@ class LerobotModel(Model):
         *,
         arms: Sequence[str] = (),
         subtask_interval: float | None = None,
+        trust_remote_code: bool = False,
         extra_meta: dict[str, Any] | None = None,
     ):
         config = PreTrainedConfig.from_pretrained(checkpoint)
@@ -73,7 +75,10 @@ class LerobotModel(Model):
             raise ValueError(f'A {config.type} policy generates no text, so it cannot name subtasks')
         self._subtask_interval = subtask_interval
         self._processors = make_pre_post_processors(
-            config, pretrained_path=checkpoint, preprocessor_overrides={'device_processor': {'device': device}}
+            config,
+            pretrained_path=checkpoint,
+            preprocessor_overrides={'device_processor': {'device': device}},
+            trust_remote_code=trust_remote_code,
         )
         self._features = tuple(
             self._feature_spec(name, feature) for name, feature in (config.input_features or {}).items()
