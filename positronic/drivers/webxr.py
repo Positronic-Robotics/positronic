@@ -52,6 +52,9 @@ _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
 # The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
 # do not track a hand that the message before tracked. A page that counts no losses sends no field.
 LOSSES_FIELD = 'losses'
+# The field of a controller message with the frames of the page since it loaded: the late frames, or null where the
+# browser gives no frame rate, and the frames with no head pose, on which the page draws nothing.
+FRAMES_FIELD, LATE_FRAMES, POSELESS_FRAMES = 'frames', 'late', 'poseless'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
 # The field of a message on ``/ws`` to the page that names the hands whose controllers buzz, as a list.
@@ -396,10 +399,19 @@ class _MessagePath(StrEnum):
     SOCKET = 'socket'
 
 
+@dataclass(frozen=True)
+class _PageFrames:
+    """The frame counts of ``FRAMES_FIELD``."""
+
+    late: int | None
+    poseless: int
+
+
 class _ControllerArrivals:
     """How the controller messages of one connection came since the last log: the count on each path, the gap between
     the applied messages on the clock of the service, and their interval on the clock of the page. A gap longer than
-    its interval is a delay after the page sent the message."""
+    its interval is a delay after the page sent the message. The counts of ``FRAMES_FIELD`` tell why an interval of the
+    page is long."""
 
     def __init__(self, start_ms: float) -> None:
         self._start_ms = start_ms
@@ -409,14 +421,20 @@ class _ControllerArrivals:
         self._intervals_ms: list[float] = []
         # The arrival time and the page time of the last applied message
         self._last_applied: tuple[float, float] | None = None
+        # The frame counts of the page at the last log, or at its first message, and at the last applied message
+        self._logged_frames: _PageFrames | None = None
+        self._frames: _PageFrames | None = None
 
-    def applied(self, received_ms: float, sent_ms: float) -> None:
+    def applied(self, received_ms: float, sent_ms: float, frames: _PageFrames | None) -> None:
         if self._last_applied is not None:
             last_received_ms, last_sent_ms = self._last_applied
             self._gaps_ms.append(received_ms - last_received_ms)
             self._intervals_ms.append(sent_ms - last_sent_ms)
         self._last_applied = received_ms, sent_ms
         self._applied += 1
+        self._frames = frames
+        if self._logged_frames is None:
+            self._logged_frames = frames
 
     def came(self, path: _MessagePath, received_ms: float) -> None:
         """Count a message on ``path``, and log the counts once ``_ARRIVALS_LOG_SEC`` passed since the last log."""
@@ -426,7 +444,7 @@ class _ControllerArrivals:
             return
         logger.info(
             'Controller messages: %d in %.1f s, %d on the channel, %d on %s, %d applied; gap between applied %s; '
-            'page interval %s',
+            'page interval %s; page frames: %s',
             sum(self._counts.values()),
             seconds,
             self._counts[_MessagePath.CHANNEL],
@@ -435,11 +453,20 @@ class _ControllerArrivals:
             self._applied,
             self._spread(self._gaps_ms),
             self._spread(self._intervals_ms),
+            self._new_frames(),
         )
+        self._logged_frames = self._frames
         self._start_ms = received_ms
         self._counts = dict.fromkeys(_MessagePath, 0)
         self._applied = 0
         self._gaps_ms, self._intervals_ms = [], []
+
+    def _new_frames(self) -> str:
+        now, logged = self._frames, self._logged_frames
+        if now is None or logged is None:
+            return 'unknown'
+        late = 'unknown' if now.late is None or logged.late is None else now.late - logged.late
+        return f'{late} late, {now.poseless - logged.poseless} with no head pose'
 
     @staticmethod
     def _spread(values_ms: list[float]) -> str:
@@ -500,7 +527,9 @@ class _ControllerStream:
         # A sample with no controller in it tells a reader that the controllers are not tracked
         self._webxr.controller_positions.emit(controller_positions)
         self._webxr.buttons.emit(buttons)
-        self._arrivals.applied(received_ms, sent_ms)
+        counts = data.get(FRAMES_FIELD)
+        frames = None if counts is None else _PageFrames(counts[LATE_FRAMES], counts[POSELESS_FRAMES])
+        self._arrivals.applied(received_ms, sent_ms, frames)
 
     def _with_total_losses(self, side: str, buttons: ControllerButtons) -> ControllerButtons:
         """``buttons`` with the losses of ``side`` that the pages counted on all connections. The first message of a
