@@ -53,22 +53,6 @@ def _run(*versions: ReportVersion, console_url: str | None = REQUEST_URL) -> tup
     return BlockedSubmissionView(id=SUBMISSION, summary=row), 200
 
 
-NO_SUMMARY = (BlockedSubmissionView(id=SUBMISSION), 200)
-
-
-@pytest.fixture
-def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Each address that a command gave to the browser."""
-    addresses: list[str] = []
-
-    def record(address: str) -> bool:
-        addresses.append(address)
-        return True
-
-    monkeypatch.setattr(webbrowser, 'open', record)
-    return addresses
-
-
 def test_report_lists_each_version_with_its_address_and_what_it_changed(
     platform: StubPlatform, run_command: RunCommand, capsys: Capture
 ):
@@ -149,6 +133,7 @@ def test_report_refuses_a_report_that_the_run_does_not_have(
     assert not (tmp_path / 'report.html').exists()
 
 
+NO_SUMMARY = (BlockedSubmissionView(id=SUBMISSION), 200)
 NO_ROUTE = (refusal(ErrorCode.not_found, f'no route {routes.SUBMISSIONS_REPORT}'), 404)
 
 
@@ -185,6 +170,19 @@ def test_a_run_that_the_platform_does_not_hold_keeps_the_refusal_of_the_platform
     with pytest.raises(CommandFailed, match='no such submission') as refused:
         run_command(report, id=ID)
     assert refused.value.fault is Fault.CALLER
+
+
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each address that a command gave to the browser."""
+    addresses: list[str] = []
+
+    def record(address: str) -> bool:
+        addresses.append(address)
+        return True
+
+    monkeypatch.setattr(webbrowser, 'open', record)
+    return addresses
 
 
 @pytest.mark.parametrize(

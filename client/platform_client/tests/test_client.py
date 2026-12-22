@@ -95,7 +95,6 @@ from pydantic import SecretStr, ValidationError
 BASE = 'http://gateway.test'
 KEY = ApiKey('pk_live_secret')
 AT = '2026-03-04T05:06:07Z'
-EPISODE_KEY = 'episodes/0000/meta.json'
 # What a platform built against this client names in every answer.
 SERVES_THIS_CLIENT = {PLATFORM_VERSION_HEADER: str(CLIENT_VERSION)}
 
@@ -587,6 +586,9 @@ def test_get_submission_sends_the_hex_id_and_resolves_the_variant():
     assert dict(gateway.request().url.params) == {'id': '1f'}
 
 
+EPISODE_KEY = 'episodes/0000/meta.json'
+
+
 def test_list_artifacts_parses_every_entry_and_its_cursor():
     # The cursor is the LAST key of the page, not the first key of the one after it: `after` is
     # exclusive, so a first-unseen cursor would skip one object at every page boundary.
@@ -954,8 +956,6 @@ LEADERBOARD_DESCRIPTOR = {
     'metrics': [{'key': 'primary', 'name': 'success_rate', 'decimals': 2}],
     'ranked_by': 'primary',
 }
-LEADERBOARD_PART = {'leaderboard': 'example-board', 'version': '2a'}
-EPISODE_COLUMN = {'name': 'Result'}
 
 
 def test_list_leaderboards_names_the_tag_and_parses_each_leaderboard():
@@ -1036,6 +1036,9 @@ def test_get_leaderboard_names_the_slug_and_parses_the_rows():
     assert dict(gateway.request().url.params) == {'leaderboard': 'example-org/example-board'}
 
 
+LEADERBOARD_PART = {'leaderboard': 'example-board', 'version': '2a'}
+
+
 def test_the_charts_of_a_task_name_the_version_and_the_task():
     gateway = Gateway(200, {**LEADERBOARD_PART, 'task': 'stack-the-cubes', 'windows': [0.0, 1.0]})
 
@@ -1057,6 +1060,9 @@ def test_a_part_asked_with_no_version_or_task_sends_neither():
     gateway = Gateway(200, {**LEADERBOARD_PART, 'windows': []})
     make_client(gateway).leaderboard_charts(LeaderboardRef('example-board'))
     assert dict(gateway.request().url.params) == {'leaderboard': 'example-board'}
+
+
+EPISODE_COLUMN = {'name': 'Result'}
 
 
 def test_the_episodes_and_the_progress_name_the_version():
@@ -1404,14 +1410,6 @@ PLAN = EvalPlan(
     episodes_per_endpoint=10,
 )
 
-SUBMISSION_ROW = {
-    'id': '2a',
-    'user_id': 'a0',
-    'status': 'running',
-    'episodes': {'total': 10, 'done': 0, 'outstanding': 10},
-    'received_at': '2026-03-04T05:06:07Z',
-}
-
 
 def test_create_submission_posts_a_whole_plan_and_parses_the_id():
     gateway = Gateway(200, {'submission_id': '2a', 'status': 'pending'})
@@ -1514,6 +1512,15 @@ def test_a_run_carries_its_episode_counts_into_the_view():
     assert view.status is SubmissionStatus.running and view.episodes.outstanding == 7
     assert gateway.request().url.path == routes.SUBMISSIONS_GET
     assert dict(gateway.request().url.params) == {'id': '2a'}
+
+
+SUBMISSION_ROW = {
+    'id': '2a',
+    'user_id': 'a0',
+    'status': 'running',
+    'episodes': {'total': 10, 'done': 0, 'outstanding': 10},
+    'received_at': '2026-03-04T05:06:07Z',
+}
 
 
 def test_list_submissions_sends_the_cursor_and_parses_the_next():

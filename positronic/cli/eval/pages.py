@@ -132,11 +132,6 @@ def report(
     print('\n'.join(lines or ['no delivered report']))
 
 
-def _episodes_of(client: PlatformClient, run: SubmissionId) -> SubmissionEpisodesResponse:
-    with _needs_route(client, run, 'episodes', 'list the episodes of a run'):
-        return client.list_episodes(run)
-
-
 def _episode_line(episode: SubmissionEpisode) -> str:
     parts = [
         f'episode {episode.number}',
@@ -148,6 +143,11 @@ def _episode_line(episode: SubmissionEpisode) -> str:
         episode.console_url,
     ]
     return ' '.join(part for part in parts if part is not None)
+
+
+def _episodes_of(client: PlatformClient, run: SubmissionId) -> SubmissionEpisodesResponse:
+    with _needs_route(client, run, 'episodes', 'list the episodes of a run'):
+        return client.list_episodes(run)
 
 
 @cfn.config()
