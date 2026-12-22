@@ -100,6 +100,12 @@ def test_with_a_desk_no_setpoint_of_a_streamed_target_below_it_takes_the_gripper
     assert _gripper_height(_held(arm)) < _gripper_height(HOME)  # the arm moved toward the desk
 
 
+def test_a_desk_stops_the_gripper_at_its_capsules_unless_the_guard_turns_the_hulls_on():
+    at_hulls, _ = _streamed(Guard(DESK, gripper_hulls=True), BELOW)
+    at_capsules, _ = _streamed(Guard(DESK), BELOW)
+    assert _gripper_height(_held(at_hulls)) < _gripper_height(_held(at_capsules)) - 0.003
+
+
 def test_with_a_desk_a_streamed_target_above_it_reaches_the_arm():
     arm, _ = _streamed(Guard(DESK), ABOVE)
     np.testing.assert_allclose(_held(arm), ABOVE, atol=1e-6)
@@ -582,7 +588,7 @@ def fingertip_table(monkeypatch: pytest.MonkeyPatch) -> None:
     changes = {'left_finger': hull, 'right_finger': {'in_planes': False}}
     capsules = [{**capsule.model_dump(), **changes.get(capsule.name, {})} for capsule in table.capsules]
     changed = type(table).model_validate({**table.model_dump(), 'capsules': capsules})
-    monkeypatch.setattr(sk, 'gripper_table', lambda gripper: changed)
+    monkeypatch.setattr(sk, 'gripper_table', lambda gripper, *, hulls: changed)
 
 
 def _tip_height(joints: np.ndarray, opening: float) -> float:

@@ -117,11 +117,16 @@ class Guard:
     ``box`` None starts the arm with no box. With ``clip_self_collision``, the guard stops each joint move before two
     arm links, the gripper and an arm link, or an attachment and an arm link, come too close. ``attachments`` join the
     checks of the box and of the self-collision clip.
+
+    A side of the box meets each part of the gripper at the capsule around it. With ``gripper_hulls``, it meets the part
+    at the hull of its mesh, which does not reach as far. Turn it on only for a box whose sides were measured with the
+    hulls: at a side that was measured with the capsules, the fingers then go past the surface.
     """
 
     box: WorkspaceBox | None = None
     clip_self_collision: bool = True
     attachments: tuple[Attachment, ...] = ()
+    gripper_hulls: bool = False
 
 
 def refuse_box_without_guard(box: WorkspaceBox | None, guard: 'Guard | ArmGuard | None') -> None:
@@ -167,6 +172,13 @@ def shared_attachments(attachments: Iterable[Attachment]) -> list['sk.Attachment
     import shared_kinematics as sk  # noqa: PLC0415
 
     return [sk.Attachment.model_validate(a, from_attributes=True) for a in attachments]
+
+
+def shared_gripper(name: str, guard: Guard) -> 'sk.GripperTable':
+    """The table of the gripper ``name`` of ``shared_kinematics``, with the shape that ``guard`` checks."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.gripper_table(name, hulls=guard.gripper_hulls)
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
