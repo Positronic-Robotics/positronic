@@ -17,6 +17,7 @@ from platform_client.ids import (
     OrgSlug,
     PackageId,
     PurchaseId,
+    ReportVersionId,
     SubmissionId,
     TransactionKey,
 )
@@ -89,6 +90,35 @@ class SubmissionArtifactsQuery(BaseModel):
     limit: int | None = Field(default=None, gt=0)
 
 
+class SubmissionReportQuery(BaseModel):
+    """`submissions.report` — one delivered report of a run, by the `id` of its entry in `report_versions`."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: SubmissionId
+    version: ReportVersionId = Field(min_length=1)
+
+
+class SubmissionInterimReportQuery(BaseModel):
+    """`submissions.interim_report` — the report of a rig plan now. `dark` asks for the dark palette alone."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: SubmissionId
+    dark: bool = False
+
+
+class SubmissionReplayQuery(BaseModel):
+    """`submissions.replay` — the private replay of a run, or of one `episode` of it, by its `number`. `eval` names an
+    eval of a submission of several; None names the first."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: SubmissionId
+    eval: EvalRef | None = None
+    episode: int | None = Field(default=None, gt=0)
+
+
 class RankingsQuery(BaseModel):
     """`rankings.get` — one board by slug."""
 
@@ -156,6 +186,17 @@ class BillingPurchaseListQuery(BaseModel):
     org: OrgSlug = Field(min_length=1)
     after: PurchaseId | None = Field(default=None, min_length=1)
     limit: PurchasePageLimit = DEFAULT_PURCHASE_PAGE_SIZE
+
+
+class BillingLedgerListQuery(BaseModel):
+    """`billing.ledger.list` — the entries before the entry `before`, newest first. A `limit` above the cap of the
+    platform is clamped to it."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    org: OrgSlug = Field(min_length=1)
+    before: int | None = Field(default=None, gt=0)
+    limit: int | None = Field(default=None, gt=0)
 
 
 class BillingPurchaseGetQuery(BaseModel):

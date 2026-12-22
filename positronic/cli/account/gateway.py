@@ -8,9 +8,10 @@ lands in shell history. A one-use coupon code is not a key: the same command spe
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import IntEnum
+from http import HTTPStatus
 from typing import TypeVar
 
 import httpx
@@ -30,7 +31,10 @@ __all__ = [
     'CommandFailed',
     'Fault',
     'gateway',
+    'needs_route',
+    'not_available',
     'one_line',
+    'parse_count',
     'parse_id',
     'refusing_bad_input',
 ]
@@ -119,6 +123,25 @@ def gateway(
             raise CommandFailed(f'{client.base_url} did not answer: {exc!r}', Fault.PLATFORM) from exc
 
 
+def not_available(what: str, does_not: str) -> CommandFailed:
+    """The failure of a command that needs what an older platform does not do."""
+    return CommandFailed(f'{what}: not available: this platform does not {does_not}', Fault.PLATFORM)
+
+
+@contextmanager
+def needs_route(what: str, does_not: str, *, read_subject: Callable[[], object] | None = None) -> Iterator[None]:
+    """Report a platform that lacks the route. An unknown subject answers the same 404, so `read_subject` reads it
+    through a route that each platform has, and raises its refusal. None is for a route that names no subject."""
+    try:
+        yield
+    except PlatformError as exc:
+        if exc.http_status != HTTPStatus.NOT_FOUND:
+            raise
+        if read_subject is not None:
+            read_subject()
+        raise not_available(what, does_not) from exc
+
+
 def parse_id(token: object, kind: type[ID]) -> ID:
     """One platform id off the command line, parsed as `kind`."""
     # CLI values are literal-evaluated, so an all-digit id arrives as an int, and reading that as
@@ -129,3 +152,10 @@ def parse_id(token: object, kind: type[ID]) -> ID:
         return kind.parse(token)
     except ValueError as exc:
         raise CommandFailed(f'not an id: {exc}', Fault.USAGE) from exc
+
+
+def parse_count(token: object, flag: str) -> int:
+    """One whole number from 1 off the command line. A bare flag arrives as True, which is no number."""
+    if type(token) is not int or token < 1:
+        raise CommandFailed(f'{flag} is a whole number from 1, not {token!r}', Fault.USAGE)
+    return token

@@ -29,7 +29,7 @@ from pydantic import ValidationError
 
 from positronic.cli.account import commands
 from positronic.cli.account import gateway as gateway_module
-from positronic.cli.account.credits import account, buy, get_purchase, list_purchases
+from positronic.cli.account.credits import account, buy, expiry, get_purchase, ledger, list_purchases
 from positronic.cli.account.gateway import CREDENTIAL_ENV, CommandFailed, Fault
 from positronic.cli.account.register import register
 from positronic.cli.conftest import BASE, USER, WHEN, refusal
@@ -37,7 +37,6 @@ from positronic.cli.conftest import BASE, USER, WHEN, refusal
 CREATED = RegisterResponse(
     user_id=USER, artifact_location='s3://b/users/a0/', api_key=ApiKey('pk_new'), key_status=KeyStatus.created
 )
-EXISTING = RegisterResponse(user_id=USER, artifact_location='s3://b/users/a0/', key_status=KeyStatus.existing)
 
 
 def test_register_saves_the_minted_key_in_the_record(platform, run_command, capsys):
@@ -63,6 +62,9 @@ def test_the_key_is_recorded_against_the_platform_it_was_minted_on(platform, run
 
     saved = read_config(config_dir(os.environ))
     assert saved is not None and saved.platform_url.startswith('http://other.test')
+
+
+EXISTING = RegisterResponse(user_id=USER, artifact_location='s3://b/users/a0/', key_status=KeyStatus.existing)
 
 
 def test_a_registration_goes_to_the_platform_it_names_whatever_the_record_holds(platform, run_command, monkeypatch):
@@ -319,7 +321,6 @@ def test_register_tells_an_existing_account_to_set_its_key_and_that_rotate_stops
 
 
 PACKAGE = CreditPackage(id=PackageId('package'), credit_units=CREDIT_SCALE, amount_minor=17, currency='jpy')
-TARIFF = Tariff.for_rates(10_000_000_000, CREDIT_SCALE, duration_rounding_sec=30)
 
 
 def _purchase(
@@ -336,9 +337,6 @@ def _purchase(
     )
 
 
-PURCHASE = _purchase()
-
-
 def test_account_prints_exact_units_and_operator_configured_package_terms(platform, run_command, capsys):
     answered = _account('acme', CreditBalance(posted_units=CREDIT_SCALE, reserved_units=1))
     platform.answer(answered)
@@ -346,6 +344,9 @@ def test_account_prints_exact_units_and_operator_configured_package_terms(platfo
     assert platform.request.url.path == routes.BILLING_ACCOUNT
     assert platform.request.url.params['org'] == 'acme'
     assert BillingAccount.model_validate_json(capsys.readouterr().out) == answered
+
+
+PURCHASE = _purchase()
 
 
 def test_buy_sends_a_named_retry_key_and_prints_the_owned_checkout(platform, run_command, capsys):
@@ -425,9 +426,7 @@ def _me(*organizations: str) -> MeResponse:
     return MeResponse(user_id=USER, tenant='t', plan='p', quota=[], organizations=[OrgSlug(o) for o in organizations])
 
 
-ME = _me('acme', 'user-a0')
-# The wire form with no membership list at all, which a profile from an older platform sends.
-ME_WITHOUT_MEMBERSHIPS = _me().model_dump(mode='json', exclude_defaults=True)
+TARIFF = Tariff.for_rates(10_000_000_000, CREDIT_SCALE, duration_rounding_sec=30)
 
 
 def _account(org: str, balance: CreditBalance | None = None) -> BillingAccount:
@@ -480,6 +479,11 @@ def test_a_named_org_is_used_without_fetching_memberships(platform, run_command)
     assert platform.paths == [routes.BILLING_ACCOUNT]
 
 
+ME = _me('acme', 'user-a0')
+# The wire form with no membership list at all, which a profile from an older platform sends.
+ME_WITHOUT_MEMBERSHIPS = _me().model_dump(mode='json', exclude_defaults=True)
+
+
 @pytest.mark.parametrize(
     ('command', 'args'),
     [(account, {}), (buy, {'package_id': 'package', 'transaction_key': 'retry-key'}), (list_purchases, {})],
@@ -528,6 +532,8 @@ def test_credit_commands_are_in_the_real_account_tree():
         'buy': buy,
         'get-purchase': get_purchase,
         'list-purchases': list_purchases,
+        'ledger': ledger,
+        'expiry': expiry,
     }
 
 

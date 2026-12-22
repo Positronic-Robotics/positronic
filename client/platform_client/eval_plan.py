@@ -748,7 +748,7 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
     # The rig shape a plan that states its tasks runs on.
-    rig_shape: Slugged[RigShape] = RigShape.franka
+    rig_shape: RigShape = RigShape.franka
     tasks: list[TaskNode[EndpointForm]] = Field(default_factory=list)
     # The eval whose tasks this plan runs. The catalogue expands it, so a plan states `tasks` or
     # names an eval, and both arrive at the same set.
@@ -771,13 +771,11 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
-    def _dagger_uses_an_attended_rig(self) -> Self:
+    def _dagger_fits_the_plan(self) -> Self:
         if self.dagger_operator is not None and not self.dagger:
             raise ValueError('dagger_operator requires dagger: true')
-        if self.dagger and (
-            not isinstance(self.request_type, PrivateEval) or self.names_an_eval or not self.rig_shape.is_real_robot
-        ):
-            raise ValueError('DAgger needs a private plan with explicit tasks on a real robot')
+        if self.dagger and (not isinstance(self.request_type, PrivateEval) or self.names_an_eval):
+            raise ValueError('DAgger needs a private plan with explicit tasks')
         if self.dagger:
             entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
             if any(entry.teleop is not None for entry in entries):
@@ -807,7 +805,7 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         # Refuse only a shape other than the default: a dump carries every field, the default included.
         if self.names_an_eval and self.rig_shape is not RigShape.franka:
             raise ValueError(
-                f'the plan names the eval {str(self.eval)!r} and the {slug_of(self.rig_shape)} rig shape: an eval runs '
+                f'the plan names the eval {str(self.eval)!r} and the {self.rig_shape} rig shape: an eval runs '
                 'on the embodiment it pins, and `rig_shape` names the embodiment of a plan that states its tasks'
             )
         return self
