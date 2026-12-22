@@ -159,6 +159,10 @@ Each command prints the organization it uses on stderr, for example `org: acme (
 These commands print typed JSON with exact integer units and configured currency amounts.
 Quote a numeric-looking text argument with inner quotes, for example `--transaction-key='"20261005"'`.
 
+`credits ledger` lists what changed the credits, `credits expiry` prints the time at which they expire, and
+`account settings` turns the emails about runs off and on ([usage](../positronic/cli/account/history.md)).
+`PlatformClient.list_ledger(org)`, `credit_expiry(org)`, `user_settings()` and `set_user_settings(settings)` do the same.
+
 ## Eval plans
 
 An eval is a list of tasks. The platform offers named evals, and a customer composes one: an
@@ -639,8 +643,8 @@ the client's timeout. Run the command again with the same key: the platform retu
 again without a key files a second run. The same key with a different request is refused as a conflict.
 
 The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, `eval report`, `eval episodes`, and
-`account credits account`, `get-purchase` and `list-purchases`. They print the data as JSON on stdout. `eval list --json` prints every
-page as one page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one
+`account credits account`, `get-purchase`, `list-purchases`, `ledger` and `expiry`. `account settings` takes it too. They print
+the data as JSON on stdout. `eval list --json` prints every page as one page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one
 object. `tasks` and `embodiments` are null where the key may compose no plan, and `embodiments` is also null where
 the platform does not list them. A refusal by the platform prints its error envelope as JSON on
 stdout. Any other failure prints its message on stderr. The exit status is the same with and without `--json`.

@@ -29,7 +29,7 @@ from pydantic import ValidationError
 
 from positronic.cli.account import commands
 from positronic.cli.account import gateway as gateway_module
-from positronic.cli.account.credits import account, buy, get_purchase, list_purchases
+from positronic.cli.account.credits import account, buy, expiry, get_purchase, ledger, list_purchases
 from positronic.cli.account.gateway import CREDENTIAL_ENV, CommandFailed, Fault
 from positronic.cli.account.register import register
 from positronic.cli.conftest import BASE, USER, WHEN, refusal
@@ -528,6 +528,8 @@ def test_credit_commands_are_in_the_real_account_tree():
         'buy': buy,
         'get-purchase': get_purchase,
         'list-purchases': list_purchases,
+        'ledger': ledger,
+        'expiry': expiry,
     }
 
 

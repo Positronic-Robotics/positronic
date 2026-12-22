@@ -22,7 +22,14 @@ from typing import Any, ClassVar, Self, TypeVar
 import httpx
 from packaging.version import InvalidVersion, Version
 from platform_client import routes
-from platform_client.billing import BillingAccount, CouponRedemption, PurchaseListResponse, PurchaseView
+from platform_client.billing import (
+    BillingAccount,
+    CouponRedemption,
+    CreditExpiry,
+    LedgerListResponse,
+    PurchaseListResponse,
+    PurchaseView,
+)
 from platform_client.boards import BoardRef
 from platform_client.catalog import EmbodimentListResponse, EvalListResponse, TaskListResponse
 from platform_client.errors import PlatformError
@@ -51,6 +58,7 @@ from platform_client.leaderboards import (
 )
 from platform_client.requests import (
     DEFAULT_PURCHASE_PAGE_SIZE,
+    BillingLedgerListQuery,
     BillingOrgQuery,
     BillingPurchaseCreateRequest,
     BillingPurchaseGetQuery,
@@ -84,6 +92,7 @@ from platform_client.responses import (
     SubmissionEpisodesResponse,
     SubmissionListResponse,
     SubmissionView,
+    UserSettings,
 )
 from platform_client.terms import (
     AcceptTermsRequest,
@@ -248,6 +257,13 @@ class PlatformClient:
     def me(self) -> MeResponse:
         return self._get(routes.USERS_ME, MeResponse)
 
+    def user_settings(self) -> UserSettings:
+        return self._get(routes.USERS_SETTINGS_GET, UserSettings)
+
+    def set_user_settings(self, settings: UserSettings) -> UserSettings:
+        """Change the settings of the caller, and answer the settings that the platform holds then."""
+        return self._post(routes.USERS_SETTINGS_SET, settings, UserSettings)
+
     def program_terms(self, program: Program) -> Terms | None:
         """The current terms of `program`, or None where it has none. It sends no key."""
         return self._get(routes.TERMS_GET, TermsResponse, query=ProgramQuery(program=program), auth=Auth.NONE).terms
@@ -276,6 +292,15 @@ class PlatformClient:
         """Read one history page. Pass its `next` as `after` until `next` is None."""
         query = BillingPurchaseListQuery(org=org, after=after, limit=limit)
         return self._get(routes.BILLING_PURCHASES_LIST, PurchaseListResponse, query=query)
+
+    def list_ledger(self, org: OrgSlug, *, before: int | None = None, limit: int | None = None) -> LedgerListResponse:
+        """One page of the credit ledger of `org`, newest first. Pass its `next` as `before` until `next` is None."""
+        query = BillingLedgerListQuery(org=org, before=before, limit=limit)
+        return self._get(routes.BILLING_LEDGER_LIST, LedgerListResponse, query=query)
+
+    def credit_expiry(self, org: OrgSlug) -> CreditExpiry:
+        """The available credits of `org`, and the time at which they expire."""
+        return self._get(routes.BILLING_CREDITS_EXPIRY, CreditExpiry, query=BillingOrgQuery(org=org))
 
     def redeem_coupon(self, code: CouponCode) -> CouponRedemption:
         """Add the credits of a coupon to the caller's personal organization. The platform refuses a code that is

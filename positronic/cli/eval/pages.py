@@ -2,32 +2,32 @@
 
 import sys
 import webbrowser
-from collections.abc import Iterator
-from contextlib import contextmanager
-from http import HTTPStatus
 from pathlib import Path
 
 import configuronic as cfn
 from platform_client.client import PlatformClient
-from platform_client.errors import PlatformError
 from platform_client.ids import ReportVersionId, SubmissionId
 from platform_client.responses import ReportVersion, SubmissionEpisode, SubmissionEpisodesResponse, SubmissionListRow
 from positronic_evals.evals import EvalRef
 from pydantic import TypeAdapter
 
-from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_count, parse_id, refusing_bad_input
-
-
-def _not_available(what: str, does_not: str) -> CommandFailed:
-    """The failure of a command that needs what an older platform does not do."""
-    return CommandFailed(f'{what}: not available: this platform does not {does_not}', Fault.PLATFORM)
+from positronic.cli.account.gateway import (
+    CommandFailed,
+    Fault,
+    gateway,
+    needs_route,
+    not_available,
+    parse_count,
+    parse_id,
+    refusing_bad_input,
+)
 
 
 def _row_of(client: PlatformClient, run: SubmissionId) -> SubmissionListRow:
     """The row of `run`, which holds the addresses of its pages."""
     row = client.get_submission(run).summary
     if row is None:
-        raise _not_available('pages', 'list the pages of a run')
+        raise not_available('pages', 'list the pages of a run')
     return row
 
 
@@ -50,18 +50,6 @@ def _pick(versions: list[ReportVersion], named: ReportVersionId | None) -> Repor
     if found is None:
         raise CommandFailed(f'this run has no report {named!r}: `positronic eval report` lists them', Fault.CALLER)
     return found
-
-
-@contextmanager
-def _needs_route(client: PlatformClient, run: SubmissionId, what: str, does_not: str) -> Iterator[None]:
-    """Tell a platform that lacks the route apart from one that does not hold `run`: both answer 404."""
-    try:
-        yield
-    except PlatformError as exc:
-        if exc.http_status != HTTPStatus.NOT_FOUND:
-            raise
-        client.get_submission(run)
-        raise _not_available(what, does_not) from exc
 
 
 def _write(document: str, target: Path, what: str) -> None:
@@ -102,7 +90,7 @@ def report(
         raise CommandFailed('--interim needs --output=<file>', Fault.USAGE)
     with gateway(platform_url, refusal_as_json=json) as client:
         if interim and target is not None:
-            with _needs_route(client, run, 'report', 'serve an interim report'):
+            with needs_route('report', 'serve an interim report', read_subject=lambda: client.get_submission(run)):
                 document = client.get_interim_report(run)
             _write(document, target, 'interim report')
             return
@@ -111,8 +99,8 @@ def report(
             picked = _pick(versions, named)
             missing = ('report', 'serve the document of this report')
             if picked.id is None:
-                raise _not_available(*missing)
-            with _needs_route(client, run, *missing):
+                raise not_available(*missing)
+            with needs_route(*missing, read_subject=lambda: client.get_submission(run)):
                 document = client.get_report(run, picked.id)
             _write(document, target, f'report {picked.id}')
             return
@@ -130,7 +118,7 @@ def report(
 
 
 def _episodes_of(client: PlatformClient, run: SubmissionId) -> SubmissionEpisodesResponse:
-    with _needs_route(client, run, 'episodes', 'list the episodes of a run'):
+    with needs_route('episodes', 'list the episodes of a run', read_subject=lambda: client.get_submission(run)):
         return client.list_episodes(run)
 
 
@@ -206,7 +194,7 @@ def open_page(
         else:
             page = _row_of(client, run)
     if page.console_url is None:
-        raise _not_available('address', 'give a console address for this page')
+        raise not_available('address', 'give a console address for this page')
     print(page.console_url)
     if not webbrowser.open(page.console_url):
         print('no browser opened: open the address yourself', file=sys.stderr)
