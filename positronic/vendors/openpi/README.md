@@ -147,6 +147,12 @@ emits absolute `JointPosition` chunks executed at RoboLab's leaderboard cadence 
   speaks the DROID flange. `None` states a checkpoint that speaks joints only. The joint-space pipelines set `None`
   themselves
 - `--model.checkpoint`: (Optional) Specific checkpoint step to load. If omitted, loads the latest checkpoint
+- `--model.license`: Set this only for the exact checkpoint that the terms cover.
+  Supply the agreed identifier as one nonempty string. In a shell, quote the string as in `--model.license='"test-only#1"'`.
+  The server sends the string unchanged as `license` in each handshake.
+  By default, the server omits this field. A client cannot set it.
+  [DAgger recordings](../../dagger/README.md) store it as `inference.policy.base.server.license`.
+  The declaration grants no rights.
 - `--model.config_name`: (Optional) OpenPI config name; overrides the pipeline's pairing (base pipelines use `pi05_positronic_lowmem`)
 - `--websocket.served_address.port`: (Optional) WebSocket wire port (default: 8000)
 - `--websocket.served_address=@positronic.offboard.server.socket_at --websocket.served_address.uds=<path>`: (Optional) bind the
