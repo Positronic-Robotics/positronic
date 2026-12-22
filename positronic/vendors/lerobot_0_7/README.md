@@ -27,7 +27,8 @@ bash workflows/nebius/serve.sh lerobot_0_7 fineart-vla fineart_vla
   gated. Set `HF_TOKEN` to a token of an account that has access to it.
 - The weights are under the [Gemma Terms of Use](https://ai.google.dev/gemma/terms).
 - The action tokenizer of the checkpoint is Python code in the checkpoint (`action_tokenizer/`). `fineart_vla`
-  imports it at the fixed revision only. `fineart` imports no code of a checkpoint.
+  imports it at the fixed revision only, and loads the PaliGemma tokenizer at a fixed revision too. `fineart`
+  imports no code of a checkpoint.
 
 The pipeline `fineart` sends `image.exterior` as `cam_high`, and the wrist cameras as `cam_left_wrist` and
 `cam_right_wrist`. Left is the arm on the left of `cam_high`, in FineART and on the `trossen` embodiment. The FineART

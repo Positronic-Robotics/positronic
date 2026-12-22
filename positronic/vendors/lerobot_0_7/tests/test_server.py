@@ -69,6 +69,14 @@ def test_fineart_vla_trusts_the_code_of_its_checkpoint_at_its_fixed_revision(mon
     assert built['checkpoint'] == tmp_path / 'lerobot/FineART-VLA-subtask-midtrained' / revision
 
 
+def test_fineart_vla_loads_the_paligemma_tokenizer_at_a_fixed_revision(monkeypatch, tmp_path):
+    pinned = 'google/paligemma-3b-pt-224@35e4f46485b4d07967e7e9935bc3786aad50687c'
+    assert _model_arguments(server.fineart_vla, monkeypatch, tmp_path)['processor_overrides'] == {
+        'fineart_vla_text_tokenizer': {'tokenizer_name': pinned},
+        'action_tokenizer_processor': {'paligemma_tokenizer_name': pinned},
+    }
+
+
 def test_another_hub_checkpoint_runs_no_code_of_the_checkpoint(monkeypatch, tmp_path):
     model_config = server.hub_model.override(repo_id='org/model', revision='abc', arms=keys.BIMANUAL_ARMS)
     assert _model_arguments(model_config, monkeypatch, tmp_path)['trust_remote_code'] is False

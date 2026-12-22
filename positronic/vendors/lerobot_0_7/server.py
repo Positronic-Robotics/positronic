@@ -1,6 +1,7 @@
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import configuronic as cfn
 import torch
@@ -21,7 +22,7 @@ from positronic.vendors.lerobot_0_7.policy import LerobotModel
 logger = logging.getLogger(__name__)
 
 
-@cfn.config(device=None, arms=(), subtask_interval=None, trust_remote_code=False)
+@cfn.config(device=None, arms=(), subtask_interval=None, trust_remote_code=False, processor_overrides=None)
 def hub_model(
     repo_id: str,
     revision: str,
@@ -29,9 +30,11 @@ def hub_model(
     arms: Sequence[str],
     subtask_interval: float | None,
     trust_remote_code: bool,
+    processor_overrides: Mapping[str, Mapping[str, Any]] | None,
 ) -> Model:
     """A LeRobot 0.7 checkpoint of the Hugging Face Hub at ``revision``. See ``LerobotModel`` for the other
-    arguments. Set ``trust_remote_code`` only with a ``revision`` whose code you have read."""
+    arguments. Set ``trust_remote_code`` only with a ``revision`` whose code you have read, and with
+    ``processor_overrides`` that pin each other Hub repository that the processors load."""
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
     logger.info(f'Loading {repo_id} at {revision}')
     local = run_with_progress(lambda: snapshot_download(repo_id, revision=revision), f'Downloading {repo_id}')
@@ -42,6 +45,7 @@ def hub_model(
         arms=arms,
         subtask_interval=subtask_interval,
         trust_remote_code=trust_remote_code,
+        processor_overrides=processor_overrides,
         extra_meta=meta,
     )
     warmup(model, model.warm_observation())
@@ -71,11 +75,17 @@ def fineart(views: dict[str, str], fps: float, horizon_sec: float | None) -> Pol
 
 
 # FineART-VLA mid-trained on FineART. Its policy names the next subtask every 10 s, as LeRobot's own rollout does.
-# Its action tokenizer is Python code in the checkpoint, trusted at this revision only.
+# Its action tokenizer is Python code in the checkpoint, trusted at this revision only. Its processors also load
+# the PaliGemma tokenizer with that trust, so the PaliGemma revision is fixed too.
+PALIGEMMA_TOKENIZER = 'google/paligemma-3b-pt-224@35e4f46485b4d07967e7e9935bc3786aad50687c'
 fineart_vla = hub_model.override(
     repo_id='lerobot/FineART-VLA-subtask-midtrained',
     revision='b6cf4faf2630f971dd390bc32365e9d9c330da8e',
     trust_remote_code=True,
+    processor_overrides={
+        'fineart_vla_text_tokenizer': {'tokenizer_name': PALIGEMMA_TOKENIZER},
+        'action_tokenizer_processor': {'paligemma_tokenizer_name': PALIGEMMA_TOKENIZER},
+    },
     arms=keys.BIMANUAL_ARMS,
     subtask_interval=10.0,
 )
