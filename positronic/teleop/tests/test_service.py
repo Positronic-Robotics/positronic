@@ -876,6 +876,86 @@ def test_a_silence_in_umi_mode_leaves_control_on_and_logs_no_change_of_control(
     connection.close()
 
 
+def _hand_lines(caplog: pytest.LogCaptureFixture) -> list[dict[str, str]]:
+    """The fields of each hand pose line that the service logged."""
+    lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith('Hand pose: ')]
+    return [dict(field.split('=') for field in line.removeprefix('Hand pose: ').split()) for line in lines]
+
+
+def _logged_pose(fields: dict[str, str], name: str) -> np.ndarray:
+    """The pose ``name`` of a hand pose line, as a vector of the position and the quaternion."""
+    return np.array([float(value) for key in ('xyz', 'quat') for value in fields[f'{name}_{key}'].split(',')])
+
+
+def _vector(pose: geom.Transform3D) -> np.ndarray:
+    return pose.as_vector(geom.Rotation.Representation.QUAT)
+
+
+def test_the_hand_pose_and_its_target_go_to_the_log_at_each_clutch_press_and_once_a_span_while_control_is_on(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    monkeypatch.setattr(TeleopService, 'HAND_LOG_SEC', 60.0)
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(FRAME_REQUEST)
+    assert _hand_lines(caplog) == [], 'no line while control is off'
+    _press_a(service, connection)
+    service.take_sample({webxr.RIGHT: _raised(HAND)}, {webxr.RIGHT: _buttons()})
+    for _ in range(5):
+        connection.frame(FRAME_REQUEST)
+    [on] = _hand_lines(caplog)
+    assert on['controller'] == webxr.RIGHT and on['control'] == 'on' and on['operator'] == 'FRONT'
+    np.testing.assert_allclose(_logged_pose(on, 'hand'), _vector(HAND), atol=5e-4)
+    np.testing.assert_allclose(_logged_pose(on, 'target'), _vector(ROBOT_POSE), atol=5e-4)
+
+    monkeypatch.setattr(TeleopService, 'HAND_LOG_SEC', 0.1)
+    time.sleep(0.15)
+    moved = connection.frame(FRAME_REQUEST)[ACTION][:7]
+    connection.frame(FRAME_REQUEST)
+    _press_a(service, connection)
+    _, held, off = _hand_lines(caplog)
+    assert (held['control'], off['control']) == ('held', 'off'), 'one line in a span, and one at the release'
+    for line in (held, off):
+        np.testing.assert_allclose(_logged_pose(line, 'hand'), _vector(_raised(HAND)), atol=5e-4)
+        np.testing.assert_allclose(_logged_pose(line, 'target'), moved, atol=5e-4)
+    connection.close()
+
+
+def test_in_a_bimanual_session_in_umi_mode_the_log_has_the_hand_pose_of_each_controller_once_a_span(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    monkeypatch.setattr(TeleopService, 'HAND_LOG_SEC', 60.0)
+    request = {
+        protocol.TASK: OBS[keys.TASK],
+        **{keys.arm_channel(protocol.EE_POSE, arm): _vector(pose) for arm, pose in ARM_POSES.items()},
+        **{keys.arm_channel(protocol.GRIP, arm): [grip] for arm, grip in ARM_GRIPS.items()},
+    }
+    connection = _readied_connection(
+        service, socket_path, connect, session_query(operator_position=None, arms='BIMANUAL')
+    )
+    hands = {webxr.LEFT: LEFT_HAND, webxr.RIGHT: HAND}
+    service.take_sample(hands, {webxr.LEFT: _buttons(), webxr.RIGHT: _buttons()})
+    for _ in range(3):
+        connection.frame(request)
+    lines = _hand_lines(caplog)
+    assert sorted(line['controller'] for line in lines) == [webxr.LEFT, webxr.RIGHT]
+    for line in lines:
+        assert (line['control'], line['operator']) == ('held', 'none')
+        hand = _vector(hands[line['controller']])
+        np.testing.assert_allclose(_logged_pose(line, 'hand'), hand, atol=5e-4)
+        np.testing.assert_allclose(_logged_pose(line, 'target'), hand, atol=5e-4)
+    connection.close()
+
+
 def test_the_control_line_of_the_view_is_yellow_while_control_is_off_and_green_while_it_is_on(
     service, socket_path, runtime
 ):
