@@ -324,10 +324,7 @@ class PolicyServer:
 
     @contextmanager
     def _sigterm_ends_serve(self) -> Iterator[None]:
-        """SIGTERM ends ``serve`` within the block, and reaches the handler that it had before once the block ends.
-
-        Uvicorn raises SIGTERM again as it stops, and the default handler would end the process there.
-        """
+        """SIGTERM ends ``serve`` within the block, and reaches the handler that it had before once the block ends."""
         # Python sets a signal handler on the main thread only.
         if threading.current_thread() is not threading.main_thread():
             yield
@@ -339,6 +336,7 @@ class PolicyServer:
             received = True
             self.shutdown()
 
+        # Uvicorn raises SIGTERM again as it stops, and the default handler would end the process there.
         previous = signal.signal(signal.SIGTERM, end_serve)
         try:
             yield
