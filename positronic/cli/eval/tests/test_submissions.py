@@ -290,7 +290,9 @@ EVAL = EvalSummary(id=EvalRef('fake.smoke'), embodiment='franka', tasks=['a'], c
 TASK = TaskSummary(id=TaskRef('eight-spoons-into-grey-tote'), embodiments=[RigShape.franka], task='spoons')
 EVALS_ANSWER = (EvalListResponse(evals=[EVAL]), 200)
 TASKS_ANSWER = (TaskListResponse(tasks=[TASK]), 200)
-EMBODIMENT = EmbodimentSummary(id=RigShape.yam_d405)
+EMBODIMENT = EmbodimentSummary(
+    id=RigShape.yam_d405, arms=RigShape.yam, title='Bimanual YAM', description='Two 6-joint arms'
+)
 EMBODIMENTS_ANSWER = (EmbodimentListResponse(embodiments=[EMBODIMENT]), 200)
 IN_NO_ORG = (refusal(ErrorCode.forbidden, 'this key belongs to no org'), 403)
 CATALOG_ANSWERS = {

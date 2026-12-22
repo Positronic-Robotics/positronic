@@ -209,32 +209,39 @@ it names, and the caller must be a member of that org. The org's approvals decid
 tasks and the endpoint kinds it may use. The platform refuses a `nebius_competition` plan. `--org`
 states a `private_eval` on the command line.
 
-`rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
-`yam`, a bimanual YAM, `yam_d405`, a bimanual YAM with Intel RealSense D405 cameras, `trossen`, a bimanual
-Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, or `abc`, the
-ABC simulator. The client refuses every other name, and the refusal lists these seven.
-`RigShape.is_real_robot` is true for a real robot and false for a simulator. `RigShape.arms` names the shape
-whose arms a rig of that shape has: `yam` for `yam_d405`, and the shape itself for each other shape.
-A plan that names none runs on a `franka`. The platform picks the rig of that shape. A plan that names an eval runs on the
-embodiment the eval pins, and it is refused when it names a `rig_shape` other than `franka`. The
-platform runs every task of a plan on the rig its `rig_shape` names. Each task in `catalog.tasks` lists the shapes it runs on in
-`embodiments`. A plan that states its tasks is refused when the `arms` of its `rig_shape` is not one of a task's
-`embodiments`, and the error names the task and the shapes it accepts. So a plan of two-arm tasks
-states `rig_shape: yam`, or `rig_shape: yam_d405` for the same arms with D405 cameras.
+`rig_shape` names the embodiment that a plan with its own tasks runs on: a real robot or a simulator. The platform
+owns the list of real robots, and the list changes. Read it before you file a plan:
 
-A new plan can name only some of the real robots, and the list changes. Read it before you file a plan:
-`PlatformClient.catalog_embodiments()` answers the real robots that a new plan can name now, for the organizations
-of the key. The list holds no simulator. The `id` of an entry is the `rig_shape` that the plan states. Its `arms`
-is the shape to look for in the `embodiments` of a task. The platform refuses a plan for a real robot that is not
-on the list with `bad_request`, and `PlatformError.embodiments` holds the shapes that the plan can name.
+```python
+for robot in client.catalog_embodiments().embodiments:
+    print(robot.id, robot.arms, robot.title, robot.description)
+```
 
-The client reads only the rig shapes that it knows. A list or a refusal with a newer shape raises `ValidationError`,
-so upgrade `positronic-platform-client`. A platform that does not have the route answers 404, which raises
-`PlatformError` with `http_status` 404.
+The list holds the real robots that a new plan can name now, for the organizations of the key. It holds no simulator.
+Each entry states:
+
+- `id`: the `rig_shape` that the plan states
+- `arms`: the name to look for in the `embodiments` of a task in `catalog.tasks`
+- `title`: a short name
+- `description`: the arms and their joints, the gripper, and the cameras with their observation keys
+
+A new robot needs no new client. `RigShape` is a `str` that takes each name, and it has constants for the names that
+this release knows, such as `RigShape.franka`. The platform refuses a plan for a real robot that is not on the list
+with `bad_request`, and `PlatformError.embodiments` holds the names that the plan can state. A platform that does not
+have the list answers 404, which raises `PlatformError` with `http_status` 404.
+
+The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, and `abc`, the ABC
+simulator.
+
+A plan that names no `rig_shape` runs on a `franka`, a single-arm Franka. The platform picks the rig of that shape and
+runs every task of the plan on it. A plan that names an eval runs on the embodiment the eval pins, and it is refused
+when it names a `rig_shape` other than `franka`. A plan that states its tasks is refused when the `arms` of its robot
+is not one of a task's `embodiments`, and the error names the task and the names it accepts. For example, the `arms`
+of `yam_d405`, a bimanual YAM with Intel RealSense D405 cameras, is `yam`, so it runs the tasks that list `yam`.
 
 ```yaml
 request_type: {type: private_eval, org: acme}
-rig_shape: franka                        # franka | yam | yam_d405 | molmospaces | robolab | abc | trossen
+rig_shape: franka                        # an `id` of `catalog.embodiments`, or a simulator
 tasks:
   - eight-spoons-into-grey-tote          # a bare id takes the plan's endpoints and counts
   - task_id: marker-in-mug               # a mapping overrides for that task alone
@@ -385,7 +392,7 @@ hi@phail.ai.
 ### Ask for a human correction
 
 Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape` to a real robot.
-The client refuses `dagger: true` on a simulator.
+The platform refuses `dagger: true` on a simulator.
 Confirm that the platform accepts attended orders on that rig. A bimanual rig needs a model for both arms.
 The rig operator normally wears the headset. For a remote wearer, add one line to the plan.
 
@@ -558,8 +565,8 @@ endpoints:
 
 `positronic eval catalog` prints what the key may name: `catalog.evals` lists the evals a plan
 names, and `catalog.tasks` the tasks a plan may compose, each with the `embodiments` it runs on, for
-example `["franka", "yam"]` or `["yam"]`. `catalog.embodiments` lists the real robots that a new plan can name now
-([Eval plans](#eval-plans)). Where the platform does not list them, the command prints the evals and the tasks,
+example `["franka", "yam"]` or `["yam"]`. `catalog.embodiments` lists the real robots that a new plan can name now, each
+with its `title` and `description` ([Eval plans](#eval-plans)). Where the platform does not list them, the command prints the evals and the tasks,
 and one line on stderr. Every registered user sees the evals a submission can name,
 and the tasks that its personal organization can run. A customer grant adds the rig's evals and
 tasks, filtered to the entries offered to the grant's client.
@@ -568,7 +575,7 @@ From Python, `PlatformClient` takes and answers the models in `platform_client.e
 `platform_client.catalog`. The rollouts coordinator's request record is a subclass of `EvalPlan`, so the ask has one
 definition.
 
-`ResolvedPlan.rig_shape` names the plan's rig shape. Missing or invalid shapes fail response validation.
+`ResolvedPlan.rig_shape` names the plan's rig shape. A missing shape fails response validation.
 
 ## Public evals, labels and scores
 

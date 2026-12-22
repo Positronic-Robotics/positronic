@@ -11,7 +11,7 @@ from platform_client.eval_plan import Clutter
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field
 
 
 class TaskSummary(BaseModel):
@@ -26,7 +26,7 @@ class TaskSummary(BaseModel):
     """
 
     id: TaskRef
-    embodiments: list[Slugged[RigShape]]
+    embodiments: list[RigShape]
     task: str
     setup: str = ''
     total_items: int | None = None
@@ -59,14 +59,14 @@ class EmbodimentSummary(BaseModel):
     """`catalog.embodiments` — one real robot that a new plan can name now.
 
     `id` is the `rig_shape` that the plan states. The robot runs each task whose `embodiments` lists its `arms`.
+    `title` is a short name for a person. `description` states what a policy author needs: the arms and their joints,
+    the gripper, and the cameras with their observation keys.
     """
 
-    id: Slugged[RigShape]
-
-    @computed_field
-    @property
-    def arms(self) -> Slugged[RigShape]:
-        return self.id.arms
+    id: RigShape
+    arms: RigShape
+    title: str
+    description: str
 
 
 class TaskListResponse(BaseModel):

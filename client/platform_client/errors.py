@@ -116,14 +116,14 @@ class PlatformError(Exception):
             return None
         return self._TASK_LIST.validate_python(self.details[TASKS_DETAIL])
 
-    _SHAPE_LIST: ClassVar[TypeAdapter[list[Slugged[RigShape]]]] = TypeAdapter(list[Slugged[RigShape]])
+    _SHAPE_LIST: ClassVar[TypeAdapter[list[RigShape]]] = TypeAdapter(list[RigShape])
 
     @property
     def embodiments(self) -> list[RigShape] | None:
         """The rig shapes that a new plan can name now, when the failure is that the plan names another one.
 
-        A missing key means the failure is not that one. A present value that is not a list of shapes this
-        client knows raises: a short list is worse than none.
+        A missing key means the failure is not that one. A present value that is not a list of names
+        raises: a short list is worse than none.
         """
         if EMBODIMENTS_DETAIL not in self.details:
             return None

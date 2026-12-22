@@ -30,7 +30,7 @@ uv run positronic eval run --from-file=positronic/cli/examples/yam_plan.yaml --o
 ```
 
 `eval catalog` prints the tasks your org may put in a plan, each with the `embodiments` it runs on. It also
-prints the real robots that a new plan can name now, each with its `arms`.
+prints the real robots that a new plan can name now, each with its `arms`, a title and a description.
 `rig_plan.yaml` runs a task on the single-arm Franka. `yam_plan.yaml` states `rig_shape: yam_d405`, so its
 tasks run on the bimanual YAM with D405 cameras. Every task of a plan runs on the rig that its `rig_shape`
 names. A plan is refused when the `arms` of its `rig_shape` is not one of a task's `embodiments`, so put in one
