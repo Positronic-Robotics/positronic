@@ -16,10 +16,10 @@ from positronic.cfg.ds import internal
 from positronic.cfg.eval.real import tasks
 from positronic.dataset.episode import META_CREATED_TS_NS, Episode
 from positronic.dataset.time import Time
-from positronic.dataset.transforms.episode import Derive, FromValue, Group, Identity
+from positronic.dataset.transforms.episode import Derive, FromValue, Group, Identity, _without_signals
 from positronic.dataset_viewer.rerun_replay import DURATION_COLUMN, INDEX_COLUMN
 from positronic.dataset_viewer.web_app import ColumnConfig as C
-from positronic.dataset_viewer.web_app import GroupTableConfig, RendererConfig, SortConfig, _without_signals
+from positronic.dataset_viewer.web_app import GroupTableConfig, RendererConfig, SortConfig
 from positronic.dataset_viewer.web_app import main as server_main
 from positronic.drivers.recording import is_joint_request
 from positronic.eval import keys as eval_keys

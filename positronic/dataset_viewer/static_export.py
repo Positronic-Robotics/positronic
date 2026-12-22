@@ -33,6 +33,7 @@ from pimm.logging import init_logging
 from positronic.dataset import Dataset, Episode, Signal, Time, TimeBounds
 from positronic.dataset.episode import META_UID
 from positronic.dataset.time import validate_timelines
+from positronic.dataset.transforms.episode import _without_signals
 from positronic.dataset_viewer.rerun_replay import (
     DEFAULT_MAX_HZ,
     DEFAULT_MAX_RESOLUTION,
@@ -51,7 +52,6 @@ from positronic.dataset_viewer.web_app import (
     GroupFile,
     GroupTableConfig,
     TableConfig,
-    _without_signals,
     app,
     app_state_restored,
     check_summary_value,
