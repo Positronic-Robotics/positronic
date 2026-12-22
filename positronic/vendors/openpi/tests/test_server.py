@@ -45,6 +45,12 @@ def _stub_popen(monkeypatch) -> mock.Mock:
     return popen
 
 
+def _subprocess_on(port: int, infer_timeout: float) -> OpenpiSubprocess:
+    return OpenpiSubprocess(
+        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=infer_timeout, ws_port=port
+    )
+
+
 def _subprocess_env(monkeypatch) -> dict[str, str]:
     """The environment ``start`` gives the openpi subprocess."""
     monkeypatch.setattr(OpenpiSubprocess, '_wait_for_ready', lambda self: None)
@@ -190,12 +196,6 @@ def _first_answer_waits(wait: Callable[[], Awaitable[None]]) -> Callable[[], Awa
             await wait()
 
     return before_answer
-
-
-def _subprocess_on(port: int, infer_timeout: float) -> OpenpiSubprocess:
-    return OpenpiSubprocess(
-        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=infer_timeout, ws_port=port
-    )
 
 
 @pytest.mark.usefixtures('short_keepalive')
