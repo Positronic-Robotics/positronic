@@ -14,6 +14,7 @@ from positronic.drivers.roboarm.tests.test_trossen_follow import KIN, _assert_sm
 
 SEEDS = int(os.environ.get('TROSSEN_FOLLOW_SEEDS', '3'))
 
+
 @pytest.mark.parametrize('seed', range(SEEDS))
 def test_a_streamed_line_to_a_random_pose_moves_the_arm_smoothly_as_near_as_its_posture_reaches(seed: int):
     rng = np.random.default_rng(seed)
