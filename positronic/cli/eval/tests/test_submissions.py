@@ -300,12 +300,11 @@ CATALOG_ANSWERS = {
 }
 CATALOG_IN_NO_ORG = {**CATALOG_ANSWERS, routes.CATALOG_TASKS: IN_NO_ORG, routes.CATALOG_EMBODIMENTS: IN_NO_ORG}
 IN_NO_ORG_LINES = ['tasks: forbidden: this key belongs to no org', 'embodiments: forbidden: this key belongs to no org']
-# What a web framework answers for a path that it does not serve: no envelope of the platform.
-NO_SUCH_ROUTE = ({'detail': 'Not Found'}, 404)
-NOT_FOUND_ENVELOPE = (refusal(ErrorCode.not_found, 'no such route'), 404)
 
 
-def test_catalog_prints_the_evals_where_the_key_belongs_to_no_org(platform, run_command, capsys):
+def test_catalog_prints_the_evals_where_the_key_belongs_to_no_org(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
     platform.answer_by_route(CATALOG_IN_NO_ORG)
 
     run_command(catalog)
@@ -315,7 +314,9 @@ def test_catalog_prints_the_evals_where_the_key_belongs_to_no_org(platform, run_
     assert err.splitlines() == IN_NO_ORG_LINES
 
 
-def test_catalog_prints_what_the_key_may_name(platform, run_command, capsys):
+def test_catalog_prints_what_the_key_may_name(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
     two_arm = TaskSummary(id=TaskRef('fold-the-towel'), embodiments=[RigShape.yam], task='towel')
     tasks = TaskListResponse(tasks=[TASK, two_arm])
     platform.answer_by_route({**CATALOG_ANSWERS, routes.CATALOG_TASKS: (tasks, 200)})
@@ -354,6 +355,11 @@ def test_catalog_json_prints_null_lists_where_the_key_belongs_to_no_org(
     out, err = capsys.readouterr()
     assert CatalogView.model_validate_json(out) == CatalogView(evals=[EVAL], tasks=None, embodiments=None)
     assert err.splitlines() == IN_NO_ORG_LINES
+
+
+# What a web framework answers for a path that it does not serve: no envelope of the platform.
+NO_SUCH_ROUTE = ({'detail': 'Not Found'}, 404)
+NOT_FOUND_ENVELOPE = (refusal(ErrorCode.not_found, 'no such route'), 404)
 
 
 @pytest.mark.parametrize('no_route', [NO_SUCH_ROUTE, NOT_FOUND_ENVELOPE], ids=['no-envelope', 'envelope'])

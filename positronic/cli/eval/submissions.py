@@ -38,8 +38,6 @@ from pydantic import BaseModel
 
 from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_id, refusing_bad_input
 
-Answer = TypeVar('Answer', bound=BaseModel)
-
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
 _HEADER_FIELDS = frozenset({ID_FIELD, STATUS_FIELD})
@@ -161,6 +159,9 @@ class CatalogView(EvalListResponse):
 
     tasks: list[TaskSummary] | None
     embodiments: list[EmbodimentSummary] | None
+
+
+Answer = TypeVar('Answer', bound=BaseModel)
 
 
 def _unless_forbidden(name: str, read: Callable[[], Answer]) -> Answer | None:
