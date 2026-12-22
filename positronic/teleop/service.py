@@ -65,7 +65,7 @@ from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
-from .clutch import CONTROLLER_AXES, HandFilter, Tracker
+from .clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
 from .contact import ContactChange, ContactSense
 from .controls import Control, ControlSample
 from .leader import KeyClutch, LeaderArm, LeaderFollow
@@ -342,12 +342,14 @@ class CameraFeed:
 class _Sample:
     """What the headset or the pedal sent last, by controller, and its `time.monotonic_ns()` instant: the poses and the
     buttons of the controllers that the headset tracks, and the controls of each controller. A pedal gives the controls
-    of the right controller, with no pose and no buttons."""
+    of the right controller, with no pose and no buttons. ``poses`` go through the hand filter of the trial, and
+    ``hands`` are the poses as the headset sent them."""
 
     taken_ns: int
     poses: Mapping[str, geom.Transform3D | None]
     buttons: Mapping[str, ControllerButtons]
     controls: Mapping[str, ControlSample]
+    hands: Mapping[str, geom.Transform3D | None]
 
 
 @dataclass(frozen=True)
@@ -441,6 +443,8 @@ class TeleopService:
     FEED_MAX_IMAGES = 512
     # A session with the stereo camera waits this long for a stereo pair younger than `FEED_SEC`.
     STEREO_WAIT_SEC = 5.0
+    # While control of an arm is on, the service logs the hand pose and the target of the arm once in this span.
+    HAND_LOG_SEC = 0.5
 
     def __init__(
         self,
@@ -565,7 +569,7 @@ class TeleopService:
         self._changed = threading.Condition()
         # The level and the line of each log of a change under `_changed`. `_locked` writes them after the release
         self._log_lines: list[tuple[int, str]] = []
-        self._sample = _Sample(0, {}, {}, {})
+        self._sample = _Sample(0, {}, {}, {}, {})
         # The loss count of each controller in the last sample that tracks it
         self._losses: dict[str, int] = {}
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
@@ -599,6 +603,10 @@ class TeleopService:
         self._follows: dict[str | None, LeaderFollow] = {}
         # The filter of the pose of the hand of each arm, from Ready on, when the session asks for one
         self._hand_filters: dict[str | None, HandFilter] = {}
+        # The operator position of the trial, from Ready on, or None in UMI mode
+        self._operator_position: OperatorPosition | None = None
+        # The `time.monotonic_ns()` instant of the last log of the hand pose of each arm of the trial
+        self._hand_logged_ns: dict[str | None, int] = {}
         # Arms that lost the connection. In a takeover, any loss of tracking lasts until the end of the trial.
         self._connection_lost: set[str | None] = set()
         # The contact sense of each arm of the trial, with a contact force
@@ -811,8 +819,9 @@ class TeleopService:
                 # A press before a loss of the pedal, or in its sample, does not engage after it
                 self._events = [(source, event) for source, event in self._events if event is not Event.CLUTCH]
                 self._clutched = set()
-            filtered = self._filtered(poses, tracked.keys(), self._clutched, now_ns)
-            self._sample = _Sample(now_ns, filtered, tracked, controls)
+            hands = {name: pose for name, pose in poses.items() if name in tracked}
+            filtered = self._filtered(hands, self._clutched, now_ns)
+            self._sample = _Sample(now_ns, filtered, tracked, controls, hands)
             self._changed.notify_all()
 
     def _check_takeover_controllers(
@@ -840,15 +849,11 @@ class TeleopService:
                 self._connection_lost.add(arm)
 
     def _filtered(
-        self,
-        poses: Mapping[str, geom.Transform3D | None],
-        tracked: Collection[str],
-        clutched: Collection[str],
-        now_ns: int,
+        self, hands: Mapping[str, geom.Transform3D | None], clutched: Collection[str], now_ns: int
     ) -> dict[str, geom.Transform3D | None]:
-        """The pose of each controller in ``tracked``, through the filter of its arm where the trial has one. A
+        """The pose of each controller in ``hands``, through the filter of its arm where the trial has one. A
         controller in ``clutched`` has a clutch press that the next frame applies. Hold the lock."""
-        filtered = {name: pose for name, pose in poses.items() if name in tracked}
+        filtered = dict(hands)
         for arm, hand_filter in self._hand_filters.items():
             controller, tracker = ARM_CONTROLLERS[arm], self._trackers[arm]
             pose = filtered.get(controller)
@@ -974,6 +979,7 @@ class TeleopService:
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters, self._follows = {}, {}
+        self._operator_position, self._hand_logged_ns = None, {}
         self._free_leaders()
         self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
         self._remote = False
@@ -1531,6 +1537,7 @@ class TeleopService:
                 }
                 if (cutoff := settings.hand_cutoff_hz) is not None:
                     self._hand_filters = {arm: HandFilter(cutoff) for arm in settings.arms.value}
+                self._operator_position = settings.operator_position
                 # In UMI mode control comes on with the trackers
                 for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
                     self._log(f'{self._arm_name(arm)} on (B: Ready, in UMI mode)')
@@ -1819,6 +1826,28 @@ class TeleopService:
         with self._locked():
             return dict(self._buzzes)
 
+    @staticmethod
+    def _pose_text(name: str, pose: geom.Transform3D | None) -> str:
+        """``pose`` as the fields ``<name>_xyz`` in metres and ``<name>_quat`` as w, x, y, z, to 3 decimals."""
+        if pose is None:
+            return f'{name}_xyz=none {name}_quat=none'
+        xyz, quat = (
+            ','.join(f'{value:.3f}' for value in values) for values in (pose.translation, pose.rotation.as_quat)
+        )
+        return f'{name}_xyz={xyz} {name}_quat={quat}'
+
+    def _log_hand(
+        self, arm: str | None, control: str, hand: geom.Transform3D | None, target: geom.Transform3D | None
+    ) -> None:
+        """Log the ``hand`` pose of the controller of ``arm`` in the headset frame, before the hand filter, and the
+        ``target`` of the arm in the robot frame. ``control`` is on, held or off. Hold the lock."""
+        self._hand_logged_ns[arm] = time.monotonic_ns()
+        operator = 'none' if self._operator_position is None else self._operator_position.name
+        self._log(
+            f'Hand pose: controller={ARM_CONTROLLERS[arm]} control={control} {self._pose_text("hand", hand)} '
+            f'{self._pose_text("target", target)} operator={operator}'
+        )
+
     def _drive_arm(
         self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot: _ArmState
     ) -> tuple[geom.Transform3D, float] | None:
@@ -1827,6 +1856,7 @@ class TeleopService:
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self._clutch_names[controller]
         pose = None if sample is None else sample.poses.get(controller)
+        hand = None if sample is None else sample.hands.get(controller)
         buttons = None if sample is None else sample.buttons.get(controller)
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
@@ -1835,12 +1865,16 @@ class TeleopService:
         for _ in clutches:
             if tracker.on:
                 tracker.turn_off()
-                self._log(f'{name} off ({clutch})')
+                change = 'off'
             elif pose is not None:
                 tracker.turn_on(robot.pose, pose)
                 target = tracker.update(pose)
                 self._connection_lost.discard(arm)
-                self._log(f'{name} on ({clutch})')
+                change = 'on'
+            else:
+                continue
+            self._log(f'{name} {change} ({clutch})')
+            self._log_hand(arm, change, hand, target)
         if target is None and tracker.on and not umi:
             tracker.turn_off()
             if sample is None:
@@ -1850,6 +1884,8 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
+            if time.monotonic_ns() - self._hand_logged_ns.get(arm, -math.inf) >= self.HAND_LOG_SEC * 1e9:
+                self._log_hand(arm, 'held', hand, target)
             trigger = 0.0 if buttons is None else float(buttons.values[Button.TRIGGER])
             # Each change of control starts the grip again.
             if clutches or arm not in self._grips:
