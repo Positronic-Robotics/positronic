@@ -48,6 +48,10 @@ NO_PLATFORM_TERMS = TermsResponse(program=Program.platform, terms=None)
 SERVES_THIS_CLIENT = {PLATFORM_VERSION_HEADER: str(CLIENT_VERSION)}
 
 
+class Html(str):
+    """A payload that goes out as one HTML document."""
+
+
 class StubPlatform:
     """Records what a command sent, and the URL and key it was sent with, and answers a canned payload.
 
@@ -95,6 +99,8 @@ class StubPlatform:
             payload, status = NO_PLATFORM_TERMS, 200
         else:
             payload, status = self.by_route.get(request.url.path, (self.payload, self.status))
+        if isinstance(payload, Html):
+            return httpx.Response(status, html=payload, headers=SERVES_THIS_CLIENT)
         body = payload.model_dump(mode='json') if isinstance(payload, BaseModel) else payload
         return httpx.Response(status, json=body, headers=SERVES_THIS_CLIENT)
 

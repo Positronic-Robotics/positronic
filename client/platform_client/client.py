@@ -28,7 +28,15 @@ from platform_client.catalog import EmbodimentListResponse, EvalListResponse, Ta
 from platform_client.errors import PlatformError
 from platform_client.eval_plan import REVEAL_SECRETS, EvalPlan
 from platform_client.identity_providers import longest_register_timeout
-from platform_client.ids import ApiKey, CouponCode, LeaderboardVersionId, OrgSlug, PurchaseId, SubmissionId
+from platform_client.ids import (
+    ApiKey,
+    CouponCode,
+    LeaderboardVersionId,
+    OrgSlug,
+    PurchaseId,
+    ReportVersionId,
+    SubmissionId,
+)
 from platform_client.leaderboards import (
     LeaderboardChartsResponse,
     LeaderboardEpisodesResponse,
@@ -58,6 +66,7 @@ from platform_client.requests import (
     SubmissionArtifactsQuery,
     SubmissionGetQuery,
     SubmissionListQuery,
+    SubmissionReportQuery,
 )
 from platform_client.responses import (
     ArtifactListResponse,
@@ -313,6 +322,12 @@ class PlatformClient:
         """
         query = SubmissionArtifactsQuery(id=submission_id, eval=eval, prefix=prefix, after=after, limit=limit)
         return self._get(routes.SUBMISSIONS_ARTIFACTS, ArtifactListResponse, query=query)
+
+    def get_report(self, submission_id: SubmissionId, version: ReportVersionId) -> str:
+        """The HTML document of one delivered report of a rig plan. `version` is the `id` of an entry of
+        `report_versions`, and the last entry is the latest report. An unknown `version` is refused `not_found`."""
+        query = SubmissionReportQuery(id=submission_id, version=version)
+        return self._send('GET', routes.SUBMISSIONS_REPORT, query=query).text
 
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
         return self._post(routes.SUBMISSIONS_CANCEL, request, CancelResponse)

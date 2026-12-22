@@ -242,6 +242,25 @@ def test_list_prints_the_success_of_a_run_and_its_change(
     ]
 
 
+CONSOLE_URL = f'https://console.example/requests/{ID}'
+
+
+def test_list_and_status_print_the_console_address_of_a_run(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    row = _row(console_url=CONSOLE_URL)
+    platform.answer_by_route({
+        routes.SUBMISSIONS_LIST: (SubmissionListResponse(submissions=[row]), 200),
+        routes.SUBMISSIONS_GET: (BlockedSubmissionView(id=SUBMISSION, summary=row), 200),
+    })
+
+    run_command(list_submissions)
+    assert capsys.readouterr().out.splitlines() == [f'submission {ID} 2026-03-04 05:06 running {CONSOLE_URL}']
+
+    run_command(status, id=ID)
+    assert capsys.readouterr().out.splitlines()[-1] == f'  Console: {CONSOLE_URL}'
+
+
 def test_status_prints_the_success_and_the_change_of_its_row_in_the_list(
     platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
 ):
