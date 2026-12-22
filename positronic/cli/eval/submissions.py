@@ -1,11 +1,14 @@
 """`positronic eval status|list|cancel|catalog|download` — what the runs you sent to the platform are doing."""
 
 import sys
+from collections.abc import Callable
+from http import HTTPStatus
 from pathlib import Path
+from typing import TypeVar
 
 import configuronic as cfn
 import httpx
-from platform_client.catalog import EvalListResponse, TaskListResponse, TaskSummary
+from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, EvalListResponse, TaskSummary
 from platform_client.client import DEFAULT_TIMEOUT_S, PlatformClient
 from platform_client.enums import ErrorCode
 from platform_client.errors import PlatformError
@@ -31,8 +34,11 @@ from platform_client.responses import (
     Success,
 )
 from positronic_evals.evals import EvalRef
+from pydantic import BaseModel
 
 from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_id, refusing_bad_input
+
+Answer = TypeVar('Answer', bound=BaseModel)
 
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
@@ -147,40 +153,63 @@ def cancel(id: str, platform_url: str | None = None):
 
 
 class CatalogView(EvalListResponse):
-    """What `catalog --json` prints: the evals, and the tasks, or null where the key may compose no plan."""
+    """What `catalog --json` prints: the evals, the tasks and the embodiments.
+
+    The tasks and the embodiments are null where the key may compose no plan. The embodiments are also null
+    where the platform does not list them.
+    """
 
     tasks: list[TaskSummary] | None
+    embodiments: list[EmbodimentSummary] | None
 
 
-def _tasks_or_none(client: PlatformClient) -> TaskListResponse | None:
-    """`catalog.tasks`, or None where the key belongs to no organization. The refusal goes to stderr."""
+def _unless_forbidden(name: str, read: Callable[[], Answer]) -> Answer | None:
+    """What `read` answers, or None where the key belongs to no organization. The refusal goes to stderr."""
     try:
-        return client.catalog_tasks()
+        return read()
     except PlatformError as exc:
         if exc.code is not ErrorCode.forbidden:
             raise
-        print(f'tasks: {exc.code.name}: {exc.message}', file=sys.stderr)
+        print(f'{name}: {exc.code.name}: {exc.message}', file=sys.stderr)
+        return None
+
+
+def _embodiments_or_none(client: PlatformClient) -> EmbodimentListResponse | None:
+    """`catalog.embodiments`, or None where the platform has no such route or the key belongs to no organization."""
+    try:
+        return _unless_forbidden('embodiments', client.catalog_embodiments)
+    except PlatformError as exc:
+        if exc.http_status != HTTPStatus.NOT_FOUND:
+            raise
+        print('embodiments: not available: this platform does not list them', file=sys.stderr)
         return None
 
 
 @cfn.config()
 def catalog(platform_url: str | None = None, json: bool = False):
-    """Print what this key may name: the evals a plan names, and the tasks a plan composes.
+    """Print what this key may name: the evals a plan names, the tasks it composes, and the real robots it runs on.
 
-    A key in no organization composes no plan, so `catalog.tasks` refuses it; the evals print, and
-    the refusal goes to stderr. Both print as JSON. `--json` prints them as one `CatalogView`, and a
-    refusal of the evals as JSON too.
+    A key in no organization composes no plan, so the platform refuses it the tasks and the embodiments. The evals
+    print, and each refusal goes to stderr. Where the platform does not list the embodiments, one line on stderr says
+    so. Each list prints as JSON. `--json` prints them as one `CatalogView`, and a refusal of the evals as JSON too.
     """
     with gateway(platform_url, refusal_as_json=json) as client:
         evals = client.catalog_evals()
-        tasks = _tasks_or_none(client)
+        tasks = _unless_forbidden('tasks', client.catalog_tasks)
+        embodiments = _embodiments_or_none(client)
     if json:
-        view = CatalogView(evals=evals.evals, tasks=None if tasks is None else tasks.tasks)
+        view = CatalogView(
+            evals=evals.evals,
+            tasks=None if tasks is None else tasks.tasks,
+            embodiments=None if embodiments is None else embodiments.embodiments,
+        )
         print(view.model_dump_json(indent=2))
         return
     print(evals.model_dump_json(indent=2))
     if tasks is not None:
         print(tasks.model_dump_json(indent=2))
+    if embodiments is not None:
+        print(embodiments.model_dump_json(indent=2))
 
 
 def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:

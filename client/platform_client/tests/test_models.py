@@ -21,7 +21,7 @@ from platform_client.billing import (
     Tariff,
 )
 from platform_client.boards import BoardRef
-from platform_client.catalog import TaskSummary
+from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, TaskSummary
 from platform_client.enums import (
     BillingMode,
     BillingRole,
@@ -274,6 +274,7 @@ MODELS: list[BaseModel] = [
         task='Stack the cubes',
         start_pose=StartPose.droid_reset,
     ),
+    EmbodimentListResponse(embodiments=[EmbodimentSummary(id=RigShape.yam_d405)]),
     PLAN_OF_AN_IMAGE,
     CancelRequest(id=SUB),
     SubmissionGetQuery(id=SUB),
@@ -523,6 +524,10 @@ def test_a_task_summary_reads_the_embodiments_the_task_runs_on():
 def test_a_task_summary_that_names_one_embodiment_and_no_list_is_refused():
     with pytest.raises(ValidationError, match='embodiments'):
         TaskSummary.model_validate({'id': 'fold-the-towel', 'embodiment': 'yam', 'task': 'Fold the towel'})
+
+
+def test_an_embodiment_states_its_arms_on_the_wire():
+    assert EmbodimentSummary(id=RigShape.yam_d405).model_dump(mode='json') == {'id': 'yam_d405', 'arms': 'yam'}
 
 
 def test_ids_and_statuses_leave_as_wire_values():
