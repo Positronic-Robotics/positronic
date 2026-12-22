@@ -137,8 +137,8 @@ def init_logging(level: str | int = 'INFO') -> None:
 
 
 class LogEvery:
-    """Logs to ``logger`` a fault that stands at most once each ``every_s`` of ``clock``, in s, so that a fault at the
-    rate of a control loop does not bury every other line. A line of another key logs at once.
+    """Logs to ``logger`` a fault that stands at most once each ``every_s`` of ``clock``, in s. A line of another key
+    logs at once.
 
     A line's key is the line, or ``key`` where the line alone cannot name the fault: a line that carries a pose differs
     on each tick, and the fault does not.
