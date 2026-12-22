@@ -139,6 +139,8 @@ class Embodiment:
     ready_handlers: dict[str, pimm.calls.ControlSystemHandler[None, None]] = field(default_factory=dict)
     control_systems: tuple[pimm.ControlSystem, ...] = ()
     simulated: bool = False
+    # What one device tells another, as the output of the first and the input of the second.
+    device_links: tuple[tuple[pimm.ControlSystemEmitter, pimm.ControlSystemReceiver], ...] = ()
     # The input of each device that moves to a park pose after a time with no command while the input is True.
     # Each input is False from the ready call of an episode until the harness answers the call, and True after.
     idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = ()

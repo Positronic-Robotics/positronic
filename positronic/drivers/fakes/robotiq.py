@@ -1,6 +1,7 @@
 from collections.abc import Iterator
 
 import pimm
+from positronic.drivers.gripper.aperture import GripperMove
 from positronic.drivers.utils import MoveStatus
 
 
@@ -9,6 +10,7 @@ class FakeRobotiq2F(pimm.ControlSystem):
 
     def __init__(self) -> None:
         self.grip = pimm.ControlSystemEmitter(self)
+        self.move = pimm.ControlSystemEmitter[GripperMove](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
         self.sync_move = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)

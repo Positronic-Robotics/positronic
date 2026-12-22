@@ -630,3 +630,9 @@ def test_the_rig_config_writes_each_value_as_json_data():
     assert rendered['root'] == '/data'
     assert rendered['codec'] == f'@{LinuxVideo.__module__}.{LinuxVideo.__qualname__}'
     assert _is_valid_static_value(rendered)
+
+
+def test_the_droid_gripper_tells_the_arm_where_its_fingers_are():
+    droid = embodiment.droid_fake()
+    arm, gripper = droid.commands[keys.ROBOT_COMMAND].dest.owner, droid.commands[keys.TARGET_GRIP].dest.owner
+    assert droid.device_links == ((gripper.move, arm.gripper_move),)

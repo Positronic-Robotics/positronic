@@ -9,6 +9,7 @@ from typing import cast
 import pimm
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
+from positronic.drivers.gripper.aperture import GripperMove, flip_grip
 from positronic.drivers.utils import DriverRun, Moves, MoveStatus, RecoveryOutcome, grip_setpoint
 
 # pymodbus lives in the `hardware` extra, which the type-check environment does not install.
@@ -86,6 +87,11 @@ class Reading:
         """How closed the fingers read back."""
         return self.position / 255.0
 
+    @property
+    def move(self) -> GripperMove:
+        """The fingers as they read back, and the request the gripper took."""
+        return GripperMove(flip_grip(self.width), flip_grip(self.requested / 255.0))
+
     def claims_arrival_farther_than(self, tolerance: int) -> bool:
         """The gripper reports its fingers at the position request, and their position is more than ``tolerance``
         counts from it.
@@ -133,6 +139,7 @@ class _Gripper(DriverRun[float]):
         sync_move: pimm.calls.ControlSystemHandler[float, MoveStatus],
         async_move: pimm.SignalReceiver[float],
         out: pimm.SignalEmitter[float],
+        move_out: pimm.SignalEmitter[GripperMove],
         tuning: RobotiqTuning,
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
@@ -141,6 +148,7 @@ class _Gripper(DriverRun[float]):
         self._client = client
         self._port = port
         self._out = out
+        self._move_out = move_out
         self._tuning = tuning
         self._status: Status | None = None
         self._disobeys = False
@@ -165,6 +173,8 @@ class _Gripper(DriverRun[float]):
             logger.warning('The Robotiq gripper reports its fingers at the request, far from it: %s', reading)
         self._disobeys = disobeys
         self._out.emit(reading.width)
+        if reading.status.activation is Activation.COMPLETED and not reading.status.fault:
+            self._move_out.emit(reading.move)
         return reading
 
     def go_to(self, grip: float, speed: int, force: int) -> None:
@@ -228,6 +238,8 @@ class Robotiq2F(pimm.ControlSystem):
         self._port = port
         self._tuning = tuning
         self.grip = pimm.ControlSystemEmitter(self)
+        # Silent while the fingers stroke on their own in an activation, and while the gripper holds an error.
+        self.move = pimm.ControlSystemEmitter[GripperMove](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
         self.sync_move = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         # Answers at once while the bus answers. On a gripper in error it activates the gripper again first.
@@ -336,7 +348,7 @@ class Robotiq2F(pimm.ControlSystem):
             port=self._port, baudrate=_BAUD_RATE, bytesize=_BYTESIZE, parity=_PARITY, stopbits=_STOPBITS
         )
         gripper = _Gripper(
-            client, self._port, self.sync_move, self.target_grip, self.grip, self._tuning, should_stop, clock
+            client, self._port, self.sync_move, self.target_grip, self.grip, self.move, self._tuning, should_stop, clock
         )
         try:
             with gripper.moves as moves:
