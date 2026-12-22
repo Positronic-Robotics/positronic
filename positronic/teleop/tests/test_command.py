@@ -8,12 +8,16 @@ from positronic import keys
 from positronic.drivers.pedal import Pedal, PedalKey, PedalPosition
 from positronic.teleop import command
 from positronic.teleop.controls import Control
+from positronic.teleop.service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES
 
 PATH = Path('/dev/input/teleop-pedal')
 PEDAL = Pedal(
     PATH,
     (PedalKey('KEY_A', Control.CLUTCH, PedalPosition.LEFT), PedalKey('KEY_B', Control.CONFIRM, PedalPosition.RIGHT)),
 )
+# A headset and leader arms that the choice of the controls does not open
+HEADSET: Any = object()
+LEADERS: dict[str | None, Any] = {keys.LEFT_ARM: object()}
 # A pedal with a clutch and no Ready
 CLUTCH_ONLY = Pedal(PATH, (PedalKey('KEY_A', Control.CLUTCH, PedalPosition.CENTRE),))
 
@@ -21,7 +25,7 @@ CLUTCH_ONLY = Pedal(PATH, (PedalKey('KEY_A', Control.CLUTCH, PedalPosition.CENTR
 @pytest.mark.parametrize(
     ('inputs', 'refusal'),
     [
-        ({'webxr': None}, 'one of a headset and a pedal'),
+        ({'webxr': None}, 'needs leader arms'),
         ({'webxr': None, 'pedal': PEDAL}, 'needs leader arms'),
         ({'webxr': None, 'pedal': CLUTCH_ONLY, 'leaders': {keys.LEFT_ARM: object()}}, 'a pedal for confirm'),
     ],
@@ -37,3 +41,22 @@ def test_the_service_refuses_inputs_that_cannot_drive_it(tmp_path: Path, inputs:
             open_window=False,
             **inputs,
         )
+
+
+def test_leader_arms_with_no_headset_and_no_pedal_take_the_controls_from_the_window_keys():
+    assert command.operator_controls(None, None, LEADERS) == command.OperatorControls(
+        WINDOW_CONTROL_NAMES, window_keys=True
+    )
+
+
+def test_the_headset_gives_its_buttons_and_a_pedal_its_pedals():
+    assert command.operator_controls(HEADSET, None, None) == command.OperatorControls(HEADSET_CONTROL_NAMES)
+    assert command.operator_controls(None, PEDAL, LEADERS).names == {
+        Control.CLUTCH: PedalPosition.LEFT,
+        Control.CONFIRM: PedalPosition.RIGHT,
+    }
+
+
+def test_a_headset_and_a_pedal_together_are_refused():
+    with pytest.raises(ValueError, match='one of a headset and a pedal'):
+        command.operator_controls(HEADSET, PEDAL, LEADERS)

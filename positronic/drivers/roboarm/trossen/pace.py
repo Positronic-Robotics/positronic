@@ -12,7 +12,7 @@ from positronic.drivers import vendor_import
 from ..guard import ArmGuard
 
 if TYPE_CHECKING:
-    pass
+    import shared_kinematics as sk
 
 # The share of a joint's own velocity limit at which the driver stops driving. Past its limit the controller
 # faults and drops the arm to idle, so the driver stands down before it gets there.
@@ -37,17 +37,24 @@ class PaceLimits:
     of their joint by more than its position tolerance. So the finger setpoint brakes toward that limit, as the range
     brake of the shared rate limiter: at ``grip_brake``, in m/s^2, and with ``grip_brake_offset`` of its speed curve,
     in m/s. An open lands short of the limit by offset^2 / (2 grip_brake) + offset / hz, which is 1 mm at 100 Hz.
+
+    A streamed setpoint changes the speed of each joint by at most ``stream_accel``, in rad/s^2; no cap by default. A
+    streamed step more than ``stream_rest_s`` after the last one, or after a hold, starts from rest.
     """
 
     commanded_share: float = 0.1
     move_speed: float = 0.6
     grip_brake: float = 2.5
     grip_brake_offset: float = 0.05
+    stream_accel: float = math.inf
+    stream_rest_s: float = 0.04
 
     def __post_init__(self) -> None:
-        values = (self.commanded_share, self.move_speed, self.grip_brake, self.grip_brake_offset)
+        values = (self.commanded_share, self.move_speed, self.grip_brake, self.grip_brake_offset, self.stream_rest_s)
         if not all(math.isfinite(value) and value > 0 for value in values):
             raise ValueError(f'{self} needs finite limits above zero')
+        if not self.stream_accel > 0:
+            raise ValueError(f'{self} needs a stream_accel above zero')
         if self.commanded_share >= VELOCITY_HEADROOM:
             raise ValueError(f'{self} needs commanded_share below the stand-down share {VELOCITY_HEADROOM}')
 
@@ -55,16 +62,31 @@ class PaceLimits:
 DEFAULT_PACE_LIMITS = PaceLimits()
 
 
-# TODO(Positronic-Robotics/internal#1012): the shared joint stream helper takes over these limits, with these
-# shares as its config, and the guard step of a tick with them.
 class Pace:
-    """The speed limits of one arm that ticks at ``hz``: ``velocity_max`` of its joints, in rad/s, and
-    ``grip_velocity_max`` of its fingers below the upper limit ``grip_upper`` of their joint, in m/s and m, held to
-    ``limits``."""
+    """The speed limits of one arm that ticks at ``hz``: ``velocity_max`` of its joints inside the joint range
+    ``[lower, upper]``, in rad/s and rad, and ``grip_velocity_max`` of its fingers below the upper limit ``grip_upper``
+    of their joint, in m/s and m, held to ``limits``."""
+
+    def _stream_limits(self, top: float | None) -> 'sk.RateLimits':
+        """The caps of a streamed step: the share of the velocity limit of each joint, and the speed ``top`` where it is
+        given, and the acceleration cap of each joint."""
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        speed = self._speed if top is None else np.minimum(self._speed, top)
+        joints = len(self._speed)
+        return sk.RateLimits(
+            max_speed=speed,
+            max_accel=np.full(joints, self._limits.stream_accel),
+            lower=self._range[0],
+            upper=self._range[1],
+            max_dt=1.0 / self._hz,
+        )
 
     def __init__(
         self,
         velocity_max: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
         grip_velocity_max: float,
         grip_upper: float,
         hz: float,
@@ -80,7 +102,12 @@ class Pace:
         self._hz = hz
         self._limits = limits
         self._trip = velocity_max * VELOCITY_HEADROOM
-        self._step_max = velocity_max * limits.commanded_share / hz
+        self._speed = velocity_max * limits.commanded_share
+        self._range = (lower, upper)
+        self._top: float | None = None
+        rest_after = max(limits.stream_rest_s, 1.0 / hz)
+        self._stream: sk.JointStream = sk.JointStream(self._stream_limits(None), rest_after=rest_after)
+        self._stream_at = -math.inf  # the time of the last step or hold of the stream, in s
         # The whole finger travel asked for at once is metres a second past the limit, and that faults a joint
         fingers = sk.RateLimits(
             max_speed=[grip_velocity_max * VELOCITY_HEADROOM],
@@ -94,17 +121,30 @@ class Pace:
         # Where an open lands, which the travel of the fingers ends at; from the fingers a metre inside the limit
         self.grip_open = float(self._fingers.goal_within_range([grip_upper - 1.0], [grip_upper])[0])
 
+    def hold_stream(self, q: np.ndarray, now: float) -> None:
+        """A send outside the stream, a move, a hold or a new session: the arm holds the joints ``q`` from ``now``, in
+        s, so the next streamed step starts there from rest."""
+        self._stream.reset(q, now)
+        self._stream_at = now
+
     def stream_step(
-        self, sent: np.ndarray, read: np.ndarray, wanted: np.ndarray, guard: ArmGuard | None, top: float | None = None
+        self, read: np.ndarray, wanted: np.ndarray, guard: ArmGuard | None, now: float, top: float | None = None
     ) -> np.ndarray:
-        """The joints a streamed setpoint sends this tick toward ``wanted``, from the joints ``sent`` last and read at
-        ``read``: a capped step, also to the speed ``top`` in rad/s where it is given, which ``guard`` stops or slows
-        and keeps the direction of."""
-        step_max = self._step_max if top is None else np.minimum(self._step_max, top / self._hz)
-        step = np.clip(wanted - sent, -step_max, step_max)
-        if not np.any(step) or guard is None:
-            return sent + step
-        return guard.step(sent, read, sent + step, 1.0 / self._hz)
+        """The joints a streamed setpoint sends at ``now``, in s, toward ``wanted``, from the joints the stream sent
+        last and read at ``read``: a step of the shared joint stream on the line to ``wanted``, also to the speed
+        ``top`` in rad/s where it is given, which ``guard`` stops or slows and keeps the direction of."""
+        if top != self._top:
+            self._stream.set_limits(self._stream_limits(top))
+            self._top = top
+        # The firmware takes the goal time of one tick for each step, so a step covers that time at least
+        at = max(now, self._stream_at + 1.0 / self._hz)
+        sent = np.asarray(self._stream.sent)
+        target = np.asarray(self._stream.step(wanted, at).q)
+        self._stream_at = at
+        if np.any(target - sent) and guard is not None:
+            target = guard.step(sent, read, target, 1.0 / self._hz)
+            self._stream.commit(target)
+        return target
 
     def finger_step(self, sent: float, wanted: float) -> float:
         """The finger joint position, in m, that a streamed setpoint sends this tick toward ``wanted``, from the one

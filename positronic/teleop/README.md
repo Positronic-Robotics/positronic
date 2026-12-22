@@ -150,6 +150,20 @@ as a takeover with controllers does.
 
 A loss of the pedal, or of a leader that the arm follows, fails the trial.
 
+### Leader arms with no pedal
+
+Run `positronic teleop --webxr=None` with `--leaders` and no `--pedal`. The keys of the window then give the controls:
+
+| Key | Press | Hold |
+|---|---|---|
+| **Space** | The clutch holds after a countdown. The next press releases it at once. | |
+| **Enter** | Ready, or Yes to an approve request | Complete |
+| **Escape** | Cancel, or No to an approve request | Give up |
+
+The window must have the focus. When it loses the focus, each key goes up. The page sends the keys 10 times a second.
+When no keys come in the silence limit, for example from a closed page, the clutch key goes off and the arms stop. A
+new press of Space turns the clutch on again.
+
 ### Record operator terms
 
 If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the

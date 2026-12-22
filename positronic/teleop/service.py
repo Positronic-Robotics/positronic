@@ -161,6 +161,11 @@ HEADSET_CONTROL_NAMES: Mapping[Control, str] = MappingProxyType({
     Control.CANCEL: 'the stick',
 })
 
+# The name in the view of each control that a key of the operator window gives. The clutch is the key clutch.
+WINDOW_CONTROL_NAMES: Mapping[Control, str] = MappingProxyType({Control.CONFIRM: 'Enter', Control.CANCEL: 'Esc'})
+# The name in the view of the key that turns the key clutch on and off
+KEY_CLUTCH_NAME = 'Space'
+
 
 class ControlMap:
     """The controls of one device as the answers and the events of a session.
@@ -417,7 +422,8 @@ class TeleopService:
     turns following off. An arm that waits follows once its leader is within ``meet_rad`` of it at each joint
     (`LeaderFollow`). A station with no pedal turns the clutch on and off with a key in the window
     (`press_clutch_key`): the clutch holds ``key_delay_sec`` after a press, and the next press releases it at once.
-    ``control_names`` names each control in the view, such as the pedal that gives it.
+    ``control_names`` names each control in the view, such as the pedal that gives it. With leader arms and no name
+    for the clutch, the key clutch is the only clutch, as for the keys of the window (`WINDOW_CONTROL_NAMES`).
 
     Each arm command carries ``control_mode``. With None, the arm runs its native law.
     """
@@ -531,11 +537,14 @@ class TeleopService:
         self._key_clutch = KeyClutch(key_delay_sec)
         # Whether the key clutch held at the previous frame
         self._key_held = False
-        if missing := {Control.CLUTCH, Control.CONFIRM} - control_names.keys():
-            raise ValueError(f'control_names must name the clutch and confirm, got no name for {sorted(missing)}')
+        if Control.CONFIRM not in control_names:
+            raise ValueError('control_names must name confirm')
+        if not leaders and Control.CLUTCH not in control_names:
+            raise ValueError('control_names must name the clutch of a controller in the hand')
         self._control_names = dict(control_names)
-        # The button that turns control on and off, by controller. A leader trial takes it from the right controller.
-        self._clutch_names = {LEFT: 'X', RIGHT: self._control_names[Control.CLUTCH]}
+        # The button that turns control on and off, by controller. A leader trial takes it from the right controller,
+        # or with no name for the clutch, from the clutch key only.
+        self._clutch_names = {LEFT: 'X', RIGHT: self._control_names.get(Control.CLUTCH, KEY_CLUTCH_NAME)}
         self._binds = served_address
         self._auth_token = auth_token
         self.stereo_pitch_deg = stereo_pitch_deg
@@ -1340,8 +1349,8 @@ class TeleopService:
             name = self._arm_name(arm)
             clutch = self._clutch_names[RIGHT if self.leaders else ARM_CONTROLLERS[arm]]
             if self.leaders:
-                to_off = 'press Space' if snapshot.key_held else f'release {clutch}'
-                to_on = f'hold {clutch}'
+                to_off = f'press {KEY_CLUTCH_NAME}' if snapshot.key_held or self._keys_only else f'release {clutch}'
+                to_on = f'press {KEY_CLUTCH_NAME}' if self._keys_only else f'hold {clutch}'
             else:
                 to_off, to_on = clutch, clutch
             if arm in snapshot.waits:
@@ -1385,7 +1394,8 @@ class TeleopService:
     def _leader_takeover_line(self) -> str:
         """The line that tells how to take the arms from the model and how to give them back."""
         names = self._control_names
-        return f'Hold {names[Control.CLUTCH]}: take over. Press {names[Control.CONFIRM]}: hand back'
+        take = f'Press {KEY_CLUTCH_NAME}' if self._keys_only else f'Hold {names[Control.CLUTCH]}'
+        return f'{take}: take over. Press {names[Control.CONFIRM]}: hand back'
 
     def _text_of(self, snapshot: _ViewSnapshot, task: bool) -> ViewText:
         footer = (CAMERA_HINT,)
@@ -1560,12 +1570,17 @@ class TeleopService:
                 self.command = trigger
             return self.command
 
+    @property
+    def _keys_only(self) -> bool:
+        """Whether the clutch key is the only clutch, as with the window keys and no pedal."""
+        return Control.CLUTCH not in self._control_names
+
     def _drive_leader(
         self, arm: str | None, follow: LeaderFollow, sample: _Sample | None, request: Mapping[str, Any], key_held: bool
     ) -> np.ndarray | None:
         """The joints and the grip of the leader of ``arm`` while ``arm`` follows it. Following stops when the pedal
-        goes silent while ``key_held`` is false, when the leader goes silent, or when the arm reports an error. A busy
-        arm waits to meet its leader again. Hold the lock."""
+        or the window keys go silent while ``key_held`` is false, when the leader goes silent, or when the arm reports
+        an error. A busy arm waits to meet its leader again. Hold the lock."""
         if not (follow.waiting or follow.on):
             return None
         name = self._arm_name(arm)
@@ -1575,7 +1590,7 @@ class TeleopService:
         cause = None
         if not key_held and (sample is None or RIGHT not in sample.controls):
             self._connection_lost.add(arm)
-            cause = f'connection lost, no pedal data {silence}'
+            cause = f'connection lost, no {"window key" if self._keys_only else "pedal"} data {silence}'
         elif reading is None or time.monotonic_ns() - reading.taken_ns > self.silence_limit * 1e9:
             self._connection_lost.add(arm)
             cause = f'connection lost, no leader data {silence}'
@@ -1666,6 +1681,11 @@ class TeleopService:
         element = {} if self._press is None else self._press.to_commands()
         pedal = None if sample is None else sample.controls.get(RIGHT)
         key_held = self._key_clutch.held(time.monotonic_ns())
+        if key_held and self._keys_only and pedal is None:
+            # With no pedal, only the window keys can stop the arm
+            self._log(f'The clutch key is released: no window key data within {self.silence_limit} s')
+            self._key_clutch.release()
+            key_held = False
         key_pressed, self._key_held = key_held and not self._key_held, key_held
         held = key_held or (pedal is not None and Control.CLUTCH in pedal.down)
         # The later of a clutch press and a hand back counts

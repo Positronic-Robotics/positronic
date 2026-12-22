@@ -99,6 +99,7 @@ from positronic.teleop.protocol import VIEW_SIZE, session_query
 from positronic.teleop.service import (
     HEADSET_LAYOUT,
     OTHERS_WIDTH,
+    WINDOW_CONTROL_NAMES,
     Badge,
     Button,
     CameraState,
@@ -1481,6 +1482,70 @@ def test_each_joint_target_of_a_leader_arm_carries_the_control_mode_of_the_servi
         run.close()
 
 
+def test_the_window_keys_and_the_clutch_key_with_no_pedal_ready_engage_and_complete_a_leader_trial(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with TeleopService(
+        ServedUnixSocket(socket_path),
+        60.0,
+        60.0,
+        HOLD_SEC,
+        leaders=leaders,
+        control_names=WINDOW_CONTROL_NAMES,
+        key_delay_sec=0.0,
+    ) as service:
+        window_keys = _ControlsPedal(service)
+        with _in_thread(window_keys.ready):
+            run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
+        service.press_clutch_key()
+        window_keys.send()
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        service.press_clutch_key()
+        _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
+        assert Badge('Left off (press Space: on)', TeleopService.CONTROL_OFF_COLOUR) in service.view_text().lines
+        window_keys.send(CONFIRM, press=CONFIRM)
+        time.sleep(2 * HOLD_SEC)
+        window_keys.send(CONFIRM)
+        _, end = _drive(run, 2.0, LEADER_OBS)
+        assert end is PolicyEnd.COMPLETE
+
+
+def test_a_silence_of_the_window_keys_releases_the_clutch_key_and_stops_the_arm_until_a_new_press(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor, monkeypatch: pytest.MonkeyPatch
+):
+    """With no pedal, the window keys are the only way to stop the arm, so a closed window stops it."""
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    with TeleopService(
+        ServedUnixSocket(socket_path),
+        60.0,
+        60.0,
+        HOLD_SEC,
+        leaders=leaders,
+        control_names=WINDOW_CONTROL_NAMES,
+        key_delay_sec=0.0,
+    ) as service:
+        window_keys = _ControlsPedal(service)
+        with _in_thread(window_keys.ready):
+            run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
+        service.press_clutch_key()
+        window_keys.send()
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+
+        monkeypatch.setattr(service, 'silence_limit', 0.3)
+        _drive_until(run, lambda step: ARM_COMMANDS[left] not in step.commands, obs=LEADER_OBS)
+        assert service.state().key_clutch_in is None
+
+        monkeypatch.setattr(service, 'silence_limit', 60.0)
+        window_keys.send()
+        _assert_no_commands(run, LEADER_OBS)
+        service.press_clutch_key()
+        _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
 def _release_and_hold_a(pedal: _Headset) -> None:
     pedal.hold()
     pedal.hold(a=1.0)
@@ -1807,9 +1872,26 @@ def test_a_leader_trial_names_the_controls_by_the_names_it_is_given(
         served.cancel_ready_wait()
 
 
-def test_a_leader_service_refuses_control_names_with_no_clutch(socket_path: Path, leaders: dict[str | None, _Leader]):
-    with pytest.raises(ValueError, match='must name the clutch and confirm'):
+def test_a_leader_service_refuses_control_names_with_no_confirm(socket_path: Path, leaders: dict[str | None, _Leader]):
+    with pytest.raises(ValueError, match='must name confirm'):
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names={})
+
+
+def test_a_service_with_no_leader_arms_refuses_control_names_with_no_clutch(socket_path: Path):
+    with pytest.raises(ValueError, match='must name the clutch'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, control_names={CONFIRM: 'B'})
+
+
+def test_a_leader_takeover_with_only_the_clutch_key_names_the_key(
+    socket_path: Path, leaders: dict[str | None, _Leader], connect: Callable[..., Any]
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names=WINDOW_CONTROL_NAMES
+    ) as served:
+        connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+        _until_phase(served, Phase.READY_WAIT)
+        assert 'Press Space: take over. Press Enter: hand back' in served.view_text().lines
+        served.cancel_ready_wait()
 
 
 def test_a_service_with_leader_arms_refuses_the_contact_buzz(socket_path: Path, leaders: dict[str | None, _Leader]):

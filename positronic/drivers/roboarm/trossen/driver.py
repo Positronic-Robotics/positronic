@@ -170,6 +170,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._fault_upper = np.array([limit.position_max + limit.position_tolerance for limit in limits])
         self._pace = Pace(
             np.array([limits[i].velocity_max for i in range(_ARM_JOINTS)]),
+            self._q_lower,
+            self._q_upper,
             float(limits[_GRIPPER_JOINT].velocity_max),
             float(limits[_GRIPPER_JOINT].position_max),
             _HZ,
@@ -195,6 +197,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
         self._wanted = self._target.copy()
+        self._pace.hold_stream(self._target, clock.now())
         self._rest = SetpointRest()
         self._rest.sent(self._target, clock.now())
         self._goal_time = _STREAM_GOAL_TIME_S
@@ -266,6 +269,11 @@ class _Arm(DriverRun[command.CommandType]):
                 return f'joint {i} reads {value:.4f}, outside [{lower:.4f}, {upper:.4f}]'
         return ''
 
+    def _held(self, q: np.ndarray) -> None:
+        """Set the arm to ``q`` outside the stream, so the next streamed step starts there from rest."""
+        self._target = self._wanted = q
+        self._pace.hold_stream(q, self.clock.now())
+
     def take_control(self) -> None:
         """Put the arm in position mode holding where it reads, and say so through ``controlled``.
 
@@ -283,7 +291,7 @@ class _Arm(DriverRun[command.CommandType]):
             return
         if outside := self.limit_violation():
             self.complain(f'The controller of the arm at {self.ip} faults on its joint limits: {outside}')
-        self._target = self._wanted = self.q
+        self._held(self.q)
         self._goal_time = _STREAM_GOAL_TIME_S
         # The fingers start where they read, and `advance` paces them to the grip that the reading saturates to
         self._finger_target = float(self._output.joint.gripper.position)
@@ -361,7 +369,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self.moves.settle(self.q, now) is MoveStatus.GAVE_UP:
             # Holding the target the arm stopped short of would resume the move once whatever blocked it
             # goes away, long after its asker was told it failed.
-            self._target = self._wanted = self.q
+            self._held(self.q)
             self._goal_time, self._arm_unsent, self._travel_to = _STREAM_GOAL_TIME_S, True, None
 
     def advance(self) -> None:
@@ -376,7 +384,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
         top = self._follow_tuning.turn_speed_rad_s if self._follow is not None and self._follow.turning else None
-        target = self._pace.stream_step(self._target, self.q, self._wanted, self._guard, top)
+        target = self._pace.stream_step(self.q, self._wanted, self._guard, self.clock.now(), top)
         if not np.array_equal(target, self._target):
             self._target, self._arm_unsent = target, True
 
@@ -654,7 +662,7 @@ class _Arm(DriverRun[command.CommandType]):
             logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
             target = wanted
         arrived = MoveStatus.ARRIVED if np.array_equal(target, joints) else MoveStatus.BOUNDED
-        self._target = self._wanted = target
+        self._held(target)
         self._anchor = self._travel_to = self._follow = None
         self._goal_time = self._pace.move_time(self.q, target)
         self._arm_unsent = True
@@ -696,7 +704,7 @@ class _Arm(DriverRun[command.CommandType]):
             asked = self._target_of(command.in_base_frame(call.request, self._base_pose), streamed=False)
             target = self._guarded(asked)
             self._goal_time = self._pace.move_time(self.q, target)
-            self._target = self._wanted = target
+            self._held(target)
             # The arm ends this move where the plan puts it, so that is what the next Cartesian step
             # measures from, and nothing is owed the rest of a travel the move interrupted.
             self._anchor = self._travel_to = self._follow = None
@@ -828,7 +836,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def hold(self) -> None:
         """Hold the arm where it reads, and drop whatever it was on its way to."""
-        self._target = self._wanted = self.q
+        self._held(self.q)
         # Where the arm reads is what the next Cartesian step measures from: it is not where it was asked
         # to be, and nothing is owed the rest of a travel it was stopped in.
         self._anchor = self._travel_to = self._follow = None
