@@ -1,6 +1,6 @@
 """The claims of two arms never overlap: proposals at once, lost, late and reordered messages, a stop, a restart.
 
-``ARM_TO_ARM_SEEDS`` sets the count of random runs of two arms (default 5); the nightly YAM harness job runs 40.
+``ARM_TO_ARM_SEEDS`` sets the count of random runs of two arms (default 5).
 """
 
 import dataclasses

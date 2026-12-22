@@ -1,7 +1,7 @@
 """A streamed straight line to a random pose moves the Trossen arm a capped step a tick, and as near to the pose as its
 posture allows.
 
-``TROSSEN_FOLLOW_SEEDS`` sets the count of random poses (default 3); the nightly YAM harness job runs 12.
+``TROSSEN_FOLLOW_SEEDS`` sets the count of random poses (default 3).
 """
 
 import os
