@@ -12,10 +12,10 @@ import threading
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Coroutine, Generator
 from concurrent.futures import ThreadPoolExecutor
 from types import FrameType, SimpleNamespace
-from typing import Self
+from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
 import configuronic as cfn
@@ -37,6 +37,7 @@ from websockets.protocol import State
 from websockets.sync.client import connect, unix_connect
 from websockets.uri import parse_uri
 
+from positronic.offboard import server as offboard_server
 from positronic.offboard.client import (
     DOWNLINK_MS,
     UPLINK_MS,
@@ -374,6 +375,28 @@ def test_sigterm_during_the_load_closes_the_loaded_model(make_mock_model: Callab
 
     server = PolicyServer(
         load, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
+    )
+    with pytest.raises(SystemExit):
+        server.serve([websocket_wire.WebsocketWire(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert ending == ['closed', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_before_the_event_loop_starts_is_not_lost(
+    make_mock_model: Callable[..., MagicMock], ending: list[str], monkeypatch: pytest.MonkeyPatch
+):
+    model = make_mock_model([], {})
+    model.close.side_effect = lambda: ending.append('closed')
+    run = asyncio.run
+
+    def run_after_sigterm(main: Coroutine[Any, Any, None]) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        run(main)
+
+    monkeypatch.setattr(offboard_server, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'run': run_after_sigterm})))
+    server = PolicyServer(
+        lambda: model, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
     )
     with pytest.raises(SystemExit):
         server.serve([websocket_wire.WebsocketWire(server_wire.ServedHostPort('127.0.0.1', 0))])
