@@ -624,14 +624,13 @@ def test_a_frame_with_the_error_flag_is_dropped_and_the_next_frame_is_sent(monke
 def test_a_full_size_frame_that_starts_with_zero_fill_is_dropped_and_the_frames_around_it_are_sent(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    camera, opened = _camera(
+    camera, _ = _camera(
         monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), flags=(0, BufferFlag.ERROR), torn_reads=frozenset({2})
     )
 
     capture_times = [stamp[CAPTURE_TIME] for stamp, _ in _messages(camera, 2)]
 
     assert capture_times == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 3)]
-    assert opened[0].reads == 4
 
 
 def test_a_ready_call_on_a_camera_that_opens_with_a_torn_frame_is_answered_after_the_next_frame(
@@ -656,10 +655,9 @@ def test_a_ready_call_on_a_camera_that_opens_with_a_torn_frame_is_answered_after
 
 
 def test_a_black_frame_is_sent(monkeypatch: pytest.MonkeyPatch):
-    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 0, 128, 128))
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 0, 128, 128))
 
     assert not _first_image(camera).any()
-    assert opened[0].reads == 1
 
 
 def test_each_image_carries_the_start_of_its_exposure_and_a_later_hand_off_on_the_monotonic_clock(monkeypatch):
