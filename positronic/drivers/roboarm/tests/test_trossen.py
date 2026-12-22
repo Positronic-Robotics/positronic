@@ -1189,6 +1189,26 @@ def _resting(arm: FakeArm) -> np.ndarray:
     return np.asarray(arm.get_robot_output().joint.arm.positions)
 
 
+def test_a_park_that_starts_with_a_joint_running_too_fast_sends_no_goal_until_it_slows():
+    """A goal to an arm with a joint that runs too fast drives it on at speed: the arm holds where it reads."""
+    arm = FakeArm()
+    stop = StopFlag()
+    _, _, loop = _driven(arm, stop=stop)
+    _homed(loop)
+    arm.velocities = np.full(ARM, 10.0)
+    next(loop)  # the run reads the fast joint and stands down
+    arm.goals.clear()
+
+    stop.stopped = True
+    for _ in range(5):
+        next(loop)
+    assert all(np.allclose(goal[:ARM], HOME, atol=0.05) for goal in arm.goals), 'no goal goes towards rest'
+
+    arm.velocities = np.zeros(ARM)
+    _drain(loop)
+    np.testing.assert_allclose(_resting(arm), np.zeros(ARM), atol=0.1)
+
+
 def test_a_park_that_a_joint_runs_too_fast_in_is_tried_again_before_the_arm_goes_idle():
     """Idle anywhere but rest, the arm falls, so a park that stands down for a fast joint goes on once it slows."""
     arm = FakeArm()

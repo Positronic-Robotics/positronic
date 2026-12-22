@@ -639,8 +639,10 @@ class _Arm(DriverRun[command.CommandType]):
     def _to_rest(
         self, *, at_teardown: bool, each_tick: Callable[[], _Travel] | None = None
     ) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to rest, and answer how the travel ended: BOUNDED where the guard cuts it. ``each_tick`` runs on each
-        tick, as in ``travel_to``."""
+        """Travel to rest, and answer how the travel ended: BOUNDED where the guard cuts it, and GAVE_UP with no travel
+        while the link is down or a joint runs too fast. ``each_tick`` runs on each tick, as in ``travel_to``."""
+        if self.link_down or self.overspeed:
+            return MoveStatus.GAVE_UP
         return (yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, each_tick=each_tick))
 
     def parking(self) -> Generator[pimm.Command, None, MoveStatus]:
