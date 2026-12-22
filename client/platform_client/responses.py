@@ -476,6 +476,26 @@ class ReportVersion(BaseModel):
     what_changed: str | None = None
 
 
+class Phase(BaseModel):
+    """What a run does now, or what it waits for.
+
+    `name` is `preparing`, `queued`, `starting`, `running`, `waiting_to_resume`, `awaiting_labels`, `scoring`,
+    `awaiting_report` or `done`. A platform can add a name. `queue_position` is the place in the queue of a run that
+    waits for one. `awaiting_label` counts the episodes that wait for their label.
+    """
+
+    name: str
+    queue_position: int | None = None
+    awaiting_label: int | None = None
+
+
+class Charge(BaseModel):
+    """The credit units of one run: `held_units` on hold now, and `charged_units` charged."""
+
+    held_units: int
+    charged_units: int
+
+
 class SubmissionListRow(_ReasonBearing):
     """One row of `submissions.list`. `user_id` attributes it — an admin listing spans users.
 
@@ -485,8 +505,10 @@ class SubmissionListRow(_ReasonBearing):
     `kind` names what runs it. `reason` is the text that names why a run failed or what a blocked run waits on.
     `success` is absent until a verdict can decide an episode. `change` is absent where the run has no report, or its
     report compares with no plan. `report` and `replay` are the links of a finished run. `report_versions` lists the
-    delivered reports of a rig plan, oldest first. `console_url` is the address of the run on the console. A platform
-    that does not send these fields leaves each one absent.
+    delivered reports of a rig plan, oldest first. `console_url` is the address of the run on the console. `phase` is
+    absent on a failed, cancelled or blocked run. `filed_by` is the name of the person who filed the run. `charge` is
+    absent on a run that the credit ledger does not hold. A platform that does not send these fields leaves each one
+    absent.
     """
 
     id: SubmissionId
@@ -506,6 +528,9 @@ class SubmissionListRow(_ReasonBearing):
     replay: ReplayLink | None = None
     report_versions: list[ReportVersion] = Field(default_factory=list)
     console_url: str | None = None
+    phase: Phase | None = None
+    filed_by: str | None = None
+    charge: Charge | None = None
 
 
 class SubmissionListResponse(BaseModel):

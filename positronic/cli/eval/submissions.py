@@ -10,10 +10,10 @@ import configuronic as cfn
 import httpx
 from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, EvalListResponse, TaskSummary
 from platform_client.client import DEFAULT_TIMEOUT_S, PlatformClient
-from platform_client.enums import ErrorCode
+from platform_client.enums import ErrorCode, ListOrder
 from platform_client.errors import PlatformError
 from platform_client.ids import SubmissionId
-from platform_client.requests import CancelRequest
+from platform_client.requests import CancelRequest, SubmissionListQuery
 from platform_client.responses import (
     EVAL_FIELD,
     EVALS_FIELD,
@@ -28,15 +28,27 @@ from platform_client.responses import (
     EndpointOutcome,
     EvalView,
     FinishedSubmissionView,
+    Phase,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
     Success,
 )
 from positronic_evals.evals import EvalRef
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_id, refusing_bad_input
+from positronic.cli.account.coupons import credits_text
+from positronic.cli.account.gateway import (
+    CommandFailed,
+    Fault,
+    gateway,
+    is_newest_first,
+    not_available,
+    one_line,
+    parse_id,
+    parse_order,
+    refusing_bad_input,
+)
 
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
@@ -76,12 +88,24 @@ def _change_text(change: Change) -> str:
     return f'{change.points:+.1f} points against {change.alias or change.reference}'
 
 
+def _phase_text(phase: Phase) -> str:
+    """`queued, 3 in the queue`, or `awaiting_labels, 4 episodes wait for a label`."""
+    place = f', {phase.queue_position} in the queue' if phase.queue_position is not None else ''
+    labels = f', {phase.awaiting_label} episodes wait for a label' if phase.awaiting_label is not None else ''
+    return f'{phase.name}{place}{labels}'
+
+
 def _summary_lines(row: SubmissionListRow) -> list[str]:
-    """The success, the change and the console address of a run, where the platform gives them."""
+    """What `row` says of a run and its view does not, where the platform gives it."""
+    phase = [] if row.phase is None else [f'Phase: {_phase_text(row.phase)}']
+    filed_by = [] if row.filed_by is None else [f'Filed by: {row.filed_by}']
+    charge = []
+    if (units := row.charge) is not None:
+        charge = [f'Credits: {credits_text(units.charged_units)} charged, {credits_text(units.held_units)} on hold']
     success = [] if row.success is None else [f'Success: {_success_text(row.success)}']
     change = [] if row.change is None else [f'Change: {_change_text(row.change)}']
     console = [] if row.console_url is None else [f'Console: {row.console_url}']
-    return success + change + console
+    return phase + filed_by + success + change + charge + console
 
 
 @cfn.config()
@@ -108,23 +132,60 @@ def status(id: str, platform_url: str | None = None, json: bool = False):
             print(f'  {line}')
 
 
-def _every_submission(client: PlatformClient) -> list[SubmissionListRow]:
-    """Every page of `submissions.list`, oldest first."""
+def _matches(row: SubmissionListRow, query: SubmissionListQuery) -> bool:
+    """Whether `row` is one that the filters of `query` keep."""
+    names = [name.lower() for name in (row.eval, row.alias) if name is not None]
+    return (
+        (query.search is None or any(query.search.lower() in name for name in names))
+        and (query.status is None or row.status in query.status)
+        and (query.kind is None or row.kind is query.kind)
+    )
+
+
+def _every_submission(client: PlatformClient, query: SubmissionListQuery) -> list[SubmissionListRow]:
+    """Every run that `query` keeps, in its order. A platform that ignores a filter or the order is refused."""
     rows: list[SubmissionListRow] = []
     cursor: SubmissionId | None = None
     while True:
-        page = client.list_submissions(after=cursor)
+        page = client.list_submissions(
+            after=cursor, order=query.order, search=query.search, status=query.status, kind=query.kind
+        )
+        if not all(_matches(row, query) for row in page.submissions):
+            raise not_available('filter', 'filter the list of runs')
         rows += page.submissions
         if page.next is None:
-            return rows
+            break
         cursor = page.next
+    if query.order is ListOrder.newest_first and not is_newest_first(row.received_at for row in rows):
+        raise not_available('order', 'list the newest run first')
+    return rows
 
 
 @cfn.config()
-def list_submissions(platform_url: str | None = None, json: bool = False):
-    """List the runs this API key can see, oldest first. `--json` prints every page as one JSON page."""
+def list_submissions(
+    search: object = None,
+    status: object = None,
+    kind: object = None,
+    newest_first: object = False,
+    platform_url: str | None = None,
+    json: bool = False,
+):
+    """List the runs this API key can see, oldest first. `--json` prints every page as one JSON page.
+
+    `--search` keeps the runs whose eval or alias holds the text, `--status=running,blocked` the runs of these
+    statuses, and `--kind=sim|rig` the runs of a simulator or of a rig. `--newest-first` turns the order around.
+    """
+    if search is not None and not isinstance(search, str):
+        raise CommandFailed(f'the search is text; quote it: --search=\'"{search}"\'', Fault.USAGE)
+    # The CLI reads `a,b` as a tuple.
+    statuses = status.split(',') if isinstance(status, str) else status
+    asked = {'order': parse_order(newest_first), 'search': search, 'status': statuses, 'kind': kind}
+    try:
+        query = SubmissionListQuery.model_validate(asked)
+    except ValidationError as exc:
+        raise CommandFailed(one_line(exc), Fault.USAGE) from exc
     with gateway(platform_url, refusal_as_json=json) as client:
-        rows = _every_submission(client)
+        rows = _every_submission(client, query)
     if json:
         print(SubmissionListResponse(submissions=rows).model_dump_json(indent=2))
         return

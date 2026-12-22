@@ -28,7 +28,9 @@ from platform_client.client import (
 from platform_client.enums import (
     BoardVisibility,
     ErrorCode,
+    Executor,
     KeyStatus,
+    ListOrder,
     OnExhausted,
     QuotaSubject,
     ReasonCode,
@@ -666,6 +668,52 @@ def test_a_platform_that_serves_no_report_raises_its_refusal():
     with pytest.raises(PlatformError) as refused:
         make_client(gateway).get_report(SubmissionId(0x1F), REPORT_VERSION)
     assert (refused.value.http_status, refused.value.code) == (404, ErrorCode.not_found)
+
+
+def test_the_lists_send_the_order_and_each_filter():
+    gateway = Gateway(200, {'submissions': [], 'next': None})
+    make_client(gateway).list_submissions(
+        order=ListOrder.newest_first,
+        search='demo',
+        status=[SubmissionStatus.running, SubmissionStatus.blocked],
+        kind=Executor.rig,
+    )
+    assert gateway.request().url.params.multi_items() == [
+        ('order', 'newest_first'),
+        ('search', 'demo'),
+        ('status', 'running'),
+        ('status', 'blocked'),
+        ('kind', 'rig'),
+    ]
+
+    gateway = Gateway(200, {'purchases': [], 'next': None})
+    make_client(gateway).list_purchases(OrgSlug('acme'), order=ListOrder.newest_first)
+    assert gateway.request().url.params['order'] == 'newest_first'
+
+
+def test_a_listed_run_carries_its_phase_its_filer_and_its_charge():
+    row = {
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'running',
+        'received_at': AT,
+        'phase': {'name': 'a phase of a newer platform', 'queue_position': None, 'awaiting_label': 4},
+        'filed_by': 'A Person',
+        'charge': {'held_units': 0, 'charged_units': 90_000_000_000},
+    }
+    (listed,) = make_client(Gateway(200, {'submissions': [row], 'next': None})).list_submissions().submissions
+    assert listed.phase is not None and (listed.phase.name, listed.phase.awaiting_label) == (row['phase']['name'], 4)
+    assert listed.charge is not None and listed.charge.charged_units == 90_000_000_000
+    assert listed.filed_by == 'A Person'
+
+
+def test_the_price_list_needs_no_key():
+    gateway = Gateway(
+        200, {'units_per_credit': 60_000_000_000, 'credit_price': None, 'rig': None, 'sim': [], 'sim_examples': []}
+    )
+    http = httpx.Client(base_url=BASE, transport=httpx.MockTransport(gateway))
+    assert PlatformClient(client=http).pricing().units_per_credit == 60_000_000_000
+    assert AUTH_HEADER not in gateway.request().headers
 
 
 LEDGER_CHARGE = {
@@ -1390,6 +1438,7 @@ def test_every_endpoint_has_exactly_one_method():
         'get_purchase',
         'list_purchases',
         'list_ledger',
+        'pricing',
         'credit_expiry',
         'user_settings',
         'set_user_settings',
