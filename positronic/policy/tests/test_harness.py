@@ -72,6 +72,8 @@ RESET = 'reset'
 CAMERA = 'camera'
 ARM = 'arm'
 GROUND_TRUTH = 'ground_truth'
+DEPTH = 'depth'
+FRAME_NS = 33_333_333
 
 
 class StubPolicy(Policy):
@@ -2947,6 +2949,56 @@ def test_sampling_records_privileged_data_without_exposing_it_to_the_policy():
             if name in (POSITION, GROUND_TRUTH):
                 assert timestamps[HARNESS_WORLD] == timestamps[RECEIVED_WORLD]
                 assert timestamps[HARNESS_WALL] == timestamps[RECEIVED_WALL]
+
+
+def test_privileged_fault_counts_survive_the_recording_and_reset_each_episode(tmp_path: Path):
+    """A camera driver holds one error until it is ready again, so one dropout counts once and lasts the held time."""
+    with _episode_ports(privileged=(DEPTH, GROUND_TRUTH)) as h:
+        h.observation.emit(0)
+        h.privileged[GROUND_TRUTH].emit(np.array([0]))
+        for drop_frames in (60, 0):
+            path = tmp_path / str(drop_frames)
+            answer = h.caller(Rollout(Task('replay', None), Positions(), LocalDatasetWriter(path)))
+            h.instruction.emit('replay')
+            start = h.world.clock.now_ns()
+            for frame in range(120):
+                h.world.clock.advance_to_ns(start + frame * FRAME_NS)
+                if frame == 30 and drop_frames:
+                    h.privileged[DEPTH].emit(DeviceFault('camera lost', FaultKind.CAMERA))
+                elif not 30 < frame < 30 + drop_frames:
+                    h.privileged[DEPTH].emit(np.full((8, 8), frame, dtype=np.uint16))
+                next(h.loop)
+            h.done.emit({eval_keys.SUCCESS: True})
+            next(h.loop)
+            assert answer.result()[eval_keys.SUCCESS]
+            [episode] = LocalDataset(path)
+            assert len(episode[DEPTH]) == 120 - drop_frames
+            assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{DEPTH}'] == min(drop_frames, 1)
+            assert episode.static[f'{policy_keys.PRIVILEGED_FAULT_NS}.{DEPTH}'] == drop_frames * FRAME_NS
+            assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{GROUND_TRUTH}'] == 0
+            assert episode.static[f'{policy_keys.PRIVILEGED_FAULT_NS}.{GROUND_TRUTH}'] == 0
+
+
+def test_held_privileged_error_counts_once_and_to_the_end_of_each_episode():
+    with _episode_ports(privileged=(DEPTH, GROUND_TRUTH)) as h:
+        h.observation.emit(0)
+        h.privileged[DEPTH].emit(DeviceFault('camera lost', FaultKind.CAMERA))
+        h.privileged[GROUND_TRUTH].emit(np.array([7]))
+        for index in range(2):
+            answer = h.caller(Rollout(Task('held', None), Positions(), h.dataset))
+            h.instruction.emit('held')
+            start = h.world.clock.now_ns()
+            for frame in range(10):
+                h.world.clock.advance_to_ns(start + frame * FRAME_NS)
+                next(h.loop)
+            h.done.emit({eval_keys.SUCCESS: True})
+            next(h.loop)
+            assert answer.result()[eval_keys.SUCCESS]
+            episode = h.dataset.episodes[index]
+            assert DEPTH not in [name for name, _, _ in episode.records]
+            assert [data.tolist() for name, data, _ in episode.records if name == GROUND_TRUTH] == [[7]]
+            assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{DEPTH}'] == 1
+            assert episode.static[f'{policy_keys.PRIVILEGED_FAULT_NS}.{DEPTH}'] == 9 * FRAME_NS
 
 
 def test_disabled_recording_does_not_read_privileged_data_or_add_sampling_wakeups():
