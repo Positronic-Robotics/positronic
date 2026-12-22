@@ -1551,6 +1551,11 @@ async def test_the_video_resends_a_packet_that_the_page_lost_500_ms_ago_at_the_s
                 await asyncio.sleep(0.02)
 
 
+def test_the_stereo_headset_preset_holds_its_video_at_the_stereo_bitrate():
+    served = cfg_webxr.oculus_stereo.override(port=0, use_https=False, pairing_key=_KEY).instantiate()
+    assert served.video_h264.bitrate == webrtc.VideoBitrate(_STEREO_BITRATE, _STEREO_BITRATE, _STEREO_BITRATE)
+
+
 def test_the_service_refuses_a_video_preset_that_libx264_does_not_have():
     with pytest.raises(ValueError, match="libx264 has no preset 'quick'"):
         WebXR(port=0, video_preset='quick')

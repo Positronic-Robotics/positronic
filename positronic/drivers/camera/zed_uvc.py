@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, HANDOFF_TIME, StereoSource, ZedDriver
+from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME, StereoSource, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
     Device,  # pyright: ignore[reportAttributeAccessIssue]
@@ -176,9 +176,10 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
     """A ZED stereo camera in plain USB video mode, which needs no ZED SDK and no GPU.
 
     The camera sends both images side by side in YUYV. The driver sends the left image, rectified on the CPU from the
-    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. While a consumer binds ``stereo``, the driver
-    also sends both rectified images on it, side by side, the left image on the left. Both images have the camera matrix
-    of the left image, which the driver sends on ``stereo_meta`` at the start of its run. Each open sets the image
+    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. While a consumer binds ``stereo`` and
+    ``stereo_on`` is on, the driver also sends both rectified images on it, side by side, the left image on the left.
+    Both images have the camera matrix of the left image, which the driver sends on ``stereo_meta`` with the size of one
+    image at the start of its run. Each open sets the image
     ``controls``, and the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the
     camera has.
     The driver sharpens the RGB image with the kernel of ``sharpening``, as `SDK_SHARPENING` states. 0 turns it off.
@@ -215,6 +216,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         self.border_rgb = border_rgb
         self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
         self._stereo_adapter: NumpySMAdapter | None = None
         # Built in `run`, so the instance stays small to pickle. The right maps only while `stereo` is bound.
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
@@ -270,6 +272,12 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
                 self.height,
             )
             return []
+        if not any(frame.data[: 2 * self.width]):
+            # After a frame that lost USB data, a ZED can send a frame of full size with no error flag: zero bytes fill
+            # its start, and the rest is shifted. No row of a picture is all zero bytes, because grey chroma is 128.
+            # A frame that tears lower down has no zero first row, and it passes.
+            logger.warning('Camera %s sent a torn frame; dropping it', self.label)
+            return []
         return super()._images(stream, frame)
 
     def _frame_time(self, frame) -> pimm.Time:
@@ -301,7 +309,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
 
     def _send(self, image: np.ndarray, frame: Frame) -> None:
         super()._send(image, frame)
-        if self._right_maps is None:
+        if self._right_maps is None or not self.stereo_on.value:
             return
         eye_width = self.width // 2
         raw = np.frombuffer(frame.data, dtype=np.uint8).reshape(self.height, self.width, 2)
@@ -313,12 +321,9 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(frame))
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
-        # 0 runs each OpenCV call on the calling thread, on every OpenCV build. It takes half the CPU time of 8
-        # threads for the colour and the remap.
-        cv2.setNumThreads(0)
         self._maps = rectification_maps(self.calibration, self.rectification)
         if self.stereo.num_bound > 0:
             self._right_maps = rectification_maps(self.calibration, self.rectification, Eye.RIGHT)
         _, camera_matrix = rectified(self.calibration, self.rectification)
-        self.stereo_meta.emit({CAMERA_MATRIX: camera_matrix.tolist()})
+        self.stereo_meta.emit({CAMERA_MATRIX: camera_matrix.tolist(), EYE_SIZE: list(self.calibration.resolution.size)})
         yield from super().run(should_stop, clock)

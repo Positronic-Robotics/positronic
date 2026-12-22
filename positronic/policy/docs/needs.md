@@ -92,8 +92,9 @@ before its first yield. Only one run on a runtime may write `needs`: a second wr
 opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
 Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
 
-Each output of a camera travels on ask (`keys.travels_on_ask`), for example a depth image or a right stereo view. The
-declared stack, and so the server, gets an output only where those needs name its key. The key of a camera does not ask
+Each output of a camera travels on ask (`keys.travels_on_ask`), for example a depth image or a right stereo view. So
+does the meta of a camera, `camera_meta.<camera>`. The declared stack, and so the server, gets an output or a meta only
+where those needs name its key. The key of a camera does not ask
 for its outputs. Where those needs name a camera (`keys.is_camera`), each camera travels on ask too:
 
 | The needs name | Of the cameras and their outputs, the server gets |

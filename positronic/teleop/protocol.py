@@ -21,6 +21,7 @@ from positronic_model_server.spec import NAME, VERSION
 from positronic import geom, keys
 from positronic.policy.codecs import Codec
 from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.dagger import HOLD
 from positronic.policy.keys import ANSWER
 from positronic.utils import check_finite_positive, check_positive_int
 
@@ -33,6 +34,8 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+# The joint positions of an arm in radians, a field of each arm that a leader arm drives, named by `keys.arm_channel`.
+JOINTS = 'joints'
 # The force and the torque on the gripper of each arm that its driver estimates, named by `keys.arm_channel`.
 EE_WRENCH = 'ee_wrench'
 # The `RobotStatus` value of each arm, named by `keys.arm_channel`.
@@ -42,8 +45,8 @@ TAKEOVER = 'takeover'
 
 
 class HelpFields(Codec):
-    """Put the help request that waits in the frame request, and the answer press of a frame element in the commands.
-    A run with no selector sends no request, and a frame element with no press gives no answer."""
+    """Put the help request that waits in the frame request, and the answer press and the hold mark of a frame element
+    in the commands. A run with no selector sends no request, and a frame element with no press gives no answer."""
 
     WIRE_NAME = 'teleop_help_fields'
 
@@ -51,7 +54,7 @@ class HelpFields(Codec):
         return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
 
     def _decode_single(self, data: dict) -> dict:
-        return {ANSWER: data[ANSWER]} if ANSWER in data else {}
+        return {field: data[field] for field in (ANSWER, HOLD) if field in data}
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
@@ -67,7 +70,9 @@ class Arms(Enum):
 
     def arm_fields(self) -> tuple[str, ...]:
         """The fields of a frame request that carry the state of the arms."""
-        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, EE_WRENCH, STATUS))
+        return tuple(
+            keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, JOINTS, EE_WRENCH, STATUS)
+        )
 
 
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.
@@ -107,8 +112,9 @@ class SessionParams:
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
-    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. The run then
-    also feeds the stereo pair of that camera to the service (`StereoFeed`).
+    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
+    session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
+    ``remote`` says that the teleoperator is away from the computer of the service, so no notice shows there.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -121,6 +127,7 @@ class SessionParams:
     hand_cutoff_hz: float | None = None
     takeover: bool = False
     stereo_camera: str | None = None
+    remote: bool = False
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -132,6 +139,8 @@ class SessionParams:
             raise ValueError(f'arms must be one of {", ".join(Arms.__members__)}, got {self.arms!r}')
         if not isinstance(self.takeover, bool):
             raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
+        if not isinstance(self.remote, bool):
+            raise ValueError(f'remote must be a boolean, got {self.remote!r}')
         if self.takeover and self.operator_position is None:
             raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')

@@ -276,7 +276,8 @@ class StartPose(IntEnum):
 
     `nominal` is the rig's own pose. `droid_reset` is the reset pose of the DROID data collection, a
     Franka pose. `abc_init` is the start pose of the ABC sim, a two-arm YAM pose. Each `yam_<reach>_<height>`
-    is a two-arm YAM pose, named by how far forward and how high the grippers sit.
+    is a two-arm YAM pose, named by how far forward and how high the grippers sit. `trossen_staged` is the staged
+    pose of the Trossen WidowX AI follower, a two-arm Trossen pose.
     """
 
     INVALID = 0
@@ -288,6 +289,7 @@ class StartPose(IntEnum):
     yam_near_high = 6
     yam_mid_low = 7
     yam_far_raised = 8
+    trossen_staged = 9
 
 
 @unique

@@ -13,6 +13,7 @@ from positronic.dataset import DatasetWriter, EpisodeWriter, Time
 from positronic.dataset.dataset import DatasetFactory
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera import CameraFrame
 from positronic.drivers.recording.ds_writer_agent import DsWriterAgent, DsWriterCommand
 from positronic.drivers.roboarm import BoxSide, GuardReport, JointBrakeReport, RobotStatus
 from positronic.drivers.roboarm import command as rcmd
@@ -389,6 +390,29 @@ def test_serializer_dict_expansion(world):
     names_and_vals = [(s, v) for (s, v, _) in w.appends]
     assert ('img', 10) in names_and_vals
     assert ('img.extra', 11) in names_and_vals
+
+
+def test_a_camera_frame_records_its_primary_output_under_the_signal_and_each_other_output_under_its_key(
+    world: pimm.World,
+):
+    ds = FakeDatasetWriter()
+    primary, right = np.full((2, 4, 3), 1, np.uint8), np.full((1, 2, 3), 2, np.uint8)
+    frame = CameraFrame.lazy_init_outputs(primary, {keys.RIGHT_VIEW: right}, None)
+    agent, cmd_em, emitters = build_agent_with_pipes({keys.EXTERIOR_IMAGE: Serializers.camera_images}, ds, world)
+
+    script = [
+        (lambda: cmd_em.emit(DsWriterCommand.START(OUTPUT_PATH)), 0.001),
+        (lambda: emitters[keys.EXTERIOR_IMAGE].emit(frame), 0.001),
+        (lambda: cmd_em.emit(DsWriterCommand.STOP()), 0.001),
+    ]
+
+    run_scripted_agent(agent, script, world=world)
+
+    [(primary_name, primary_data, primary_time), (right_name, right_data, right_time)] = ds.created[-1].appends
+    assert (primary_name, right_name) == (keys.EXTERIOR_IMAGE, keys.camera_output(keys.EXTERIOR_IMAGE, keys.RIGHT_VIEW))
+    np.testing.assert_array_equal(primary_data, primary)
+    np.testing.assert_array_equal(right_data, right)
+    assert primary_time == right_time
 
 
 def test_serializer_none_drops_sample(world):

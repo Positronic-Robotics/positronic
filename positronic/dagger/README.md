@@ -51,7 +51,8 @@ server license. Any additional license on that source must also be allowed.
 Use a single string for each license. The reader rejects structured terms.
 
 Each continuous run of `manager` steps with one instruction becomes one episode.
-A model step or a hold (`none`) ends the run. Each correction keeps the original `record_uid`
+A model step or a hold (`none`) ends the run. A step that the manager marks as a hold (`policy.manager.hold`) is no
+correction, and it also ends the run. Each correction keeps the original `record_uid`
 and uses the instruction for that run as its `task`.
 
 Each label needs exactly one sample per step. Each observation uses its last sample at or before the step.
