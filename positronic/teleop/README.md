@@ -102,13 +102,9 @@ confirms that the person holds the controller. The window on the laptop offers o
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
 
-While control of an arm is on, the service logs the hand pose and the target of the arm. It logs one line when control
-comes on, one line when the clutch turns it off, and one line each 0.5 s between them. For example:
-`Hand pose: controller=right control=held hand_xyz=0.100,0.250,1.000 hand_quat=1.000,0.000,0.000,0.000
-target_xyz=0.400,0.000,0.350 target_quat=0.000,1.000,0.000,0.000 operator=FRONT`. The hand pose is in the frame of
-the headset, as the service receives it, before the hand filter. The target is in the frame of the robot. Positions
-are in metres, and quaternions are in the order w, x, y, z. `operator=none` is UMI mode. The episode does not record
-these poses.
+While control of an arm is on, the service logs the hand pose and the target of the arm (`Hand pose: ...`). It logs
+one line at each press of the clutch, one at each release, and one each 0.5 s between them. The episode does not
+record these poses.
 
 When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
 command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
