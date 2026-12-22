@@ -42,6 +42,7 @@ from platform_client.ids import (
     OrgSlug,
     PurchaseId,
     ReportVersionId,
+    ShareId,
     SubmissionId,
 )
 from platform_client.leaderboards import (
@@ -71,6 +72,9 @@ from platform_client.requests import (
     LeaderboardQuery,
     RankingsQuery,
     RegisterRequest,
+    ShareCreateRequest,
+    ShareListQuery,
+    ShareRevokeRequest,
     SubmissionArtifactsQuery,
     SubmissionGetQuery,
     SubmissionInterimReportQuery,
@@ -94,6 +98,7 @@ from platform_client.responses import (
     SubmissionView,
     UserSettings,
 )
+from platform_client.shares import ShareListResponse, ShareView
 from platform_client.terms import (
     AcceptTermsRequest,
     Program,
@@ -397,6 +402,24 @@ class PlatformClient:
                 response.status_code, f'{file.host} answered HTTP {response.status_code} for a file of the replay'
             )
         return response.content
+
+    def create_share(self, request: ShareCreateRequest) -> ShareView:
+        """Make a link that opens a page of a run for a person with no account. The caller is a member of the
+        organization of the run. After a 502, a 503 or no answer, send the same `request` again."""
+        return self._post(routes.SHARES_CREATE, request, ShareView)
+
+    def list_shares(
+        self, submission_id: SubmissionId | None = None, *, after: ShareId | None = None, limit: int | None = None
+    ) -> ShareListResponse:
+        """One page of the share links of the caller's organizations, newest first, or of one submission. Pass its
+        `next` as `after` until `next` is None."""
+        query = ShareListQuery(submission_id=submission_id, after=after, limit=limit)
+        return self._get(routes.SHARES_LIST, ShareListResponse, query=query)
+
+    def revoke_share(self, share: ShareId) -> ShareView:
+        """Close a share link. The answer is `revoked` after the platform confirms that the link opens nothing. After a
+        502 or a 503 the link can still open: call this again."""
+        return self._post(routes.SHARES_REVOKE, ShareRevokeRequest(id=share), ShareView)
 
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
         return self._post(routes.SUBMISSIONS_CANCEL, request, CancelResponse)

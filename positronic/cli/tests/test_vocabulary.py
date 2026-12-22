@@ -32,6 +32,8 @@ SCANNED_ROOTS = (
     CLI_ROOT / 'eval' / 'pages.py',
     CLI_ROOT / 'eval' / 'plan.py',
     CLI_ROOT / 'eval' / 'run.py',
+    CLI_ROOT / 'eval' / 'share.md',
+    CLI_ROOT / 'eval' / 'share.py',
     CLI_ROOT / 'eval' / 'submit.py',
     CLI_ROOT / 'eval' / 'submissions.py',
 )

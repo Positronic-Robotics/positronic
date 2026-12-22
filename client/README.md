@@ -628,6 +628,7 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir>
 `positronic/cli/examples/` runs the whole flow end to end.
 `eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 `eval report`, `eval episodes` and `eval open` read the reports and the episodes of a run and open its pages ([usage](../positronic/cli/eval/pages.md)).
+`eval share` makes, lists and closes the links that open a page of a run for a person with no account ([usage](../positronic/cli/eval/share.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 
@@ -642,7 +643,7 @@ The command can exit with status 3 after the platform filed the run, for example
 the client's timeout. Run the command again with the same key: the platform returns the run that it filed. A run
 again without a key files a second run. The same key with a different request is refused as a conflict.
 
-The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, `eval report`, `eval episodes`, and
+The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, `eval report`, `eval episodes`, each `eval share` command, and
 `account credits account`, `get-purchase`, `list-purchases`, `ledger` and `expiry`. `account settings` takes it too. They print
 the data as JSON on stdout. `eval list --json` prints every page as one page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one
 object. `tasks` and `embodiments` are null where the key may compose no plan, and `embodiments` is also null where
