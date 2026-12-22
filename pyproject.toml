@@ -121,6 +121,8 @@ lerobot = [
 lerobot_0_7 = [
     "lerobot[fineart_vla]==0.7.1; python_version >= '3.12'",
     "torch>=2.11",
+    # The message processors of FineART-VLA import `lerobot.datasets`, which needs `datasets`.
+    "datasets>=4.8,<6; python_version >= '3.12'",
 ]
 molmoact2 = [
     "transformers>=5.3,<6",

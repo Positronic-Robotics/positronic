@@ -7,6 +7,7 @@ from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.factory import make_pre_post_processors
+from lerobot.processor.render_messages_processor import RenderRuntimeMessagesStep
 from lerobot.utils.constants import ACTION as LEROBOT_ACTION
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE, TASK
 
@@ -144,3 +145,11 @@ def test_a_call_with_no_task_asks_for_no_subtask(act_checkpoint, subtasks):
     model = LerobotModel(act_checkpoint, 'cpu', subtask_interval=10.0)
     model(_obs(1.0), session_id='s')
     assert (questions, instructions) == ([], [''])
+
+
+def test_a_checkpoint_with_a_message_recipe_loads_its_processor():
+    recipe = {'messages': [{'role': 'user', 'content': '${task}', 'stream': 'low_level', 'target': False}]}
+
+    step = RenderRuntimeMessagesStep(recipe=recipe)
+
+    assert step.get_config()['recipe']['messages'][0]['content'] == '${task}'
