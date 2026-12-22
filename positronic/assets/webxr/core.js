@@ -165,8 +165,13 @@ class TrackingLosses {
   }
 }
 
-// The late frames and the frames with no head pose since the page loaded (`FRAMES_FIELD` of
-// `positronic/drivers/webxr.py`). The headset can show the room in place of a frame that the page did not draw
+// The field of a controller message with the frame counts of the page, and its fields (`FRAMES_FIELD`, `LATE_FRAMES` and
+// `POSELESS_FRAMES` of `positronic/drivers/webxr.py`)
+const FRAMES_FIELD = 'frames';
+const LATE_FRAMES = 'late';
+const POSELESS_FRAMES = 'poseless';
+
+// The late frames and the frames with no head pose since the page loaded. The headset can show the room in place of a frame that the page did not draw
 export class FrameCounts {
   // A frame is late when it comes more than this many frame times after the frame before it
   static #LATE_FRAME_TIMES = 1.5;
@@ -192,7 +197,7 @@ export class FrameCounts {
   }
 
   get counts() {
-    return { late: this.#frameRate === null ? null : this.#late, poseless: this.#poseless };
+    return { [LATE_FRAMES]: this.#frameRate === null ? null : this.#late, [POSELESS_FRAMES]: this.#poseless };
   }
 }
 
@@ -268,7 +273,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
   function sendControllers(controllers) {
     // The timestamp is on the monotonic clock of the page, so that the service can find a message that comes late
     const payload = {
-      controllers, losses: losses.count(controllers), frames: frames.counts, timestamp: performance.now()
+      controllers, losses: losses.count(controllers), [FRAMES_FIELD]: frames.counts, timestamp: performance.now()
     };
     if (controllerChannel?.isOpen) {
       controllerChannel.send(payload);
