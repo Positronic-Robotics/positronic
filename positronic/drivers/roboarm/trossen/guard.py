@@ -1,7 +1,5 @@
 """The workspace guard of the Trossen WidowX AI arm with its wxai_v0 follower gripper, from ``shared_kinematics``."""
 
-from typing import TYPE_CHECKING
-
 import numpy as np
 
 from positronic.drivers import vendor_import
@@ -9,9 +7,6 @@ from positronic.drivers import vendor_import
 from .. import keys as roboarm_keys
 from ..guard import ArmGuard, Guard, WorkspaceBox, refuse_box_past_rest, shared_attachments, shared_box
 from ..models import TROSSEN_REST_JOINTS, bundled_trossen_model
-
-if TYPE_CHECKING:
-    pass
 
 _HINT = 'Re-run with the trossen extra:\n  uv run --locked --extra trossen ...\n'
 
