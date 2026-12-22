@@ -149,6 +149,7 @@ emits absolute `JointPosition` chunks executed at RoboLab's leaderboard cadence 
 - `--model.checkpoint`: (Optional) Specific checkpoint step to load. If omitted, loads the latest checkpoint
 - `--model.license`: Set this only for the exact checkpoint that the terms cover.
   Supply the agreed identifier as one nonempty string. In a shell, quote the string as in `--model.license='"test-only#1"'`.
+  If the identifier starts with `@`, double the first `@`. For example, `--model.license='"@@terms"'` sends `@terms`.
   The server sends the string unchanged as `license` in each handshake.
   By default, the server omits this field. A client cannot set it.
   [DAgger recordings](../../dagger/README.md) store it as `inference.policy.base.server.license`.
