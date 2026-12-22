@@ -621,7 +621,7 @@ def test_a_gripper_that_closes_on_the_way_down_stops_the_arm_at_the_closed_finge
 
 
 @pytest.mark.usefixtures('fingertip_table')
-def test_a_blocking_move_stops_at_the_lowest_fingertip_of_all_openings(world):
+def test_a_blocking_move_stops_at_the_lowest_fingertip_of_all_openings(world: pimm.World):
     _, held = _moved(world, Guard(DESK), BELOW, FakeArm([0.0] * ARM + [GRIP_OPEN_M]))
     assert _tip_height(held, 0.0) == pytest.approx(0.0, abs=0.001)
 
