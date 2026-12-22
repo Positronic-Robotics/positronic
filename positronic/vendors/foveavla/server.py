@@ -56,7 +56,8 @@ def foveavla_model(foveavla_root: str, checkpoint: str, port: int, mem_fraction:
     model = FoveaVLAModel(server, infer_timeout, meta)
     try:
         server.start()
-        warmup(model, _warm_observation())
+        # FoveaVLA compiles its future box stage after it sends the actions. The second call waits for that box.
+        warmup(model, _warm_observation(), calls=2)
     except Exception:
         model.close()
         raise

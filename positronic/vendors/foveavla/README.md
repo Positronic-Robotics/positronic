@@ -16,7 +16,10 @@ around that box. The first request of a session uses the full view as its crop.
 
 ## Install
 
-Clone FoveaVLA beside the positronic checkout and install it as its README says:
+Install positronic as its [README](../../../README.md#local-installation-via-uv) says, with its `uv venv -p 3.11` step.
+Without that step `uv sync` fails on a new Ubuntu 24.04: its own Python has no headers, which `evdev` needs to compile.
+
+Then clone FoveaVLA beside the positronic checkout and install it as its README says:
 
 ```bash
 git clone https://github.com/Stanford-TML/FoveaVLA.git ../FoveaVLA
@@ -39,6 +42,8 @@ The server serves the positronic WebSocket wire on port 8000. `--model.foveavla_
 `checkpoints/foveavla_single`). `--model.port` is the port of FoveaVLA's server (default: 8002).
 `--model.mem_fraction` is the part of the GPU that JAX takes (default: 0.7); the depth stage uses the rest.
 FoveaVLA's server binds every interface at its port, so block that port from other hosts.
+The start fails where another process holds that port, such as a FoveaVLA server that outlived a killed positronic
+server.
 
 ## What the rig sends
 

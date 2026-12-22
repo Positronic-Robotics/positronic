@@ -12,7 +12,8 @@ from positronic.policy.needs import stated_needs
 from positronic.policy.remote import declared_stack
 from positronic.policy.tests.fakes import DueAnswer
 from positronic.vendors import foveavla
-from positronic.vendors.foveavla import codecs, server
+from positronic.vendors.foveavla import Stage, codecs, server
+from positronic.vendors.foveavla.tests.test_model import FakeFoveaVLA, FakeServer, box
 
 
 @pytest.mark.parametrize('name', sorted(server.COMMANDS))
@@ -27,15 +28,24 @@ def test_each_command_builds_a_deployment_that_asks_for_the_right_view_and_the_c
     assert {right_view, keys.camera_meta_of(keys.EXTERIOR_IMAGE)} <= set(needs)
 
 
-def test_the_server_warms_the_model_up_with_both_views_of_a_stereo_camera(monkeypatch: pytest.MonkeyPatch):
-    warmed = []
+@pytest.fixture
+def warmed(monkeypatch: pytest.MonkeyPatch) -> FakeFoveaVLA:
+    """The connection that the model used while the server loaded it."""
+    fake = FakeServer(*[box(0.4, 0.4, 0.5, 0.5)] * 8)
     monkeypatch.setattr(server.FoveaVLAServer, 'start', lambda self: None)
-    monkeypatch.setattr(server, 'warmup', lambda model, obs: warmed.append(obs))
-
+    monkeypatch.setattr(server.FoveaVLAServer, 'dial', lambda self: fake.dial())
     server.foveavla_model.instantiate().close()
+    [connection] = fake.connections
+    return connection
 
+
+def test_the_server_warms_the_model_up_with_both_views_of_a_stereo_camera(warmed: FakeFoveaVLA):
     width, height = foveavla.STEREO_SIZE
-    assert [request[foveavla.RIGHT_RGB].shape for request in warmed] == [(height, width, 3)]
+    assert {request[foveavla.RIGHT_RGB].shape for request in warmed.requests} == {(height, width, 3)}
+
+
+def test_the_model_is_ready_only_after_foveavla_answered_a_future_box(warmed: FakeFoveaVLA):
+    assert Stage.FUTURE_BOX in warmed.read
 
 
 @pytest.mark.parametrize('version', [ProtocolVersion.V2, ProtocolVersion.V3])

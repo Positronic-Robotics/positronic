@@ -36,14 +36,20 @@ def run_with_progress(fn: Callable[[], Any], description: str) -> Any:
         ticker.join()
 
 
-def warmup(policy: Model, obs: dict[str, Any]) -> None:
-    """Run one inference through ``policy``, so a backend's first-call cost is paid before it serves.
+def warmup(policy: Model, obs: dict[str, Any], calls: int = 1) -> None:
+    """Run ``calls`` inferences of one session through ``policy``, so a backend's first-call cost is paid before it
+    serves.
 
     ``obs`` has to be an observation the loaded backend accepts.
     """
     session_id = uuid4().hex
+
+    def infer() -> None:
+        for _ in range(calls):
+            policy(obs, session_id=session_id)
+
     try:
-        run_with_progress(lambda: policy(obs, session_id=session_id), 'Running warmup inference')
+        run_with_progress(infer, 'Running warmup inference')
     finally:
         cleanup = policy.end_session(session_id)
         if cleanup is not None:
