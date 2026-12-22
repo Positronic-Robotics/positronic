@@ -45,6 +45,7 @@ from .guard import (
     shared_gripper,
     workspace_bounds_meta,
 )
+from .idle_park import IdleTimer
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -1165,7 +1166,7 @@ class _Brakes:
         self._clock = clock
         self._after_idle_s = after_idle_s
         self._closed = False
-        self._idle_since = clock.now()
+        self._idle = IdleTimer(clock.now())
 
     def close(self) -> None:
         """Halt the control loop and lock the brakes."""
@@ -1178,7 +1179,7 @@ class _Brakes:
     def record_opened(self) -> None:
         """Record brakes that ``Desk.prepare()`` opened, and count the idle time from now."""
         self._closed = False
-        self._idle_since = self._clock.now()
+        self._idle.commanded(self._clock.now())
 
     @contextlib.contextmanager
     def opened(self) -> Iterator[None]:
@@ -1192,7 +1193,7 @@ class _Brakes:
         try:
             yield
         finally:
-            self._idle_since = self._clock.now()
+            self._idle.commanded(self._clock.now())
 
     def close_if_idle(self, goal: pf.Goal) -> None:
         """Close the brakes once the idle time passes with the arm at rest. A close that fails ends the driver's control
@@ -1204,9 +1205,9 @@ class _Brakes:
         if self._closed or self._session.desk is None or self._after_idle_s is None:
             return
         if goal.status == pf.GoalStatus.IN_FLIGHT:
-            self._idle_since = self._clock.now()
+            self._idle.commanded(self._clock.now())
             return
-        if self._clock.now() - self._idle_since < self._after_idle_s:
+        if not self._idle.due(self._clock.now(), self._after_idle_s):
             return
         logger.info(f'No command and no move for {self._after_idle_s}s, closing the brakes')
         try:
