@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, runtime_check
 import numpy as np
 
 import pimm
+from pimm.logging import LogEvery
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -536,7 +537,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._follow_cut_counted = False  # whether the guard counted a cut of the followed joints since a command
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
         self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
-        self._warned_at = -np.inf  # when a target out of reach was last logged
+        self._out_of_reach = LogEvery(logger, clock, self._LOG_EVERY_S)
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
         self.meta_out = meta_out
@@ -883,7 +884,13 @@ class _Arm(DriverRun[command.CommandType]):
             self._servo_step(goal, grip, receipt)
             return
         follow = self._follow or PoseFollow(
-            self._kin, *self._joint_range, self._stream, self.clock, self._TUCK, self._blocked, self._warn_out_of_reach
+            self._kin,
+            *self._joint_range,
+            self._stream,
+            self.clock,
+            self._TUCK,
+            self._blocked,
+            lambda warning: self._out_of_reach.warning(warning, key='out of reach'),
         )
         if follow is not self._follow or receipt is not None:
             self._follow_cut_counted = False
@@ -900,13 +907,6 @@ class _Arm(DriverRun[command.CommandType]):
     # A folded turn folds the arm to joints 2 to 6 of _TUCK, which keep every point of the arm within 0.21 m of the
     # axis of joint 1
     _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
-
-    def _warn_out_of_reach(self, warning: str) -> None:
-        """Log ``warning`` of a followed target out of reach, at most each ``_LOG_EVERY_S``."""
-        now = self.clock.now()
-        if now - self._warned_at >= self._LOG_EVERY_S:
-            logger.warning(warning)
-            self._warned_at = now
 
     def _unblocked(self, q: np.ndarray) -> bool:
         return not self._blocked(q)
