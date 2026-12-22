@@ -16,8 +16,7 @@ around that box. The first request of a session uses the full view as its crop.
 
 ## Install
 
-Install positronic as its [README](../../../README.md#local-installation-via-uv) says, with its `uv venv -p 3.11` step.
-Without that step `uv sync` fails on a new Ubuntu 24.04: its own Python has no headers, which `evdev` needs to compile.
+Install positronic as its [README](../../../README.md#local-installation-via-uv) says.
 
 Then clone FoveaVLA beside the positronic checkout and install it as its README says:
 
