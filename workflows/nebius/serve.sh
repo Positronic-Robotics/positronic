@@ -80,7 +80,6 @@ GRPC_CONFIG=positronic.offboard.server.grpc
 case "$VENDOR" in
   lerobot_0_3_3) IMAGE="positro/positronic:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra lerobot_0_3_3 python) ;;
   lerobot)       IMAGE="positro/positronic:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra lerobot python) ;;
-  # FineART-VLA reads the gated PaliGemma tokenizer from the Hub.
   lerobot_0_7)   IMAGE="positro/positronic:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra lerobot_0_7 python)
                  ENV_FLAGS=("${HF_ENV_FLAGS[@]}") ;;
   # openpi.server imports `openpi_client` at module top → needs --extra openpi
