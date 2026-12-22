@@ -23,18 +23,6 @@ def _not_available(what: str, does_not: str) -> CommandFailed:
     return CommandFailed(f'{what}: not available: this platform does not {does_not}', Fault.PLATFORM)
 
 
-@contextmanager
-def _needs_route(client: PlatformClient, run: SubmissionId, what: str, does_not: str) -> Iterator[None]:
-    """Tell a platform that lacks the route apart from one that does not hold `run`: both answer 404."""
-    try:
-        yield
-    except PlatformError as exc:
-        if exc.http_status != HTTPStatus.NOT_FOUND:
-            raise
-        client.get_submission(run)
-        raise _not_available(what, does_not) from exc
-
-
 def _row_of(client: PlatformClient, run: SubmissionId) -> SubmissionListRow:
     """The row of `run`, which holds the addresses of its pages."""
     row = client.get_submission(run).summary
@@ -62,6 +50,18 @@ def _pick(versions: list[ReportVersion], named: ReportVersionId | None) -> Repor
     if found is None:
         raise CommandFailed(f'this run has no report {named!r}: `positronic eval report` lists them', Fault.CALLER)
     return found
+
+
+@contextmanager
+def _needs_route(client: PlatformClient, run: SubmissionId, what: str, does_not: str) -> Iterator[None]:
+    """Tell a platform that lacks the route apart from one that does not hold `run`: both answer 404."""
+    try:
+        yield
+    except PlatformError as exc:
+        if exc.http_status != HTTPStatus.NOT_FOUND:
+            raise
+        client.get_submission(run)
+        raise _not_available(what, does_not) from exc
 
 
 def _document(client: PlatformClient, run: SubmissionId, version: ReportVersion) -> str:
