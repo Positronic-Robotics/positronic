@@ -232,7 +232,7 @@ ADDRESS_OF_WIRE: dict[Wire, type[EndpointAddress]] = {
 REVEAL_SECRETS = 'reveal_secrets'
 
 
-def _dumped(secret: SecretStr, info: SerializationInfo) -> str:
+def dump_secret(secret: SecretStr, info: SerializationInfo) -> str:
     """`secret` as a JSON dump writes it: plaintext under `REVEAL_SECRETS`, masked in every other dump."""
     return secret.get_secret_value() if (info.context or {}).get(REVEAL_SECRETS) else str(secret)
 
@@ -253,7 +253,7 @@ class RegistryCredential(BaseModel):
 
     @model_serializer(mode='plain', when_used='json')
     def _dump(self, info: SerializationInfo) -> dict[str, str]:
-        return {'username': self.username, 'password': _dumped(self.password, info)}
+        return {'username': self.username, 'password': dump_secret(self.password, info)}
 
 
 class RegistryCredentialFile(BaseModel):
@@ -593,7 +593,7 @@ class Endpoint(_EndpointBase):
 
     @field_serializer('auth_token', when_used='json')
     def _dump_token(self, token: SecretStr | None, info: SerializationInfo) -> str | None:
-        return None if token is None else _dumped(token, info)
+        return None if token is None else dump_secret(token, info)
 
     @property
     def states_an_image_credential(self) -> bool:

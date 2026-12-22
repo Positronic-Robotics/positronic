@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import unicodedata
 from typing import Annotated
+from uuid import uuid4
 
 from platform_client.boards import BoardRef
+from platform_client.enums import ShareKind
 from platform_client.ids import (
     CouponCode,
     LeaderboardVersionId,
@@ -18,13 +20,15 @@ from platform_client.ids import (
     PackageId,
     PurchaseId,
     ReportVersionId,
+    ShareId,
     SubmissionId,
     TransactionKey,
 )
 from platform_client.leaderboards import LeaderboardRef, LeaderboardTag, LeaderboardTaskId
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from positronic_evals.evals import EvalRef
-from pydantic import AfterValidator, BaseModel, Field
+from positronic_evals.slug import Slugged
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field
 
 TEAM_NAME_MAX_CHARACTERS = 64
 TEAM_NAME_RULE = (
@@ -119,6 +123,47 @@ class SubmissionReplayQuery(BaseModel):
     episode: int | None = Field(default=None, gt=0)
 
 
+def new_transaction_key() -> TransactionKey:
+    return TransactionKey(str(uuid4()))
+
+
+class ShareCreateRequest(BaseModel):
+    """`shares.create` — a link to the report `report_version`, to a replay, or to the `episode` of a replay.
+
+    `eval` names an eval of a submission of several, for a replay and for an episode. With no `ends_at`, the platform
+    gives the end. Each request makes its own `transaction_key`. Send the same request again after a 502, a 503 or no
+    answer: the platform then answers the link that it made first.
+    """
+
+    model_config = INPUT_MODEL_CONFIG
+
+    transaction_key: TransactionKey = Field(default_factory=new_transaction_key, min_length=1)
+    submission_id: SubmissionId
+    kind: Slugged[ShareKind]
+    report_version: ReportVersionId | None = None
+    eval: EvalRef | None = None
+    episode: int | None = Field(default=None, gt=0)
+    ends_at: AwareDatetime | None = None
+
+
+class ShareListQuery(BaseModel):
+    """`shares.list` — the links after the link `after`, newest first, of one submission or of each."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    submission_id: SubmissionId | None = None
+    after: ShareId | None = None
+    limit: int | None = Field(default=None, gt=0)
+
+
+class ShareRevokeRequest(BaseModel):
+    """`shares.revoke`."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: ShareId
+
+
 class RankingsQuery(BaseModel):
     """`rankings.get` — one board by slug."""
 
@@ -186,6 +231,17 @@ class BillingPurchaseListQuery(BaseModel):
     org: OrgSlug = Field(min_length=1)
     after: PurchaseId | None = Field(default=None, min_length=1)
     limit: PurchasePageLimit = DEFAULT_PURCHASE_PAGE_SIZE
+
+
+class BillingLedgerListQuery(BaseModel):
+    """`billing.ledger.list` — the entries before the entry `before`, newest first. A `limit` above the cap of the
+    platform is clamped to it."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    org: OrgSlug = Field(min_length=1)
+    before: int | None = Field(default=None, gt=0)
+    limit: int | None = Field(default=None, gt=0)
 
 
 class BillingPurchaseGetQuery(BaseModel):

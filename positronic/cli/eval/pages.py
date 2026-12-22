@@ -2,36 +2,36 @@
 
 import sys
 import webbrowser
-from collections.abc import Iterator
-from contextlib import contextmanager
-from http import HTTPStatus
 from pathlib import Path
 
 import configuronic as cfn
 from platform_client.client import PlatformClient
-from platform_client.errors import PlatformError
 from platform_client.ids import ReportVersionId, SubmissionId
 from platform_client.responses import ReportVersion, SubmissionEpisode, SubmissionEpisodesResponse, SubmissionListRow
 from positronic_evals.evals import EvalRef
 from pydantic import TypeAdapter
 
-from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_count, parse_id, refusing_bad_input
+from positronic.cli.account.gateway import (
+    CommandFailed,
+    Fault,
+    gateway,
+    needs_route,
+    not_available,
+    parse_count,
+    parse_id,
+    refusing_bad_input,
+)
 
 
-def _not_available(what: str, does_not: str) -> CommandFailed:
-    """The failure of a command that needs what an older platform does not do."""
-    return CommandFailed(f'{what}: not available: this platform does not {does_not}', Fault.PLATFORM)
-
-
-def _row_of(client: PlatformClient, run: SubmissionId) -> SubmissionListRow:
+def row_of(client: PlatformClient, run: SubmissionId) -> SubmissionListRow:
     """The row of `run`, which holds the addresses of its pages."""
     row = client.get_submission(run).summary
     if row is None:
-        raise _not_available('pages', 'list the pages of a run')
+        raise not_available('pages', 'list the pages of a run')
     return row
 
 
-def _named_version(token: object) -> ReportVersionId | None:
+def named_version(token: object) -> ReportVersionId | None:
     """The report version that a flag names. None names the latest one: no value, or the bare flag."""
     if token is None or token is True:
         return None
@@ -40,7 +40,7 @@ def _named_version(token: object) -> ReportVersionId | None:
     raise CommandFailed(f'{token!r} is no report id: `positronic eval report` lists them', Fault.USAGE)
 
 
-def _pick(versions: list[ReportVersion], named: ReportVersionId | None) -> ReportVersion:
+def pick_version(versions: list[ReportVersion], named: ReportVersionId | None) -> ReportVersion:
     """The version that `named` names, else the latest."""
     if not versions:
         raise CommandFailed('this run has no delivered report', Fault.CALLER)
@@ -50,18 +50,6 @@ def _pick(versions: list[ReportVersion], named: ReportVersionId | None) -> Repor
     if found is None:
         raise CommandFailed(f'this run has no report {named!r}: `positronic eval report` lists them', Fault.CALLER)
     return found
-
-
-@contextmanager
-def _needs_route(client: PlatformClient, run: SubmissionId, what: str, does_not: str) -> Iterator[None]:
-    """Tell a platform that lacks the route apart from one that does not hold `run`: both answer 404."""
-    try:
-        yield
-    except PlatformError as exc:
-        if exc.http_status != HTTPStatus.NOT_FOUND:
-            raise
-        client.get_submission(run)
-        raise _not_available(what, does_not) from exc
 
 
 def _write(document: str, target: Path, what: str) -> None:
@@ -90,7 +78,7 @@ def report(
     the list as JSON.
     """
     run = parse_id(id, SubmissionId)
-    named = _named_version(version)
+    named = named_version(version)
     if output is True:
         raise CommandFailed('--output names a file: pass --output=<file>', Fault.USAGE)
     target = Path(str(output)).expanduser() if output is not None else None
@@ -102,17 +90,17 @@ def report(
         raise CommandFailed('--interim needs --output=<file>', Fault.USAGE)
     with gateway(platform_url, refusal_as_json=json) as client:
         if interim and target is not None:
-            with _needs_route(client, run, 'report', 'serve an interim report'):
+            with needs_route('report', 'serve an interim report', read_subject=lambda: client.get_submission(run)):
                 document = client.get_interim_report(run)
             _write(document, target, 'interim report')
             return
-        versions = _row_of(client, run).report_versions
+        versions = row_of(client, run).report_versions
         if target is not None:
-            picked = _pick(versions, named)
+            picked = pick_version(versions, named)
             missing = ('report', 'serve the document of this report')
             if picked.id is None:
-                raise _not_available(*missing)
-            with _needs_route(client, run, *missing):
+                raise not_available(*missing)
+            with needs_route(*missing, read_subject=lambda: client.get_submission(run)):
                 document = client.get_report(run, picked.id)
             _write(document, target, f'report {picked.id}')
             return
@@ -130,7 +118,7 @@ def report(
 
 
 def _episodes_of(client: PlatformClient, run: SubmissionId) -> SubmissionEpisodesResponse:
-    with _needs_route(client, run, 'episodes', 'list the episodes of a run'):
+    with needs_route('episodes', 'list the episodes of a run', read_subject=lambda: client.get_submission(run)):
         return client.list_episodes(run)
 
 
@@ -178,6 +166,16 @@ def _pick_episode(listed: list[SubmissionEpisode], number: int, named: EvalRef |
     return found[0]
 
 
+def named_eval(token: object) -> EvalRef | None:
+    """The eval that `--eval` names."""
+    if token is None:
+        return None
+    if not isinstance(token, str):
+        raise CommandFailed(f'{token!r} is no eval name: pass --eval=<eval>', Fault.USAGE)
+    with refusing_bad_input():
+        return EvalRef(token)
+
+
 @cfn.config()
 def open_page(
     id: str, report: object = None, episode: object = None, eval: object = None, platform_url: str | None = None
@@ -188,25 +186,22 @@ def open_page(
     one episode, and `--eval` names its eval where the run has several.
     """
     run = parse_id(id, SubmissionId)
-    named = _named_version(report)
+    named = named_version(report)
     number = parse_count(episode, '--episode') if episode is not None else None
-    if eval is not None and not isinstance(eval, str):
-        raise CommandFailed(f'{eval!r} is no eval name: pass --eval=<eval>', Fault.USAGE)
-    with refusing_bad_input():
-        named_eval = EvalRef(eval) if eval is not None else None
+    of_eval = named_eval(eval)
     if report is not None and episode is not None:
         raise CommandFailed('--report and --episode each name one page: pass one of them', Fault.USAGE)
     if eval is not None and episode is None:
         raise CommandFailed('--eval names the eval of an episode: pass --episode=<number>', Fault.USAGE)
     with gateway(platform_url) as client:
         if number is not None:
-            page = _pick_episode(_episodes_of(client, run).episodes, number, named_eval)
+            page = _pick_episode(_episodes_of(client, run).episodes, number, of_eval)
         elif report is not None:
-            page = _pick(_row_of(client, run).report_versions, named)
+            page = pick_version(row_of(client, run).report_versions, named)
         else:
-            page = _row_of(client, run)
+            page = row_of(client, run)
     if page.console_url is None:
-        raise _not_available('address', 'give a console address for this page')
+        raise not_available('address', 'give a console address for this page')
     print(page.console_url)
     if not webbrowser.open(page.console_url):
         print('no browser opened: open the address yourself', file=sys.stderr)

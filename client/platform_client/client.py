@@ -22,7 +22,14 @@ from typing import Any, ClassVar, Self, TypeVar
 import httpx
 from packaging.version import InvalidVersion, Version
 from platform_client import routes
-from platform_client.billing import BillingAccount, CouponRedemption, PurchaseListResponse, PurchaseView
+from platform_client.billing import (
+    BillingAccount,
+    CouponRedemption,
+    CreditExpiry,
+    LedgerListResponse,
+    PurchaseListResponse,
+    PurchaseView,
+)
 from platform_client.boards import BoardRef
 from platform_client.catalog import EmbodimentListResponse, EvalListResponse, TaskListResponse
 from platform_client.errors import PlatformError
@@ -35,6 +42,7 @@ from platform_client.ids import (
     OrgSlug,
     PurchaseId,
     ReportVersionId,
+    ShareId,
     SubmissionId,
 )
 from platform_client.leaderboards import (
@@ -51,6 +59,7 @@ from platform_client.leaderboards import (
 )
 from platform_client.requests import (
     DEFAULT_PURCHASE_PAGE_SIZE,
+    BillingLedgerListQuery,
     BillingOrgQuery,
     BillingPurchaseCreateRequest,
     BillingPurchaseGetQuery,
@@ -63,6 +72,9 @@ from platform_client.requests import (
     LeaderboardQuery,
     RankingsQuery,
     RegisterRequest,
+    ShareCreateRequest,
+    ShareListQuery,
+    ShareRevokeRequest,
     SubmissionArtifactsQuery,
     SubmissionGetQuery,
     SubmissionInterimReportQuery,
@@ -84,7 +96,9 @@ from platform_client.responses import (
     SubmissionEpisodesResponse,
     SubmissionListResponse,
     SubmissionView,
+    UserSettings,
 )
+from platform_client.shares import ShareListResponse, ShareView
 from platform_client.terms import (
     AcceptTermsRequest,
     Program,
@@ -248,6 +262,13 @@ class PlatformClient:
     def me(self) -> MeResponse:
         return self._get(routes.USERS_ME, MeResponse)
 
+    def user_settings(self) -> UserSettings:
+        return self._get(routes.USERS_SETTINGS_GET, UserSettings)
+
+    def set_user_settings(self, settings: UserSettings) -> UserSettings:
+        """Change the settings of the caller, and answer the settings that the platform holds then."""
+        return self._post(routes.USERS_SETTINGS_SET, settings, UserSettings)
+
     def program_terms(self, program: Program) -> Terms | None:
         """The current terms of `program`, or None where it has none. It sends no key."""
         return self._get(routes.TERMS_GET, TermsResponse, query=ProgramQuery(program=program), auth=Auth.NONE).terms
@@ -276,6 +297,15 @@ class PlatformClient:
         """Read one history page. Pass its `next` as `after` until `next` is None."""
         query = BillingPurchaseListQuery(org=org, after=after, limit=limit)
         return self._get(routes.BILLING_PURCHASES_LIST, PurchaseListResponse, query=query)
+
+    def list_ledger(self, org: OrgSlug, *, before: int | None = None, limit: int | None = None) -> LedgerListResponse:
+        """One page of the credit ledger of `org`, newest first. Pass its `next` as `before` until `next` is None."""
+        query = BillingLedgerListQuery(org=org, before=before, limit=limit)
+        return self._get(routes.BILLING_LEDGER_LIST, LedgerListResponse, query=query)
+
+    def credit_expiry(self, org: OrgSlug) -> CreditExpiry:
+        """The available credits of `org`, and the time at which they expire."""
+        return self._get(routes.BILLING_CREDITS_EXPIRY, CreditExpiry, query=BillingOrgQuery(org=org))
 
     def redeem_coupon(self, code: CouponCode) -> CouponRedemption:
         """Add the credits of a coupon to the caller's personal organization. The platform refuses a code that is
@@ -372,6 +402,24 @@ class PlatformClient:
                 response.status_code, f'{file.host} answered HTTP {response.status_code} for a file of the replay'
             )
         return response.content
+
+    def create_share(self, request: ShareCreateRequest) -> ShareView:
+        """Make a link that opens a page of a run for a person with no account. The caller is a member of the
+        organization of the run. After a 502, a 503 or no answer, send the same `request` again."""
+        return self._post(routes.SHARES_CREATE, request, ShareView)
+
+    def list_shares(
+        self, submission_id: SubmissionId | None = None, *, after: ShareId | None = None, limit: int | None = None
+    ) -> ShareListResponse:
+        """One page of the share links of the caller's organizations, newest first, or of one submission. Pass its
+        `next` as `after` until `next` is None."""
+        query = ShareListQuery(submission_id=submission_id, after=after, limit=limit)
+        return self._get(routes.SHARES_LIST, ShareListResponse, query=query)
+
+    def revoke_share(self, share: ShareId) -> ShareView:
+        """Close a share link. The answer is `revoked` after the platform confirms that the link opens nothing. After a
+        502 or a 503 the link can still open: call this again."""
+        return self._post(routes.SHARES_REVOKE, ShareRevokeRequest(id=share), ShareView)
 
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
         return self._post(routes.SUBMISSIONS_CANCEL, request, CancelResponse)
