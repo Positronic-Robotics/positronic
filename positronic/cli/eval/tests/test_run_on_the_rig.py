@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from platform_client import routes
-from platform_client.enums import RigShape, TeleopOperator
+from platform_client.enums import TeleopOperator
 from platform_client.ids import SubmissionId
 from positronic_evals.slug import members_by_slug
 
@@ -65,7 +65,7 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
 
 
-@pytest.mark.parametrize('shape', [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot])
+@pytest.mark.parametrize('shape', ['franka', 'hexapod'])
 @pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
 def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape, operator):
     platform.answer(FILED)
@@ -377,11 +377,9 @@ def test_a_plan_file_stating_a_token_is_refused_at_it(tmp_path: Path):
     assert not [run_of_the_token for run_of_the_token in runs_of_four(ENDPOINT_TOKEN) if run_of_the_token in message]
 
 
-def test_a_plan_file_naming_the_sim_rig_shape_is_refused_with_the_shapes_it_takes(tmp_path: Path):
-    with pytest.raises(
-        CommandFailed, match=r"rig_shape: .*'franka', 'yam', 'molmospaces', 'robolab', 'abc', 'trossen' or 'yam_d405'"
-    ) as refusal:
-        read_plan(Path(a_plan_file(tmp_path, 'plan.yaml', f'rig_shape: sim\n{PLAN_YAML}')))
+def test_a_plan_file_whose_rig_shape_is_no_name_is_refused(tmp_path: Path):
+    with pytest.raises(CommandFailed, match="rig_shape: .*not a rig shape: 'two words'") as refusal:
+        read_plan(Path(a_plan_file(tmp_path, 'plan.yaml', f'rig_shape: two words\n{PLAN_YAML}')))
     assert refusal.value.fault is Fault.USAGE
 
 

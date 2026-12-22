@@ -8,6 +8,7 @@ rows it is stored in.
 
 from __future__ import annotations
 
+import copy
 from enum import IntEnum
 
 import pytest
@@ -108,17 +109,6 @@ REQUEST_TYPE_VALUES = {'INVALID': 0, 'nebius_competition': 1, 'private_eval': 2}
 
 EXECUTOR_VALUES = {'INVALID': 0, 'sim': 1, 'rig': 2}
 
-RIG_SHAPE_VALUES = {
-    'INVALID': 0,
-    'franka': 1,
-    'yam': 2,
-    'molmospaces': 4,
-    'robolab': 5,
-    'abc': 6,
-    'trossen': 7,
-    'yam_d405': 8,
-}
-
 START_POSE_VALUES = {
     'INVALID': 0,
     'nominal': 1,
@@ -151,7 +141,6 @@ PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (CameraVantage, CAMERA_VANTAGE_VALUES),
     (RequestType, REQUEST_TYPE_VALUES),
     (Executor, EXECUTOR_VALUES),
-    (RigShape, RIG_SHAPE_VALUES),
     (StartPose, START_POSE_VALUES),
     (TeleopOperator, TELEOP_OPERATOR_VALUES),
 ]
@@ -200,25 +189,19 @@ def test_billing_modes_keep_the_stored_numbers_and_publish_unambiguous_names():
     }
 
 
-def test_rig_shapes_keep_their_stored_numbers_and_leave_the_retired_number_unread():
-    assert RigShape(1) is RigShape.franka
-    assert RigShape(2) is RigShape.yam
-    with pytest.raises(ValueError, match='3 is not a valid RigShape'):
-        RigShape(3)
-    assert set(members_by_slug(RigShape)) == {'franka', 'yam', 'molmospaces', 'robolab', 'abc', 'trossen', 'yam_d405'}
+def test_a_known_rig_shape_is_its_constant_and_equals_its_name():
+    assert RigShape('yam_d405') is RigShape.yam_d405
+    assert copy.deepcopy(RigShape.yam_d405) is RigShape.yam_d405
+    assert RigShape.yam_d405 == 'yam_d405'
+    assert RigShape.yam_d405.name == 'yam_d405'
 
 
-def test_a_real_robot_is_every_rig_shape_but_a_simulator_and_the_unread_shape():
-    assert {shape for shape in RigShape if shape.is_real_robot} == {
-        RigShape.franka,
-        RigShape.yam,
-        RigShape.trossen,
-        RigShape.yam_d405,
-    }
+def test_a_rig_shape_takes_a_name_this_client_has_never_seen():
+    assert RigShape('hexapod') == RigShape('hexapod')
+    assert f'{RigShape("hexapod")}' == 'hexapod'
 
 
-def test_the_d405_yam_has_the_arms_of_the_yam_and_each_other_shape_its_own():
-    assert RigShape.yam_d405.arms is RigShape.yam
-    assert {shape: shape.arms for shape in RigShape if shape is not RigShape.yam_d405} == {
-        shape: shape for shape in RigShape if shape is not RigShape.yam_d405
-    }
+@pytest.mark.parametrize('value', ['', 'two words'])
+def test_a_value_that_is_no_name_is_no_rig_shape(value: str):
+    with pytest.raises(ValueError, match='not a rig shape'):
+        RigShape(value)
