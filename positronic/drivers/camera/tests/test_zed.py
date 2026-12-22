@@ -12,6 +12,7 @@ import typing
 from contextlib import nullcontext
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -1037,6 +1038,16 @@ def test_a_camera_whose_retrieves_take_most_of_the_frame_period_sends_each_image
     times = _frame_times(frames)
     assert len(times) > 50 and np.diff(times) == pytest.approx(1 / 30)
     assert _frame_times(pairs) == times
+
+
+def test_the_camera_runs_opencv_on_one_thread(zed_module: types.ModuleType):
+    clock, frames = MockClock(), RecordingEmitter()
+    loop = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames).run(StopFlag(), clock)
+    cv2.setNumThreads(4)
+
+    _drive(loop, clock, until=0.1)
+
+    assert _frame_times(frames) and cv2.getNumThreads() == 1
 
 
 @pytest.mark.parametrize(('lost_at', 'images_stop_at'), [(LOST_AT, NEVER), (NEVER, LOST_AT)], ids=['lost', 'no_image'])
