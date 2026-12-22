@@ -1,6 +1,6 @@
 #useTouch, #touch button { border: 0; border-radius: 12px; padding: 8px; background: #294356; color: white; font: 600 15px system-ui; min-height: 44px; }
 #useTouch { margin-top: 12px; padding-inline: 18px; background: #086553; }
-body.xr-active #useTouch, body.touch header > :not(#not-paired) { display: none; }
+body.touch > canvas, body.xr-active #useTouch, body.touch header > :not(#not-paired) { display: none; }
 body.touch { background: #0d1924; color: white; font-family: system-ui; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 body.touch, #touch, .touch .panel, #touch section { display: grid; gap: 8px; min-height: 0; min-width: 0; }
 body.touch { height: 100dvh; box-sizing: border-box; grid-template-rows: 1fr auto; padding: max(8px, env(safe-area-inset-top)) 12px max(8px, env(safe-area-inset-bottom)); }

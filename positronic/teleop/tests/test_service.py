@@ -3397,7 +3397,7 @@ def test_only_one_arm_with_a_clutch_allows_touch(
 ):
     connection = connect(socket_path, session_query(**settings))
     _until_phase(service, Phase.READY_WAIT)
-    assert service.state().single_arm_clutch is allowed
+    assert (service.state().touch_trial is not None) is allowed
     service.cancel_ready_wait()
     connection.close()
 
@@ -3408,9 +3408,125 @@ def test_touch_cannot_drive_a_leader_arm(socket_path: Path, connect: Callable[..
     ) as service:
         connection = connect(socket_path)
         _until_phase(service, Phase.READY_WAIT)
-        assert not service.state().single_arm_clutch
+        assert service.state().touch_trial is None
         service.cancel_ready_wait()
         connection.close()
+
+
+def _touch_ready(service: TeleopService) -> str:
+    _until_phase(service, Phase.READY_WAIT)
+    trial = service.state().touch_trial
+    assert trial is not None
+    for b in [0.0, 1.0, 0.0]:
+        _take(service, replace(_buttons(b=b), touch=webxr.Touch(trial, None)))
+    return trial
+
+
+@pytest.mark.parametrize('bitrate', [None, 1_000_000], ids=['jpeg', 'h264'])
+def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
+    service: TeleopService, socket_path: Path, runtime: Executor, bitrate: int | None
+):
+    wrist, exterior = keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE
+    policy = _policy(socket_path, cameras=[wrist, exterior], video_bitrate=bitrate)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ready = pool.submit(_touch_ready, service)
+        run = runtime.start(policy)
+        assert ready.result() == service.state().touch_trial
+    image = OBS[exterior]
+
+    def observations(delivery: int) -> Iterator[dict]:
+        for n in itertools.count():
+            yield {
+                **OBS,
+                wrist: image.copy(),
+                keys.camera_output(wrist, keys.DELIVERY): delivery,
+                keys.camera_output(exterior, keys.DELIVERY): n,
+            }
+
+    try:
+        start = service.shown_image_count()
+        _drive_until(run, lambda _: service.shown_image_count() > start, obs=observations(1))
+        _drive(run, 0.3, obs=observations(1))
+        assert service.shown_image_count() == start + 1
+        assert service.camera_feeds()[wrist].age_sec > service.camera_feeds()[exterior].age_sec
+        _drive_until(run, lambda _: service.shown_image_count() > start + 1, obs=observations(2))
+        assert service.shown_image_count() == start + 2
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize('release', ['null', 'loss', 'stop', 'camera'])
+@pytest.mark.parametrize('active', [True, False], ids=['moving', 'queued'])
+def test_touch_release_before_the_next_frame_cancels_control_until_a_new_press(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], release: str, active: bool
+):
+    cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
+    connection = connect(socket_path, session_query(cameras=cameras))
+    trial = _touch_ready(service)
+    connection.wait_open()
+    frame = {
+        **CLOSED_REQUEST,
+        **{camera: encode_jpeg(OBS[keys.EXTERIOR_IMAGE]) for camera in cameras},
+        **{keys.camera_output(camera, keys.DELIVERY): 1 for camera in cameras},
+    }
+    assert connection.frame(frame) == {}
+    touch = webxr.Touch(trial, service.shown_image_count())
+    assert service.state().touch_grip == pytest.approx(0.8)
+    _take(service, replace(_buttons(trigger=0.8, a=1), touch=touch))
+    if active:
+        assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.8)
+    if release == 'null':
+        service.take_sample({}, {})
+    elif release == 'stop':
+        _take(service, replace(_buttons(), touch=webxr.Touch(trial, None)))
+    elif release == 'camera':
+        service.choose_camera(keys.WRIST_IMAGE)
+    losses = int(release == 'loss')
+    _take(service, replace(_buttons(losses=losses), touch=touch))
+    assert connection.frame(frame) == {}
+    assert not service.state().control
+    if release == 'camera':
+        frame[keys.camera_output(keys.WRIST_IMAGE, keys.DELIVERY)] = 2
+        assert connection.frame(frame) == {}
+        touch = webxr.Touch(trial, service.shown_image_count())
+    _take(service, replace(_buttons(a=1, losses=losses, trigger=0.8), touch=touch))
+    assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.8)
+    _take(service, replace(_buttons(losses=losses), touch=touch))
+    assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize('params', [{}, {'operator_position': None}, {'takeover': True}, {'arms': 'BIMANUAL'}])
+def test_touch_ready_from_an_old_trial_cannot_start_a_new_one(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], params: dict[str, Any]
+):
+    old = connect(socket_path)
+    trial = _touch_ready(service)
+    old.wait_open()
+    old.close()
+    _until_cleared(service)
+    new = connect(socket_path, session_query(**params))
+    _until_phase(service, Phase.READY_WAIT)
+    for b in [0.0, 1.0, 0.0, 1.0]:
+        _take(service, replace(_buttons(b=b), touch=webxr.Touch(trial, None)))
+    service.cancel_ready_wait()
+    with pytest.raises(RuntimeError, match='cancelled the trial'):
+        new.wait_open()
+
+
+def test_a_give_up_hold_on_a_frozen_phone_ends_the_trial_with_an_unseen_approval(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = connect(socket_path)
+    trial = _touch_ready(service)
+    connection.wait_open()
+    request = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert connection.frame(request) == {}
+    held = replace(_buttons(stick=1), touch=webxr.Touch(trial, None))
+    _take(service, held)
+    assert connection.frame(request) == {}
+    time.sleep(HOLD_SEC + 0.02)
+    _take(service, held)
+    assert connection.frame(request) == {END: PolicyEnd.GIVE_UP.value}
 
 
 def _stereo_pair(left: int, right: int) -> np.ndarray:
@@ -4640,7 +4756,7 @@ def test_the_pages_name_the_routes_the_page_state_fields_and_the_input_fields_of
     phone = Path(package_assets_path('assets/webxr_phone/index.html')).read_text()
     touch = Path(package_assets_path('assets/webxr_phone/touch.js')).read_text()
     routes_and_inputs = [STATE_PATH, INPUT_PATH, command.HEADSET_CAMERA, command.TEXT_ONLY, command.TASK_HIDDEN]
-    phone_only = {'single_arm_clutch', 'shown_image_count'}
+    phone_only = {'touch_trial', 'touch_grip', 'shown_image_count'}
     contract = [*routes_and_inputs, *(command.PageState.__dataclass_fields__.keys() - phone_only), *Phase]
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
     assert all(f"'{name}'" in touch for name in (INPUT_PATH, command.HEADSET_CAMERA))
@@ -4783,7 +4899,7 @@ _PHONE = (
     globalThis.setInterval = fn => { tick = fn; };
     globalThis.setTimeout = fn => { poll = fn; };
     const state = {
-      phase: 'ready_wait', single_arm_clutch: true, control: false, tracked: true,
+      phase: 'ready_wait', touch_trial: 'trial1', touch_grip: 0, control: false, tracked: true,
       shown: 'main', cameras: ['main', 'wrist'], shown_image_count: 0,
     };
     globalThis.fetch = async () => ({ok: true, json: async () => ({...state})});
@@ -4806,11 +4922,18 @@ _PHONE = (
     await import('data:text/javascript,' + encodeURIComponent(code));
     socket.onmessage({data: JSON.stringify({webrtc: {type: 'ice_servers', iceServers: []}})});
     get('useTouch').onclick();
+    const timing = data => channels.timing.onmessage({data: JSON.stringify(data)});
+    timing({pong: 0, service_ms: 0});
+    const show = (frame, image) => {
+      timing({frame, image});
+      paint(now, {presentationTime: now, rtpTimestamp: frame + 12345});
+    };
+    for (const frame of [0, 31, 155]) show(frame, 0);
     const step = async (changes = {}, painted = true) => {
       now += 125;
       Object.assign(state, changes);
       await poll();
-      if (painted) paint(now);
+      if (painted) show(now * 90, painted === true ? state.shown_image_count : painted.image);
       tick();
       return sent.at(-1);
     };
@@ -4852,6 +4975,27 @@ def test_touch_waits_for_a_new_source_image_and_video_frame_after_each_camera_or
 
 
 @needs_node
+def test_delayed_video_cannot_enable_control_after_changing_the_camera():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({shown: 'wrist', shown_image_count: 4}, {image: 3});
+        await step({shown_image_count: 5}, {image: 4});
+        const old = get('btnA').disabled;
+        const fresh = await step({shown_image_count: 6, touch_grip: 0.8}, {image: 5});
+        const live = !get('btnA').disabled;
+        for (let n = 7; n < 14; n++) await step({shown_image_count: n}, {image: 5});
+        console.log(JSON.stringify({old, live, fresh, frozen:get('btnA').disabled}));
+    """
+    )
+    result = _run_page_module('core.js', script, [])
+    assert result['old'] and result['live'] and result['frozen']
+    assert result['fresh']['buttons'][Button.TRIGGER] == pytest.approx(0.8)
+    assert result['fresh']['touch'] == {'trial': 'trial1', 'image': 5}
+
+
+@needs_node
 def test_only_a_new_give_up_hold_reaches_the_service_while_video_is_frozen():
     script = (
         _PHONE
@@ -4862,7 +5006,7 @@ def test_only_a_new_give_up_hold_reaches_the_service_while_video_is_frozen():
         get('btnA').onpointerup(point(0, 0));
         await step({control: true});
         get('up').onpointerdown(point(1, 0));
-        for (let i = 0; i < 3; i++) await step();
+        for (let i = 0; i < 2; i++) await step();
         const last = sent.at(-1);
         get('btnA').onpointerdown(point(2, 0));
         get('btnB').onpointerdown(point(3, 0));
@@ -4965,7 +5109,7 @@ def test_tilt_uses_the_angle_of_each_hold_as_neutral_and_stops_on_release():
         const stopped = await step();
         get('tilt').onpointerdown(point(2, 0));
         tilt(40);
-        const next = await step();
+        const next = await step({shown_image_count: 2});
         console.log(JSON.stringify([neutral, moved, stopped, next].map(s => s.position)));
     """
     )
@@ -5013,7 +5157,7 @@ def test_a_lost_controller_channel_releases_touch_and_requires_a_new_press_on_th
         channels.controllers.readyState = 'closed';
         const release = await step();
         const waiting = await step({shown_image_count: 2});
-        const idle = await step({control: false});
+        const idle = await step({control: false, shown_image_count: 3});
         get('btnA').onpointerdown(point(2, 0));
         const pressed = await step();
         console.log(JSON.stringify({release, waiting, idle, pressed}));
@@ -5036,7 +5180,7 @@ def test_a_blur_releases_the_controller_and_cancels_old_touches():
         get('gripSlider').onpointerdown(point(2, 85));
         const moving = await step();
         window.dispatchEvent(new Event('blur'));
-        const blurred = await step({control: false, shown_image_count: 2});
+        const blurred = await step({control: false, touch_grip: moving.buttons[0], shown_image_count: 2});
         window.dispatchEvent(new Event('focus'));
         await step({shown_image_count: 3});
         await step({control: true});
@@ -5048,7 +5192,8 @@ def test_a_blur_releases_the_controller_and_cancels_old_touches():
     result = _run_page_module('core.js', script, [])
     assert result['moving']['position'][1] > 0
     assert result['blurred'] is None
-    assert result['moving'] == result['restored']
+    assert result['restored']['touch']['image'] == 3
+    assert result['moving'] | {'touch': result['restored']['touch']} == result['restored']
 
 
 def _bend_quest_trigger(cases: list[dict]) -> list[list[float]]:
@@ -6354,7 +6499,8 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'hold_sec': HOLD_SEC,
         'valid_until': None,
         'stereo': None,
-        'single_arm_clutch': False,
+        'touch_trial': None,
+        'touch_grip': None,
         'shown_image_count': 0,
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.

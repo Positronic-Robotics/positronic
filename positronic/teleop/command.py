@@ -21,6 +21,7 @@ import pimm
 import positronic.cfg.webxr
 from positronic import geom
 from positronic.drivers.roboarm.command import ControlModeType
+from positronic.drivers.webrtc import VIEW_IMAGE
 from positronic.drivers.webxr import Frontend, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
@@ -57,7 +58,8 @@ class PageState:
     valid_until: float | None = None
     # The layout of a side-by-side view, or None for a mono view
     stereo: StereoLayout | None = None
-    single_arm_clutch: bool = False
+    touch_trial: str | None = None
+    touch_grip: float | None = None
     shown_image_count: int = 0
 
     def to_json(self) -> dict[str, Any]:
@@ -163,9 +165,10 @@ class _Bridge(pimm.ControlSystem):
     def _send_view(self, image_count: int) -> None:
         if self._frontend is Frontend.PHONE:
             view = self._service.phone_view()
+            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count}))
         else:
             view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
-        self.view.emit(view.image)
+            self.view.emit(view.image)
         state, cameras = self._service.page_snapshot()
         page_state = PageState(
             state.phase,
@@ -179,7 +182,8 @@ class _Bridge(pimm.ControlSystem):
             self._service.hold_sec,
             state.valid_until,
             view.stereo,
-            state.single_arm_clutch,
+            state.touch_trial,
+            state.touch_grip,
             image_count,
         )
         self.page_state.emit(page_state.to_json())

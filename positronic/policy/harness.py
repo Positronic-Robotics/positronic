@@ -553,6 +553,7 @@ class Harness(pimm.ControlSystem):
         self._ending_fault: DeviceFault | None = None
         # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
         self._frame_ns_by_signal: dict[str, int] = {}
+        self._camera_delivery = 0
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
         # The count of the steps that the policy gave in this episode, which each sample has on ``HARNESS_STEP``. It
@@ -781,9 +782,17 @@ class Harness(pimm.ControlSystem):
                 if is_frame:
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
-                    self._obs_by_signal[name] = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
-                    if is_frame and emitted_ns is not None:
-                        self._frame_ns_by_signal[name] = emitted_ns
+                    values = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    if is_frame:
+                        # The camera can deliver identical images at the same simulation time.
+                        delivery = keys.camera_output(name, keys.DELIVERY)
+                        if delivery in values:
+                            raise ValueError(f'The camera output {delivery!r} is reserved for the delivery number')
+                        self._camera_delivery += 1
+                        values[delivery] = self._camera_delivery
+                        if emitted_ns is not None:
+                            self._frame_ns_by_signal[name] = emitted_ns
+                    self._obs_by_signal[name] = values
         if self._writer is not None:
             for name, receiver in self.privileged.items():
                 message = receiver.read()

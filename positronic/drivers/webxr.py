@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, TextIO
@@ -44,11 +44,12 @@ STATE_PATH, CONTROLLER_PATH, INPUT_PATH = '/state', '/ws', '/input'
 # the page. ``CONTROLLER_PATH`` closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``.
 PAIRING_FIELD = 'key'
 NOT_PAIRED_CODE = 1008
+PHONE_BUSY_CODE = 4001
 
 # The fields of a controller message of the page. The orientation is a wxyz quaternion. The timestamp is the time in
 # milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
-_PRESSES, _TIMESTAMP = 'presses', 'timestamp'
+_PRESSES, _TIMESTAMP, _TOUCH = 'presses', 'timestamp', 'touch'
 # The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
 # do not track a hand that the message before tracked. A page that counts no losses sends no field.
 LOSSES_FIELD = 'losses'
@@ -72,12 +73,21 @@ _HOST = '0.0.0.0'
 
 
 @dataclass(frozen=True)
+class Touch:
+    """The trial and the last live source image shown on a phone. No image while waiting or stopping."""
+
+    trial: str
+    image: int | None
+
+
+@dataclass(frozen=True)
 class ControllerButtons:
     """The value and the press count of each button of a controller, and its count of losses of tracking."""
 
     values: tuple[float, ...]
     presses: tuple[int, ...]
     losses: int = 0
+    touch: Touch | None = None
 
     def __post_init__(self) -> None:
         if len(self.presses) != len(self.values):
@@ -109,7 +119,8 @@ def parse_controller_message(
             rotation = np.array(controller[_ORIENTATION], dtype=np.float64)
             controller_positions[side] = geom.Transform3D(translation, geom.Rotation.from_quat(rotation))
             values = tuple(float(value) for value in controller[_BUTTONS])
-            buttons_dict[side] = ControllerButtons(values, tuple(controller[_PRESSES]), losses.get(side, 0))
+            touch = Touch(**controller[_TOUCH]) if _TOUCH in controller else None
+            buttons_dict[side] = ControllerButtons(values, tuple(controller[_PRESSES]), losses.get(side, 0), touch)
 
     return controller_positions, buttons_dict
 
@@ -125,7 +136,7 @@ def controller_message(
         )
     if short := {side: len(state.values) for side, state in buttons.items() if len(state.values) < _CONTROLLER_BUTTONS}:
         raise ValueError(f'a controller has at least {_CONTROLLER_BUTTONS} button values, got {short}')
-    tracked = {
+    tracked: dict[str, dict[str, Any]] = {
         side: {
             _POSITION: pose.translation.tolist(),
             _ORIENTATION: pose.rotation.as_quat.tolist(),
@@ -134,6 +145,9 @@ def controller_message(
         }
         for side, pose in positions.items()
     }
+    for side, state in buttons.items():
+        if state.touch is not None:
+            tracked[side][_TOUCH] = asdict(state.touch)
     sent = time.monotonic() * 1000 if sent_ms is None else sent_ms
     losses = {side: state.losses for side, state in buttons.items()}
     return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, LOSSES_FIELD: losses, _TIMESTAMP: sent}
@@ -770,6 +784,10 @@ class WebXR(pimm.ControlSystem):
         """``/ws``: the controller stream from the page, and the setup messages of its video with ``ice_servers``. The
         video peer of a socket closes with the socket."""
 
+        # A phone that sees another phone's Control must not lend it a pose. Both paths for controller
+        # messages belong to the one accepted socket. Headsets still allow additional viewers.
+        phone_connected = False
+
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):
             # The page gets `NOT_PAIRED_CODE` only from a close after the accept. A close before the accept gives it
@@ -778,6 +796,10 @@ class WebXR(pimm.ControlSystem):
             if not self._is_key(websocket.query_params.get(PAIRING_FIELD), key):
                 logger.warning('WebSocket connection refused: no pairing key or a wrong one')
                 await websocket.close(code=NOT_PAIRED_CODE, reason='not paired')
+                return
+            nonlocal phone_connected
+            if phone_connected:
+                await websocket.close(code=PHONE_BUSY_CODE, reason='another phone is connected')
                 return
             logger.info('WebSocket connection accepted')
             controllers = _ControllerStream(self)
@@ -793,6 +815,7 @@ class WebXR(pimm.ControlSystem):
                 self.video_h264,
             )
 
+            phone_connected = self.frontend is Frontend.PHONE
             try:
                 while not should_stop.value:
                     try:
@@ -814,6 +837,12 @@ class WebXR(pimm.ControlSystem):
                 logger.error(f'WebSocket error: {e}')
             finally:
                 await peer.close()
+                if phone_connected:
+                    # A receiver may see the new phone before it reads the release. Count that loss too.
+                    self.tracking_losses[RIGHT] += 1
+                    self.controller_positions.emit({LEFT: None, RIGHT: None})
+                    self.buttons.emit({LEFT: None, RIGHT: None})
+                    phone_connected = False
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
         files = None

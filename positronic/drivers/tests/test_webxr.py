@@ -260,9 +260,10 @@ def test_the_page_input_emits_each_object_that_a_paired_page_posts_and_refuses_a
     assert [data for _, data in inputs.emitted] == [{'headset_camera': keys.WRIST_IMAGE}, {'x': 1}]
 
 
-def test_a_controller_message_parses_back_to_its_poses_and_buttons():
+@pytest.mark.parametrize('touch', [None, webxr.Touch('trial', 41), webxr.Touch('trial', None)])
+def test_a_controller_message_parses_back_to_its_poses_and_buttons(touch: webxr.Touch | None):
     pose = Transform3D(np.array([0.1, 1.0, -0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
-    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2)
+    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2, touch=touch)
     message = webxr.controller_message({webxr.RIGHT: pose}, {webxr.RIGHT: sent})
     positions, buttons = webxr.parse_controller_message(json.loads(json.dumps(message)))
     assert positions[webxr.LEFT] is None and buttons[webxr.LEFT] is None
@@ -325,6 +326,36 @@ def _sample(x: float, sent_ms: float | None = None) -> str:
     """A page message of a right controller at ``x`` along x of the headset, sent at ``sent_ms``, or now."""
     pose = {webxr.RIGHT: Transform3D([x, 0, 0])}
     return json.dumps(webxr.controller_message(pose, {webxr.RIGHT: RELEASED}, sent_ms))
+
+
+def test_one_phone_controls_until_it_disconnects_and_sends_a_release(world: pimm.World):
+    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        url = base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED
+        with ws_client.connect(url) as first:
+            first.send(_sample(1.0))
+            with ws_client.connect(url) as second, pytest.raises(ws_exceptions.ConnectionClosed) as closed:
+                second.recv(timeout=5)
+            assert closed.value.rcvd is not None and closed.value.rcvd.code == webxr.PHONE_BUSY_CODE
+            first.send(_sample(2.0))
+        deadline = time.monotonic() + 5
+        while len(buttons.emitted) < 3:
+            assert time.monotonic() < deadline, 'the disconnected phone did not release control'
+            time.sleep(0.01)
+        with ws_client.connect(url) as replacement:
+            replacement.send(_sample(3.0))
+    assert [None if (pose := v[webxr.RIGHT]) is None else pose.translation[0] for _, v in positions.emitted] == [
+        1.0,
+        2.0,
+        None,
+        3.0,
+        None,
+    ]
+    assert buttons.emitted[2][1][webxr.RIGHT] is None
+    assert buttons.emitted[3][1][webxr.RIGHT].losses == 1
 
 
 def _assert_closed_as_not_paired(url: str) -> None:

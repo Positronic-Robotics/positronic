@@ -52,13 +52,10 @@ export function startTouch({ signaling, sendControllers }, controls) {
   const pad = get('pad'), knob = pad.querySelector('i'), tilt = get('tilt');
   root.hidden = false;
   document.body.classList.add('touch');
-  new WebRTCVideo(signaling, video, controllerChannel);
-  let frameAt = -Infinity;
-  function painted(time) {
-    frameAt = time;
-    video.requestVideoFrameCallback(painted);
-  }
-  video.requestVideoFrameCallback(painted);
+  const stream = new WebRTCVideo(signaling, video, controllerChannel);
+  // The displayed image must be newer than a recent poll on the same camera.
+  // The page and service clocks need not agree.
+  let polls = [];
 
   const position = [0, 0, 0], speed = [0, 0, 0];
   function steer(x, y) {
@@ -109,7 +106,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
       } catch (error) {
         // The pad works without motion permission. Leave tilt disconnected until permission succeeds.
         if (error.name !== 'NotAllowedError') throw error;
-        console.warn('Motion permission refused for tilt steering', error);
+        console.error('Motion permission refused for tilt steering', error);
         tilt.textContent = 'Tilt blocked';
         return;
       }
@@ -136,7 +133,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
     pad.inert = !on;
   }
 
-  let state = {}, stateAt = -Infinity, imageAt = -Infinity, last = performance.now();
+  let state = {}, stateAt = -Infinity, last = performance.now();
   let socket = signaling.socket, blurred = false, sending = null, waitingForOff = true;
   let releasedAt = -Infinity;
   let sentGrip = buttons[trigger], releasePending = false;
@@ -159,7 +156,8 @@ export function startTouch({ signaling, sendControllers }, controls) {
     presses.fill(0);
     setGrip(sentGrip);
     get('btnA').disabled = get('btnB').disabled = get('btnCancel').disabled = true;
-    frameAt = imageAt = stateAt = -Infinity;
+    polls = [];
+    stateAt = -Infinity;
     waitingForOff = true;
     releasePending ||= sending !== null;
     sending = null;
@@ -204,15 +202,15 @@ export function startTouch({ signaling, sendControllers }, controls) {
   }
 
   function update(next, requestAt) {
-    const now = performance.now();
-    const phaseChanged = next[fields.phase] !== state[fields.phase];
+    const phaseChanged = next[fields.phase] !== state[fields.phase] || next[fields.trial] !== state[fields.trial];
     if (phaseChanged || next[fields.shown] !== state[fields.shown]) {
       if (phaseChanged) sentGrip = 0;
       interrupt();
-    } else if (next[fields.imageCount] > state[fields.imageCount]) {
-      // The service redraws a frozen view. Require a new source image and a subsequent video frame.
-      if (now - imageAt >= VIEW_TIMEOUT_MS) frameAt = -Infinity;
-      imageAt = requestAt;
+    }
+    polls.push({ count: next[fields.imageCount], requestAt });
+    if (!next[fields.control] && !driving && Number.isFinite(next[fields.grip])) {
+      sentGrip = next[fields.grip];
+      setGrip(sentGrip);
     }
     state = next;
     stateAt = requestAt;
@@ -226,7 +224,9 @@ export function startTouch({ signaling, sendControllers }, controls) {
     sendRelease();
     let pause = '';
     const running = state[fields.phase] === phases.running;
-    const stalled = running && (now - imageAt >= VIEW_TIMEOUT_MS || now - frameAt >= VIEW_TIMEOUT_MS);
+    polls = polls.filter(poll => now - poll.requestAt < VIEW_TIMEOUT_MS);
+    const image = stream.timing?.shownImage;
+    const stalled = running && !polls.some(poll => image > poll.count);
     const previousChannel = channel;
     channel = activeChannel();
     const lostChannel = previousChannel !== null && previousChannel !== channel;
@@ -238,7 +238,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
     else if (now - stateAt >= VIEW_TIMEOUT_MS) pause = 'Paused · waiting for the service';
     else if (state[fields.phase] === phases.ended) pause = 'Trial ended';
     else if (!running && state[fields.phase] !== phases.readyWait) pause = 'Waiting for a trial';
-    else if (!state[fields.singleArmClutch]) pause = 'Touch needs one arm and a clutch';
+    else if (!state[fields.trial]) pause = 'Touch needs one arm and a clutch';
     else if (!state[fields.shown]) pause = 'Touch needs a camera';
     else if (requested !== null) pause = 'Changing camera';
     // Each button sample carries a pose. Release the clutch before accepting a new Give up hold.
@@ -269,7 +269,9 @@ export function startTouch({ signaling, sendControllers }, controls) {
       position[1] += speed[1] * seconds * Z_METRES_PER_SECOND;
       position[2] += speed[2] * seconds * XY_METRES_PER_SECOND;
     }
-    sendControllers({ left: null, right: controllerSample(position, HAND_AXES, buttons, presses) });
+    const right = controllerSample(position, HAND_AXES, buttons, presses);
+    right.touch = { trial: state[fields.trial], image: running && !stalled ? image : null };
+    sendControllers({ left: null, right });
     sentGrip = buttons[trigger];
     sending = stalled ? 'giveUp' : 'controls';
     get('btnA').disabled = !running || stalled;

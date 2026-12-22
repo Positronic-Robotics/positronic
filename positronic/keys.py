@@ -155,6 +155,8 @@ HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
 # keys of the outputs of a camera.
 DEPTH = 'depth'
 RIGHT_VIEW = 'right'
+# The harness numbers camera deliveries before any image transform or encoding.
+DELIVERY = 'delivery'
 # The dataset stores the frame index of a video signal ``<name>`` as ``<name>.frames``, so no output takes this name.
 FRAMES_INDEX_SUFFIX = '.frames'
 # The prefix of the meta of a camera, which the episode statics hold under the key of the camera.
