@@ -10,6 +10,7 @@ import numpy as np
 from positronic.drivers import vendor_import
 
 from ..guard import ArmGuard
+from ..motion import travel_s
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -153,7 +154,7 @@ class Pace:
 
     def move_time(self, read: np.ndarray, target: np.ndarray) -> float:
         """The goal time of a planned move from the joints ``read`` to ``target``, in s."""
-        return max(MIN_MOVE_TIME_S, float(np.max(np.abs(target - read))) / self._limits.move_speed)
+        return travel_s(read, target, self._limits.move_speed, MIN_MOVE_TIME_S)
 
     @property
     def move_timeout_s(self) -> float:
