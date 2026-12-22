@@ -1,4 +1,5 @@
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,6 +14,19 @@ FOUR_CARDS = (
     'echo "2, GPU-cccc2222, NVIDIA H100 80GB HBM3"\n'
     'echo "3, GPU-dddd3333, NVIDIA L40S"'
 )
+
+
+@pytest.fixture
+def nvidia_smi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """Put an ``nvidia-smi`` that runs the given shell body first on ``PATH``."""
+
+    def install(body: str) -> None:
+        script = tmp_path / 'nvidia-smi'
+        script.write_text(f'#!/bin/sh\n{body}\n')
+        script.chmod(0o755)
+        monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
+
+    return install
 
 
 def test_each_card_that_nvidia_smi_lists_is_one_entry(

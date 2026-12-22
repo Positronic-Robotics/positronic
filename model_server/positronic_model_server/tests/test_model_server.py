@@ -268,10 +268,13 @@ def test_sessions_keep_parameters_history_and_native_results(start):
 
 
 def test_the_handshake_names_each_card_that_the_server_sees(
-    start: Callable[..., Running], nvidia_smi: Callable[[str], None], monkeypatch: pytest.MonkeyPatch
+    start: Callable[..., Running], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    nvidia_smi = tmp_path / 'nvidia-smi'
+    nvidia_smi.write_text('#!/bin/sh\necho "0, GPU-aaaa0000, NVIDIA RTX PRO 6000 Blackwell Server Edition"\n')
+    nvidia_smi.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
     monkeypatch.delenv(gpu.CUDA_VISIBLE_DEVICES, raising=False)
-    nvidia_smi('echo "0, GPU-aaaa0000, NVIDIA RTX PRO 6000 Blackwell Server Edition"')
     peer = start().session()
     assert peer.metadata[keys.GPUS] == ['NVIDIA RTX PRO 6000 Blackwell Server Edition']
     peer.close()
