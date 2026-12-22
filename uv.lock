@@ -10580,7 +10580,7 @@ requires-dist = [
     { name = "sentencepiece", marker = "extra == 'molmoact2'" },
     { name = "shared-kinematics", marker = "extra == 'franka'", specifier = ">=0.1.13" },
     { name = "shared-kinematics", marker = "extra == 'trossen'", specifier = ">=0.1.13" },
-    { name = "shared-kinematics", marker = "extra == 'yam'", specifier = ">=0.1.12" },
+    { name = "shared-kinematics", marker = "extra == 'yam'", specifier = ">=0.1.13" },
     { name = "starlette", specifier = ">=1.0.0" },
     { name = "timm", marker = "extra == 'lerobot-0-3-3'" },
     { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'lerobot'", index = "https://download.pytorch.org/whl/cu128" },
