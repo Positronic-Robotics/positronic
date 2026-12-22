@@ -73,14 +73,23 @@ def test_pricing_prints_each_price_without_a_key(
     assert capsys.readouterr().out.splitlines() == lines
 
 
-def test_pricing_reads_the_units_of_a_credit_from_the_price_list(
-    platform: StubPlatform, run_command: RunCommand, capsys: Capture
+@pytest.mark.parametrize(
+    ('units_per_credit', 'episode', 'hour'),
+    [
+        (2 * CREDIT_SCALE, '0.125', '30.00'),
+        # Not a whole number of decimals: the price rounds up.
+        (3 * CREDIT_SCALE, '0.083334', '20.00'),
+    ],
+)
+def test_pricing_does_not_understate_a_price(
+    platform: StubPlatform, run_command: RunCommand, capsys: Capture, units_per_credit: int, episode: str, hour: str
 ):
     prices = PRICES.model_copy()
-    prices.units_per_credit = 2 * CREDIT_SCALE
+    prices.units_per_credit = units_per_credit
     platform.answer(prices)
     run_command(pricing)
-    assert 'rig: 0.12 credits per episode + 30.00 per hour, in steps of 30 s' in capsys.readouterr().out.splitlines()
+    line = f'rig: {episode} credits per episode + {hour} per hour, in steps of 30 s'
+    assert line in capsys.readouterr().out.splitlines()
 
 
 def test_pricing_json_prints_the_answer_of_the_platform(

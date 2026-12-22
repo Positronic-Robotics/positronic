@@ -1,11 +1,11 @@
 """`positronic account credits pricing` — the public price list."""
 
+from decimal import ROUND_UP, Decimal
 from functools import partial
 
 import configuronic as cfn
 from platform_client.billing import Pricing
 
-from positronic.cli.account.coupons import credits_text
 from positronic.cli.account.gateway import gateway, needs_route
 
 
@@ -14,8 +14,15 @@ def _rate_line(what: str, per_episode: str, rate: str, period: str, rounding_sec
     return f'{what}: {per_episode} credits per episode + {rate} per {period}{step}'
 
 
+def _price_text(units: int, units_per_credit: int) -> str:
+    """`units` as credits with two to six decimals, rounded up, so a line never understates a price."""
+    price = (Decimal(units) / units_per_credit).quantize(Decimal('0.000001'), rounding=ROUND_UP)
+    whole, decimals = f'{price:f}'.split('.')
+    return f'{whole}.{decimals.rstrip("0"):0<2}'
+
+
 def _price_lines(prices: Pricing) -> list[str]:
-    text = partial(credits_text, units_per_credit=prices.units_per_credit)
+    text = partial(_price_text, units_per_credit=prices.units_per_credit)
     lines = []
     if (credit := prices.credit_price) is not None:
         lines.append(
