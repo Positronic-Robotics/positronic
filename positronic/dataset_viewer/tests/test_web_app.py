@@ -2,11 +2,14 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import threading
 from collections import namedtuple
 from dataclasses import asdict, fields, replace
 from enum import Enum, StrEnum
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -462,6 +465,81 @@ def test_an_episode_page_shows_where_the_episode_lives_by_default(viewer):
 
     assert 'Episode path' in body
     assert '/datasets/run-7/episode_3' in body
+
+
+_EMBEDDED_CLASS = 'embedded'
+_HIDDEN_WHEN_EMBEDDED = 'hidden-when-embedded'
+_VOID_TAGS = {'base', 'col', 'input', 'link', 'meta'}
+
+_RUN_HEAD_SCRIPTS = """
+const [scripts, search] = process.argv.slice(1).map((value) => JSON.parse(value));
+const classes = new Set();
+globalThis.window = {location: {search}};
+globalThis.document = {documentElement: {classList: {add: (name) => classes.add(name)}}};
+scripts.forEach((script) => (0, eval)(script));
+process.stdout.write(JSON.stringify([...classes]));
+"""
+
+
+def _root_classes_before_the_body(html: str, search: str) -> list[str]:
+    """The classes that the scripts of the head give the root element of a page opened with the query `search`."""
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node is required to run the viewer JavaScript')
+    scripts = re.findall(r'<script>(.*?)</script>', html.split('</head>')[0], re.DOTALL)
+    result = subprocess.run(
+        [node, '-e', _RUN_HEAD_SCRIPTS, json.dumps(scripts), json.dumps(search)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+class _TextShownWhenEmbedded(HTMLParser):
+    """The text of a page, less its scripts and each element that the embedded mode hides."""
+
+    def __init__(self, html: str):
+        super().__init__()
+        self._dropped_by_open_tag: list[bool] = []
+        self._parts: list[str] = []
+        self.feed(html)
+        self.text = ' '.join(' '.join(self._parts).split())
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in _VOID_TAGS:
+            classes = (dict(attrs).get('class') or '').split()
+            self._dropped_by_open_tag.append(tag in ('head', 'script') or _HIDDEN_WHEN_EMBEDDED in classes)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag not in _VOID_TAGS:
+            self._dropped_by_open_tag.pop()
+
+    def handle_data(self, data: str) -> None:
+        if not any(self._dropped_by_open_tag):
+            self._parts.append(data)
+
+
+@pytest.mark.parametrize(
+    'search, classes', [('', []), ('?t=3', []), ('?embed', [_EMBEDDED_CLASS]), ('?t=3&embed=', [_EMBEDDED_CLASS])]
+)
+def test_an_episode_page_is_embedded_where_its_url_holds_embed(
+    viewer: TestClient, search: str, classes: list[str]
+) -> None:
+    assert _root_classes_before_the_body(viewer.get('/episode/0').text, search) == classes
+
+
+def test_an_embedded_episode_page_shows_the_task_the_publisher_and_the_static_data_button(
+    viewer: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = Attribution(label='Positronic Robotics', url='https://positronic.ro/')
+    monkeypatch.setitem(app_state, _PAGE_CONFIG_KEY, PageConfig(attribution=publisher))
+    shown = _TextShownWhenEmbedded(viewer.get('/episode/0').text).text
+
+    assert shown == 'pick the cube by Positronic Robotics ☰ Static Data Dataset Info'
+    stylesheet = viewer.get(asset_link('styles.css')).text
+    assert re.search(rf'\.{_EMBEDDED_CLASS} \.{_HIDDEN_WHEN_EMBEDDED} {{\s*display: none;\s*}}', stylesheet)
 
 
 def test_the_api_reports_no_dataset_root_when_the_viewer_hides_paths(viewer, monkeypatch):
