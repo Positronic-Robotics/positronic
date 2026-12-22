@@ -662,7 +662,7 @@ def test_an_error_that_is_not_the_bus_ends_the_run(monkeypatch):
         _pump(loop, clock, 1)
 
 
-def test_the_gripper_emits_the_apertures_of_its_fingers_and_of_its_request(monkeypatch):
+def test_the_gripper_emits_the_apertures_of_its_fingers_and_of_its_request(monkeypatch: pytest.MonkeyPatch):
     clock, moves = MockClock(), RecordingEmitter()
     driver, requests, loop = _driven(monkeypatch, FakeBus(), clock)
     driver.move._bind(moves, clock=clock)
@@ -675,7 +675,7 @@ def test_the_gripper_emits_the_apertures_of_its_fingers_and_of_its_request(monke
     assert last.measured == pytest.approx(1.0 - SHUT / 255)
 
 
-def test_an_activation_and_a_lost_gripper_emit_no_move(monkeypatch, world):
+def test_an_activation_and_a_lost_gripper_emit_no_move(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
     clock, moves, bus = MockClock(), RecordingEmitter(), FakeBus()
     driver, _, loop = _driven(monkeypatch, bus, clock)
     driver.move._bind(moves, clock=clock)

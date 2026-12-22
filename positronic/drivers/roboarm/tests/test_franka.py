@@ -5377,7 +5377,7 @@ def test_the_driver_reports_each_gripper_reading_to_the_guard_once():
     assert arm.gripper_openings == [(1.0, 0.0), (0.4, 0.0)]
 
 
-def test_the_driver_reports_the_gripper_during_a_blocking_move(world):
+def test_the_driver_reports_the_gripper_during_a_blocking_move(world: pimm.World):
     arm = FakeArm(PARK)
     driver, clock, readings = _driver(arm, manage_desk=False), MockClock(), ManualCommandReceiver()
     driver.gripper_move._bind(readings)
