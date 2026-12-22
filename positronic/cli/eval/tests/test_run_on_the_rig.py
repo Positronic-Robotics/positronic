@@ -1,6 +1,7 @@
 """`positronic eval run` with a plan file: the plan is filed with the platform, over a stub transport."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from platform_client.ids import SubmissionId
 from positronic_evals.slug import members_by_slug
 
 from positronic.cli.account.gateway import CommandFailed, Fault
-from positronic.cli.conftest import KEY, runs_of_four
+from positronic.cli.conftest import KEY, StubPlatform, runs_of_four
 from positronic.cli.eval.plan import given, read_plan
 from positronic.cli.eval.run import run
 
@@ -67,7 +68,9 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
 
 @pytest.mark.parametrize('shape', ['franka', 'hexapod'])
 @pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
-def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape, operator):
+def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(
+    platform: StubPlatform, run_command: Callable[..., object], tmp_path: Path, shape: str, operator: str | None
+):
     platform.answer(FILED)
     plan = PLAN_YAML + f'rig_shape: {shape}\ndagger: true\n'
     if operator is not None:

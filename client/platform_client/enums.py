@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from enum import IntEnum, unique
-from typing import ClassVar
+from typing import ClassVar, get_type_hints
 
 from positronic_evals.slug import Name
 
@@ -264,12 +264,14 @@ class RigShape(Name, described_as='a rig shape'):
 
     @property
     def name(self) -> str:
+        """The name as plain text, for a caller that reads `name` of each enum of this module."""
         return str(self)
 
 
-for _name in ('franka', 'yam', 'yam_d405', 'trossen', 'molmospaces', 'robolab', 'abc'):
-    RigShape._constants[_name] = RigShape(_name)
-    setattr(RigShape, _name, RigShape(_name))
+for _name, _hint in get_type_hints(RigShape).items():
+    if _hint == ClassVar[RigShape]:
+        RigShape._constants[_name] = RigShape(_name)
+        setattr(RigShape, _name, RigShape(_name))
 
 
 @unique

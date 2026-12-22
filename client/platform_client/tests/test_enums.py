@@ -189,8 +189,21 @@ def test_billing_modes_keep_the_stored_numbers_and_publish_unambiguous_names():
     }
 
 
-def test_a_known_rig_shape_is_its_constant_and_equals_its_name():
-    assert RigShape('yam_d405') is RigShape.yam_d405
+def test_each_rig_shape_this_release_knows_is_one_constant():
+    known = [
+        RigShape.franka,
+        RigShape.yam,
+        RigShape.yam_d405,
+        RigShape.trossen,
+        RigShape.molmospaces,
+        RigShape.robolab,
+        RigShape.abc,
+    ]
+    assert known == ['franka', 'yam', 'yam_d405', 'trossen', 'molmospaces', 'robolab', 'abc']
+    assert all(RigShape(shape.name) is shape for shape in known)
+
+
+def test_a_rig_shape_equals_its_name_and_survives_a_copy():
     assert copy.deepcopy(RigShape.yam_d405) is RigShape.yam_d405
     assert RigShape.yam_d405 == 'yam_d405'
     assert RigShape.yam_d405.name == 'yam_d405'
