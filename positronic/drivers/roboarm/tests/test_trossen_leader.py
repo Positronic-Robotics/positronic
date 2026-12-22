@@ -8,13 +8,17 @@ import numpy as np
 import pytest
 import trossen_arm  # pyright: ignore[reportMissingImports]
 
-from positronic.drivers.roboarm.trossen.leader import TrossenLeader
+from positronic.drivers.roboarm.trossen.leader import TRAVEL_PEAK_ACCEL, TRAVEL_PEAK_SPEED, TrossenLeader
 from positronic.teleop.leader import LeaderReading
 
 HZ = 500
 JOINTS = np.array([0.1, 0.9, 0.7, 0.0, -0.2, 0.3])
 # What a wxai_v0 controller reports for the gripper joint
 CLOSED_M, OPEN_M = 0.0, 0.04
+# The limit of each arm joint of the fake controller
+JOINT_LIMIT_RAD = 3.0
+# The peak speed and the peak acceleration of a rest-to-rest quintic, over distance / time and distance / time^2
+QUINTIC_PEAK_SPEED, QUINTIC_PEAK_ACCEL = 15 / 8, 10 / np.sqrt(3)
 
 
 class FakeLeader:
@@ -32,6 +36,8 @@ class FakeLeader:
         self.cleaned_up = False
         self.friction = [SimpleNamespace(friction_constant_term=0.1) for _ in range(7)]
         self.friction_writes: list[float] = []
+        # Each `set_all_positions`: the goal of the seven joints and the goal time
+        self.travels: list[tuple[list[float], float]] = []
 
     def configure(self, model: Any, end_effector: Any, ip: str, clear_error: bool, timeout: float) -> None:
         assert end_effector is trossen_arm.StandardEndEffector.wxai_v0_leader
@@ -42,7 +48,12 @@ class FakeLeader:
         self.frozen = False
 
     def get_joint_limits(self) -> list[Any]:
-        return [SimpleNamespace(position_min=CLOSED_M, position_max=OPEN_M)] * 7
+        arm = SimpleNamespace(position_min=-JOINT_LIMIT_RAD, position_max=JOINT_LIMIT_RAD)
+        return [arm] * 6 + [SimpleNamespace(position_min=CLOSED_M, position_max=OPEN_M)]
+
+    def set_all_positions(self, goal_positions: list[float], goal_time: float, blocking: bool) -> None:
+        assert self.modes[-1] is trossen_arm.Mode.position and not blocking
+        self.travels.append((list(goal_positions), goal_time))
 
     def get_joint_characteristics(self) -> list[Any]:
         return self.friction
@@ -90,6 +101,76 @@ def _reading(leader: TrossenLeader) -> LeaderReading:
     reading = leader.reading()
     assert reading is not None
     return reading
+
+
+def test_a_leader_travels_by_its_motors_to_a_pose_in_its_limits_and_a_travel_to_none_frees_it():
+    arm = FakeLeader()
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        target = JOINTS + np.array([1.2, 0.0, 0.0, 0.0, 0.0, 9.0])
+        leader.travel_to(target)
+        _until(lambda: len(arm.travels) == 1)
+        goal, seconds = arm.travels[0]
+        np.testing.assert_allclose(goal, [*target[:5], JOINT_LIMIT_RAD, OPEN_M])
+        assert seconds == pytest.approx(QUINTIC_PEAK_SPEED * (JOINT_LIMIT_RAD - JOINTS[5]) / TRAVEL_PEAK_SPEED)
+        assert arm.modes[-1] is trossen_arm.Mode.position
+
+        leader.travel_to(None)
+        _until(lambda: arm.modes[-1] is trossen_arm.Mode.external_effort)
+        assert arm.efforts[-1] == [0.0] * 7
+        with pytest.raises(ValueError, match='6 finite joint positions'):
+            leader.travel_to(np.full(6, np.nan))
+
+
+@pytest.mark.parametrize('travel', [0.05, 0.5, 1.5, 2.8])
+def test_a_travel_peaks_within_the_travel_speed_and_acceleration_of_a_leader(travel: float):
+    """The firmware moves the arm along a quintic from rest to rest in the goal time."""
+    arm = FakeLeader()
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        leader.travel_to(JOINTS + np.array([0.0, 0.0, 0.0, 0.0, travel, 0.0]))
+        _until(lambda: len(arm.travels) == 1)
+    _, seconds = arm.travels[0]
+    assert QUINTIC_PEAK_SPEED * travel / seconds <= TRAVEL_PEAK_SPEED + 1e-9
+    assert QUINTIC_PEAK_ACCEL * travel / seconds**2 <= TRAVEL_PEAK_ACCEL + 1e-9
+
+
+def test_a_new_target_waits_for_the_end_of_the_running_travel():
+    """A travel starts from rest, so a new target does not change the speed of the arm in the middle of a travel."""
+    arm = FakeLeader()
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        leader.travel_to(JOINTS + 0.05)
+        _until(lambda: len(arm.travels) == 1)
+        asked = time.monotonic()
+        leader.travel_to(JOINTS - 0.05)
+        _until(lambda: len(arm.travels) == 2)
+        assert time.monotonic() - asked >= arm.travels[0][1] - 0.1
+        np.testing.assert_allclose(arm.travels[1][0][:6], JOINTS - 0.05)
+
+
+def test_a_travel_to_none_frees_the_arm_while_the_controller_clock_stands_still():
+    arm = FakeLeader()
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        leader.travel_to(JOINTS)
+        _until(lambda: len(arm.travels) == 1)
+        arm.frozen = True
+        leader.travel_to(None)
+        _until(lambda: arm.modes[-1] is trossen_arm.Mode.external_effort, seconds=0.5)
+        assert arm.sessions == 0
+
+
+def test_a_new_session_starts_the_travel_that_the_caller_asked_for_again(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('positronic.drivers.roboarm.trossen.leader._RECONNECT_EVERY_S', 0.0)
+    arm = FakeLeader()
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        leader.travel_to(JOINTS)
+        _until(lambda: len(arm.travels) == 1)
+        arm.raises = trossen_arm.RuntimeError('link down')
+        _until(lambda: len(arm.travels) == 2)
+        assert arm.sessions == 1
 
 
 def test_a_leader_frees_the_arm_and_reads_its_joints_and_grip():

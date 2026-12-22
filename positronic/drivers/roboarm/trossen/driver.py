@@ -44,7 +44,7 @@ from positronic.drivers.utils import (
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox
+from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox, clip_to_range
 from ..heat import Hold, MissedPark, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
@@ -477,7 +477,7 @@ class _Arm(DriverRun[command.CommandType]):
             # A joint-space target moves the arm off whatever pose a Cartesian stream last asked for, so
             # the anchor the next Cartesian step measures from is where those joints put the end effector.
             self._anchor = self._follow = None
-        clipped = np.clip(target, self._q_lower, self._q_upper)
+        clipped = clip_to_range(target, self._q_lower, self._q_upper)
         # The nearest joints the arm can hold are still worth moving to -- a leader pushed past the
         # follower's range should carry it as far as the range goes -- but the operator hears about it.
         if (outside := np.flatnonzero(clipped != target)).size:
@@ -500,7 +500,7 @@ class _Arm(DriverRun[command.CommandType]):
         return target if self._guard is None else self._guard.commit(self._target, target, count=count)
 
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
-        return np.clip(np.asarray(joints, dtype=np.float64), self._q_lower, self._q_upper)
+        return clip_to_range(joints, self._q_lower, self._q_upper)
 
     def _cut(self, joints: np.ndarray) -> bool:
         """Whether the guard cuts the straight move to ``joints`` from the setpoint."""

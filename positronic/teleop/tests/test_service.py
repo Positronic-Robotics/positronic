@@ -1133,6 +1133,14 @@ class _Leader:
 
     def __init__(self, joints: np.ndarray):
         self.joints, self.grip, self.silent = joints, 0.0, False
+        # Each travel that the service asked for, and None for each free. A leader that arrives is at once at the end.
+        self.travels: list[np.ndarray | None] = []
+        self.arrives = True
+
+    def travel_to(self, joints: np.ndarray | None) -> None:
+        self.travels.append(joints)
+        if joints is not None and self.arrives:
+            self.joints = joints
 
     def reading(self) -> LeaderReading:
         taken_ns = time.monotonic_ns() - (61_000_000_000 if self.silent else 0)
@@ -1216,6 +1224,7 @@ def test_with_leader_arms_each_arm_follows_its_leader_from_where_the_leader_meet
         assert end is PolicyEnd.COMPLETE
         run.close()
         _until_cleared(leader_service)
+    assert not leaders[left].travels and not leaders[right].travels, 'plain teleop drives no leader'
 
 
 def _with_status(status: RobotStatus) -> dict:
@@ -1556,6 +1565,112 @@ def test_a_gap_in_the_pedal_data_between_two_frames_stops_the_arm_until_a_new_pr
         run.close()
 
 
+def test_a_leader_travels_on_while_the_clutch_key_holds_with_the_pedal_up_and_stops_at_the_key_release(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].arrives = False
+    with (
+        TeleopService(
+            ServedUnixSocket(socket_path),
+            ready_limit=60.0,
+            silence_limit=60.0,
+            hold_sec=HOLD_SEC,
+            leaders=leaders,
+            key_delay_sec=0.0,
+        ) as service,
+        _pedal(service) as pedal,
+    ):
+        run = _leader_takeover_run(service, pedal, socket_path, runtime)
+        service.press_clutch_key()
+        _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
+        _drive(run, 0.3, obs=LEADER_OBS)
+        assert len(leaders[left].travels) == 1
+        service.press_clutch_key()
+        assert leaders[left].travels[-1] is None
+        run.close()
+
+
+def test_a_release_of_the_clutch_frees_a_leader_that_travels_and_the_arms_hold(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    leaders[left].arrives = False
+    manager = _policy(socket_path, takeover=True, arms='BIMANUAL')
+    channels = (*ARM_COMMANDS.values(), *ARM_TARGET_GRIPS.values())
+    limits = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    model = _TwoGrips(ARM_GRIPS[left], ARM_GRIPS[keys.RIGHT_ARM])
+    policy = SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
+    with _pedal(leader_service) as pedal:
+        with _press_in_ready_wait(leader_service, pedal, b=1.0):
+            run = runtime.start(policy)
+        pedal.hold(a=1.0)
+        _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
+        pedal.hold()
+        _drive_until(run, lambda step: leaders[left].travels[-1] is None, obs=LEADER_OBS)
+        held = _drive_until(run, _held, obs=LEADER_OBS)
+        np.testing.assert_allclose(_joints(held, keys.RIGHT_ARM), FOLLOWER_JOINTS[keys.RIGHT_ARM])
+        run.close()
+
+
+def test_a_leader_travels_again_when_its_held_arm_settles_away_from_the_first_target(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    """The arm keeps its last target while it holds, so it can still move after the clutch press."""
+    left = keys.LEFT_ARM
+    leaders[left].arrives = False
+    joints = f'{keys.arm_channel(keys.ROBOT_STATE, left)}{keys.JOINTS_SUFFIX}'
+    with _pedal(leader_service) as pedal:
+        run = _leader_takeover_run(leader_service, pedal, socket_path, runtime)
+        pedal.hold(a=1.0)
+        _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
+        _drive(run, 0.1, obs={**LEADER_OBS, joints: FOLLOWER_JOINTS[left] + 0.01})
+        assert len(leaders[left].travels) == 1
+
+        settled = FOLLOWER_JOINTS[left] + 0.3
+        _drive_until(run, lambda step: len(leaders[left].travels) == 2, obs={**LEADER_OBS, joints: settled})
+        last = leaders[left].travels[-1]
+        assert last is not None
+        np.testing.assert_allclose(last, settled)
+        run.close()
+
+
+def _until_true(condition: Callable[[], bool], seconds: float = 3.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, 'the condition never held'
+        time.sleep(0.005)
+
+
+def _a_release_of_the_clutch(pedal: _Headset) -> None:
+    pedal.hold()
+
+
+def _a_silent_client(pedal: _Headset) -> None:
+    """The client sends no frame request; the pedal stays held."""
+
+
+@pytest.mark.parametrize('stop', [_a_release_of_the_clutch, _a_silent_client], ids=['release', 'silent_client'])
+def test_a_leader_stops_its_travel_with_no_frame_request_on_a_release_or_a_silent_client(
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    runtime: Executor,
+    stop: Callable[[_Headset], None],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(leader_service, 'silence_limit', 0.3)
+    left = keys.LEFT_ARM
+    leaders[left].arrives = False
+    with _pedal(leader_service) as pedal:
+        run = _leader_takeover_run(leader_service, pedal, socket_path, runtime)
+        pedal.hold(a=1.0)
+        _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
+        stop(pedal)
+        _until_true(lambda: leaders[left].travels[-1] is None)
+        run.close()
+
+
 def test_a_service_with_leader_arms_refuses_a_session_of_other_arms(leader_service: TeleopService, socket_path: Path):
     with pytest.raises(RuntimeError, match='leader arms drive'):
         _client(socket_path, session_query()).new_session()
@@ -1587,7 +1702,7 @@ def _leader_takeover_run(service: TeleopService, pedal: _Headset, socket_path: P
     return run
 
 
-def test_a_leader_takeover_holds_the_arms_until_the_leaders_meet_them_and_a_press_of_b_hands_back(
+def test_a_leader_takeover_holds_the_arms_while_the_leaders_travel_to_them_and_a_press_of_b_hands_back(
     leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
 ):
     left, right = keys.LEFT_ARM, keys.RIGHT_ARM
@@ -1599,14 +1714,18 @@ def test_a_leader_takeover_holds_the_arms_until_the_leaders_meet_them_and_a_pres
         held = _drive_until(run, _held, obs=LEADER_OBS)
         for arm in (left, right):
             np.testing.assert_allclose(_joints(held, arm), FOLLOWER_JOINTS[arm])
-            leaders[arm].joints, leaders[arm].grip = FOLLOWER_JOINTS[arm] + 0.01, ARM_GRIPS[arm]
+        # Each leader travels by its motors to its arm, and its arm follows it from there
         taken = _drive_until(run, lambda step: not _held(step), obs=LEADER_OBS)
         assert taken.outputs[CONTROL_SOURCE] == MANAGER
-        np.testing.assert_allclose(_joints(taken, left), FOLLOWER_JOINTS[left] + 0.01)
+        np.testing.assert_allclose(_joints(taken, left), FOLLOWER_JOINTS[left])
+        for arm in (left, right):
+            first, free = leaders[arm].travels
+            assert first is not None and free is None
+            np.testing.assert_allclose(first, FOLLOWER_JOINTS[arm])
 
         pedal.hold()
         released = _drive_until(run, _held, obs=LEADER_OBS)
-        np.testing.assert_allclose(_joints(released, left), FOLLOWER_JOINTS[left] + 0.01)
+        np.testing.assert_allclose(_joints(released, left), FOLLOWER_JOINTS[left])
         pedal.press(b=1.0)
         _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE, obs=LEADER_OBS)
 
