@@ -130,6 +130,18 @@ def refuse_box_without_guard(box: WorkspaceBox | None, guard: 'Guard | ArmGuard 
         raise ValueError('a workspace box needs a guard in the arm config')
 
 
+def _sides_past(guard: 'sk.Guard', q: np.ndarray) -> list[str]:
+    """The sides of ``guard`` whose floor a part of the arm at the joints ``q`` is past."""
+    return sorted({row.side for row in guard.distances(q).planes if row.distance < row.floor})
+
+
+def refuse_box_past_rest(guard: 'sk.Guard', rest: np.ndarray) -> None:
+    """Refuse the box of ``guard`` where a part of the arm at its rest joints ``rest`` is past a side: raise
+    ValueError."""
+    if sides := _sides_past(guard, rest):
+        raise ValueError(f'the arm at rest is past the {", ".join(sides)} side of the workspace box')
+
+
 def shared_sides(sides: Mapping[BoxSide, Side]) -> list['sk.Side']:
     """``sides`` as the sides of ``shared_kinematics``."""
     import shared_kinematics as sk  # noqa: PLC0415
@@ -292,6 +304,10 @@ class ArmGuard:
     def _opening_kwargs(opening: 'sk.Opening | float | None') -> dict[str, 'sk.Opening | float']:
         """``opening`` as the keyword argument of a ``shared_kinematics`` guard call: none for None, every opening."""
         return {} if opening is None else {'opening': opening}
+
+    def sides_past(self, q: np.ndarray) -> list[str]:
+        """The sides whose floor a part of the arm at ``q`` is past."""
+        return _sides_past(self._guard, q)
 
     def blocks(self, q: np.ndarray, opening: 'sk.Opening | float | None' = None) -> bool:
         """Whether a part of the arm at the joints ``q`` and the gripper ``opening`` of ``clip`` is past the floor of a
