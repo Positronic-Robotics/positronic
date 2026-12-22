@@ -1,16 +1,34 @@
 # Recording and playback
 
+## Inference recordings
+
+[`Harness`](../../policy/harness.py) writes through the same dataset interfaces as `DsWriterAgent`.
+It keeps the original message timestamps and adds `harness.world` and `harness.wall`.
+These coordinates give the time of first receipt for a new input, read for a held input and emission for a command.
+The harness also adds `harness.step`, the [step number](../../policy/DESIGN.md) of the sample.
+
+### Joint requests from the Franka driver
+
+The harness records `driver.requested_joints` outside the policy observations.
+Each sample holds the joint angles in radians that the driver passed to `set_target_joints` for one streamed command.
+The driver solves a Cartesian command and applies its soft limits before the call.
+It sends the sample after the call returns without an exception.
+The library can still refuse the move, shorten it or stop it.
+The sample gives no evidence of the committed target or the measured position.
+
+Match `command.emitted.wall` on this sample to `emitted.wall` on the original command of the same arm and episode.
+Both values are integer nanoseconds on the same monotonic clock.
+The sample's own `emitted.wall` and `harness.step` describe the report, which can arrive in a later step.
+Require one command and one report at the exact timestamp before you select the source of the command.
+A newer report can replace an unread report. A report can arrive after the next episode starts.
+Skip missing, ambiguous and unmatched samples. Never carry a target forward or select the nearest time.
+
 ## `DsWriterAgent` (streaming recorder)
 
 Import from `positronic.drivers.recording.ds_writer_agent`.
 
-`DsWriterAgent` records data collection and replay runs. Inference recording belongs to
-[`Harness`](../../policy/harness.py), which writes through the same dataset interfaces.
-Harness adds `harness.world` and `harness.wall`: first receipt for a new input, the harness's read for a
-held input, emission for a command. It also adds `harness.step`, the number of the step that a sample goes with
-([`policy/DESIGN.md`](../../policy/DESIGN.md)).
-These coordinates align inputs and commands while preserving the original message timestamps.
-The agent is a control-loop component (based on our `pimm` library) that turns live inputs into episode recordings using a flexible serializer pipeline. It listens for episode lifecycle commands (start/stop/abort) and, while an episode is open, appends updated inputs with their `pimm.Message.time` timestamps.
+`DsWriterAgent` records data collection and replay runs. It listens for commands to start, stop or abort an episode.
+While an episode is open, it appends updated inputs with their `pimm.Message.time` timestamps.
 
 Key ideas
 - Inputs are registered explicitly through `DsWriterAgent.add_signal(name, serializer=None)`.

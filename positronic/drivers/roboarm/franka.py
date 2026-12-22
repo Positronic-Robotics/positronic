@@ -32,7 +32,17 @@ from positronic.drivers.utils import (
     log_failure,
 )
 
-from . import BoxSide, GuardReport, JointBrakeReport, MoveHold, RobotStatus, SelfPairDistance, State, command
+from . import (
+    BoxSide,
+    GuardReport,
+    JointBrakeReport,
+    JointTargetCommands,
+    MoveHold,
+    RobotStatus,
+    SelfPairDistance,
+    State,
+    command,
+)
 from .guard import (
     Guard,
     GuardSlots,
@@ -1295,7 +1305,7 @@ class Robot(pimm.ControlSystem):
             )
         self._ip = ip
         self._relative_dynamics_factor = relative_dynamics_factor
-        self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
+        self.commands = JointTargetCommands(self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         # Answers once the arm takes moves. A failed libfranka call holds an ARM fault on ``state``; a ready call
         # answers with it, and only a recover call reconnects, through Desk.
@@ -1808,8 +1818,7 @@ class Robot(pimm.ControlSystem):
         if control_calls_due and (asked_to_recover := list(self.recover.incoming())):
             self._recover(session, arm, brakes, asked_to_recover)
 
-    @staticmethod
-    def _serve_next_request(arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
+    def _serve_next_request(self, arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
         """Make the move that the next request asks for. With no request, close the brakes once the arm is idle."""
         asked, receipt = arm.next_request()
         if isinstance(asked, pimm.calls.Call):
@@ -1817,7 +1826,9 @@ class Robot(pimm.ControlSystem):
                 yield from arm.sync_move(asked, receipt)
         elif asked is not None:
             with brakes.opened(), log_failure(asked):
-                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+                target = arm.to_joints(asked)
+                arm.command_target(target, asked.mode, receipt=receipt)
+                self.commands.report(target, receipt)
         else:
             brakes.close_if_idle(goal)
 
