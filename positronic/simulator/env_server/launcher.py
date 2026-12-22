@@ -51,13 +51,19 @@ def ensure_pinned_checkout(repo_url: str, commit: str, dest: Path, *, lfs: bool 
 
         def git(*args: str) -> None:
             # Git holds the lock too, so the next caller waits for a git that outlives this process. These settings
-            # end a git that waits for a silent server, and start no ``core.fsmonitor`` daemon, which never ends.
-            settings = ('http.lowSpeedLimit=1', f'http.lowSpeedTime={_GIT_STALL_S}', 'core.fsmonitor=false')
+            # bound that wait: git ends a stalled transfer, and starts no hook and no ``core.fsmonitor`` daemon.
+            # git-lfs has its own limit for a stalled transfer, ``lfs.activitytimeout``.
+            settings = (
+                'http.lowSpeedLimit=1',
+                f'http.lowSpeedTime={_GIT_STALL_S}',
+                f'core.hooksPath={os.devnull}',
+                'core.fsmonitor=false',
+            )
             options = [arg for setting in settings for arg in ('-c', setting)]
             subprocess.run(['git', *options, *args], check=True, pass_fds=[lock.fileno()])
 
         if not (dest / '.git').exists():
-            # A clone gets the name ``dest`` when it is complete. What a killed clone leaves is of no use.
+            # A clone gets the name ``dest`` when it is complete, so ``partial`` is what a killed clone left.
             partial = dest.with_name(f'{dest.name}.partial')
             if partial.exists():
                 shutil.rmtree(partial)

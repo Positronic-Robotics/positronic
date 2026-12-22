@@ -99,7 +99,6 @@ def test_a_call_makes_the_checkout_that_a_killed_call_left_half_made(
     for running in (process, *below):
         running.kill()
     process.join()
-    psutil.wait_procs(below, timeout=_DEADLINE_S)
 
     ensure_pinned_checkout(upstream.url, upstream.second, dest)
     _assert_checkout(dest, upstream.second, 'second')
@@ -125,6 +124,20 @@ def test_the_git_that_outlives_a_killed_call_holds_the_lock(
 
     ensure_pinned_checkout(upstream.url, upstream.second, dest)
     _assert_checkout(dest, upstream.second, 'second')
+
+
+def test_a_checkout_runs_no_hook_of_the_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: Upstream):
+    hook = tmp_path / 'hooks' / 'post-checkout'
+    hook.parent.mkdir()
+    ran = tmp_path / 'ran'
+    hook.write_text(f'#!/bin/sh\ntouch {ran}\n')
+    hook.chmod(0o755)
+    config = tmp_path / 'gitconfig'
+    _git(tmp_path, 'config', '--file', str(config), 'core.hooksPath', str(hook.parent))
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
+
+    ensure_pinned_checkout(upstream.url, upstream.first, tmp_path / 'cache' / 'src')
+    assert not ran.exists()
 
 
 @pytest.mark.timeout(120.0)
