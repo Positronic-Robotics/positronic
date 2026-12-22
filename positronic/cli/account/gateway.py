@@ -132,18 +132,6 @@ def not_available(what: str, does_not: str) -> CommandFailed:
     return CommandFailed(f'{what}: not available: this platform does not {does_not}', Fault.PLATFORM)
 
 
-def parse_order(newest_first: object) -> ListOrder | None:
-    """The order that the flag `--newest-first` asks for."""
-    if not isinstance(newest_first, bool):
-        raise CommandFailed(f'--newest-first takes no value, not {newest_first!r}', Fault.USAGE)
-    return ListOrder.newest_first if newest_first else None
-
-
-def is_newest_first(times: Iterable[datetime]) -> bool:
-    """Whether a list has the order that a command asked for. A platform older than the order ignores it."""
-    return all(newer >= older for newer, older in pairwise(times))
-
-
 @contextmanager
 def needs_route(what: str, does_not: str, *, read_subject: Callable[[], object] | None = None) -> Iterator[None]:
     """Report a platform that lacks the route. An unknown subject answers the same 404, so `read_subject` reads it
@@ -175,3 +163,15 @@ def parse_count(token: object, flag: str) -> int:
     if type(token) is not int or token < 1:
         raise CommandFailed(f'{flag} is a whole number from 1, not {token!r}', Fault.USAGE)
     return token
+
+
+def parse_order(newest_first: object) -> ListOrder | None:
+    """The order that the flag `--newest-first` asks for."""
+    if not isinstance(newest_first, bool):
+        raise CommandFailed(f'--newest-first takes no value, not {newest_first!r}', Fault.USAGE)
+    return ListOrder.newest_first if newest_first else None
+
+
+def is_newest_first(times: Iterable[datetime]) -> bool:
+    """Whether a list has the order that a command asked for. A platform older than the order ignores it."""
+    return all(newer >= older for newer, older in pairwise(times))
