@@ -9,8 +9,6 @@ from pathlib import Path
 
 import psutil
 
-_DEADLINE_S = 60.0
-
 # A child that runs until it is stopped.
 SLEEP = ('sleep', '600')
 
@@ -36,6 +34,9 @@ def _run_and_report(awaited: Connection, run: Callable[..., object], args: tuple
 
     subprocess.Popen = ReportsAwaited
     run(*args)
+
+
+_DEADLINE_S = 60.0
 
 
 def check_sigterm_ends_the_child(run: Callable[..., object], *args: object) -> None:
