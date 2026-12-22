@@ -269,6 +269,11 @@ class _Arm(DriverRun[command.CommandType]):
                 return f'joint {i} reads {value:.4f}, outside [{lower:.4f}, {upper:.4f}]'
         return ''
 
+    def _held(self, q: np.ndarray) -> None:
+        """Set the arm to ``q`` outside the stream, so the next streamed step starts there from rest."""
+        self._target = self._wanted = q
+        self._pace.hold_stream(q, self.clock.now())
+
     def take_control(self) -> None:
         """Put the arm in position mode holding where it reads, and say so through ``controlled``.
 
@@ -366,11 +371,6 @@ class _Arm(DriverRun[command.CommandType]):
             # goes away, long after its asker was told it failed.
             self._held(self.q)
             self._goal_time, self._arm_unsent, self._travel_to = _STREAM_GOAL_TIME_S, True, None
-
-    def _held(self, q: np.ndarray) -> None:
-        """Set the arm to ``q`` outside the stream, so the next streamed step starts there from rest."""
-        self._target = self._wanted = q
-        self._pace.hold_stream(q, self.clock.now())
 
     def advance(self) -> None:
         """Move the setpoint one tick's travel towards what was last asked for, fingers included.

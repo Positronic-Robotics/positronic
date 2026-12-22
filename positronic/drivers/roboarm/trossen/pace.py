@@ -67,6 +67,21 @@ class Pace:
     ``[lower, upper]``, in rad/s and rad, and ``grip_velocity_max`` of its fingers below the upper limit ``grip_upper``
     of their joint, in m/s and m, held to ``limits``."""
 
+    def _stream_limits(self, top: float | None) -> 'sk.RateLimits':
+        """The caps of a streamed step: the share of the velocity limit of each joint, and the speed ``top`` where it is
+        given, and the acceleration cap of each joint."""
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        speed = self._speed if top is None else np.minimum(self._speed, top)
+        joints = len(self._speed)
+        return sk.RateLimits(
+            max_speed=speed,
+            max_accel=np.full(joints, self._limits.stream_accel),
+            lower=self._range[0],
+            upper=self._range[1],
+            max_dt=1.0 / self._hz,
+        )
+
     def __init__(
         self,
         velocity_max: np.ndarray,
@@ -105,21 +120,6 @@ class Pace:
         self._fingers: sk.RateLimiter = sk.RateLimiter(fingers)
         # Where an open lands, which the travel of the fingers ends at; from the fingers a metre inside the limit
         self.grip_open = float(self._fingers.goal_within_range([grip_upper - 1.0], [grip_upper])[0])
-
-    def _stream_limits(self, top: float | None) -> 'sk.RateLimits':
-        """The caps of a streamed step: the share of the velocity limit of each joint, and the speed ``top`` where it is
-        given, and the acceleration cap of each joint."""
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-        speed = self._speed if top is None else np.minimum(self._speed, top)
-        joints = len(self._speed)
-        return sk.RateLimits(
-            max_speed=speed,
-            max_accel=np.full(joints, self._limits.stream_accel),
-            lower=self._range[0],
-            upper=self._range[1],
-            max_dt=1.0 / self._hz,
-        )
 
     def hold_stream(self, q: np.ndarray, now: float) -> None:
         """A send outside the stream, a move, a hold or a new session: the arm holds the joints ``q`` from ``now``, in
