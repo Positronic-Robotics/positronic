@@ -1,4 +1,4 @@
-"""What the platform offers: the evals a caller may name, and the tasks a caller may compose into one.
+"""What the platform offers: the evals a caller may name, the tasks a caller may compose into one, and the real robots.
 
 Every registered user sees the evals a submission names and the tasks its personal organization can run.
 A customer grant adds the rig's evals and tasks.
@@ -26,7 +26,7 @@ class TaskSummary(BaseModel):
     """
 
     id: TaskRef
-    embodiments: list[Slugged[RigShape]]
+    embodiments: list[RigShape]
     task: str
     setup: str = ''
     total_items: int | None = None
@@ -55,9 +55,27 @@ class EvalSummary(BaseModel):
     description: str = ''
 
 
+class EmbodimentSummary(BaseModel):
+    """`catalog.embodiments` — one real robot that a new plan can name now.
+
+    `id` is the `rig_shape` that the plan states. The robot runs each task whose `embodiments` lists its `arms`.
+    `title` is a short name for a person. `description` states what a policy author needs: the arms and their joints,
+    the gripper, and the cameras with their observation keys.
+    """
+
+    id: RigShape
+    arms: RigShape
+    title: str
+    description: str
+
+
 class TaskListResponse(BaseModel):
     tasks: list[TaskSummary] = Field(default_factory=list)
 
 
 class EvalListResponse(BaseModel):
     evals: list[EvalSummary] = Field(default_factory=list)
+
+
+class EmbodimentListResponse(BaseModel):
+    embodiments: list[EmbodimentSummary] = Field(default_factory=list)

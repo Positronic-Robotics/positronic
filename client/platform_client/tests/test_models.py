@@ -21,7 +21,7 @@ from platform_client.billing import (
     Tariff,
 )
 from platform_client.boards import BoardRef
-from platform_client.catalog import TaskSummary
+from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, TaskSummary
 from platform_client.enums import (
     BillingMode,
     BillingRole,
@@ -53,7 +53,16 @@ from platform_client.eval_plan import (
     TaskNode,
     plan_of_image,
 )
-from platform_client.ids import ApiKey, OrgSlug, PackageId, PurchaseId, SubmissionId, TransactionKey, UserId
+from platform_client.ids import (
+    ApiKey,
+    OrgSlug,
+    PackageId,
+    PurchaseId,
+    ReportVersionId,
+    SubmissionId,
+    TransactionKey,
+    UserId,
+)
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from platform_client.policy_images import PolicyImage
 from platform_client.requests import (
@@ -245,6 +254,9 @@ RESOLVED_TASK = ResolvedTask(
 RESOLVED = ResolvedPlan(rig_shape=RigShape.franka, episodes_total=3, tasks=[RESOLVED_TASK])
 
 
+REPORT_VERSION = ReportVersionId('00000000-0000-4000-8000-000000000001')
+CONSOLE_URL = 'https://console.example/requests/1f'
+
 # A finished rig plan whose report compares it with an earlier plan.
 REPORTED_ROW = SubmissionListRow(
     id=SUB,
@@ -256,7 +268,16 @@ REPORTED_ROW = SubmissionListRow(
     change=Change(reference=SubmissionId(0x0E), alias='base', received_at=AT, points=8.5),
     report=ReportLink(url='https://reports.example/r/token/report.html'),
     replay=ReplayLink(url='https://replays.example/r/token/'),
-    report_versions=[ReportVersion(delivered_at=AT, current=True)],
+    report_versions=[
+        ReportVersion(id=REPORT_VERSION, delivered_at=AT, current=False, console_url=f'{CONSOLE_URL}/report/a'),
+        ReportVersion(
+            delivered_at=AT,
+            current=True,
+            link=ReportLink(url='https://reports.example/r/token/report.html', expires_at=AT),
+            what_changed='The verdict of 1 episode changed.',
+        ),
+    ],
+    console_url=CONSOLE_URL,
 )
 
 MODELS: list[BaseModel] = [
@@ -273,6 +294,13 @@ MODELS: list[BaseModel] = [
         embodiments=[RigShape.franka, RigShape.yam],
         task='Stack the cubes',
         start_pose=StartPose.droid_reset,
+    ),
+    EmbodimentListResponse(
+        embodiments=[
+            EmbodimentSummary(
+                id=RigShape.yam_d405, arms=RigShape.yam, title='Bimanual YAM', description='Two 6-joint arms'
+            )
+        ]
     ),
     PLAN_OF_AN_IMAGE,
     CancelRequest(id=SUB),
@@ -298,6 +326,7 @@ MODELS: list[BaseModel] = [
         submission_id=SUB, status=SubmissionStatus.errored, reason_code=ReasonCode.image_unpullable
     ),
     SubmissionCreateResponse(submission_id=SUB, status=SubmissionStatus.pending, resolved=RESOLVED),
+    SubmissionCreateResponse(submission_id=SUB, status=SubmissionStatus.pending, console_url=CONSOLE_URL),
     SubmissionListResponse(),
     SubmissionListResponse(
         submissions=[
@@ -525,6 +554,11 @@ def test_a_task_summary_that_names_one_embodiment_and_no_list_is_refused():
         TaskSummary.model_validate({'id': 'fold-the-towel', 'embodiment': 'yam', 'task': 'Fold the towel'})
 
 
+def test_a_task_summary_reads_an_embodiment_this_client_has_never_seen():
+    task = TaskSummary.model_validate({**TASK_SUMMARY_WIRE, 'embodiments': ['yam', 'hexapod']})
+    assert task.embodiments == [RigShape.yam, RigShape('hexapod')]
+
+
 def test_ids_and_statuses_leave_as_wire_values():
     payload = SubmissionListResponse(
         submissions=[
@@ -627,6 +661,44 @@ def test_a_listed_row_reads_what_runs_it_its_success_and_its_change_from_the_wir
         reference=SubmissionId(0x0E), alias=None, received_at=datetime(2026, 8, 12, 10, tzinfo=UTC), points=-12.5
     )
     assert row.report_versions == [ReportVersion(delivered_at=datetime(2026, 8, 13, 12, tzinfo=UTC), current=True)]
+
+
+def test_a_listed_row_reads_its_address_and_each_version_of_its_report_from_the_wire():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'finished',
+        'received_at': '2026-08-13T10:00:00Z',
+        'console_url': CONSOLE_URL,
+        'report_versions': [
+            {
+                'id': REPORT_VERSION,
+                'delivered_at': '2026-08-13T12:00:00Z',
+                'current': False,
+                'console_url': f'{CONSOLE_URL}/report/{REPORT_VERSION}',
+                'link': None,
+                'what_changed': 'The verdict of 1 episode changed.',
+            }
+        ],
+    })
+    assert row.console_url == CONSOLE_URL
+    (version,) = row.report_versions
+    assert (version.id, version.link) == (REPORT_VERSION, None)
+    assert version.console_url == f'{CONSOLE_URL}/report/{REPORT_VERSION}'
+    assert version.what_changed == 'The verdict of 1 episode changed.'
+
+
+def test_a_listed_row_from_a_platform_that_sends_no_address_has_none():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'finished',
+        'received_at': '2026-08-13T10:00:00Z',
+        'report_versions': [{'delivered_at': '2026-08-13T12:00:00Z', 'current': True}],
+    })
+    assert row.console_url is None
+    (version,) = row.report_versions
+    assert (version.id, version.console_url, version.link, version.what_changed) == (None,) * 4
 
 
 def test_a_listed_row_from_a_platform_that_sends_no_success_has_none():
@@ -1376,12 +1448,11 @@ def test_the_resolved_total_is_the_sum_over_the_tasks():
         ResolvedPlan(rig_shape=RigShape.franka, episodes_total=4, tasks=[RESOLVED_TASK])
 
 
-@pytest.mark.parametrize('shape', [shape for shape in RigShape if shape is not RigShape.INVALID])
-def test_a_resolved_plan_carries_its_rig_shape_as_a_slug(shape: RigShape):
-    plan = ResolvedPlan(episodes_total=3, tasks=[RESOLVED_TASK], rig_shape=shape)
+@pytest.mark.parametrize('shape', ['yam_d405', 'hexapod'])
+def test_a_resolved_plan_carries_the_name_of_its_rig_shape(shape: str):
+    plan = ResolvedPlan(episodes_total=3, tasks=[RESOLVED_TASK], rig_shape=RigShape(shape))
 
-    assert plan.rig_shape is shape
-    assert plan.model_dump(mode='json')['rig_shape'] == slug_of(shape)
+    assert plan.model_dump(mode='json')['rig_shape'] == shape
     assert ResolvedPlan.model_validate_json(plan.model_dump_json()) == plan
 
 
@@ -1413,7 +1484,7 @@ def test_a_resolved_plan_refuses_an_absent_rig_shape():
         ResolvedPlan.model_validate({'episodes_total': 3, 'tasks': [RESOLVED_TASK.model_dump(mode='json')]})
 
 
-@pytest.mark.parametrize('shape', ['unknown', 'invalid', 1, RigShape.INVALID])
+@pytest.mark.parametrize('shape', ['', 'two words', 1])
 def test_a_resolved_plan_refuses_an_invalid_rig_shape(shape: object):
     with pytest.raises(ValidationError, match='rig_shape'):
         ResolvedPlan.model_validate({**RESOLVED.model_dump(mode='json'), 'rig_shape': shape})

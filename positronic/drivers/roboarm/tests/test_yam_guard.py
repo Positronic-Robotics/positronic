@@ -33,7 +33,7 @@ from positronic.drivers.utils import MoveStatus
 from positronic.utils import package_assets_path
 
 if TYPE_CHECKING:
-    from shared_kinematics import Opening
+    from shared_kinematics import Box, Opening
 
 sk = pytest.importorskip('shared_kinematics')
 
@@ -367,6 +367,39 @@ def test_a_set_bounds_call_during_a_blocking_move_is_refused_and_changes_nothing
     assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
 
 
+def _desk_at(z: float) -> 'Box':
+    """``BOX`` with its desk top at the height ``z``."""
+    desk = sk.Side(name=harness.DESK_TOP.name, kind='surface', n=harness.DESK_TOP.normal, d=-z)
+    return yam.yam_box([side for side in BOX.sides if side.name != desk.name] + [desk])
+
+
+# The desk top 0.1 m higher than the parked arm reaches down
+DESK_ABOVE_PARK = _desk_at(harness.DESK_Z + 0.1)
+
+
+@pytest.mark.parametrize('mount', [harness.LEFT_MOUNT, harness.RIGHT_MOUNT])
+def test_each_arm_takes_a_desk_that_it_clears_at_park_by_50_mm(mount: geom.Transform3D):
+    """The desk of the bimanual station, as in a rig file of the YAM lab: each parked arm clears it by about 50 mm."""
+    desk = yam.yam_box([
+        sk.Side(name=harness.DESK_TOP.name, kind='surface', n=harness.DESK_TOP.normal, d=-harness.DESK_Z)
+    ])
+    assert YamGuard(desk, mount).bounds_meta is not None
+
+
+def test_a_set_bounds_call_with_a_desk_above_the_parked_arm_is_refused_and_keeps_the_earlier_box():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        taken = run.set_bounds(BOX).result()
+        refused = run.set_bounds(DESK_ABOVE_PARK)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    with pytest.raises(ValueError, match='at rest is past the desk side'):
+        refused.result()
+    assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == taken
+    report = _last_state(run).guard
+    assert report is not None and report.bindings[BoxSide.LEFT] == 1, 'the earlier box cuts the move'
+
+
 def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none():
     with pimm.World() as world:
         run = _at_rest(world, box=BOX)
@@ -604,6 +637,11 @@ def test_a_box_with_a_side_that_is_no_box_side_raises_when_the_driver_is_built()
     shelf = yam.yam_box([sk.Side(name='shelf', kind='surface', n=(0.0, 0.0, 1.0), d=0.0)])
     with pytest.raises(ValueError, match='shelf'):
         yam.Robot('can0', box=shelf, connect=_fake_chain)
+
+
+def test_a_box_with_a_desk_above_the_parked_arm_raises_when_the_driver_is_built():
+    with pytest.raises(ValueError, match='at rest is past the desk side'):
+        yam.Robot('can0', box=DESK_ABOVE_PARK, base_pose=harness.RIGHT_MOUNT, connect=_fake_chain)
 
 
 # The sides of ``BOX`` as a config names them

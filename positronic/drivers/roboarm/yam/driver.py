@@ -58,7 +58,7 @@ from ..heat import (
     overheat_fault,
 )
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
-from ..models import YAM_JOINT_NAMES, bundled_yam_model
+from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
 from ..pose_follow import PoseFollow
@@ -79,8 +79,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Joints 2 and 3 rest on their lower mechanical stops at zero.
-_PARK_JOINTS = np.zeros(6)
 # The menagerie "home" keyframe, folded up and back.
 _START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 _OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
@@ -939,7 +937,7 @@ class _Arm(DriverRun[command.CommandType]):
         except ChainFault:
             self.hold.holds()
             raise
-        if np.all(np.abs(joints - _PARK_JOINTS) <= parked_within_rad):
+        if np.all(np.abs(joints - YAM_PARK_JOINTS) <= parked_within_rad):
             return None
         self.hold.holds()
         return 'the YAM arm lies away from its parking pose, as after a fall'
@@ -1223,7 +1221,7 @@ class _Arm(DriverRun[command.CommandType]):
         logger.info('Moving the arm to the parking pose')
         try:
             reference = yield from self._settle_onto(
-                _PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
+                YAM_PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
             )
         except (ChainFault, Stop):
             raise

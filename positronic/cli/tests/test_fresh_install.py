@@ -125,6 +125,9 @@ ANSWERS: dict[str, object] = {
     },
     routes.CATALOG_EVALS: {'evals': [{'id': 'fake.smoke', 'embodiment': 'franka', 'tasks': [], 'composable': True}]},
     routes.CATALOG_TASKS: {'tasks': [{'id': TASK, 'embodiments': ['franka', 'yam'], 'task': 'spoons into a tote'}]},
+    routes.CATALOG_EMBODIMENTS: {
+        'embodiments': [{'id': 'yam_d405', 'arms': 'yam', 'title': 'YAM', 'description': 'Two 6-joint arms'}]
+    },
     routes.LEADERBOARDS_LIST: {
         'tag': LEADERBOARD_TAG,
         'leaderboards': [
