@@ -117,15 +117,15 @@ class Guard:
     arm links, the gripper and an arm link, or an attachment and an arm link, come too close. ``attachments`` join the
     checks of the box and of the self-collision clip.
 
-    With ``gripper_hulls``, a side of the box meets each part of the gripper at the hull of its mesh, else at the
-    capsule around it, which reaches farther. A side that was measured with the capsules needs False: with the hulls,
-    the fingers go past the surface.
+    A side of the box meets each part of the gripper at the capsule around it. With ``gripper_hulls``, it meets the part
+    at the hull of its mesh, which does not reach as far. Turn it on only for a box whose sides were measured with the
+    hulls: at a side that was measured with the capsules, the fingers then go past the surface.
     """
 
     box: WorkspaceBox | None = None
     clip_self_collision: bool = True
     attachments: tuple[Attachment, ...] = ()
-    gripper_hulls: bool = True
+    gripper_hulls: bool = False
 
 
 def refuse_box_without_guard(box: WorkspaceBox | None, guard: 'Guard | ArmGuard | None') -> None:
