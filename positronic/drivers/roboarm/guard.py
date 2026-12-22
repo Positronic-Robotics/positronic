@@ -266,6 +266,14 @@ class ArmGuard:
         """``opening`` as the keyword argument of a ``shared_kinematics`` guard call: none for None, every opening."""
         return {} if opening is None else {'opening': opening}
 
+    def blocks(self, q: np.ndarray) -> bool:
+        """Whether a part of the arm at the joints ``q`` is past the floor of a side, or a self pair is nearer than its
+        limit: the guard stops each move into such joints."""
+        distances = self._guard.distances(q)
+        if any(row.distance < row.floor for row in distances.planes):
+            return True
+        return any(row.clearance < self._guard.self_pair_limit(i) for i, row in enumerate(distances.pairs))
+
     def record_depth(self, q: np.ndarray, opening: 'sk.Opening | float | None' = None) -> None:
         """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q`` and the gripper
         ``opening``, 0 closed to 1 open; None is every opening."""
@@ -445,3 +453,8 @@ class JointBrakeSlots:  # NOLINT(dup_struct): the layout of a JointBrakeReport, 
 def range_margin(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
     """The distance of each joint in ``q`` to the nearer limit of its range from ``lower`` to ``upper``."""
     return np.minimum(q - lower, upper - q)
+
+
+def clip_to_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """``q`` with each joint outside its range from ``lower`` to ``upper`` at the nearer limit."""
+    return np.clip(np.asarray(q, dtype=np.float64), lower, upper)

@@ -1294,6 +1294,13 @@ def test_a_resolved_side_may_state_the_piece_is_absent():
     assert task.tote_placement is Placement.none
 
 
+def test_a_resolved_task_reads_back_the_instruction_its_policy_gets():
+    assert RESOLVED_TASK.instruction is None
+    stated = RESOLVED_TASK.model_copy()
+    stated.instruction = 'Stack the red cube on the blue cube'
+    assert ResolvedTask.model_validate(stated.model_dump(mode='json')) == stated
+
+
 def test_the_episode_order_serves_each_endpoint_its_count():
     with pytest.raises(ValidationError, match='orders 2 episodes'):
         ResolvedTask.model_validate({**RESOLVED_TASK.model_dump(mode='json'), 'episode_order': ['pi05', 'baseline']})

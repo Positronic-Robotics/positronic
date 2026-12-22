@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import pimm
-from pimm.tests.testing import MockClock
+from pimm.tests.testing import MockClock, wire_call
 from positronic.drivers.camera import (
     CAMERA_MATRIX,
     CAPTURE_TIME,
@@ -378,11 +378,20 @@ class FakeDevice:
     """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high.
 
     The n-th read carries the n-th of ``flags``, and 0 after them. Its exposure starts n frames after the first.
+    The reads in ``torn_reads``, counted from 0, send ``frame`` as `_torn_frame` gives it.
     """
 
-    def __init__(self, path: Path, frame: np.ndarray, size: tuple[int, int], flags: tuple[int, ...]):
+    def __init__(
+        self,
+        path: Path,
+        frame: np.ndarray,
+        size: tuple[int, int],
+        flags: tuple[int, ...],
+        torn_reads: frozenset[int] = frozenset(),
+    ):
         self.path, self.frame, self.size = path, frame, size
         self.flags = list(flags)
+        self.torn_reads = torn_reads
         self.reads = 0
         self.buffers: int | None = None
         self.info = types.SimpleNamespace(buffers=['capture'])
@@ -405,12 +414,21 @@ class FakeDevice:
     def set_fps(self, buffer_type, fps: int) -> None:
         pass
 
+    def _torn_frame(self) -> np.ndarray:
+        """``frame`` as a ZED can send it after a frame that lost USB data: zero bytes, then the start of ``frame``."""
+        # A ZED 2i sent this many zero bytes at 2560x720
+        zero_fill_bytes = 14_336
+        torn = np.roll(self.frame, zero_fill_bytes)
+        torn.reshape(-1)[:zero_fill_bytes] = 0
+        return torn
+
     def read(self, timeout: float | None) -> types.SimpleNamespace:
         width, height = self.size
         exposed_us = EXPOSED_AT_US + self.reads * FRAME_US
+        frame = self._torn_frame() if self.reads in self.torn_reads else self.frame
         self.reads += 1
         return types.SimpleNamespace(
-            data=self.frame.tobytes(),
+            data=frame.tobytes(),
             width=width,
             height=height,
             pixel_format=PixelFormat.YUYV,
@@ -450,27 +468,20 @@ def extension_unit(monkeypatch) -> FakeExtensionUnit:
     return unit
 
 
-@pytest.fixture(autouse=True)
-def _opencv_threads():
-    """Give OpenCV back the thread count that a camera run sets."""
-    threads = cv2.getNumThreads()
-    yield
-    cv2.setNumThreads(threads)
-
-
 def _camera(
     monkeypatch,
     frame: np.ndarray,
     rectification: Rectification = DEFAULT_RECTIFICATION,
     size=(2 * WIDTH, HEIGHT),
     flags: tuple[int, ...] = (),
+    torn_reads: frozenset[int] = frozenset(),
     **options,
 ):
     """The driver for the ZED 2i fixture, whose capture node sends ``frame``, and the devices it opened."""
     opened: list[FakeDevice] = []
 
     def device(path: Path) -> FakeDevice:
-        opened.append(FakeDevice(path, frame, size, flags))
+        opened.append(FakeDevice(path, frame, size, flags, torn_reads))
         return opened[-1]
 
     monkeypatch.setattr(linux_video, 'Device', device)
@@ -485,19 +496,23 @@ def _camera(
     return camera, opened
 
 
-def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]:
+def _messages(camera: zed_uvc.ZedUvcCamera, count: int) -> list[tuple[pimm.Time, np.ndarray]]:
+    """The times and the picture of each of the first ``count`` images."""
     clock, frames = MockClock(), RecordingEmitter()
     assert isinstance(camera.frame, pimm.ControlSystemEmitter)
     camera.frame._bind(frames, clock=clock)
     for command in camera.run(StopFlag(), clock):
         images = [(stamp, data) for stamp, data in frames.emitted if not isinstance(data, pimm.SignalError)]
-        if images:
-            stamp, data = images[0]
-            return stamp, data.array
+        if len(images) >= count:
+            return [(stamp, data.array) for stamp, data in images]
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
-        assert clock.now() < 1.0, 'no image in 1 s'
-    raise AssertionError('the loop ended before it sent an image')
+        assert clock.now() < 1.0, f'fewer than {count} images in 1 s'
+    raise AssertionError(f'the loop ended before it sent {count} images')
+
+
+def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]:
+    return _messages(camera, 1)[0]
 
 
 def _first_image(camera: zed_uvc.ZedUvcCamera) -> np.ndarray:
@@ -603,6 +618,45 @@ def test_a_frame_with_the_error_flag_is_dropped_and_the_next_frame_is_sent(monke
 
     assert stamp[CAPTURE_TIME] == (EXPOSED_AT_US + FRAME_US) * 1_000
     assert opened[0].reads == 2
+
+
+def test_a_full_size_frame_that_starts_with_zero_fill_is_dropped_and_the_frames_around_it_are_sent(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(
+        monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), flags=(0, BufferFlag.ERROR), torn_reads=frozenset({2})
+    )
+
+    capture_times = [stamp[CAPTURE_TIME] for stamp, _ in _messages(camera, 2)]
+
+    assert capture_times == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 3)]
+
+
+def test_a_ready_call_on_a_camera_that_opens_with_a_torn_frame_is_answered_after_the_next_frame(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), torn_reads=frozenset({0}))
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    with pimm.World() as world:
+        ready = pimm.calls.ControlSystemCaller[None, None](camera)
+        wire_call(world, ready, camera.ready)
+        answer = ready(None)
+        for command in camera.run(StopFlag(), clock):
+            assert isinstance(command, pimm.Sleep)
+            clock.advance(command.seconds)
+            if clock.now() >= 0.1:
+                break
+
+        assert answer.result() is None
+    assert frames.emitted[0][0][CAPTURE_TIME] == (EXPOSED_AT_US + FRAME_US) * 1_000
+
+
+def test_a_black_frame_is_sent(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 0, 128, 128))
+
+    assert not _first_image(camera).any()
 
 
 def test_each_image_carries_the_start_of_its_exposure_and_a_later_hand_off_on_the_monotonic_clock(monkeypatch):

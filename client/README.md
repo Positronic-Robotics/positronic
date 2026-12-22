@@ -182,6 +182,16 @@ the task cannot have as clutter: an object of the task, an object that a noun of
 or an object that the operator cannot put back on the table fast. The refusal names the task and the object.
 `resolved` lists the named objects first in `clutter_objects`, then the drawn objects.
 
+`prompt` on a task sets the instruction that the policy gets in each episode of that task, in place of the
+instruction of the catalogue task. Only a task states it, not the plan and not an endpoint. The operator sets the
+table up as the catalogue task states, and the task keeps its catalogue id, its item count and its scoring. The
+platform removes outer spaces, and a prompt has 1 to 500 characters. Each episode records the prompt as its
+`task`. Write a prompt that names the objects of the task: the clutter draw leaves out each kit object that a noun
+of the prompt names, and `submissions.create` refuses a plan `bad_request` when `clutter_objects` names such an
+object. `resolved` states the `instruction` that the policy gets in each task. A plan on a simulator states no prompt, because
+the simulator gives the policy the instruction of its own task. A leaderboard does not admit a run of a plan that
+states a prompt, so one task keeps one instruction on a board.
+
 An endpoint's cap and preset take the same order as its count: the entry on the task, then the plan
 endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
 each with its own episode window, in one random episode order. A task or the plan still states a cap and
@@ -238,17 +248,18 @@ policy_preset: production
 tote_placement: random                   # left | right | random | none
 external_cameras: {side: random}         # per mount, by the task's name for it
 scene_seed: spoons-scene-a               # the organization's later plans with this seed replay the recorded parts
-start_pose: droid_reset                  # nominal | droid_reset | abc_init | yam_<reach>_<height>
+start_pose: droid_reset                  # nominal | droid_reset | abc_init | yam_<reach>_<height> | trossen_staged
 ```
 
 `start_pose` names where the arm starts each episode: `nominal`, the rig's own pose;
 `droid_reset`, the reset pose of the DROID data collection; `abc_init`, the start pose of the
-ABC sim; or a `yam_<reach>_<height>` pose. The reach (`near`, `mid`, `far`) says how far forward
+ABC sim; a `yam_<reach>_<height>` pose; or `trossen_staged`, the staged pose of the Trossen
+WidowX AI follower. The reach (`near`, `mid`, `far`) says how far forward
 the grippers sit, and the height (`low`, `raised`, `high`) says how high they sit:
 `yam_near_high`, `yam_near_raised`, `yam_mid_low`, `yam_far_low` and `yam_far_raised`.
 `droid_reset` is a `franka` pose. `abc_init` and each `yam_<reach>_<height>` pose are `yam`
-poses, one per arm, and a `yam_d405` plan takes them too. A plan that names none takes the pose of
-each task's catalogue entry.
+poses, one per arm, and a `yam_d405` plan takes them too. `trossen_staged` is a `trossen` pose,
+the same for both arms. A plan that names none takes the pose of each task's catalogue entry.
 
 An endpoint states where its policy comes from (`kind`) and the wire a session runs over (`wire`).
 Every kind names its wire. There is no default.
@@ -588,6 +599,11 @@ A command that fails exits with a status that tells whose fault the failure is:
 | 1 | the caller | the platform refused the request with a 4xx, no API key or a bad key, a quota used up, a run rejected at the door, a sign-in the provider refused (an unknown client id, a refused or expired code) |
 | 2 | usage | the arguments are wrong before any call: an id that is not hexadecimal, a plan file that does not parse |
 | 3 | the platform | a 5xx, an `internal_error` or `upstream_unavailable` code, no answer, a timeout, an answer the client cannot read, a replayed run that ended for a platform reason, an identity provider that is unreachable or unavailable, a platform that takes no sign-in this client can run |
+
+Give each `eval run` that files on the platform a `--transaction-key`, or state `transaction_key` in the plan file.
+The command can exit with status 3 after the platform filed the run, for example when the answer comes after
+the client's timeout. Run the command again with the same key: the platform returns the run that it filed. A run
+again without a key files a second run. The same key with a different request is refused as a conflict.
 
 The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, and `account credits account`,
 `get-purchase` and `list-purchases`. They print the data as JSON on stdout. `eval list --json` prints every

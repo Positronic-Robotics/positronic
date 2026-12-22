@@ -134,6 +134,10 @@ listeners stop, including when startup fails after loading. Call `server.shutdow
 an idle timeout ends the server only when no sessions remain. A model operation must return for
 graceful shutdown to complete.
 
+When `serve` runs on the main thread, SIGTERM calls `shutdown`. The signal reaches the handler of the
+process after `Model.close`, so a model can stop a child process there. SIGTERM during the load ends the
+server when the load ends. Off the main thread, `serve` sets no handler: the program calls `shutdown`.
+
 Model-specific implementations own cleanup and its failure policy. Cleanup methods are expected
 to release their resources and complete without raising. If `Session.close` raises, the wrapper logs
 the failure, attempts to report it to the client and ends the connection; it continues serving other

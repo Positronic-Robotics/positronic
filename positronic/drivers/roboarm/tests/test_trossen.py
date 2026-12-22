@@ -533,6 +533,41 @@ def test_a_setpoint_never_asks_a_joint_for_more_than_it_may_travel_in_a_tick():
     assert np.all(steps <= per_tick + 1e-9), steps.max(axis=0)
 
 
+def test_a_streamed_joint_target_is_stepped_on_the_straight_joint_line_to_it():
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    arm.goals.clear()
+    target = HOME + np.array([0.5, -0.3, 0.2, 0.4, -0.4, 0.6])
+
+    commands.push(command.JointPosition(target))
+    for _ in range(40):
+        next(loop)
+
+    shares = (np.array([goal[:ARM] for goal in arm.goals]) - HOME) / (target - HOME)
+    assert np.all(np.ptp(shares, axis=1) < 1e-9), 'a step left the line to the target'
+    assert shares[-1, 0] > 0.0
+
+
+def test_a_streamed_joint_target_speeds_up_from_tick_to_tick_at_the_acceleration_cap():
+    arm = FakeArm()
+    driver, _, loop = _driven(arm, pace=trossen_pace.PaceLimits(stream_accel=2.0))
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    arm.goals.clear()
+
+    commands.push(command.JointPosition(HOME + 0.5))
+    for _ in range(10):
+        next(loop)
+
+    path = np.array([HOME, *(goal[:ARM] for goal in arm.goals)])
+    travel = np.diff(path[:, 0])
+    assert np.all(np.diff(travel[travel > 0]) > 0), travel
+
+
 def test_a_joint_target_outside_the_range_is_clipped_to_it_and_said_so(caplog):
     """The second joint has no negative half, and a target below it is held at the limit, not refused. A
     leader pushed past the follower's range carries it as far as the range goes, and says where it stopped."""

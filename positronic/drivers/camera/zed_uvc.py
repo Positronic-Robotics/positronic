@@ -272,6 +272,12 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
                 self.height,
             )
             return []
+        if not any(frame.data[: 2 * self.width]):
+            # After a frame that lost USB data, a ZED can send a frame of full size with no error flag: zero bytes fill
+            # its start, and the rest is shifted. No row of a picture is all zero bytes, because grey chroma is 128.
+            # A frame that tears lower down has no zero first row, and it passes.
+            logger.warning('Camera %s sent a torn frame; dropping it', self.label)
+            return []
         return super()._images(stream, frame)
 
     def _frame_time(self, frame) -> pimm.Time:
@@ -315,9 +321,6 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(frame))
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
-        # 0 runs each OpenCV call on the calling thread, on every OpenCV build. It takes half the CPU time of 8
-        # threads for the colour and the remap.
-        cv2.setNumThreads(0)
         self._maps = rectification_maps(self.calibration, self.rectification)
         if self.stereo.num_bound > 0:
             self._right_maps = rectification_maps(self.calibration, self.rectification, Eye.RIGHT)
