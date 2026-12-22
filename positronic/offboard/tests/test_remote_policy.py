@@ -70,6 +70,7 @@ from positronic.policy.codecs import (
     ChangeEEFrame,
     ChangesOnly,
     Codec,
+    EncodeDepth,
     EncodeVideo,
     EndCommand,
     Metadata,
@@ -2421,6 +2422,38 @@ def test_a_remote_server_that_repeats_its_client_stack_frame_in_its_metadata_run
     assert _recorded_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
 
 
+def _policy_stating_offsets(in_metadata: list[float], in_stack: list[float]) -> RemotePolicy:
+    """A server whose metadata and declared stack each state an offset of ``keys.EE_POSE`` from ``GRIPPER_SITE``."""
+    frame = spec.component('change_ee_frame', site=GRIPPER_SITE, transform=in_stack, keys=[keys.EE_POSE])
+    policy, session = _mock_remote_policy({
+        offboard_keys.LOCAL_STACK: spec.sequence(frame, spec.component('chunked_schedule', version=2, fps=10)),
+        roboarm_keys.EE_FRAMES: {keys.EE_POSE: {'site': GRIPPER_SITE, 'offset': in_metadata}},
+    })
+    session.protocol_version = protocol.ProtocolVersion.V3
+    return policy
+
+
+ROUNDED_OFFSET = [0.0, 0.05, 0.0, 0.7071068, 0.0, 0.0, -0.7071068]
+
+
+def test_a_server_that_states_one_rounded_quaternion_in_its_metadata_and_its_stack_runs(runtime: Executor):
+    runtime.start(_policy_stating_offsets(ROUNDED_OFFSET, ROUNDED_OFFSET)).close()
+    recorded = parse_ee_frames(runtime.metadata_snapshot()[roboarm_keys.EE_FRAMES])
+    assert recorded == {keys.EE_POSE: EEFrame.model_validate({'site': GRIPPER_SITE, 'offset': ROUNDED_OFFSET})}
+
+
+@pytest.mark.parametrize(
+    'other_offset',
+    [[0.0, 0.051, 0.0, 0.7071068, 0.0, 0.0, -0.7071068], [0.0, 0.05, 0.0, 0.7071068, 0.0, 0.0, 0.7071068]],
+    ids=['translation', 'rotation'],
+)
+def test_a_server_whose_metadata_and_stack_state_different_offsets_is_refused(
+    runtime: Executor, other_offset: list[float]
+):
+    with pytest.raises(PolicyCommandError, match=f'two different {roboarm_keys.EE_FRAMES}'):
+        runtime.start(_policy_stating_offsets(ROUNDED_OFFSET, other_offset))
+
+
 WRIST_NEEDS = Needs(observations=(keys.WRIST_IMAGE,))
 
 
@@ -2585,6 +2618,33 @@ def test_a_server_whose_needs_name_no_image_gets_every_image(
     policy, session = _policy_stating_needs(needs, version=version)
     sent = _first_observation_sent(policy, session, runtime, *DROID_IMAGES)
     assert all(name in sent for name in DROID_IMAGES)
+
+
+def _policy_encoding_depth(version: protocol.ProtocolVersion = protocol.ProtocolVersion.V3):
+    """A server whose declared stack sends the depth image ``DEPTH`` as the field ``depth``."""
+    encode = EncodeDepth({'depth': (DEPTH, (3, 2))}).to_spec()
+    stack = spec.sequence(encode, spec.component('chunked_schedule', version=2, fps=10))
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack})
+    session.protocol_version = version
+    return policy, session
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_a_server_whose_stack_encodes_depth_gets_the_depth_image_as_a_lossless_png(
+    runtime: Executor, version: protocol.ProtocolVersion
+):
+    policy, session = _policy_encoding_depth(version)
+    sent = _first_observation_sent(policy, session, runtime)
+    assert keys.TASK not in sent and DEPTH not in sent
+    depth = serialization.deserialise(serialization.serialise(sent['depth']))
+    np.testing.assert_array_equal(depth, np.zeros((2, 3), dtype=np.uint16))
+
+
+def test_a_run_with_no_depth_stops_a_server_whose_stack_encodes_depth_before_it_gets_an_observation():
+    policy, session = _policy_encoding_depth()
+    with pytest.raises(UnmetNeeds, match=re.escape(f'observation {DEPTH}: the run gives no')):
+        run_robot_rollout(policy, commands=[]).result()
+    session.infer.assert_not_called()
 
 
 def test_policy_meta_holds_only_client_values_and_makes_no_call():

@@ -106,8 +106,9 @@ for its outputs. Where those needs name a camera (`keys.is_camera`), each camera
 | `image.exterior` and `image.exterior.right` | `image.exterior` and `image.exterior.right` |
 
 [Signals of a camera](../../CAMERA_OUTPUTS.md) gives the keys of the outputs. `image_observation` states the cameras
-that it reads as needs, so a server whose codec or client stack holds it gets only those cameras. A codec that reads
-another camera or an output must state it too, with `observations_entry`.
+that it reads as needs, so a server whose codec or client stack holds it gets only those cameras. The `encode_depth`
+codec states the depth keys that it reads, so a stack that holds it names them. A codec that reads another camera or an
+output must state it too, with `observations_entry`.
 
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
 it reads the pose frames. It checks the keys of the first observation before it gives that observation to the
