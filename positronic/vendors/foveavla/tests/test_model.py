@@ -1,3 +1,4 @@
+import socket
 from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,7 +189,9 @@ def test_a_server_that_does_not_serve_foveavla_single_is_refused(rig_obs: dict):
     assert fake.connections[0].closed
 
 
-def test_a_relative_foveavla_root_runs_the_server_from_that_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+@pytest.fixture
+def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], Path]]:
+    """The command and the working directory of each server that starts. No process runs, and each one is ready."""
     started: list[tuple[list[str], Path]] = []
 
     def popen(command: list[str], cwd: Path, env: dict[str, str]) -> SimpleNamespace:
@@ -197,6 +200,12 @@ def test_a_relative_foveavla_root_runs_the_server_from_that_checkout(monkeypatch
 
     monkeypatch.setattr(model_module.subprocess, 'Popen', popen)
     monkeypatch.setattr(model_module, 'wait_for_subprocess_ready', lambda *args, **kwargs: None)
+    return started
+
+
+def test_a_relative_foveavla_root_runs_the_server_from_that_checkout(
+    started: list[tuple[list[str], Path]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     monkeypatch.chdir(tmp_path)
 
     FoveaVLAServer(Path('FoveaVLA'), Path('checkpoints/foveavla_single'), port=0, mem_fraction=0.7).start()
@@ -205,3 +214,11 @@ def test_a_relative_foveavla_root_runs_the_server_from_that_checkout(monkeypatch
     # The child resolves a relative project in its working directory, and the parent resolves that in its own.
     project = tmp_path / cwd / command[command.index('--project') + 1]
     assert project == tmp_path / 'FoveaVLA'
+
+
+def test_a_port_that_another_server_listens_on_is_refused_before_foveavla_starts(started: list[tuple[list[str], Path]]):
+    with socket.create_server(('0.0.0.0', 0)) as occupant:
+        port = occupant.getsockname()[1]
+        with pytest.raises(OSError, match=f'{port}.*Address already in use'):
+            FoveaVLAServer(Path('FoveaVLA'), Path('checkpoints/foveavla_single'), port, mem_fraction=0.7).start()
+    assert not started

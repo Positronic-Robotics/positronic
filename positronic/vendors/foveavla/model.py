@@ -16,7 +16,7 @@ from positronic_wire import wire
 from positronic_wire.roboarena import RoboarenaAddress, RoboarenaClientWire
 
 from positronic.offboard.roboarena import HANDSHAKE_TIMEOUT_S, RoboarenaClient
-from positronic.offboard.server_utils import wait_for_subprocess_ready
+from positronic.offboard.server_utils import refuse_held_port, wait_for_subprocess_ready
 from positronic.offboard.spec import Model
 from positronic.policy.base import Obs
 from positronic.policy.codecs import ACTION
@@ -41,6 +41,7 @@ class FoveaVLAServer:
         self._process: subprocess.Popen | None = None
 
     def start(self) -> None:
+        refuse_held_port(self.port)
         command = ['uv', 'run', '--frozen', '--project', str(self.root), '--', 'python', 'scripts/serve.py']
         command += ['--model', 'foveavla_single', '--checkpoint', str(self.checkpoint), '--port', str(self.port)]
         # FoveaVLA's deployment guide leaves the rest of the GPU to the stereo depth stage.
