@@ -24,7 +24,7 @@ from packaging.version import InvalidVersion, Version
 from platform_client import routes
 from platform_client.billing import BillingAccount, CouponRedemption, PurchaseListResponse, PurchaseView
 from platform_client.boards import BoardRef
-from platform_client.catalog import EvalListResponse, TaskListResponse
+from platform_client.catalog import EmbodimentListResponse, EvalListResponse, TaskListResponse
 from platform_client.errors import PlatformError
 from platform_client.eval_plan import REVEAL_SECRETS, EvalPlan
 from platform_client.identity_providers import longest_register_timeout
@@ -378,6 +378,11 @@ class PlatformClient:
         """The tasks a plan may compose, for each organization of this key. A key in no organization is refused
         `forbidden`."""
         return self._get(routes.CATALOG_TASKS, TaskListResponse)
+
+    def catalog_embodiments(self) -> EmbodimentListResponse:
+        """The real robots that a new plan can name now, for the organizations of this key. The list changes, and it
+        holds no simulator."""
+        return self._get(routes.CATALOG_EMBODIMENTS, EmbodimentListResponse)
 
     # --- plumbing ----------------------------------------------------------------------------
 

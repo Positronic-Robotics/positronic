@@ -309,7 +309,7 @@ class ResolvedPlan(BaseModel):
 
     episodes_total: int = Field(ge=1)
     tasks: list[ResolvedTask] = Field(min_length=1)
-    rig_shape: Slugged[RigShape]
+    rig_shape: RigShape
     credit_quote: CreditQuote | None = None
     dagger: bool = False
     dagger_operator: Slugged[TeleopOperator] | None = None

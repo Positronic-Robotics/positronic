@@ -21,7 +21,7 @@ from platform_client.billing import (
     Tariff,
 )
 from platform_client.boards import BoardRef
-from platform_client.catalog import TaskSummary
+from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, TaskSummary
 from platform_client.enums import (
     BillingMode,
     BillingRole,
@@ -274,6 +274,13 @@ MODELS: list[BaseModel] = [
         task='Stack the cubes',
         start_pose=StartPose.droid_reset,
     ),
+    EmbodimentListResponse(
+        embodiments=[
+            EmbodimentSummary(
+                id=RigShape.yam_d405, arms=RigShape.yam, title='Bimanual YAM', description='Two 6-joint arms'
+            )
+        ]
+    ),
     PLAN_OF_AN_IMAGE,
     CancelRequest(id=SUB),
     SubmissionGetQuery(id=SUB),
@@ -523,6 +530,11 @@ def test_a_task_summary_reads_the_embodiments_the_task_runs_on():
 def test_a_task_summary_that_names_one_embodiment_and_no_list_is_refused():
     with pytest.raises(ValidationError, match='embodiments'):
         TaskSummary.model_validate({'id': 'fold-the-towel', 'embodiment': 'yam', 'task': 'Fold the towel'})
+
+
+def test_a_task_summary_reads_an_embodiment_this_client_has_never_seen():
+    task = TaskSummary.model_validate({**TASK_SUMMARY_WIRE, 'embodiments': ['yam', 'hexapod']})
+    assert task.embodiments == [RigShape.yam, RigShape('hexapod')]
 
 
 def test_ids_and_statuses_leave_as_wire_values():
@@ -1376,12 +1388,11 @@ def test_the_resolved_total_is_the_sum_over_the_tasks():
         ResolvedPlan(rig_shape=RigShape.franka, episodes_total=4, tasks=[RESOLVED_TASK])
 
 
-@pytest.mark.parametrize('shape', [shape for shape in RigShape if shape is not RigShape.INVALID])
-def test_a_resolved_plan_carries_its_rig_shape_as_a_slug(shape: RigShape):
-    plan = ResolvedPlan(episodes_total=3, tasks=[RESOLVED_TASK], rig_shape=shape)
+@pytest.mark.parametrize('shape', ['yam_d405', 'hexapod'])
+def test_a_resolved_plan_carries_the_name_of_its_rig_shape(shape: str):
+    plan = ResolvedPlan(episodes_total=3, tasks=[RESOLVED_TASK], rig_shape=RigShape(shape))
 
-    assert plan.rig_shape is shape
-    assert plan.model_dump(mode='json')['rig_shape'] == slug_of(shape)
+    assert plan.model_dump(mode='json')['rig_shape'] == shape
     assert ResolvedPlan.model_validate_json(plan.model_dump_json()) == plan
 
 
@@ -1413,7 +1424,7 @@ def test_a_resolved_plan_refuses_an_absent_rig_shape():
         ResolvedPlan.model_validate({'episodes_total': 3, 'tasks': [RESOLVED_TASK.model_dump(mode='json')]})
 
 
-@pytest.mark.parametrize('shape', ['unknown', 'invalid', 1, RigShape.INVALID])
+@pytest.mark.parametrize('shape', ['', 'two words', 1])
 def test_a_resolved_plan_refuses_an_invalid_rig_shape(shape: object):
     with pytest.raises(ValidationError, match='rig_shape'):
         ResolvedPlan.model_validate({**RESOLVED.model_dump(mode='json'), 'rig_shape': shape})
