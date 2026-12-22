@@ -118,6 +118,16 @@ def test_the_state_reports_the_deepest_pass_of_the_arm_past_a_side_where_it_read
     assert trace.guard.deepest[BoxSide.DESK] == 0.0
 
 
+@pytest.mark.parametrize(('grip', 'grip_offset'), [(0.0, 0.01), (1.0, -0.01)])
+def test_a_gripper_that_reads_a_little_past_its_travel_keeps_the_arm_at_the_side(
+    judge_model: MenagerieYam, grip: float, grip_offset: float
+):
+    step = harness.Step(0.0, harness.Kind.POSE, TILTED_BELOW_DESK, grip=grip)
+    case = harness.Case(0, (step,), harness.Faults(grip_offset=grip_offset), duration_s=4.0)
+    nearest = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), judge_model).nearest
+    assert 0.0 <= nearest[harness.DESK_TOP.name].distance < 0.002
+
+
 def test_an_arm_with_no_box_reports_no_guard():
     trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
     assert trace.guard is None
