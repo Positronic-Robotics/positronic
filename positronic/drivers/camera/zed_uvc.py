@@ -272,6 +272,12 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
                 self.height,
             )
             return []
+        if not any(frame.data[: 2 * self.width]):
+            # After a frame that lost USB data, a ZED can send a frame of full size with no error flag: zero bytes fill
+            # its start, and the rest is shifted. No row of a picture is all zero bytes, because grey chroma is 128.
+            # A frame that tears lower down has no zero first row, and it passes.
+            logger.warning('Camera %s sent a torn frame; dropping it', self.label)
+            return []
         return super()._images(stream, frame)
 
     def _frame_time(self, frame) -> pimm.Time:
