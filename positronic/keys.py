@@ -32,6 +32,8 @@ MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
 # The torque in Nm that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it.
 GRIPPER_EFFORT_SUFFIX = '.gripper_effort'
+# The least distance in radians of a joint of an arm to its joint limit, as ``State.joint_limit_margin`` gives it.
+JOINT_LIMIT_MARGIN_SUFFIX = '.joint_limit_margin'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 

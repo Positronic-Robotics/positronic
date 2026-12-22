@@ -2262,6 +2262,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(hand_cutoff_hz=0)
     with pytest.raises(ValueError, match='lead_cap_deg must be finite and positive'):
         session_query(lead_cap_m=0.04, lead_cap_deg=0)
+    with pytest.raises(ValueError, match='limit_cue_deg must be finite and positive'):
+        session_query(limit_cue_deg=-10.0)
     with pytest.raises(TypeError, match='warm_up'):
         session_query(warm_up=True)
     with pytest.raises(ValueError, match='remote must be a boolean'):
@@ -3233,6 +3235,123 @@ def test_a_session_with_a_lead_cap_holds_each_target_at_the_cap_from_the_pose_of
     assert (held.rotation.inv * next_held.rotation).angle == pytest.approx(np.radians(15.0))
     # The hand came back to where control came on, which is within the cap: the target is there at once
     np.testing.assert_allclose(back.as_vector(geom.Rotation.Representation.QUAT), OBS[keys.EE_POSE], atol=1e-9)
+
+
+def _margin_request(margin_deg: float) -> dict:
+    """The frame request of an arm with a joint ``margin_deg`` from its limit."""
+    return {**FRAME_REQUEST, protocol.LIMIT_MARGIN: [np.radians(margin_deg)]}
+
+
+def _press_a_in(service: TeleopService, connection: TeleopConnection, request: dict) -> None:
+    """Press A, and send ``request``, whose frame applies the press."""
+    _take(service, _buttons(a=1.0))
+    _take(service, _buttons())
+    connection.frame(request)
+
+
+CONTROL_ON = Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+NEAR_A_LIMIT = Badge('Control on: near a limit (A: off)', TeleopService.LIMIT_COLOUR)
+
+
+def test_a_session_with_a_limit_cue_marks_an_arm_under_control_near_a_joint_limit(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(limit_cue_deg=10.0))
+    _press_a_in(service, connection, _margin_request(30.0))
+    assert CONTROL_ON in service.view_text().lines and service.state().cued == ()
+
+    connection.frame(_margin_request(5.0))
+    assert NEAR_A_LIMIT in service.view_text().lines and service.state().cued == (webxr.RIGHT,)
+
+    connection.frame(_margin_request(30.0))
+    assert CONTROL_ON in service.view_text().lines and service.state().cued == ()
+    # With control off, the arm does not follow the hand, so no cue marks it
+    _press_a_in(service, connection, _margin_request(5.0))
+    assert Badge('Control off (A: on)', TeleopService.CONTROL_OFF_COLOUR) in service.view_text().lines
+    assert service.state().cued == ()
+
+
+def test_a_takeover_with_a_limit_cue_marks_the_operator_line_near_a_joint_limit(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    query = session_query(takeover=True, limit_cue_deg=10.0)
+    connection = _readied_connection(service, socket_path, connect, query)
+    operator = Badge('Operator selected. Press A to hand back.', TeleopService.CONTROL_ON_COLOUR)
+    near = Badge('Operator selected: near a limit. Press A to hand back.', TeleopService.LIMIT_COLOUR)
+    _press_a_in(service, connection, _margin_request(30.0))
+    assert operator in service.view_text().lines and service.state().cued == ()
+
+    connection.frame(_margin_request(5.0))
+    assert near in service.view_text().lines and service.state().cued == (webxr.RIGHT,)
+
+    connection.frame(_margin_request(30.0))
+    assert operator in service.view_text().lines and service.state().cued == ()
+
+
+def test_a_session_with_a_limit_cue_marks_an_arm_while_its_lead_cap_holds_its_target(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    query = session_query(lead_cap_m=0.04, limit_cue_deg=10.0)
+    connection = _readied_connection(service, socket_path, connect, query)
+    _press_a_in(service, connection, _margin_request(30.0))
+    far = geom.Transform3D(HAND.translation + [0.0, 0.0, 0.2], HAND.rotation)
+    service.take_sample({webxr.RIGHT: far}, {webxr.RIGHT: _buttons()})
+
+    connection.frame(_margin_request(30.0))
+    assert NEAR_A_LIMIT in service.view_text().lines and service.state().cued == (webxr.RIGHT,)
+
+    _take(service, _buttons())  # The hand comes back to where control came on, within the cap
+    connection.frame(_margin_request(30.0))
+    assert CONTROL_ON in service.view_text().lines and service.state().cued == ()
+
+
+def test_a_session_with_no_limit_cue_marks_no_arm_and_needs_no_joint_limit_margin(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(lead_cap_m=0.04))
+    _press_a(service, connection)
+    far = geom.Transform3D(HAND.translation + [0.0, 0.0, 0.2], HAND.rotation)
+    service.take_sample({webxr.RIGHT: far}, {webxr.RIGHT: _buttons()})
+
+    held = _action_pose(connection.frame(FRAME_REQUEST))
+
+    assert np.linalg.norm(held.translation - ROBOT_POSE.translation) == pytest.approx(0.04)
+    assert CONTROL_ON in service.view_text().lines and service.state().cued == ()
+
+
+def test_a_trial_whose_session_dropped_marks_no_arm_until_a_session_resumes_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(limit_cue_deg=10.0))
+    _press_a_in(service, connection, _margin_request(5.0))
+    assert service.state().cued == (webxr.RIGHT,)
+
+    connection.close()
+
+    assert service.phase is Phase.RUNNING and service.state().control
+    assert service.state().cued == ()
+
+
+def test_a_bimanual_session_with_a_limit_cue_gets_the_joint_limit_margin_of_each_arm_from_its_client(
+    service: TeleopService, socket_path: Path, runtime: Executor
+):
+    margins = {keys.LEFT_ARM: np.radians(5.0), keys.RIGHT_ARM: np.radians(30.0)}
+    obs = {
+        **BIMANUAL_OBS,
+        **{
+            f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.JOINT_LIMIT_MARGIN_SUFFIX}': np.array([margin])
+            for arm, margin in margins.items()
+        },
+    }
+    left_near = Badge('Left on: near a limit (X: off)', TeleopService.LIMIT_COLOUR)
+    right_on = Badge('Right on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, arms='BIMANUAL', limit_cue_deg=10.0)
+        headset.press_left(a=1.0)
+        headset.press(a=1.0)
+        _drive_until(run, lambda _: {left_near, right_on} <= set(service.view_text().lines), obs=obs)
+        assert service.state().cued == (webxr.LEFT,)
+        run.close()
 
 
 def test_the_grip_holds_when_control_comes_on_and_follows_the_trigger_once_the_trigger_comes_to_it(
@@ -4721,6 +4840,34 @@ def _press_counts(frames: list[list[bool]]) -> list[list[int]]:
     return _run_page_module('press-count.js', script, frames)
 
 
+def _pulses(hands: list[str]) -> list[list]:
+    """The pulses that the headset page gives for the cued ``hands``: a left controller with a haptic actuator, a right
+    one with a vibration actuator, and a right one with no gamepad."""
+    script = """
+    const { pulseHands } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const pulses = [];
+    const pulse = (value, ms) => pulses.push(['left', 'pulse', value, ms]);
+    const playEffect = (kind, effect) => pulses.push(['right', kind, effect.strongMagnitude, effect.duration]);
+    const session = { inputSources: [
+      { handedness: 'left', gamepad: { hapticActuators: [{ pulse }] } },
+      { handedness: 'right', gamepad: { vibrationActuator: { playEffect } } },
+      { handedness: 'right', gamepad: null },
+    ] };
+    pulseHands(session, JSON.parse(input));
+    console.log(JSON.stringify(pulses));
+    """
+    return _run_page_module('haptics.js', script, hands)
+
+
+@needs_node
+def test_the_headset_page_pulses_the_controller_of_each_cued_arm():
+    assert _pulses([]) == []
+    assert _pulses(['left']) == [['left', 'pulse', 0.4, 50]]
+    assert _pulses(['left', 'right']) == [['left', 'pulse', 0.4, 50], ['right', 'dual-rumble', 0.4, 50]]
+
+
 def _buzzes(message: dict) -> list[list]:
     """The buzz that ``buzz`` of the headset page asks for ``message`` of the server of each controller of a session
     with a left controller that has a haptic actuator, and a right controller that has only a vibration actuator."""
@@ -6002,6 +6149,7 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'hold_sec': HOLD_SEC,
         'valid_until': None,
         'stereo': None,
+        'cued': (),
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str

@@ -41,7 +41,7 @@ from positronic.drivers.utils import (
 )
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
-from .. import MotorTemperatures, RobotStatus, Setpoint, command
+from .. import MotorTemperatures, RobotStatus, Setpoint, command, joint_limit_margin
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import Attachment, SetpointRest, refuse_box_while_moving
@@ -637,7 +637,9 @@ class _Arm(DriverRun[command.CommandType]):
         report = None if self._guard is None else self._guard.report
         temperatures = self._temperatures(obs)
         effort = float(obs[_GRIPPER_EFF][0]) if _GRIPPER_EFF in obs else None
-        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures, effort)
+        margin = joint_limit_margin(q, *self._joint_range)
+        ee_pose = self._base_pose * self._kin.fk(q)
+        self.state.encode(q, obs[_JOINT_VEL], ee_pose, status, report, temperatures, effort, margin)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:
             self.out.emit(self.state)

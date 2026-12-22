@@ -1,6 +1,9 @@
 // A short buzz of a controller, at the start of a contact of the arm that it drives
 const BUZZ_INTENSITY = 0.8;
 const BUZZ_MS = 80;
+// A light pulse of a controller whose arm is near a limit
+const LIMIT_PULSE_INTENSITY = 0.4;
+const LIMIT_PULSE_MS = 50;
 // The field of a message on `/ws` to the page that names the hands whose controllers buzz (`positronic.drivers.webxr`)
 const BUZZ = 'buzz';
 // The field of a reply on the controller channel with the count of the buzzes of each hand
@@ -27,6 +30,11 @@ export function pulse(session, hands, intensity, ms) {
 // nothing
 export function buzz(session, message) {
   pulse(session, message[BUZZ] ?? [], BUZZ_INTENSITY, BUZZ_MS);
+}
+
+// Pulse each controller of `session` whose hand is in `hands`, lighter and shorter than a buzz
+export function pulseHands(session, hands) {
+  pulse(session, hands, LIMIT_PULSE_INTENSITY, LIMIT_PULSE_MS);
 }
 
 // The buzzes of the messages of the service. A reply on the controller channel can be lost or come late, so it has the

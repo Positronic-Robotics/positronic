@@ -14,7 +14,8 @@ from .guard import GuardSlots
 class SixJointState(State, pimm.shared_memory.NumpySMAdapter):
     """The state of one arm of six joints, as the YAM and Trossen drivers publish it. The motor temperatures are NaN,
     and ``motor_temperatures`` None, from an arm that reads none, such as i2rt's sim chain. The gripper effort is NaN,
-    and ``gripper_effort`` None, from an arm that reads no torque of its gripper motor, such as a Trossen arm."""
+    and ``gripper_effort`` None, from an arm that reads no torque of its gripper motor, such as a Trossen arm. The joint
+    limit margin is NaN, and ``joint_limit_margin`` None, from a driver that reports none, such as a Trossen arm."""
 
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 6
@@ -24,7 +25,8 @@ class SixJointState(State, pimm.shared_memory.NumpySMAdapter):
     TEMP_MOS_OFFSET = GUARD.end  # 6 joint motors, then the gripper motor
     TEMP_ROTOR_OFFSET = TEMP_MOS_OFFSET + 7
     GRIPPER_EFFORT_OFFSET = TEMP_ROTOR_OFFSET + 7
-    TOTAL = GRIPPER_EFFORT_OFFSET + 1
+    JOINT_LIMIT_MARGIN_OFFSET = GRIPPER_EFFORT_OFFSET + 1
+    TOTAL = JOINT_LIMIT_MARGIN_OFFSET + 1
 
     def __init__(self):
         super().__init__(shape=(SixJointState.TOTAL,), dtype=np.dtype(np.float32))
@@ -64,6 +66,11 @@ class SixJointState(State, pimm.shared_memory.NumpySMAdapter):
         effort = float(self.array[SixJointState.GRIPPER_EFFORT_OFFSET])
         return None if np.isnan(effort) else effort
 
+    @property
+    def joint_limit_margin(self) -> float | None:
+        margin = float(self.array[SixJointState.JOINT_LIMIT_MARGIN_OFFSET])
+        return None if np.isnan(margin) else margin
+
     def encode(
         self,
         q: np.ndarray,
@@ -73,6 +80,7 @@ class SixJointState(State, pimm.shared_memory.NumpySMAdapter):
         guard: GuardReport | None,
         temperatures: MotorTemperatures | None = None,
         gripper_effort: float | None = None,
+        joint_limit_margin: float | None = None,
     ):
         self.array[SixJointState.Q_OFFSET : SixJointState.Q_OFFSET + 6] = q
         self.array[SixJointState.DQ_OFFSET : SixJointState.DQ_OFFSET + 6] = dq
@@ -84,3 +92,6 @@ class SixJointState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[SixJointState.TEMP_MOS_OFFSET : SixJointState.TEMP_MOS_OFFSET + 7] = mos
         self.array[SixJointState.TEMP_ROTOR_OFFSET : SixJointState.TEMP_ROTOR_OFFSET + 7] = rotor
         self.array[SixJointState.GRIPPER_EFFORT_OFFSET] = np.nan if gripper_effort is None else gripper_effort
+        self.array[SixJointState.JOINT_LIMIT_MARGIN_OFFSET] = (
+            np.nan if joint_limit_margin is None else joint_limit_margin
+        )

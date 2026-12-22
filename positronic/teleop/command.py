@@ -57,6 +57,8 @@ class PageState:
     valid_until: float | None = None
     # The layout of a side-by-side view, or None for a mono view
     stereo: StereoLayout | None = None
+    # The controllers whose arm the limit cue of the session marks
+    cued: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -173,6 +175,7 @@ class _Bridge(pimm.ControlSystem):
             self._service.hold_sec,
             state.valid_until,
             view.stereo,
+            state.cued,
         )
         self.page_state.emit(page_state.to_json())
 
