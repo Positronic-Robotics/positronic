@@ -14,12 +14,12 @@ from pimm.logging import init_logging
 from positronic import keys
 from positronic.cfg.ds import internal
 from positronic.cfg.eval.real import tasks
-from positronic.dataset.episode import META_CREATED_TS_NS, Episode, EpisodeContainer
+from positronic.dataset.episode import META_CREATED_TS_NS, Episode
 from positronic.dataset.time import Time
 from positronic.dataset.transforms.episode import Derive, FromValue, Group, Identity
 from positronic.dataset_viewer.rerun_replay import DURATION_COLUMN, INDEX_COLUMN
 from positronic.dataset_viewer.web_app import ColumnConfig as C
-from positronic.dataset_viewer.web_app import GroupTableConfig, RendererConfig, SortConfig
+from positronic.dataset_viewer.web_app import GroupTableConfig, RendererConfig, SortConfig, _without_signals
 from positronic.dataset_viewer.web_app import main as server_main
 from positronic.drivers.recording import is_joint_request
 from positronic.eval import keys as eval_keys
@@ -151,7 +151,7 @@ def units(ep: Episode) -> int | None:
 
 def _signals_for_timing(ep: Episode) -> Episode:
     # A driver can report its first request at the end of a trial, even after the last observation.
-    return EpisodeContainer({name: signal for name, signal in ep.signals.items() if not is_joint_request(name)})
+    return _without_signals(ep, is_joint_request)
 
 
 def recording_duration_s(ep: Episode) -> float:

@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from enum import Enum, StrEnum
-from functools import wraps
+from functools import singledispatch, wraps
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 from urllib.parse import quote, unquote, urlsplit
@@ -40,6 +40,7 @@ from positronic import keys
 from positronic.dataset import CachedDataset, Dataset, Episode
 from positronic.dataset.episode import META_PATH, META_UID
 from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.transforms.episode import Identity
 from positronic.dataset_viewer.rerun_replay import (
     DEFAULT_MAX_HZ,
     DEFAULT_MAX_RESOLUTION,
@@ -688,6 +689,12 @@ class SortConfig:
 
 
 TableConfig = dict[str, ColumnConfig]
+
+
+@singledispatch
+def _without_signals(episode: Episode, exclude: Callable[[str], bool]) -> Episode:
+    """A view for computing bounds after excluding signals by name, including in static tables."""
+    return Identity(remove=[name for name in episode if exclude(name)])(episode)
 
 
 @dataclass

@@ -14,6 +14,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from copy import copy
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from multiprocessing.pool import ThreadPool
@@ -50,6 +51,7 @@ from positronic.dataset_viewer.web_app import (
     GroupFile,
     GroupTableConfig,
     TableConfig,
+    _without_signals,
     app,
     app_state_restored,
     check_summary_value,
@@ -434,12 +436,14 @@ class _TableEpisode(Episode):
         self._downloads = frozenset(static) - frozenset(self._static)
         self._meta = dict(episode.meta)
         # A plain `Time` per bound: a bound read from a time index can hold the whole index.
-        self._signal_bounds = [
-            TimeBounds(
+        self._signal_bounds: dict[str, TimeBounds[Time]] = {}
+        for name, signal in episode.signals.items():
+            if not len(signal):
+                continue
+            bound = signal.bounds(signal.timelines)
+            self._signal_bounds[name] = TimeBounds(
                 Time(**{n: bound.start[n] for n in bound.start}), Time(**{n: bound.finish[n] for n in bound.finish})
             )
-            for bound in (signal.bounds(signal.timelines) for signal in episode.signals.values() if len(signal))
-        ]
 
     def __getitem__(self, name: str) -> Any:
         # Not a `KeyError`: `Mapping.get` and `in` would read the download as absent.
@@ -467,15 +471,22 @@ class _TableEpisode(Episode):
 
     @property
     def timelines(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(name for bound in self._signal_bounds for name in bound.start.timelines))
+        return tuple(dict.fromkeys(name for bound in self._signal_bounds.values() for name in bound.start.timelines))
 
     def _signal_bounds_on(self, timelines: tuple[str, ...]) -> list[TimeBounds[Time]]:
         validate_timelines(timelines)
         return [
             TimeBounds(bound.start[timelines], bound.finish[timelines])
-            for bound in self._signal_bounds
+            for bound in self._signal_bounds.values()
             if set(timelines).issubset(bound.start.timelines)
         ]
+
+
+@_without_signals.register
+def _without_table_signals(episode: _TableEpisode, exclude: Callable[[str], bool]) -> _TableEpisode:
+    view = copy(episode)
+    view._signal_bounds = {name: bound for name, bound in episode._signal_bounds.items() if not exclude(name)}
+    return view
 
 
 class _TableDataset(Dataset):
