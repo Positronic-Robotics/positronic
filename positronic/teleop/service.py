@@ -574,11 +574,10 @@ class TeleopService:
         self._ready: ReadyAnswer | None = None
         # Each controller required for a takeover and the arm it drives. Empty for ordinary teleop.
         self._takeover: dict[str, str | None] = {}
-        # Whether the trial is a takeover that leader arms drive, and whether the operator holds the arms in it
+        # Whether the trial is a takeover that leader arms drive
         self._leader_takeover = False
-        self._taken = False
         # The target of each arm that does not follow its leader while the operator holds the arms: its joints and its
-        # grip at the take, then the last target of its leader
+        # grip at the take, then the last target of its leader. Empty while the model drives.
         self._holds: dict[str | None, np.ndarray] = {}
         # The target of each leader that travels by its motors to its arm, in a takeover that leader arms drive
         self._travelling: dict[str | None, np.ndarray] = {}
@@ -967,7 +966,7 @@ class TeleopService:
         self._set_phase(Phase.IDLE, cause)
         self._takeover = {}
         self._takeover_start = None
-        self._leader_takeover, self._taken, self._holds = False, False, {}
+        self._leader_takeover, self._holds = False, {}
         self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
         self._clutch_unheld = False
         self._key_clutch.release()
@@ -1660,6 +1659,11 @@ class TeleopService:
         grip = np.asarray(request[keys.arm_channel(GRIP, arm)], dtype=np.float64).reshape(-1)[:1]
         return np.concatenate([joints, grip])
 
+    @property
+    def _taken(self) -> bool:
+        """Whether the operator holds the arms in a leader takeover, so that each arm has a hold target."""
+        return bool(self._holds)
+
     def _apply_leaders(
         self,
         sample: _Sample | None,
@@ -1689,12 +1693,11 @@ class TeleopService:
         last = next((event for _, event in reversed(events) if event in (Event.CLUTCH, Event.HAND_BACK)), None)
         pressed = key_pressed or (not key_held and last is Event.CLUTCH)
         if self._taken and last is Event.HAND_BACK:
-            self._taken, self._holds = False, {}
+            self._holds = {}
             self._log('The operator hands the arms back to the model')
             for follow in self._follows.values():
                 follow.turn_off()
         if self._leader_takeover and pressed and held and not self._taken:
-            self._taken = True
             self._holds = {arm: self._robot_target(request, arm) for arm in self._follows}
             self._log('The operator takes the arms')
         for arm, follow in self._follows.items():
