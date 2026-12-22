@@ -930,11 +930,6 @@ class TeleopService:
         with self._locked():
             return self._state(), self.cameras()
 
-    @property
-    def _taken(self) -> bool:
-        """Whether the operator holds the arms in a leader takeover, so that each arm has a hold target."""
-        return bool(self._holds)
-
     @staticmethod
     def _arm_name(arm: str | None) -> str:
         """The name of ``arm`` in the view and the log. The one arm of a one-arm session is 'Control'."""
@@ -1663,6 +1658,11 @@ class TeleopService:
         joints = np.asarray(request[keys.arm_channel(JOINTS, arm)], dtype=np.float64).reshape(-1)
         grip = np.asarray(request[keys.arm_channel(GRIP, arm)], dtype=np.float64).reshape(-1)[:1]
         return np.concatenate([joints, grip])
+
+    @property
+    def _taken(self) -> bool:
+        """Whether the operator holds the arms in a leader takeover, so that each arm has a hold target."""
+        return bool(self._holds)
 
     def _apply_leaders(
         self,
