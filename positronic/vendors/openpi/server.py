@@ -19,7 +19,7 @@ from pimm.logging import init_logging
 from positronic.cfg.codecs import franka_hand_frame, panda_hand_frame
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.offboard.server import serve
-from positronic.offboard.server_utils import run_with_progress, wait_for_subprocess_ready, warmup
+from positronic.offboard.server_utils import refuse_held_port, run_with_progress, wait_for_subprocess_ready, warmup
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Codec, Sequential
 from positronic.policy import keys as policy_keys
@@ -118,6 +118,7 @@ class OpenpiSubprocess:
 
     def start(self):
         """Start the subprocess and block until it accepts connections."""
+        refuse_held_port(self.ws_port)
         command = self._build_command()
         logger.info(f'Starting OpenPI subprocess: {" ".join(command)}')
         env = os.environ.copy()

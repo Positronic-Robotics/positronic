@@ -140,6 +140,26 @@ def test_a_local_checkpoint_reaches_the_backend_with_no_revision(tmp_path):
     assert _flags(_log(tmp_path)[0]['argv']).keys() == {'--checkpoint-path', '--host', '--port'}
 
 
+def test_a_backend_port_that_an_earlier_backend_serves_on_fails_the_load(tmp_path):
+    earlier, later = tmp_path / 'earlier', tmp_path / 'later'
+    earlier.mkdir()
+    later.mkdir()
+    port = _free_port()
+    left = server.cosmos3_model(
+        checkpoint='another', nvidia_python=_nvidia_python(earlier, nvidia_stand_in.Mode.SERVE), backend_port=port
+    )
+    try:
+        with pytest.raises(OSError, match=f'{port}.*Address already in use'):
+            server.cosmos3_model(
+                checkpoint=REPOSITORY,
+                nvidia_python=_nvidia_python(later, nvidia_stand_in.Mode.SERVE),
+                backend_port=port,
+            )
+    finally:
+        left.close()
+    assert not (later / LOG).exists()
+
+
 def test_a_warm_up_the_backend_refuses_fails_the_load_and_stops_the_backend(tmp_path):
     with pytest.raises(TextAnswer, match='the policy refused the request'):
         server.cosmos3_model(
