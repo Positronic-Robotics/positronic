@@ -22,6 +22,7 @@ itself once either half stops working, and resumes from wherever it finds the ar
 import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterator, Sequence
+from enum import Enum, auto
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -123,6 +124,13 @@ def _connect(ip: str) -> Any:
             driver.cleanup()
         raise
     return driver
+
+
+class _Travel(Enum):
+    """What a travel does after a tick."""
+
+    GOES_ON = auto()
+    STOPS = auto()
 
 
 class _Requests(NamedTuple):
@@ -636,20 +644,20 @@ class _Arm(DriverRun[command.CommandType]):
             self.idle.commanded(self.clock.now())
 
     def _to_rest(
-        self, *, at_teardown: bool, until: Callable[[], bool] | None = None
+        self, *, at_teardown: bool, each_tick: Callable[[], _Travel] | None = None
     ) -> Generator[pimm.Command, None, MoveStatus]:
         """Travel to rest, by the pose the run opened at where the guard cuts the travel, and answer how it ended.
-        ``until`` stops either travel as it stops ``travel_to``."""
+        ``each_tick`` runs on each tick of either travel, as in ``travel_to``."""
         if self._opened_at is not None and self._cut(TROSSEN_REST_JOINTS):
             status = yield from self.travel_to(
-                self._opened_at, 'the pose it opened at', at_teardown=at_teardown, until=until
+                self._opened_at, 'the pose it opened at', at_teardown=at_teardown, each_tick=each_tick
             )
             if status is MoveStatus.MOVING:
                 return status
         if self.link_down or self.overspeed:
             return MoveStatus.GAVE_UP
         status = yield from self.travel_to(
-            TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, past_guard=True, until=until
+            TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, past_guard=True, each_tick=each_tick
         )
         return status
 
@@ -690,17 +698,17 @@ class _Arm(DriverRun[command.CommandType]):
 
         taken: list[_Requests] = []  # the requests that stop the travel
 
-        def stopped() -> bool:
+        def stop_on_request() -> _Travel:
             requests = self._take_requests()
             if park_on() and requests.grip is None and requests.asked is None:
-                return False
+                return _Travel.GOES_ON
             taken.append(requests)
             self.hold()
             self.idle.commanded(self.clock.now())
-            return True
+            return _Travel.STOPS
 
         try:
-            status = yield from self._to_rest(at_teardown=False, until=stopped)
+            status = yield from self._to_rest(at_teardown=False, each_tick=stop_on_request)
         finally:
             self.travelling = False
         if taken:
@@ -714,7 +722,7 @@ class _Arm(DriverRun[command.CommandType]):
         *,
         at_teardown: bool = False,
         past_guard: bool = False,
-        until: Callable[[], bool] | None = None,
+        each_tick: Callable[[], _Travel] | None = None,
     ) -> Generator[pimm.Command, None, MoveStatus]:
         """Put the arm at ``joints`` and yield until it reads back there. Answer ARRIVED there, BOUNDED where the
         joint limits or the guard cut ``joints``, and GAVE_UP where the travel stops short.
@@ -722,8 +730,9 @@ class _Arm(DriverRun[command.CommandType]):
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
         abandon the travel before it began. With ``past_guard``, a travel that the guard cuts goes on to
-        ``joints``, and the cut is logged. Each other step calls ``raise_stop``. ``until`` runs on each tick after the
-        read, and where it returns True the travel stops there and answers MOVING.
+        ``joints``, and the cut is logged. Each other step calls ``raise_stop``.
+        ``each_tick`` runs on each tick after the read, and where it answers STOPS the travel stops there and
+        answers MOVING.
         """
         wanted = self._within_limits(joints)
         target = self._clipped(wanted) if past_guard else self._guarded(wanted)
@@ -754,7 +763,7 @@ class _Arm(DriverRun[command.CommandType]):
                     self.stand_down()
                     logger.error(f'The arm at {self.ip} ran too fast on its way to {what}; it holds where it is')
                     return MoveStatus.GAVE_UP
-                if until is not None and until():
+                if each_tick is not None and each_tick() is _Travel.STOPS:
                     return MoveStatus.MOVING
                 if self.clock.now() >= deadline:  # a goal left there moves the arm once nothing blocks it
                     self.hold()
