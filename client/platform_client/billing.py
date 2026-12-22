@@ -231,7 +231,7 @@ class RigRates(BaseModel):
     duration_rounding_sec: int
 
 
-class SimPrice(BaseModel):
+class SimPrice(BaseModel):  # NOLINT(dup_struct): a published price; a Tariff has a version that binds its rates
     """A simulator episode costs `episode_units`, plus its simulated time at the rate of a minute. The time rounds up to
     `duration_rounding_sec`."""
 
