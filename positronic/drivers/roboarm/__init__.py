@@ -4,7 +4,7 @@ This package provides drivers for various robot arms including Franka, Kinova, a
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 
 import numpy as np
@@ -59,6 +59,9 @@ class GuardReport:
     deepest: dict[BoxSide, float]
     # The joint target of the last move after the guard; None before the first move.
     committed_target: np.ndarray | None
+    # Per side, how many times the IK held the arm there, short of the commanded pose, with no cut of the guard. A run
+    # of commands that the side holds counts once. Only the IK of a Franka arm holds at a side.
+    ik_holds: dict[BoxSide, int] = field(default_factory=lambda: dict.fromkeys(BoxSide, 0))
 
 
 @dataclass(frozen=True)
@@ -95,8 +98,8 @@ class SelfPairDistance:
 
 @dataclass(frozen=True)
 class MoveHold:
-    """What held a move that the guard of an arm cut short: the sides of the box, the parts of the arm that came too
-    close, or else a joint limit."""
+    """What held a move that the guard or the IK of an arm cut short: the sides of the box, the parts of the arm that
+    came too close, or else a joint limit."""
 
     # The joint target of the move, and the joints where the arm settled
     target: np.ndarray

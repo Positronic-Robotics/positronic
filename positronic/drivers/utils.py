@@ -27,7 +27,7 @@ class MoveStatus(Enum):
     MOVING = auto()
     ARRIVED = auto()
     GAVE_UP = auto()
-    BOUNDED = auto()  # the arm settled where a workspace guard shortened the target
+    BOUNDED = auto()  # the arm settled where a workspace guard, or the IK at a side of the box, held it short
 
 
 class StallRefusal(Enum):

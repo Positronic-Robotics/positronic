@@ -362,8 +362,8 @@ def _count_at(array: np.ndarray, offset: int) -> int:
 @dataclass(frozen=True)
 class GuardSlots:
     """The slots of a ``GuardReport`` in the float32 array of an arm state, from ``offset``, for an arm of ``joints``
-    joints: 1 while the arm holds a box, then the bindings per side, the self bindings, the deepest pass per side and
-    the committed target. The slots after the first hold a report only while it is 1."""
+    joints: 1 while the arm holds a box, then the bindings per side, the self bindings, the IK holds per side, the
+    deepest pass per side and the committed target. The slots after the first hold a report only while it is 1."""
 
     offset: int
     joints: int
@@ -377,8 +377,12 @@ class GuardSlots:
         return self._bindings + 2 * len(BoxSide)
 
     @property
-    def _deepest(self) -> int:
+    def _ik_holds(self) -> int:
         return self._self_bindings + 2
+
+    @property
+    def _deepest(self) -> int:
+        return self._ik_holds + 2 * len(BoxSide)
 
     @property
     def _committed_target(self) -> int:
@@ -396,6 +400,7 @@ class GuardSlots:
         array[self.offset] = 1.0
         for i, side in enumerate(BoxSide):
             _put_count(array, self._bindings + 2 * i, report.bindings[side])
+            _put_count(array, self._ik_holds + 2 * i, report.ik_holds[side])
         _put_count(array, self._self_bindings, report.self_bindings)
         array[self._deepest : self._committed_target] = [report.deepest[side] for side in BoxSide]
         target = report.committed_target
@@ -412,6 +417,7 @@ class GuardSlots:
             self_bindings=_count_at(array, self._self_bindings),
             deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
             committed_target=None if np.isnan(target).any() else target,
+            ik_holds={side: _count_at(array, self._ik_holds + 2 * i) for i, side in enumerate(BoxSide)},
         )
 
 

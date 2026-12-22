@@ -202,6 +202,7 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
             self_bindings=self_bindings,
             deepest={**dict.fromkeys(BoxSide, 0.0), **{BoxSide(name): depth for name, depth in state.deepest.items()}},
             committed_target=None if target is None else np.asarray(target),
+            ik_holds={**dict.fromkeys(BoxSide, 0), **{BoxSide(name): n for name, n in state.ik_holds.items()}},
         )
         FrankaState.GUARD.write(self.array, report)
 
@@ -444,6 +445,13 @@ def _arm_fault(st: pf.State) -> str | None:
     if st.robot_mode == pf.RobotMode.Reflex:
         return EMPTY_REFLEX
     return None
+
+
+class _JointTarget(NamedTuple):
+    """The joints that a command asks for, and the sides of the box that hold them short of its pose."""
+
+    q: np.ndarray
+    held_by: tuple[BoxSide, ...]
 
 
 class _Arm(DriverRun[command.CommandType]):
@@ -771,15 +779,21 @@ class _Arm(DriverRun[command.CommandType]):
                 )
 
     def command_target(
-        self, target: np.ndarray, mode: command.ControlModeType | None, *, receipt: CommandReceipt | None = None
+        self,
+        target: np.ndarray,
+        mode: command.ControlModeType | None,
+        *,
+        held_by: Sequence[BoxSide] = (),
+        receipt: CommandReceipt | None = None,
     ) -> None:
         """Put the arm under ``mode`` and publish ``target`` to it, in that order with nothing in between.
 
+        ``held_by`` names the sides of the box that hold ``target`` short of the commanded pose.
         ``receipt`` is of the command that asked for ``target``; it is applied once the arm takes the target.
         """
         with self.lose_control_on_failure():
             self.robot.set_control_mode(self._to_pf_mode(mode))  # the robot no-ops a mode already running
-            self.robot.set_target_joints(target)
+            self.robot.set_target_joints(target, held_by=list(held_by))
         self._holds_committed_target = True
         if receipt is not None:
             receipt.applied()
@@ -896,10 +910,14 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray,
         mode: command.ControlModeType | None,
         *,
+        held_by: Sequence[BoxSide] = (),
         at_teardown: bool = False,
         receipt: CommandReceipt | None = None,
     ) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to ``target`` under ``mode``, yielding until it arrives. ``receipt`` is of the call that asked for it.
+        """Travel to ``target`` under ``mode``, yielding until it arrives.
+
+        ``held_by`` names the sides of the box that hold ``target`` short of the commanded pose. ``receipt`` is of the
+        call that asked for the move.
 
         ``at_teardown`` is for the move the driver makes on its way out. The stop is already set by then, so
         heeding it would abandon the move before it began, and recovering from a fault cancels the goal.
@@ -929,7 +947,7 @@ class _Arm(DriverRun[command.CommandType]):
 
         try:
             self.clear_held_fault()
-            self.command_target(target, mode, receipt=receipt)
+            self.command_target(target, mode, held_by=held_by, receipt=receipt)
             # The first torque loop of a connection reads the joint speed curve of the robot, which the travel takes
             deadline = self.clock.now() + self._travel_s(start, target, mode)
             settled = yield from self.await_goal(should_stop, pace)
@@ -949,7 +967,7 @@ class _Arm(DriverRun[command.CommandType]):
             arrived = self.robot.state()
         self.publish(arrived)
         if settled is MoveStatus.BOUNDED:
-            hold = self._hold(target, first, arrived)
+            hold = self._hold(target, held_by, first, arrived)
             logger.info(
                 f'The arm stopped short of its target, held by {hold.held_by}: '
                 f'target {self._joints(hold.target)} rad, reached {self._joints(hold.reached)} rad'
@@ -961,9 +979,10 @@ class _Arm(DriverRun[command.CommandType]):
     def _joints(q: np.ndarray) -> str:
         return '[' + ', '.join(f'{v:.3f}' for v in q) + ']'
 
-    def _hold(self, target: np.ndarray, before: 'pf.State', after: 'pf.State') -> MoveHold:
-        """What held the move to ``target``: each key that the guard counted from ``before`` to ``after``."""
-        held = {key for key, count in after.bindings.items() if count > before.bindings.get(key, 0)}
+    def _hold(self, target: np.ndarray, held_by: Sequence[BoxSide], before: 'pf.State', after: 'pf.State') -> MoveHold:
+        """What held the move to ``target``: the sides ``held_by`` that held the IK, and each key that the guard counted
+        from ``before`` to ``after``."""
+        held = {*held_by, *(key for key, count in after.bindings.items() if count > before.bindings.get(key, 0))}
         sides = tuple(side for side in BoxSide if side.value in held)
         reached = np.asarray(after.q, dtype=np.float64)
         self_pair = self._nearest_self_pair(reached) if _SELF_COLLISION_BINDINGS in held else None
@@ -1013,11 +1032,6 @@ class _Arm(DriverRun[command.CommandType]):
             self._clamps = 0
         return clamped
 
-    def _ik(self, pose: geom.Transform3D) -> np.ndarray:
-        """The joints that put ``GRIPPER_SITE`` at ``pose``, within the arm's limits."""
-        flange = pose * _flange_to_gripper().inv
-        return self.robot.inverse_kinematics_with_limits(flange.as_vector(_QUAT))
-
     def _committed_target(self) -> np.ndarray | None:
         """The target that pf committed last, once the arm stands still at it; None while it moves or holds none."""
         if not (self._holds_committed_target and self._goal_settled) or self._read_committed_target is None:
@@ -1039,7 +1053,7 @@ class _Arm(DriverRun[command.CommandType]):
         with self.lose_control_on_failure():  # pf reads the robot for it while no control loop runs
             return _gripper_pose(self.robot.forward_kinematics(committed))
 
-    def to_joints(self, cmd: command.CommandType) -> np.ndarray:
+    def to_joints(self, cmd: command.CommandType) -> _JointTarget:
         """The joints ``cmd`` asks for, a margin inside the soft limits, not applied yet.
 
         Solved here so that a malformed command raises before anything changes; ``command_target``
@@ -1048,8 +1062,17 @@ class _Arm(DriverRun[command.CommandType]):
         self._to_pf_mode(cmd.mode)  # refuses a mode the arm cannot run
         # The robot raises on a bad target too late to name the command; the joints of the model set the width.
         joints = len(self._joint_names)
-        target = command.joint_target(cmd, joints, self._delta_start_joints, self._delta_start_pose, self._ik)
-        return self._clamp(target)
+        held_by: tuple[BoxSide, ...] = ()
+
+        def ik(pose: geom.Transform3D) -> np.ndarray:
+            """The joints that put ``GRIPPER_SITE`` at ``pose``, within the arm's limits."""
+            nonlocal held_by
+            answer = self.robot.solve_pose((pose * _flange_to_gripper().inv).as_vector(_QUAT))
+            held_by = tuple(BoxSide(side) for side in answer.held_by)
+            return answer.q
+
+        target = command.joint_target(cmd, joints, self._delta_start_joints, self._delta_start_pose, ik)
+        return _JointTarget(self._clamp(target), held_by)
 
     def sync_move(
         self, call: pimm.calls.Call[command.CommandType, MoveStatus], receipt: CommandReceipt | None = None
@@ -1069,7 +1092,8 @@ class _Arm(DriverRun[command.CommandType]):
             call.set_exception(exc if self.connected else device_fault(exc, FaultKind.ARM))
             return
         try:
-            if (settled := (yield from self.move_to(target, cmd.mode, receipt=receipt))) is MoveStatus.GAVE_UP:
+            move = self.move_to(target.q, cmd.mode, held_by=target.held_by, receipt=receipt)
+            if (settled := (yield from move)) is MoveStatus.GAVE_UP:
                 call.set_exception(MoveAbandoned())
             else:
                 call.set_result(settled)
@@ -1308,7 +1332,7 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # The step a recover call is at. A control box reboot holds one for minutes.
         self.recovery_step = pimm.ControlSystemEmitter[RecoveryStep](self)
-        # What held each sync move that the guard cut short, sent before the move answers BOUNDED.
+        # What held each sync move that ended short of its target, sent before the move answers BOUNDED.
         self.move_holds = pimm.ControlSystemEmitter[MoveHold](self)
         self._load = NO_LOAD if load is None else Load(*load)
         self._collision_coeff = collision_coeff
@@ -1817,7 +1841,8 @@ class Robot(pimm.ControlSystem):
                 yield from arm.sync_move(asked, receipt)
         elif asked is not None:
             with brakes.opened(), log_failure(asked):
-                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+                target = arm.to_joints(asked)
+                arm.command_target(target.q, asked.mode, held_by=target.held_by, receipt=receipt)
         else:
             brakes.close_if_idle(goal)
 
