@@ -25,15 +25,6 @@ def _streaming(sent: np.ndarray, limits: trossen_pace.PaceLimits = trossen_pace.
     return pace
 
 
-class _Stop(ArmGuard):
-    """A guard that stops every step."""
-
-    def step(
-        self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float, opening: object = None
-    ) -> np.ndarray:
-        return sent
-
-
 def test_a_stream_step_keeps_the_line_to_the_wanted_joints_at_most_each_share_of_its_velocity_limit():
     sent = np.zeros(3)
 
@@ -99,6 +90,15 @@ def test_a_stream_goes_on_from_rest_at_the_joints_held_outside_it():
 
     first = _streaming(held, ACCEL).stream_step(held, np.ones(3), guard=None, now=TICK)
     np.testing.assert_allclose(pace.stream_step(held, np.ones(3), guard=None, now=7 * TICK), first)
+
+
+class _Stop(ArmGuard):
+    """A guard that stops every step."""
+
+    def step(
+        self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float, opening: object = None
+    ) -> np.ndarray:
+        return sent
 
 
 def test_a_stream_goes_on_from_the_joints_that_the_guard_stops_it_at():
