@@ -796,9 +796,11 @@ def test_a_command_without_an_emission_time_still_moves_but_produces_no_report(
 def test_a_lost_report_leaves_the_arm_running_and_logs_only_the_recording_failure(
     desk: FakeDesk, world: pimm.World, caplog: pytest.LogCaptureFixture
 ) -> None:
+    reason = 'recording pipe closed'
+
     class Disconnected(pimm.SignalEmitter[pimm.shared_memory.NumpySMAdapter]):
         def _emit(self, data: pimm.shared_memory.NumpySMAdapter, time: pimm.Time) -> None:
-            raise BrokenPipeError('recording pipe closed')
+            raise BrokenPipeError(reason)
 
     arm = FakeArm(PARK)
     driver = _driver(arm)
@@ -811,8 +813,10 @@ def test_a_lost_report_leaves_the_arm_running_and_logs_only_the_recording_failur
     feed.push(command.JointPosition(PARK), ts=200)
     run.tick()
     np.testing.assert_array_equal(arm.targets[-2:], [JOGGED, PARK])
-    assert 'Cannot record the joint request at 100 ns: recording pipe closed' in caplog.text
-    assert 'not applied' not in caplog.text
+    failures = [record for record in caplog.records if reason in record.message]
+    assert all(record.levelno == logging.ERROR for record in failures)
+    for stamp in (100, 200):
+        assert any(str(stamp) in record.message for record in failures)
 
 
 @pytest.mark.parametrize('failure', [Call.INVERSE_KINEMATICS, Call.SET_CONTROL_MODE, Call.SET_TARGET_JOINTS])
@@ -867,12 +871,15 @@ def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inp
     pose = command.CartesianPosition(geom.Transform3D.identity)
 
     class Requests(Policy):
+        def __init__(self, *moves: command.CommandType):
+            self.moves = moves
+
         def meta(self) -> dict[str, Any]:
             return ee_frames_entry({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
 
         def run(self, runtime: Runtime) -> PolicyRun:
             observation = yield
-            for request in (pose, command.JointPosition(JOGGED), pose):
+            for request in self.moves:
                 assert REQUESTED_JOINTS not in observation
                 observation = yield Step({keys.ROBOT_COMMAND: request}, runtime.time_ns + 20_000_000)
             return PolicyEnd.COMPLETE
@@ -883,8 +890,14 @@ def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inp
         ask = world.pair(harness.perform_task)
         loop = world.start([harness, driver, gripper])
         gripper.grip.emit(0.5)
-        for _ in range(2):
-            answer = ask(Rollout(Task('Move', 1.0), Requests(), LocalDatasetWriter(tmp_path)))
+        moves = Requests(pose, command.JointPosition(JOGGED), pose)
+        for trial in (
+            Rollout(Task('Move without recording', 1.0), moves, None),
+            Rollout(Task('Wait', 1.0), Requests(), LocalDatasetWriter(tmp_path)),
+            Rollout(Task('Move', 1.0), moves, LocalDatasetWriter(tmp_path)),
+            Rollout(Task('Move', 1.0), moves, LocalDatasetWriter(tmp_path)),
+        ):
+            answer = ask(trial)
             for _ in range(2000):
                 next(loop)
                 if answer.done():
@@ -894,8 +907,9 @@ def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inp
         list(loop)
 
     episodes = LocalDataset(tmp_path)
-    assert len(episodes) == 2
-    for episode in episodes:
+    assert len(episodes) == 3
+    assert REQUESTED_JOINTS not in episodes[0]
+    for episode in episodes[1:]:
         reports = episode[REQUESTED_JOINTS]
         first, last = episode[keys.TARGET_EE_POSE].timestamps(EMITTED_WALL)
         [middle] = episode[keys.TARGET_JOINTS].timestamps(EMITTED_WALL)

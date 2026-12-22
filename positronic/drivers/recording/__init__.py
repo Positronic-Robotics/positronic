@@ -12,3 +12,9 @@ HARNESS_STEP = 'harness.step'
 # The driver's request and the emission time of the command that caused it.
 REQUESTED_JOINTS = 'driver.requested_joints'
 COMMAND_EMITTED_WALL = f'command.{EMITTED_WALL}'
+
+
+def is_joint_request(name: str) -> bool:
+    """Whether the signal holds a driver's joint requests, with or without an arm name."""
+    channel, _, field = REQUESTED_JOINTS.partition('.')
+    return name.startswith(f'{channel}.') and name.endswith(f'.{field}')

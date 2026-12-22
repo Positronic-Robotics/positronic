@@ -16,12 +16,15 @@ It sends the sample after the call returns without an exception.
 The library can still refuse the move, shorten it or stop it.
 The sample gives no evidence of the committed target or the measured position.
 
-Match `command.emitted.wall` on this sample to `emitted.wall` on the original command of the same arm and episode.
-Both values are integer nanoseconds on the same monotonic clock.
-The sample's own `emitted.wall` and `harness.step` describe the report, which can arrive in a later step.
-Require one command and one report at the exact timestamp before you select the source of the command.
-A newer report can replace an unread report. A report can arrive after the next episode starts.
+The recorder keeps a report only when the original command's `emitted.wall` is later than the recording start.
+Both times use the host's monotonic clock, even in simulation. A newer report can replace an unread report.
+The report's own `harness.step` and `harness.wall` give its receipt step and time.
+Throughput calculations exclude these reports because the first one can arrive at the end of the trial.
+
+Match the report's `command.emitted.wall` to the command's `emitted.wall` in integer nanoseconds.
+Require one command and one report at that exact time across all command types and sources for this arm and episode.
 Skip missing, ambiguous and unmatched samples. Never carry a target forward or select the nearest time.
+Use the original command's step to check the source and holds for [human corrections](../../dagger/README.md).
 
 ## `DsWriterAgent` (streaming recorder)
 
