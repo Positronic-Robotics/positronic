@@ -205,7 +205,6 @@ class _Arm(DriverRun[command.CommandType]):
         self.travelling = False
         self.at_home = False  # the last travel to the pose a run opens at arrived there
         self.idle = IdleTimer(None)  # counts from the end of each travel home
-        self._requests: _Requests | None = None  # the requests that stopped an idle park, for `drive`
         self._opened_at: np.ndarray | None = None  # the pose the run opened at, once the travel there began
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
@@ -669,6 +668,16 @@ class _Arm(DriverRun[command.CommandType]):
                 return status
             yield from self.taking_control(until=deadline)
 
+    def _take_requests(self) -> _Requests:
+        """Take this tick's requests for the fingers and the arm, and put the grip on the finger setpoint."""
+        # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
+        reading = self._grip_at(self._output.joint.gripper.position)
+        if (grip := grip_setpoint(self.fingers, reading, self.clock.now())) is not None:
+            self._grip_wanted, self._grip_unsent = grip, True
+        self.settle()
+        asked = self.moves.next_request()
+        return _Requests(grip, asked, self.moves.take())
+
     def idle_parking(self, park_on: Callable[[], bool]) -> Generator[pimm.Command, None, MoveStatus]:
         """Travel to rest after a time with no command, and answer how the travel ended. A ``ready`` call takes the arm
         home again.
@@ -679,11 +688,13 @@ class _Arm(DriverRun[command.CommandType]):
         self.travelling, self.at_home = True, False
         self.idle.parked()
 
+        taken: list[_Requests] = []  # the requests that stop the travel
+
         def stopped() -> bool:
             requests = self._take_requests()
             if park_on() and requests.grip is None and requests.asked is None:
                 return False
-            self._requests = requests
+            taken.append(requests)
             self.hold()
             self.idle.commanded(self.clock.now())
             return True
@@ -692,8 +703,8 @@ class _Arm(DriverRun[command.CommandType]):
             status = yield from self._to_rest(at_teardown=False, until=stopped)
         finally:
             self.travelling = False
-        if status is MoveStatus.MOVING:
-            self.drive()
+        if taken:
+            self.drive(taken[0])
         return status
 
     def travel_to(
@@ -860,22 +871,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._note_link(now)
         logger.info(f'The arm at {self.ip} answers again')
 
-    def _take_requests(self) -> _Requests:
-        """Take this tick's requests for the fingers and the arm, and put the grip on the finger setpoint."""
-        # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
-        reading = self._grip_at(self._output.joint.gripper.position)
-        if (grip := grip_setpoint(self.fingers, reading, self.clock.now())) is not None:
-            self._grip_wanted, self._grip_unsent = grip, True
-        self.settle()
-        asked = self.moves.next_request()
-        return _Requests(grip, asked, self.moves.take())
-
-    def drive(self) -> None:
-        """Take this tick's requests for the arm and the fingers, or those a stopped idle park took, and put the
-        setpoint they ask for on the link. A request, or a move that runs, starts the idle time again."""
-        requests = self._take_requests() if self._requests is None else self._requests
-        self._requests = None
-        grip, asked, receipt = requests
+    def drive(self, requests: _Requests | None = None) -> None:
+        """Take this tick's requests for the arm and the fingers, where ``requests`` does not hold them already, and
+        put the setpoint they ask for on the link. A request, or a move that runs, starts the idle time again."""
+        grip, asked, receipt = self._take_requests() if requests is None else requests
         if isinstance(asked, pimm.calls.Call):
             self.sync_move(asked, receipt)
         elif asked is not None:
