@@ -35,7 +35,7 @@ from platform_client.enums import (
     SubmissionStatus,
     Wire,
 )
-from platform_client.errors import EVALS_DETAIL, REASON_CODE_DETAIL, TASKS_DETAIL, PlatformError
+from platform_client.errors import EMBODIMENTS_DETAIL, EVALS_DETAIL, REASON_CODE_DETAIL, TASKS_DETAIL, PlatformError
 from platform_client.eval_plan import (
     Endpoint,
     EvalPlan,
@@ -1077,6 +1077,7 @@ def test_every_endpoint_has_exactly_one_method():
         'leaderboard_models',
         'catalog_evals',
         'catalog_tasks',
+        'catalog_embodiments',
         'billing_account',
         'create_purchase',
         'get_purchase',
@@ -1150,6 +1151,39 @@ def test_the_catalogue_reads_back_as_task_ids_and_a_malformed_one_raises():
         make_client(gateway).list_submissions()
     with pytest.raises(ValidationError):
         _ = caught.value.tasks
+
+
+def test_catalog_embodiments_reads_the_real_robots_and_the_arms_a_task_lists():
+    gateway = Gateway(200, {'embodiments': [{'id': 'franka', 'arms': 'franka'}, {'id': 'yam_d405', 'arms': 'yam'}]})
+    listed = make_client(gateway).catalog_embodiments().embodiments
+
+    assert gateway.request().url.path == routes.CATALOG_EMBODIMENTS
+    assert [(embodiment.id, embodiment.arms) for embodiment in listed] == [
+        (RigShape.franka, RigShape.franka),
+        (RigShape.yam_d405, RigShape.yam),
+    ]
+
+
+def test_an_embodiment_list_with_a_shape_this_client_does_not_know_is_refused():
+    gateway = Gateway(200, {'embodiments': [{'id': 'franka', 'arms': 'franka'}, {'id': 'hexapod', 'arms': 'hexapod'}]})
+    with pytest.raises(ValidationError, match='embodiments.1.id'):
+        make_client(gateway).catalog_embodiments()
+
+
+def test_a_plan_for_a_shape_not_on_the_list_comes_back_carrying_the_shapes_on_offer():
+    error = {'code': 'bad_request', 'message': 'x', 'details': {EMBODIMENTS_DETAIL: ['franka', 'yam_d405']}}
+    with pytest.raises(PlatformError) as caught:
+        make_client(Gateway(400, {'error': error})).create_submission(PLAN)
+    assert caught.value.embodiments == [RigShape.franka, RigShape.yam_d405]
+    assert caught.value.tasks is None
+
+
+def test_an_embodiment_detail_with_a_shape_this_client_does_not_know_raises():
+    error = {'code': 'bad_request', 'message': 'x', 'details': {EMBODIMENTS_DETAIL: ['franka', 'hexapod']}}
+    with pytest.raises(PlatformError) as caught:
+        make_client(Gateway(400, {'error': error})).create_submission(PLAN)
+    with pytest.raises(ValidationError):
+        _ = caught.value.embodiments
 
 
 def test_a_malformed_quota_detail_raises_rather_than_reading_as_no_rule():

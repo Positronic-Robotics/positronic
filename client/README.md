@@ -222,6 +222,16 @@ platform runs every task of a plan on the rig its `rig_shape` names. Each task i
 `embodiments`, and the error names the task and the shapes it accepts. So a plan of two-arm tasks
 states `rig_shape: yam`, or `rig_shape: yam_d405` for the same arms with D405 cameras.
 
+A new plan can name only some of the real robots, and the list changes. Read it before you file a plan:
+`PlatformClient.catalog_embodiments()` answers the real robots that a new plan can name now, for the organizations
+of the key. The list holds no simulator. The `id` of an entry is the `rig_shape` that the plan states. Its `arms`
+is the shape to look for in the `embodiments` of a task. The platform refuses a plan for a real robot that is not
+on the list with `bad_request`, and `PlatformError.embodiments` holds the shapes that the plan can name.
+
+The client reads only the rig shapes that it knows. A list or a refusal with a newer shape raises `ValidationError`,
+so upgrade `positronic-platform-client`. A platform that does not have the route answers 404, which raises
+`PlatformError` with `http_status` 404.
+
 ```yaml
 request_type: {type: private_eval, org: acme}
 rig_shape: franka                        # franka | yam | yam_d405 | molmospaces | robolab | abc | trossen
@@ -548,7 +558,9 @@ endpoints:
 
 `positronic eval catalog` prints what the key may name: `catalog.evals` lists the evals a plan
 names, and `catalog.tasks` the tasks a plan may compose, each with the `embodiments` it runs on, for
-example `["franka", "yam"]` or `["yam"]`. Every registered user sees the evals a submission can name,
+example `["franka", "yam"]` or `["yam"]`. `catalog.embodiments` lists the real robots that a new plan can name now
+([Eval plans](#eval-plans)). Where the platform does not list them, the command prints the evals and the tasks,
+and one line on stderr. Every registered user sees the evals a submission can name,
 and the tasks that its personal organization can run. A customer grant adds the rig's evals and
 tasks, filtered to the entries offered to the grant's client.
 
@@ -607,8 +619,9 @@ again without a key files a second run. The same key with a different request is
 
 The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, and `account credits account`,
 `get-purchase` and `list-purchases`. They print the data as JSON on stdout. `eval list --json` prints every
-page as one page, with `next` null. `eval catalog --json` prints the evals and the tasks as one object, with
-`tasks` null where the key may compose no plan. A refusal by the platform prints its error envelope as JSON on
+page as one page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one
+object. `tasks` and `embodiments` are null where the key may compose no plan, and `embodiments` is also null where
+the platform does not list them. A refusal by the platform prints its error envelope as JSON on
 stdout. Any other failure prints its message on stderr. The exit status is the same with and without `--json`.
 
 An argument that a command does not declare, or a required argument that is missing, stops with a traceback

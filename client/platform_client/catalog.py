@@ -1,4 +1,4 @@
-"""What the platform offers: the evals a caller may name, and the tasks a caller may compose into one.
+"""What the platform offers: the evals a caller may name, the tasks a caller may compose into one, and the real robots.
 
 Every registered user sees the evals a submission names and the tasks its personal organization can run.
 A customer grant adds the rig's evals and tasks.
@@ -11,7 +11,7 @@ from platform_client.eval_plan import Clutter
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 class TaskSummary(BaseModel):
@@ -55,9 +55,27 @@ class EvalSummary(BaseModel):
     description: str = ''
 
 
+class EmbodimentSummary(BaseModel):
+    """`catalog.embodiments` — one real robot that a new plan can name now.
+
+    `id` is the `rig_shape` that the plan states. The robot runs each task whose `embodiments` lists its `arms`.
+    """
+
+    id: Slugged[RigShape]
+
+    @computed_field
+    @property
+    def arms(self) -> Slugged[RigShape]:
+        return self.id.arms
+
+
 class TaskListResponse(BaseModel):
     tasks: list[TaskSummary] = Field(default_factory=list)
 
 
 class EvalListResponse(BaseModel):
     evals: list[EvalSummary] = Field(default_factory=list)
+
+
+class EmbodimentListResponse(BaseModel):
+    embodiments: list[EmbodimentSummary] = Field(default_factory=list)
