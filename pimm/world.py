@@ -140,7 +140,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
         self._up_values = up_values
         self._error_flags = error_flags
         self._sm_queues = sm_queues
-        self._buffer_name = buffer_name
+        self.buffer_name = buffer_name
         self._sm: multiprocessing.shared_memory.SharedMemory | None = None
         self._expected_buf_size: int | None = None
         self._closed = False
@@ -187,7 +187,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
 
         if self._sm is None:
             self._expected_buf_size = buf_size
-            self._sm = multiprocessing.shared_memory.SharedMemory(self._buffer_name, create=True, size=buf_size)
+            self._sm = multiprocessing.shared_memory.SharedMemory(self.buffer_name, create=True, size=buf_size)
 
             # support multiple receivers
             for sm_q in self._sm_queues:
@@ -519,7 +519,7 @@ def _bg_wrapper(
     process_scope: ProcessScope | None = None,
     manager_lease: Connection | None = None,
 ):
-    """``manager_lease`` stays open until this process ends (see ``_exit_without_a_lease``)."""
+    """``manager_lease`` stays open until this process ends (see ``World._exit_without_a_lease``)."""
     if shutdown_policy is ShutdownPolicy.WAIT_FOR_COMPLETION:
         # Stop only on the parent's stop flag, so the device finishes its shutdown.
         for signum in _STOP_SIGNALS:
@@ -589,21 +589,6 @@ class _PipeManager(SyncManager):
 _PipeManager.register('deque', deque)
 
 
-def _exit_without_a_lease(leases: Connection) -> None:
-    """End this manager process once no process of its World holds the other end of ``leases``.
-
-    A background process uses the pipes in its shutdown, after a kill of the parent or a SIGTERM to the process group.
-    So neither one ends the manager.
-    """
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-
-    def watch() -> None:
-        multiprocessing.connection.wait([leases])
-        os._exit(0)
-
-    threading.Thread(target=watch, name='pimm.World.manager-lease', daemon=True).start()
-
-
 class BackgroundProcessError(RuntimeError):
     """The process of a background control system ended with a non-zero exit code or by a signal."""
 
@@ -645,7 +630,6 @@ class World:
         self._protected_foreground_loops: list[Iterator[Command]] = []
         self._foreground_cleanup: list[Callable[[], None]] = []
         self._cleanup_emitters_readers = []
-        self._buffer_names: list[str] = []
         self._manager_lease = None
         self.entered = False
         self._previous_handlers: dict[int, Callable[[int, FrameType | None], object] | int] = {}
@@ -799,9 +783,9 @@ class World:
 
     def _unlink_buffers(self) -> None:
         """Unlink the buffer of each pipe, whichever process created it and however that process ended."""
-        for name in self._buffer_names:
+        for emitter, _ in self._cleanup_emitters_readers:
             try:
-                buffer = multiprocessing.shared_memory.SharedMemory(name)
+                buffer = multiprocessing.shared_memory.SharedMemory(emitter.buffer_name)
             except FileNotFoundError:
                 # The pipe carried no shared-memory payload.
                 continue
@@ -1301,6 +1285,21 @@ class World:
         q = deque(maxlen=maxsize or None)
         return LocalQueueEmitter(q, self._clock), LocalQueueReceiver(q, self._clock)
 
+    @staticmethod
+    def _exit_without_a_lease(leases: Connection) -> None:
+        """End this manager process once no process of its World holds the other end of ``leases``.
+
+        A background process uses the pipes in its shutdown, after a kill of the parent or a SIGTERM to the process
+        group. So neither one ends the manager.
+        """
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+        def watch() -> None:
+            multiprocessing.connection.wait([leases])
+            os._exit(0)
+
+        threading.Thread(target=watch, name='pimm.World.manager-lease', daemon=True).start()
+
     @functools.cached_property
     def _manager(self):
         """A spawn-context manager, so queues and values behave synchronously even within a single process."""
@@ -1308,7 +1307,7 @@ class World:
         manager = _PipeManager(ctx=self._mp_ctx)
         leases, lease = self._mp_ctx.Pipe(duplex=False)
         with leases:
-            manager.start(_exit_without_a_lease, (leases,))
+            manager.start(self._exit_without_a_lease, (leases,))
         self._manager_lease = lease
         return manager
 
@@ -1365,7 +1364,6 @@ class World:
 
         # macOS allows 31 characters in the name of a buffer, its leading slash included.
         buffer_name = f'pimm_{secrets.token_hex(8)}'
-        self._buffer_names.append(buffer_name)
 
         emitter_clock = clock or self._clock
         emitter = MultiprocessEmitter(
