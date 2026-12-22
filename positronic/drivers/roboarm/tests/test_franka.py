@@ -22,7 +22,7 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox, shared_box
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
@@ -4353,6 +4353,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
     assert static[roboarm_keys.COLLISION_THRESHOLDS]['lower_force_threshold_acceleration'] == [30.0] * 6
     assert (static[roboarm_keys.MAX_REFERENCE_SPEED], static[roboarm_keys.MAX_GRIPPER_POINT_SPEED]) == (0.5, None)
     assert static[roboarm_keys.CLIP_SELF_COLLISION] is True
+    assert static[roboarm_keys.GRIPPER_HULLS] is True
     assert static[roboarm_keys.ATTACHMENTS] == [
         {
             'name': 'camera',
@@ -4375,6 +4376,7 @@ def test_an_arm_with_no_load_and_no_guard_sends_the_zero_load_that_it_runs_with_
     assert franka.Load(**meta[roboarm_keys.LOAD]) == arm.load
     assert meta[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [40.0] * 7
     assert (meta[roboarm_keys.CLIP_SELF_COLLISION], meta[roboarm_keys.ATTACHMENTS]) == (False, [])
+    assert meta[roboarm_keys.GRIPPER_HULLS] is False
 
 
 class _BuiltArm:
@@ -4473,6 +4475,20 @@ def test_a_guard_with_no_box_gives_the_arm_no_box(monkeypatch):
 
 
 @needs_arm_model
+def test_a_side_meets_the_gripper_at_its_hulls_unless_the_guard_turns_them_off(monkeypatch: pytest.MonkeyPatch):
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    desk = shared_box(WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)}))
+    hand_down = np.array([0.0, 0.4, 0.0, -2.2, 0.0, 2.6, 0.0])  # the gripper is the lowest part
+
+    def lowest(guard: Guard) -> float:
+        model = _built_arm(monkeypatch, guard=guard).kwargs['arm_model']
+        return min(row.distance for row in sk.guard(model, desk).distances(hand_down, opening=1.0).planes)
+
+    assert lowest(Guard()) - lowest(Guard(gripper_hulls=False)) == pytest.approx(0.019, abs=0.001)
+
+
+@needs_arm_model
 def test_the_guard_model_keeps_the_gripper_clear_of_each_arm_link_two_joints_from_the_flange(monkeypatch):
 
     model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']
@@ -4540,7 +4556,7 @@ def test_the_fingers_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     np.testing.assert_allclose(np.linalg.inv(frames[flange]) @ gripper, flange_to_gripper, atol=1e-12)
 
     pads = {body.capsule.name: body.capsule for body in model.bodies if body.role == sk.Role.PAD}
-    assert set(pads) == {'left_linkage', 'left_finger', 'right_linkage', 'right_finger'}
+    assert {'left_linkage', 'left_finger', 'right_linkage', 'right_finger'} <= set(pads)
     assert all(pad.link == flange for pad in pads.values())
     point = flange_to_gripper[:3, 3]
     for finger in (pads['left_finger'], pads['right_finger']):

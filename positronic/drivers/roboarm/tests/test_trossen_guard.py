@@ -100,6 +100,12 @@ def test_with_a_desk_no_setpoint_of_a_streamed_target_below_it_takes_the_gripper
     assert _gripper_height(_held(arm)) < _gripper_height(HOME)  # the arm moved toward the desk
 
 
+def test_a_desk_stops_the_gripper_at_its_hulls_unless_the_guard_turns_them_off():
+    at_hulls, _ = _streamed(Guard(DESK), BELOW)
+    at_capsules, _ = _streamed(Guard(DESK, gripper_hulls=False), BELOW)
+    assert _gripper_height(_held(at_hulls)) < _gripper_height(_held(at_capsules)) - 0.003
+
+
 def test_with_a_desk_a_streamed_target_above_it_reaches_the_arm():
     arm, _ = _streamed(Guard(DESK), ABOVE)
     np.testing.assert_allclose(_held(arm), ABOVE, atol=1e-6)
