@@ -771,7 +771,7 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
-    def _dagger_uses_an_attended_rig(self) -> Self:
+    def _dagger_fits_the_plan(self) -> Self:
         if self.dagger_operator is not None and not self.dagger:
             raise ValueError('dagger_operator requires dagger: true')
         if self.dagger and (not isinstance(self.request_type, PrivateEval) or self.names_an_eval):
