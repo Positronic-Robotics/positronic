@@ -128,11 +128,18 @@ class Pace:
         self._stream_at = now
 
     def stream_step(
-        self, read: np.ndarray, wanted: np.ndarray, guard: ArmGuard | None, now: float, top: float | None = None
+        self,
+        read: np.ndarray,
+        wanted: np.ndarray,
+        guard: ArmGuard | None,
+        now: float,
+        top: float | None = None,
+        opening: 'sk.Opening | None' = None,
     ) -> np.ndarray:
         """The joints a streamed setpoint sends at ``now``, in s, toward ``wanted``, from the joints the stream sent
         last and read at ``read``: a step of the shared joint stream on the line to ``wanted``, also to the speed
-        ``top`` in rad/s where it is given, which ``guard`` stops or slows and keeps the direction of."""
+        ``top`` in rad/s where it is given, which ``guard`` stops or slows at the gripper
+        ``opening`` of ``ArmGuard.clip`` and keeps the direction of."""
         if top != self._top:
             self._stream.set_limits(self._stream_limits(top))
             self._top = top
@@ -142,7 +149,7 @@ class Pace:
         target = np.asarray(self._stream.step(wanted, at).q)
         self._stream_at = at
         if np.any(target - sent) and guard is not None:
-            target = guard.step(sent, read, target, 1.0 / self._hz)
+            target = guard.step(sent, read, target, 1.0 / self._hz, opening)
             self._stream.commit(target)
         return target
 
