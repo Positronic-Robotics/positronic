@@ -398,6 +398,31 @@ def test_sigterm_during_the_load_closes_the_loaded_model(
     assert [name for name, *_ in terminable.calls] == ['load', 'close_model', 'terminated']
 
 
+@pytest.mark.timeout(30.0)
+def test_sigterm_reaches_the_process_when_the_model_fails_to_close(
+    transport_types: tuple[Callable[[server_wire.ServedAddress], server_wire.Wire], Callable[[], wire.ClientWire]],
+    terminable: Probe,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    transport_type, _ = transport_types
+
+    def load() -> Model:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return terminable.load()
+
+    def close() -> None:
+        raise RuntimeError('the model did not close')
+
+    monkeypatch.setattr(terminable, 'close', close)
+    with pytest.raises(SystemExit):
+        ModelServer(load).serve([transport_type(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert [name for name, *_ in terminable.calls] == ['load', 'terminated']
+    # The default handler ends the process before Python prints the error.
+    assert 'the model did not close' in caplog.text
+
+
 def test_a_server_can_serve_again_after_shutdown(transport_types):
     probe = Probe()
     server = ModelServer(probe.load)

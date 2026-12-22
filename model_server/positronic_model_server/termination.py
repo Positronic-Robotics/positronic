@@ -1,11 +1,14 @@
 """How a process that serves a model ends on SIGTERM."""
 
 import asyncio
+import logging
 import signal
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import FrameType
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -30,7 +33,12 @@ def sigterm_calls(shutdown: Callable[[], None]) -> Iterator[None]:
     previous = signal.signal(signal.SIGTERM, call_shutdown)
     try:
         yield
+    except Exception:
+        if received:
+            # The default handler ends the process before Python prints the error.
+            logger.exception('The server failed while it ended on SIGTERM')
+        raise
     finally:
         signal.signal(signal.SIGTERM, previous)
-    if received:
-        signal.raise_signal(signal.SIGTERM)
+        if received:
+            signal.raise_signal(signal.SIGTERM)
