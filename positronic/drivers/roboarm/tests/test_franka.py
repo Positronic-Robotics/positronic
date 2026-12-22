@@ -4564,7 +4564,7 @@ def test_the_fingers_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     np.testing.assert_allclose(np.linalg.inv(frames[flange]) @ gripper, flange_to_gripper, atol=1e-12)
 
     pads = {body.capsule.name: body.capsule for body in model.bodies if body.role == sk.Role.PAD}
-    assert {'left_linkage', 'left_finger', 'right_linkage', 'right_finger'} <= set(pads)
+    assert set(pads) == {'left_linkage', 'left_finger', 'right_linkage', 'right_finger'}
     assert all(pad.link == flange for pad in pads.values())
     point = flange_to_gripper[:3, 3]
     for finger in (pads['left_finger'], pads['right_finger']):

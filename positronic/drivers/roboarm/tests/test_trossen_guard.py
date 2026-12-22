@@ -588,7 +588,7 @@ def fingertip_table(monkeypatch: pytest.MonkeyPatch) -> None:
     changes = {'left_finger': hull, 'right_finger': {'in_planes': False}}
     capsules = [{**capsule.model_dump(), **changes.get(capsule.name, {})} for capsule in table.capsules]
     changed = type(table).model_validate({**table.model_dump(), 'capsules': capsules})
-    monkeypatch.setattr(sk, 'gripper_table', lambda gripper: changed)
+    monkeypatch.setattr(sk, 'gripper_table', lambda gripper, *, hulls: changed)
 
 
 def _tip_height(joints: np.ndarray, opening: float) -> float:

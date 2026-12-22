@@ -165,8 +165,7 @@ def shared_gripper(name: str, guard: Guard) -> 'sk.GripperTable':
     """The table of the gripper ``name`` of ``shared_kinematics``, with the shape that ``guard`` checks."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    table = sk.gripper_table(name)
-    return table if guard.gripper_hulls else table.without_hulls()
+    return sk.gripper_table(name, hulls=guard.gripper_hulls)
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
