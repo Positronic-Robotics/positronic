@@ -399,6 +399,14 @@ class _MessagePath(StrEnum):
     SOCKET = 'socket'
 
 
+@dataclass(frozen=True)
+class _PageFrames:
+    """The frame counts of ``FRAMES_FIELD``."""
+
+    late: int | None
+    poseless: int
+
+
 class _ControllerArrivals:
     """How the controller messages of one connection came since the last log: the count on each path, the gap between
     the applied messages on the clock of the service, and their interval on the clock of the page. A gap longer than
@@ -414,10 +422,10 @@ class _ControllerArrivals:
         # The arrival time and the page time of the last applied message
         self._last_applied: tuple[float, float] | None = None
         # The frame counts of the page at the last log, or at its first message, and at the last applied message
-        self._logged_frames: Mapping[str, int | None] = {}
-        self._frames: Mapping[str, int | None] = {}
+        self._logged_frames: _PageFrames | None = None
+        self._frames: _PageFrames | None = None
 
-    def applied(self, received_ms: float, sent_ms: float, frames: Mapping[str, int | None]) -> None:
+    def applied(self, received_ms: float, sent_ms: float, frames: _PageFrames | None) -> None:
         if self._last_applied is not None:
             last_received_ms, last_sent_ms = self._last_applied
             self._gaps_ms.append(received_ms - last_received_ms)
@@ -425,7 +433,7 @@ class _ControllerArrivals:
         self._last_applied = received_ms, sent_ms
         self._applied += 1
         self._frames = frames
-        if not self._logged_frames:
+        if self._logged_frames is None:
             self._logged_frames = frames
 
     def came(self, path: _MessagePath, received_ms: float) -> None:
@@ -436,7 +444,7 @@ class _ControllerArrivals:
             return
         logger.info(
             'Controller messages: %d in %.1f s, %d on the channel, %d on %s, %d applied; gap between applied %s; '
-            'page interval %s; page frames: %s late, %s with no head pose',
+            'page interval %s; page frames: %s',
             sum(self._counts.values()),
             seconds,
             self._counts[_MessagePath.CHANNEL],
@@ -445,8 +453,7 @@ class _ControllerArrivals:
             self._applied,
             self._spread(self._gaps_ms),
             self._spread(self._intervals_ms),
-            self._new_frames(LATE_FRAMES),
-            self._new_frames(POSELESS_FRAMES),
+            self._new_frames(),
         )
         self._logged_frames = self._frames
         self._start_ms = received_ms
@@ -454,9 +461,12 @@ class _ControllerArrivals:
         self._applied = 0
         self._gaps_ms, self._intervals_ms = [], []
 
-    def _new_frames(self, kind: str) -> str:
-        now, logged = self._frames.get(kind), self._logged_frames.get(kind)
-        return 'unknown' if now is None or logged is None else str(now - logged)
+    def _new_frames(self) -> str:
+        now, logged = self._frames, self._logged_frames
+        if now is None or logged is None:
+            return 'unknown'
+        late = 'unknown' if now.late is None or logged.late is None else now.late - logged.late
+        return f'{late} late, {now.poseless - logged.poseless} with no head pose'
 
     @staticmethod
     def _spread(values_ms: list[float]) -> str:
@@ -517,7 +527,9 @@ class _ControllerStream:
         # A sample with no controller in it tells a reader that the controllers are not tracked
         self._webxr.controller_positions.emit(controller_positions)
         self._webxr.buttons.emit(buttons)
-        self._arrivals.applied(received_ms, sent_ms, data.get(FRAMES_FIELD, {}))
+        counts = data.get(FRAMES_FIELD)
+        frames = None if counts is None else _PageFrames(counts[LATE_FRAMES], counts[POSELESS_FRAMES])
+        self._arrivals.applied(received_ms, sent_ms, frames)
 
     def _with_total_losses(self, side: str, buttons: ControllerButtons) -> ControllerButtons:
         """``buttons`` with the losses of ``side`` that the pages counted on all connections. The first message of a

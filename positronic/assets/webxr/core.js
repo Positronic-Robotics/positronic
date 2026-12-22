@@ -175,8 +175,8 @@ export class FrameCounts {
   #frameRate = null;
   #lastMs = null;
 
-  // The time between two sessions is not a late frame
-  startSession() {
+  // The next frame is then not late, as the first frame of a session
+  forgetLastFrame() {
     this.#lastMs = null;
   }
 
@@ -242,7 +242,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
 
   function onSessionStarted(session) {
     xrSession = session;
-    frames.startSession();
+    frames.forgetLastFrame();
     session.addEventListener('end', onSessionEnded);
     initGL();
     renderer.xr.setSession(session);

@@ -1077,14 +1077,14 @@ def test_the_controller_stream_logs_how_its_messages_came_on_each_path_each_5_s(
     assert _arrival_lines(caplog) == [
         'Controller messages: 9 in 5.0 s, 6 on the channel, 3 on /ws, 6 applied; '
         'gap between applied 100/3720/4600 ms (median/95th/max); page interval 50/50/50 ms (median/95th/max); '
-        'page frames: unknown late, unknown with no head pose'
+        'page frames: unknown'
     ]
     clock.now = 10.0
     stream.take_from_channel(_sample(1.0, 410.0))
     assert _arrival_lines(caplog)[1:] == [
         'Controller messages: 2 in 5.0 s, 2 on the channel, 0 on /ws, 2 applied; '
         'gap between applied 2500/4660/4900 ms (median/95th/max); page interval 80/107/110 ms (median/95th/max); '
-        'page frames: unknown late, unknown with no head pose'
+        'page frames: unknown'
     ]
 
 
