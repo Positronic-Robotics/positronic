@@ -244,7 +244,10 @@
           if (pressed[name] === value) return;
           pressed[name] = value;
           buttons[configs[name].idx] = value ? 1.0 : 0.0;
-          if (value) presses[configs[name].idx] += 1;
+          if (value) {
+            presses[configs[name].idx] += 1;
+            touch?.press(name);
+          }
           applyVisual(name);
         };
 

@@ -74,10 +74,17 @@ _HOST = '0.0.0.0'
 
 @dataclass(frozen=True)
 class Touch:
-    """The trial and the last live source image shown on a phone. No image while waiting or stopping."""
+    """The trial and the live images at the sample and at each last answer press. A stalled view has no image."""
 
     trial: str
     image: int | None
+    confirm_image: int | None = None
+    cancel_image: int | None = None
+
+    def __post_init__(self) -> None:
+        for image in (self.image, self.confirm_image, self.cancel_image):
+            if image is not None and (not isinstance(image, int) or isinstance(image, bool) or image < 0):
+                raise ValueError(f'A touch image must be a nonnegative integer or null, got {image!r}')
 
 
 @dataclass(frozen=True)
@@ -376,9 +383,8 @@ class _ConnectionPresses:
 
     def counted(
         self, buttons: Mapping[str, ControllerButtons | None], sent_ms: float, received_ms: float
-    ) -> dict[str, ControllerButtons | None]:
-        """``buttons`` of a message sent at ``sent_ms`` by the page clock and received at ``received_ms``, with the
-        presses since the base of each controller."""
+    ) -> tuple[dict[str, ControllerButtons | None], bool]:
+        """The presses since the base of each controller and whether this message is stale."""
         delay_ms = received_ms - sent_ms
         risen_ms = self._delay_base_ms + _DELAY_BASE_RISE * (received_ms - self._last_received_ms)
         self._delay_base_ms = min(risen_ms, self._fresh_delay_ms, delay_ms)
@@ -386,9 +392,10 @@ class _ConnectionPresses:
         stale = delay_ms - self._delay_base_ms > self._stale_ms
         if not stale:
             self._fresh_delay_ms = delay_ms
-        return {
+        counted = {
             side: None if state is None else self._since_base(side, state, stale) for side, state in buttons.items()
         }
+        return counted, stale
 
     def _since_base(self, side: str, buttons: ControllerButtons, stale: bool) -> ControllerButtons:
         """A stale message, counts that go down, or a new number of counts set the base again."""
@@ -513,6 +520,7 @@ class _ControllerStream:
         self._newest_channel_ms = -math.inf
         # The last loss count of each controller on this connection
         self._losses: dict[str, int] = {}
+        self._stale_touch = False
         self._arrivals = _ControllerArrivals(clock() * 1000)
 
     def buzzed_hands(self) -> list[str]:
@@ -531,10 +539,18 @@ class _ControllerStream:
     def _take(self, data: Mapping[str, Any], sent_ms: float, received_ms: float) -> None:
         self._newest_ms = max(self._newest_ms, sent_ms)
         controller_positions, buttons = parse_controller_message(data)
-        buttons = self._presses.counted(buttons, sent_ms, received_ms)
+        buttons, stale = self._presses.counted(buttons, sent_ms, received_ms)
         buttons = {
             side: None if state is None else self._with_total_losses(side, state) for side, state in buttons.items()
         }
+        right = buttons[RIGHT]
+        stale_touch = stale and right is not None and right.touch is not None
+        if stale_touch:
+            # A fresh message can replace the release before the bridge reads it.
+            if not self._stale_touch:
+                self._webxr.tracking_losses[RIGHT] += 1
+            controller_positions[RIGHT] = buttons[RIGHT] = None
+        self._stale_touch = stale_touch
         for transform in controller_positions.values():
             if transform is not None:
                 transform.translation *= self._webxr.sensitivity
@@ -546,7 +562,7 @@ class _ControllerStream:
         self._arrivals.applied(received_ms, sent_ms, frames)
 
     def _with_total_losses(self, side: str, buttons: ControllerButtons) -> ControllerButtons:
-        """``buttons`` with the losses of ``side`` that the pages counted on all connections. The first message of a
+        """``buttons`` with the losses of ``side`` across all connections. The first message of a
         controller on this connection sets its base, so a loss from before the connection does nothing. A stale message
         keeps its losses."""
         last = self._losses.get(side, buttons.losses)
@@ -619,7 +635,7 @@ class WebXR(pimm.ControlSystem):
     - session_mode: the WebXR session that the page requests, a ``SessionMode``.
     - use_https: enable HTTPS; set False for iPhone dev.
     - stale_limit: how many seconds later than the delay base of its connection a controller message may come and
-      still count its presses. A later message, as in a backlog after a stall of the network, presses nothing.
+      still count its presses. A later message presses nothing. A stale touch sample also loses tracking.
     - video_fps: the frame rate of the frames that ``frame`` receives.
     - pairing_key: the key that a client of `/ws` and `/input` sends. Each client that sends it is paired. With None,
       the server reads the key from a file in the temporary directory when it starts, and makes the file when it is
@@ -686,7 +702,7 @@ class WebXR(pimm.ControlSystem):
         self.controller_positions = pimm.ControlSystemEmitter(self)
         # The buttons of each controller. Their loss count is the count of ``tracking_losses``.
         self.buttons = pimm.ControlSystemEmitter(self)
-        # The losses of tracking of each controller that the pages counted on all connections. It never goes down.
+        # The total losses across connections, including phone disconnects and periods of stale touch input.
         self.tracking_losses = {LEFT: 0, RIGHT: 0}
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit

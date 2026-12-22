@@ -253,6 +253,7 @@ At a comfortable angle, press and hold **Hold to tilt**. Tilt from that angle to
 Both steering methods keep the gripper orientation fixed.
 
 Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
+Delayed touch samples also release the arm and grip, even if samples continue to arrive.
 If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
 Wait for live video and tap **Control** to resume. Reload the page to switch back to pose tracking.
 
@@ -317,6 +318,8 @@ the client stack. It carries two fields:
 | `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`), `time` and the `n` of the request. The commands keep it as the reserved field `answer`. |
 
 The headset and touch video show the request. The buttons in the controls table answer it.
+On touch, wait for a new camera image with the request. Tap **Complete** for Yes or **Give up** for No.
+An earlier press cannot answer the request, even if you hold the button.
 Phone pose tracking uses the same buttons, but its page does not show the request. A session in MuJoCo with
 `--policy=.dagger` and a base that asks for help has these steps:
 
@@ -672,7 +675,9 @@ and vary how you come to the object.
 - The service serves one session at a time, and refuses a second one. Each trial opens a new session.
 - The scripted headset sends only the right controller, so it does the trials of one-arm sessions only.
 - In ordinary teleop, when the connection drops after the first frame request and before the second one, the client opens the session
-  again. The trial goes on with no second Ready. The service keeps such a trial for 45 s. A session that ends before
+  again. The trial continues without a second Ready. With touch controls, changes to the session settings require
+  a new Ready.
+  The service keeps such a trial for 45 s. A session that ends before
   its first frame request ends its trial at once, so the next session waits for Ready.
 - Each frame request carries the camera images, so the images go at the rate of the frames, about the rate of the
   headset. A slow network can feel it.

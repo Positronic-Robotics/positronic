@@ -3423,11 +3423,14 @@ def _touch_ready(service: TeleopService) -> str:
 
 
 @pytest.mark.parametrize('bitrate', [None, 1_000_000], ids=['jpeg', 'h264'])
+@pytest.mark.parametrize('secondary', [False, True], ids=['primary', 'right-eye'])
 def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
-    service: TeleopService, socket_path: Path, runtime: Executor, bitrate: int | None
+    service: TeleopService, socket_path: Path, runtime: Executor, bitrate: int | None, secondary: bool
 ):
     wrist, exterior = keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE
-    policy = _policy(socket_path, cameras=[wrist, exterior], video_bitrate=bitrate)
+    shown = keys.camera_output(wrist, keys.RIGHT_VIEW) if secondary else wrist
+    cameras = [shown, exterior, wrist] if secondary else [shown, exterior]
+    policy = _policy(socket_path, cameras=cameras, video_bitrate=bitrate)
     with ThreadPoolExecutor(max_workers=1) as pool:
         ready = pool.submit(_touch_ready, service)
         run = runtime.start(policy)
@@ -3438,7 +3441,7 @@ def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
         for n in itertools.count():
             yield {
                 **OBS,
-                wrist: image.copy(),
+                **{name: image.copy() for name in cameras if name != exterior},
                 keys.camera_output(wrist, keys.DELIVERY): delivery,
                 keys.camera_output(exterior, keys.DELIVERY): n,
             }
@@ -3448,7 +3451,7 @@ def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
         _drive_until(run, lambda _: service.shown_image_count() > start, obs=observations(1))
         _drive(run, 0.3, obs=observations(1))
         assert service.shown_image_count() == start + 1
-        assert service.camera_feeds()[wrist].age_sec > service.camera_feeds()[exterior].age_sec
+        assert service.camera_feeds()[shown].age_sec > service.camera_feeds()[exterior].age_sec
         _drive_until(run, lambda _: service.shown_image_count() > start + 1, obs=observations(2))
         assert service.shown_image_count() == start + 2
     finally:
@@ -3495,6 +3498,92 @@ def test_touch_release_before_the_next_frame_cancels_control_until_a_new_press(
     assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.0)
 
 
+@pytest.mark.parametrize('overwritten', [False, True], ids=['read', 'overwritten'])
+def test_a_stale_touch_sample_stops_the_arm_and_grip_until_a_fresh_control_press(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], overwritten: bool
+):
+    camera = keys.EXTERIOR_IMAGE
+    connection = connect(socket_path, session_query(cameras=[camera]))
+    trial = _touch_ready(service)
+    frame = {**CLOSED_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
+    assert connection.frame(frame) == {}
+    touch = webxr.Touch(trial, service.shown_image_count())
+    served = WebXR(port=0, frontend=webxr.Frontend.PHONE, stale_limit=0.05)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=SystemClock())
+    served.buttons._bind(buttons, clock=SystemClock())
+    now = 0.0
+    stream = webxr._ControllerStream(served, lambda: now)
+
+    def sample(sent_ms: int, presses: int, trigger: float, *, read: bool = True) -> None:
+        nonlocal now
+        state = replace(_buttons(trigger=trigger, presses={Button.A: presses}), touch=touch)
+        stream.take_from_socket(webxr.controller_message({RIGHT: HAND}, {RIGHT: state}, sent_ms))
+        now += 0.060
+        if read:
+            service.take_sample(positions.emitted[-1][1], buttons.emitted[-1][1])
+
+    sample(0, 0, 0.8)
+    sample(33, 1, 0.8)
+    assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.8)
+    # A sample every 60 ms keeps the connection alive, but the delay grows by 27 ms each time.
+    sample(66, 2, 0.0, read=not overwritten)
+    if not overwritten:
+        assert connection.frame(frame) == {}
+    sample(180, 2, 0.0)
+    sample(240, 2, 0.0)
+    assert connection.frame(frame) == {}
+    assert not service.state().control and service.state().touch_grip == pytest.approx(0.8)
+    sample(300, 3, 0.8)
+    assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.8)
+    sample(360, 3, 0.0)
+    assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.0)
+
+
+def test_a_dropped_touch_trial_resumes_with_the_same_settings(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    query = session_query(operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
+    first = connect(socket_path, query)
+    trial = _touch_ready(service)
+    camera = keys.EXTERIOR_IMAGE
+    frame = {**FRAME_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
+    assert first.frame(frame) == {}
+    first.close()
+    resumed = connect(socket_path, query)
+    resumed.wait_open()
+    assert service.state().touch_trial == trial
+    assert resumed.frame(frame) == {}
+
+
+@pytest.mark.parametrize(
+    'params',
+    [
+        {'operator_position': None},
+        {'operator_position': 'BACK'},
+        {'arms': 'BIMANUAL'},
+        {'takeover': True},
+        {'cameras': [keys.WRIST_IMAGE]},
+    ],
+)
+def test_a_dropped_touch_trial_requires_ready_again_for_different_settings(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], params: dict[str, Any]
+):
+    old = connect(socket_path)
+    trial = _touch_ready(service)
+    assert old.frame(FRAME_REQUEST) == {}
+    old.close()
+    new = connect(socket_path, session_query(**params))
+    _until(lambda: new.opening.done() or service.phase is Phase.READY_WAIT, 'the next session')
+    assert service.phase is Phase.READY_WAIT
+    assert service.state().touch_trial != trial
+    for b in [0.0, 1.0]:
+        _take(service, replace(_buttons(b=b), touch=webxr.Touch(trial, None)))
+    service.cancel_ready_wait()
+    with pytest.raises(RuntimeError, match='cancelled the trial'):
+        new.wait_open()
+
+
 @pytest.mark.parametrize('params', [{}, {'operator_position': None}, {'takeover': True}, {'arms': 'BIMANUAL'}])
 def test_touch_ready_from_an_old_trial_cannot_start_a_new_one(
     service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], params: dict[str, Any]
@@ -3513,15 +3602,66 @@ def test_touch_ready_from_an_old_trial_cannot_start_a_new_one(
         new.wait_open()
 
 
-def test_a_give_up_hold_on_a_frozen_phone_ends_the_trial_with_an_unseen_approval(
-    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+@pytest.mark.parametrize('button', [Button.B, Button.STICK])
+def test_a_touch_press_answers_only_the_request_visible_at_the_press(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], button: Button
 ):
-    connection = connect(socket_path)
+    camera = keys.EXTERIOR_IMAGE
+    connection = connect(socket_path, session_query(cameras=[camera]))
+    trial = _touch_ready(service)
+    frame = {**FRAME_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
+    assert connection.frame(frame) == {}
+    before = service.shown_image_count()
+    frame[CONTROL_WAITING_HELP] = WaitingHelp(request=APPROVE, n=1).model_dump_json()
+    # A request can change without a delivery. The same source image can appear with and without it.
+    assert connection.frame(frame) == {}
+    held = _buttons(b=float(button is Button.B), stick=float(button is Button.STICK))
+    _take(service, replace(held, touch=webxr.Touch(trial, before)))
+    assert connection.frame(frame) == {}
+    frame[keys.camera_output(camera, keys.DELIVERY)] = 2
+    assert connection.frame(frame) == {}
+    shown = service.shown_image_count()
+    previous = webxr.Touch(trial, shown, confirm_image=before, cancel_image=before)
+    _take(service, replace(held, touch=previous))
+    assert connection.frame(frame) == {}
+    # If the first sample was lost, the next one still carries the image at the press.
+    frame[CONTROL_WAITING_HELP] = WaitingHelp(request=APPROVE, n=2).model_dump_json()
+    assert connection.frame(frame) == {}
+    frame[keys.camera_output(camera, keys.DELIVERY)] = 3
+    assert connection.frame(frame) == {}
+    live = service.shown_image_count()
+    late = webxr.Touch(trial, live, confirm_image=shown, cancel_image=shown)
+    _take(service, replace(_buttons(presses={button: 2}), touch=late))
+    assert connection.frame(frame) == {}
+    answer = (
+        webxr.Touch(trial, live, confirm_image=live, cancel_image=shown)
+        if button is Button.B
+        else webxr.Touch(trial, live, confirm_image=shown, cancel_image=live)
+    )
+    _take(service, replace(_buttons(presses={button: 3}), touch=answer))
+    answered = connection.frame(frame)
+    press = AnswerPress.model_validate(answered[ANSWER])
+    assert press.n == 2 and press.answer is (HelpAnswer.YES if button is Button.B else HelpAnswer.NO)
+    frame[CONTROL_WAITING_HELP] = WaitingHelp(request=APPROVE, n=3).model_dump_json()
+    assert connection.frame(frame) == answered
+    _take(service, replace(_buttons(presses={button: 3}), touch=answer))
+    assert connection.frame(frame) == answered
+
+
+@pytest.mark.parametrize('delayed', [False, True], ids=['frozen', 'delayed'])
+def test_a_give_up_hold_on_a_frozen_phone_ends_the_trial_with_an_unseen_approval(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], delayed: bool
+):
+    camera = keys.EXTERIOR_IMAGE
+    connection = connect(socket_path, session_query(cameras=[camera]))
     trial = _touch_ready(service)
     connection.wait_open()
-    request = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    request = {**FRAME_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
     assert connection.frame(request) == {}
-    held = replace(_buttons(stick=1), touch=webxr.Touch(trial, None))
+    image = service.shown_image_count() if delayed else None
+    request[CONTROL_WAITING_HELP] = WaitingHelp(request=APPROVE, n=1).model_dump_json()
+    assert connection.frame(request) == {}
+    held = replace(_buttons(stick=1), touch=webxr.Touch(trial, image, cancel_image=image))
     _take(service, held)
     assert connection.frame(request) == {}
     time.sleep(HOLD_SEC + 0.02)
@@ -3532,6 +3672,42 @@ def test_a_give_up_hold_on_a_frozen_phone_ends_the_trial_with_an_unseen_approval
 def _stereo_pair(left: int, right: int) -> np.ndarray:
     """A stereo pair of two grey eyes of 320x240, each with its own level of blue."""
     return np.hstack([np.full((240, 320, 3), (120, 120, level), np.uint8) for level in (left, right)])
+
+
+@pytest.mark.parametrize('failure', ['stack', 'decoder', 'resume'])
+def test_failed_touch_setup_releases_the_stereo_feed_and_accepts_the_next_trial(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera = keys.EXTERIOR_IMAGE
+    service.take_stereo(camera, _stereo_pair(200, 100), 90.0)
+    bitrate = 1_000_000 if failure == 'decoder' else None
+    query = session_query(cameras=[camera], stereo_camera=camera, video_bitrate=bitrate)
+    trial = None
+    if failure == 'resume':
+        first = connect(socket_path, query)
+        trial = _touch_ready(service)
+        frame = {**FRAME_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
+        assert first.frame(frame) == {}
+        first.close()
+    target, name = (service_module, 'AnnexBDecoder') if failure == 'decoder' else (TeleopModel, 'client_stack')
+    with patch.object(target, name, side_effect=ValueError('cannot prepare the trial')):
+        failed = connect(socket_path, query)
+        if trial is None:
+            trial = _touch_ready(service)
+        with pytest.raises(RuntimeError, match='cannot prepare the trial'):
+            failed.wait_open()
+    assert service.phase is Phase.IDLE
+    assert service.state().touch_trial is None and not service.asks_for_stereo(camera)
+    monkeypatch.setattr(TeleopService, 'STEREO_WAIT_SEC', 0)
+    with pytest.raises(service_module.StereoNotFed):
+        service.wait_for_stereo(protocol.SessionParams(cameras=(camera,), stereo_camera=camera), threading.Event())
+    new = connect(socket_path)
+    assert _touch_ready(service) != trial
+    assert new.frame(FRAME_REQUEST) == {}
 
 
 @contextmanager
@@ -4996,6 +5172,52 @@ def test_delayed_video_cannot_enable_control_after_changing_the_camera():
 
 
 @needs_node
+def test_touch_sends_the_image_at_each_button_press_even_when_the_video_advances_before_the_sample():
+    result = _run_page_module(
+        'core.js',
+        _PHONE
+        + """
+        await start();
+        get('btnB').onpointerdown(point(2, 0));
+        show(now * 90 + 5, 2);
+        get('btnCancel').onpointerdown(point(3, 0));
+        get('btnCancel').onpointerup(point(3, 0));
+        const first = await step({shown_image_count: 3});
+        const held = await step({shown_image_count: 4});
+        get('btnB').onpointerup(point(2, 0));
+        get('btnB').onpointerdown(point(4, 0));
+        const next = await step({shown_image_count: 5});
+        console.log(JSON.stringify([first.touch, held.touch, next.touch]));
+        """,
+        [],
+    )
+    assert [(sample['image'], sample['confirm_image'], sample['cancel_image']) for sample in result] == [
+        (3, 1, 2),
+        (4, 1, 2),
+        (5, 4, 2),
+    ]
+
+
+@needs_node
+def test_a_give_up_press_during_a_video_stall_cannot_answer_when_video_recovers_before_the_next_sample():
+    result = _run_page_module(
+        'core.js',
+        _PHONE
+        + """
+        await start();
+        for (let i = 0; i < 8; i++) await step();
+        get('btnCancel').onpointerdown(point(1, 0));
+        const pressed = await step({shown_image_count: 2});
+        console.log(JSON.stringify(pressed));
+        """,
+        [],
+    )
+    assert result['buttons'][Button.STICK] == 1
+    assert result['touch']['image'] == 2
+    assert result['touch']['cancel_image'] is None
+
+
+@needs_node
 def test_only_a_new_give_up_hold_reaches_the_service_while_video_is_frozen():
     script = (
         _PHONE
@@ -5064,6 +5286,27 @@ def test_a_state_request_from_before_the_release_cannot_enable_give_up():
     """
     )
     assert _run_page_module('core.js', script, []) == {'pending': None, 'disabled': True, 'enabled': True}
+
+
+@needs_node
+def test_phone_height_stops_when_the_finger_leaves_each_button():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({control: true});
+        const heights = [];
+        for (const id of ['up', 'down']) {
+          get(id).onpointerdown(point(1, 50));
+          heights.push((await step({shown_image_count: heights.length + 2})).position[1]);
+          get(id).onpointercancel(point(1, 50));
+          heights.push((await step({shown_image_count: heights.length + 2})).position[1]);
+        }
+        console.log(JSON.stringify(heights));
+    """
+    )
+    up, stopped, down, released = _run_page_module('core.js', script, [])
+    assert up == stopped > down == released
 
 
 @needs_node

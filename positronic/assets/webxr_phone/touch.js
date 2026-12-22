@@ -56,6 +56,20 @@ export function startTouch({ signaling, sendControllers }, controls) {
   // The displayed image must be newer than a recent poll on the same camera.
   // The page and service clocks need not agree.
   let polls = [];
+  let answerImages = {};
+  function liveImage(now) {
+    polls = polls.filter(poll => now - poll.requestAt < VIEW_TIMEOUT_MS);
+    if (state[fields.phase] !== phases.running) return null;
+    const image = stream.timing?.shownImage;
+    return polls.some(poll => image > poll.count) ? image : null;
+  }
+
+  // A press count can first arrive in a later sample, after the picture changed.
+  function press(name) {
+    const image = sending === 'controls' ? liveImage(performance.now()) : null;
+    if (name === 'trial') answerImages.confirm_image = image;
+    if (name === 'cancel') answerImages.cancel_image = image;
+  }
 
   const position = [0, 0, 0], speed = [0, 0, 0];
   function steer(x, y) {
@@ -154,6 +168,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
     releaseAll();
     // A sent sample can be lost. Its count must not press Control after the release.
     presses.fill(0);
+    answerImages = {};
     setGrip(sentGrip);
     get('btnA').disabled = get('btnB').disabled = get('btnCancel').disabled = true;
     polls = [];
@@ -224,9 +239,8 @@ export function startTouch({ signaling, sendControllers }, controls) {
     sendRelease();
     let pause = '';
     const running = state[fields.phase] === phases.running;
-    polls = polls.filter(poll => now - poll.requestAt < VIEW_TIMEOUT_MS);
-    const image = stream.timing?.shownImage;
-    const stalled = running && !polls.some(poll => image > poll.count);
+    const image = liveImage(now);
+    const stalled = running && image === null;
     const previousChannel = channel;
     channel = activeChannel();
     const lostChannel = previousChannel !== null && previousChannel !== channel;
@@ -270,7 +284,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
       position[2] += speed[2] * seconds * XY_METRES_PER_SECOND;
     }
     const right = controllerSample(position, HAND_AXES, buttons, presses);
-    right.touch = { trial: state[fields.trial], image: running && !stalled ? image : null };
+    right.touch = { trial: state[fields.trial], image, ...answerImages };
     sendControllers({ left: null, right });
     sentGrip = buttons[trigger];
     sending = stalled ? 'giveUp' : 'controls';
@@ -279,5 +293,5 @@ export function startTouch({ signaling, sendControllers }, controls) {
     get('btnCancel').disabled = false;
   }
   setInterval(tick, 33);
-  return { update, interrupt };
+  return { update, interrupt, press };
 }

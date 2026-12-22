@@ -21,7 +21,7 @@ import time
 import types
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import aioice
 import aioice.ice
@@ -260,7 +260,13 @@ def test_the_page_input_emits_each_object_that_a_paired_page_posts_and_refuses_a
     assert [data for _, data in inputs.emitted] == [{'headset_camera': keys.WRIST_IMAGE}, {'x': 1}]
 
 
-@pytest.mark.parametrize('touch', [None, webxr.Touch('trial', 41), webxr.Touch('trial', None)])
+@pytest.mark.parametrize('image', ['1', 1.5, -1, True])
+def test_a_touch_answer_needs_a_source_image_number(image: Any):
+    with pytest.raises(ValueError, match='A touch image must be'):
+        webxr.Touch('trial', 41, confirm_image=image)
+
+
+@pytest.mark.parametrize('touch', [None, webxr.Touch('trial', 41, 20, 30), webxr.Touch('trial', None)])
 def test_a_controller_message_parses_back_to_its_poses_and_buttons(touch: webxr.Touch | None):
     pose = Transform3D(np.array([0.1, 1.0, -0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
     sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2, touch=touch)
@@ -1016,7 +1022,8 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
     seen = []
     for count, sent_ms, received_ms in zip(counts, sent, received, strict=True):
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, count, 0))
-        right = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)[webxr.RIGHT]
+        counted, _ = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)
+        right = counted[webxr.RIGHT]
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
@@ -1070,6 +1077,32 @@ class _ManualClock:
 
     def __call__(self) -> float:
         return self.now
+
+
+@pytest.mark.parametrize('socket_path', [True, False], ids=['socket', 'channel'])
+def test_a_stale_touch_stream_loses_tracking_once_and_discards_the_press_during_the_delay(
+    world: pimm.World, socket_path: bool
+):
+    served = WebXR(port=0, frontend=Frontend.PHONE, stale_limit=0.05)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    clock = _ManualClock()
+    stream = webxr._ControllerStream(served, clock)
+    messages = [(0, 0, 0), (33, 1, 0), (66, 2, 0), (99, 3, 1), (240, 3, 1), (300, 4, 1)]
+    for i, (sent_ms, count, losses) in enumerate(messages):
+        clock.now = i * 0.06
+        state = webxr.ControllerButtons((1.0,) * 6, (0, 0, 0, 0, count, 0), losses, webxr.Touch('trial', 1))
+        message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: state}, sent_ms)
+        if socket_path:
+            stream.take_from_socket(message)
+        else:
+            stream.take_from_channel(json.dumps(message))
+    assert [sample[webxr.RIGHT] is None for _, sample in positions.emitted] == [False, False, True, True, False, False]
+    assert [
+        None if (right := sample[webxr.RIGHT]) is None else (right.presses[4], right.losses)
+        for _, sample in buttons.emitted
+    ] == [(0, 0), (1, 0), None, None, (0, 2), (1, 2)]
 
 
 def _arrival_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
