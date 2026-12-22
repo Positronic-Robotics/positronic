@@ -376,3 +376,31 @@ def test_open_refuses_an_episode_that_it_cannot_pick(
         run_command(open_page, id=ID, **flags)
     assert refused.value.fault is fault
     assert opened == []
+
+
+@pytest.mark.parametrize(
+    ('command', 'flags'),
+    [
+        (report, {'id': 'xyz'}),
+        (episodes, {'id': 12}),
+        (open_page, {'id': ''}),
+        (report, {'version': '', 'output': 'report.html'}),
+        (report, {'version': 7, 'output': 'report.html'}),
+        (report, {'output': True}),
+        (open_page, {'report': ''}),
+        (open_page, {'episode': 0}),
+        (open_page, {'episode': True}),
+        (open_page, {'episode': 1.5}),
+        (open_page, {'episode': 'x'}),
+        (open_page, {'episode': 1, 'eval': ''}),
+        (open_page, {'episode': 1, 'eval': 'two words'}),
+        (open_page, {'episode': 1, 'eval': True}),
+    ],
+)
+def test_an_argument_that_cannot_be_read_is_a_usage_error_before_any_call(
+    platform: StubPlatform, run_command: RunCommand, command: object, flags: dict[str, object]
+):
+    with pytest.raises(CommandFailed) as refused:
+        run_command(command, **{'id': ID, **flags})
+    assert refused.value.fault is Fault.USAGE
+    assert platform.sent == []
