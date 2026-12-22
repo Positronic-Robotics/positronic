@@ -54,6 +54,7 @@ from platform_client.ids import (
     OrgSlug,
     PackageId,
     PurchaseId,
+    ReportVersionId,
     SubmissionId,
     TransactionKey,
 )
@@ -624,6 +625,41 @@ def test_list_artifacts_names_the_eval_whose_records_it_lists():
     assert dict(gateway.request().url.params) == {'id': '1f', 'eval': 'example.part_b'}
 
 
+REPORT_VERSION = ReportVersionId('00000000-0000-4000-8000-000000000001')
+
+
+def test_get_report_names_the_version_and_answers_the_document_as_it_is():
+    document = '<!doctype html><title>Überblick</title>'
+    asked: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(200, html=document, headers=SERVES_THIS_CLIENT)
+
+    http = httpx.Client(base_url=BASE, transport=httpx.MockTransport(answer))
+    report = PlatformClient(client=http, api_key=KEY).get_report(SubmissionId(0x1F), REPORT_VERSION)
+
+    assert report == document
+    (request,) = asked
+    assert (request.method, request.url.path) == ('GET', routes.SUBMISSIONS_REPORT)
+    assert dict(request.url.params) == {'id': '1f', 'version': REPORT_VERSION}
+    assert request.headers[AUTH_HEADER] == f'Bearer {KEY}'
+
+
+def test_get_report_refuses_an_empty_version_before_the_request():
+    gateway = Gateway(200, {})
+    with pytest.raises(ValidationError):
+        make_client(gateway).get_report(SubmissionId(0x1F), ReportVersionId(''))
+    assert gateway.requests == []
+
+
+def test_a_platform_that_serves_no_report_raises_its_refusal():
+    gateway = Gateway(404, {'error': {'code': 'not_found', 'message': f'no route {routes.SUBMISSIONS_REPORT}'}})
+    with pytest.raises(PlatformError) as refused:
+        make_client(gateway).get_report(SubmissionId(0x1F), REPORT_VERSION)
+    assert (refused.value.http_status, refused.value.code) == (404, ErrorCode.not_found)
+
+
 def test_a_redirect_is_a_failure_rather_than_a_body_to_parse():
     # httpx follows no redirect by default, so a 3xx arrives here with a body that is not an envelope.
     gateway = Gateway(302, {'error': {'code': 'not_found', 'message': 'moved'}})
@@ -1079,6 +1115,7 @@ def test_every_endpoint_has_exactly_one_method():
         'catalog_evals',
         'catalog_tasks',
         'catalog_embodiments',
+        'get_report',
         'billing_account',
         'create_purchase',
         'get_purchase',

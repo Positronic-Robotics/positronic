@@ -29,7 +29,7 @@ from platform_client.enums import (
     Wire,
 )
 from platform_client.eval_plan import Clutter, EndpointAddress, SessionQuery
-from platform_client.ids import ApiKey, OrgSlug, SubmissionId, UserId
+from platform_client.ids import ApiKey, OrgSlug, ReportVersionId, SubmissionId, UserId
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged, slug_of
@@ -413,7 +413,8 @@ class SubmissionCreateResponse(_ReasonBearing):
     """`submissions.create` — covers a fresh create, an idempotent replay, and an unpullable image.
 
     An unpullable image is a caller fault: the submission is terminal and charged, so it comes
-    back `errored` with a `reason_code` rather than as an error envelope.
+    back `errored` with a `reason_code` rather than as an error envelope. `console_url` is the address of
+    the run on the console, and is absent where the platform gives none.
     """
 
     submission_id: SubmissionId
@@ -421,6 +422,7 @@ class SubmissionCreateResponse(_ReasonBearing):
     # A rig plan as it will run. None on a plan the simulator runs, which names an eval.
     resolved: ResolvedPlan | None = None
     billing: RequestBilling | None = None
+    console_url: str | None = None
 
 
 class Success(BaseModel):
@@ -449,10 +451,20 @@ class Change(BaseModel):
 
 class ReportVersion(BaseModel):
     """One delivered report of a rig plan: the first report, or a correction. `current` marks the report that the
-    `report` link of the row opens."""
+    `report` link of the row opens.
 
+    `id` is the `version` that `submissions.report` takes. `console_url` is the address of the report on the console.
+    `link` opens the page of this one report, and is absent once the page expired. `what_changed` says what a
+    correction changed against the report before it, and is absent on the first report. A platform that does not send
+    these fields leaves each one absent.
+    """
+
+    id: ReportVersionId | None = None
     delivered_at: AwareDatetime
     current: bool
+    console_url: str | None = None
+    link: ReportLink | None = None
+    what_changed: str | None = None
 
 
 class SubmissionListRow(_ReasonBearing):
@@ -464,7 +476,8 @@ class SubmissionListRow(_ReasonBearing):
     `kind` names what runs it. `reason` is the text that names why a run failed or what a blocked run waits on.
     `success` is absent until a verdict can decide an episode. `change` is absent where the run has no report, or its
     report compares with no plan. `report` and `replay` are the links of a finished run. `report_versions` lists the
-    delivered reports of a rig plan, oldest first. A platform that does not send these fields leaves each one absent.
+    delivered reports of a rig plan, oldest first. `console_url` is the address of the run on the console. A platform
+    that does not send these fields leaves each one absent.
     """
 
     id: SubmissionId
@@ -483,6 +496,7 @@ class SubmissionListRow(_ReasonBearing):
     report: ReportLink | None = None
     replay: ReplayLink | None = None
     report_versions: list[ReportVersion] = Field(default_factory=list)
+    console_url: str | None = None
 
 
 class SubmissionListResponse(BaseModel):

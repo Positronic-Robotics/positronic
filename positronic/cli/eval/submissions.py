@@ -77,10 +77,11 @@ def _change_text(change: Change) -> str:
 
 
 def _summary_lines(row: SubmissionListRow) -> list[str]:
-    """The success and the change of a run, where the platform gives them."""
+    """The success, the change and the console address of a run, where the platform gives them."""
     success = [] if row.success is None else [f'Success: {_success_text(row.success)}']
     change = [] if row.change is None else [f'Change: {_change_text(row.change)}']
-    return success + change
+    console = [] if row.console_url is None else [f'Console: {row.console_url}']
+    return success + change + console
 
 
 @cfn.config()
@@ -134,9 +135,10 @@ def list_submissions(platform_url: str | None = None, json: bool = False):
         episodes = f' {row.episodes.done}/{row.episodes.total} episodes' if row.episodes.total else ''
         success = f' {_success_text(row.success)}' if row.success is not None else ''
         change = f', {_change_text(row.change)}' if row.change is not None else ''
+        console = f' {row.console_url}' if row.console_url is not None else ''
         print(
             f'submission {row.id} {row.received_at:%Y-%m-%d %H:%M} {row.status.name}{named}{alias}{episodes}'
-            f'{success}{change}'
+            f'{success}{change}{console}'
         )
 
 
