@@ -571,6 +571,11 @@ class TeleopService:
         # The target of each arm that does not follow its leader while the operator holds the arms: its joints and its
         # grip at the take, then the last target of its leader
         self._holds: dict[str | None, np.ndarray] = {}
+        # The target of each leader that travels by its motors to its arm, in a takeover that leader arms drive
+        self._travelling: dict[str | None, np.ndarray] = {}
+        # The `time.monotonic_ns()` instant of the last frame request, and the thread that stops a travel without one
+        self._frame_at_ns = 0
+        self._travel_watch: threading.Thread | None = None
         self._takeover_start: int | None = None
         self.hold_sec = hold_sec
         # The events since the previous frame, each with the controller that made it
@@ -683,6 +688,9 @@ class TeleopService:
         self._thread = threading.Thread(target=serve, name='teleop-service', daemon=True)
         self._thread.start()
         started.result(timeout=10)
+        if self.leaders:
+            self._travel_watch = threading.Thread(target=self._watch_travels, name='teleop-travel-watch', daemon=True)
+            self._travel_watch.start()
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -692,6 +700,21 @@ class TeleopService:
             self._changed.notify_all()
         self._server.shutdown()
         self._thread.join(timeout=10)
+        if self._travel_watch is not None:
+            self._travel_watch.join(timeout=10)
+
+    def _watch_travels(self) -> None:
+        """Free each leader that travels while no frame request came within the silence limit, until the service
+        stops."""
+        while True:
+            # Hold the lock across the check and the free, so that no frame lands between them.
+            with self._locked():
+                if self._stopping:
+                    return
+                if self._travelling and time.monotonic_ns() - self._frame_at_ns > self.silence_limit * 1e9:
+                    self._log('No frame request within the silence limit: each leader stops its travel')
+                    self._free_leaders()
+                self._changed.wait(self.silence_limit / 4)
 
     def _newest_sample(self) -> _Sample | None:
         """The newest sample, or None when it is older than the silence limit. Hold the lock."""
@@ -741,7 +764,7 @@ class TeleopService:
             silent = now_ns - self._sample.taken_ns > self.silence_limit * 1e9
             pedal_lost = bool(self.leaders) and (pedal is None or RIGHT in lost or silent)
             if pedal_lost or (self.leaders and pedal is not None and Control.CLUTCH not in pedal.down):
-                self._clutch_unheld = True
+                self._unhold_pedal(now_ns)
             if pedal_lost and self._leader_takeover and self._phase is Phase.RUNNING:
                 # A pedal that comes back before the next frame does not cancel the loss
                 self._connection_lost.update(self._follows)
@@ -914,6 +937,19 @@ class TeleopService:
             self._log(f'Teleop trial: {self._phase} -> {phase} ({cause})')
         self._phase = phase
 
+    def _unhold_pedal(self, now_ns: int) -> None:
+        """Take a sample with the clutch pedal up or no pedal: free each leader that travels, unless the key clutch
+        holds, because then the pedal does not count. Hold the lock."""
+        self._clutch_unheld = True
+        if not self._key_clutch.held(now_ns):
+            self._free_leaders()
+
+    def _free_leaders(self) -> None:
+        """Free each leader that travels to its arm. Hold the lock."""
+        for arm in self._travelling:
+            self.leaders[arm].travel_to(None)
+        self._travelling = {}
+
     def _clear_trial(self, cause: str) -> None:
         """Show no trial, and log that control of each arm whose control is on goes off for ``cause``. Hold the
         lock."""
@@ -930,6 +966,7 @@ class TeleopService:
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters, self._follows = {}, {}
+        self._free_leaders()
         self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
         self._remote = False
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
@@ -1081,6 +1118,7 @@ class TeleopService:
             self._log('The clutch key is released')
             # So the next hold is a press, also when no frame sees the release
             self._key_held = False
+            self._free_leaders()
             for arm, follow in self._follows.items():
                 if follow.on:
                     self._log(f'{self._arm_name(arm)} off (clutch key released)')
@@ -1566,6 +1604,7 @@ class TeleopService:
         """End the trial with ``end``, and return the element that ends it. Hold the lock."""
         self._end = {END: end.value}
         self._set_phase(Phase.ENDED, cause)
+        self._free_leaders()
         return self._end
 
     def _answer(self, events: Sequence[tuple[str, Event]], asked: WaitingHelp | None) -> dict[str, Any] | None:
@@ -1582,6 +1621,22 @@ class TeleopService:
                     self._press = AnswerPress(answer=answer, time=time.monotonic_ns(), n=asked.n)
                     self._log(f'Answer {answer} to the help request {asked.n}: {asked.request.reason}')
         return None
+
+    def _sync_leaders(self, request: Mapping[str, Any]) -> None:
+        """In a takeover, drive each leader whose arm waits for it to the joints of the arm in ``request``, by the
+        motors of the leader, and free each leader whose arm does not wait. A held arm can still move to its last
+        target, so a leader travels again when its arm moves half of ``meet_rad`` from the target. Hold the lock."""
+        for arm, follow in self._follows.items():
+            travels = self._leader_takeover and follow.waiting
+            joints = np.asarray(request[keys.arm_channel(JOINTS, arm)], dtype=float)
+            target = self._travelling.get(arm)
+            if travels and (target is None or np.max(np.abs(joints - target)) > self._meet_rad / 2):
+                self.leaders[arm].travel_to(joints)
+                self._travelling[arm] = joints
+                self._log(f'The leader of {self._arm_name(arm)} travels to the arm')
+            elif not travels and target is not None:
+                self.leaders[arm].travel_to(None)
+                del self._travelling[arm]
 
     @staticmethod
     def _robot_target(request: Mapping[str, Any], arm: str | None) -> np.ndarray:
@@ -1641,6 +1696,7 @@ class TeleopService:
                     self._holds[arm] = joints
             elif self._taken:
                 element[keys.arm_channel(ACTION, arm)] = self._holds[arm]
+        self._sync_leaders(request)
         if self._taken and not led:
             element[HOLD] = True
         return element
@@ -1649,6 +1705,7 @@ class TeleopService:
         """Take the state of the arms in ``request``, and answer with the element of the next frame: the target of the
         teleoperator, with the end of the trial once the teleoperator ends it."""
         with self._locked():  # One frame: the events, and the clutch and the target of at most two arms.
+            self._frame_at_ns = time.monotonic_ns()
             sample = self._newest_sample()
             takeover = bool(self._takeover) or self._leader_takeover
             if self._leader_takeover and (sample is None or RIGHT not in sample.controls):
@@ -1658,6 +1715,7 @@ class TeleopService:
                     self._connection_lost.update(self._trackers)
                 for tracker in [*self._trackers.values(), *self._follows.values()]:
                     tracker.turn_off()
+                self._free_leaders()
                 self._set_phase(Phase.ENDED, f'lost {self._lost_input(self._connection_lost)}')
             if self._phase is Phase.ENDED:
                 if takeover and self._connection_lost:

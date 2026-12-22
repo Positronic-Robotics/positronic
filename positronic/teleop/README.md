@@ -140,9 +140,11 @@ A service with leader arms also takes over from a model, with the pedal. Its ses
 as a takeover with controllers does.
 
 1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
-2. Hold **A** to take the arms. The model stops, and each arm holds its target while its leader moves to it. The
-   record marks these steps as a hold (`policy.manager.hold`), so they are no correction. An arm follows its leader
-   once the leader meets it.
+2. Hold **A** to take the arms. The model stops, and each arm holds its target. Each leader travels by its motors to
+   the joints of its arm, at most 0.5 rad/s and 1 rad/s² at each joint, and holds there. A new target waits for the
+   end of the travel. Keep the hands off the leaders until it arrives. The record marks these steps as a hold
+   (`policy.manager.hold`), so they are no correction. Once a leader meets its arm, the leader is free, and the arm
+   follows it.
 3. Release **A** to hold the arms again. Hold **A** again to drive.
 4. Press **B** to hand the arms back to the model. Hold **B** for Complete or hold the stick for Give up.
 
