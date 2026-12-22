@@ -4,6 +4,7 @@ import enum
 import importlib.util
 import inspect
 import logging
+import math
 import os
 import sys
 import types
@@ -252,8 +253,11 @@ class DroppingSdk:
     never recovers, such as the ZED Mini. The first ``failed_reopens`` opens after the drop fail. A camera opened
     before ``images_stop_at`` grabs with no error from then on, and gives no image. Every image shows ``scene``, a lit
     room by default, and the grabs that ``torn_grabs`` counts from 0 give a torn image. Each image's capture time is
-    ``image_age_ns`` before its grab. From ``clock_back_at`` the host clock reads ``clock_back_ns`` earlier, as after a
-    clock correction, while the image clock keeps its course. Each depth measure gives ``depth``, in metres.
+    ``image_age_ns`` before it arrives. From ``clock_back_at`` the host clock reads ``clock_back_ns`` earlier, as after
+    a clock correction, while the image clock keeps its course. Each depth measure gives ``depth``, in metres.
+
+    An image arrives each ``image_period_s``. The camera keeps only the newest image, and a grab waits for an image
+    that no grab gave before. Each retrieve of an image takes ``retrieve_s``.
     """
 
     def __init__(
@@ -271,8 +275,15 @@ class DroppingSdk:
         clock_back_ns: int = 0,
         model: FakeModel = FakeModel.ZED2i,
         depth: np.ndarray | None = None,
+        image_period_s: float = 0.01,
+        retrieve_s: float = 0.0,
     ):
         self.model = model
+        self.image_period_s = image_period_s
+        self.retrieve_s = retrieve_s
+        # The number of the image that the last grab gave, and the time at which it arrived
+        self._image_number = -1
+        self.image_at = 0.0
         self.depth = depth
         self.clock = clock
         self.image_age_ns = image_age_ns
@@ -304,6 +315,13 @@ class DroppingSdk:
 
     def is_listed(self) -> bool:
         return not self.lost_at <= self.clock.now() < self.listed_at
+
+    def wait_for_an_image(self) -> None:
+        """Take the newest image, or advance the clock to the next one where a grab took the newest before."""
+        newest = math.floor(self.clock.now() / self.image_period_s + 1e-6)
+        self._image_number = max(newest, self._image_number + 1)
+        self.image_at = self._image_number * self.image_period_s
+        self.clock.advance(max(0.0, self.image_at - self.clock.now()))
 
     def get_device_list(self) -> list[types.SimpleNamespace]:
         return [types.SimpleNamespace(serial_number=SERIAL)] if self.is_listed() else []
@@ -380,6 +398,7 @@ class FakeCamera:
 
     def grab(self, *runtime: 'FakeRuntimeParameters') -> ErrorCode:
         assert self.opened_at is not None and self.closed_at is None, 'grab on a camera that is not open'
+        self._sdk.wait_for_an_image()
         now, sdk = self._sdk.clock.now(), self._sdk
         assert not (sdk.mono and runtime), '`sl.CameraOne.grab` takes no runtime parameters'
         sdk.grab_times.append(now)
@@ -408,7 +427,7 @@ class FakeCamera:
     def get_timestamp(self, reference) -> types.SimpleNamespace:
         now_ns = self._sdk.clock.now_ns()
         if reference == 'image':
-            stamp = now_ns - self._sdk.image_age_ns
+            stamp = int(self._sdk.image_at * 1e9) - self._sdk.image_age_ns
         elif self._sdk.clock.now() >= self._sdk.clock_back_at:
             stamp = now_ns - self._sdk.clock_back_ns
         else:
@@ -439,6 +458,7 @@ class FakeCamera:
         """Give the image of ``view``: ``scene``, for the side-by-side view ``scene`` beside its right view. The right
         view alone is the scene mirrored, at ``size`` by the nearest pixel where the driver gives a size."""
         assert self.opened_at is not None
+        self._sdk.clock.advance(self._sdk.retrieve_s)
         if self.opened_at < self._sdk.images_stop_at <= self._sdk.clock.now():
             return ErrorCode.FAILURE
         self._sdk.views.append(view)
@@ -529,8 +549,8 @@ def _readier(world: pimm.World, camera) -> pimm.calls.Caller[None, None]:
 def _drive(loop: pimm.Run[None], clock: MockClock, until: float) -> None:
     """Drive ``loop`` on ``clock`` until the clock reaches ``until`` or the loop returns."""
     for command in loop:
-        assert isinstance(command, pimm.Sleep)
-        clock.advance(command.seconds)
+        if isinstance(command, pimm.Sleep):
+            clock.advance(command.seconds)
         if clock.now() >= until:
             return
 
@@ -1002,6 +1022,33 @@ def test_a_torn_frame_is_dropped_with_no_error_and_the_next_frame_is_sent(zed_mo
     assert not _errors(frames)
     sent = [t for i, t in enumerate(sdk.grab_times) if i not in sdk.torn_grabs]
     assert _frame_times(frames) == pytest.approx(sent)
+
+
+def test_a_camera_whose_retrieves_take_most_of_the_frame_period_sends_each_image(zed_module: types.ModuleType):
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    # The four views of a grab with a right view and a stereo pair take 26 ms of the 33 ms between two images.
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, image_period_s=1 / 30, retrieve_s=0.0065)
+    camera = _camera(zed_module, sdk, frames, right_size=(64, 36))
+    camera.stereo._bind(pairs, clock=clock)
+    _stereo_switch(camera).push(True)
+
+    _drive(camera.run(StopFlag(), clock), clock, until=2.0)
+
+    times = _frame_times(frames)
+    assert len(times) > 50 and np.diff(times) == pytest.approx(1 / 30)
+    assert _frame_times(pairs) == times
+
+
+@pytest.mark.parametrize(('lost_at', 'images_stop_at'), [(LOST_AT, NEVER), (NEVER, LOST_AT)], ids=['lost', 'no_image'])
+def test_a_camera_that_sends_no_frame_sleeps_between_two_tries(
+    zed_module: types.ModuleType, lost_at: float, images_stop_at: float
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=lost_at, listed_at=NEVER, images_stop_at=images_stop_at)
+    loop = _camera(zed_module, sdk, frames).run(StopFlag(), clock)
+    _drive(loop, clock, until=LOST_AT + 0.1)
+
+    assert all(isinstance(next(loop), pimm.Sleep) for _ in range(5))
 
 
 def _handoff_delays_ms(frames: RecordingEmitter) -> list[float]:

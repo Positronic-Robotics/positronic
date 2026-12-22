@@ -646,7 +646,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             self._emit_stereo(camera, capture_ns)
         return GrabOutcome.NO_IMAGE if frame is None else GrabOutcome.SENT
 
-    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
         fps_counter = pimm.utils.RateCounter('Camera')
 
         if self._mono and (
@@ -678,13 +678,15 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         yield from self._open_or_hold(should_stop)
         while not should_stop.value:
             # Grab first, so a ready call asked while the camera opened finds the frame that open gave.
+            outcome = None
             if self._error is None:
-                self._grab_frame(clock)
+                outcome = self._grab_frame(clock)
                 fps_counter.tick()
             for call in self.ready.incoming():
                 yield from self._make_ready(call, clock, should_stop)
             for call in self.recover.incoming():
                 yield from self._recover(call, clock, should_stop)
-            yield pimm.Sleep(0.01)
+            # The next grab waits for its image, so a sleep after a sent frame would only make the driver late for it.
+            yield pimm.Yield() if outcome is GrabOutcome.SENT else pimm.Sleep(0.01)
         if self._camera is not None:
             self._camera.close()
