@@ -9,12 +9,10 @@ from platform_client.requests import (
     BillingOrgQuery,
     BillingPurchaseCreateRequest,
     BillingPurchaseGetQuery,
-    PurchasePageLimit,
 )
-from pydantic import ConfigDict, TypeAdapter
 
 from positronic.cli.account.coupons import credits_text
-from positronic.cli.account.gateway import CommandFailed, Fault, gateway, needs_route, refusing_bad_input
+from positronic.cli.account.gateway import CommandFailed, Fault, gateway, needs_route, parse_count, refusing_bad_input
 
 
 def _text(token: object, field: str) -> str:
@@ -82,11 +80,6 @@ def get_purchase(id: object, platform_url: str | None = None, json: bool = False
     print(result.model_dump_json(indent=2))
 
 
-def _positive(value: object, field: str) -> int:
-    with refusing_bad_input():
-        return TypeAdapter(PurchasePageLimit, config=ConfigDict(title=field)).validate_python(value)
-
-
 @cfn.config()
 def list_purchases(
     org: object = None,
@@ -98,7 +91,7 @@ def list_purchases(
     """Print one purchase history page. Pass its next cursor as after to continue."""
     named = _named_org(org)
     cursor = PurchaseId(_text(after, 'after')) if after is not None else None
-    page_limit = _positive(limit, 'limit')
+    page_limit = parse_count(limit, '--limit')
     with gateway(platform_url, refusal_as_json=json) as client:
         result = client.list_purchases(_org(client, named), after=cursor, limit=page_limit)
     print(result.model_dump_json(indent=2))
@@ -125,8 +118,8 @@ def ledger(
     `--before=<entry>` lists the entries before that one. `--json` prints the page with the exact credit units.
     """
     named = _named_org(org)
-    page_start = _positive(before, 'before') if before is not None else None
-    page_limit = _positive(limit, 'limit') if limit is not None else None
+    page_start = parse_count(before, '--before') if before is not None else None
+    page_limit = parse_count(limit, '--limit') if limit is not None else None
     with gateway(platform_url, refusal_as_json=json) as client:
         owner = _org(client, named)
         with needs_route('ledger', 'list the credit ledger', read_subject=lambda: client.billing_account(owner)):
