@@ -1,5 +1,7 @@
 """`positronic account credits pricing` — the public price list."""
 
+from functools import partial
+
 import configuronic as cfn
 from platform_client.billing import Pricing
 
@@ -7,12 +9,13 @@ from positronic.cli.account.coupons import credits_text
 from positronic.cli.account.gateway import gateway, needs_route
 
 
-def _rate_line(what: str, episode_units: int, units: int, period: str, rounding_sec: int) -> str:
+def _rate_line(what: str, per_episode: str, rate: str, period: str, rounding_sec: int) -> str:
     step = f', in steps of {rounding_sec} s' if rounding_sec else ''
-    return f'{what}: {credits_text(episode_units)} credits per episode + {credits_text(units)} per {period}{step}'
+    return f'{what}: {per_episode} credits per episode + {rate} per {period}{step}'
 
 
 def _price_lines(prices: Pricing) -> list[str]:
+    text = partial(credits_text, units_per_credit=prices.units_per_credit)
     lines = []
     if (credit := prices.credit_price) is not None:
         lines.append(
@@ -20,16 +23,20 @@ def _price_lines(prices: Pricing) -> list[str]:
             f'{credit.min_credits} to {credit.max_credits} credits in one purchase'
         )
     if (rig := prices.rig) is not None:
-        lines.append(_rate_line('rig', rig.episode_units, rig.units_per_hour, 'hour', rig.duration_rounding_sec))
+        lines.append(
+            _rate_line('rig', text(rig.episode_units), text(rig.units_per_hour), 'hour', rig.duration_rounding_sec)
+        )
     for line in prices.sim:
         price = line.price
         what = f'{line.simulator} {line.hosting}'
         rounding = price.duration_rounding_sec
-        lines.append(_rate_line(what, price.episode_units, price.minute_units, 'simulated minute', rounding))
+        lines.append(
+            _rate_line(what, text(price.episode_units), text(price.minute_units), 'simulated minute', rounding)
+        )
     for example in prices.sim_examples:
         lines.append(
             f'example {example.eval} {example.hosting}: {example.episodes} episodes, '
-            f'at most {credits_text(example.credit_units)} credits'
+            f'at most {text(example.credit_units)} credits'
         )
     return lines
 

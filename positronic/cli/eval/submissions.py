@@ -99,13 +99,13 @@ def _summary_lines(row: SubmissionListRow) -> list[str]:
     """What `row` says of a run and its view does not, where the platform gives it."""
     phase = [] if row.phase is None else [f'Phase: {_phase_text(row.phase)}']
     filed_by = [] if row.filed_by is None else [f'Filed by: {row.filed_by}']
-    charge = []
-    if (units := row.charge) is not None:
-        charge = [f'Credits: {credits_text(units.charged_units)} charged, {credits_text(units.held_units)} on hold']
+    credit = []
+    if (charge := row.charge) is not None:
+        credit = [f'Credits: {credits_text(charge.charged_units)} charged, {credits_text(charge.held_units)} on hold']
     success = [] if row.success is None else [f'Success: {_success_text(row.success)}']
     change = [] if row.change is None else [f'Change: {_change_text(row.change)}']
     console = [] if row.console_url is None else [f'Console: {row.console_url}']
-    return phase + filed_by + success + change + charge + console
+    return phase + filed_by + success + change + credit + console
 
 
 @cfn.config()

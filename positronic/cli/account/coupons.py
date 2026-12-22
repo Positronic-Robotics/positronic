@@ -14,9 +14,9 @@ def code_text(code: object) -> CouponCode:
     return CouponCode(code)
 
 
-def credits_text(units: int) -> str:
+def credits_text(units: int, units_per_credit: int = CREDIT_SCALE) -> str:
     """`units` as credits with two decimals, rounded toward zero, so a line never shows more than the balance."""
-    hundredths = abs(units) * 100 // CREDIT_SCALE
+    hundredths = abs(units) * 100 // units_per_credit
     return f'{"-" if units < 0 else ""}{hundredths // 100}.{hundredths % 100:02d}'
 
 

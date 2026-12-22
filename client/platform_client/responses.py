@@ -490,7 +490,8 @@ class Phase(BaseModel):
 
 
 class Charge(BaseModel):
-    """The credit units of one run: `held_units` on hold now, and `charged_units` charged."""
+    """The credit units of one run: `held_units` on hold now, and `charged_units` charged. A correction can make each
+    one negative."""
 
     held_units: int
     charged_units: int

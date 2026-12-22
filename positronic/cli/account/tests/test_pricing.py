@@ -73,6 +73,16 @@ def test_pricing_prints_each_price_without_a_key(
     assert capsys.readouterr().out.splitlines() == lines
 
 
+def test_pricing_reads_the_units_of_a_credit_from_the_price_list(
+    platform: StubPlatform, run_command: RunCommand, capsys: Capture
+):
+    prices = PRICES.model_copy()
+    prices.units_per_credit = 2 * CREDIT_SCALE
+    platform.answer(prices)
+    run_command(pricing)
+    assert 'rig: 0.12 credits per episode + 30.00 per hour, in steps of 30 s' in capsys.readouterr().out.splitlines()
+
+
 def test_pricing_json_prints_the_answer_of_the_platform(
     platform: StubPlatform, run_command: RunCommand, capsys: Capture
 ):
