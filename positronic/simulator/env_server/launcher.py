@@ -28,6 +28,10 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+# How long a git transfer can receive no data before git ends it, in seconds.
+_GIT_STALL_S = 300
+
+
 def ensure_pinned_checkout(repo_url: str, commit: str, dest: Path, *, lfs: bool = False) -> Path:
     """Clone ``repo_url`` into ``dest``, force it onto ``commit``, and return ``dest``.
 
@@ -37,24 +41,40 @@ def ensure_pinned_checkout(repo_url: str, commit: str, dest: Path, *, lfs: bool 
     without git-lfs installed carries only pointer stubs. Callers sharing ``dest`` (a fan-out of eval jobs
     mounting one cache filesystem) serialize on a lock file beside it — concurrent forced checkouts of the same
     worktree would otherwise collide on ``.git/index.lock`` or reset files from under a starting process.
+    A call that is killed half-way does not break the next one.
     """
     if lfs and shutil.which('git-lfs') is None:
         raise RuntimeError("git-lfs is required to fetch the checkout's LFS assets; install it and re-run")
     dest.parent.mkdir(parents=True, exist_ok=True)
     with open(dest.parent / f'{dest.name}.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+
+        def git(*args: str) -> None:
+            # Git holds the lock too, so the next caller waits for a git that outlives this process. These settings
+            # end a git that waits for a silent server, and start no ``core.fsmonitor`` daemon, which never ends.
+            settings = ('http.lowSpeedLimit=1', f'http.lowSpeedTime={_GIT_STALL_S}', 'core.fsmonitor=false')
+            options = [arg for setting in settings for arg in ('-c', setting)]
+            subprocess.run(['git', *options, *args], check=True, pass_fds=[lock.fileno()])
+
         if not (dest / '.git').exists():
-            subprocess.run(['git', 'clone', repo_url, str(dest)], check=True)
+            # A clone gets the name ``dest`` when it is complete. What a killed clone leaves is of no use.
+            partial = dest.with_name(f'{dest.name}.partial')
+            if partial.exists():
+                shutil.rmtree(partial)
+            git('clone', repo_url, str(partial))
+            partial.rename(dest)
         head = subprocess.run(
             ['git', '-C', str(dest), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True
         ).stdout.strip()
         if head != commit:
-            subprocess.run(['git', '-C', str(dest), 'fetch', 'origin', commit], check=True)
+            git('-C', str(dest), 'fetch', 'origin', commit)
+        # A killed checkout leaves this file, and git then refuses each later one.
+        (dest / '.git' / 'index.lock').unlink(missing_ok=True)
         # Force onto the pin unconditionally: a cache already at the pinned commit but with locally modified
         # tracked files would otherwise import altered benchmark code or assets despite the pin.
-        subprocess.run(['git', '-C', str(dest), 'checkout', '-f', commit], check=True)
+        git('-C', str(dest), 'checkout', '-f', commit)
         if lfs:
-            subprocess.run(['git', '-C', str(dest), 'lfs', 'pull'], check=True)
+            git('-C', str(dest), 'lfs', 'pull')
     return dest
 
 
