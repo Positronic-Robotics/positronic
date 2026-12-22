@@ -49,7 +49,7 @@ from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import Guard, SetpointRest, WorkspaceBox, clip_to_range, refuse_box_while_moving, refuse_box_without_guard
 from ..heat import Hold, MissedPark, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
-from ..idle_park import IdleTimer, ParkingArm, serve_then_park
+from ..idle_park import IdleTimer, ParkingArm, serve_then_park, stops_idle_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from ..pose_follow import DEFAULT_FOLLOW, FollowTuning, PoseFollow
 from .guard import TrossenGuard
@@ -700,7 +700,7 @@ class _Arm(DriverRun[command.CommandType]):
 
         def stop_on_request() -> _Travel:
             requests = self._take_requests()
-            if park_on() and requests.grip is None and requests.asked is None:
+            if not stops_idle_park(park_on(), requests.grip, requests.asked):
                 return _Travel.GOES_ON
             taken.append(requests)
             self.hold()
