@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Annotated, Any, Self
 
-from platform_client.billing import CreditQuote, RequestBilling
+from platform_client.billing import Charge, CreditQuote, RequestBilling
 from platform_client.boards import BoardRef
 from platform_client.enums import (
     BoardVisibility,
@@ -487,14 +487,6 @@ class Phase(BaseModel):
     name: str
     queue_position: int | None = None
     awaiting_label: int | None = None
-
-
-class Charge(BaseModel):
-    """The credit units of one run: `held_units` on hold now, and `charged_units` charged. A correction can make each
-    one negative."""
-
-    held_units: int
-    charged_units: int
 
 
 class SubmissionListRow(_ReasonBearing):

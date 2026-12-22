@@ -11,7 +11,7 @@ from datetime import timedelta
 import httpx
 import pytest
 from platform_client import routes
-from platform_client.billing import CREDIT_SCALE
+from platform_client.billing import CREDIT_SCALE, Charge
 from platform_client.catalog import (
     EmbodimentListResponse,
     EmbodimentSummary,
@@ -32,7 +32,6 @@ from platform_client.responses import (
     BlockedSubmissionView,
     CancelResponse,
     Change,
-    Charge,
     EndpointOutcome,
     EpisodeCounts,
     ErroredSubmissionView,

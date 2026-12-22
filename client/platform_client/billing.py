@@ -105,6 +105,14 @@ class RequestBilling(BaseModel):
         return self
 
 
+class Charge(BaseModel):
+    """The credit units of one run: `held_units` on hold now, and `charged_units` charged. A correction can make each
+    one negative."""
+
+    held_units: int
+    charged_units: int
+
+
 class CreditBalance(BaseModel):
     posted_units: CreditUnits
     reserved_units: CreditUnits
