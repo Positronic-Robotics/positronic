@@ -28,6 +28,7 @@ SCANNED_ROOTS = (
     REPO_ROOT / 'client',
     CLI_ROOT / 'account',
     CLI_ROOT / 'examples',
+    CLI_ROOT / 'eval' / 'list.md',
     CLI_ROOT / 'eval' / 'pages.md',
     CLI_ROOT / 'eval' / 'pages.py',
     CLI_ROOT / 'eval' / 'plan.py',
