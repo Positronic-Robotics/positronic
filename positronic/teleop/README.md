@@ -102,6 +102,10 @@ confirms that the person holds the controller. The window on the laptop offers o
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
 
+While control of an arm is on, the service logs the hand pose and the target of the arm (`Hand pose: ...`). It logs
+one line at each press of the clutch, one at each release, and one each 0.5 s between them. The episode does not
+record these poses.
+
 When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
 command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
 or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed

@@ -188,7 +188,8 @@ def _log_late_close_failure(closed: Future[None]) -> None:
 def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict[str, Any]:
     """The frame of each pose signal that a server states in its metadata or through its client stack."""
     # A server repeats its client stack's frames in its metadata, and the harness checks only the merged copy.
-    if disagree := sorted(name for name in declared.keys() & from_stack.keys() if declared[name] != from_stack[name]):
+    in_metadata, in_stack = parse_ee_frames(declared), parse_ee_frames(from_stack)
+    if disagree := sorted(name for name in in_metadata.keys() & in_stack.keys() if in_metadata[name] != in_stack[name]):
         raise ValueError(
             f'The server states two different {roboarm_keys.EE_FRAMES} for {disagree}: one in its metadata and one '
             'in its client stack'
@@ -353,8 +354,6 @@ class RemotePolicy(Policy):
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
                 # keyed by pose signal.
                 frames = _server_frames(server_meta.get(roboarm_keys.EE_FRAMES, {}), stack_frames)
-                # Parse here, so that an entry that does not parse fails as metadata that the server states.
-                parse_ee_frames(frames)
                 server_compresses_images = bool(server_meta.get(policy_keys.COMPRESS_IMAGES))
             except PolicyCommandError:
                 raise

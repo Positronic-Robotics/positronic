@@ -117,6 +117,13 @@ lerobot = [
     "lerobot[smolvla]==0.4.3",
     "torch",
 ]
+# lerobot 0.7 needs Python 3.12 or later. Its `lerobot.policies` package does not import on torch 2.10 or earlier.
+lerobot_0_7 = [
+    "lerobot[fineart_vla]==0.7.1; python_version >= '3.12'",
+    "torch>=2.11",
+    # The message processors of FineART-VLA import `lerobot.datasets`, which needs `datasets`.
+    "datasets>=4.8,<6; python_version >= '3.12'",
+]
 molmoact2 = [
     "transformers>=5.3,<6",
     "torch",
@@ -221,6 +228,7 @@ conflicts = [
     [
         {extra = "lerobot"},
         {extra = "lerobot-0-3-3"},
+        {extra = "lerobot-0-7"},
         {extra = "molmoact2"},
         {extra = "yam"},
     ],
@@ -236,6 +244,12 @@ positronic-franka = false
 shared-kinematics = false
 # One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
 dreamlabs-client = "2026-10-27T00:00:00Z"
+# The pinned `lerobot` 0.7 needs versions of `transformers`, `huggingface-hub` and `filelock` that are newer than
+# `exclude-newer`.
+lerobot = "2026-12-14T00:00:00Z"
+transformers = "2026-12-14T00:00:00Z"
+huggingface-hub = "2026-12-14T00:00:00Z"
+filelock = "2026-12-14T00:00:00Z"
 
 [tool.uv.sources]
 positronic-platform-client = { workspace = true }
@@ -281,6 +295,7 @@ addopts = [
     "--ignore=positronic/vendors/dream/tests/test_server.py",
     "--ignore=positronic/vendors/lerobot/tests",
     "--ignore=positronic/vendors/lerobot_0_3_3/tests",
+    "--ignore=positronic/vendors/lerobot_0_7/tests",
     "--ignore=positronic/vendors/llm/tests/test_client.py",
     "--ignore=positronic/vendors/llm/tests/test_policy.py",
     "--ignore=positronic/vendors/llm/tests/test_rollout.py",

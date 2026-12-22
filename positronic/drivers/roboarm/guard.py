@@ -17,6 +17,13 @@ if TYPE_CHECKING:
 BOUNDS_AT_REST_S = 0.2
 
 
+def refuse_box_while_moving(rest_s: float, moving: bool) -> None:
+    """Refuse a set_bounds call while the arm is ``moving``, or before the joints that its driver sends rest
+    ``BOUNDS_AT_REST_S``: raise RuntimeError."""
+    if moving or rest_s < BOUNDS_AT_REST_S:
+        raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
+
+
 class SetpointRest:
     """How long the joints that a driver sends rest. They rest while they stay within ``REST_RAD`` of the joints sent
     when the rest began."""
@@ -114,6 +121,12 @@ class Guard:
     box: WorkspaceBox | None = None
     clip_self_collision: bool = True
     attachments: tuple[Attachment, ...] = ()
+
+
+def refuse_box_without_guard(box: WorkspaceBox | None, guard: 'Guard | ArmGuard | None') -> None:
+    """Refuse a set_bounds call that asks for ``box`` on an arm with no ``guard``: raise ValueError."""
+    if box is not None and guard is None:
+        raise ValueError('a workspace box needs a guard in the arm config')
 
 
 def shared_sides(sides: Mapping[BoxSide, Side]) -> list['sk.Side']:
@@ -261,15 +274,20 @@ class ArmGuard:
         """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no side."""
         return self._bounds_meta
 
+    @property
+    def box_hash(self) -> str | None:
+        """The hash of the box, which a set_bounds call answers; None with no side."""
+        return None if self._bounds_meta is None else self._bounds_meta[roboarm_keys.BOUNDS_HASH]
+
     @staticmethod
     def _opening_kwargs(opening: 'sk.Opening | float | None') -> dict[str, 'sk.Opening | float']:
         """``opening`` as the keyword argument of a ``shared_kinematics`` guard call: none for None, every opening."""
         return {} if opening is None else {'opening': opening}
 
-    def blocks(self, q: np.ndarray) -> bool:
-        """Whether a part of the arm at the joints ``q`` is past the floor of a side, or a self pair is nearer than its
-        limit: the guard stops each move into such joints."""
-        distances = self._guard.distances(q)
+    def blocks(self, q: np.ndarray, opening: 'sk.Opening | float | None' = None) -> bool:
+        """Whether a part of the arm at the joints ``q`` and the gripper ``opening`` of ``clip`` is past the floor of a
+        side, or a self pair is nearer than its limit: the guard stops each move into such joints."""
+        distances = self._guard.distances(q, **self._opening_kwargs(opening))
         if any(row.distance < row.floor for row in distances.planes):
             return True
         return any(row.clearance < self._guard.self_pair_limit(i) for i, row in enumerate(distances.pairs))

@@ -23,14 +23,16 @@ import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterator, Sequence
 from types import SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 
 import pimm
+from pimm.logging import LogEvery
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault
+from positronic.drivers.gripper import aperture
 from positronic.drivers.utils import (
     CommandReceipt,
     DriverRun,
@@ -44,7 +46,7 @@ from positronic.drivers.utils import (
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import BOUNDS_AT_REST_S, Guard, SetpointRest, WorkspaceBox, clip_to_range
+from ..guard import Guard, SetpointRest, WorkspaceBox, clip_to_range, refuse_box_while_moving, refuse_box_without_guard
 from ..heat import Hold, MissedPark, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
@@ -53,6 +55,9 @@ from .guard import TrossenGuard
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import TrossenKinematics
 from .pace import DEFAULT_PACE_LIMITS, Pace, PaceLimits
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -218,23 +223,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._stamp_at = clock.now()
         self.overspeed = False
         self.readings_withheld = False  # after a fault on the state, which stays there until the arm opens again
-        self._complaint = ''
-        self._complained_at = -_COMPLAIN_EVERY_S
-
-    # TODO(#686): a rate limit on a log line belongs in the logging layer, as `log_every_n_sec`, where every
-    # driver reaches it.
-    def complain(self, message: str, key: str | None = None, level: int = logging.ERROR) -> None:
-        """Say what is wrong, but not on every tick of a fault that stands.
-
-        ``key`` names the fault where the message alone cannot: a refused setpoint carries the pose, which
-        differs every tick, and the fault that refuses it does not.
-        """
-        now = self.clock.now()
-        key = key if key is not None else message
-        if key == self._complaint and now - self._complained_at < _COMPLAIN_EVERY_S:
-            return
-        self._complaint, self._complained_at = key, now
-        logger.log(level, message)
+        self._complaints = LogEvery(logger, clock, _COMPLAIN_EVERY_S)
 
     @property
     def link_down(self) -> bool:
@@ -256,6 +245,23 @@ class _Arm(DriverRun[command.CommandType]):
         """
         travelled = (float(metres) - self._grip_closed) / self._grip_travel
         return float(np.clip(1.0 - travelled, 0.0, 1.0))
+
+    @property
+    def _measured_opening(self) -> float | None:
+        """The gripper opening that the arm reports, 0 closed to 1 open; None where the telemetry stopped."""
+        if self._stream_stale:
+            return None
+        return aperture.flip_grip(self._grip_at(self._output.joint.gripper.position))
+
+    @property
+    def _opening(self) -> 'sk.Opening | None':
+        """The openings of the gripper move in flight; None, every opening, with no guard or no measured one."""
+        measured = self._measured_opening
+        if self._guard is None or measured is None:
+            return None
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        return sk.Opening(measured, aperture.flip_grip(self._grip_wanted))
 
     def limit_violation(self) -> str:
         """What reads outside the range the controller faults outside of, if anything.
@@ -287,10 +293,10 @@ class _Arm(DriverRun[command.CommandType]):
         if self.overspeed:
             # Position mode on a joint already past its limit is what faults the controller and drops the
             # arm. `controlled` stays false, so nothing is written and `run` asks again once it has slowed.
-            self.complain(f'The arm at {self.ip} runs too fast to take control of; waiting for it to slow')
+            self._complaints.error(f'The arm at {self.ip} runs too fast to take control of; waiting for it to slow')
             return
         if outside := self.limit_violation():
-            self.complain(f'The controller of the arm at {self.ip} faults on its joint limits: {outside}')
+            self._complaints.error(f'The controller of the arm at {self.ip} faults on its joint limits: {outside}')
         self._held(self.q)
         self._goal_time = _STREAM_GOAL_TIME_S
         # The fingers start where they read, and `advance` paces them to the grip that the reading saturates to
@@ -301,7 +307,7 @@ class _Arm(DriverRun[command.CommandType]):
         # rules-allow: swallowed-error — a link that refuses the mode change reads ERROR, and a new session
         # takes control again
         except trossen_arm.RuntimeError as exc:
-            self.complain(f'The arm at {self.ip} did not take position mode: {exc}')
+            self._complaints.error(f'The arm at {self.ip} did not take position mode: {exc}')
             self._command_dead = True
             self._note_link(self.clock.now())
             return
@@ -332,7 +338,7 @@ class _Arm(DriverRun[command.CommandType]):
         # rules-allow: swallowed-error — a link that drops reads ERROR; the run outlives it, and a new
         # session clears it
         except trossen_arm.RuntimeError as exc:
-            self.complain(f'The arm at {self.ip} did not answer: {exc}')
+            self._complaints.error(f'The arm at {self.ip} did not answer: {exc}')
             self._stream_stale = True
             self._note_link(now)
             return
@@ -346,7 +352,9 @@ class _Arm(DriverRun[command.CommandType]):
         was_overspeed, self.overspeed = self.overspeed, bool(tripped)
         if self.overspeed and not was_overspeed:
             fastest = tripped[0]
-            self.complain(f'Joint {fastest} of the arm at {self.ip} runs at {dq[fastest]:.2f} rad/s; standing down')
+            self._complaints.error(
+                f'Joint {fastest} of the arm at {self.ip} runs at {dq[fastest]:.2f} rad/s; standing down'
+            )
 
     @property
     def q(self) -> np.ndarray:
@@ -384,7 +392,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
         top = self._follow_tuning.turn_speed_rad_s if self._follow is not None and self._follow.turning else None
-        target = self._pace.stream_step(self.q, self._wanted, self._guard, self.clock.now(), top)
+        target = self._pace.stream_step(self.q, self._wanted, self._guard, self.clock.now(), top, self._opening)
         if not np.array_equal(target, self._target):
             self._target, self._arm_unsent = target, True
 
@@ -459,8 +467,8 @@ class _Arm(DriverRun[command.CommandType]):
                 self._follow_tuning,
                 self.clock,
                 self._TUCK,
-                lambda q: self._guard is not None and self._guard.blocks(q),
-                lambda warning: self.complain(warning, key='target out of reach', level=logging.WARNING),
+                lambda q: self._guard is not None and self._guard.blocks(q, self._opening),
+                lambda warning: self._complaints.warning(warning, key='target out of reach'),
             )
         # Followed from the joints last asked for, not from the ones read back: the arm stands off from what
         # it is given, and a follow from the reading would have to cover that standoff too.
@@ -490,22 +498,29 @@ class _Arm(DriverRun[command.CommandType]):
         # follower's range should carry it as far as the range goes -- but the operator hears about it.
         if (outside := np.flatnonzero(clipped != target)).size:
             i = int(outside[0])
-            self.complain(
+            self._complaints.warning(
                 f'Joint {i} of the arm at {self.ip} was asked for {target[i]:.4f}, outside '
                 f'[{self._q_lower[i]:.4f}, {self._q_upper[i]:.4f}]; it holds at {clipped[i]:.4f}',
                 key='target clipped',
-                level=logging.WARNING,
             )
         return clipped
 
     def _clipped(self, target: np.ndarray) -> np.ndarray:
-        """``target``, cut where the guard stops the straight move to it from the setpoint."""
+        """``target``, cut where the guard stops the straight move to it from the setpoint, at every gripper opening:
+        the controller plans that move whole, and a gripper command can come on the way."""
         return target if self._guard is None else self._guard.clip(self._target, target)
 
     def _guarded(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
         """``_clipped`` for the target of a move that the arm takes, which the report of the guard keeps, and with
         ``count`` counts."""
         return target if self._guard is None else self._guard.commit(self._target, target, count=count)
+
+    def _guarded_stream(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
+        """``_guarded`` for a streamed target, at the openings of the gripper move in flight: ``advance`` checks each
+        step of the stream again."""
+        if self._guard is None:
+            return target
+        return self._guard.commit(self._target, target, count=count, opening=self._opening)
 
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
         return clip_to_range(joints, self._q_lower, self._q_upper)
@@ -526,7 +541,7 @@ class _Arm(DriverRun[command.CommandType]):
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
         asked = self._target_of(cmd)
-        self._wanted = self._guarded(asked)
+        self._wanted = self._guarded_stream(asked)
         self._follow_cut_counted = not np.array_equal(self._wanted, asked)
         self._travel_to = goal
         self._goal_time = _STREAM_GOAL_TIME_S
@@ -546,11 +561,11 @@ class _Arm(DriverRun[command.CommandType]):
         if last:
             self._travel_to = None
         try:
-            self._wanted = self._guarded(self._target_of(command.CartesianPosition(goal)))
+            self._wanted = self._guarded_stream(self._target_of(command.CartesianPosition(goal)))
         # rules-allow: swallowed-error — a travel the arm cannot finish ends here, and the run outlives it
         except ValueError as exc:
             self._travel_to = None
-            self.complain(f'The arm at {self.ip} stopped short of {goal}: {exc}', key='travel refused')
+            self._complaints.error(f'The arm at {self.ip} stopped short of {goal}: {exc}', key='travel refused')
 
     def follow_on(self) -> None:
         """Follow the pose that a Cartesian stream last asked for one more tick, where a stream runs and no command
@@ -558,7 +573,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._follow is None or self._anchor is None or self._goal_time != _STREAM_GOAL_TIME_S:
             return
         asked = self._within_limits(self._follow.step(self._anchor, self._target, False))
-        self._wanted = self._guarded(asked, count=not self._follow_cut_counted)
+        self._wanted = self._guarded_stream(asked, count=not self._follow_cut_counted)
         self._follow_cut_counted |= not np.array_equal(self._wanted, asked)
 
     def taking_control(
@@ -736,7 +751,7 @@ class _Arm(DriverRun[command.CommandType]):
         # rules-allow: swallowed-error — a link that refuses a write reads ERROR; the setpoint stays unsent
         # and goes out again on the next session
         except trossen_arm.RuntimeError as exc:
-            self.complain(f'The arm at {self.ip} did not take the setpoint: {exc}')
+            self._complaints.error(f'The arm at {self.ip} did not take the setpoint: {exc}')
             self._command_dead = True
         else:
             if self._arm_unsent:  # the arm reaches the setpoint of a planned move at the end of its goal time
@@ -789,7 +804,7 @@ class _Arm(DriverRun[command.CommandType]):
             self.take_control()
         # rules-allow: swallowed-error — an arm still out of reach reads ERROR; the next attempt tries again
         except trossen_arm.RuntimeError as exc:
-            self.complain(f'The arm at {self.ip} did not take a new session: {exc}')
+            self._complaints.error(f'The arm at {self.ip} did not take a new session: {exc}')
             self._command_dead = True
         if self.link_down:  # the session failed, or taking control of it did
             self._reconnect_every = min(self._reconnect_every * 2, _RECONNECT_MAX_S)
@@ -818,7 +833,7 @@ class _Arm(DriverRun[command.CommandType]):
             # rules-allow: swallowed-error — a command stream cannot end the run; the next setpoint supersedes
             # this one
             except Exception as exc:
-                self.complain(f'{asked} not applied: {exc}', key='setpoint refused')
+                self._complaints.error(f'{asked} not applied: {exc}', key='setpoint refused')
         elif self._travel_to is not None:
             self.walk()  # a delta asked for a travel, and nothing has superseded it
         else:
@@ -877,7 +892,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.AVAILABLE
         velocities = np.asarray(self._output.joint.arm.velocities, dtype=np.float64)
         if self._guard is not None:
-            self._guard.record_depth(self.q)
+            self._guard.record_depth(self.q, self._measured_opening)
         report = None if self._guard is None else self._guard.report
         self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, self.temperatures)
         self.out.emit(self.state)
@@ -1126,17 +1141,14 @@ class Robot(ParkingArm):
         nothing."""
         box = call.request
         with pimm.calls.raise_to(call):
-            if box is not None and guard is None:
-                raise ValueError('a workspace box needs a guard in the arm config')
+            refuse_box_without_guard(box, guard)
             if arm.link_down:
                 raise ConnectionError(f'the link to the arm at {self._ip} is down')
-            if not arm.controlled or arm.overspeed or arm.moves.active or arm.rest_s() < BOUNDS_AT_REST_S:
-                raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
+            refuse_box_while_moving(arm.rest_s(), moving=not arm.controlled or arm.overspeed or arm.moves.active)
             if guard is not None:
                 guard.set_box(box)
             self._emit_arm_meta(guard)
-            meta = None if guard is None else guard.bounds_meta
-            call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
+            call.set_result(None if guard is None else guard.box_hash)
 
     def _opening(self, arm: _Arm) -> Iterator[pimm.Command]:
         """Take the arm to the pose a run opens at, once each motor reads below the resume level."""

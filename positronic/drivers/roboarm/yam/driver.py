@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, runtime_check
 import numpy as np
 
 import pimm
+from pimm.logging import LogEvery
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -43,7 +44,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import BOUNDS_AT_REST_S, Attachment, SetpointRest
+from ..guard import Attachment, SetpointRest, refuse_box_while_moving
 from ..heat import (
     Hold,
     MissedPark,
@@ -58,7 +59,7 @@ from ..heat import (
 )
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
-from ..motion import Motion
+from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
 from ..pose_follow import PoseFollow
 from ..servo import Servo
@@ -535,7 +536,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._follow_cut_counted = False  # whether the guard counted a cut of the followed joints since a command
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
         self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
-        self._warned_at = -np.inf  # when a target out of reach was last logged
+        self._out_of_reach = LogEvery(logger, clock, self._LOG_EVERY_S)
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
         self.meta_out = meta_out
@@ -880,7 +881,13 @@ class _Arm(DriverRun[command.CommandType]):
             self._servo_step(goal, grip, receipt)
             return
         follow = self._follow or PoseFollow(
-            self._kin, *self._joint_range, self._stream, self.clock, self._TUCK, self._blocked, self._warn_out_of_reach
+            self._kin,
+            *self._joint_range,
+            self._stream,
+            self.clock,
+            self._TUCK,
+            self._blocked,
+            lambda warning: self._out_of_reach.warning(warning, key='out of reach'),
         )
         if follow is not self._follow or receipt is not None:
             self._follow_cut_counted = False
@@ -897,13 +904,6 @@ class _Arm(DriverRun[command.CommandType]):
     # A folded turn folds the arm to joints 2 to 6 of _TUCK, which keep every point of the arm within 0.21 m of the
     # axis of joint 1
     _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
-
-    def _warn_out_of_reach(self, warning: str) -> None:
-        """Log ``warning`` of a followed target out of reach, at most each ``_LOG_EVERY_S``."""
-        now = self.clock.now()
-        if now - self._warned_at >= self._LOG_EVERY_S:
-            logger.warning(warning)
-            self._warned_at = now
 
     def _unblocked(self, q: np.ndarray) -> bool:
         return not self._blocked(q)
@@ -1098,8 +1098,8 @@ class _Arm(DriverRun[command.CommandType]):
         """
         sent = None if self._setpoint is None else self._setpoint.q
         start = np.asarray(self.observations()[_JOINT_POS] if sent is None else sent, dtype=np.float64)
-        travel_s = max(tuning.min_ramp_s, float(np.max(np.abs(reference - start))) / tuning.max_speed_rad_s)
-        # When the joints sent reach ``reference``: later than ``travel_s`` where an obstacle held them back
+        travel = travel_s(start, reference, tuning.max_speed_rad_s, tuning.min_ramp_s)
+        # When the joints sent reach ``reference``: later than ``travel`` where an obstacle held them back
         ramp_end_s = None
         window: deque[_SettleReading] = deque()  # the readings since the ramp ended
         started = self.clock.now()
@@ -1110,12 +1110,12 @@ class _Arm(DriverRun[command.CommandType]):
             obs = self.observations()
             sent = None if self._setpoint is None else self._setpoint.q
             behind = sent is not None and np.max(np.abs(sent - reference)) > 1e-9
-            if ramp_end_s is None and elapsed >= travel_s and not behind:
+            if ramp_end_s is None and elapsed >= travel and not behind:
                 ramp_end_s = elapsed
             # An obstacle can hold the ramp back to twice its travel time
-            ramp_end = min(2 * travel_s, elapsed if ramp_end_s is None else ramp_end_s)
+            ramp_end = min(2 * travel, elapsed if ramp_end_s is None else ramp_end_s)
 
-            if elapsed >= travel_s:
+            if elapsed >= travel:
                 window.append(
                     _SettleReading(
                         elapsed, np.asarray(obs[_JOINT_POS], dtype=np.float64), self._arrived(obs, goal, grip, tuning)
@@ -1131,7 +1131,7 @@ class _Arm(DriverRun[command.CommandType]):
             if elapsed > ramp_end + tuning.settle_timeout_s:
                 return obs, self._end_at_timeout(obs, goal, grip, window, elapsed, tuning)
 
-            self._ramp(start, reference, grip, elapsed / travel_s, obs, receipt, tuning.max_speed_rad_s)
+            self._ramp(start, reference, grip, elapsed / travel, obs, receipt, tuning.max_speed_rad_s)
             yield self.limiter.wait()
 
     @staticmethod
@@ -1928,15 +1928,13 @@ class Robot(ParkingArm):
         before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
         error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
         with pimm.calls.raise_to(call):
-            if serving.parking is not None or arm.rest_s() < BOUNDS_AT_REST_S:
-                raise RuntimeError(f'the arm takes a box only after {BOUNDS_AT_REST_S} s at rest, and it moves')
+            refuse_box_while_moving(arm.rest_s(), moving=serving.parking is not None)
             self._take_box(call.request)
             if call.request is not None:
                 self._guard_box = call.request
             self._bounds_off = call.request is None
             arm.take_guard(self._guard)
-            meta = None if self._guard is None else self._guard.bounds_meta
-            call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
+            call.set_result(None if self._guard is None else self._guard.box_hash)
 
     def _serve(
         self, arm: _Arm, serving: _Serving, should_stop: pimm.SignalReceiver, clock: pimm.Clock
