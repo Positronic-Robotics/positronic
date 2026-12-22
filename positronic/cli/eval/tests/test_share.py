@@ -36,7 +36,8 @@ LIVE = ShareView(
     created_at=WHEN,
     ends_at=WHEN,
 )
-REVOKED = LIVE.model_copy(update={'state': ShareState.revoked, 'url': None, 'revoked_at': WHEN})
+REVOKED = LIVE.model_copy()
+REVOKED.state, REVOKED.url, REVOKED.revoked_at = ShareState.revoked, None, WHEN
 
 
 def _sent(answer: ShareView | ShareListResponse) -> object:
@@ -134,10 +135,9 @@ def test_create_refuses_an_argument_that_it_cannot_read_before_any_call(
 def test_list_shows_what_each_link_opens_and_who_made_it(
     platform: StubPlatform, run_command: RunCommand, capsys: Capture
 ):
-    report = REVOKED.model_copy(
-        update={'kind': ShareKind.report, 'report_version': FIRST_ID, 'eval': None, 'episode': None}
-    )
-    nameless = report.model_copy(update={'created_by_name': None})
+    nameless = REVOKED.model_copy()
+    nameless.kind, nameless.report_version = ShareKind.report, FIRST_ID
+    nameless.eval = nameless.episode = nameless.created_by_name = None
     page = ShareListResponse(shares=[LIVE, nameless], next=ShareId(0x2A))
     platform.answer_by_route({routes.SHARES_LIST: (_sent(page), 200)})
 
@@ -183,7 +183,8 @@ def test_revoke_says_that_the_link_is_closed_when_the_platform_confirms_it(
 def test_revoke_does_not_say_closed_for_a_link_that_can_still_open(
     platform: StubPlatform, run_command: RunCommand, capsys: Capture
 ):
-    revoking = LIVE.model_copy(update={'state': ShareState.revoking, 'url': None})
+    revoking = LIVE.model_copy()
+    revoking.state, revoking.url = ShareState.revoking, None
     platform.answer_by_route({routes.SHARES_REVOKE: (_sent(revoking), 200)})
     with pytest.raises(CommandFailed, match='can still open: its state is revoking') as refused:
         run_command(revoke, id='2a')
