@@ -188,6 +188,17 @@ class BillingPurchaseListQuery(BaseModel):
     limit: PurchasePageLimit = DEFAULT_PURCHASE_PAGE_SIZE
 
 
+class BillingLedgerListQuery(BaseModel):
+    """`billing.ledger.list` — the entries before the entry `before`, newest first. A `limit` above the cap of the
+    platform is clamped to it."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    org: OrgSlug = Field(min_length=1)
+    before: int | None = Field(default=None, gt=0)
+    limit: int | None = Field(default=None, gt=0)
+
+
 class BillingPurchaseGetQuery(BaseModel):
     model_config = INPUT_MODEL_CONFIG
 

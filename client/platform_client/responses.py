@@ -398,6 +398,13 @@ class MeResponse(BaseModel):
         return next((limit for limit in self.quota if limit.key == key), None)
 
 
+class UserSettings(BaseModel):
+    """The settings of the caller: the answer of `users.settings.get`, and the body and the answer of
+    `users.settings.set`. `run_emails` says whether the caller gets the emails about the runs that they filed."""
+
+    run_emails: bool
+
+
 class _ReasonBearing(BaseModel):
     """A flat submission row whose `reason_code` is absent unless `status` is `errored`."""
 
