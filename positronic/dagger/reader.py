@@ -17,8 +17,8 @@ from positronic.eval import keys as eval_keys
 from positronic.eval import only_keep_written_signals
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, NO_SOURCE, step_sources
-from positronic.policy.dagger import BASE, MANAGER, Dagger
-from positronic.policy.keys import LICENSE, POLICY_META, SERVER, TYPE
+from positronic.policy.dagger import BASE, HOLD, MANAGER, Dagger
+from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
 from positronic.teleop.protocol import TAKEOVER
 
 RECORD_UID = 'record_uid'
@@ -72,6 +72,17 @@ class DaggerDataset(Dataset):
             case _:
                 return False
 
+    @staticmethod
+    def _held_steps(record: Episode) -> frozenset[int]:
+        """The steps of ``record`` that the manager marks as a hold, by their ``harness.step``."""
+        name = f'{OUTPUT_PREFIX}{MANAGER}.{HOLD}'
+        if name not in record:
+            return frozenset()
+        signal = record[name]
+        return frozenset(
+            int(step) for step, marked in zip(signal.timestamps(HARNESS_STEP), signal.values(), strict=True) if marked
+        )
+
     def _runs(self, record: Episode) -> Iterator[tuple[range, str]]:
         static = record.static
         if not self._is_finished_takeover(static):
@@ -98,7 +109,10 @@ class DaggerDataset(Dataset):
         values = instructions.values()
         indices = np.searchsorted(steps, np.arange(len(sources)), side='right') - 1
         tasks = [values[i] if i >= 0 else None for i in indices]
-        for (source, task), group in groupby(range(len(sources)), key=lambda i: (sources[i], tasks[i])):
+        held = self._held_steps(record)
+        for (source, task), group in groupby(
+            range(len(sources)), key=lambda i: (NO_SOURCE if i in held else sources[i], tasks[i])
+        ):
             if source != MANAGER:
                 continue
             run = list(group)

@@ -129,6 +129,7 @@ START_POSE_VALUES = {
     'yam_near_high': 6,
     'yam_mid_low': 7,
     'yam_far_raised': 8,
+    'trossen_staged': 9,
 }
 
 TELEOP_OPERATOR_VALUES = {'INVALID': 0, 'rig_operator': 1, 'remote': 2}

@@ -546,3 +546,12 @@ def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box(w
         bench.commands.push(hold)
         bench.run_for(0.01)
     assert answer.result() == DESK_HASH
+
+
+def test_the_guard_blocks_joints_past_a_side_or_with_a_self_pair_too_near():
+    guard = TrossenGuard(Guard(DESK))
+
+    assert guard.blocks(BELOW)
+    assert not guard.blocks(ABOVE)
+    gripper_on_upper_arm = np.array([0.0, 0.75, 0.6, -1.28, -0.73, 1.58])
+    assert TrossenGuard(Guard(None)).blocks(gripper_on_upper_arm)

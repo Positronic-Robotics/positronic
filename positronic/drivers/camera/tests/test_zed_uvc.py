@@ -450,14 +450,6 @@ def extension_unit(monkeypatch) -> FakeExtensionUnit:
     return unit
 
 
-@pytest.fixture(autouse=True)
-def _opencv_threads():
-    """Give OpenCV back the thread count that a camera run sets."""
-    threads = cv2.getNumThreads()
-    yield
-    cv2.setNumThreads(threads)
-
-
 def _camera(
     monkeypatch,
     frame: np.ndarray,

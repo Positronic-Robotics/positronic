@@ -22,6 +22,7 @@ from positronic_model_server.spec import NAME, VERSION
 from positronic import geom, keys
 from positronic.policy.codecs import Codec
 from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.dagger import HOLD
 from positronic.policy.keys import ANSWER
 from positronic.utils import check_finite_positive, check_positive_int
 
@@ -45,8 +46,8 @@ TAKEOVER = 'takeover'
 
 
 class HelpFields(Codec):
-    """Put the help request that waits in the frame request, and the answer press of a frame element in the commands.
-    A run with no selector sends no request, and a frame element with no press gives no answer."""
+    """Put the help request that waits in the frame request, and the answer press and the hold mark of a frame element
+    in the commands. A run with no selector sends no request, and a frame element with no press gives no answer."""
 
     WIRE_NAME = 'teleop_help_fields'
 
@@ -54,7 +55,7 @@ class HelpFields(Codec):
         return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
 
     def _decode_single(self, data: dict) -> dict:
-        return {ANSWER: data[ANSWER]} if ANSWER in data else {}
+        return {field: data[field] for field in (ANSWER, HOLD) if field in data}
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}

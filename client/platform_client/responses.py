@@ -266,6 +266,9 @@ class ResolvedTask(BaseModel):
     clutter_objects: list[str] = Field(default_factory=list)
     # The endpoint name each episode runs against, in the order the episodes run.
     episode_order: list[str] = Field(default_factory=list)
+    # The instruction the policy gets in each episode: the `prompt` the plan's task states, else the catalogue task's.
+    # None from a platform that does not state it.
+    instruction: str | None = None
 
     @property
     def episodes(self) -> int:
