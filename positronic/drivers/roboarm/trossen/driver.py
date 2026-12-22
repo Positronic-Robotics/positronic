@@ -23,7 +23,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterator, Sequence
 from types import SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 
@@ -32,6 +32,7 @@ from pimm.logging import LogEvery
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault
+from positronic.drivers.gripper import aperture
 from positronic.drivers.utils import (
     CommandReceipt,
     DriverRun,
@@ -54,6 +55,9 @@ from .guard import TrossenGuard
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import TrossenKinematics
 from .pace import DEFAULT_PACE_LIMITS, Pace, PaceLimits
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -242,6 +246,23 @@ class _Arm(DriverRun[command.CommandType]):
         travelled = (float(metres) - self._grip_closed) / self._grip_travel
         return float(np.clip(1.0 - travelled, 0.0, 1.0))
 
+    @property
+    def _measured_opening(self) -> float | None:
+        """The gripper opening that the arm reports, 0 closed to 1 open; None where the telemetry stopped."""
+        if self._stream_stale:
+            return None
+        return aperture.flip_grip(self._grip_at(self._output.joint.gripper.position))
+
+    @property
+    def _opening(self) -> 'sk.Opening | None':
+        """The openings of the gripper move in flight; None, every opening, with no guard or no measured one."""
+        measured = self._measured_opening
+        if self._guard is None or measured is None:
+            return None
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        return sk.Opening(measured, aperture.flip_grip(self._grip_wanted))
+
     def limit_violation(self) -> str:
         """What reads outside the range the controller faults outside of, if anything.
 
@@ -371,7 +392,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
         top = self._follow_tuning.turn_speed_rad_s if self._follow is not None and self._follow.turning else None
-        target = self._pace.stream_step(self.q, self._wanted, self._guard, self.clock.now(), top)
+        target = self._pace.stream_step(self.q, self._wanted, self._guard, self.clock.now(), top, self._opening)
         if not np.array_equal(target, self._target):
             self._target, self._arm_unsent = target, True
 
@@ -446,7 +467,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._follow_tuning,
                 self.clock,
                 self._TUCK,
-                lambda q: self._guard is not None and self._guard.blocks(q),
+                lambda q: self._guard is not None and self._guard.blocks(q, self._opening),
                 lambda warning: self._complaints.warning(warning, key='target out of reach'),
             )
         # Followed from the joints last asked for, not from the ones read back: the arm stands off from what
@@ -485,13 +506,21 @@ class _Arm(DriverRun[command.CommandType]):
         return clipped
 
     def _clipped(self, target: np.ndarray) -> np.ndarray:
-        """``target``, cut where the guard stops the straight move to it from the setpoint."""
+        """``target``, cut where the guard stops the straight move to it from the setpoint, at every gripper opening:
+        the controller plans that move whole, and a gripper command can come on the way."""
         return target if self._guard is None else self._guard.clip(self._target, target)
 
     def _guarded(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
         """``_clipped`` for the target of a move that the arm takes, which the report of the guard keeps, and with
         ``count`` counts."""
         return target if self._guard is None else self._guard.commit(self._target, target, count=count)
+
+    def _guarded_stream(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
+        """``_guarded`` for a streamed target, at the openings of the gripper move in flight: ``advance`` checks each
+        step of the stream again."""
+        if self._guard is None:
+            return target
+        return self._guard.commit(self._target, target, count=count, opening=self._opening)
 
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
         return clip_to_range(joints, self._q_lower, self._q_upper)
@@ -512,7 +541,7 @@ class _Arm(DriverRun[command.CommandType]):
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
         asked = self._target_of(cmd)
-        self._wanted = self._guarded(asked)
+        self._wanted = self._guarded_stream(asked)
         self._follow_cut_counted = not np.array_equal(self._wanted, asked)
         self._travel_to = goal
         self._goal_time = _STREAM_GOAL_TIME_S
@@ -532,7 +561,7 @@ class _Arm(DriverRun[command.CommandType]):
         if last:
             self._travel_to = None
         try:
-            self._wanted = self._guarded(self._target_of(command.CartesianPosition(goal)))
+            self._wanted = self._guarded_stream(self._target_of(command.CartesianPosition(goal)))
         # rules-allow: swallowed-error — a travel the arm cannot finish ends here, and the run outlives it
         except ValueError as exc:
             self._travel_to = None
@@ -544,7 +573,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._follow is None or self._anchor is None or self._goal_time != _STREAM_GOAL_TIME_S:
             return
         asked = self._within_limits(self._follow.step(self._anchor, self._target, False))
-        self._wanted = self._guarded(asked, count=not self._follow_cut_counted)
+        self._wanted = self._guarded_stream(asked, count=not self._follow_cut_counted)
         self._follow_cut_counted |= not np.array_equal(self._wanted, asked)
 
     def taking_control(
@@ -863,7 +892,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.AVAILABLE
         velocities = np.asarray(self._output.joint.arm.velocities, dtype=np.float64)
         if self._guard is not None:
-            self._guard.record_depth(self.q)
+            self._guard.record_depth(self.q, self._measured_opening)
         report = None if self._guard is None else self._guard.report
         self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, self.temperatures)
         self.out.emit(self.state)
