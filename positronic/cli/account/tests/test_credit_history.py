@@ -24,16 +24,20 @@ from positronic.cli.conftest import ID, SUBMISSION, WHEN, StubPlatform, refusal
 RunCommand = Callable[..., object]
 Capture = pytest.CaptureFixture[str]
 
-PURCHASE = LedgerEntry(id=7, created_at=WHEN, kind='purchase', posted_delta=20 * CREDIT_SCALE, reserved_delta=0)
-CHARGE = LedgerEntry(
-    id=9,
-    created_at=WHEN,
-    kind='rig_settlement',
-    posted_delta=-3 * CREDIT_SCALE // 2,
-    reserved_delta=-2 * CREDIT_SCALE,
-    submission=SUBMISSION,
+PAGE = LedgerListResponse(
+    entries=[
+        LedgerEntry(
+            id=9,
+            created_at=WHEN,
+            kind='rig_settlement',
+            posted_delta=-3 * CREDIT_SCALE // 2,
+            reserved_delta=-2 * CREDIT_SCALE,
+            submission=SUBMISSION,
+        ),
+        LedgerEntry(id=7, created_at=WHEN, kind='purchase', posted_delta=20 * CREDIT_SCALE, reserved_delta=0),
+    ],
+    next=7,
 )
-PAGE = LedgerListResponse(entries=[CHARGE, PURCHASE], next=7)
 
 
 def test_ledger_lists_what_each_entry_changes(platform: StubPlatform, run_command: RunCommand, capsys: Capture):
