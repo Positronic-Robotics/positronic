@@ -36,8 +36,6 @@ LIVE = ShareView(
     created_at=WHEN,
     ends_at=WHEN,
 )
-REVOKED = LIVE.model_copy()
-REVOKED.state, REVOKED.url, REVOKED.revoked_at = ShareState.revoked, None, WHEN
 
 
 def _sent(answer: ShareView | ShareListResponse) -> object:
@@ -142,6 +140,10 @@ def test_create_refuses_an_argument_that_it_cannot_read_before_any_call(
         run_command(create, **{'id': ID, **flags})
     assert refused.value.fault is Fault.USAGE
     assert platform.sent == []
+
+
+REVOKED = LIVE.model_copy()
+REVOKED.state, REVOKED.url, REVOKED.revoked_at = ShareState.revoked, None, WHEN
 
 
 def test_list_shows_what_each_link_opens_and_who_made_it(

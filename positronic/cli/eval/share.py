@@ -30,30 +30,6 @@ from positronic.cli.account.gateway import (
 from positronic.cli.eval.pages import named_eval, named_version, pick_version, row_of
 
 
-def _kind_of(report: object, replay: object, episode: object) -> ShareKind:
-    """The kind of the one page that the flags name."""
-    if not isinstance(replay, bool):
-        raise CommandFailed(f'--replay takes no value, not {replay!r}', Fault.USAGE)
-    flags = {ShareKind.report: report is not None, ShareKind.replay: replay, ShareKind.episode: episode is not None}
-    kinds = [kind for kind, given in flags.items() if given]
-    if len(kinds) != 1:
-        raise CommandFailed('a link opens one page: pass one of --report, --replay and --episode=<number>', Fault.USAGE)
-    return kinds[0]
-
-
-def _end_of(token: object) -> datetime | None:
-    """The time that `--ends-at` names. A time with no offset is in UTC, as each time that a command prints."""
-    if token is None:
-        return None
-    try:
-        end = datetime.fromisoformat(token) if isinstance(token, str) else None
-    except ValueError:
-        end = None
-    if end is None:
-        raise CommandFailed(f'--ends-at is a date or a time, as 2026-03-18T12:00, not {token!r}', Fault.USAGE)
-    return end if end.tzinfo is not None else end.replace(tzinfo=UTC)
-
-
 @contextmanager
 def _share_route(client: PlatformClient, *, not_found: str, unconfirmed: str | None = None) -> Iterator[None]:
     """Print what to do about a refusal on stderr, before the refusal. An older platform answers the 404 of an unknown
@@ -86,6 +62,30 @@ def _print_share(share: ShareView) -> None:
     print(f'{" ".join(parts)} of run {share.submission_id.to_str()}, by {maker}, ends {share.ends_at:%Y-%m-%d %H:%M}')
     if share.url is not None:
         print(f'  {share.url.get_secret_value()}')
+
+
+def _kind_of(report: object, replay: object, episode: object) -> ShareKind:
+    """The kind of the one page that the flags name."""
+    if not isinstance(replay, bool):
+        raise CommandFailed(f'--replay takes no value, not {replay!r}', Fault.USAGE)
+    flags = {ShareKind.report: report is not None, ShareKind.replay: replay, ShareKind.episode: episode is not None}
+    kinds = [kind for kind, given in flags.items() if given]
+    if len(kinds) != 1:
+        raise CommandFailed('a link opens one page: pass one of --report, --replay and --episode=<number>', Fault.USAGE)
+    return kinds[0]
+
+
+def _end_of(token: object) -> datetime | None:
+    """The time that `--ends-at` names. A time with no offset is in UTC, as each time that a command prints."""
+    if token is None:
+        return None
+    try:
+        end = datetime.fromisoformat(token) if isinstance(token, str) else None
+    except ValueError:
+        end = None
+    if end is None:
+        raise CommandFailed(f'--ends-at is a date or a time, as 2026-03-18T12:00, not {token!r}', Fault.USAGE)
+    return end if end.tzinfo is not None else end.replace(tzinfo=UTC)
 
 
 @cfn.config()
