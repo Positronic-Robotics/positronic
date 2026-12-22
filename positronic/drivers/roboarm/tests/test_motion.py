@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from positronic.drivers.roboarm.motion import Motion, quintic_time
+from positronic.drivers.roboarm.motion import Motion, quintic_time, travel_s
 
 ONES = np.ones(3)
 
@@ -45,3 +45,11 @@ def test_a_quintic_move_in_its_time_peaks_at_one_limit_and_within_the_other(
     accel = np.abs(np.gradient(speed, t))
     assert speed.max() <= peak_speed * 1.001 and accel.max() <= peak_accel * 1.001
     assert np.isclose(speed.max(), peak_speed, rtol=1e-3) or np.isclose(accel.max(), peak_accel, rtol=1e-3)
+
+
+def test_a_travel_takes_the_time_of_the_joint_that_travels_farthest_at_the_speed():
+    assert travel_s(np.zeros(3), np.array([0.5, -1.2, 0.3]), speed=0.6, least_s=1.0) == pytest.approx(2.0)
+
+
+def test_a_short_travel_takes_the_least_time():
+    assert travel_s(np.zeros(3), np.array([0.0, 0.06, 0.0]), speed=0.6, least_s=1.0) == 1.0
