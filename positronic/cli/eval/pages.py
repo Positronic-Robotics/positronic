@@ -12,6 +12,7 @@ from platform_client.client import PlatformClient
 from platform_client.errors import PlatformError
 from platform_client.ids import ReportVersionId, SubmissionId
 from platform_client.responses import ReportVersion, SubmissionEpisode, SubmissionEpisodesResponse, SubmissionListRow
+from positronic_evals.evals import EvalRef
 from pydantic import TypeAdapter
 
 from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_id
@@ -72,13 +73,15 @@ def _document(client: PlatformClient, run: SubmissionId, version: ReportVersion)
         return client.get_report(run, version.id)
 
 
-def _write(document: str, target: Path) -> None:
-    """Write `document` to `target`, and make its directory."""
+def _write(document: str, output: object, what: str) -> None:
+    """Write `document` to the file that `--output` names, make its directory, and print `what` it holds."""
+    target = Path(str(output)).expanduser()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(document, encoding='utf-8')
     except OSError as exc:
         raise CommandFailed(f'{target}: {exc.strerror}', Fault.USAGE) from exc
+    print(f'{target}: {what}')
 
 
 def _version_lines(version: ReportVersion) -> list[str]:
@@ -93,7 +96,7 @@ def _episodes_of(client: PlatformClient, run: SubmissionId) -> SubmissionEpisode
         return client.list_episodes(run)
 
 
-def _pick_episode(listed: list[SubmissionEpisode], number: int, named: str | None) -> SubmissionEpisode:
+def _pick_episode(listed: list[SubmissionEpisode], number: int, named: EvalRef | None) -> SubmissionEpisode:
     """The episode `number` of the eval `named`, or of the run where it has one eval."""
     found = [each for each in listed if each.number == number and named in (None, each.eval)]
     if not found:
@@ -145,18 +148,14 @@ def report(
         raise CommandFailed('--interim needs --output=<file>, and takes no --version', Fault.USAGE)
     with gateway(platform_url, refusal_as_json=json) as client:
         if interim:
-            target = Path(str(output)).expanduser()
             with _needs_route(client, run, 'report', 'serve an interim report'):
                 document = client.get_interim_report(run)
-            _write(document, target)
-            print(f'{target}: interim report')
+            _write(document, output, 'interim report')
             return
         versions = _row_of(client, run).report_versions
         if output is not None:
             picked = _pick(versions, named)
-            target = Path(str(output)).expanduser()
-            _write(_document(client, run, picked), target)
-            print(f'{target}: report {picked.id}')
+            _write(_document(client, run, picked), output, f'report {picked.id}')
             return
     if json:
         print(TypeAdapter(list[ReportVersion]).dump_json(versions, indent=2).decode())
@@ -198,7 +197,8 @@ def open_page(
         raise CommandFailed('--eval names the eval of an episode: pass --episode=<number>', Fault.USAGE)
     with gateway(platform_url) as client:
         if episode is not None:
-            page = _pick_episode(_episodes_of(client, run).episodes, episode, eval)
+            eval_ref = EvalRef(eval) if eval is not None else None
+            page = _pick_episode(_episodes_of(client, run).episodes, episode, eval_ref)
         elif report is not None:
             page = _pick(_row_of(client, run).report_versions, named)
         else:
