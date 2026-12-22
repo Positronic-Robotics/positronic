@@ -105,8 +105,8 @@ class _SharedTime:
 class MultiprocessEmitter(SignalEmitter[T]):
     """Signal emitter that transparently bridges processes.
 
-    The emitter owns both the queue transport and (when selected) a
-    shared-memory buffer. It defers the transport choice until the first payload
+    The emitter owns the queue transport. It creates the shared-memory buffer
+    (when selected), and the World unlinks it. It defers the transport choice until the first payload
     unless ``forced_mode`` pins the decision. A ``SignalError`` does not choose the transport: it goes on the
     queue, and it clears the shared-memory time, so a receiver reads the queue until the next payload.
 

@@ -53,6 +53,9 @@
 ### Simulation
 - The RoboLab launcher as a command, and the `e2e.py` script of each simulator, end their env server when they get SIGTERM. Before, the server stayed alive. A program that serves an env server outside a `World` must handle SIGTERM itself, for example with `sigterm_calls(sys.exit)` of `positronic_model_server.termination` around its main function
 
+### Runtime
+- A `pimm.World` unlinks the shared-memory buffer of each of its pipes when it exits. Before, each buffer that a background process made stayed in `/dev/shm`, also after a normal close. Where a SIGKILL ends the main process, Python's resource tracker unlinks the buffers once the background processes end, and the manager process of the pipes ends too. The files of an earlier version stay until a reboot or a manual delete; their names start with `psm_`
+
 ## [0.4.20] - 2026-12-21
 
 Client 0.47.71 adds the `yam_d405` rig shape: a bimanual YAM with Intel RealSense D405 cameras. A `yam_d405` plan runs each `yam` task. The meta of each camera names the model of the camera. A YAM arm parks and powers off when the rotor of a motor reads 85 C. The release also carries the `image.<camera>.<output>` keys of the outputs of a camera, the outputs of one camera grab in one message, and the meta of each camera for a policy. They also include the heat guard of a Trossen arm, the pace and the idle park of a Trossen rig in its config, and the `remote` session parameter of the teleop service. The depth of a DROID exterior camera moves from `depth.<camera>` to `image.<camera>.depth`. An episode recorded with `depth.<camera>` plays in `replay_episode` with no depth.

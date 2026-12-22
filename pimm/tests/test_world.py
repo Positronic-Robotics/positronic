@@ -2525,6 +2525,33 @@ def test_a_killed_parent_leaves_no_buffer_and_no_process(tmp_path: Path):
     assert not {buffer for buffer in buffers if buffer.exists()}
 
 
+_CLOSE_A_WORLD_AND_SKIP_THE_FINALIZERS = """
+import os
+import sys
+from pathlib import Path
+
+import psutil
+
+from pimm.world import World
+
+with World() as world:
+    world.mp_pipes()
+processes = psutil.Process().children(recursive=True)
+Path(sys.argv[1]).write_text(' '.join(str(process.pid) for process in processes))
+os._exit(0)
+"""
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
+def test_a_process_that_skips_its_finalizers_after_a_world_leaves_no_process(tmp_path: Path):
+    # Python stops a manager in a finalizer, and `os._exit` runs none.
+    pids = tmp_path / 'pids'
+    subprocess.run([sys.executable, '-c', _CLOSE_A_WORLD_AND_SKIP_THE_FINALIZERS, str(pids)], check=True, timeout=60)
+    assert pids.read_text()
+    for pid in pids.read_text().split():
+        _wait_until_gone(int(pid))
+
+
 class Camera(ControlSystem):
     """Sends frames once it has a setting, so each side of the World creates a shared-memory buffer."""
 
