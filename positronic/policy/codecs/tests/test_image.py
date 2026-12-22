@@ -1,12 +1,16 @@
+import io
 import json
+import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
+import msgpack
 import numpy as np
 import pytest
 from PIL import Image as PilImage
 from positronic_model_server import serialization
-from positronic_model_server.spec import LATEST, NAME, component
+from positronic_model_server.spec import ARGS, LATEST, NAME, VERSION, component, sequence
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
 from positronic import keys
@@ -14,19 +18,28 @@ from positronic.cfg.codecs import image_observation
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.transforms.image import transform_frame
+from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
+from positronic.policy import keys as policy_keys
 from positronic.policy import spec, training
+from positronic.policy.base import Policy, Processor, Runtime, Step
 from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
+    EncodeDepth,
     EncodeImages,
     EncodeVideo,
+    JpegEncoder,
     Resample,
     ResizeMode,
     TransformImages,
 )
+from positronic.policy.codecs import image as image_codecs
 from positronic.policy.codecs.image import image_observation as image_inference
+from positronic.policy.executor import Executor
 from positronic.policy.keys import RTC
+from positronic.policy.needs import Needs, needs_entry, stated_needs
+from positronic.policy.sequential import Sequential
 
 
 @pytest.mark.parametrize(
@@ -64,7 +77,7 @@ def test_image_observations_preserve_pixels_training_timelines_and_metadata(shap
     assert list(columns['video'].timestamps(RECEIVED_WORLD)) == [10, 20]
     assert list(columns['video'].timestamps(RECEIVED_WALL)) == [100, 200]
     np.testing.assert_array_equal(columns['video'].values(), np.stack([expected, expected]), strict=True)
-    assert codec.meta == {}
+    assert codec.meta == needs_entry(Needs(observations=('camera',)))
     assert recipe.meta == {
         LEROBOT_FEATURES: {'video': {'shape': (6, 6, 3), 'names': ['height', 'width', 'channel'], 'dtype': 'video'}}
     }
@@ -88,6 +101,15 @@ def test_image_observations_accept_lists_and_noncontiguous_frames(as_list):
     np.testing.assert_array_equal(codec.encode({'camera': data})['image'], expected, strict=True)
 
 
+def test_an_image_observation_states_each_camera_that_it_reads_once_as_needs():
+    codec = image_inference({
+        'wrist': (keys.WRIST_IMAGE, (8, 6)),
+        'top': (keys.EXTERIOR_IMAGE, (8, 6)),
+        'small_top': (keys.EXTERIOR_IMAGE, (4, 3)),
+    })
+    assert stated_needs(codec.meta) == Needs(observations=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE))
+
+
 def test_image_observations_require_rgb_images():
     codec = image_observation(images={'image': ('camera', (8, 6))})
     with pytest.raises(KeyError, match='camera'):
@@ -96,13 +118,76 @@ def test_image_observations_require_rgb_images():
         codec.encode({'camera': np.zeros((8, 8), dtype=np.uint8)})
 
 
+@pytest.mark.parametrize('resample', list(Resample))
+def test_an_image_observation_gives_each_camera_the_pixels_of_its_own_transform(resample):
+    rng = np.random.default_rng(3)
+    frames = {name: rng.integers(0, 256, (600, 960, 3), dtype=np.uint8) for name in 'abc'}
+    sizes = {'a': (64, 48), 'b': (64, 48), 'c': (32, 24)}
+    codec = image_inference({f'image.{name}': (name, size) for name, size in sizes.items()}, resample=resample)
+    encoded = codec.encode(frames)
+    for name, (width, height) in sizes.items():
+        expected = transform_frame(frames[name], width, height, mode=ResizeMode.PAD, resample=resample)
+        np.testing.assert_array_equal(encoded[f'image.{name}'], expected, strict=True)
+
+
+@pytest.fixture
+def image_cpus(monkeypatch):
+    """Set the count of CPUs that the image codecs see. The codecs start a new shared pool, and the test stops it."""
+    monkeypatch.setattr(image_codecs, '_pool', None)
+    yield lambda count: monkeypatch.setattr(image_codecs, '_available_cpus', lambda: count)
+    if image_codecs._pool is not None:
+        image_codecs._pool.shutdown()
+
+
+def _concurrency_check(cpus: int, calls: int) -> Callable[[], None]:
+    """A check for each of ``calls`` calls. With a CPU for each call, all calls must run at the same time: one after
+    another breaks the barrier. With one CPU, each call must run on the calling thread."""
+    caller = threading.current_thread()
+    barrier = threading.Barrier(calls, timeout=5)
+
+    def check() -> None:
+        if cpus >= calls:
+            barrier.wait()
+        else:
+            assert threading.current_thread() is caller
+
+    return check
+
+
+@pytest.mark.parametrize('cpus', [1, 3])
+def test_an_image_observation_resizes_the_cameras_of_one_size_on_a_thread_for_each_cpu(cpus, image_cpus, monkeypatch):
+    image_cpus(cpus)
+    cameras = ('a', 'b', 'c')
+    check = _concurrency_check(cpus, len(cameras))
+    transform_alone = TransformImages.transform_frame
+
+    def checked_transform(self, frame):
+        check()
+        return transform_alone(self, frame)
+
+    monkeypatch.setattr(TransformImages, 'transform_frame', checked_transform)
+    codec = image_inference({name: (name, (64, 48)) for name in cameras})
+    frame = np.zeros((600, 960, 3), dtype=np.uint8)
+    encoded = codec.encode(dict.fromkeys(cameras, frame))
+    assert {name: image.shape for name, image in encoded.items()} == dict.fromkeys(cameras, (48, 64, 3))
+
+
+@pytest.mark.parametrize('resample, version', [(Resample.BILINEAR, 1), (Resample.AREA, 1), (Resample.LINEAR, 2)])
+def test_only_a_linear_transform_publishes_version_2(resample, version):
+    description = TransformImages(64, 48, mode=ResizeMode.BOUND, resample=resample).to_spec()
+    assert description[VERSION] == version
+    restored = spec.from_spec(json.loads(json.dumps(description)))
+    assert isinstance(restored, TransformImages)
+    assert restored.to_spec() == description
+
+
 def test_image_observations_support_different_camera_sizes_and_no_images():
     codec = image_observation(images={'front': ('a', (8, 6)), 'wrist': ('b', (4, 4))})
     frame = np.zeros((10, 10, 3), dtype=np.uint8)
     encoded = codec.encode({'a': frame, 'b': frame})
     assert encoded['front'].shape == (6, 8, 3)
     assert encoded['wrist'].shape == (4, 4, 3)
-    assert codec.meta == {}
+    assert codec.meta == needs_entry(Needs(observations=('a', 'b')))
     empty = image_observation(images={})
     assert empty.encode({'unused': 1}) == {}
     assert empty.meta == {}
@@ -124,11 +209,11 @@ def test_transforms_use_the_selected_interpolation_for_frames_and_history(mode, 
     else:
         size = (6, 4)
     for frame in frames:
-        pixels = (
-            cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
-            if resample is Resample.AREA
-            else np.asarray(PilImage.fromarray(frame).resize(size, PilImage.Resampling.BILINEAR))
-        )
+        if resample is Resample.BILINEAR:
+            pixels = np.asarray(PilImage.fromarray(frame).resize(size, PilImage.Resampling.BILINEAR))
+        else:
+            interpolation = cv2.INTER_AREA if resample is Resample.AREA else cv2.INTER_LINEAR
+            pixels = cv2.resize(frame, size, interpolation=interpolation)
         expected.append(np.pad(pixels, ((1, 1), (0, 0), (0, 0))) if mode is ResizeMode.PAD else pixels)
     codec = TransformImages(6, 6, mode=mode, resample=resample)
     restored = spec.from_spec(json.loads(json.dumps(codec.to_spec())))
@@ -250,6 +335,69 @@ def _image(h, w):
     return np.zeros((h, w, 3), dtype=np.uint8)
 
 
+_CAMERAS = ('camera_a', 'camera_b', 'camera_c')
+_SHRINK = component('restrict_image_size', version=1, width=320, height=180)
+_PLAYER = component('trajectory_player', version=1, replan_on_error=True)
+_EVERY_SAMPLE = component(
+    'inference_schedule',
+    version=1,
+    fps=15.0,
+    request_timing={'reference': 'every', 'seconds': 1 / 15},
+    merge={'start': 'after_previous', 'horizon_sec': 1.0},
+    latency_estimate=0.0,
+)
+_BEFORE_END = component(
+    'inference_schedule',
+    version=1,
+    fps=15.0,
+    request_timing={'reference': 'before_end'},
+    merge={'start': 'observation'},
+    latency_estimate=0.0,
+)
+_STACKS = {
+    'shrink_above_a_sampler': sequence(
+        component('stop_on_fault', version=2),
+        _SHRINK,
+        _PLAYER,
+        component('periodic', version=1, fps=15.0),
+        _EVERY_SAMPLE,
+    ),
+    'shrink_above_a_schedule': sequence(_SHRINK, _PLAYER, _BEFORE_END),
+    'shrink_in_the_call': sequence(_PLAYER, _BEFORE_END, _SHRINK),
+}
+
+
+def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
+    """The input of each of ``steps`` steps at 50 Hz, each with new frames, and the input of each call.
+
+    Each call answers a chunk of half a second.
+    """
+    rng = np.random.default_rng(3)
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    calls = []
+
+    def infer(obs: dict) -> list[dict]:
+        calls.append(dict(obs))
+        return [{'value': 1}] * 8
+
+    inputs = []
+    stack = spec.from_spec(declared)
+    assert isinstance(stack, Processor)
+    run = runtime.start(stack, infer)
+    try:
+        for step in range(steps):
+            now[0] = step * 20_000_000
+            frames = {camera: rng.integers(0, 256, (360, 640, 3), dtype=np.uint8) for camera in _CAMERAS}
+            inputs.append({**frames, 'step': step})
+            run.send(inputs[-1])
+            runtime.wait(timeout_sec=2)
+    finally:
+        runtime.close()
+        run.close()
+    return inputs, calls
+
+
 class TestTransformImages:
     def test_bounds_every_image(self):
         result = TransformImages(64, 48, mode=ResizeMode.BOUND).encode({
@@ -292,6 +440,21 @@ class TestTransformImages:
         })
         assert result['video']['cam'].shape == (48, 64, 3)
         assert result['seq'][0].shape == (48, 64, 3)
+
+    @pytest.mark.parametrize('resample', list(Resample))
+    @pytest.mark.parametrize(('mode', 'height', 'padding'), [(ResizeMode.BOUND, 90, 0), (ResizeMode.PAD, 160, 35)])
+    def test_a_point_goes_to_the_scaled_pixel_centre(self, resample, mode, height, padding):
+        u, v = 328.3, 179.6
+        rows, columns = np.mgrid[0:360, 0:640]
+        blob = 255 * np.exp(-((columns - u) ** 2 + (rows - v) ** 2) / (2 * 8.0**2))
+        frame = np.repeat(np.rint(blob).astype(np.uint8)[..., None], 3, axis=2)
+
+        shrunk = TransformImages(160, height, mode=mode, resample=resample).encode({'cam': frame})['cam']
+
+        weight = shrunk[..., 0].astype(float)
+        rows, columns = np.mgrid[0 : shrunk.shape[0], 0 : shrunk.shape[1]]
+        centroid = ((weight * columns).sum() / weight.sum(), (weight * rows).sum() / weight.sum())
+        np.testing.assert_allclose(centroid, (0.25 * (u + 0.5) - 0.5, 0.25 * (v + 0.5) - 0.5 + padding), atol=0.02)
 
     def test_non_image_values_pass_through(self):
         obs = {'state': np.array([1.0, 2.0]), 'task': 'pick cube', 'flag': True}
@@ -411,6 +574,68 @@ class TestTransformImages:
         expected = codec.encode({'cam': np.ascontiguousarray(image)})['cam']
         np.testing.assert_array_equal(codec.encode({'cam': image})['cam'], expected)
 
+    @pytest.mark.parametrize('declared', _STACKS.values(), ids=_STACKS.keys())
+    def test_each_call_gets_the_frames_that_encode_gives_for_its_input(self, declared: dict):
+        inputs, calls = _drive(declared, steps=30)
+        codec = TransformImages(320, 180, mode=ResizeMode.BOUND)
+        assert calls
+        for call in calls:
+            expected = codec.encode({camera: inputs[call['step']][camera] for camera in _CAMERAS})
+            for camera in _CAMERAS:
+                np.testing.assert_array_equal(call[camera], expected[camera], strict=True)
+
+    @pytest.mark.parametrize('stack', ['shrink_above_a_sampler', 'shrink_above_a_schedule'])
+    def test_a_shrink_above_the_schedule_transforms_the_frames_once_for_each_call(
+        self, stack: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        transformed = []
+        transform_frames = TransformImages.transform_frames
+        monkeypatch.setattr(
+            TransformImages,
+            'transform_frames',
+            lambda self, frames: transformed.append(len(frames)) or transform_frames(self, frames),
+        )
+        inputs, calls = _drive(_STACKS[stack], steps=30)
+        assert 0 < len(calls) < len(inputs)
+        assert transformed == [len(_CAMERAS)] * len(calls)
+
+    def test_around_a_run_frames_transform_at_the_first_read_and_fail_at_their_step(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        class ReadNamed(Policy):
+            """Command the fields that each input holds, and the values of the fields that it names under ``read``."""
+
+            def run(self, runtime: Runtime):
+                obs = yield
+                while True:
+                    held = [name for name in ('left', 'right', 'state') if name in obs]
+                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, runtime.time_ns + 1)
+
+        transformed = []
+        transform_frames = TransformImages.transform_frames
+        monkeypatch.setattr(
+            TransformImages,
+            'transform_frames',
+            lambda self, frames: transformed.append(len(frames)) or transform_frames(self, frames),
+        )
+        codec = TransformImages(4, 4, mode=ResizeMode.BOUND)
+        frames = {'left': self._textured(8, 8), 'right': self._textured(16, 8)}
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        run = runtime.start(Sequential(codec, ReadNamed()))
+        try:
+            held = Step({'held': ['left', 'right', 'state'], 'state': 1}, 1)
+            assert run.send({**frames, 'state': 1, 'read': ['state']}) == held
+            assert transformed == []
+            step = run.send({**frames, 'read': ['left', 'right', 'left']})
+            assert step is not None and transformed == [2]
+            for name, frame in frames.items():
+                np.testing.assert_array_equal(step.commands[name], codec.encode({name: frame})[name], strict=True)
+            with pytest.raises(ValueError, match='Expected HWC'):
+                run.send({'left': np.zeros((0, 8, 3), np.uint8), 'read': []})
+        finally:
+            runtime.close()
+            run.close()
+
 
 class TestEncodeImages:
     @pytest.mark.parametrize('shape', [(8, 12, 3), (2, 8, 12, 3), (2, 3, 8, 12, 3), (0, 8, 12, 3)])
@@ -465,6 +690,61 @@ class TestEncodeImages:
         assert obs['selected'][0] is selected
         assert rebuilt.decode(obs) is obs
 
+    # rules-allow: hardcoded-keys — the frames of the JPEG marker are the bytes that each encoder writes.
+    @pytest.mark.parametrize('shape', [(48, 64, 3), (2, 48, 64, 3)])
+    def test_the_default_encoder_writes_the_jpeg_bytes_of_pillow(self, shape):
+        image = np.random.default_rng(4).integers(0, 256, shape, dtype=np.uint8)
+        encoded = EncodeImages(quality=80).encode({'camera': image, 'state': np.zeros(3)})
+        frames = msgpack.unpackb(serialization.serialise(encoded))['camera'][b'frames']
+        expected = []
+        for frame in image.reshape(-1, *shape[-3:]):
+            buffer = io.BytesIO()
+            PilImage.fromarray(frame).save(buffer, format='JPEG', quality=80)
+            expected.append(buffer.getvalue())
+        assert frames == expected
+
+    @pytest.mark.parametrize('paths', [None, [['camera'], ['nested', 0]]])
+    def test_an_opencv_encoder_writes_jpeg_that_decodes_to_the_images(self, paths):
+        rows, columns = np.mgrid[0:48, 0:64]
+        camera = np.stack([rows * 4, columns * 3, rows + columns], axis=-1).astype(np.uint8)
+        stack = np.stack([camera, camera[::-1]])
+        obs = {'camera': camera, 'nested': [stack], 'task': 'pick cube'}
+        encoded = EncodeImages(paths, encoder=JpegEncoder.OPENCV).encode(obs)
+        restored = serialization.deserialise(serialization.serialise(encoded))
+        assert restored['camera'].shape == camera.shape
+        assert restored['nested'][0].shape == stack.shape
+        np.testing.assert_allclose(restored['camera'], camera, atol=8)
+        np.testing.assert_allclose(restored['nested'][0], stack, atol=8)
+        assert restored['task'] == 'pick cube'
+        assert obs['camera'] is camera and obs['nested'][0] is stack
+
+    @pytest.mark.parametrize('encoder, version', [(JpegEncoder.PILLOW, 1), (JpegEncoder.OPENCV, 2)])
+    def test_only_an_opencv_encoder_publishes_version_2(self, encoder, version):
+        description = EncodeImages(quality=70, encoder=encoder).to_spec()
+        assert description[VERSION] == version
+        expected_args = {'quality': 70} if encoder is JpegEncoder.PILLOW else {'quality': 70, 'encoder': 'opencv'}
+        assert description[ARGS] == expected_args
+        restored = spec.from_spec(json.loads(json.dumps(description)))
+        assert isinstance(restored, EncodeImages)
+        assert restored.to_spec() == description
+
+    @pytest.mark.parametrize('cpus', [1, 3])
+    def test_an_opencv_encoder_encodes_the_images_on_a_thread_for_each_cpu(self, cpus, image_cpus, monkeypatch):
+        image_cpus(cpus)
+        cameras = ('a', 'b', 'c')
+        check = _concurrency_check(cpus, len(cameras))
+        opencv_jpeg = image_codecs.opencv_jpeg
+
+        def checked_encode(frame, quality):
+            check()
+            return opencv_jpeg(frame, quality)
+
+        monkeypatch.setattr(image_codecs, 'opencv_jpeg', checked_encode)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        encoded = EncodeImages(encoder=JpegEncoder.OPENCV).encode(dict.fromkeys(cameras, frame))
+        restored = serialization.deserialise(serialization.serialise(encoded))
+        assert {name: image.shape for name, image in restored.items()} == dict.fromkeys(cameras, frame.shape)
+
     @pytest.mark.parametrize('quality', [-1, 101, True, 1.5])
     def test_invalid_quality_is_rejected_before_encoding(self, quality):
         with pytest.raises(ValueError, match='JPEG quality'):
@@ -505,3 +785,85 @@ class TestEncodeVideo:
     def test_a_bit_rate_or_frame_rate_that_is_not_a_positive_integer_is_refused(self, name, value):
         with pytest.raises(ValueError, match=f'{name} must be a positive integer'):
             EncodeVideo([['cam']], **{'bitrate': 500_000, 'fps': 15, name: value})
+
+
+_DEPTH_SIZE = (416, 234)
+_EXTERIOR_DEPTH = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
+_EXTERIOR_DEPTH_2 = keys.camera_output(keys.EXTERIOR_IMAGE_2, keys.DEPTH)
+
+
+def _sent_depths(encoded: dict) -> dict:
+    """``encoded`` as the server reads it off the wire."""
+    return serialization.deserialise(serialization.serialise(encoded))
+
+
+def test_a_depth_image_at_its_size_reaches_the_server_with_each_value():
+    rng = np.random.default_rng(0)
+    depth = rng.integers(0, 65536, (_DEPTH_SIZE[1], _DEPTH_SIZE[0]), dtype=np.uint16)
+    codec = EncodeDepth({'exterior_depth': (_EXTERIOR_DEPTH, _DEPTH_SIZE)})
+
+    sent = _sent_depths(codec.encode({_EXTERIOR_DEPTH: depth, keys.EXTERIOR_IMAGE: np.zeros((2, 2, 3), np.uint8)}))
+
+    assert list(sent) == ['exterior_depth']
+    assert sent['exterior_depth'].dtype == np.uint16
+    np.testing.assert_array_equal(sent['exterior_depth'], depth)
+
+
+def test_a_fitted_depth_image_holds_only_measured_depths_and_zero():
+    depth = np.arange(1, 8 * 16 + 1, dtype=np.uint16).reshape(8, 16) * 7
+
+    fitted = image_codecs.fitted_depth(depth, 12, 12)
+
+    assert fitted.shape == (12, 12) and fitted.dtype == np.uint16
+    assert set(np.unique(fitted)) <= set(np.unique(depth)) | {0}
+
+
+def test_a_fitted_depth_image_covers_the_pixels_of_the_fitted_image_of_its_camera():
+    """A server that takes an image and a depth of one camera gets each depth on the pixel of its colour."""
+    width, height = 224, 224
+    image = np.full((_DEPTH_SIZE[1], _DEPTH_SIZE[0], 3), 255, dtype=np.uint8)
+    depth = np.full((_DEPTH_SIZE[1], _DEPTH_SIZE[0]), 1000, dtype=np.uint16)
+
+    image_pixels = transform_frame(image, width, height, mode=ResizeMode.PAD).any(axis=2)
+
+    np.testing.assert_array_equal(image_codecs.fitted_depth(depth, width, height) > 0, image_pixels)
+
+
+def test_a_depth_codec_states_its_depth_keys_as_needs():
+    codec = EncodeDepth({
+        'left': (_EXTERIOR_DEPTH, _DEPTH_SIZE),
+        'right': (_EXTERIOR_DEPTH_2, _DEPTH_SIZE),
+        'left_small': (_EXTERIOR_DEPTH, (64, 36)),
+    })
+
+    assert stated_needs(codec.meta) == Needs(observations=(_EXTERIOR_DEPTH, _EXTERIOR_DEPTH_2))
+    assert list(codec.meta) == [policy_keys.NEEDS]
+
+
+def test_a_depth_codec_from_its_wire_spec_encodes_as_the_codec():
+    codec = EncodeDepth({'exterior_depth': (_EXTERIOR_DEPTH, (8, 6))})
+    depth = np.arange(6 * 8, dtype=np.uint16).reshape(6, 8)
+
+    built = spec.from_spec(json.loads(json.dumps(codec.to_spec())))
+
+    assert isinstance(built, EncodeDepth)
+    assert built.meta == codec.meta
+    np.testing.assert_array_equal(
+        _sent_depths(built.encode({_EXTERIOR_DEPTH: depth}))['exterior_depth'],
+        _sent_depths(codec.encode({_EXTERIOR_DEPTH: depth}))['exterior_depth'],
+    )
+
+
+@pytest.mark.parametrize('depths', [{}, {'exterior_depth': (_EXTERIOR_DEPTH, (0, 6))}])
+def test_a_depth_codec_needs_a_field_of_a_positive_size(depths: dict[str, tuple[str, tuple[int, int]]]):
+    with pytest.raises(ValueError):
+        EncodeDepth(depths)
+
+
+def test_a_fitted_depth_image_takes_the_depth_nearest_to_the_centre_of_each_pixel():
+    """An 8 by 8 depth fitted to 3 by 3 takes rows and columns 1, 4 and 6, as a colour image fits."""
+    depth = (np.arange(8, dtype=np.uint16)[:, None] * 10 + np.arange(8, dtype=np.uint16) + 1).astype(np.uint16)
+
+    fitted = image_codecs.fitted_depth(depth, 3, 3)
+
+    np.testing.assert_array_equal(fitted, depth[np.ix_([1, 4, 6], [1, 4, 6])])

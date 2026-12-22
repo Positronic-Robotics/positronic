@@ -4,10 +4,12 @@ from abc import abstractmethod
 from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import av
 import cv2
 import numpy as np
+from pydantic import TypeAdapter
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
@@ -18,6 +20,7 @@ with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
     # `linuxpy` is in the `hardware` extra, which the type check venv does not install.
     from linuxpy.video.device import (  # pyright: ignore[reportMissingImports]
         Device,
+        Frame,
         PixelFormat,
         V4L2Error,
         VideoCapture,
@@ -184,6 +187,11 @@ class V4l2Camera(pimm.ControlSystem):
             return cv2.cvtColor(image, cv2.COLOR_YUV2RGB_UYVY)
         return image
 
+    def _send(self, image: np.ndarray, frame: Frame) -> None:
+        """Send ``image``, an RGB image of the raw ``frame``, on ``frame``."""
+        self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
+        self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
+
     def _read(self, clock: pimm.Clock) -> None:
         """Send each image of the frame that the device holds, if any.
 
@@ -197,8 +205,7 @@ class V4l2Camera(pimm.ControlSystem):
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} is lost: {e}'))
             return
         for image in [] if frame is None else self._images(stream, frame):
-            self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
-            self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
+            self._send(image, frame)
             stream.image_at = clock.now()
             self.fps_counter.tick()
         if stream.image_at is None and clock.now() >= stream.first_image_by:
@@ -251,6 +258,9 @@ class V4l2Camera(pimm.ControlSystem):
             call.set_exception(error)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
+        # 0 runs each OpenCV call on the calling thread, on every OpenCV build. One thread takes less CPU time than a
+        # pool for the colour and the remap of a frame.
+        cv2.setNumThreads(0)
         self._open(clock)
         try:
             while not should_stop.value:
@@ -263,12 +273,37 @@ class V4l2Camera(pimm.ControlSystem):
             self._release()
 
 
-class LinuxVideo(V4l2Camera):
-    """The V4L2 camera at ``device_path``."""
+@dataclass(frozen=True)
+class LinuxVideoMeta:
+    """What shapes each image of a `LinuxVideo`: its device node, the model of the camera, its stream and the V4L2
+    controls that each open sets. The model is None where the config does not name it."""
 
-    def __init__(self, device_path: str, width: int, height: int, fps: int, pixel_format: str):
+    device: Path
+    model: str | None
+    width: int
+    height: int
+    fps: int
+    pixel_format: str
+    controls: tuple[tuple[str | int, int], ...]
+
+
+class LinuxVideo(V4l2Camera):
+    """The V4L2 camera at ``device_path``. ``model`` is the model of the camera, and None names no model."""
+
+    def __init__(
+        self, device_path: str, width: int, height: int, fps: int, pixel_format: str, model: str | None = None
+    ):
         super().__init__(device_path, width, height, fps, pixel_format)
         self.device_path = device_path
+        self.model = model
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """The `LinuxVideoMeta` of this camera, as JSON values."""
+        meta = LinuxVideoMeta(
+            self._device_node(), self.model, self.width, self.height, self.fps, self.pixel_format, self.controls
+        )
+        return TypeAdapter(LinuxVideoMeta).dump_python(meta, mode='json')
 
     def _device_node(self) -> Path:
         return Path(self.device_path)

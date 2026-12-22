@@ -183,6 +183,8 @@ OBS_SIM_STATE = 'sim_state'  # MuJoCo mjSTATE_INTEGRATION vector.
 OBS_TASK_METRICS = 'task_metrics'
 # The metric that holds the task's reward.
 TASK_METRIC_REWARD = 'reward'
+TASK_METRIC_TERMINATED = 'terminated'
+TASK_METRIC_TRUNCATED = 'truncated'
 
 # The left shoulder camera under its benchmark names, in Pi-policy preference order.
 LEFT_SHOULDER_CAMERAS = ('droid_shoulder_light_randomization', 'exo_camera_1')

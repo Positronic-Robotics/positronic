@@ -9,6 +9,7 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.version import Version
 
+from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.molmo_spaces import launcher
 
 _MAIN_LOCK = Path(__file__).resolve().parents[4] / 'uv.lock'
@@ -56,24 +57,84 @@ def test_the_constraints_pin_certifi_no_older_than_the_main_lock():
     assert _constrained_version('certifi') >= _locked_version('certifi')
 
 
-class _Exited:
-    def wait(self) -> int:
-        return 0
+class _Router:
+    """A ``HookRouter`` that records its arguments and serves nothing."""
+
+    made: list['_Router'] = []
+
+    def __init__(self, spawn, hook_root, host, port):
+        self.spawn, self.hook_root, self.host, self.port = spawn, hook_root, host, port
+        _Router.made.append(self)
+
+    def serve_forever(self) -> None:
+        pass
 
 
-def test_the_launcher_command_runs_a_server_on_its_port_and_hook_root_until_the_server_exits(tmp_path, monkeypatch):
+def test_the_launcher_command_serves_its_port_and_starts_each_env_server_with_its_hook_root(tmp_path, monkeypatch):
     commands: list[list[str]] = []
     monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(launcher, 'ensure_molmo_venv', lambda: Path(sys.executable))
-    monkeypatch.setattr(
-        launcher, 'subprocess', SimpleNamespace(Popen=lambda command, env: commands.append(command) or _Exited())
-    )
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(Popen=lambda command, env: commands.append(command)))
+    monkeypatch.setattr(launcher, 'HookRouter', _Router)
+    monkeypatch.setattr(_Router, 'made', [])
     monkeypatch.setattr(sys, 'argv', ['launcher', '--port', '8765', '--hook-root', str(tmp_path)])
 
-    with pytest.raises(SystemExit) as exited:
-        launcher.main()
+    launcher.main()
 
-    assert exited.value.code == 0
+    (router,) = _Router.made
+    assert (router.port, router.hook_root) == (8765, tmp_path)
+    router.spawn('localhost', 8766)
     (command,) = commands
-    assert command[command.index('--port') + 1] == '8765'
+    assert command[command.index('--port') + 1] == '8766'
     assert command[command.index('--hook-root') + 1] == str(tmp_path)
+
+
+def test_the_launcher_command_starts_each_env_server_with_the_script_of_the_robot_it_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(launcher, 'ensure_molmo_venv', lambda: Path(sys.executable))
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(Popen=lambda command, env: commands.append(command)))
+    monkeypatch.setattr(launcher, 'HookRouter', _Router)
+    monkeypatch.setattr(_Router, 'made', [])
+    monkeypatch.setattr(sys, 'argv', ['launcher', '--port', '8765', '--robot', 'yam'])
+
+    launcher.main()
+
+    (router,) = _Router.made
+    router.spawn('localhost', 8766)
+    (command,) = commands
+    assert Path(command[1]).name == 'yam_env.py'
+
+
+def test_a_served_router_names_its_robot_and_refuses_an_unknown_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(Popen=lambda command: commands.append(command)))
+
+    launcher._spawn_router(launcher.Robot.YAM, None, 'localhost', 8765)
+    monkeypatch.setattr(sys, 'argv', ['launcher', '--port', '8765', '--robot', 'franka'])
+    with pytest.raises(SystemExit) as exc:
+        launcher.main()
+    assert exc.value.code == 2
+
+    (command,) = commands
+    assert command[command.index('--robot') + 1] == 'yam'
+
+
+def test_a_launched_server_routes_by_hook_file_and_starts_no_env_server_for_a_refused_one(tmp_path, monkeypatch):
+    monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
+    hook = tmp_path / 'outside' / 'droid_hook.py'
+    hook.parent.mkdir()
+    hook.write_text('')
+
+    with launcher.serve_molmo_spaces(hook_root=tmp_path / 'hooks') as (host, port):
+        connection = EnvConnection(host, port, connect_deadline=60.0)
+        try:
+            with pytest.raises(RuntimeError, match='is not under the hook root'):
+                connection.tasks(launcher.mapping.HookFile.read(hook).request())
+        finally:
+            connection.close()

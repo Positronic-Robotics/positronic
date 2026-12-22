@@ -14,7 +14,13 @@ from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server.proxy import EnvTask, RemoteEnvControlSystem, remote_embodiment
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
-from positronic.simulator.molmo_spaces.adapter import SHOULDER_CAMERAS, MolmoAdapter, ShoulderSide, trial_cameras
+from positronic.simulator.molmo_spaces.adapter import (
+    SHOULDER_CAMERAS,
+    MolmoAdapter,
+    ShoulderSide,
+    trial_benchmark,
+    trial_cameras,
+)
 from positronic.simulator.molmo_spaces.launcher import serve_molmo_spaces
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 
@@ -150,7 +156,7 @@ def _pinned_listing(
             **bench._asdict(), **{mapping.SELECT_EPISODES: list(dict.fromkeys(indices))}, **selection
         )
         for entry in proxy.tasks(bench_selection):
-            listed_bench = mapping.BenchmarkPath(*(entry.params[key] for key in molmo_keys.BENCHMARK_DIMENSIONS))
+            listed_bench = trial_benchmark(entry.params)
             found[listed_bench, entry.params[molmo_keys.EPISODE_INDEX]] = entry
     return [found[pin] for pin in pins]
 

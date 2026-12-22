@@ -1,15 +1,16 @@
 import dataclasses
 import math
 import os
-from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
 
 from positronic import keys
+from positronic.drivers.camera import ZedDriver
 from positronic.drivers.fakes.zed import FakeSLCamera
 
 if TYPE_CHECKING:
+    from positronic.drivers.camera.zed import DepthModeName
     from positronic.drivers.camera.zed_calibration import CameraMatrix, Resolution
 
 
@@ -51,13 +52,10 @@ FRANKA_ZED_DRIVER_ENV = 'FRANKA_ZED_DRIVER'
 FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV = 'FRANKA_WRIST_ZED_CAMERA_MATRIX'
 FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_LEFT_ZED_CAMERA_MATRIX'
 FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV = 'FRANKA_RIGHT_ZED_CAMERA_MATRIX'
-
-
-class ZedDriver(StrEnum):
-    """The driver of a ZED camera: the ZED SDK, or plain USB video for a host with no NVIDIA GPU."""
-
-    SDK = 'sdk'
-    UVC = 'uvc'
+# The ZED SDK depth mode of the two exterior cameras, as `SLCamera` names it. Unset is `none`.
+FRANKA_ZED_DEPTH_MODE_ENV = 'FRANKA_ZED_DEPTH_MODE'
+# 1 makes the two exterior cameras also send their rectified right view. Unset, or 0, sends none.
+FRANKA_ZED_RIGHT_VIEW_ENV = 'FRANKA_ZED_RIGHT_VIEW'
 
 
 def _serial_from_env(serial_env: str, serial_name: str) -> str:
@@ -98,10 +96,21 @@ def _camera_matrix(camera_matrix_env: str, value: str, resolution: 'Resolution')
 
 
 @cfn.config()
-def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
+def zed_from_env(
+    serial_env: str,
+    camera_matrix_env: str,
+    depth_mode: 'DepthModeName' = 'none',
+    depth_size: tuple[int, int] | None = None,
+    depth_every: int = 1,
+    depth_step_mm: int = 1,
+    right_size: tuple[int, int] | None = None,
+    **kwargs: Any,
+):
     """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
     that `FRANKA_ZED_DRIVER_ENV` names. With the USB video driver, the variable `camera_matrix_env` can set the
-    camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`."""
+    camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`.
+    The depth settings and `right_size` are those of `SLCamera`. The USB video driver computes no depth and sends no
+    right view, so it takes only `none` and no right size."""
 
     def uvc_camera(
         serial: int,
@@ -110,6 +119,7 @@ def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
         resolution: str = 'hd720',
         fps: int = 30,
         image_enhancement: bool = False,
+        model: str | None = None,
     ):
         """The plain USB video driver of a ZED, for the stream arguments of the SDK driver that it can serve."""
         if view != 'left' or image_enhancement:
@@ -125,7 +135,7 @@ def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
         if camera_matrix is not None:
             camera = _camera_matrix(camera_matrix_env, camera_matrix, stream)
             rectification = dataclasses.replace(DEFAULT_RECTIFICATION, camera=camera)
-        return ZedUvcCamera(serial, fps=fps, resolution=stream, rectification=rectification)
+        return ZedUvcCamera(serial, fps=fps, resolution=stream, rectification=rectification, model=model)
 
     serial = int(_serial_from_env(serial_env, 'serial number of the ZED camera'))
     camera_matrix = os.environ.get(camera_matrix_env)
@@ -138,6 +148,16 @@ def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
             f'{FRANKA_ZED_DRIVER_ENV} is {value!r}. Set it to one of {names}, or leave it unset for the ZED SDK.'
         ) from None
     if driver is ZedDriver.UVC:
+        if depth_mode != 'none':
+            raise RuntimeError(
+                f'The depth mode is {depth_mode!r}, and the plain USB video driver of a ZED computes no depth. '
+                f'Unset {FRANKA_ZED_DEPTH_MODE_ENV}, or unset {FRANKA_ZED_DRIVER_ENV} for the ZED SDK.'
+            )
+        if right_size is not None:
+            raise RuntimeError(
+                f'The right view size is {right_size}, and the plain USB video driver of a ZED sends no right view. '
+                f'Unset {FRANKA_ZED_RIGHT_VIEW_ENV}, or unset {FRANKA_ZED_DRIVER_ENV} for the ZED SDK.'
+            )
         return uvc_camera(serial, camera_matrix, **kwargs)
     if camera_matrix is not None:
         raise RuntimeError(
@@ -146,11 +166,47 @@ def zed_from_env(serial_env: str, camera_matrix_env: str, **kwargs):
         )
     from positronic.drivers.camera.zed import SLCamera
 
-    return SLCamera(serial_number=serial, **kwargs)
+    return SLCamera(
+        serial_number=serial,
+        depth_mode=depth_mode,
+        depth_size=depth_size,
+        depth_every=depth_every,
+        depth_step_mm=depth_step_mm,
+        right_size=right_size,
+        **kwargs,
+    )
 
 
+def _franka_depth_mode() -> str:
+    return os.environ.get(FRANKA_ZED_DEPTH_MODE_ENV, 'none')
+
+
+franka_depth_mode = cfn.Config(_franka_depth_mode)
+
+
+@cfn.config()
+def franka_depth_cameras() -> tuple[str, ...]:
+    """The image keys of the exterior cameras whose depth a three-camera DROID rig observes: both where
+    `FRANKA_ZED_DEPTH_MODE_ENV` names a depth mode, none where it is unset."""
+    return () if _franka_depth_mode() == 'none' else (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+
+
+def _franka_right_size() -> tuple[int, int] | None:
+    value = os.environ.get(FRANKA_ZED_RIGHT_VIEW_ENV, '0')
+    if value not in ('0', '1'):
+        raise RuntimeError(
+            f'{FRANKA_ZED_RIGHT_VIEW_ENV} is {value!r}. Set it to 1 for the right view, or to 0 or unset for none.'
+        )
+    return (640, 360) if value == '1' else None
+
+
+franka_right_size = cfn.Config(_franka_right_size)
+
+
+# A DROID rig has a ZED Mini on the wrist, and a ZED 2 or a ZED 2i on each side, so only the wrist config names its
+# model.
 zed_m = zed_from_env.override(
-    serial_env=FRANKA_WRIST_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV
+    serial_env=FRANKA_WRIST_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, model='zed_m'
 )
 sideview_left = zed_from_env.override(
     serial_env=FRANKA_LEFT_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV
@@ -166,7 +222,22 @@ droid = {
     keys.EXTERIOR_IMAGE: sideview_left.override(**_DROID_STREAM),
 }
 
-droid_3cam = {**droid, keys.EXTERIOR_IMAGE_2: sideview_right.override(**_DROID_STREAM)}
+# An exterior camera sends depth in the rig's depth mode at 416x234, on every second frame, in 2 mm steps. Where the
+# rig turns it on, each frame also holds the right view of its grab at 640x360.
+_EXTERIOR_STREAM = {
+    **_DROID_STREAM,
+    'depth_mode': franka_depth_mode,
+    'depth_size': (416, 234),
+    'depth_every': 2,
+    'depth_step_mm': 2,
+    'right_size': franka_right_size,
+}
+
+droid_3cam = {
+    keys.WRIST_IMAGE: zed_m.override(**_DROID_STREAM),
+    keys.EXTERIOR_IMAGE: sideview_left.override(**_EXTERIOR_STREAM),
+    keys.EXTERIOR_IMAGE_2: sideview_right.override(**_EXTERIOR_STREAM),
+}
 
 zed_fake = cfn.Config(FakeSLCamera)
 droid_fake = dict.fromkeys(droid, zed_fake)
@@ -177,20 +248,20 @@ droid_3cam_fake = dict.fromkeys(droid_3cam, zed_fake)
 droid_left = droid_3cam  # the unsided three-camera set already binds the left sideview as `exterior`
 droid_right = {
     **droid_3cam,
-    keys.EXTERIOR_IMAGE: sideview_right.override(**_DROID_STREAM),
-    keys.EXTERIOR_IMAGE_2: sideview_left.override(**_DROID_STREAM),
+    keys.EXTERIOR_IMAGE: sideview_right.override(**_EXTERIOR_STREAM),
+    keys.EXTERIOR_IMAGE_2: sideview_left.override(**_EXTERIOR_STREAM),
 }
 
 # YAM station (brunello): ZED X overhead + two ZED X One wrist cameras on the ZED Link Duo.
-zed_x_top = zed.override(serial_number=48953814)
-zed_x_one_left = zed.override(serial_number=309745677, mono=True)
-zed_x_one_right = zed.override(serial_number=303714482, mono=True)
+zed_x_top = zed.override(serial_number=48953814, model='zed_x')
+zed_x_one_left = zed.override(serial_number=309745677, mono=True, model='zed_xone_gs')
+zed_x_one_right = zed.override(serial_number=303714482, mono=True, model='zed_xone_gs')
 
 # YAM station (yambox): the same rig as brunello, with the cameras this station carries. Each wrist serial is
 # checked against its arm in recorded episodes: its video changes most on the frames where that arm moves alone.
-yambox_zed_x_top = zed.override(serial_number=47582904)
-yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True)
-yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True)
+yambox_zed_x_top = zed.override(serial_number=47582904, model='zed_x')
+yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True, model='zed_xone_gs')
+yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True, model='zed_xone_gs')
 
 
 # A RealSense D405 shows its colour stream as a UVC device, at this link. The serial in the link is the USB serial of
@@ -211,7 +282,9 @@ def d405_from_env(serial_env: str, device_path_template: str, width: int, height
     serial = _serial_from_env(serial_env, 'USB serial number of the RealSense D405')
     from positronic.drivers.camera.linux_video import LinuxVideo
 
-    return LinuxVideo(device_path_template.format(serial=serial), width, height, fps, pixel_format)
+    return LinuxVideo(
+        device_path_template.format(serial=serial), width, height, fps, pixel_format, model='realsense_d405'
+    )
 
 
 # A YAM station with RealSense D405 cameras: the station's environment names their USB serials.
@@ -221,6 +294,16 @@ YAM_WRIST_RIGHT_D405_SERIAL_ENV = 'YAM_WRIST_RIGHT_D405_SERIAL'
 yam_d405_top = d405_from_env.override(serial_env=YAM_TOP_D405_SERIAL_ENV)
 yam_d405_wrist_left = d405_from_env.override(serial_env=YAM_WRIST_LEFT_D405_SERIAL_ENV)
 yam_d405_wrist_right = d405_from_env.override(serial_env=YAM_WRIST_RIGHT_D405_SERIAL_ENV)
+
+# The four RealSense D405 cameras of the bimanual Trossen station: two over the table and one on each wrist.
+TROSSEN_TOP_D405_SERIAL_ENV = 'TROSSEN_TOP_D405_SERIAL'
+TROSSEN_BOTTOM_D405_SERIAL_ENV = 'TROSSEN_BOTTOM_D405_SERIAL'
+TROSSEN_WRIST_LEFT_D405_SERIAL_ENV = 'TROSSEN_WRIST_LEFT_D405_SERIAL'
+TROSSEN_WRIST_RIGHT_D405_SERIAL_ENV = 'TROSSEN_WRIST_RIGHT_D405_SERIAL'
+trossen_d405_top = d405_from_env.override(serial_env=TROSSEN_TOP_D405_SERIAL_ENV)
+trossen_d405_bottom = d405_from_env.override(serial_env=TROSSEN_BOTTOM_D405_SERIAL_ENV)
+trossen_d405_wrist_left = d405_from_env.override(serial_env=TROSSEN_WRIST_LEFT_D405_SERIAL_ENV)
+trossen_d405_wrist_right = d405_from_env.override(serial_env=TROSSEN_WRIST_RIGHT_D405_SERIAL_ENV)
 
 
 @cfn.config()

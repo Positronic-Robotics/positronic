@@ -12,8 +12,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Annotated, ClassVar, Generic, Literal, Self
 
-from platform_client.enums import CameraVantage, EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
-from platform_client.ids import OrgSlug, TransactionKey
+from platform_client.enums import (
+    CameraVantage,
+    EndpointKind,
+    Placement,
+    RequestType,
+    RigShape,
+    StartPose,
+    TeleopOperator,
+    Wire,
+)
+from platform_client.ids import OrgSlug, SubmissionId, TransactionKey
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
@@ -27,6 +36,7 @@ from pydantic import (
     SerializationInfo,
     SerializerFunctionWrapHandler,
     StrictBool,
+    StringConstraints,
     field_serializer,
     model_serializer,
     model_validator,
@@ -332,6 +342,7 @@ class _EndpointBase(Cascade):
         'min_vram_gb',
         'query',
         'policy_spec',
+        'teleop',
     )
 
     name: str = Field(min_length=1)
@@ -354,6 +365,8 @@ class _EndpointBase(Cascade):
     query: SessionQuery | None = Field(default=None, min_length=1)
     # The `spec` of the policy that the server at a remote endpoint's address serves, as a served endpoint names it.
     policy_spec: str | None = Field(default=None, min_length=1)
+    # Who drives the arm through the teleop server at a remote endpoint's address, in place of a policy.
+    teleop: Slugged[TeleopOperator] | None = None
 
     @model_validator(mode='before')
     @classmethod
@@ -487,6 +500,14 @@ class _EndpointBase(Cascade):
         if self.policy_spec is not None:
             self._refuse_off_a_remote_address(
                 'policy_spec', 'a served endpoint names its policy in `spec`, and an image endpoint in `image`'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _a_teleop_server_is_a_remote_address(self) -> Self:
+        if self.teleop is not None:
+            self._refuse_off_a_remote_address(
+                'teleop', 'a person drives the arm through a teleop server at an address the caller provides'
             )
         return self
 
@@ -674,6 +695,9 @@ class Sample(BaseModel):
         return self
 
 
+MAX_PROMPT_CHARS = 500
+
+
 class TaskNode(Cascade, Generic[EndpointForm]):
     """One task of a plan, by its catalogue id, and what this plan changes for it.
 
@@ -682,8 +706,14 @@ class TaskNode(Cascade, Generic[EndpointForm]):
     by its place in the plan's list, not by `task_id`: a plan may carry two nodes of one task.
     """
 
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'prompt')
+
     task_id: TaskRef
     endpoints: list[EndpointForm] | None = Field(default=None, min_length=1)
+    # The instruction the policy gets in each episode of this node, in place of the catalogue task's.
+    prompt: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_PROMPT_CHARS)] | None
+    ) = None
 
     @model_validator(mode='before')
     @classmethod
@@ -707,7 +737,13 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     that `request_type` names.
     """
 
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample', 'dagger')
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (
+        *Cascade._OMITTED_WHEN_NONE,
+        'sample',
+        'dagger',
+        'dagger_operator',
+        'resumes',
+    )
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
@@ -728,17 +764,26 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     transaction_key: TransactionKey | None = Field(default=None, min_length=1)
     # The trials of the named eval this run takes. None runs every trial.
     sample: Sample | None = None
-    # A rig operator may take control of the arm and hand it back to the model in each episode.
+    # The headset wearer may take over and hand control back to the model in each episode.
     dagger: StrictBool | None = None
+    dagger_operator: Slugged[TeleopOperator] | None = None
+    # The failed run, of the same eval or tasks, whose remaining trials this run takes. None runs every trial.
+    resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
     def _dagger_uses_an_attended_rig(self) -> Self:
+        if self.dagger_operator is not None and not self.dagger:
+            raise ValueError('dagger_operator requires dagger: true')
         if self.dagger and (
-            not isinstance(self.request_type, PrivateEval)
-            or self.names_an_eval
-            or self.rig_shape not in (RigShape.franka, RigShape.yam)
+            not isinstance(self.request_type, PrivateEval) or self.names_an_eval or not self.rig_shape.is_real_robot
         ):
-            raise ValueError('DAgger needs a private Franka or YAM plan with explicit tasks')
+            raise ValueError('DAgger needs a private plan with explicit tasks on a real robot')
+        if self.dagger:
+            entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
+            if any(entry.teleop is not None for entry in entries):
+                raise ValueError(
+                    'DAgger needs model endpoints. Remove endpoint teleop. Use dagger_operator for the wearer.'
+                )
         return self
 
     @property
@@ -808,6 +853,20 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
             raise ValueError(
                 f'the plan states retries_per_episode on {", ".join(retried)} and states its tasks: only a plan '
                 'that names an eval reads it'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_private_run_of_every_trial_resumes_a_run(self) -> Self:
+        if self.resumes is None:
+            return self
+        if isinstance(self.request_type, NebiusCompetition):
+            raise ValueError(
+                f'a nebius_competition plan resumes the run {self.resumes}: only a private_eval plan resumes one'
+            )
+        if self.sample is not None:
+            raise ValueError(
+                f'the plan states a sample and resumes the run {self.resumes}: a resume takes every remaining trial'
             )
         return self
 

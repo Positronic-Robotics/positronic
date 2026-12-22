@@ -1,6 +1,7 @@
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -23,7 +24,7 @@ from positronic.dataset.vector import (
 )
 from positronic.utils.lazy import LazySequence
 
-from .utils import DummySignal, hold_parquet_writes
+from .utils import DummySignal, hold_parquet_writes, references_a_collector_follows
 
 
 def create_signal(tmp_path, data_timestamps, name='test.parquet'):
@@ -261,6 +262,14 @@ class TestSignalWriterChunking:
         for i, (value, ts) in enumerate(signal):
             np.testing.assert_array_equal(value, np.array([i, -i], dtype=np.float32))
             assert ts == Time(world=10 * i, wall=1000 + i)
+
+    def test_a_pending_row_adds_one_reference_for_a_collector_pass_to_follow(self, tmp_path: Path):
+        rows = 1000
+        with SimpleSignalWriter(tmp_path / 'signal.parquet') as writer:
+            for i in range(rows):
+                writer.append(np.array([i, -i], dtype=np.float32), Time(world=10 * i, wall=1000 + i, step=i))
+            # The value of each row stays; its times add nothing that a pass follows.
+            assert references_a_collector_follows(vars(writer)) < 2 * rows
 
 
 def _fail_parquet_writes(monkeypatch):

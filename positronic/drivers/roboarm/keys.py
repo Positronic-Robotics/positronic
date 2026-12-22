@@ -20,6 +20,10 @@ WORKSPACE_BOUNDS = 'workspace_bounds'
 BOUNDS_HASH = 'hash'
 BOUNDS_BASE_POSE = 'base_pose'
 BOUNDS_SIDES = 'sides'
+# The most speed, m/s, at which a finger pad meets a side that it may pass, and the most force, N, with which the arm
+# presses a pad past a side.
+BOUNDS_TOUCH_SPEED = 'touch_speed'
+BOUNDS_PRESS_CAP = 'press_cap'
 # One side: a point x is inside when normal . x + offset >= 0. The kind is `surface` or `virtual`. An allowance, m, is
 # how far past the side a finger pad or a rigid part may go; a negative allowance is a margin inside the side.
 SIDE_NAME = 'name'
@@ -50,3 +54,21 @@ GRIPPER_FORCE_CAP = 'gripper_force_cap'
 GRIPPER_GRASP_TUNING = 'gripper_grasp_tuning'
 # The force that an arm's controller holds a stalled gripper with, in newtons, as the controller reports it.
 GRIPPER_STALL_FORCE_LIMIT = 'gripper_stall_force_limit'
+# The motor temperatures at which an arm's driver stops the arm and opens it again, as a dumped ``heat.HeatLimits``.
+HEAT_LIMITS = 'heat_limits'
+
+# The factor in (0, 1] that an arm's controller scales its speed, acceleration and jerk limits with.
+RELATIVE_DYNAMICS_FACTOR = 'relative_dynamics_factor'
+# The payload at the flange that an arm's controller adds to its model, as a dumped ``franka.Load``.
+LOAD = 'load'
+# The collision thresholds that an arm's controller stops the arm at, by the name of each argument of its
+# ``set_collision_behavior``: per joint in Nm, and per axis in N and Nm.
+COLLISION_THRESHOLDS = 'collision_thresholds'
+# Under an ``Impedance`` mode, the speed in rad/s at which an arm's reference moves each joint to a new target, and the
+# most speed in m/s at which it moves the gripper point. None caps nothing.
+MAX_REFERENCE_SPEED = 'max_reference_speed'
+MAX_GRIPPER_POINT_SPEED = 'max_gripper_point_speed'
+# Whether an arm's guard stops each joint move before two parts of the arm come too close, and the parts fixed to the
+# arm that its guard checks, each a dumped ``guard.Attachment``.
+CLIP_SELF_COLLISION = 'clip_self_collision'
+ATTACHMENTS = 'attachments'

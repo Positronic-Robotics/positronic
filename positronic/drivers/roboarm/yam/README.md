@@ -1,22 +1,41 @@
-# YAM: the stream and the obstacles
+# YAM: the joint motion limits, the stream and the obstacles
 
-`StreamTuning` (`stream.py`) sets how a streamed target moves a YAM arm. `Obstacles` (`roboarm/obstacles.py`) sets
-the fixed obstacles that each move of the arm keeps clear of. The driver takes each as a parameter of its own:
-`stream` and `obstacles`. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
+`Motion` (`roboarm/motion.py`) sets the speed, acceleration and jerk limit of each joint of a YAM arm, on each streamed
+target. `StreamTuning` (`stream.py`) sets how a streamed target moves the arm within those limits. `Obstacles`
+(`roboarm/obstacles.py`) sets the fixed obstacles that each move of the arm keeps clear of. The driver takes each as a
+parameter of its own: `motion`, `stream` and `obstacles`. The configs are in
+`positronic/cfg/hardware/roboarm/__init__.py`:
 
+- `yam_motion` has the joint motion limits of a YAM arm. Each YAM embodiment uses it. Its defaults are in the table
+  below. Set other values per joint with `yam_motion.override(speed=[...])`, for example on the `motion` of
+  `yam_bimanual_yambox`.
 - `yam_stream` has the stream defaults. Each YAM embodiment uses it.
 - `yam_obstacles` has no obstacles. Each YAM embodiment except the yambox station uses it. `yambox_obstacles` sets the
   obstacles of `yam_bimanual_yambox`: the plate, the table, the walls, the camera stand, the floor and the stand under
   the plate.
 
+## Joint motion limits
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `speed` | π rad/s on each joint | Caps the speed of each joint on each streamed target: a joint target, a followed Cartesian target, a posture turn and the servo. A streamed step that one joint would take too fast is scaled down on all joints, so the arm keeps its line in joint space. A step that an obstacle cuts slides along the obstacle with each joint within its own speed limit. A blocking move and a park move at the speed of their settle tuning (0.35 rad/s). |
+| `accel` | none (`inf`) on each joint | Caps the acceleration of each joint on each streamed step: a joint target, a followed Cartesian target, a posture turn and the servo. With no cap, a streamed step keeps the speed limit alone. |
+| `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. |
+
 ## Stream settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `max_joint_accel_rad_s2` | 12 | Caps the joint acceleration of a followed Cartesian target and of a posture turn. A joint target keeps the speed cap of π rad/s alone, until a target that the driver refuses or the guard cuts, or a step that the guard holds. From there the cap holds until the arm stops on a target. |
 | `turn_speed_rad_s` | 1.5 | The joint speed of a turn to another posture. |
 | `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. This long after the last command, a turn holds, and so does a followed target that the check found out of reach. |
 | `travel_cost_m_per_rad` | 0.02 | The cost of joint travel when the arm chooses a posture. A 300° turn costs as much as a miss of 10 cm. A higher value turns less often. |
+
+The `servo_on` input of the driver chooses how a stream of world poses moves the arm. It is off until a message says
+otherwise. A stream that starts while it is on runs on the servo that `StreamTuning.servo` tunes, in place of the
+follow and the posture turn. The stream keeps this choice until the driver sends a joint target, a blocking
+move, a hold or a park. So a run can switch the input between episodes, and each stream runs on one path. Each
+setpoint of the driver says whether the servo sent its joints. So an episode records the path of each stream in the
+`from_servo` signal of the setpoint of each arm, such as `robot_setpoint.from_servo`.
 
 ## Obstacle settings
 
@@ -39,15 +58,29 @@ fingertip. The default `link_clearance_m` of 10 mm holds that. The other way, th
 flat face by more than the clearance: a fingertip stops 3.5 mm on average and up to 6 mm farther from the table top.
 A negative `fingertip_clearance_m` brings the fingertips nearer.
 
-The points are only on the meshes of the arm model: its links, its gripper and its fingertips. A wrist camera and its
-bracket are not in the model, so nothing keeps them clear of the obstacles. Where a wrist camera leads the gripper
-toward the table or a wall, it can touch first.
+The points are on the meshes of the arm model, its links, its gripper and its fingertips, and on the `attachments` of
+the driver. An attachment is a rigid part fixed to a link that the model does not hold, such as a wrist camera. Its
+shape is a capsule, and its points are on the axis of the capsule, no farther apart than 10 mm. Each point covers the
+capsule near it, and keeps `link_clearance_m` from each obstacle. The box and the self-collision clip of the guard check
+the same capsules.
+
+`yam_bimanual` gives each arm its ZED X One wrist camera and the bracket of the camera: `YAM_WRIST_CAMERA` and
+`YAM_WRIST_CAMERA_BRACKET` in `positronic/cfg/hardware/roboarm/__init__.py`. The camera is on the -x side of the
+gripper housing, behind the fingers. The capsules come from recorded views, to about 10 mm. They keep clear of the
+base and of links 1 and 2 only, because the capsules of links 3 and 4 overlap them in poses that the arm takes.
+`yam_bimanual_yambox_d405` has no attachments: nobody measured its D405 mount, so nothing keeps that camera clear.
 
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
 takes only a target clear of the obstacles: a joint target in an obstacle, or a Cartesian target whose every IK answer
-is in an obstacle, is refused at once with a `ValueError`. Under the acceleration cap, the step that an obstacle holds
-back keeps the cap, unless only a sharper stop keeps the arm clear.
+is in an obstacle, is refused at once with a `ValueError`. With an acceleration limit, the step that an obstacle holds
+back keeps the limit, unless only a sharper stop keeps the arm clear.
+
+A streamed step keeps clear with the `GuardedStream` of `shared-kinematics`, and the servo with the same rule: a step
+that an obstacle cuts slides along the obstacle, with each joint within its own speed and acceleration limit over the
+time that the step counts: one control tick at most, for a streamed step and for a step of the servo.
+The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
+of their step.
 
 ## Add or change a wall
 

@@ -14,7 +14,7 @@ Describe a local stack without creating episode state::
 
 from abc import ABC, abstractmethod
 from bisect import bisect_right, insort
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from enum import Enum
@@ -24,17 +24,20 @@ from statistics import fmean
 from sys import maxsize
 from typing import Any, Self
 
+import numpy as np
 from attr import asdict, dataclass, evolve
 from positronic_model_server.serialization import check_int_range
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys
+from positronic.dataset.serializers import Serializers, expand_suffixed
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.episode_log import ARRAY_KINDS
 from positronic.policy.executor import check_synchronous_inference
-from positronic.policy.keys import ACTION_FPS, END
+from positronic.policy.keys import ACTION_FPS, END, PlanLog
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 from positronic.utils.lazy import LazyDict, OverlayMapping
 
@@ -348,6 +351,7 @@ class TrajectoryPlayer(Policy):
             self._runtime = runtime
             self._scheduled = 0
             self._sorted_late_ns: list[int] = []
+            self._late_sum_ns = 0
             self._gap_max_ns = 0
             self._last_emit_ns: int | None = None
             self._round_due_ns: int | None = None
@@ -378,7 +382,9 @@ class TrajectoryPlayer(Policy):
             if planned is not None:
                 self._scheduled += planned
             if self._round_due_ns is not None:
-                insort(self._sorted_late_ns, now_ns - self._round_due_ns)
+                late_ns = now_ns - self._round_due_ns
+                insort(self._sorted_late_ns, late_ns)
+                self._late_sum_ns += late_ns
                 if sent:
                     if self._last_emit_ns is None:
                         self._end_hold(now_ns)
@@ -403,6 +409,7 @@ class TrajectoryPlayer(Policy):
                 eval_keys.SCHEDULED: self._scheduled,
                 eval_keys.EMITTED: len(self._sorted_late_ns),
                 eval_keys.DROPPED: self._scheduled - len(self._sorted_late_ns) - queued,
+                eval_keys.LATE_SUM_MS: self._late_sum_ns / 1e6,
                 eval_keys.HOLD_SUM_MS: self._hold_sum_ns / 1e6,
                 eval_keys.HOLD_MAX_MS: self._hold_max_ns / 1e6,
             }
@@ -698,6 +705,66 @@ class TrajectoryMerge:
         return trajectory
 
 
+class _PlanRecord:
+    """Record the series of ``PlanLog`` for each answer that one run reads.
+
+    Each chunk has the number of steps of the first chunk of the run: a longer chunk is cut, and a shorter one has NaN
+    rows.
+    """
+
+    def __init__(self, runtime: Runtime):
+        self._runtime = runtime
+        self._steps: int | None = None
+
+    @staticmethod
+    def _numeric_row(value: Any) -> np.ndarray | None:
+        """``value`` as a row of a chunk table, when it is a number or a numeric array of at most one dimension."""
+        if not isinstance(value, np.ndarray | np.generic | bool | int | float):
+            return None
+        array = np.asarray(value)
+        return array.ravel() if array.dtype.kind in ARRAY_KINDS and array.ndim <= 1 else None
+
+    @staticmethod
+    def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray]:
+        """Each numeric command value in ``chunk[:steps]``, as f'{PlanLog.CHUNK}.<channel><suffix>'.
+
+        A value is the ``(steps, width)`` table of the steps in row order, made flat; a step with no value of that width
+        has NaN in its row.
+        """
+        columns: defaultdict[str, list[np.ndarray | None]] = defaultdict(lambda: [None] * steps)
+        for step, commands in enumerate(chunk[:steps]):
+            for channel, command in commands.items():
+                serialized = Serializers.command(command)
+                # Only a mapping keyed by suffixes expands into names.
+                if isinstance(serialized, dict) and not all(isinstance(suffix, str) for suffix in serialized):
+                    continue
+                for name, value in expand_suffixed(channel, serialized):
+                    if (row := _PlanRecord._numeric_row(value)) is not None:
+                        columns[name][step] = row
+        values = {}
+        for name, column in columns.items():
+            width = next(row.size for row in column if row is not None)
+            table = np.full((steps, width), np.nan)
+            for step, row in enumerate(column):
+                if row is not None and row.size == width:
+                    table[step] = row
+            values[f'{PlanLog.CHUNK}.{name}'] = table.ravel()
+        return values
+
+    def __call__(self, call_id: int, chunk: Sequence[Commands] | None, placed: Trajectory | None) -> None:
+        values: dict[str, Any] = {
+            PlanLog.ID: call_id,
+            PlanLog.USED: placed is not None,
+            PlanLog.LEN: 0 if chunk is None else len(chunk),
+        }
+        if placed is not None:
+            values[PlanLog.START_NS] = placed.start_ns
+        if chunk:
+            self._steps = self._steps or len(chunk)
+            values |= self._chunk_values(chunk, self._steps)
+        self._runtime.record(PlanLog.NAME, values)
+
+
 class InferenceSchedule(Policy):
     """Schedule inference calls and publish completed predictions as trajectories.
 
@@ -711,6 +778,7 @@ class InferenceSchedule(Policy):
     episode metadata; recovery intent is retained until a call can carry it.
     Replanning ignores predictions from earlier calls while letting those calls finish.
     Each accepted call carries a per-run ``call_id`` and unreported completions in ``call_timings``.
+    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``runtime.record``.
     """
 
     WIRE_NAME = 'inference_schedule'
@@ -799,6 +867,7 @@ class InferenceSchedule(Policy):
         duration = self._latency_estimate.run()
         timing = self._request_timing.run()
         calls = self._CallQueue(runtime)
+        record_plan = _PlanRecord(runtime)
         first_valid_call_id = 0
         previous: Trajectory | None = None
         skipped = 0
@@ -822,6 +891,7 @@ class InferenceSchedule(Policy):
                     if chunk is not None and call.call_id >= first_valid_call_id:
                         update = self._merge.plan(chunk, self._fps, previous, now_ns, call.observation_time_ns)
                         previous = update
+                    record_plan(call.call_id, chunk, update)
                     timing.update_after_answer(update, estimated_latency_sec, now_ns)
 
                 if timing.is_due(sample_time_ns):

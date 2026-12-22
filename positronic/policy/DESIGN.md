@@ -367,8 +367,13 @@ A run, or a function that it submitted, appends a value to a series of the episo
 `runtime.record(name, value)`. The call returns at once on any thread. A value is a number, a bool, a str, bytes, a
 numeric array of one dimension and one length per series, or a flat mapping of those, which makes one series for
 each key. The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
-the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role.
-An output name is not `log` and does not start with `log.`.
+the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role,
+and records its own values. `RemotePolicy` and `RoboarenaPolicy` record each call under `call.`: its timing, the
+answer as the wire carried it, and a digest of the request ([call records](../offboard/README.md#call-records)).
+`InferenceSchedule` records each answer that it reads under `plan.`: the call id, whether the plan uses the chunk, the
+time of its first step, the chunk length, and each numeric command value of the chunk. A chunk value is the table of
+its steps, made flat, with the step count of the first chunk of the run. An output name is not `log` and does not
+start with `log.`.
 
 The log is best effort, and it adds no failure path. The runtime queues a bounded number of bytes, and a full queue
 drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded
@@ -446,6 +451,9 @@ To make a selector, write a pick rule: [examples/confidence_gate.py](examples/co
 
 `Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
 Its rule is "the manager drives when it sends commands".
+A manager that only holds the robot at its last target sends that target with the field `hold` (`dagger.HOLD`) set
+to true. `Dagger` moves the field to the outputs of the manager, so the record keeps it as `manager.hold`, and the
+DAgger reader counts that step as no correction.
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
@@ -605,7 +613,6 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
 - Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
   [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.
-- Inference input/output recording.
 - Source times for observations — whether the framework passes the
   timestamp of each sensor value to the run. The pimm signals
   already carry these timestamps.

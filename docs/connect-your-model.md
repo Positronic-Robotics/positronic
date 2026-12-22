@@ -125,14 +125,20 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 | `robot_state.guard.self_bindings` | int | scalar | Only while the arm holds a workspace box. How many moves the guard shortened or braked to keep the arm links apart since the box was set |
 | `robot_state.guard.deepest` | float64 | (5,) | Only while the arm holds a workspace box. Per side, in the order of `robot_state.guard.bindings`: the deepest that a bounded part of the arm went past its floor at that side since the box was set (m). 0 when no part went past |
 | `robot_state.guard.committed_target` | float32 | (7,) | Only while the arm holds a workspace box. The joint target of the last move after the guard (radians). The arm moves to it in place of the commanded target. No key before the first move |
+| `robot_state.joint_brake.braked_ticks` | int64 | (7,) | Only from a Franka arm. Per joint: how many 1 ms control ticks the joint range brake slowed the reference toward a limit of the joint since the connection to the arm. A rise between two samples is a brake event of that joint, and the rise in ticks is its length in ms. Every other arm sends no `robot_state.joint_brake.*` key |
+| `robot_state.joint_brake.clamps` | int64 | (7,) | Only from a Franka arm. Per joint: how many targets the brake moved inside the range where it can stop the joint since the connection to the arm. Such a move ends short of its target |
+| `robot_state.joint_brake.margin` | float32 | (7,) | Only from a Franka arm. Per joint: the distance from the measured position to the nearer limit of the joint range of the brake (radians) |
+| `robot_state.fault_counts` | int64 | (10,) | Only from a Franka arm. Per fault, at the index of its `FrankaFault` value (`positronic.drivers.roboarm.franka`): how many readings raised that fault since the connection to the arm. A rise between two samples is a fault event. Index 0 counts a fault that names no flag of `FrankaFault` |
 | `robot_state.status` | int | scalar | The arm's status: `0` available, `1` busy, `3` error. `2` is also accepted and read as available — an arm travelling towards a setpoint still takes commands. The measurements above come on every sample whatever the status; this is what says whether a command you send will reach the arm |
 | `grip` | float32 | scalar | Gripper closure in `[0, 1]`: 0 = open, 1 = closed |
 | `image.<name>` | uint8 | (H, W, 3) | Camera RGB. Every eval target — PhAIL and each sim — sends `image.exterior` and `image.wrist`, whatever the underlying benchmark calls those cameras, so one codec reads them all; a target with more views adds its own names beside them (the MuJoCo sim adds `image.agent_view`) |
-| `task` | str | — | Language instruction for the episode |
+| `image.<name>.<output>` | — | — | Another output of the camera `image.<name>`, such as its depth image `image.exterior.depth` (uint16 millimetres, (H, W)) or its right stereo view `image.exterior.right` (uint8, (H, W, 3)). The server gets an output only when its `needs` entry names the key of the output ([Signals of a camera](../positronic/CAMERA_OUTPUTS.md)) |
+| `camera_meta.<name>` | dict | — | The meta of the camera `image.<name>` that the episode records in its static meta, such as `camera_matrix` (3x3, in pixels of the image) and, for a stereo camera, `baseline` (m). It is not a recorded signal. The server gets it only when its `needs` entry names its key |
+| `task` | str | — | Language instruction for the episode: the instruction of the catalogue task, or the `prompt` that a task of an eval plan sets ([Eval plans](../client/README.md#eval-plans)) |
 | `descriptor` | str | — | Embodiment the observation came from (e.g. `mujoco.franka`); empty string when unset. Lets a multi-embodiment policy adapt to the current robot |
 | `workspace_bounds` | dict | — | The workspace box of each arm that holds one, keyed by the joint signal of the arm (`robot_state.q` on a single-arm rig). A box has `hash` (16 hex digits), `base_pose` (4x4, the arm base in the rig frame) and `sides`. Each side has `name`, `kind` (`surface` or `virtual`), `normal`, `offset` (a point `x` is inside when `normal · x + offset >= 0`), `pad_allowance` and `rigid_allowance` (m). The value is the box that the episode records in its static meta. It is not a recorded signal. A rig with no box sends no such key |
 
-Your server receives every key each step, except a pose whose frame it does not state. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
+Your server receives every key each step. It gets no pose whose frame it does not state. It gets an output of a camera only when its `needs` entry names the key of the output. When that entry names a camera, it gets only the cameras that the entry names. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
 
 On the Franka DROID rig of an eval plan, each call carries `image.wrist`, `image.exterior` and `image.exterior_2`.
 The plan sets which side camera is `image.exterior` ([Eval plans](../client/README.md#eval-plans)).
@@ -192,9 +198,10 @@ The prefix that `RTCSchedule` sends to the model holds `end` like any other comm
 `EndOnField` refuses a malformed value when its element plays. When using `PackFields` with
 `SplitActionChunk`, include a per-step field named `end` in the output layout.
 
-A rig with more than one arm names every channel after the arm that owns it: observations arrive as
-`robot_state.left.ee_pose` and `grip.left`, and an action carries `robot_command.left` alongside
-`target_grip.left`. An arm your action omits holds its last command.
+A rig with more than one arm puts the name of the arm after each channel, in its observations and in its actions.
+For example, the end-effector pose of the left arm arrives as `robot_state.left.ee_pose`. An arm your action omits
+holds its last command. [Signals of a robot with more than one arm](../positronic/MULTI_ARM.md) gives the rule for
+these names.
 
 ### State the end-effector frame
 
@@ -226,7 +233,9 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
 
 A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
 with `UnmetNeeds` before the first command when it lacks an observation that the entry names
-([What a policy needs](../positronic/policy/docs/needs.md)).
+([What a policy needs](../positronic/policy/docs/needs.md)). An entry that names a camera also makes the client send
+only the cameras that it names. An entry that names no camera keeps every camera. The client sends an output of a
+camera, such as `image.exterior.depth`, only when the entry names its key.
 
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:
@@ -317,7 +326,7 @@ the first-call cost of a backend is paid before the server serves. A client read
 any keepalive answer as ready, and a cold model makes its first inference slow.
 
 The server supplies `session_id` on every call. Several sessions can be open at the
-same time: a competition run opens up to 12. The server calls the model for one
+same time: a run on the platform opens up to 12. The server calls the model for one
 inference at a time. A stateless model may ignore `session_id`. A stateful model
 keeps one state for each session over one copy of the weights, as the LeRobot model
 in [`positronic/vendors/lerobot/policy.py`](../positronic/vendors/lerobot/policy.py) does.
@@ -353,8 +362,20 @@ carries one `(H, W, 3)` frame or a `(T, H, W, 3)` stack:
 }
 ```
 
-`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle both
-envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array. A
+A depth image that a client stack sends with `encode_depth` travels as one 16-bit PNG, which keeps
+each value:
+
+```python
+# uint16 depth image (H, W) in millimetres -> msgpack
+{
+    b"__png16__": True,
+    b"data": png_bytes,  # one 16-bit PNG
+}
+```
+
+`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle these
+envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array, and
+each PNG back to a uint16 array. A
 server that does not use it decodes the frames itself, or sets `compress_images=False`.
 
 The session handshake and inference envelopes are defined in the
