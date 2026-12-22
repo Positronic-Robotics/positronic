@@ -11,6 +11,7 @@ import pytest
 from platform_client import routes
 from platform_client.billing import CREDIT_SCALE, BillingAccount, PurchaseListResponse, PurchaseView, Tariff
 from platform_client.boards import BoardRef
+from platform_client.catalog import EmbodimentSummary
 from platform_client.client import (
     API_KEY_ENV,
     API_URL_ENV,
@@ -35,7 +36,7 @@ from platform_client.enums import (
     SubmissionStatus,
     Wire,
 )
-from platform_client.errors import EVALS_DETAIL, REASON_CODE_DETAIL, TASKS_DETAIL, PlatformError
+from platform_client.errors import EMBODIMENTS_DETAIL, EVALS_DETAIL, REASON_CODE_DETAIL, TASKS_DETAIL, PlatformError
 from platform_client.eval_plan import (
     Endpoint,
     EvalPlan,
@@ -1077,6 +1078,7 @@ def test_every_endpoint_has_exactly_one_method():
         'leaderboard_models',
         'catalog_evals',
         'catalog_tasks',
+        'catalog_embodiments',
         'billing_account',
         'create_purchase',
         'get_purchase',
@@ -1150,6 +1152,51 @@ def test_the_catalogue_reads_back_as_task_ids_and_a_malformed_one_raises():
         make_client(gateway).list_submissions()
     with pytest.raises(ValidationError):
         _ = caught.value.tasks
+
+
+# One robot that no constant of `RigShape` names, with a field that this client does not read.
+HEXAPOD_WIRE = {
+    'id': 'hexapod_d405',
+    'arms': 'hexapod',
+    'title': 'Hexapod',
+    'description': 'Six 3-joint legs',
+    'payload_kg': 3,
+}
+
+
+def test_catalog_embodiments_reads_a_robot_this_client_has_never_seen():
+    gateway = Gateway(200, {'embodiments': [HEXAPOD_WIRE]})
+    listed = make_client(gateway).catalog_embodiments().embodiments
+
+    assert gateway.request().url.path == routes.CATALOG_EMBODIMENTS
+    assert listed == [
+        EmbodimentSummary(
+            id=RigShape('hexapod_d405'), arms=RigShape('hexapod'), title='Hexapod', description='Six 3-joint legs'
+        )
+    ]
+
+
+@pytest.mark.parametrize('field', EmbodimentSummary.model_fields)
+def test_an_embodiment_that_leaves_out_a_field_is_refused(field: str):
+    entry = {name: value for name, value in HEXAPOD_WIRE.items() if name != field}
+    with pytest.raises(ValidationError, match=f'embodiments.0.{field}'):
+        make_client(Gateway(200, {'embodiments': [entry]})).catalog_embodiments()
+
+
+def test_a_plan_for_a_shape_not_on_the_list_comes_back_carrying_the_shapes_on_offer():
+    error = {'code': 'bad_request', 'message': 'x', 'details': {EMBODIMENTS_DETAIL: ['franka', 'hexapod']}}
+    with pytest.raises(PlatformError) as caught:
+        make_client(Gateway(400, {'error': error})).create_submission(PLAN)
+    assert caught.value.embodiments == [RigShape.franka, RigShape('hexapod')]
+    assert caught.value.tasks is None
+
+
+def test_a_malformed_embodiment_detail_raises():
+    error = {'code': 'bad_request', 'message': 'x', 'details': {EMBODIMENTS_DETAIL: 'franka'}}
+    with pytest.raises(PlatformError) as caught:
+        make_client(Gateway(400, {'error': error})).create_submission(PLAN)
+    with pytest.raises(ValidationError):
+        _ = caught.value.embodiments
 
 
 def test_a_malformed_quota_detail_raises_rather_than_reading_as_no_rule():
