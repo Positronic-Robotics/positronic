@@ -1,4 +1,4 @@
-"""The motion limits of the joints of an arm, and the time of a quintic move within them."""
+"""The motion limits of the joints of an arm, and the time of a quintic move or of a travel within them."""
 
 import math
 from dataclasses import dataclass
@@ -35,3 +35,9 @@ def quintic_time(distance: float, peak_speed: float, peak_accel: float) -> float
     """The least time, in s, of a quintic move from rest to rest over ``distance`` whose speed and acceleration peak
     at no more than ``peak_speed`` and ``peak_accel``."""
     return max(QUINTIC_PEAK_SPEED * distance / peak_speed, math.sqrt(QUINTIC_PEAK_ACCEL * distance / peak_accel))
+
+
+def travel_s(start: np.ndarray, goal: np.ndarray, speed: float, least_s: float) -> float:
+    """The time of a travel from the joints ``start`` to ``goal`` with the joint that travels farthest at ``speed``, in
+    rad/s, and ``least_s`` at least."""
+    return max(least_s, float(np.max(np.abs(goal - start))) / speed)
