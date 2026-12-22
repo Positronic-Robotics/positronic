@@ -34,7 +34,6 @@ CHARGE = LedgerEntry(
     submission=SUBMISSION,
 )
 PAGE = LedgerListResponse(entries=[CHARGE, PURCHASE], next=7)
-EXPIRY = CreditExpiry(expiring=ExpiringCredits(at=WHEN, units=5 * CREDIT_SCALE // 2))
 
 
 def test_ledger_lists_what_each_entry_changes(platform: StubPlatform, run_command: RunCommand, capsys: Capture):
@@ -48,6 +47,9 @@ def test_ledger_lists_what_each_entry_changes(platform: StubPlatform, run_comman
         'entry 7 2026-03-04 05:06 purchase credits +20.00',
         'older entries: --before=7',
     ]
+
+
+EXPIRY = CreditExpiry(expiring=ExpiringCredits(at=WHEN, units=5 * CREDIT_SCALE // 2))
 
 
 def test_expiry_prints_the_credits_that_expire(platform: StubPlatform, run_command: RunCommand, capsys: Capture):
