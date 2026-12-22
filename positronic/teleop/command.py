@@ -7,10 +7,11 @@ import subprocess
 import sys
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import configuronic as cfn
 from platform_client.policy_container import AUTH_TOKEN_ENV
@@ -19,14 +20,20 @@ from positronic_model_server.server_wire import ServedAddress, ServedHostPort
 import pimm
 import positronic.cfg.webxr
 from positronic import geom
-from positronic.drivers.webxr import Frontend, WebXR
+from positronic.drivers.roboarm.command import ControlModeType
+from positronic.drivers.webxr import WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES
-from .protocol import DEFAULT_PORT, default_socket_path
-from .service import Phase, TeleopService, TrialState
+from .controls import Control
+from .leader import LeaderArm
+from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
+from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
+
+if TYPE_CHECKING:
+    from positronic.drivers.pedal import Pedal
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +51,12 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
-    single_arm_clutch: bool = False
-    shown_image_count: int = 0
+    # Trial identifier for a single-arm takeover, and how long to hold B for Complete.
+    takeover: int | None = None
+    hold_sec: float | None = None
+    valid_until: float | None = None
+    # The layout of a side-by-side view, or None for a mono view
+    stereo: StereoLayout | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -62,8 +73,9 @@ TEXT_ONLY = 'headset_text_only'
 TASK_HIDDEN = 'headset_task_hidden'
 
 
-class _Headset(pimm.ControlSystem):
-    """Pass the samples of the headset to the service, and the view of the service to the headset.
+class _Bridge(pimm.ControlSystem):
+    """Pass the controller samples of the headset or the pedal to the service, and the view of the service to the
+    headset.
 
     The bridge sends the view on a new image of the shown camera or a change that the page asks for, and else once each
     `REFRESH_PERIODS` view periods. It sends at most one view each view period, so a new image that comes sooner waits
@@ -77,13 +89,14 @@ class _Headset(pimm.ControlSystem):
     # How many view periods the bridge waits with no new image or page change before it sends the view again.
     REFRESH_PERIODS = 2
 
-    def __init__(self, service: TeleopService, view_fps: float = 30.0, frontend: Frontend = Frontend.HEADSET):
+    def __init__(self, service: TeleopService, view_fps: float = 30.0):
         check_finite_positive(view_fps, 'view_fps')
         self._service = service
-        self._frontend = frontend
         self._view_period_sec = 1 / view_fps
         self.controller_positions = pimm.ControlSystemReceiver(self)
         self.buttons = pimm.ControlSystemReceiver(self)
+        # The controls of a pedal, as a `ControlSample`
+        self.controls = pimm.ControlSystemReceiver(self)
         # What the headset page asks for, as a JSON object
         self.page_input = pimm.ControlSystemReceiver(self)
         self._text_only = False
@@ -112,6 +125,9 @@ class _Headset(pimm.ControlSystem):
             if positions is not None:
                 buttons = self.buttons.read()
                 self._service.take_sample(positions.data, {} if buttons is None else buttons.data)
+            controls = pimm.read_updated(self.controls)
+            if controls is not None:
+                self._service.take_controls(controls.data)
             page_input = pimm.read_updated(self.page_input)
             if page_input is not None and HEADSET_CAMERA in page_input.data:
                 camera = page_input.data[HEADSET_CAMERA]
@@ -137,16 +153,14 @@ class _Headset(pimm.ControlSystem):
                 changed or now >= last_view + self.REFRESH_PERIODS * self._view_period_sec
             ):
                 last_view, sent_count, page_changed = now, image_count, False
-                self._send_view(image_count)
+                self._send_view()
             next_slot = last_view + self._view_period_sec
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
-    def _send_view(self, image_count: int) -> None:
-        if self._frontend is Frontend.PHONE:
-            self.view.emit(self._service.phone_view())
-        else:
-            self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
-        state, cameras = self._service.state(), self._service.cameras()
+    def _send_view(self) -> None:
+        view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
+        self.view.emit(view.image)
+        state, cameras = self._service.page_snapshot()
         page_state = PageState(
             state.phase,
             state.control,
@@ -155,8 +169,10 @@ class _Headset(pimm.ControlSystem):
             cameras.shown,
             cameras.chosen,
             state.tracked,
-            state.single_arm_clutch,
-            image_count,
+            state.takeover,
+            self._service.hold_sec,
+            state.valid_until,
+            view.stereo,
         )
         self.page_state.emit(page_state.to_json())
 
@@ -179,7 +195,7 @@ class Notice(Protocol):
 
 class _PhaseNotice(pimm.ControlSystem):
     """Show the text of each phase in ``texts`` with ``notice`` while the trial that ``state`` gives is in that phase.
-    Each new heads-up shows its text again."""
+    Each new heads-up shows its text again. A trial of a remote teleoperator shows no text."""
 
     def __init__(self, notice: Notice, texts: Mapping[Phase, NoticeText], state: Callable[[], TrialState]):
         self._notice = notice
@@ -199,7 +215,7 @@ class _PhaseNotice(pimm.ControlSystem):
         try:
             while not should_stop.value:
                 state = self._state()
-                text = self._texts.get(state.phase)
+                text = None if state.remote else self._texts.get(state.phase)
                 if text != shown or state.heads_ups != heads_ups:
                     self._switch(shown, text)
                     shown, heads_ups = text, state.heads_ups
@@ -260,15 +276,43 @@ desktop_notice = cfn.Config(DesktopNotice)
 network = cfn.Config(ServedHostPort, host='0.0.0.0', port=DEFAULT_PORT)
 
 
+@dataclass(frozen=True)
+class OperatorControls:
+    """The controls of the operator: the name of each control in the view, and whether the keys of the window give
+    them."""
+
+    names: Mapping[Control, str]
+    window_keys: bool = False
+
+
+def operator_controls(
+    webxr: WebXR | None, pedal: 'Pedal | None', leaders: Mapping[str | None, LeaderArm] | None
+) -> OperatorControls:
+    """The controls of the operator: the buttons of the headset, the pedals of a pedal, or with leader arms and neither,
+    the keys of the window. Raise ``ValueError`` for inputs that cannot drive a trial."""
+    if webxr is not None:
+        if pedal is not None:
+            raise ValueError('the teleop service takes its controls from one of a headset and a pedal')
+        return OperatorControls(HEADSET_CONTROL_NAMES)
+    if not leaders:
+        raise ValueError('with no headset, the teleop service needs leader arms, as a pedal or the window has no pose')
+    if pedal is None:
+        return OperatorControls(WINDOW_CONTROL_NAMES, window_keys=True)
+    names = pedal.positions()
+    if Control.CLUTCH not in names or Control.CONFIRM not in names:
+        raise ValueError('the teleop service needs a pedal for confirm (Ready) and a pedal for the clutch')
+    return OperatorControls(names)
+
+
 @cfn.config(
     webxr=positronic.cfg.webxr.oculus,
     served_address=socket_at.override(uds=str(default_socket_path())),
     ready_limit=120.0,
-    window_port=5006,
+    window_port=WINDOW_PORT,
     notice=desktop_notice,
 )
 def serve(
-    webxr: WebXR,
+    webxr: WebXR | None,
     served_address: ServedAddress,
     ready_limit: float,
     window_port: int,
@@ -293,6 +337,10 @@ def serve(
     contact_approach_sec: float = 0.1,
     contact_bridge_frames: int = 2,
     grip_catch: float = 0.05,
+    stereo_pitch_deg: float = 0.0,
+    pedal: 'Pedal | None' = None,
+    leaders: Mapping[str | None, LeaderArm] | None = None,
+    control_mode: ControlModeType | None = None,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -301,7 +349,8 @@ def serve(
     ``AUTH_TOKEN_ENV``, and serves open when that is unset. A run sets the parameters of its session (``SessionParams``)
     in the query of its address.
     ``notice`` shows on this computer while a trial waits for Ready, and in the heads-up of a run that has a teleop
-    episode. ``--notice=None`` turns it off. The heads-up shows for ``heads_up_limit`` seconds at most.
+    episode, unless the session is ``remote``. ``--notice=None`` turns it off. The heads-up shows for
+    ``heads_up_limit`` seconds at most.
     ``cameras`` names the cameras of the station, such as ``'["image.exterior", "image.wrist"]'``. A run whose address
     names no cameras sends these, and the headset page offers them.
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
@@ -321,10 +370,22 @@ def serve(
     straight down to the direction of the target. An arm buzzes again only after ``contact_gap_sec``, and not for
     ``contact_after_error_sec`` after an arm error: an ERROR status, or, with the force rule on, a wrench that reads the
     same for ``contact_frozen_sec``. With both None, no controller buzzes.
+    ``stereo_pitch_deg`` is the pitch below the horizontal in degrees of the camera that a session names as its
+    ``stereo_camera``. The run feeds the stereo pairs of that camera to the window (`StereoFeed`).
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
+    ``--webxr=None --pedal=@positronic.cfg.hardware.pedal.triple`` takes the controls from a foot pedal in place of
+    the headset. A pedal needs ``leaders``: a leader arm for each arm name (`TeleopService`).
+    ``control_mode`` is the control mode of each arm command, for example
+    ``--control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE`` on a Franka. With None, the arm runs its native
+    law. An arm whose driver takes no control mode refuses a command with one.
+    ``--webxr=None`` with ``leaders`` and no pedal takes the controls from the keys of the window (`operator_controls`).
     """
-    if webxr.stale_limit > silence_limit:
+    controls = operator_controls(webxr, pedal, leaders)
+    control_names = controls.names
+    # The sender of the samples of the operator, or None for the keys of the window
+    source = webxr if webxr is not None else pedal
+    if webxr is not None and webxr.stale_limit > silence_limit:
         raise ValueError(
             f'the stale_limit of the headset must not exceed silence_limit, got {webxr.stale_limit:g} s and '
             f'{silence_limit:g} s'
@@ -365,11 +426,16 @@ def serve(
         contact_approach_sec=contact_approach_sec,
         contact_bridge_frames=contact_bridge_frames,
         grip_catch=grip_catch,
+        stereo_pitch_deg=stereo_pitch_deg,
         intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
+        leaders=leaders,
+        control_names=control_names,
+        control_mode=control_mode,
     )
-    headset = _Headset(service, webxr.video_fps, webxr.frontend)
+    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
+    ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
     ready_text = (
-        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B on the Quest, '
+        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press {ready_button}, '
         'or tap Ready on the phone page.'
     )
     texts = {
@@ -379,14 +445,24 @@ def serve(
         Phase.READY_WAIT: NoticeText('Teleoperation trial', ready_text),
     }
     phase_notice = None if notice is None else _PhaseNotice(notice, texts, service.state)
-    with service, Window(window_app(service), window_port) as window, pimm.World() as world:
-        world.connect(webxr.controller_positions, headset.controller_positions)
-        world.connect(webxr.buttons, headset.buttons)
-        world.connect(webxr.page_input, headset.page_input)
-        world.connect(headset.view, webxr.frame)
-        world.connect(headset.page_state, webxr.page_state)
-        world.connect(headset.buzz, webxr.buzz)
-        logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
-        if open_window:
-            webbrowser.open(window.url)
-        world.run([headset, phase_notice], [webxr])
+    with ExitStack() as arms:
+        for leader in (leaders or {}).values():
+            arms.enter_context(leader)
+        with (
+            service,
+            Window(window_app(service, keys=controls.window_keys), window_port) as window,
+            pimm.World() as world,
+        ):
+            if pedal is not None:
+                world.connect(pedal.controls, bridge.controls)
+            if webxr is not None:
+                world.connect(webxr.controller_positions, bridge.controller_positions)
+                world.connect(webxr.buttons, bridge.buttons)
+                world.connect(webxr.page_input, bridge.page_input)
+                world.connect(bridge.view, webxr.frame)
+                world.connect(bridge.page_state, webxr.page_state)
+                world.connect(bridge.buzz, webxr.buzz)
+            logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
+            if open_window:
+                webbrowser.open(window.url)
+            world.run([bridge, phase_notice], [] if source is None else [source])
