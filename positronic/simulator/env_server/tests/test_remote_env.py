@@ -175,6 +175,14 @@ def test_serve_subprocess_gives_again_the_port_of_a_launcher_that_exited(monkeyp
             assert given == port
 
 
+def _runs(process: psutil.Process) -> bool:
+    """False also for a zombie, which stays where PID 1 of a container does not reap orphans."""
+    try:
+        return process.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
 @pytest.mark.timeout(60.0)
 def test_serve_subprocess_kills_a_server_below_uv_that_ignores_sigterm(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(launcher, '_STOP_DEADLINE', 0.5)
@@ -190,7 +198,9 @@ def test_serve_subprocess_kills_a_server_below_uv_that_ignores_sigterm(monkeypat
     with serve_subprocess(spawn, 'localhost'):
         servers = psutil.Process(spawned[0].pid).children(recursive=True)
     assert servers
-    _, alive = psutil.wait_procs(servers, timeout=10.0)
+    deadline = time.monotonic() + 10.0
+    while (alive := [server for server in servers if _runs(server)]) and time.monotonic() < deadline:
+        time.sleep(0.05)
     for server in alive:
         server.kill()
     assert not alive
