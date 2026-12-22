@@ -10,7 +10,7 @@ from positronic_evals.slug import Slugged
 from pydantic import AwareDatetime, BaseModel, ConfigDict, SecretStr, SerializationInfo, field_serializer
 
 
-class ShareView(BaseModel):
+class ShareView(BaseModel):  # NOLINT(dup_struct): a stored link, where SubmissionReplayQuery asks for a replay
     """One share link. Only a `live` link has a `url`.
 
     The `url` opens the page for each person who holds it. No repr or validation error shows it, and a JSON dump
