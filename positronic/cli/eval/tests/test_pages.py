@@ -1,4 +1,4 @@
-"""`positronic eval report|open`: the reports of a run and its pages on the console, over a stub transport."""
+"""`positronic eval report|episodes|open`: the reports, the episodes and the console pages of a run."""
 
 import json
 import sys
@@ -10,12 +10,19 @@ import pytest
 from platform_client import routes
 from platform_client.enums import ErrorCode, SubmissionStatus
 from platform_client.ids import ReportVersionId
-from platform_client.responses import BlockedSubmissionView, ReportVersion, SubmissionListRow
+from platform_client.responses import (
+    BlockedSubmissionView,
+    ReportVersion,
+    SubmissionEpisode,
+    SubmissionEpisodesResponse,
+    SubmissionListRow,
+)
+from positronic_evals.evals import EvalRef
 
 from positronic.cli import _internal_main
 from positronic.cli.account.gateway import CommandFailed, Fault
 from positronic.cli.conftest import ID, SUBMISSION, USER, WHEN, StubPlatform, refusal
-from positronic.cli.eval.pages import open_page, report
+from positronic.cli.eval.pages import episodes, open_page, report
 
 RunCommand = Callable[..., object]
 Capture = pytest.CaptureFixture[str]
@@ -233,3 +240,141 @@ def test_open_refuses_a_report_that_is_no_version_id(
         run_command(open_page, id=ID, report=2)
     assert refused.value.fault is Fault.USAGE
     assert platform.sent == []
+
+
+def test_report_writes_the_interim_report(
+    platform: StubPlatform, run_command: RunCommand, capsys: Capture, tmp_path: Path
+):
+    platform.answer_by_route({routes.SUBMISSIONS_INTERIM_REPORT: (DOCUMENT, 200)})
+    target = tmp_path / 'interim.html'
+
+    run_command(report, id=ID, output=str(target), interim=True)
+
+    assert platform.paths == [routes.SUBMISSIONS_INTERIM_REPORT]
+    assert target.read_text(encoding='utf-8') == DOCUMENT
+    assert capsys.readouterr().out == f'{target}: interim report\n'
+
+
+@pytest.mark.parametrize('flags', [{}, {'version': FIRST_ID, 'output': 'report.html'}])
+def test_report_refuses_an_interim_report_with_no_output_or_with_a_version(
+    platform: StubPlatform, run_command: RunCommand, flags: dict[str, str]
+):
+    with pytest.raises(CommandFailed, match='--interim') as refused:
+        run_command(report, id=ID, interim=True, **flags)
+    assert refused.value.fault is Fault.USAGE
+    assert platform.sent == []
+
+
+PART_A, PART_B = EvalRef('fake.part_a'), EvalRef('fake.part_b')
+
+
+def _episode(number: int, eval: EvalRef | None = None, **fields: object) -> SubmissionEpisode:
+    """An episode with its console address, and with `fields` added."""
+    query = '' if eval is None else f'?eval={eval}'
+    return SubmissionEpisode.model_validate({
+        'eval': eval,
+        'number': number,
+        'task': 'stack-the-cubes',
+        'endpoint': 'baseline',
+        'console_url': f'{REQUEST_URL}/episodes/{number}{query}',
+        **fields,
+    })
+
+
+def _episodes(*listed: SubmissionEpisode) -> dict[str, tuple[object, int]]:
+    return {routes.SUBMISSIONS_EPISODES: (SubmissionEpisodesResponse(episodes=list(listed)), 200)}
+
+
+def test_episodes_lists_each_episode_with_its_outcome_its_time_and_its_address(
+    platform: StubPlatform, run_command: RunCommand, capsys: Capture
+):
+    platform.answer_by_route(
+        _episodes(_episode(1, outcome='success', duration_s=12.54), _episode(2), _episode(1, PART_B, outcome='error'))
+    )
+
+    run_command(episodes, id=ID)
+
+    assert capsys.readouterr().out.splitlines() == [
+        f'episode 1 stack-the-cubes baseline success 12.5s {REQUEST_URL}/episodes/1',
+        f'episode 2 stack-the-cubes baseline no-result {REQUEST_URL}/episodes/2',
+        f'episode 1 {PART_B} stack-the-cubes baseline error {REQUEST_URL}/episodes/1?eval={PART_B}',
+    ]
+
+
+def test_episodes_json_prints_the_answer_of_the_platform(
+    platform: StubPlatform, run_command: RunCommand, capsys: Capture
+):
+    answers = _episodes(_episode(1, outcome='success'))
+    platform.answer_by_route(answers)
+    run_command(episodes, id=ID, json=True)
+    printed = SubmissionEpisodesResponse.model_validate_json(capsys.readouterr().out)
+    assert printed == answers[routes.SUBMISSIONS_EPISODES][0]
+
+
+@pytest.mark.parametrize(
+    ('command', 'flags', 'route'),
+    [
+        (episodes, {}, routes.SUBMISSIONS_EPISODES),
+        (open_page, {'episode': 1}, routes.SUBMISSIONS_EPISODES),
+        (report, {'interim': True, 'output': 'report.html'}, routes.SUBMISSIONS_INTERIM_REPORT),
+    ],
+)
+def test_a_missing_route_is_told_apart_from_a_run_that_the_platform_does_not_hold(
+    platform: StubPlatform, run_command: RunCommand, command: object, flags: dict[str, object], route: str
+):
+    no_route = (refusal(ErrorCode.not_found, f'no route {route}'), 404)
+    platform.answer_by_route({route: no_route, routes.SUBMISSIONS_GET: _run()})
+    with pytest.raises(CommandFailed, match='not available: this platform does not') as refused:
+        run_command(command, id=ID, **flags)
+    assert refused.value.fault is Fault.PLATFORM
+
+    no_run = (refusal(ErrorCode.not_found, 'no such submission'), 404)
+    platform.answer_by_route({route: no_run, routes.SUBMISSIONS_GET: no_run})
+    with pytest.raises(CommandFailed, match='no such submission') as refused:
+        run_command(command, id=ID, **flags)
+    assert refused.value.fault is Fault.CALLER
+
+
+@pytest.mark.parametrize(
+    ('listed', 'flags', 'address'),
+    [
+        ([_episode(1), _episode(2)], {}, f'{REQUEST_URL}/episodes/2'),
+        ([_episode(2, PART_A), _episode(2, PART_B)], {'eval': PART_B}, f'{REQUEST_URL}/episodes/2?eval={PART_B}'),
+    ],
+)
+def test_open_opens_an_episode(
+    platform: StubPlatform,
+    run_command: RunCommand,
+    opened: list[str],
+    listed: list[SubmissionEpisode],
+    flags: dict[str, str],
+    address: str,
+):
+    platform.answer_by_route(_episodes(*listed))
+    run_command(open_page, id=ID, episode=2, **flags)
+    assert opened == [address]
+
+
+@pytest.mark.parametrize(
+    ('listed', 'flags', 'message', 'fault'),
+    [
+        ([_episode(1)], {'episode': 7}, 'no episode 7', Fault.CALLER),
+        ([_episode(1, PART_A), _episode(1, PART_B)], {'episode': 1}, f'--eval.*{PART_A}, {PART_B}', Fault.USAGE),
+        ([], {'episode': 1, 'report': True}, 'one page', Fault.USAGE),
+        ([], {'eval': PART_A}, '--episode', Fault.USAGE),
+    ],
+)
+def test_open_refuses_an_episode_that_it_cannot_pick(
+    platform: StubPlatform,
+    run_command: RunCommand,
+    opened: list[str],
+    listed: list[SubmissionEpisode],
+    flags: dict[str, object],
+    message: str,
+    fault: Fault,
+):
+    platform.answer_by_route(_episodes(*listed))
+    with pytest.raises(CommandFailed, match=message) as refused:
+        run_command(open_page, id=ID, **flags)
+    assert refused.value.fault is fault
+    assert opened == []

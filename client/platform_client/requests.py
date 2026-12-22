@@ -99,6 +99,26 @@ class SubmissionReportQuery(BaseModel):
     version: ReportVersionId = Field(min_length=1)
 
 
+class SubmissionInterimReportQuery(BaseModel):
+    """`submissions.interim_report` — the report of a rig plan now. `dark` asks for the dark palette alone."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: SubmissionId
+    dark: bool = False
+
+
+class SubmissionReplayQuery(BaseModel):
+    """`submissions.replay` — the private replay of a run, or of one `episode` of it, by its `number`. `eval` names an
+    eval of a submission of several; None names the first."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: SubmissionId
+    eval: EvalRef | None = None
+    episode: int | None = Field(default=None, gt=0)
+
+
 class RankingsQuery(BaseModel):
     """`rankings.get` — one board by slug."""
 

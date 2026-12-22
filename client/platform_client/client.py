@@ -65,7 +65,9 @@ from platform_client.requests import (
     RegisterRequest,
     SubmissionArtifactsQuery,
     SubmissionGetQuery,
+    SubmissionInterimReportQuery,
     SubmissionListQuery,
+    SubmissionReplayQuery,
     SubmissionReportQuery,
 )
 from platform_client.responses import (
@@ -76,8 +78,10 @@ from platform_client.responses import (
     MeResponse,
     RankingsResponse,
     RegisterResponse,
+    ReplayGrant,
     ResolvedPlan,
     SubmissionCreateResponse,
+    SubmissionEpisodesResponse,
     SubmissionListResponse,
     SubmissionView,
 )
@@ -328,6 +332,46 @@ class PlatformClient:
         `report_versions`, and the last entry is the latest report. An unknown `version` is refused `not_found`."""
         query = SubmissionReportQuery(id=submission_id, version=version)
         return self._send('GET', routes.SUBMISSIONS_REPORT, query=query).text
+
+    def get_interim_report(self, submission_id: SubmissionId, *, dark: bool = False) -> str:
+        """The HTML report of a rig plan from the results that it has now. `dark` gives the dark palette alone, for a
+        page with a dark ground."""
+        query = SubmissionInterimReportQuery(id=submission_id, dark=dark)
+        return self._send('GET', routes.SUBMISSIONS_INTERIM_REPORT, query=query).text
+
+    def list_episodes(self, submission_id: SubmissionId) -> SubmissionEpisodesResponse:
+        """Every episode of a run, each with its outcome, its duration and its pages."""
+        query = SubmissionGetQuery(id=submission_id)
+        return self._get(routes.SUBMISSIONS_EPISODES, SubmissionEpisodesResponse, query=query)
+
+    def get_replay_grant(
+        self, submission_id: SubmissionId, *, eval: EvalRef | None = None, episode: int | None = None
+    ) -> ReplayGrant:
+        """The address of the private replay of a run, or of one `episode` of it, and a grant that `read_replay` takes.
+
+        A 404 says that the caller has no private replay of this run: the replay is public, ended or not built, or the
+        platform has no private replays. A 503 says that the platform is not configured for them. `replay` of the run
+        and of its episodes links a public replay. Call this again when the grant expires.
+        """
+        query = SubmissionReplayQuery(id=submission_id, eval=eval, episode=episode)
+        return self._get(routes.SUBMISSIONS_REPLAY, ReplayGrant, query=query)
+
+    def read_replay(self, grant: ReplayGrant, address: str | None = None) -> bytes:
+        """One file of a private replay: the page at `grant.url`, or the file at `address`, as the page names it.
+
+        The grant goes in a header, over TLS, and to the host of `grant.url` alone. The API key does not go there.
+        """
+        page = httpx.URL(grant.url)
+        file = page if address is None else page.join(address)
+        if (file.scheme, file.host, file.port) != ('https', page.host, page.port):
+            raise ValueError(f'a grant for {page.host} goes to https://{page.netloc.decode()} alone, not to {file}')
+        headers = {AUTH_HEADER: f'Bearer {grant.grant.get_secret_value()}'}
+        response = self._client.get(file, headers=headers, follow_redirects=False)
+        if not response.is_success:
+            raise PlatformError.synthesized(
+                response.status_code, f'{file.host} answered HTTP {response.status_code} for a file of the replay'
+            )
+        return response.content
 
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
         return self._post(routes.SUBMISSIONS_CANCEL, request, CancelResponse)
