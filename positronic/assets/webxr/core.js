@@ -362,6 +362,8 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
 
   // return handles for optional external use
   return {
+    signaling,
+    sendControllers,
     get scene() { return scene; },
     get camera() { return camera; },
     get renderer() { return renderer; },

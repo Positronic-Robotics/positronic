@@ -69,7 +69,19 @@ from .clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
 from .contact import ContactChange, ContactSense
 from .controls import Control, ControlSample
 from .leader import KeyClutch, LeaderArm, LeaderFollow
-from .protocol import EE_POSE, EE_WRENCH, GRIP, JOINTS, STATUS, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
+from .protocol import (
+    EE_POSE,
+    EE_WRENCH,
+    GRIP,
+    JOINTS,
+    STATUS,
+    TASK,
+    VIEW_SIZE,
+    Arms,
+    HelpFields,
+    SessionParams,
+    camera_names,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +318,8 @@ class TrialState:
     valid_until: float | None = None
     # The time until the key clutch holds, 0 while it holds, or None while it is off (`KeyClutch`)
     key_clutch_in: float | None = None
+    # A relative controller can drive one arm without an absolute tracking pose.
+    single_arm_clutch: bool = False
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -624,6 +638,7 @@ class TeleopService:
         self._feed_lock = threading.Lock()
         # The images of the shown camera that the service took. A new one changes the view.
         self._shown_image_count = 0
+        self._single_arm_clutch = False
         # The cameras that the session of this trial sends, from the wait for Ready on
         self._trial_cameras: tuple[str, ...] = ()
         # The camera that the session of this trial names for the headset. ``None`` is the first camera of the run.
@@ -924,6 +939,7 @@ class TeleopService:
             self._takeover_start,
             valid_until,
             self._key_clutch.seconds_left(time.monotonic_ns()) if self.leaders else None,
+            self._single_arm_clutch,
         )
 
     def state(self) -> TrialState:
@@ -978,6 +994,7 @@ class TeleopService:
         self._key_held = False
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
+        self._single_arm_clutch = False
         self._hand_filters, self._follows = {}, {}
         self._operator_position, self._hand_logged_ns = None, {}
         self._free_leaders()
@@ -1309,6 +1326,19 @@ class TeleopService:
         layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
         return HeadsetView(self._stereo_view(stereo.pair, text.lines, text.footer, others), layout)
 
+    def phone_view(self) -> HeadsetView:
+        """The chosen camera with the task and any help request. The phone draws its own controls."""
+        with self._locked():  # The phase, camera and request must agree. Copy one image reference per camera.
+            snapshot = self._view_snapshot()
+        if snapshot.state.phase is not Phase.RUNNING or snapshot.shown is None:
+            return HeadsetView(self._view(None, ()), None)
+        lines: list[str | Badge] = [snapshot.state.task] if snapshot.answered else []
+        if snapshot.help is not None:
+            lines.extend((Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason))
+            if snapshot.help.request.kind is HelpKind.APPROVE:
+                lines.append('Tap Complete for Yes or Give up for No')
+        return HeadsetView(self._view(snapshot.images.get(snapshot.shown), lines), None)
+
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""
         # The state first, because the end of an old dropped trial clears the arms
@@ -1513,6 +1543,12 @@ class TeleopService:
             if self._takeover == {RIGHT: None}:
                 self._takeover_start = time.monotonic_ns()
             self._ready = None
+            self._single_arm_clutch = (
+                not self.leaders
+                and not settings.takeover
+                and settings.arms is Arms.ONE
+                and settings.operator_position is not None
+            )
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             self._stereo_camera = settings.stereo_camera
             self._remote = settings.remote

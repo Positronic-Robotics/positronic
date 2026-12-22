@@ -102,7 +102,7 @@
     </div>
 
     <script type="module">
-      import { controllerSample, startXRApp } from '/core.js';
+      import { ControllerChannel, controllerSample, startXRApp } from '/core.js';
       import { hold, startTouch } from '/touch.js';
       let touch = null;
 
@@ -280,13 +280,14 @@
       }
 
       // Boot using shared core
-      const app = startXRApp({ onInit, onFrame });
+      const controllerChannel = new ControllerChannel();
+      const app = startXRApp({ onInit, onFrame, controllerChannel });
       const { setGrip, releaseSlider } = setupSlider();
       const releaseAll = setupButtons(setGrip, releaseSlider);
       document.getElementById('useTouch').onclick = () => {
         if (touch) return;
         touch = startTouch(app, {
-          buttons, presses, setGrip, trigger: BUTTON.trigger, releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE,
+          controllerChannel, buttons, presses, setGrip, trigger: BUTTON.trigger, releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE,
         });
       };
     </script>

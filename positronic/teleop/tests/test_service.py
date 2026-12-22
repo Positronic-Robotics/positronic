@@ -3353,6 +3353,66 @@ def test_the_headset_shows_the_other_cameras_in_a_column_beside_the_main_camera(
         connection.close()
 
 
+def test_the_phone_shows_only_the_selected_camera_and_counts_its_source_images(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
+    _readied_connection(service, socket_path, connect, session_query(cameras=cameras))
+    bridge = command._Bridge(service, frontend=webxr.Frontend.PHONE)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    now = [0.0]
+    clock = cast(pimm.Clock, types.SimpleNamespace(now=lambda: now[0]))
+    loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), clock)
+    exterior = np.full((48, 64, 3), 200, np.uint8)
+    wrist = np.full((48, 64, 3), 50, np.uint8)
+    for selected, images in [
+        (keys.EXTERIOR_IMAGE, {keys.EXTERIOR_IMAGE: exterior, keys.WRIST_IMAGE: wrist}),
+        (keys.EXTERIOR_IMAGE, {keys.WRIST_IMAGE: wrist}),
+        (keys.WRIST_IMAGE, {keys.EXTERIOR_IMAGE: exterior}),
+        (keys.WRIST_IMAGE, {keys.WRIST_IMAGE: wrist}),
+    ]:
+        service.choose_camera(selected)
+        service.take_images(images)
+        now[0] += 1
+        next(loop)
+    assert [state['shown_image_count'] for _, state in sent.emitted] == [1, 1, 1, 2]
+    for (_, view), image in zip(views.emitted, (exterior, exterior, wrist, wrist), strict=True):
+        np.testing.assert_array_equal(view, image, 'the phone shows only the selected camera, with no headset prompts')
+
+
+@pytest.mark.parametrize(
+    ('settings', 'allowed'),
+    [({}, True), ({'takeover': True}, False), ({'arms': 'BIMANUAL'}, False), ({'operator_position': None}, False)],
+)
+def test_only_one_arm_with_a_clutch_allows_touch(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    settings: dict[str, Any],
+    allowed: bool,
+):
+    connection = connect(socket_path, session_query(**settings))
+    _until_phase(service, Phase.READY_WAIT)
+    assert service.state().single_arm_clutch is allowed
+    service.cancel_ready_wait()
+    connection.close()
+
+
+def test_touch_cannot_drive_a_leader_arm(socket_path: Path, connect: Callable[..., TeleopConnection]):
+    with TeleopService(
+        ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, leaders={None: _Leader(np.zeros(6))}
+    ) as service:
+        connection = connect(socket_path)
+        _until_phase(service, Phase.READY_WAIT)
+        assert not service.state().single_arm_clutch
+        service.cancel_ready_wait()
+        connection.close()
+
+
 def _stereo_pair(left: int, right: int) -> np.ndarray:
     """A stereo pair of two grey eyes of 320x240, each with its own level of blue."""
     return np.hstack([np.full((240, 320, 3), (120, 120, level), np.uint8) for level in (left, right)])
@@ -3373,6 +3433,13 @@ def _stereo_trial(
         connection.frame({**FRAME_REQUEST, **images})
         yield service, connection
         connection.close()
+
+
+def test_the_phone_shows_the_left_eye_of_the_stereo_camera(socket_path: Path, connect: Callable[..., TeleopConnection]):
+    with _stereo_trial(socket_path, connect) as (service, _):
+        view = service.phone_view()
+        assert view.stereo is None and view.image.shape == (240, 320, 3)
+        assert view.image[120, 160, 2] == 200
 
 
 def test_the_headset_shows_the_two_eyes_of_the_stereo_camera_side_by_side_with_the_column(
@@ -4568,11 +4635,16 @@ def test_the_phone_page_reads_fields_of_the_page_state():
     assert set(re.findall(r"'(\w+)'", fields)) <= set(command.PageState.__dataclass_fields__)
 
 
-def test_the_headset_page_names_the_routes_the_page_state_fields_the_phases_and_the_input_fields_of_the_service():
+def test_the_pages_name_the_routes_the_page_state_fields_and_the_input_fields_of_the_service():
     page = Path(package_assets_path('assets/webxr/index.html')).read_text()
+    phone = Path(package_assets_path('assets/webxr_phone/index.html')).read_text()
+    touch = Path(package_assets_path('assets/webxr_phone/touch.js')).read_text()
     routes_and_inputs = [STATE_PATH, INPUT_PATH, command.HEADSET_CAMERA, command.TEXT_ONLY, command.TASK_HIDDEN]
-    contract = [*routes_and_inputs, *command.PageState.__dataclass_fields__, *Phase]
+    phone_only = {'single_arm_clutch', 'shown_image_count'}
+    contract = [*routes_and_inputs, *(command.PageState.__dataclass_fields__.keys() - phone_only), *Phase]
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
+    assert all(f"'{name}'" in touch for name in (INPUT_PATH, command.HEADSET_CAMERA))
+    assert all(f"'{name}'" in phone for name in phone_only)
 
 
 def test_the_headset_page_reads_each_field_of_the_stereo_layout():
@@ -4666,6 +4738,317 @@ def _run_page_module(module: str, script: str, data: object) -> Any:
         check=True,
     )
     return json.loads(node.stdout)
+
+
+# Drive the phone module with a clock, a video frame callback and a socket that records its controller messages.
+_PHONE = (
+    _CORE_JS_STAND_INS
+    + """
+    import { readFileSync } from 'node:fs';
+    const page = readFileSync(new URL('../webxr_phone/index.html', coreUrl), 'utf8');
+    register('data:text/javascript,' + encodeURIComponent(`
+      const modules = {
+        '/core.js': '${coreUrl}',
+        '/webrtc-video.js': '${new URL('webrtc-video.js', coreUrl)}',
+        '/touch.js': '${new URL('../webxr_phone/touch.js', coreUrl)}',
+      };
+      export async function resolve(specifier, context, next) {
+        if (specifier in modules) return { url: modules[specifier], shortCircuit: true };
+        return next(specifier, context);
+      }`));
+    const sent = [];
+    let socket;
+    const record = text => sent.push(JSON.parse(text).controllers.right);
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      bufferedAmount = 0;
+      constructor() { socket = this; }
+      send = record;
+      addEventListener() {}
+    };
+    globalThis.RTCRtpReceiver = {};
+    const channels = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel(label) {
+        return channels[label] = { readyState: 'open', bufferedAmount: 0, send: record };
+      }
+      createOffer() { return new Promise(() => {}); }
+    };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.screen = { orientation: { angle: 0 } };
+    let now = 0, tick, poll, paint;
+    globalThis.performance = { now: () => now };
+    globalThis.setInterval = fn => { tick = fn; };
+    globalThis.setTimeout = fn => { poll = fn; };
+    const state = {
+      phase: 'ready_wait', single_arm_clutch: true, control: false, tracked: true,
+      shown: 'main', cameras: ['main', 'wrist'], shown_image_count: 0,
+    };
+    globalThis.fetch = async () => ({ok: true, json: async () => ({...state})});
+    const elements = {};
+    const get = id => elements[id] ??= {
+      classList: {add() {}, remove() {}, toggle() {}}, style: {}, dataset: {},
+      setPointerCapture() {}, getBoundingClientRect: () => ({left: 0, top: 0, width: 100, height: 100}),
+      setAttribute(k, v) { this[k] = v; }, getAttribute(k) { return this[k]; },
+      querySelector: get, querySelectorAll: () => ['up','down','tilt','openGrip','closeGrip'].map(get),
+      replaceChildren(...children) { this.children = children; },
+      requestVideoFrameCallback(fn) { paint = fn; },
+    };
+    globalThis.window = Object.assign(new EventTarget(), {
+      RTCPeerConnection, DeviceOrientationEvent: class {}, location: {protocol: 'http:', host: 'page', hash: ''},
+    });
+    globalThis.document = Object.assign(new EventTarget(), {
+      body: get('body'), getElementById: get, createElement: () => get(Symbol()), querySelector: () => null,
+    });
+    const code = page.split('<script type="module">')[1].split('</script>')[0];
+    await import('data:text/javascript,' + encodeURIComponent(code));
+    socket.onmessage({data: JSON.stringify({webrtc: {type: 'ice_servers', iceServers: []}})});
+    get('useTouch').onclick();
+    const step = async (changes = {}, painted = true) => {
+      now += 125;
+      Object.assign(state, changes);
+      await poll();
+      if (painted) paint(now);
+      tick();
+      return sent.at(-1);
+    };
+    const point = (pointerId, clientX) => ({pointerId, clientX, clientY: 50});
+    const start = async () => {
+      await step();
+      await step({phase: 'running'});
+      await step({shown_image_count: 1});
+    };
+"""
+)
+
+
+@needs_node
+def test_touch_waits_for_a_new_source_image_and_video_frame_after_each_camera_or_phase_change():
+    script = (
+        _PHONE
+        + """
+        const enabled = [];
+        const check = async (...args) => { await step(...args); enabled.push(!get('btnA').disabled); };
+        await check();
+        await check({phase: 'running', shown_image_count: 3});
+        await check({shown_image_count: 4}, false);
+        await check();
+        await check({shown: 'wrist', shown_image_count: 5});
+        await check();
+        await check({shown_image_count: 6});
+        for (let i = 0; i < 5; i++) await step({control: true});
+        await check();
+        const released = sent.at(-1) === null;
+        await check({shown_image_count: 7});
+        await check({control: false});
+        console.log(JSON.stringify({enabled, released}));
+    """
+    )
+    result = _run_page_module('core.js', script, [])
+    assert result['enabled'] == [False, False, False, True, False, False, True, False, False, True]
+    assert result['released']
+
+
+@needs_node
+def test_only_a_new_give_up_hold_reaches_the_service_while_video_is_frozen():
+    script = (
+        _PHONE
+        + """
+        await start();
+        get('btnA').onpointerdown(point(0, 0));
+        await step();
+        get('btnA').onpointerup(point(0, 0));
+        await step({control: true});
+        get('up').onpointerdown(point(1, 0));
+        for (let i = 0; i < 3; i++) await step();
+        const last = sent.at(-1);
+        get('btnA').onpointerdown(point(2, 0));
+        get('btnB').onpointerdown(point(3, 0));
+        get('closeGrip').onpointerdown(point(4, 0));
+        get('btnCancel').onpointerdown(point(5, 0));
+        const released = await step();
+        const waiting = await step();
+        const paused = await step({control: false, tracked: false});
+        const disabled = ['btnA', 'btnB', 'closeGrip', 'up', 'btnCancel'].map(id => get(id).disabled);
+        get('btnA').onpointerdown(point(6, 0));
+        get('btnB').onpointerdown(point(7, 0));
+        get('btnCancel').onpointerdown(point(8, 0));
+        const held = [];
+        for (let i = 0; i <= 8; i++) held.push(await step());
+        const blocked = await step({control: true});
+        console.log(JSON.stringify({last, released, waiting, paused, disabled, held, blocked}));
+    """
+    )
+    result = _run_page_module('core.js', script, [])
+    assert result['released'] is result['waiting'] is result['blocked'] is None
+    assert result['disabled'] == [True, True, True, True, False]
+    assert result['paused']['position'] == result['last']['position']
+    assert not any(result['paused']['buttons'])
+    buttons = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    controls = ControlMap(1.0)
+    counts = (0,) * len(result['last']['presses'])
+    controls.observe(buttons.sample(ControllerButtons(counts, counts)), 0)
+    events = []
+    # A service that missed the last Control sample must not receive that press after the pause.
+    for i, sample in enumerate([result['paused'], *result['held']]):
+        assert sample['position'] == result['last']['position']
+        assert sample['buttons'][Button.TRIGGER] == sample['buttons'][Button.A] == sample['buttons'][Button.B] == 0
+        pressed = ControllerButtons(tuple(sample['buttons']), tuple(sample['presses']))
+        events.extend(controls.events(buttons.sample(pressed), i * 125_000_000))
+    assert events == [Event.GIVE_UP]
+
+
+@needs_node
+def test_a_state_request_from_before_the_release_cannot_enable_give_up():
+    script = (
+        _PHONE
+        + """
+        await start();
+        for (let i = 0; i < 5; i++) await step({control: true});
+        state.control = false;
+        const delayed = poll();
+        now += 125;
+        tick();
+        await delayed;
+        tick();
+        const pending = sent.at(-1);
+        const disabled = get('btnCancel').disabled;
+        await step();
+        console.log(JSON.stringify({pending, disabled, enabled: !get('btnCancel').disabled}));
+    """
+    )
+    assert _run_page_module('core.js', script, []) == {'pending': None, 'disabled': True, 'enabled': True}
+
+
+@needs_node
+def test_a_second_finger_changes_the_grip_while_the_first_steers():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({control: true});
+        get('pad').onpointerdown(point(1, 100));
+        get('gripSlider').onpointerdown(point(2, 85));
+        const first = await step();
+        get('pad').onpointerup(point(1, 100));
+        get('gripSlider').onpointermove(point(2, 50));
+        const second = await step();
+        get('gripSlider').onpointercancel(point(2, 50));
+        get('gripSlider').onpointermove(point(2, 15));
+        const third = await step();
+        console.log(JSON.stringify([first, second, third]));
+    """
+    )
+    first, second, third = _run_page_module('core.js', script, [])
+    assert first['position'][0] > 0
+    assert first['position'] == second['position'] == third['position']
+    assert [sample['buttons'][Button.TRIGGER] for sample in (first, second, third)] == pytest.approx([1, 0.5, 0.5])
+
+
+@needs_node
+def test_tilt_uses_the_angle_of_each_hold_as_neutral_and_stops_on_release():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({control: true});
+        const tilt = gamma => window.dispatchEvent(Object.assign(new Event('deviceorientation'), {beta: 20, gamma}));
+        get('tilt').onpointerdown(point(1, 0));
+        tilt(10);
+        const neutral = await step();
+        tilt(30);
+        const moved = await step();
+        get('tilt').onpointerup(point(1, 0));
+        tilt(40);
+        const stopped = await step();
+        get('tilt').onpointerdown(point(2, 0));
+        tilt(40);
+        const next = await step();
+        console.log(JSON.stringify([neutral, moved, stopped, next].map(s => s.position)));
+    """
+    )
+    neutral, moved, stopped, next_hold = _run_page_module('core.js', script, [])
+    assert neutral == [0, 0, 0]
+    assert moved[0] > 0 and moved == stopped == next_hold
+
+
+@needs_node
+@pytest.mark.parametrize('blocked', ['socket', 'controllers'])
+def test_a_blocked_connection_gets_no_more_messages_and_no_press_on_recovery(blocked: str):
+    script = (
+        _PHONE
+        + """
+        await start();
+        let input = '';
+        for await (const chunk of process.stdin) input += chunk;
+        const blocked = JSON.parse(input) === 'socket' ? socket : channels.controllers;
+        const before = sent.length;
+        get('btnA').onpointerdown(point(1, 0));
+        blocked.bufferedAmount = 4096;
+        await step();
+        get('btnA').onpointerdown(point(2, 0));
+        await step();
+        const queued = sent.length - before;
+        blocked.bufferedAmount = 0;
+        await step();
+        const sample = await step({shown_image_count: 2});
+        console.log(JSON.stringify({queued, sample}));
+    """
+    )
+    result = _run_page_module('core.js', script, blocked)
+    assert result['queued'] == 0
+    assert result['sample']['presses'][Button.A] == result['sample']['buttons'][Button.A] == 0
+
+
+@needs_node
+def test_a_lost_controller_channel_releases_touch_and_requires_a_new_press_on_the_socket():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({control: true});
+        get('btnA').onpointerdown(point(1, 0));
+        channels.controllers.readyState = 'closed';
+        const release = await step();
+        const waiting = await step({shown_image_count: 2});
+        const idle = await step({control: false});
+        get('btnA').onpointerdown(point(2, 0));
+        const pressed = await step();
+        console.log(JSON.stringify({release, waiting, idle, pressed}));
+    """
+    )
+    result = _run_page_module('core.js', script, [])
+    assert result['release'] is result['waiting'] is None
+    assert result['idle']['presses'][Button.A] == result['idle']['buttons'][Button.A] == 0
+    assert result['pressed']['presses'][Button.A] == result['pressed']['buttons'][Button.A] == 1
+
+
+@needs_node
+def test_a_blur_releases_the_controller_and_cancels_old_touches():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({control: true});
+        get('up').onpointerdown(point(1, 0));
+        get('gripSlider').onpointerdown(point(2, 85));
+        const moving = await step();
+        window.dispatchEvent(new Event('blur'));
+        const blurred = await step({control: false, shown_image_count: 2});
+        window.dispatchEvent(new Event('focus'));
+        await step({shown_image_count: 3});
+        await step({control: true});
+        get('gripSlider').onpointermove(point(2, 15));
+        const restored = await step();
+        console.log(JSON.stringify({moving, blurred, restored}));
+    """
+    )
+    result = _run_page_module('core.js', script, [])
+    assert result['moving']['position'][1] > 0
+    assert result['blurred'] is None
+    assert result['moving'] == result['restored']
 
 
 def _bend_quest_trigger(cases: list[dict]) -> list[list[float]]:
@@ -5971,6 +6354,8 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'hold_sec': HOLD_SEC,
         'valid_until': None,
         'stereo': None,
+        'single_arm_clutch': False,
+        'shown_image_count': 0,
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str

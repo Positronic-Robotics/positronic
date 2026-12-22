@@ -561,13 +561,12 @@ class _ControllerStream:
 class WebXR(pimm.ControlSystem):
     """WebXR server for a headset or a phone AR controller.
 
-    Serves a single frontend at a time and streams controller/pose data back to the application. The headset page gets
-    the frames of ``frame`` as a WebRTC video track, and sends its controller messages on the data channel
-    ``CONTROLLER_CHANNEL`` of the same connection while the channel is open, else on ``/ws``. The phone page has no
-    video, and sends them on ``/ws``.
+    Serves one frontend at a time. The headset and touch pages get ``frame`` as a WebRTC video track. They send
+    controller messages on ``CONTROLLER_CHANNEL`` of that connection while the channel is open, else on ``/ws``.
+    Phone pose tracking sends its messages on ``/ws`` without video.
 
     Important for iPhone
-    - Use a WebXR-capable browser (XR Browser recommended).
+    - For pose tracking, use a WebXR-capable browser. Touch controls need WebRTC and video frame callbacks.
     - For development, use HTTP (`use_https=False`). XR Browser on iOS blocks self-signed
       HTTPS and may not allow proceeding to an untrusted site, which also
       blocks the `wss://` WebSocket.
@@ -590,8 +589,9 @@ class WebXR(pimm.ControlSystem):
                             controllers whose ``buzz`` count grew since the last controller message. It names a
                             controller once, also when its count grew by more than one. A reply on the channel has
                             the ``buzz`` counts of each hand
-    - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`,
+    - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`, `/webrtc-video.js`
+    - Phone-only: `/touch.js`, `/touch.css`
+    - Headset-only: `/video-player.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`,
       `/trial-cue.js`, `/service-link.js`
 
     Parameters
@@ -740,17 +740,19 @@ class WebXR(pimm.ControlSystem):
             self.page_input.emit(body)
             return JSONResponse({})
 
-        scripts = ['three.min.js', 'webxr-button.js', 'core.js']
+        scripts = ['three.min.js', 'webxr-button.js', 'core.js', 'webrtc-video.js']
         if self.frontend is Frontend.HEADSET:
             scripts += [
                 'video-player.js',
-                'webrtc-video.js',
                 'quest-trigger.js',
                 'press-count.js',
                 'haptics.js',
                 'trial-cue.js',
                 'service-link.js',
             ]
+        else:
+            for asset in ('touch.js', 'touch.css'):
+                app.get(f'/{asset}')(self._file_route(utils.package_assets_path(f'assets/webxr_phone/{asset}')))
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 

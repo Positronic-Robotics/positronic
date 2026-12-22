@@ -42,7 +42,7 @@ function gravity(event) {
 }
 
 export function startTouch({ signaling, sendControllers }, controls) {
-  const { buttons, presses, setGrip, trigger, releaseAll, releaseSlider, fields, phases } = controls;
+  const { controllerChannel, buttons, presses, setGrip, trigger, releaseAll, releaseSlider, fields, phases } = controls;
   const get = id => document.getElementById(id);
   const root = get('touch'), video = root.querySelector('video'), notice = root.querySelector('.notice');
   if (!window.RTCPeerConnection || !video.requestVideoFrameCallback) {
@@ -52,7 +52,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
   const pad = get('pad'), knob = pad.querySelector('i'), tilt = get('tilt');
   root.hidden = false;
   document.body.classList.add('touch');
-  new WebRTCVideo(signaling, video);
+  new WebRTCVideo(signaling, video, controllerChannel);
   let frameAt = -Infinity;
   function painted(time) {
     frameAt = time;
@@ -140,7 +140,11 @@ export function startTouch({ signaling, sendControllers }, controls) {
   let socket = signaling.socket, blurred = false, sending = null, waitingForOff = true;
   let releasedAt = -Infinity;
   let sentGrip = buttons[trigger], releasePending = false;
-  const connected = () => signaling.isOpen && signaling.socket.bufferedAmount < 2048;
+  const activeChannel = () => controllerChannel.isOpen ? controllerChannel.channel : null;
+  let channel = activeChannel();
+  // A busy data channel drops the next sample, which can contain the release.
+  const connected = () => signaling.isReady && signaling.socket.bufferedAmount < 2048 &&
+    !activeChannel()?.bufferedAmount;
   function sendRelease() {
     if (releasePending && connected()) {
       sendControllers({ right: null, left: null });
@@ -223,7 +227,10 @@ export function startTouch({ signaling, sendControllers }, controls) {
     let pause = '';
     const running = state[fields.phase] === phases.running;
     const stalled = running && (now - imageAt >= VIEW_TIMEOUT_MS || now - frameAt >= VIEW_TIMEOUT_MS);
-    if (!connected() || socket !== signaling.socket || elapsed > 250) {
+    const previousChannel = channel;
+    channel = activeChannel();
+    const lostChannel = previousChannel !== null && previousChannel !== channel;
+    if (!connected() || socket !== signaling.socket || lostChannel || elapsed > 250) {
       socket = signaling.socket;
       interrupt();
       pause = 'Paused · waiting for connection';
