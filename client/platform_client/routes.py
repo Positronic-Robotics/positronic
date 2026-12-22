@@ -18,6 +18,7 @@ SUBMISSIONS_LIST = f'{API_PREFIX}/submissions.list'
 SUBMISSIONS_GET = f'{API_PREFIX}/submissions.get'
 SUBMISSIONS_CANCEL = f'{API_PREFIX}/submissions.cancel'
 SUBMISSIONS_ARTIFACTS = f'{API_PREFIX}/submissions.artifacts'
+SUBMISSIONS_REPORT = f'{API_PREFIX}/submissions.report'
 RANKINGS_GET = f'{API_PREFIX}/rankings.get'
 RANKINGS_LIST = f'{API_PREFIX}/rankings.list'
 # The published leaderboards. Every one of these routes needs no key.

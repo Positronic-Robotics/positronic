@@ -94,6 +94,9 @@ TransactionKey = NewType('TransactionKey', str)
 # memberships and refuses one it does not know.
 OrgSlug = NewType('OrgSlug', str)
 
+# One delivered report of a run, as the platform names it.
+ReportVersionId = NewType('ReportVersionId', str)
+
 PurchaseId = NewType('PurchaseId', str)
 PackageId = NewType('PackageId', str)
 # The code of a credit coupon, as its mail gives it.
