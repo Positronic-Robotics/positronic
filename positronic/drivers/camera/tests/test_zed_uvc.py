@@ -354,8 +354,6 @@ POWER_ON_CONTROLS = {'hue_automatic': True}
 # The start of the exposure of the first frame, on the monotonic clock, in microseconds
 EXPOSED_AT_US = 5_000_000
 FRAME_US = 33_333
-# The zero bytes at the start of a torn frame, as a ZED 2i sent it at 2560x720
-ZERO_FILL_BYTES = 14_336
 
 
 class FakeControl:
@@ -380,7 +378,7 @@ class FakeDevice:
     """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high.
 
     The n-th read carries the n-th of ``flags``, and 0 after them. Its exposure starts n frames after the first.
-    The reads in ``torn_reads``, counted from 0, send ``frame`` as `_torn` gives it.
+    The reads in ``torn_reads``, counted from 0, send ``frame`` as `_torn_frame` gives it.
     """
 
     def __init__(
@@ -416,10 +414,18 @@ class FakeDevice:
     def set_fps(self, buffer_type, fps: int) -> None:
         pass
 
+    def _torn_frame(self) -> np.ndarray:
+        """``frame`` as a ZED can send it after a frame that lost USB data: zero bytes, then the start of ``frame``."""
+        # A ZED 2i sent this many zero bytes at 2560x720
+        zero_fill_bytes = 14_336
+        torn = np.roll(self.frame, zero_fill_bytes)
+        torn.reshape(-1)[:zero_fill_bytes] = 0
+        return torn
+
     def read(self, timeout: float | None) -> types.SimpleNamespace:
         width, height = self.size
         exposed_us = EXPOSED_AT_US + self.reads * FRAME_US
-        frame = _torn(self.frame) if self.reads in self.torn_reads else self.frame
+        frame = self._torn_frame() if self.reads in self.torn_reads else self.frame
         self.reads += 1
         return types.SimpleNamespace(
             data=frame.tobytes(),
@@ -451,13 +457,6 @@ def _yuyv(height: int, width: int, y: int, u: int, v: int) -> np.ndarray:
     frame[:, 0::2, 1] = u
     frame[:, 1::2, 1] = v
     return frame
-
-
-def _torn(frame: np.ndarray) -> np.ndarray:
-    """``frame`` as a ZED can send it after a frame that lost USB data: zero bytes, then the start of ``frame``."""
-    torn = np.roll(frame, ZERO_FILL_BYTES)
-    torn.reshape(-1)[:ZERO_FILL_BYTES] = 0
-    return torn
 
 
 @pytest.fixture(autouse=True)
