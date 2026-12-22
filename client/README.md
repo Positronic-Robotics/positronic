@@ -182,6 +182,16 @@ the task cannot have as clutter: an object of the task, an object that a noun of
 or an object that the operator cannot put back on the table fast. The refusal names the task and the object.
 `resolved` lists the named objects first in `clutter_objects`, then the drawn objects.
 
+`prompt` on a task sets the instruction that the policy gets in each episode of that task, in place of the
+instruction of the catalogue task. Only a task states it, not the plan and not an endpoint. The operator sets the
+table up as the catalogue task states, and the task keeps its catalogue id, its item count and its scoring. The
+platform removes outer spaces, and a prompt has 1 to 500 characters. Each episode records the prompt as its
+`task`. Write a prompt that names the objects of the task: the clutter draw leaves out each kit object that a noun
+of the prompt names, and `submissions.create` refuses a plan `bad_request` when `clutter_objects` names such an
+object. `resolved` states the `instruction` that the policy gets in each task. A plan on a simulator states no prompt, because
+the simulator gives the policy the instruction of its own task. A leaderboard does not admit a run of a plan that
+states a prompt, so one task keeps one instruction on a board.
+
 An endpoint's cap and preset take the same order as its count: the entry on the task, then the plan
 endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
 each with its own episode window, in one random episode order. A task or the plan still states a cap and
