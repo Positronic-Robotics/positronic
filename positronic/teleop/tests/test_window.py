@@ -1,6 +1,9 @@
 import io
+import json
 import re
+import shutil
 import socket
+import subprocess
 import time
 from unittest.mock import ANY
 from urllib.parse import urlencode
@@ -23,6 +26,7 @@ from positronic.teleop import protocol
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import Button, Phase, TeleopService
 from positronic.teleop.stereo import STEREO_PATH, StereoSwitch
+from positronic.teleop.tests.conftest import TeleopConnection
 from positronic.teleop.window import STATIC_DIR, Window, WindowStatus, window_app
 from positronic.tests.testing_inference import free_port
 
@@ -67,6 +71,7 @@ def test_the_window_says_when_no_trial_waits(window):
         'tracked': False,
         'clutch_key': False,
         'clutch_in': None,
+        'keys': False,
         'lines': ['Waiting for a trial'],
     }
 
@@ -118,6 +123,113 @@ def test_the_clutch_key_with_no_trial_that_leader_arms_drive_is_refused(window: 
     answer = window.post('/clutch')
     assert answer.status_code == 409
     assert answer.json()['detail'] == 'no trial that leader arms drive runs'
+
+
+@pytest.fixture
+def key_window(service: TeleopService) -> TestClient:
+    """The window of a run whose controls come from the keys of the window."""
+    return TestClient(window_app(service, keys=True), base_url='http://127.0.0.1:5006')
+
+
+def _keys(window: TestClient, *down: str, confirm: int = 0, cancel: int = 0) -> None:
+    """Send the window keys that are ``down`` and the press count of each control."""
+    answer = window.post('/keys', json={'down': list(down), 'presses': {'confirm': confirm, 'cancel': cancel}})
+    assert answer.status_code == 200, answer.text
+
+
+def test_a_press_of_enter_is_ready_and_a_hold_of_enter_completes_the_trial(
+    key_window: TestClient, waiting: TeleopConnection
+):
+    _keys(key_window)
+    _keys(key_window, 'confirm', confirm=1)
+    waiting.wait_open()
+    _keys(key_window, confirm=1)
+    _keys(key_window, 'confirm', confirm=2)
+    time.sleep(0.3)
+    _keys(key_window, 'confirm', confirm=2)
+    assert waiting.frame(FRAME_REQUEST)[END] == PolicyEnd.COMPLETE.value
+
+
+def test_a_hold_of_escape_gives_up_the_trial(key_window: TestClient, waiting: TeleopConnection):
+    _keys(key_window)
+    _keys(key_window, 'confirm', confirm=1)
+    waiting.wait_open()
+    _keys(key_window, confirm=1)
+    _keys(key_window, 'cancel', confirm=1, cancel=1)
+    time.sleep(0.3)
+    _keys(key_window, 'cancel', confirm=1, cancel=1)
+    assert waiting.frame(FRAME_REQUEST)[END] == PolicyEnd.GIVE_UP.value
+
+
+def test_a_press_of_escape_cancels_a_trial_that_waits_for_ready(key_window: TestClient, waiting: TeleopConnection):
+    _keys(key_window)
+    _keys(key_window, 'cancel', cancel=1)
+    with pytest.raises(RuntimeError, match='cancelled the trial'):
+        waiting.wait_open()
+
+
+def test_a_page_that_loads_again_counts_from_zero(key_window: TestClient, waiting: TeleopConnection):
+    _keys(key_window, confirm=3)
+    _keys(key_window)
+    assert key_window.get('/status').json()['phase'] == 'ready_wait'
+    _keys(key_window, 'confirm', confirm=1)
+    waiting.wait_open()
+
+
+def test_the_window_takes_no_keys_when_another_device_gives_the_controls(window: TestClient):
+    assert window.get('/status').json()['keys'] is False
+    assert window.post('/keys', json={'down': [], 'presses': {}}).status_code == 404
+
+
+def _window_key_samples(events: list[list]) -> list[dict]:
+    """The `/keys` body of the window page after each of ``events``: a key down as ``['down', key, repeat]``, a key up
+    as ``['up', key]``, or a loss of the focus as ``['blur']``."""
+    script = """
+    const { WindowKeys } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const keys = new WindowKeys();
+    const take = {
+      down: (key, repeat) => keys.press(key, repeat),
+      up: (key) => keys.release(key),
+      blur: () => keys.releaseAll(),
+    };
+    console.log(JSON.stringify(JSON.parse(input).map(([kind, ...args]) => (take[kind](...args), keys.sample()))));
+    """
+    node = subprocess.run(
+        ['node', '--input-type=module', '-e', script, (STATIC_DIR / 'window-keys.js').as_uri()],
+        input=json.dumps(events),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(node.stdout)
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+def test_the_page_sends_enter_as_confirm_and_escape_as_cancel_and_counts_no_repeat_as_a_press():
+    samples = _window_key_samples([
+        ['down', 'Enter', False],
+        ['down', 'Enter', True],
+        ['down', 'a', False],
+        ['up', 'Enter'],
+        ['down', 'Escape', False],
+        ['blur'],
+    ])
+    assert samples == [
+        {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': [], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': ['cancel'], 'presses': {'confirm': 1, 'cancel': 1}},
+        {'down': [], 'presses': {'confirm': 1, 'cancel': 1}},
+    ]
+
+
+def test_the_window_serves_the_keys_module_of_its_page(window: TestClient):
+    answer = window.get('/window-keys.js')
+    assert answer.status_code == 200
+    assert answer.headers['content-type'].startswith('text/javascript')
 
 
 def test_a_page_on_another_site_cannot_cancel_a_trial(window, waiting):
@@ -200,6 +312,7 @@ def test_a_policy_that_leaves_mid_trial_leaves_no_old_task_in_the_window(window,
         'tracked': ANY,
         'clutch_key': False,
         'clutch_in': None,
+        'keys': False,
         'lines': ['Waiting for a trial'],
     }
 
@@ -226,6 +339,7 @@ def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(win
         'tracked': ANY,
         'clutch_key': False,
         'clutch_in': None,
+        'keys': False,
         'lines': ['Waiting for a trial'],
     }
 

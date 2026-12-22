@@ -33,11 +33,14 @@
   <button id="cancel" disabled>Cancel</button>
   <div id="error"></div>
   <div id="cameras"></div>
-  <script>
+  <script type="module">
+    import { WindowKeys } from '/window-keys.js';
+
     const ROUTES = {
       status: '/status',
       cancel: '/cancel',
       clutch: '/clutch',
+      keys: '/keys',
       camera: (name) => `/camera/${encodeURIComponent(name)}.jpg`,
     };
     const PHASE = { idle: 'idle', headsUp: 'heads_up', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
@@ -51,7 +54,7 @@
     // The fields of `/status`, as the server names them. `parseStatus` reads them once.
     const STATUS_FIELD = {
       phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked', lines: 'lines',
-      clutchKey: 'clutch_key', clutchIn: 'clutch_in',
+      clutchKey: 'clutch_key', clutchIn: 'clutch_in', keys: 'keys',
     };
     function parseStatus(json) {
       return Object.fromEntries(Object.entries(STATUS_FIELD).map(([name, field]) => [name, json[field]]));
@@ -122,9 +125,36 @@
       }
     }
 
+    const windowKeys = new WindowKeys();
+    let keysOn = false;
+    let keysSending = false;
+    let keysChanged = false;
+    // Send the keys now, or after the send in flight, so the service takes them in order.
+    async function sendKeys() {
+      if (!keysOn) return;
+      if (keysSending) {
+        keysChanged = true;
+        return;
+      }
+      keysSending = true;
+      try {
+        const body = JSON.stringify(windowKeys.sample());
+        await fetch(ROUTES.keys, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      } catch (e) {
+        // The next send tries again, and the service sees the gap as a silence.
+      } finally {
+        keysSending = false;
+      }
+      if (keysChanged) {
+        keysChanged = false;
+        sendKeys();
+      }
+    }
+
     async function poll() {
       try {
         const status = parseStatus(await (await fetch(ROUTES.status)).json());
+        keysOn = status.keys;
         render(status);
         showCameras(status.cameras);
       } catch (e) {
@@ -140,7 +170,20 @@
         event.preventDefault();
         post(ROUTES.clutch);
       }
+      if (keysOn && windowKeys.press(event.key, event.repeat)) {
+        event.preventDefault();
+        sendKeys();
+      }
     });
+    document.addEventListener('keyup', (event) => {
+      if (windowKeys.release(event.key)) sendKeys();
+    });
+    window.addEventListener('blur', () => {
+      windowKeys.releaseAll();
+      sendKeys();
+    });
+    // The service stops the arms when the keys go silent, so the page sends them also with no change
+    setInterval(sendKeys, 100);
     poll();
   </script>
 </body>

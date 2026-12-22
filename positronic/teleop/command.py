@@ -20,6 +20,7 @@ from positronic_model_server.server_wire import ServedAddress, ServedHostPort
 import pimm
 import positronic.cfg.webxr
 from positronic import geom
+from positronic.drivers.roboarm.command import ControlModeType
 from positronic.drivers.webxr import WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
@@ -28,7 +29,7 @@ from .clutch import CONTROLLER_AXES
 from .controls import Control
 from .leader import LeaderArm
 from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
-from .service import HEADSET_CONTROL_NAMES, Phase, StereoLayout, TeleopService, TrialState
+from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
 
 if TYPE_CHECKING:
@@ -275,6 +276,34 @@ desktop_notice = cfn.Config(DesktopNotice)
 network = cfn.Config(ServedHostPort, host='0.0.0.0', port=DEFAULT_PORT)
 
 
+@dataclass(frozen=True)
+class OperatorControls:
+    """The controls of the operator: the name of each control in the view, and whether the keys of the window give
+    them."""
+
+    names: Mapping[Control, str]
+    window_keys: bool = False
+
+
+def operator_controls(
+    webxr: WebXR | None, pedal: 'Pedal | None', leaders: Mapping[str | None, LeaderArm] | None
+) -> OperatorControls:
+    """The controls of the operator: the buttons of the headset, the pedals of a pedal, or with leader arms and neither,
+    the keys of the window. Raise ``ValueError`` for inputs that cannot drive a trial."""
+    if webxr is not None:
+        if pedal is not None:
+            raise ValueError('the teleop service takes its controls from one of a headset and a pedal')
+        return OperatorControls(HEADSET_CONTROL_NAMES)
+    if not leaders:
+        raise ValueError('with no headset, the teleop service needs leader arms, as a pedal or the window has no pose')
+    if pedal is None:
+        return OperatorControls(WINDOW_CONTROL_NAMES, window_keys=True)
+    names = pedal.positions()
+    if Control.CLUTCH not in names or Control.CONFIRM not in names:
+        raise ValueError('the teleop service needs a pedal for confirm (Ready) and a pedal for the clutch')
+    return OperatorControls(names)
+
+
 @cfn.config(
     webxr=positronic.cfg.webxr.oculus,
     served_address=socket_at.override(uds=str(default_socket_path())),
@@ -311,6 +340,7 @@ def serve(
     stereo_pitch_deg: float = 0.0,
     pedal: 'Pedal | None' = None,
     leaders: Mapping[str | None, LeaderArm] | None = None,
+    control_mode: ControlModeType | None = None,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -346,18 +376,15 @@ def serve(
     control off, so its presses must do nothing.
     ``--webxr=None --pedal=@positronic.cfg.hardware.pedal.triple`` takes the controls from a foot pedal in place of
     the headset. A pedal needs ``leaders``: a leader arm for each arm name (`TeleopService`).
+    ``control_mode`` is the control mode of each arm command, for example
+    ``--control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE`` on a Franka. With None, the arm runs its native
+    law. An arm whose driver takes no control mode refuses a command with one.
+    ``--webxr=None`` with ``leaders`` and no pedal takes the controls from the keys of the window (`operator_controls`).
     """
-    # The sender of the samples of the operator
+    controls = operator_controls(webxr, pedal, leaders)
+    control_names = controls.names
+    # The sender of the samples of the operator, or None for the keys of the window
     source = webxr if webxr is not None else pedal
-    if source is None or (webxr is not None and pedal is not None):
-        raise ValueError('the teleop service takes its samples from one of a headset and a pedal')
-    control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES
-    if pedal is not None:
-        if not leaders:
-            raise ValueError('a pedal gives only controls, so the teleop service needs leader arms with it')
-        control_names = pedal.positions()
-        if Control.CLUTCH not in control_names or Control.CONFIRM not in control_names:
-            raise ValueError('the teleop service needs a pedal for confirm (Ready) and a pedal for the clutch')
     if webxr is not None and webxr.stale_limit > silence_limit:
         raise ValueError(
             f'the stale_limit of the headset must not exceed silence_limit, got {webxr.stale_limit:g} s and '
@@ -403,6 +430,7 @@ def serve(
         intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
         leaders=leaders,
         control_names=control_names,
+        control_mode=control_mode,
     )
     bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
     ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
@@ -420,7 +448,11 @@ def serve(
     with ExitStack() as arms:
         for leader in (leaders or {}).values():
             arms.enter_context(leader)
-        with service, Window(window_app(service), window_port) as window, pimm.World() as world:
+        with (
+            service,
+            Window(window_app(service, keys=controls.window_keys), window_port) as window,
+            pimm.World() as world,
+        ):
             if pedal is not None:
                 world.connect(pedal.controls, bridge.controls)
             if webxr is not None:
@@ -433,4 +465,4 @@ def serve(
             logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
             if open_window:
                 webbrowser.open(window.url)
-            world.run([bridge, phase_notice], [source])
+            world.run([bridge, phase_notice], [] if source is None else [source])

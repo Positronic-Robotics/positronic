@@ -15,6 +15,7 @@ end.
 
 import contextlib
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -24,6 +25,10 @@ import numpy as np
 
 from positronic.drivers import vendor_import
 from positronic.teleop.leader import LeaderReading
+
+from ..guard import clip_to_range
+from ..motion import quintic_time
+from .pace import MIN_MOVE_TIME_S
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -44,6 +49,10 @@ _RECONNECT_EVERY_S = 2.0
 _STILL_CLOCK_S = 1.0
 # How often a failure that stands is worth saying again
 _COMPLAIN_EVERY_S = 5.0
+# The peak joint speed, in rad/s, and the peak joint acceleration, in rad/s^2, of a travel of a leader. The leader
+# travels toward the hands of the operator, so it travels slower than a move of a follower.
+TRAVEL_PEAK_SPEED = 0.5
+TRAVEL_PEAK_ACCEL = 1.0
 
 
 def _configure(driver: trossen_arm.TrossenArmDriver, ip: IPv4Address, timeout_s: float) -> None:
@@ -101,9 +110,25 @@ class TrossenLeader:
         self._failed_at: float | None = None
         self._complained_at = -_COMPLAIN_EVERY_S
         self._exits = contextlib.ExitStack()
+        # The target that the caller asked for last, a new array at each ask, and the one that the arm runs; None frees
+        # the arm
+        self._asked: np.ndarray | None = None
+        self._applied: np.ndarray | None = None
+        # The `time.monotonic()` instant at which the running travel ends. A new target waits for it, so that each
+        # travel starts from rest
+        self._travel_ends = -math.inf
 
     def reading(self) -> LeaderReading | None:
         return self._reading
+
+    def travel_to(self, joints: np.ndarray | None) -> None:
+        """Drive the arm by its motors to ``joints`` and hold it there against the hand, until ``travel_to(None)``
+        frees it again. The read thread starts the travel, and the readings go on during it."""
+        if joints is not None:
+            joints = np.array(joints, dtype=np.float64)
+            if joints.shape != (_ARM_JOINTS,) or not np.isfinite(joints).all():
+                raise ValueError(f'a leader travels to {_ARM_JOINTS} finite joint positions, not {joints}')
+        self._asked = joints
 
     def __enter__(self) -> 'TrossenLeader':
         with contextlib.ExitStack() as exits:
@@ -190,6 +215,9 @@ class TrossenLeader:
             output = self._output(driver)
             if output is None:
                 continue
+            # A free needs no fresh reading
+            if self._asked is None and self._applied is not None:
+                self._apply(driver, None, output)
             now = time.monotonic()
             if output.header.timestamp == stamp:
                 if now - moved_at >= _STILL_CLOCK_S:
@@ -197,9 +225,45 @@ class TrossenLeader:
                     self._failed_at, moved_at = now, now
                 continue
             stamp, moved_at = output.header.timestamp, now
+            if (asked := self._asked) is not self._applied and now >= self._travel_ends:
+                self._apply(driver, asked, output)
             joints = np.asarray(output.joint.arm.positions, dtype=np.float64)
             grip = float(np.clip(1.0 - (output.joint.gripper.position - closed) / travel, 0.0, 1.0))
             self._reading = LeaderReading(joints, grip, time.monotonic_ns())
+
+    def _apply(
+        self, driver: trossen_arm.TrossenArmDriver, asked: np.ndarray | None, output: trossen_arm.RobotOutput
+    ) -> None:
+        """Start ``asked`` from the state in ``output``: a travel to its target, clipped to the joint limits, with the
+        gripper where it is, or a free arm."""
+        try:
+            if asked is None:
+                self._free(driver)
+                self._travel_ends = -math.inf
+            else:
+                limits = driver.get_joint_limits()[:_ARM_JOINTS]
+                lower = np.array([limit.position_min for limit in limits])
+                upper = np.array([limit.position_max for limit in limits])
+                target = clip_to_range(asked, lower, upper)
+                if not np.array_equal(target, asked):
+                    logger.warning(f'The leader at {self._ip} travels to {target}, its limits, not to {asked}')
+                read = np.asarray(output.joint.arm.positions, dtype=np.float64)
+                distance = float(np.max(np.abs(target - read)))
+                seconds = max(MIN_MOVE_TIME_S, quintic_time(distance, TRAVEL_PEAK_SPEED, TRAVEL_PEAK_ACCEL))
+                driver.set_all_modes(trossen_arm.Mode.position)
+                # The SDK converts a list to its VectorDouble
+                driver.set_all_positions(
+                    [*target, float(output.joint.gripper.position)],  # pyright: ignore[reportArgumentType]
+                    seconds,
+                    False,
+                )
+                self._travel_ends = time.monotonic() + seconds
+                logger.info(f'The leader at {self._ip} travels to its follower in {seconds:.1f} s')
+            self._applied = asked
+        # rules-allow: swallowed-error — the read fails on the same link, and the reconnect frees the arm and asks again
+        except trossen_arm.RuntimeError as exc:
+            logger.error(f'The leader at {self._ip} did not start its travel: {exc}')
+            self._failed_at = time.monotonic()
 
     def _output(self, driver: trossen_arm.TrossenArmDriver) -> trossen_arm.RobotOutput | None:
         """The last output of the controller, or None while the link is down. While it stays down, open a new session
@@ -214,7 +278,7 @@ class TrossenLeader:
                 if self._friction is not None:
                     self._set_gripper_friction(driver, self._friction)
                 self._free(driver)
-                self._failed_at = None
+                self._failed_at, self._applied, self._travel_ends = None, None, -math.inf
             return driver.get_robot_output()
         # rules-allow: swallowed-error — the reading ages, and its age shows the loss
         except trossen_arm.RuntimeError as exc:

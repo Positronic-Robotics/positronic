@@ -2,8 +2,8 @@
 
 It tells the station that a trial is human, shows the lines of the view, takes Cancel, and shows the cameras of the run.
 It also tells each stereo feed of the run (`StereoFeed`) whether the service asks for its pairs, and takes the pairs, on
-a websocket. Ready comes only from the headset, the phone or the pedal. With leader arms, the space key turns the clutch
-on and off (`TeleopService.press_clutch_key`).
+a websocket. Ready comes from the headset, the phone, the pedal, or the keys of the window (`KeySample`,
+`TeleopService.press_clutch_key`).
 """
 
 import asyncio
@@ -20,10 +20,11 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, NonNegativeInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.status import WS_1008_POLICY_VIOLATION
 
+from .controls import Control, ControlSample
 from .service import Badge, NoLeaderTrial, NotWaiting, Phase, TeleopService
 from .stereo import STEREO_PATH, StereoMeta, StereoSwitch
 
@@ -43,6 +44,8 @@ class WindowStatus(BaseModel):
     clutch_key: bool
     # The time until the key clutch holds, 0 while it holds, or None while it is off
     clutch_in: float | None
+    # Whether the keys of the window give the controls (`KeySample`)
+    keys: bool
     # The lines of the headset view with no task: what to press, and the state of each arm
     lines: list[str]
 
@@ -69,7 +72,26 @@ async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, came
         await asyncio.sleep(STEREO_SWITCH_POLL_SEC)
 
 
-def window_app(service: TeleopService) -> FastAPI:
+class KeySample(BaseModel):
+    """The controls that keys of the window give: the ones that are down, and the press count of each since the page
+    loaded."""
+
+    down: list[Control]
+    presses: dict[Control, NonNegativeInt]
+
+
+def _take_keys(app: FastAPI, service: TeleopService, keys: bool) -> None:
+    """With ``keys``, give ``app`` the route that takes each `KeySample` of the page as the controls of the service."""
+    if not keys:
+        return
+
+    @app.post('/keys')
+    async def take_keys(sample: KeySample) -> None:
+        service.take_controls(ControlSample(frozenset(sample.down), sample.presses))
+
+
+def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
+    """The app of the window. With ``keys``, the keys of the window give the controls of the service."""
     app = FastAPI()
     # The window binds the loopback address. A page under another name, which a DNS rebind can point at it, gets no
     # answer, so the origin check below compares against a host that it can trust.
@@ -99,12 +121,17 @@ def window_app(service: TeleopService) -> FastAPI:
             tracked=state.tracked,
             clutch_key=bool(service.leaders),
             clutch_in=state.key_clutch_in,
+            keys=keys,
             lines=[line.text if isinstance(line, Badge) else line for line in service.view_text(task=False).lines],
         )
 
     @app.get('/')
     async def page():
         return FileResponse(STATIC_DIR / 'window.html')
+
+    @app.get('/window-keys.js')
+    async def keys_module():
+        return FileResponse(STATIC_DIR / 'window-keys.js', media_type='text/javascript')
 
     @app.get('/status')
     async def get_status() -> WindowStatus:
@@ -119,6 +146,8 @@ def window_app(service: TeleopService) -> FastAPI:
     async def clutch() -> WindowStatus:
         service.press_clutch_key()
         return status()
+
+    _take_keys(app, service, keys)
 
     @app.get('/camera/{name}.jpg')
     async def camera(name: str) -> Response:

@@ -2376,6 +2376,70 @@ def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamp
     assert len(primary_times) == 3 and output_times == [primary_times] * len(outputs)
 
 
+class KeepsItsArrays(Policy):
+    """Keep the position and the camera image of each observation, and give each step its number in one output array
+    that it reuses. With ``overwrite``, write zeros into the kept arrays as soon as it has them."""
+
+    def __init__(self, overwrite: bool) -> None:
+        self.overwrite = overwrite
+        self.kept: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        number = np.zeros(1, np.int64)
+        obs = yield
+        while True:
+            kept = (obs[POSITION], obs[keys.EXTERIOR_IMAGE])
+            self.kept.append(kept)
+            if self.overwrite:
+                for array in kept:
+                    array[...] = 0
+            obs = yield Step({}, runtime.time_ns + 10_000_000, outputs={'number': number})
+            number += 1
+
+
+def _record_three_steps(policy: KeepsItsArrays, tmp_path: Path) -> Episode:
+    """Record an episode of ``policy`` in which step ``i`` reads the position ``i + 1`` and a camera image of the level
+    ``60 * (i + 1)``."""
+    with _episode_ports(cameras=(keys.EXTERIOR_IMAGE,)) as h:
+        answer = h.caller(Rollout(Task('move', None), policy, LocalDatasetWriter(tmp_path)))
+        frame = None
+        for step in range(3):
+            h.observation.emit(np.full(2, step + 1.0))
+            frame = CameraFrame.lazy_init_outputs(np.full((16, 16, 3), 60 * (step + 1), np.uint8), {}, frame)
+            h.device_observations[keys.EXTERIOR_IMAGE].emit(frame)
+            h.world.clock.advance_to_ns(step * 10_000_000)
+            next(h.loop)
+        h.done.emit({eval_keys.SUCCESS: True})
+        next(h.loop)
+        assert answer.result()[eval_keys.TERMINATED]
+    (episode,) = LocalDataset(tmp_path)
+    return episode
+
+
+def test_the_record_keeps_what_the_rig_sent_when_the_policy_writes_into_its_observation_and_its_output(tmp_path: Path):
+    policy = KeepsItsArrays(overwrite=True)
+
+    episode = _record_three_steps(policy, tmp_path)
+
+    assert len(policy.kept) == 3
+    np.testing.assert_array_equal(list(episode[POSITION].values()), [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+    levels = [float(frame.mean()) for frame in episode[keys.EXTERIOR_IMAGE].values()]
+    np.testing.assert_allclose(levels, [60, 120, 180], atol=3)
+    assert [int(value[0]) for value in episode[f'{policy_keys.OUTPUT_PREFIX}number'].values()] == [0, 1, 2]
+
+
+def test_the_recorder_writes_nothing_into_the_arrays_of_an_observation(tmp_path: Path):
+    policy = KeepsItsArrays(overwrite=False)
+
+    _record_three_steps(policy, tmp_path)
+
+    assert [(position.tolist(), np.unique(image).tolist()) for position, image in policy.kept] == [
+        ([1.0, 1.0], [60]),
+        ([2.0, 2.0], [120]),
+        ([3.0, 3.0], [180]),
+    ]
+
+
 # Each grab has as many bytes as the frame, so the shared memory pipe takes it and only the layout tells it apart.
 @pytest.mark.parametrize(
     'primary, outputs',

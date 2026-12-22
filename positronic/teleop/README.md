@@ -134,6 +134,36 @@ A Ready press in the sample that shows a new loss does nothing. Press B again.
 A gap with no samples is not a counted loss. WebXR can also leave an estimate unmarked.
 Each new takeover session waits for Ready, including a reconnect.
 
+### Take over with leader arms
+
+A service with leader arms also takes over from a model, with the pedal. Its session needs the `SwitchHold` wrapper,
+as a takeover with controllers does.
+
+1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
+2. Hold **A** to take the arms. The model stops, and each arm holds its target. Each leader travels by its motors to
+   the joints of its arm, at most 0.5 rad/s and 1 rad/s² at each joint, and holds there. A new target waits for the
+   end of the travel. Keep the hands off the leaders until it arrives. The record marks these steps as a hold
+   (`policy.manager.hold`), so they are no correction. Once a leader meets its arm, the leader is free, and the arm
+   follows it.
+3. Release **A** to hold the arms again. Hold **A** again to drive.
+4. Press **B** to hand the arms back to the model. Hold **B** for Complete or hold the stick for Give up.
+
+A loss of the pedal, or of a leader that the arm follows, fails the trial.
+
+### Leader arms with no pedal
+
+Run `positronic teleop --webxr=None` with `--leaders` and no `--pedal`. The keys of the window then give the controls:
+
+| Key | Press | Hold |
+|---|---|---|
+| **Space** | The clutch holds after a countdown. The next press releases it at once. | |
+| **Enter** | Ready, or Yes to an approve request | Complete |
+| **Escape** | Cancel, or No to an approve request | Give up |
+
+The window must have the focus. When it loses the focus, each key goes up. The page sends the keys 10 times a second.
+When no keys come in the silence limit, for example from a closed page, the clutch key goes off and the arms stop. A
+new press of Space turns the clutch on again.
+
 ### Record operator terms
 
 If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the
@@ -201,6 +231,22 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Control mode
+
+By default, the arm commands of the teleoperator carry no control mode, so each arm runs its native law. The native law
+of the Franka is a stiff position loop. In that loop, the driver keeps the fingers above the bottom side of the
+workspace box, so the teleoperator cannot reach a low or flat object. On a Franka with a workspace box, start the service
+with the DROID impedance:
+
+```bash
+uv run positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE
+```
+
+Each arm command of each session then carries this mode, also after a takeover from a model. The fingers can press as
+far below the bottom side as the box allows. The arm feels softer, and it can follow the hand with more lag. The YAM,
+the Trossen, the SO101 and the Kinova take no control mode, and their drivers refuse a command with one. So do not set
+it on a service that drives them.
 
 ### Contact buzz
 
