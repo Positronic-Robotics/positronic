@@ -20,6 +20,10 @@ WORKSPACE_BOUNDS = 'workspace_bounds'
 BOUNDS_HASH = 'hash'
 BOUNDS_BASE_POSE = 'base_pose'
 BOUNDS_SIDES = 'sides'
+# The most speed, m/s, at which a finger pad meets a side that it may pass, and the most force, N, with which the arm
+# presses a pad past a side.
+BOUNDS_TOUCH_SPEED = 'touch_speed'
+BOUNDS_PRESS_CAP = 'press_cap'
 # One side: a point x is inside when normal . x + offset >= 0. The kind is `surface` or `virtual`. An allowance, m, is
 # how far past the side a finger pad or a rigid part may go; a negative allowance is a margin inside the side.
 SIDE_NAME = 'name'
@@ -50,6 +54,8 @@ GRIPPER_FORCE_CAP = 'gripper_force_cap'
 GRIPPER_GRASP_TUNING = 'gripper_grasp_tuning'
 # The force that an arm's controller holds a stalled gripper with, in newtons, as the controller reports it.
 GRIPPER_STALL_FORCE_LIMIT = 'gripper_stall_force_limit'
+# The motor temperatures at which an arm's driver stops the arm and opens it again, as a dumped ``heat.HeatLimits``.
+HEAT_LIMITS = 'heat_limits'
 
 # The factor in (0, 1] that an arm's controller scales its speed, acceleration and jerk limits with.
 RELATIVE_DYNAMICS_FACTOR = 'relative_dynamics_factor'

@@ -12,7 +12,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -126,7 +126,7 @@ def test_the_setup_installs_the_shipped_lock_and_leaves_the_checkout_as_pinned(m
     shipped_lock = (src / 'uv.lock').read_text()
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: src)
     monkeypatch.setattr(launcher, '_ROBOLAB_SRC', src)
-    monkeypatch.setattr(launcher, '_ROBOLAB_PYTHON', sys.executable)
+    monkeypatch.setattr(launcher, 'sync_args', lambda stack: ['--python', sys.executable, '--extra', stack.value])
     monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
     # The install runs for real; only the server spawn is stubbed out.
     stub = SimpleNamespace(run=subprocess.run, Popen=lambda command, **kwargs: _StubProcess())
@@ -138,6 +138,98 @@ def test_the_setup_installs_the_shipped_lock_and_leaves_the_checkout_as_pinned(m
     assert (src / '.venv' / 'pyvenv.cfg').is_file()
     assert (src / 'uv.lock').read_text() == shipped_lock
     assert (src / 'pyproject.toml').read_text() == pyproject
+
+
+class _UvRun(NamedTuple):
+    command: list[str]
+    venv: str | None
+
+
+@pytest.fixture
+def synced(monkeypatch: pytest.MonkeyPatch) -> list[_UvRun]:
+    """Each ``uv`` run of the setup and the venv it uses, with the checkout, the run and the spawn stubbed out."""
+    runs: list[_UvRun] = []
+    monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: launcher._ROBOLAB_SRC)
+    monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
+
+    def record(command: list[str], env: dict[str, str] | None) -> None:
+        runs.append(_UvRun(command, (env or {}).get('UV_PROJECT_ENVIRONMENT')))
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        record(command, kwargs.get('env'))
+        return subprocess.CompletedProcess(command, 0, 'uv 0.13.7\n')
+
+    def popen(command: list[str], **kwargs: Any) -> _StubProcess:
+        record(command, kwargs.get('env'))
+        return _StubProcess()
+
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=run, Popen=popen))
+    return runs
+
+
+def _uv(runs: list[_UvRun], verb: str) -> _UvRun:
+    """The one ``uv <verb>`` run of ``runs``."""
+    (found,) = [run for run in runs if run.command[:2] == ['uv', verb]]
+    return found
+
+
+def _python_and_extra(command: list[str]) -> tuple[str, str | None]:
+    return _flag(command, '--python'), _flag(command, '--extra') if '--extra' in command else None
+
+
+def test_a_host_that_names_no_isaac_stack_installs_and_serves_isaac_sim_5(
+    synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(launcher.ISAAC_STACK_ENV, raising=False)
+
+    with launcher.serve_robolab():
+        pass
+
+    sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+    assert _python_and_extra(sync.command) == ('3.11', 'isaac50')
+    assert _python_and_extra(spawn.command) == ('3.11', None)
+    assert '--with' not in spawn.command
+    # The venv that hosts set up before this stack choice hold.
+    assert sync.venv == spawn.venv == str(launcher._ROBOLAB_SRC / '.venv')
+
+
+def test_a_host_that_names_isaac_sim_6_installs_and_serves_it_on_python_3_12(
+    synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv(launcher.ISAAC_STACK_ENV, 'isaac60')
+
+    with launcher.serve_robolab():
+        pass
+
+    sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+    assert _python_and_extra(sync.command) == ('3.12', 'isaac60')
+    assert _python_and_extra(spawn.command) == ('3.12', None)
+    # The env server imports websockets, which the Python 3.12 venv of RoboLab does not hold.
+    assert _flag(spawn.command, '--with') == 'websockets==17.1'
+
+
+def test_each_isaac_stack_syncs_and_serves_its_own_venv(synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch):
+    venvs = {}
+    for stack in launcher.IsaacStack:
+        monkeypatch.setenv(launcher.ISAAC_STACK_ENV, stack.value)
+        with launcher.serve_robolab():
+            pass
+        sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+        assert sync.venv == spawn.venv
+        venvs[stack] = sync.venv
+        synced.clear()
+
+    assert len(set(venvs.values())) == len(launcher.IsaacStack)
+
+
+def test_an_unknown_isaac_stack_fails_before_the_setup(synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(launcher.ISAAC_STACK_ENV, 'isaac45')
+
+    with pytest.raises(ValueError, match=r'POSITRONIC_ROBOLAB_ISAAC names one of isaac50, isaac60'):
+        with launcher.serve_robolab():
+            pass
+
+    assert synced == []
 
 
 def test_the_setup_refuses_a_uv_too_old_for_the_robolab_build_config(monkeypatch, tmp_path):
@@ -230,6 +322,7 @@ def test_a_robot_reaches_the_server_as_a_name_a_config_or_an_instance(spawned, s
     [
         (robolab_cfg.benchmark, robolab_keys.DROID, 'droid_env:DroidEnv'),
         (robolab_cfg.yam_benchmark, robolab_keys.YAM, 'yam_env:YamEnv'),
+        (robolab_cfg.yam_abc_bottles_in_bin, robolab_keys.YAM_ABC, 'yam_env:YamAbcEnv'),
     ],
 )
 def test_the_robot_a_platform_reads_from_a_named_config_is_a_name_that_the_launcher_serves(spawned, config, name, env):
@@ -242,14 +335,14 @@ def test_the_robot_a_platform_reads_from_a_named_config_is_a_name_that_the_launc
 
 
 def test_an_unknown_robot_name_fails_before_any_spawn(spawned):
-    with pytest.raises(ValueError, match=r"one of \('droid', 'yam'\), not 'franka'"):
+    with pytest.raises(ValueError, match=r"one of \('droid', 'yam', 'yam_abc'\), not 'franka'"):
         launcher.serve_robolab(robot='franka')
 
     assert spawned == []
 
 
 def test_an_eval_of_an_unknown_robot_name_fails(served):
-    with pytest.raises(ValueError, match=r"one of \('droid', 'yam'\), not 'franka'"):
+    with pytest.raises(ValueError, match=r"one of \('droid', 'yam', 'yam_abc'\), not 'franka'"):
         robolab_cfg.banana_in_bowl.override(robot='franka').instantiate()
 
     assert served == []

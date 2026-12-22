@@ -59,7 +59,7 @@ MOLMO_CONFIG = '.sim.molmo.benchmarks'
 MOLMO_TASK = 'franka_pick_droid_mini'
 MOLMO_EPISODE_INDEX_KEY = 'molmo.episode_index'
 MOLMO_SCORING = Scoring(labelers=(MOLMO_LABELER,), primary=MeanEpisodeScore())
-MOLMO_POSITRONIC_REVISION = 'e6970dda4f563b32942fd0225a5059e63fe0e031'
+MOLMO_POSITRONIC_REVISION = '4ce985224690ccdbfd50d1d04163a2fa62777b9a'
 # `SuccessProfile.STRICT_V1` of `positronic/simulator/molmo_spaces/success_profile.py`, at that revision.
 MOLMO_STRICT_SUCCESS_PROFILE = 'strict_v1'
 

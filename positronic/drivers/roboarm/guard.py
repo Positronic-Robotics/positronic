@@ -1,17 +1,40 @@
 import struct
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from positronic import geom
 
-from . import BoxSide, GuardReport
+from . import BoxSide, GuardReport, JointBrakeReport
 from . import keys as roboarm_keys
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
+
+# A set_bounds call needs the joints that a driver sends to rest this long, in s
+BOUNDS_AT_REST_S = 0.2
+
+
+class SetpointRest:
+    """How long the joints that a driver sends rest. They rest while they stay within ``REST_RAD`` of the joints sent
+    when the rest began."""
+
+    REST_RAD = 1e-6
+
+    def __init__(self) -> None:
+        self._joints: np.ndarray | None = None
+        self._since = 0.0
+
+    def sent(self, joints: np.ndarray, at: float) -> None:
+        """Keep ``joints`` as the joints sent. Where they move, their rest begins at ``at``, the arrival time."""
+        if self._joints is None or not np.allclose(joints, self._joints, rtol=0.0, atol=self.REST_RAD):
+            self._joints, self._since = np.array(joints, dtype=np.float64), at
+
+    def seconds(self, now: float) -> float:
+        """How long the joints sent rest at ``now``: 0 before the first send, below 0 before the arm reaches them."""
+        return 0.0 if self._joints is None else now - self._since
 
 
 @dataclass(frozen=True)
@@ -31,13 +54,16 @@ class WorkspaceBox:
     """The workspace box of one arm: its sides by name, the allowances, and the arm base pose in the rig frame.
 
     A finger pad may go below a ``surface`` desk side by ``finger_bend_travel``, m. Every other part keeps ``margin``,
-    m, inside every side. ``base_pose`` is the arm base in the rig frame. A box with no side, or with a key of
-    ``sides`` that is not a ``BoxSide``, raises ValueError.
+    m, inside every side. A pad meets a side that it may pass at ``touch_speed``, m/s, and presses past it with at most
+    ``press_cap``, N. ``base_pose`` is the arm base in the rig frame. A box with no side, or with a key of ``sides``
+    that is not a ``BoxSide``, raises ValueError.
     """
 
     sides: Mapping[BoxSide, Side]
     finger_bend_travel: float = 0.0
     margin: float = 0.005
+    touch_speed: float = 0.05
+    press_cap: float = 10.0
     base_pose: geom.Transform3D = field(default_factory=geom.Transform3D)
 
     def __post_init__(self):
@@ -52,8 +78,9 @@ class Attachment:
     """A rigid part fixed to an arm link that the arm model does not hold, for example a wrist camera.
 
     The part is the segment ``a``-``b`` grown by ``radius``, m, in the axes of the URDF link ``link``. The guard keeps
-    it inside the box with the margin, and ``self_clearance``, m, from each arm link two or more joints away. None
-    keeps the clearance of the arm's own link pairs.
+    it inside the box with the margin, and ``self_clearance``, m, from the self-collision groups ``pairs_with``. A
+    ``pairs_with`` of None takes each arm link two or more joints away, and a ``self_clearance`` of None the clearance
+    of the arm's own link pairs.
     """
 
     name: str
@@ -63,6 +90,15 @@ class Attachment:
     b: tuple[float, float, float]
     radius: float
     self_clearance: float | None = None
+    pairs_with: tuple[str, ...] | None = None
+
+    def axis_points(self, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+        """Points on ``a``-``b``, n x 3, no farther apart than ``spacing``, m, and the cover of each: the radius, grown
+        so that the points cover the part between them."""
+        a, b = np.asarray(self.a, dtype=np.float64), np.asarray(self.b, dtype=np.float64)
+        length = float(np.linalg.norm(b - a))
+        count = int(np.ceil(length / spacing)) + 1
+        return np.linspace(a, b, count), np.full(count, np.hypot(self.radius, length / max(count - 1, 1) / 2))
 
 
 @dataclass(frozen=True)
@@ -91,25 +127,33 @@ def shared_box(box: WorkspaceBox) -> 'sk.Box':
     """``box`` as the box of ``shared_kinematics``, with the allowances of each side."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return sk.Box(sides=shared_sides(box.sides), finger_bend_travel=box.finger_bend_travel, margin=box.margin)
+    return sk.Box(
+        sides=shared_sides(box.sides),
+        finger_bend_travel=box.finger_bend_travel,
+        margin=box.margin,
+        touch_speed=box.touch_speed,
+        press_cap=box.press_cap,
+    )
 
 
-def shared_attachments(guard: Guard) -> list['sk.Attachment']:
-    """The ``attachments`` of ``guard`` as the attachments of ``shared_kinematics``."""
+def shared_attachments(attachments: Iterable[Attachment]) -> list['sk.Attachment']:
+    """``attachments`` as the attachments of ``shared_kinematics``."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return [sk.Attachment.model_validate(a, from_attributes=True) for a in guard.attachments]
+    return [sk.Attachment.model_validate(a, from_attributes=True) for a in attachments]
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
     return sorted(planes, key=lambda plane: plane.name.encode())
 
 
-def bounds_hash(planes: Iterable['sk.Plane'], base_pose: np.ndarray) -> str:
-    """The hash that ``pf.WorkspaceBounds`` gives the box of ``planes`` with the arm base at ``base_pose`` (4x4).
+def bounds_hash(planes: Iterable['sk.Plane'], base_pose: np.ndarray, touch_speed: float, press_cap: float) -> str:
+    """The hash that ``pf.WorkspaceBounds`` gives the box of ``planes`` with the arm base at ``base_pose`` (4x4), the
+    touch speed ``touch_speed`` and the press cap ``press_cap``.
 
     It is 16 hex digits of the 64-bit FNV-1a hash of the bytes of each side in the order of the names: the name length
-    and the name, the kind, the normal, the offset and the allowances. The base pose follows, column by column.
+    and the name, the kind, the normal, the offset and the allowances. The base pose follows, column by column, then
+    the touch speed and the press cap.
     """
     h = 0xCBF29CE484222325
     data = bytearray()
@@ -119,17 +163,23 @@ def bounds_hash(planes: Iterable['sk.Plane'], base_pose: np.ndarray) -> str:
         numbers = [*plane.n, plane.d, plane.pad_allowance, plane.rigid_allowance]
         data += struct.pack('<6d', *(float(v) + 0.0 for v in numbers))  # -0.0 hashes as 0.0
     data += struct.pack('<16d', *(float(v) + 0.0 for v in np.asarray(base_pose, dtype=np.float64).ravel(order='F')))
+    data += struct.pack('<2d', float(touch_speed) + 0.0, float(press_cap) + 0.0)
     for byte in data:
         h = ((h ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return f'{h:016x}'
 
 
-def workspace_bounds_meta(planes: Iterable['sk.Plane'], base_pose: np.ndarray, box_hash: str) -> dict[str, Any]:
-    """The box of ``planes`` with the arm base at ``base_pose`` (4x4) and the hash ``box_hash``, as plain values in the
-    shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states. A ``pf.Side`` of the Franka arm is also a plane."""
+def workspace_bounds_meta(
+    planes: Iterable['sk.Plane'], base_pose: np.ndarray, touch_speed: float, press_cap: float, box_hash: str
+) -> dict[str, Any]:
+    """The box of ``planes`` with the arm base at ``base_pose`` (4x4), the touch speed ``touch_speed``, the press cap
+    ``press_cap`` and the hash ``box_hash``, as plain values in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states.
+    A ``pf.Side`` of the Franka arm is also a plane."""
     return {
         roboarm_keys.BOUNDS_HASH: box_hash,
         roboarm_keys.BOUNDS_BASE_POSE: np.asarray(base_pose, dtype=np.float64).tolist(),
+        roboarm_keys.BOUNDS_TOUCH_SPEED: float(touch_speed),
+        roboarm_keys.BOUNDS_PRESS_CAP: float(press_cap),
         roboarm_keys.BOUNDS_SIDES: [
             {
                 roboarm_keys.SIDE_NAME: plane.name,
@@ -176,6 +226,139 @@ class GuardTally:
         return GuardReport(dict(self._bindings), self._self_bindings, dict(self._deepest), self._committed_target)
 
 
+class ArmGuard:
+    """The checks of one arm on the ``shared_kinematics`` guard that ``take`` sets: the clip of each move, the step of
+    each tick, the report since the guard took a box with a side, and the box as the arm meta holds it."""
+
+    _guard: 'sk.Guard'  # set by `take`, which each subclass calls as it is made
+
+    def __init__(self) -> None:
+        self._tally: GuardTally | None = None
+        self._bounds_meta: dict[str, Any] | None = None
+        # The capsule sets of other bodies last given, and the same as `shared_kinematics` bodies
+        self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
+
+    def take(self, guard: 'sk.Guard', box: 'sk.Box | None', base_pose: np.ndarray) -> None:
+        """Check with ``guard`` from now on, and start a new report where ``box`` has a side. ``base_pose`` places the
+        arm base in the frame of ``box``."""
+        planes = [] if box is None else box.planes()
+        self._guard = guard
+        self._tally = GuardTally() if box is not None and box.sides else None
+        self._bounds_meta = None
+        if box is not None and planes:
+            speed, cap = box.touch_speed, box.press_cap
+            self._bounds_meta = workspace_bounds_meta(
+                planes, base_pose, speed, cap, bounds_hash(planes, base_pose, speed, cap)
+            )
+
+    @property
+    def report(self) -> GuardReport | None:
+        """The report since the guard took its box; None with no side."""
+        return None if self._tally is None else self._tally.report
+
+    @property
+    def bounds_meta(self) -> dict[str, Any] | None:
+        """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no side."""
+        return self._bounds_meta
+
+    @staticmethod
+    def _opening_kwargs(opening: 'sk.Opening | float | None') -> dict[str, 'sk.Opening | float']:
+        """``opening`` as the keyword argument of a ``shared_kinematics`` guard call: none for None, every opening."""
+        return {} if opening is None else {'opening': opening}
+
+    def blocks(self, q: np.ndarray) -> bool:
+        """Whether a part of the arm at the joints ``q`` is past the floor of a side, or a self pair is nearer than its
+        limit: the guard stops each move into such joints."""
+        distances = self._guard.distances(q)
+        if any(row.distance < row.floor for row in distances.planes):
+            return True
+        return any(row.clearance < self._guard.self_pair_limit(i) for i, row in enumerate(distances.pairs))
+
+    def record_depth(self, q: np.ndarray, opening: 'sk.Opening | float | None' = None) -> None:
+        """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q`` and the gripper
+        ``opening``, 0 closed to 1 open; None is every opening."""
+        if self._tally is not None:
+            self._tally.record_depth(self._guard.distances(q, **self._opening_kwargs(opening)))
+
+    def _bodies(self, others: Sequence[np.ndarray]) -> list[list['sk.WorldCapsule']]:
+        """``others`` as the other bodies of ``shared_kinematics``; the last ones are kept, as they seldom change."""
+        held, bodies = self._others
+        if len(held) != len(others) or any(a is not b for a, b in zip(held, others, strict=True)):
+            import shared_kinematics as sk  # noqa: PLC0415
+
+            bodies = [[sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in other] for other in others]
+            self._others = (list(others), bodies)
+        return bodies
+
+    def clip(
+        self,
+        q_from: np.ndarray,
+        q_to: np.ndarray,
+        others: Sequence[np.ndarray] = (),
+        opening: 'sk.Opening | float | None' = None,
+    ) -> np.ndarray:
+        """The joints on the straight move from ``q_from`` toward ``q_to`` where the first check stops it.
+
+        ``others`` are capsule sets of other bodies, as ``yam.arm_to_arm`` gives them. ``opening`` is the gripper
+        opening over the move, 0 closed to 1 open; None is every opening.
+        """
+        clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
+        return np.asarray(clip.q, dtype=np.float64)
+
+    def commit(
+        self,
+        q_from: np.ndarray,
+        q_to: np.ndarray,
+        others: Sequence[np.ndarray] = (),
+        *,
+        count: bool = True,
+        opening: 'sk.Opening | float | None' = None,
+    ) -> np.ndarray:
+        """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
+        counts the cut."""
+        clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
+        if self._tally is None:
+            return np.asarray(clip.q, dtype=np.float64)
+        return self._tally.commit(q_to, clip, count=count)
+
+    def step(
+        self,
+        sent: np.ndarray,
+        read: np.ndarray,
+        target: np.ndarray,
+        dt: float,
+        opening: 'sk.Opening | float | None' = None,
+    ) -> np.ndarray:
+        """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last, at the gripper
+        ``opening`` of ``clip``.
+
+        The step slows near a side at the joints sent and at the joints read, so a joint that sags past a floor does
+        not step farther out.
+        """
+        clipped = self.clip(sent, target, opening=opening)
+        step = clipped - sent
+        if not np.any(step):
+            return clipped
+        at = self._opening_kwargs(opening)
+        scale = min(self._guard.speed_scale(sent, step, dt, **at).s, self._guard.speed_scale(read, step, dt, **at).s)
+        return sent + scale * step
+
+
+# A count takes two float32 slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
+COUNT_BASE = 2**24
+
+
+def _put_count(array: np.ndarray, offset: int, count: int) -> None:
+    """Write ``count`` to the two slots of ``array`` from ``offset``."""
+    array[offset : offset + 2] = divmod(count, COUNT_BASE)
+
+
+def _count_at(array: np.ndarray, offset: int) -> int:
+    """The count in the two slots of ``array`` from ``offset``."""
+    high, low = array[offset : offset + 2]
+    return int(high) * COUNT_BASE + int(low)
+
+
 @dataclass(frozen=True)
 class GuardSlots:
     """The slots of a ``GuardReport`` in the float32 array of an arm state, from ``offset``, for an arm of ``joints``
@@ -184,8 +367,6 @@ class GuardSlots:
 
     offset: int
     joints: int
-    # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
-    COUNT_BASE: ClassVar[int] = 2**24
 
     @property
     def _bindings(self) -> int:
@@ -214,8 +395,8 @@ class GuardSlots:
             return
         array[self.offset] = 1.0
         for i, side in enumerate(BoxSide):
-            self._put_count(array, self._bindings + 2 * i, report.bindings[side])
-        self._put_count(array, self._self_bindings, report.self_bindings)
+            _put_count(array, self._bindings + 2 * i, report.bindings[side])
+        _put_count(array, self._self_bindings, report.self_bindings)
         array[self._deepest : self._committed_target] = [report.deepest[side] for side in BoxSide]
         target = report.committed_target
         array[self._committed_target : self.end] = np.nan if target is None else target
@@ -227,17 +408,53 @@ class GuardSlots:
         deepest = array[self._deepest : self._committed_target]
         target = array[self._committed_target : self.end].copy()
         return GuardReport(
-            bindings={side: self._count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
-            self_bindings=self._count_at(array, self._self_bindings),
+            bindings={side: _count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
+            self_bindings=_count_at(array, self._self_bindings),
             deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
             committed_target=None if np.isnan(target).any() else target,
         )
 
-    @staticmethod
-    def _count_at(array: np.ndarray, offset: int) -> int:
-        high, low = array[offset : offset + 2]
-        return int(high) * GuardSlots.COUNT_BASE + int(low)
 
-    @staticmethod
-    def _put_count(array: np.ndarray, offset: int, count: int) -> None:
-        array[offset : offset + 2] = divmod(count, GuardSlots.COUNT_BASE)
+@dataclass(frozen=True)
+class JointBrakeSlots:  # NOLINT(dup_struct): the layout of a JointBrakeReport, where GuardSlots lays out a GuardReport
+    """The slots of a ``JointBrakeReport`` in the float32 array of an arm state, from ``offset``, for an arm of
+    ``joints`` joints: the braked ticks and the clamps of each joint, two slots a count, then the margin of each
+    joint."""
+
+    offset: int
+    joints: int
+
+    @property
+    def _clamps(self) -> int:
+        return self.offset + 2 * self.joints
+
+    @property
+    def _margin(self) -> int:
+        return self._clamps + 2 * self.joints
+
+    @property
+    def end(self) -> int:
+        return self._margin + self.joints
+
+    def write(self, array: np.ndarray, report: JointBrakeReport) -> None:
+        for j in range(self.joints):
+            _put_count(array, self.offset + 2 * j, int(report.braked_ticks[j]))
+            _put_count(array, self._clamps + 2 * j, int(report.clamps[j]))
+        array[self._margin : self.end] = report.margin
+
+    def read(self, array: np.ndarray) -> JointBrakeReport:
+        return JointBrakeReport(
+            braked_ticks=np.array([_count_at(array, self.offset + 2 * j) for j in range(self.joints)], dtype=np.int64),
+            clamps=np.array([_count_at(array, self._clamps + 2 * j) for j in range(self.joints)], dtype=np.int64),
+            margin=array[self._margin : self.end].copy(),
+        )
+
+
+def range_margin(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """The distance of each joint in ``q`` to the nearer limit of its range from ``lower`` to ``upper``."""
+    return np.minimum(q - lower, upper - q)
+
+
+def clip_to_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """``q`` with each joint outside its range from ``lower`` to ``upper`` at the nearer limit."""
+    return np.clip(np.asarray(q, dtype=np.float64), lower, upper)

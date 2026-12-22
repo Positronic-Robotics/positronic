@@ -1,4 +1,6 @@
 import logging
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from positronic_model_server import gpu
@@ -13,13 +15,17 @@ FOUR_CARDS = (
 )
 
 
-def test_each_card_that_nvidia_smi_lists_is_one_entry(nvidia_smi, monkeypatch):
+def test_each_card_that_nvidia_smi_lists_is_one_entry(
+    nvidia_smi: Callable[[str], None], monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.delenv(gpu.CUDA_VISIBLE_DEVICES, raising=False)
     nvidia_smi(FOUR_CARDS)
     assert gpu.visible_gpus() == [H100, L40S, H100, L40S]
 
 
-def test_a_host_without_nvidia_smi_gives_no_list_and_no_error(tmp_path, monkeypatch, caplog):
+def test_a_host_without_nvidia_smi_gives_no_list_and_no_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
     monkeypatch.setenv('PATH', str(tmp_path))
     assert gpu.visible_gpus() is None
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
@@ -28,7 +34,9 @@ def test_a_host_without_nvidia_smi_gives_no_list_and_no_error(tmp_path, monkeypa
 @pytest.mark.parametrize(
     'body', ['echo "No devices were found"\nexit 6', 'exec /bin/sleep 5', 'echo "NVIDIA H100 80GB HBM3"']
 )
-def test_a_failed_stuck_or_unreadable_nvidia_smi_gives_no_list_and_an_error(nvidia_smi, monkeypatch, caplog, body):
+def test_a_failed_stuck_or_unreadable_nvidia_smi_gives_no_list_and_an_error(
+    nvidia_smi: Callable[[str], None], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, body: str
+):
     nvidia_smi(body)
     monkeypatch.setattr(gpu, 'NVIDIA_SMI_TIMEOUT_SEC', 0.2)
     assert gpu.visible_gpus() is None
@@ -49,7 +57,7 @@ def test_a_failed_stuck_or_unreadable_nvidia_smi_gives_no_list_and_an_error(nvid
     ],
 )
 def test_cuda_visible_devices_exposes_the_cards_up_to_its_first_entry_that_names_none(
-    nvidia_smi, monkeypatch, devices, names
+    nvidia_smi: Callable[[str], None], monkeypatch: pytest.MonkeyPatch, devices: str, names: list[str]
 ):
     nvidia_smi(FOUR_CARDS)
     monkeypatch.setenv(gpu.CUDA_VISIBLE_DEVICES, devices)
@@ -83,14 +91,16 @@ MIG_CARDS = (
     ],
 )
 def test_a_mig_entry_in_cuda_visible_devices_names_the_card_that_holds_the_slice(
-    nvidia_smi, monkeypatch, devices, names
+    nvidia_smi: Callable[[str], None], monkeypatch: pytest.MonkeyPatch, devices: str, names: list[str]
 ):
     nvidia_smi(MIG_CARDS)
     monkeypatch.setenv(gpu.CUDA_VISIBLE_DEVICES, devices)
     assert gpu.visible_gpus() == names
 
 
-def test_a_mig_entry_with_no_slice_listing_gives_no_list_and_an_error(nvidia_smi, monkeypatch, caplog):
+def test_a_mig_entry_with_no_slice_listing_gives_no_list_and_an_error(
+    nvidia_smi: Callable[[str], None], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
     nvidia_smi(f'if [ "$1" = "-L" ]; then exit 9; fi\necho "0, GPU-aaaa0000, {PRO_6000}"')
     monkeypatch.setenv(gpu.CUDA_VISIBLE_DEVICES, 'MIG-1111aaaa')
     assert gpu.visible_gpus() is None

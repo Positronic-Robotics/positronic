@@ -1,11 +1,12 @@
 import os
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
 
 @pytest.fixture
-def nvidia_smi(tmp_path, monkeypatch) -> Callable[[str], None]:
+def nvidia_smi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
     """Put an ``nvidia-smi`` that runs the given shell body first on ``PATH``."""
 
     def install(body: str) -> None:

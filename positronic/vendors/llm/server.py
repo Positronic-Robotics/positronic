@@ -64,6 +64,8 @@ class LLMModel(Model):
     closes.
     """
 
+    independent_sessions = True
+
     def __init__(self, policy: LLMPolicy, sessions_dir: Path, decision_timeout: float):
         check_finite_positive(decision_timeout, 'decision_timeout')
         self._policy = policy

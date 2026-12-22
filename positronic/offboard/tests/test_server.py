@@ -4,25 +4,29 @@ import logging
 import math
 import os
 import pathlib
+import pickle
+import signal
 import socket
 import stat
 import threading
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Generator
-from types import SimpleNamespace
-from typing import Self
+from collections.abc import Callable, Coroutine, Generator
+from concurrent.futures import ThreadPoolExecutor
+from types import FrameType, SimpleNamespace
+from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
 import configuronic as cfn
 import pytest
 from platform_client.policy_container import AUTH_TOKEN_ENV
-from positronic_model_server import gpu, protocol, server_wire, websocket_wire
+from positronic_model_server import gpu, grpc_wire, protocol, server_wire, websocket_wire
 from positronic_model_server import keys as offboard_keys
 from positronic_model_server.spec import ARGS, SEQ
 from positronic_wire import registry, wire
 from positronic_wire import websocket as client_websocket
+from positronic_wire.grpc import GrpcClientWire
 from positronic_wire.websocket import WebsocketClientConnection
 from websockets.client import ClientProtocol
 from websockets.datastructures import Headers
@@ -33,14 +37,23 @@ from websockets.protocol import State
 from websockets.sync.client import connect, unix_connect
 from websockets.uri import parse_uri
 
-from positronic.offboard.client import DOWNLINK_MS, UPLINK_MS, ConnectRetries, InferenceClient, InferenceSession
+from positronic.offboard import server as offboard_server
+from positronic.offboard.client import (
+    DOWNLINK_MS,
+    UPLINK_MS,
+    ConnectRetries,
+    InferenceClient,
+    InferenceSession,
+    PolicyServerError,
+)
 from positronic.offboard.protocol import deserialise, serialise
 from positronic.offboard.server import AUTH_HEADER, PolicyServer, bearer
 from positronic.offboard.server_utils import warmup
 from positronic.offboard.spec import Model, PolicyDeployment
-from positronic.offboard.tests.conftest import Served
+from positronic.offboard.tests.conftest import Served, StartServer
 from positronic.policy import Codec
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Obs
 from positronic.policy.codecs import EncodeImages
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -305,6 +318,93 @@ def test_an_idle_server_stops_itself(make_mock_model):
 
 
 @pytest.fixture
+def ending() -> Generator[list[str], None, None]:
+    """What ends in turn. SIGTERM adds ``terminated``, and then raises ``SystemExit`` as the end of this process."""
+    events: list[str] = []
+
+    def terminate(signum: int, _frame: FrameType | None) -> None:
+        events.append('terminated')
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield events
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.timeout(30.0)
+@pytest.mark.parametrize(
+    'served, client',
+    [(websocket_wire.WebsocketWire, client_websocket.WebsocketClientWire), (grpc_wire.GrpcWire, GrpcClientWire)],
+)
+def test_sigterm_closes_the_model_before_it_reaches_the_process(
+    make_mock_model: Callable[..., MagicMock],
+    ending: list[str],
+    served: Callable[[server_wire.ServedHostPort], server_wire.Wire],
+    client: Callable[[], wire.ClientWire[wire.HostPortAddress]],
+):
+    """A model can own a child process, which lives on when SIGTERM ends the server before the model closes."""
+    model = make_mock_model([], {})
+    model.close.side_effect = lambda: ending.append('closed')
+    server = PolicyServer(
+        lambda: model, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
+    )
+    bound = served(server_wire.ServedHostPort('127.0.0.1', 0))
+
+    def terminate_with_a_session_open():
+        address = bound.served_address
+        assert isinstance(address, server_wire.ServedHostPort)
+        InferenceClient(client(), wire.HostPortAddress('127.0.0.1', address.port, wire.SESSION_PATH, '')).new_session()
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    with pytest.raises(SystemExit):
+        server.serve([bound], on_ready=threading.Thread(target=terminate_with_a_session_open, daemon=True).start)
+
+    assert ending == ['closed', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_during_the_load_closes_the_loaded_model(make_mock_model: Callable[..., MagicMock], ending: list[str]):
+    model = make_mock_model([], {})
+    model.close.side_effect = lambda: ending.append('closed')
+
+    def load() -> Model:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return model
+
+    server = PolicyServer(
+        load, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
+    )
+    with pytest.raises(SystemExit):
+        server.serve([websocket_wire.WebsocketWire(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert ending == ['closed', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_before_the_event_loop_starts_is_not_lost(
+    make_mock_model: Callable[..., MagicMock], ending: list[str], monkeypatch: pytest.MonkeyPatch
+):
+    model = make_mock_model([], {})
+    model.close.side_effect = lambda: ending.append('closed')
+    run = asyncio.run
+
+    def run_after_sigterm(main: Coroutine[Any, Any, None]) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        run(main)
+
+    monkeypatch.setattr(offboard_server, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'run': run_after_sigterm})))
+    server = PolicyServer(
+        lambda: model, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
+    )
+    with pytest.raises(SystemExit):
+        server.serve([websocket_wire.WebsocketWire(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert ending == ['closed', 'terminated']
+
+
+@pytest.fixture
 def stub_server(start_server, make_mock_model) -> tuple[str, int, PolicyServer, MagicMock]:
     meta = {'model_name': 'stub', 'type': 'stub', policy_keys.CHECKPOINT_ID: 'stub'}
     policy = make_mock_model([{'action': [1, 2, 3]}], meta)
@@ -337,7 +437,12 @@ def test_full_inference_cycle(stub_server):
         session.close()
 
 
-def test_the_handshake_names_each_card_that_the_server_sees(start_server, make_mock_model, tmp_path, monkeypatch):
+def test_the_handshake_names_each_card_that_the_server_sees(
+    start_server: StartServer,
+    make_mock_model: Callable[..., MagicMock],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     nvidia_smi = tmp_path / 'nvidia-smi'
     nvidia_smi.write_text(
         '#!/bin/sh\necho "0, GPU-aaaa0000, NVIDIA H100 80GB HBM3"\necho "1, GPU-bbbb1111, NVIDIA H100 80GB HBM3"\n'
@@ -517,6 +622,30 @@ def test_a_failed_inference_names_the_type_of_its_error(stub_server):
             session.infer({'image': 'test'})
     finally:
         session.close()
+
+
+def test_a_server_s_error_answer_holds_the_answer_of_the_server(
+    stub_server: tuple[str, int, PolicyServer, MagicMock],
+) -> None:
+    host, port, _server, policy = stub_server
+    policy.side_effect = [RuntimeError('shape mismatch')]
+    session = InferenceClient(
+        client_websocket.WebsocketClientWire(), wire.HostPortAddress(host, port, wire.SESSION_PATH, '')
+    ).new_session()
+    try:
+        with pytest.raises(PolicyServerError) as answered:
+            session.infer({'image': 'test'})
+    finally:
+        session.close()
+    assert answered.value.answer == 'RuntimeError: shape mismatch'
+    assert str(answered.value) == 'Server error: RuntimeError: shape mismatch'
+
+
+def test_a_server_s_error_answer_survives_a_pickle_round_trip():
+    copied = pickle.loads(pickle.dumps(PolicyServerError('RuntimeError: shape mismatch')))
+    assert type(copied) is PolicyServerError
+    assert copied.answer == 'RuntimeError: shape mismatch'
+    assert str(copied) == 'Server error: RuntimeError: shape mismatch'
 
 
 def test_warmup_calls_the_model_without_closing_it(make_mock_model):
@@ -968,6 +1097,61 @@ def test_the_model_is_built_once_and_serves_every_session(make_mock_model):
     finally:
         server.shutdown()
         serving.join(timeout=10.0)
+
+
+class _GatedModel(Model):
+    """Holds each call until the test releases it, and counts the most calls that were in at once."""
+
+    def __init__(self):
+        self._entered = threading.Condition()
+        self._in = 0
+        self.most_at_once = 0
+        self.release = threading.Event()
+
+    def __call__(self, obs: Obs, *, session_id: str):
+        with self._entered:
+            self._in += 1
+            self.most_at_once = max(self.most_at_once, self._in)
+            self._entered.notify_all()
+        try:
+            assert self.release.wait(timeout=10.0), 'the test did not release the call'
+        finally:
+            with self._entered:
+                self._in -= 1
+        return [{'a': 1.0}]
+
+    def reaches(self, calls_at_once: int, timeout: float) -> bool:
+        with self._entered:
+            return self._entered.wait_for(lambda: self.most_at_once >= calls_at_once, timeout)
+
+
+class _IndependentGatedModel(_GatedModel):
+    independent_sessions = True
+
+
+@pytest.mark.parametrize(('model_type', 'most_at_once'), [(_GatedModel, 1), (_IndependentGatedModel, 2)])
+def test_only_a_model_with_independent_sessions_runs_the_calls_of_two_sessions_at_once(
+    start_server: StartServer, model_type: type[_GatedModel], most_at_once: int
+):
+    model = model_type()
+    host, port, *_ = start_server(model, _fps_pipe())
+    client = InferenceClient(
+        client_websocket.WebsocketClientWire(), wire.HostPortAddress(host, port, wire.SESSION_PATH, '')
+    )
+    sessions = [client.new_session(), client.new_session()]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(session.infer, {}) for session in sessions]
+            try:
+                assert model.reaches(most_at_once, timeout=10.0)
+                assert not model.reaches(most_at_once + 1, timeout=_A_MOMENT_IDLE)
+            finally:
+                model.release.set()
+            answers = [call.result(timeout=10.0) for call in calls]
+    finally:
+        for session in sessions:
+            session.close()
+    assert answers == [[{'a': 1.0}], [{'a': 1.0}]]
 
 
 def test_unknown_session_param_rejected(param_server):

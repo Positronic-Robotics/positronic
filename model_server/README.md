@@ -136,6 +136,10 @@ listeners stop, including when startup fails after loading. Call `server.shutdow
 an idle timeout ends the server only when no sessions remain. A model operation must return for
 graceful shutdown to complete.
 
+When `serve` runs on the main thread, SIGTERM calls `shutdown`. The signal reaches the handler of the
+process after `Model.close`, so a model can stop a child process there. SIGTERM during the load ends the
+server when the load ends. Off the main thread, `serve` sets no handler: the program calls `shutdown`.
+
 Model-specific implementations own cleanup and its failure policy. Cleanup methods are expected
 to release their resources and complete without raising. If `Session.close` raises, the wrapper logs
 the failure, attempts to report it to the client and ends the connection; it continues serving other
@@ -173,6 +177,10 @@ description = sequence(
 )
 ```
 
+Each entry of `sequence` wraps the entries after it. Declare an image codec such as `restrict_image_size` after
+`inference_schedule`, as here, so that it runs once for each call
+([Images](../positronic/policy/codecs/README.md#images)).
+
 `component` accepts a name and JSON-compatible keyword arguments. By default it writes `version="latest"`,
 which selects the client's latest supported version. This can change after a client upgrade;
 pass `version=2`, for example, to pin a specific version. Legacy descriptions without a version mean v1.
@@ -201,6 +209,7 @@ Plain values, nested mappings/sequences, NumPy arrays and NumPy scalars use the 
 representation. Ordinary arrays are lossless, including arrays whose dimensions resemble images.
 JPEG compression is explicit: call `encode_jpeg` on the values to compress. It accepts RGB arrays
 shaped `(..., H, W, 3)`, casts pixels to uint8 and preserves every leading dimension. It is lossy.
+`encode_frame` is the function that writes the JPEG bytes of each frame; the default is `pillow_jpeg`.
 The receiver recognizes each encoded value without a field schema. The same functions encode
 observations or model results, including returned images.
 

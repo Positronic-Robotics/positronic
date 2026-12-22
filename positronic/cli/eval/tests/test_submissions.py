@@ -5,6 +5,7 @@ commands that require a key.
 """
 
 import json
+from collections.abc import Callable
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ from platform_client.responses import (
     ArtifactRefs,
     BlockedSubmissionView,
     CancelResponse,
+    Change,
     EndpointOutcome,
     EpisodeCounts,
     ErroredSubmissionView,
@@ -33,6 +35,7 @@ from platform_client.responses import (
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
+    Success,
 )
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
@@ -197,6 +200,57 @@ def test_list_prints_one_labelled_line_per_run(platform, run_command, capsys):
         f'submission {ID} 2026-03-04 05:06 running fake.smoke demo',
         'submission 1a 2026-03-04 05:06 running 0/20 episodes',
     ]
+
+
+REFERENCE = SubmissionId.parse('3c')
+
+
+def test_list_prints_the_success_of_a_run_and_its_change(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer(
+        SubmissionListResponse(
+            submissions=[
+                _row(success=Success(succeeded=3, judged=4, provisional=True)),
+                _row(
+                    '1a',
+                    success=Success(succeeded=1, judged=4, provisional=False),
+                    change=Change(reference=REFERENCE, alias='base', received_at=WHEN, points=-12.5),
+                ),
+                _row(
+                    '2b',
+                    success=Success(succeeded=0, judged=0, provisional=False),
+                    change=Change(reference=REFERENCE, alias=None, received_at=WHEN, points=8.0),
+                ),
+            ]
+        )
+    )
+
+    run_command(list_submissions)
+
+    assert capsys.readouterr().out.splitlines() == [
+        f'submission {ID} 2026-03-04 05:06 running 3/4 succeeded (75%) so far',
+        'submission 1a 2026-03-04 05:06 running 1/4 succeeded (25%), -12.5 points against base',
+        'submission 2b 2026-03-04 05:06 running 0/0 succeeded, +8.0 points against 3c',
+    ]
+
+
+def test_status_prints_the_success_and_the_change_of_its_row_in_the_list(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    summary = _row(
+        success=Success(succeeded=3, judged=4, provisional=False),
+        change=Change(reference=REFERENCE, alias='base', received_at=WHEN, points=8.5),
+    )
+    platform.answer(
+        PendingSubmissionView(id=SUBMISSION, received_at=WHEN, queued_at=WHEN, queue_position=3, summary=summary)
+    )
+
+    run_command(status, id=ID)
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[-2:] == ['  Success: 3/4 succeeded (75%)', '  Change: +8.5 points against base']
+    assert [line for line in out if line.startswith('  summary:')] == []
 
 
 FIRST_PAGE = SubmissionListResponse(submissions=[_row('1a')], next=SubmissionId.parse('1a'))

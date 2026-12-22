@@ -41,6 +41,15 @@ def _franka() -> list[types.ModuleType]:
         ABORTED = 'aborted'
         BOUNDED = 'bounded'
 
+    class RobotMode(Enum):
+        Other = 0
+        Idle = 1
+        Move = 2
+        Guiding = 3
+        Reflex = 4
+        UserStopped = 5
+        AutomaticErrorRecovery = 6
+
     class InternalImpedance:
         def __init__(self, k_theta=(3000.0, 3000.0, 3000.0, 2500.0, 2500.0, 2000.0, 2000.0)):
             self.k_theta = list(k_theta)
@@ -93,6 +102,8 @@ def _franka() -> list[types.ModuleType]:
     class WorkspaceBounds:
         sides: list[Side]
         base_pose: np.ndarray = field(default_factory=lambda: np.eye(4))
+        touch_speed: float = field(default=0.05, kw_only=True)
+        press_cap: float = field(default=10.0, kw_only=True)
 
     class ControlHeldElsewhere(RuntimeError):
         def __init__(self, host: str, holder: str | None):
@@ -104,9 +115,18 @@ def _franka() -> list[types.ModuleType]:
         def __str__(self) -> str:
             return 'Desk is in Programming mode, so it refuses FCI.'
 
+    class JointRecoveryRequired(RuntimeError):
+        def __init__(self, joints: dict[str, tuple[int, ...]]):
+            super().__init__(joints)
+            self.joints = joints
+
+        def __str__(self) -> str:
+            return f'Desk demands a recovery at the robot: {self.joints}'
+
     vendor = _module(
         f'{FRANKA}._franka',
         GoalStatus=GoalStatus,
+        RobotMode=RobotMode,
         SideKind=SideKind,
         Side=Side,
         WorkspaceBounds=WorkspaceBounds,
@@ -116,6 +136,7 @@ def _franka() -> list[types.ModuleType]:
         RealtimeConfig=types.SimpleNamespace(Ignore=object()),
         InternalImpedance=InternalImpedance,
         SoftwareImpedance=SoftwareImpedance,
+        ReferenceEnvelopeError=type('ReferenceEnvelopeError', (Exception,), {}),
     )
     desk = _module(
         f'{FRANKA}.desk',
@@ -123,6 +144,7 @@ def _franka() -> list[types.ModuleType]:
         SafetyControllerError=type('SafetyControllerError', (RuntimeError,), {}),
         ProgrammingModeError=ProgrammingModeError,
         ControlHeldElsewhere=ControlHeldElsewhere,
+        JointRecoveryRequired=JointRecoveryRequired,
         SELF_TEST_LEAD_SEC=3600,
     )
     return [_module(FRANKA, _franka=vendor, desk=desk), vendor, desk]
@@ -180,17 +202,20 @@ def _pyzed() -> list[types.ModuleType]:
 
 
 def _linuxpy() -> list[types.ModuleType]:
-    """The names the Linux video driver imports. It reaches them only inside ``run``."""
+    """The names the Linux video driver and the pedal reader import. They reach them only inside ``run``."""
     device = _module(
         f'{LINUXPY}.video.device',
         BufferFlag=object,
         Device=object,
+        Frame=object,
         PixelFormat=object,
         V4L2Error=type('V4L2Error', (Exception,), {}),
         VideoCapture=object,
     )
     video = _module(f'{LINUXPY}.video', device=device)
-    return [_module(LINUXPY, video=video), video, device]
+    input_device = _module(f'{LINUXPY}.input.device', Device=object)
+    input_ = _module(f'{LINUXPY}.input', device=input_device)
+    return [_module(LINUXPY, video=video, input=input_), video, device, input_, input_device]
 
 
 def _dearpygui() -> list[types.ModuleType]:
@@ -205,6 +230,7 @@ def _trossen() -> list[types.ModuleType]:
     class Mode(Enum):
         idle = 'idle'
         position = 'position'
+        external_effort = 'external_effort'
 
     class Model(Enum):
         wxai_v0 = 'wxai_v0'
@@ -214,8 +240,9 @@ def _trossen() -> list[types.ModuleType]:
             TROSSEN,
             Mode=Mode,
             Model=Model,
-            StandardEndEffector=types.SimpleNamespace(wxai_v0_follower=object()),
+            StandardEndEffector=types.SimpleNamespace(wxai_v0_follower=object(), wxai_v0_leader=object()),
             TrossenArmDriver=object,
+            RobotOutput=object,
             RuntimeError=type('RuntimeError', (RuntimeError,), {}),
         )
     ]

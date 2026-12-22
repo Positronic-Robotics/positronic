@@ -71,21 +71,29 @@ def encode_images(value: Any, encodings: cabc.Sequence[JpegEncoding]) -> Any:
     return value
 
 
-def encode_jpeg(image: np.ndarray, quality: int = DEFAULT_JPEG_QUALITY) -> dict[bytes, Any]:
+def pillow_jpeg(frame: np.ndarray, quality: int) -> bytes:
+    """One contiguous uint8 RGB frame shaped ``(H, W, 3)`` as JPEG bytes, written by Pillow."""
+    buf = io.BytesIO()
+    PilImage.fromarray(frame).save(buf, format='JPEG', quality=quality)
+    return buf.getvalue()
+
+
+def encode_jpeg(
+    image: np.ndarray,
+    quality: int = DEFAULT_JPEG_QUALITY,
+    encode_frame: cabc.Callable[[np.ndarray, int], bytes] = pillow_jpeg,
+) -> dict[bytes, Any]:
     """JPEG-encode RGB images shaped ``(..., H, W, 3)``, casting pixels to uint8.
 
-    Nonempty 3D/4D inputs use the v1/v2 marker. Extra leading dimensions and empty batches carry
-    their full shape. JPEG changes pixels; ordinary arrays passed to ``serialise`` stay lossless.
+    ``encode_frame`` writes each frame as a contiguous uint8 array. Nonempty 3D/4D inputs use the
+    v1/v2 marker. Extra leading dimensions and empty batches carry their full shape. JPEG changes
+    pixels; ordinary arrays passed to ``serialise`` stay lossless.
     """
     if image.ndim < 3 or image.shape[-1] != 3 or min(image.shape[-3:-1]) < 1:
         raise ValueError('JPEG images must have shape (..., H, W, 3) with positive height and width')
     check_int_range(quality, 0, 100, 'JPEG quality')
     frames = image.reshape((-1, *image.shape[-3:]))
-    bufs = []
-    for frame in frames:
-        buf = io.BytesIO()
-        PilImage.fromarray(np.ascontiguousarray(frame, dtype=np.uint8)).save(buf, format='JPEG', quality=quality)
-        bufs.append(buf.getvalue())
+    bufs = [encode_frame(np.ascontiguousarray(frame, dtype=np.uint8), quality) for frame in frames]
     if image.ndim > 4 or not bufs:
         return {_JPEG: True, _FRAMES: bufs, _SHAPE: image.shape}
     return {_JPEG: True, _FRAMES: bufs, _NDIM: int(image.ndim)}

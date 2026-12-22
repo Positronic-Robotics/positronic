@@ -1,6 +1,7 @@
-"""On-box checks of ``YamEnv`` in RoboLab's own venv, beside the checks of every robot in ``validate``.
+"""On-box checks of ``YamEnv`` or ``YamAbcEnv`` in RoboLab's own venv, beside the checks of every robot in ``validate``.
 
-Run on a RoboLab-capable box as ``validate`` states, with this script.
+Run on a RoboLab-capable box as ``validate`` states, with this script. ``--robot yam_env:YamAbcEnv`` checks the YAM at
+ABC's station; the default is ``yam_env:YamEnv``.
 """
 
 import keys
@@ -11,13 +12,18 @@ import validate
 import yam_spec
 from env import args
 from isaaclab.utils.math import quat_apply  # pyright: ignore[reportMissingImports]
-from yam_env import YamEnv
+from yam_env import YamAbcEnv, YamEnv
 
 from robolab.core.sensors.contact_sensor_utils import (  # pyright: ignore[reportMissingImports]
     get_batch_contact_sensor,
 )
 
-_CAMERAS = validate.cameras(keys.DEFAULT_CAMERA_SETS[keys.YAM])
+# The env class of each ``--robot`` name, and its robot in ``keys``.
+_ENVS = {'yam_env:YamEnv': (YamEnv, keys.YAM), 'yam_env:YamAbcEnv': (YamAbcEnv, keys.YAM_ABC)}
+if (args.robot or 'yam_env:YamEnv') not in _ENVS:
+    raise SystemExit(f'--robot is one of {sorted(_ENVS)}, not {args.robot!r}')
+_ENV_CLASS, _ROBOT = _ENVS[args.robot or 'yam_env:YamEnv']
+_CAMERAS = validate.cameras(keys.DEFAULT_CAMERA_SETS[_ROBOT])
 _TOKEN = validate.token(_CAMERAS)
 
 _YAM_ARM_SPECS = {
@@ -43,7 +49,8 @@ _YAM_HOLD = _yam_action(_ARM_HOLD, _ARM_HOLD)
 def _check_yam_obs_contract(env: YamEnv) -> None:
     out = validate.reset(env, _TOKEN)
     control_dt = out[protocol.FRAME_CONTROL_DT]
-    assert abs(control_dt - 1 / 15) < 1e-6, f'control_dt {control_dt} != 1/15'
+    expected_dt = env.STATION.physics_dt * env.STATION.decimation
+    assert abs(control_dt - expected_dt) < 1e-6, f'control_dt {control_dt} != {expected_dt}'
     step = validate.step(env, _YAM_HOLD)
     for obs in (out[protocol.FRAME_OBS], step[protocol.FRAME_OBS]):
         for side in yam_spec.SIDES:
@@ -56,12 +63,13 @@ def _check_yam_obs_contract(env: YamEnv) -> None:
             assert abs(float(np.linalg.norm(quat)) - 1.0) < 1e-3, f'eef_quat.{side} norm {quat}'
             grip = obs[protocol.arm_channel(protocol.OBS_GRIP, side)]
             assert isinstance(grip, float) and 0.0 <= grip <= 1.0, f'grip.{side} {grip!r}'
-        cameras = keys.camera_set(keys.YAM, _CAMERAS)
+        cameras = keys.camera_set(_ROBOT, _CAMERAS)
         rendered = {k for k, v in obs.items() if isinstance(v, np.ndarray) and v.ndim == 3}
         assert rendered == set(cameras), f'rendered cameras {sorted(rendered)}'
         for camera in cameras:
             image = obs[camera]
-            assert image.shape == (yam_spec.CAMERA_HEIGHT, yam_spec.CAMERA_WIDTH, 3) and image.dtype == np.uint8, (
+            width, height = env.STATION.camera_size
+            assert image.shape == (height, width, 3) and image.dtype == np.uint8, (
                 f'{camera}: {image.shape} {image.dtype}'
             )
     validate.check_gt_state(env, out[protocol.FRAME_OBS], reset=True)
@@ -133,7 +141,8 @@ def _check_yam_grip(env: YamEnv) -> None:
 
 
 def _check_yam_eef_pose(env: YamEnv) -> None:
-    """The eef pose of each arm is the pose of its ``<side>_gripper`` link in the env, plus ``ROOT_IN_RIG_WORLD``."""
+    """The eef pose of each arm is the pose of its ``<side>_gripper`` link in the env, plus the station's
+    ``root_in_world``."""
     out = validate.reset(env, _TOKEN)
     for _ in range(validate.SETTLE_STEPS):
         out = validate.step(env, _YAM_HOLD)
@@ -142,14 +151,14 @@ def _check_yam_eef_pose(env: YamEnv) -> None:
     assert np.allclose(root, 0.0, atol=1e-4), f'the robot root is at {root.tolist()} in the env, not at its origin'
     for side in yam_spec.SIDES:
         body = data.body_names.index(f'{side}_{yam_spec.GRIPPER_SITE}')
-        pos = (data.body_pos_w[0, body] - origin).cpu().numpy() + np.asarray(yam_spec.ROOT_IN_RIG_WORLD)
+        pos = (data.body_pos_w[0, body] - origin).cpu().numpy() + np.asarray(env.STATION.root_in_world)
         quat = data.body_quat_w[0, body].cpu().numpy()
         obs = out[protocol.FRAME_OBS]
         reported_pos = obs[protocol.arm_channel(protocol.OBS_EEF_POS, side)]
         reported_quat = obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, side)]
         assert np.allclose(reported_pos, pos, atol=validate.FRAME_POS_TOL), f'{side} eef_pos {reported_pos} vs {pos}'
         assert abs(abs(float(np.dot(reported_quat, quat))) - 1.0) < 1e-5, f'{side} eef_quat {reported_quat} vs {quat}'
-    print('  eef pose: OK (each <side>_gripper link plus ROOT_IN_RIG_WORLD)')
+    print('  eef pose: OK (each <side>_gripper link plus the station root_in_world)')
 
 
 # The object that the contact check puts between the fingers of a hand.
@@ -233,7 +242,7 @@ def _check_yam_batch(num_envs: int) -> None:
     command, so it holds its joints and its grips. Builds its own env, because the clone count is fixed at
     ``create_env``.
     """
-    env = YamEnv(num_envs)
+    env = _ENV_CLASS(num_envs)
     out = env.reset(_TOKEN)
     assert len(out[protocol.SLOTS]) == num_envs, f'{num_envs} clones asked for, {len(out[protocol.SLOTS])} answered'
     arms = len(yam_spec.SIDES)
@@ -264,7 +273,14 @@ def _check_yam_batch(num_envs: int) -> None:
     measured = env._measured_q().cpu().numpy().reshape(num_envs, -1)
     assert len(out[protocol.SLOTS]) == num_envs, f'the step answered {len(out[protocol.SLOTS])} of {num_envs} clones'
     for slot, frame in enumerate(out[protocol.SLOTS]):
-        assert frame.keys() == {protocol.FRAME_OBS, protocol.FRAME_DONE, protocol.FRAME_SUCCESS}, sorted(frame)
+        assert frame.keys() == {
+            protocol.FRAME_OBS,
+            protocol.FRAME_DONE,
+            protocol.FRAME_SUCCESS,
+            protocol.FRAME_REWARD,
+            protocol.FRAME_TERMINATED,
+            protocol.FRAME_TRUNCATED,
+        }, sorted(frame)
         obs = frame[protocol.FRAME_OBS]
         observed = np.concatenate([obs[protocol.arm_channel(protocol.OBS_JOINT_POS, side)] for side in yam_spec.SIDES])
         nearest = int(np.argmin(np.abs(measured - observed).max(axis=1)))
@@ -285,7 +301,7 @@ def _check_yam_batch(num_envs: int) -> None:
 
 
 def main() -> None:
-    env = YamEnv()
+    env = _ENV_CLASS()
     _check_yam_obs_contract(env)
     _check_yam_joint_pos_passthrough(env)
     _check_yam_refused_delta_holds(env)

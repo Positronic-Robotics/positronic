@@ -12,7 +12,7 @@ from positronic.eval import InferenceCharge
 from positronic.policy import control, keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, HOLD, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.needs import Needs, needs_entry
 from positronic.policy.processors import EndOnField
@@ -64,6 +64,16 @@ def test_manager_owns_whole_robot_until_release_and_base_stays_current(runtime):
         assert run.send({}) == Step({'left.pose': 3}, 10, {SOURCE: 'manager', 'shadow.base.joint': 2})
         assert run.send({}) == Step({'joint': 3}, 10, {SOURCE: 'base'})
     assert base.closed and manager.closed
+
+
+def test_the_hold_mark_of_a_manager_is_its_output_and_its_commands_drive(runtime: Executor):
+    base = Script(*(Step({'joint': i}, 20) for i in range(3)))
+    manager = Script(Step({'left.pose': 1, HOLD: True}, 10), Step({'left.pose': 2}, 10), Step({HOLD: True}, 10))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        held = {SOURCE: MANAGER, 'manager.hold': True, 'shadow.base.joint': 0}
+        assert run.send({}) == Step({'left.pose': 1}, 10, held)
+        assert run.send({}) == Step({'left.pose': 2}, 10, {SOURCE: MANAGER, 'shadow.base.joint': 1})
+        assert run.send({}) == Step({'joint': 2}, 10, {SOURCE: BASE, 'manager.hold': True})
 
 
 def test_the_commands_of_a_base_that_is_not_selected_are_its_shadow_as_plain_values(runtime):

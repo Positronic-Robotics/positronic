@@ -33,13 +33,14 @@ from positronic.offboard.client import (
     server_compute_ms,
 )
 from positronic.policy import keys as policy_keys
+from positronic.utils.lazy import OverlayMapping
 
-from .base import Policy, PolicyRun, Processor, Runtime, Step
+from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
 from .compatibility import from_v1_spec
 from .executor import ExecutionRuntime, report_server_time
-from .needs import joined_needs_entry
+from .needs import Needs, joined_needs_entry, stated_needs
 from .sequential import Sequential
 from .spec import from_spec
 
@@ -120,14 +121,16 @@ def _digest(value: Any, sent: Any, encode: cabc.Callable[[Any], bytes]) -> Any:
     return {policy_keys.CallLog.SHAPE: shape, policy_keys.CallLog.SHA256: hashlib.sha256(encoding).hexdigest()}
 
 
-def request_digest(session: InferenceSession, obs: cabc.Mapping[str, Any], sent: cabc.Mapping[str, Any]) -> bytes:
-    """``sent``, the observation ``obs`` as the wire carried it, in the encoding of ``session``.
+def request_digest(
+    encode: cabc.Callable[[Any], bytes], obs: cabc.Mapping[str, Any], sent: cabc.Mapping[str, Any]
+) -> bytes:
+    """``sent``, the observation ``obs`` as the wire carried it, in the wire's encoding ``encode``.
 
     Each bytes value, each array of three or more dimensions and each enveloped value of ``obs``, such as an image, is
     in place of its shape and the SHA-256 of its encoding in ``sent``. The shape of bytes is their length, and the shape
     of an enveloped value is the length of its encoding.
     """
-    return session.serialise(_digest(obs, sent, session.serialise))
+    return encode(_digest(obs, sent, encode))
 
 
 def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersion) -> Processor:
@@ -236,7 +239,7 @@ class _RecordedInference:
             policy_keys.CallLog.ANSWERED_NS: self._runtime.time_ns,
             policy_keys.CallLog.ELAPSED_MS: wire_timing[SEND_MS] + wire_timing[RECV_MS],
             policy_keys.CallLog.ANSWER: trip.reply.received,
-            policy_keys.CallLog.REQUEST: request_digest(self._session, obs, trip.sent),
+            policy_keys.CallLog.REQUEST: request_digest(self._session.serialise, obs, trip.sent),
         }
         if (served_ms := server_compute_ms(self._session.served_timing)) is not None:
             record[policy_keys.CallLog.SERVED_MS] = served_ms
@@ -257,9 +260,11 @@ class RemotePolicy(Policy):
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
-    the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. A
-    server that states usage gives the totals of its latest answer as ``USAGE``. Each call records the series of
-    ``policy_keys.CallLog`` with ``runtime.record``. ``wait_for_server`` waits for the server without a session.
+    the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. The
+    declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
+    name a camera, it gets only the cameras that they name. A server that states usage gives the totals of its latest
+    answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``runtime.record``.
+    ``wait_for_server`` waits for the server without a session.
     """
 
     def __init__(
@@ -320,6 +325,15 @@ class RemotePolicy(Policy):
             raise ValueError('The client stack cannot supply server metadata')
         return stack
 
+    @staticmethod
+    def _without_unasked(obs: Obs, asked: Needs) -> Obs:
+        """``obs`` without each observation that travels on ask and that ``asked`` does not name, and, where ``asked``
+        names a camera, without each camera that it does not name."""
+        names_a_camera = any(keys.is_camera(name) for name in asked.observations)
+        on_ask = [name for name in obs if keys.travels_on_ask(name) or (names_a_camera and keys.is_camera(name))]
+        unasked = [name for name in on_ask if name not in asked.observations]
+        return OverlayMapping(obs, remove=unasked) if unasked else obs
+
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
@@ -337,6 +351,7 @@ class RemotePolicy(Policy):
                 # each server.
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
                 needs = joined_needs_entry(server_meta, stack_meta)
+                asked = stated_needs(needs)
                 stack_meta.pop(policy_keys.NEEDS, None)
                 client_meta = self._client_metadata(stack_meta, session.protocol_version)
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
@@ -367,7 +382,7 @@ class RemotePolicy(Policy):
             obs = yield
             while True:
                 try:
-                    step = run.send(obs)
+                    step = run.send(self._without_unasked(obs, asked))
                     if isinstance(step, Step):
                         self._require_robot_commands(step)
                 except StopIteration as end:

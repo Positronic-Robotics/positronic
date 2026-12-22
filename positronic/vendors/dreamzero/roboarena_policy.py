@@ -7,6 +7,7 @@ FOOTGUN: the server rejects an observation carrying a key it did not ask for, an
 the keys come from the announced config and the message is held to them before it is sent.
 """
 
+import time
 import uuid
 from collections.abc import Mapping
 from contextlib import closing
@@ -14,16 +15,20 @@ from threading import Lock
 from typing import Any
 
 import numpy as np
-from positronic_model_server.serialization import check_int_range
+from positronic_model_server.serialization import check_int_range, serialize
 from positronic_wire import roboarena as roboarena_wire
 
+from positronic import keys as obs_keys
+from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard import roboarena as offboard_roboarena
+from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
 from positronic.policy import Policy, PolicyRun, Runtime, Sequential
 from positronic.policy.codecs import ACTION
 from positronic.policy.executor import report_server_time
-from positronic.policy.keys import ACTION_FPS
+from positronic.policy.keys import ACTION_FPS, CallLog
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
+from positronic.policy.remote import request_digest
 from positronic.vendors.dreamzero import codecs, roboarena
 
 # The action space this codec decodes: seven absolute joint positions and a gripper. A server announcing
@@ -94,12 +99,15 @@ CODEC = codecs.droid_3cam
 IMAGE_SIZE_OVERRIDE = 'obs.image_size'
 
 
-def local_stack(config: Mapping[str, Any]) -> Sequential:
+def local_stack(config: Mapping[str, Any], binarize_grip: bool) -> Sequential:
     """The stack in front of a server announcing `config`: the codec, and a schedule at its training cadence.
 
+    With `binarize_grip`, the codec closes the gripper above 0.5 and opens it at or below.
     `ChunkedSchedule` dates each chunk from the moment it arrives; `TrajectoryPlayer` plays it.
     """
-    codec = CODEC.override(**{IMAGE_SIZE_OVERRIDE: image_size(config)}).instantiate()
+    codec = CODEC.override(
+        binarize_grip=(obs_keys.GRIP,) if binarize_grip else None, **{IMAGE_SIZE_OVERRIDE: image_size(config)}
+    ).instantiate()
     return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), codec)
 
 
@@ -107,19 +115,19 @@ def local_stack(config: Mapping[str, Any]) -> Sequential:
 # carries holds the chunk: servers differ on the key.
 ACTIONS_FIELDS = ('actions', 'action')
 
-# How many values one action in `JOINT_POSITION_SPACE` carries: seven joints and a gripper. A row of another
-# width is read by the codec as joints anyway, and the arm executes it.
-JOINT_POSITION_WIDTH = 8
-
 
 class RoboarenaEndpoint:
     """The inference function one episode submits: an observation in, the chunk the server answers.
 
-    It gives the server's own ``infer_ms`` to ``report_server_time``.
+    It gives the server's own ``infer_ms`` to ``report_server_time``. Each call records the series of ``CallLog`` with
+    ``runtime.record``, with no ID: the codec in front of it keeps only the keys of the server, so no ``CALL_ID``
+    arrives. It holds ``connection_lock`` for the round trip alone.
     """
 
-    def __init__(self, client: RoboarenaClient, config: Mapping[str, Any]):
+    def __init__(self, runtime: Runtime, client: RoboarenaClient, config: Mapping[str, Any], connection_lock: Lock):
+        self._runtime = runtime
         self._client = client
+        self._connection_lock = connection_lock
         self._keys = wanted_keys(config)
         self._renames = renaming()
         # A stateful server tells episodes apart by this id, so each episode gets its own.
@@ -135,15 +143,38 @@ class RoboarenaEndpoint:
             raise ValueError(f'the roboarena server asked for {missing}, which this observation does not carry')
         return sent
 
-    def _answer(self, obs: Mapping[str, Any]) -> np.ndarray:
+    def _reply(self, message: Mapping[str, Any]) -> Reply:
         try:
-            reply = self._client.infer(self._message(obs))
+            with self._connection_lock:  # one round trip on the connection, which the infer timeout bounds
+                return self._client.infer_reply(message)
         except roboarena_wire.TextAnswer as e:
             raise RuntimeError(
                 f'the roboarena server at {self._client.url} answered an error instead of an action chunk: {e.text}'
             ) from e
-        if (timing := reply.get(offboard_roboarena.SERVER_TIMING)) is not None:
-            report_server_time(timing[offboard_roboarena.INFER_MS] / 1e3)
+
+    def _answer(self, obs: Mapping[str, Any]) -> Mapping[str, Any]:
+        started = {CallLog.SENT_NS: self._runtime.time_ns}
+        try:
+            message = self._message(obs)
+            send_started_ns = time.monotonic_ns()
+            reply = self._reply(message)
+        except Exception as failure:
+            self._runtime.record(CallLog.NAME, {**started, CallLog.ERROR: repr(failure)})
+            raise
+        answered = {
+            CallLog.ANSWERED_NS: self._runtime.time_ns,
+            CallLog.ELAPSED_MS: (time.monotonic_ns() - send_started_ns) / 1e6,
+            CallLog.ANSWER: reply.received,
+            CallLog.REQUEST: request_digest(serialize, message, message),
+        }
+        if (timing := reply.result.get(offboard_roboarena.SERVER_TIMING)) is not None:
+            served_ms = timing[offboard_roboarena.INFER_MS]
+            answered[CallLog.SERVED_MS] = served_ms
+            report_server_time(served_ms / 1e3)
+        self._runtime.record(CallLog.NAME, {**started, **answered})
+        return reply.result
+
+    def _chunk(self, reply: Mapping[str, Any]) -> np.ndarray:
         field = next((field for field in ACTIONS_FIELDS if field in reply), None)
         if field is None:
             raise ValueError(
@@ -153,13 +184,13 @@ class RoboarenaEndpoint:
         return np.asarray(reply[field])
 
     def __call__(self, obs: Mapping[str, Any]) -> list[dict[str, Any]]:
-        chunk = self._answer(obs)
+        chunk = self._chunk(self._answer(obs))
         # One action, or a chunk of them. The codec decodes one row at a time either way.
         rows = chunk[np.newaxis, :] if chunk.ndim == 1 else chunk
-        if rows.ndim != 2 or rows.shape[-1] != JOINT_POSITION_WIDTH:
+        if rows.ndim != 2 or rows.shape[-1] != FRANKA_JOINTS_GRIP_WIDTH:
             raise ValueError(
                 f'the roboarena server answered a chunk of shape {rows.shape} this codec cannot decode. One '
-                f'{JOINT_POSITION_SPACE!r} action is {JOINT_POSITION_WIDTH} values, and a row of another width '
+                f'{JOINT_POSITION_SPACE!r} action is {FRANKA_JOINTS_GRIP_WIDTH} values, and a row of another width '
                 'reaches the arm as joint positions'
             )
         if rows.dtype.kind not in 'fiu' or not np.isfinite(rows).all():
@@ -176,6 +207,11 @@ class RoboarenaPolicy(Policy):
     Each episode opens its own connection, with `headers` on its handshake. `connect_deadline` bounds that opening
     and `infer_timeout` each inference call, as in `RoboarenaClient`. The codec's geometry and the cameras it sends
     come from the config the server announces on that connection, so the stack is built when the episode starts.
+    Each call records the series of ``CallLog`` with ``runtime.record``.
+
+    `binarize_grip` closes the gripper above 0.5 and opens it at or below, as the reference DROID clients of
+    DreamZero, Cosmos3 and FLUX 3 Action do. False plays the grip that the server answers, for a model whose
+    reference client plays a partial grip.
     """
 
     def __init__(
@@ -184,11 +220,13 @@ class RoboarenaPolicy(Policy):
         headers: Mapping[str, str] | None = None,
         connect_deadline: float = DEFAULT_CONNECT_DEADLINE_S,
         infer_timeout: float = INFER_TIMEOUT_S,
+        binarize_grip: bool = True,
     ):
         self._address = address
         self._headers = headers
         self._connect_deadline = connect_deadline
         self._infer_timeout = infer_timeout
+        self._binarize_grip = binarize_grip
 
     def run(self, runtime: Runtime) -> PolicyRun:
         client = RoboarenaClient(
@@ -198,17 +236,12 @@ class RoboarenaPolicy(Policy):
             self._connect_deadline,
             infer_timeout=self._infer_timeout,
         )
-        # Held by each inference, so a failure that closes the episode waits for the one in flight.
+        # Held by each round trip, so a failure that closes the episode waits for the one in flight.
         connection_lock = Lock()
         config = client.connect()
         try:
-            endpoint = RoboarenaEndpoint(client, config)
-
-            def infer(obs: Mapping[str, Any]) -> list[dict[str, Any]]:
-                with connection_lock:
-                    return endpoint(obs)
-
-            with closing(runtime.start(local_stack(config), infer)) as stack:
+            endpoint = RoboarenaEndpoint(runtime, client, config, connection_lock)
+            with closing(runtime.start(local_stack(config, self._binarize_grip), endpoint)) as stack:
                 obs = yield
                 while True:
                     try:

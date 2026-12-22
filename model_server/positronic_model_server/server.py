@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from positronic_wire import wire
 
-from . import gpu, keys, protocol, serialization, server_wire, spec
+from . import gpu, keys, protocol, serialization, server_wire, spec, termination
 
 logger = logging.getLogger(__name__)
 T = TypeVar('T')
@@ -404,12 +404,15 @@ class ModelServer:
             raise failures[0]
 
     def serve(self, wires: Sequence[server_wire.Wire], on_ready: Callable[[], None] | None = None) -> None:
-        """Load and warm once, then serve until shutdown, idle expiry, or a transport ends."""
+        """Load and warm once, then serve until shutdown, SIGTERM, idle expiry, or a transport ends."""
         if not wires:
             raise ValueError('At least one transport is required')
         if self._worker is not None:
             raise RuntimeError('This server is already running')
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='model') as worker:
+        with (
+            termination.sigterm_calls(self.shutdown),
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix='model') as worker,
+        ):
             self._worker = worker
             try:
                 asyncio.run(self._run(wires, on_ready))

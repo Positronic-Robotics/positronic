@@ -17,6 +17,8 @@ The wire contract:
   success stays.
 - A clone that terminates freezes, with a zero action, on its verdict until the slowest clone of the batch ends, or
   until its slot resets alone into the batch (``reset_slot``), with the batch's task.
+- A subtask condition or final success condition that holds at the first surviving step of an episode counts only
+  after it fails once (``reset_credit``).
 - ``gt_state`` (``keys.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
   frame of ``_ENV_IN_WORLD``; rotation in the world frame) and whether the contact sensor of the robot's gripper label
   (``_gripper``) touches it; and RoboLab's progress through each condition chain of the current subtask.
@@ -39,6 +41,7 @@ import keys
 import link_pose
 import numpy as np
 import protocol  # pyright: ignore[reportMissingImports]
+import reset_credit
 import success_tail
 import telemetry
 import torch
@@ -89,6 +92,11 @@ from robolab.core.task.instruction import (  # noqa: E402  # pyright: ignore[rep
 )
 from robolab.core.task.task import resolve_instruction  # noqa: E402  # pyright: ignore[reportMissingImports]
 from robolab.core.utils.function_loader import get_callable_info  # noqa: E402  # pyright: ignore[reportMissingImports]
+from robolab.core.utils.isaaclab_compat import (  # noqa: E402  # pyright: ignore[reportMissingImports]
+    as_torch,
+    scene_state_from_isaaclab,
+    scene_state_to_isaaclab,
+)
 from robolab.core.world.world_state import get_world  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 # Both flags gate recorder construction in the env cfg's ``__post_init__``, so they are set before any
@@ -154,6 +162,8 @@ class RobolabEnv(EnvProtocol):
         self._links: dict[str, tuple[str, str]] = {}  # ``link_pose.articulation_links`` of the world
         self._subtask_recorder: Any = None
         self._success_tail: success_tail.SuccessTail | None = None
+        self._success_credit: reset_credit.SuccessCredit | None = None
+        self._native_terminated: np.ndarray | None = None
         self._shown_chains: list[Any] = []  # each slot's chain machine at the last frame
         self._episode = 0  # the number of the current episode, counted by resets
         self._episode_task = ''  # the task of the current episode
@@ -235,6 +245,7 @@ class RobolabEnv(EnvProtocol):
             self._env.sim.step = self._timed_phase(self._env.sim.step, 'physics')
             self._env.sim.render = self._timed_phase(self._env.sim.render, 'render')
         self._success_tail = success_tail.SuccessTail(self._num_envs, self._control_dt)
+        self._success_credit = reset_credit.SuccessCredit(self._num_envs)
         terminations = self._env.termination_manager
         terminations.compute = self._tailed(terminations.compute)
         # ``META_INSTRUCTION`` is the instruction text in the phrasing of the reset: ``create_env`` keeps the selected
@@ -252,6 +263,27 @@ class RobolabEnv(EnvProtocol):
         self._links = link_pose.articulation_links(self._world)
         # None for a task without subtasks: RoboLab adds no term for it.
         self._subtask_recorder = self._env.recorder_manager.get_term(SubtaskCompletionRecorderTerm)
+        if self._subtask_recorder is not None:
+            self._gate_reset_credit(self._subtask_recorder)
+
+    def _gate_reset_credit(self, recorder: Any) -> None:
+        """Put ``reset_credit.ResetCredit`` on the subtask conditions of the task. The recorder steps the chain machines
+        in ``record_post_step``, so the credit observes each step there first. Each reset of the recorder's chain
+        machines, RoboLab's resets in place among them, starts the credit of those clones again."""
+        subtasks = {id(subtask): subtask for machine in recorder.subtask_state_machines for subtask in machine.subtasks}
+        credit = reset_credit.ResetCredit(self._num_envs, subtasks.values())
+        record_post_step, reset = recorder.record_post_step, recorder.reset
+
+        def observed_post_step() -> Any:
+            credit.observe(self._env)
+            return record_post_step()
+
+        def credited_reset(env_ids: Any = None) -> Any:
+            credit.reset(env_ids)
+            return reset(env_ids)
+
+        recorder.record_post_step = observed_post_step
+        recorder.reset = credited_reset
 
     def _disable_colliders(self) -> None:
         """Take each collider of ``_DISABLED_COLLIDERS`` in every scene clone out of the physics."""
@@ -290,8 +322,8 @@ class RobolabEnv(EnvProtocol):
         data = self._robot.data
         return arm_fault.arm_faults(
             self._measured_q().cpu().numpy(),
-            data.joint_vel[:, self._joint_ids].cpu().numpy(),
-            data.joint_pos_limits[:, self._joint_ids].cpu().numpy(),
+            as_torch(data.joint_vel)[:, self._joint_ids].cpu().numpy(),
+            as_torch(data.joint_pos_limits)[:, self._joint_ids].cpu().numpy(),
             self._control_dt,
         )
 
@@ -306,8 +338,14 @@ class RobolabEnv(EnvProtocol):
         def tailed() -> torch.Tensor:
             compute()
             assert self._success_tail is not None
-            ended = self._success_tail.step(
-                terminations.terminated.cpu().numpy(),
+            assert self._success_credit is not None
+            fired = terminations.terminated.cpu().numpy().astype(bool, copy=True)
+            # Capture RoboLab's pre-tail native termination before overwriting the buffer for the replay tail.
+            self._native_terminated = fired
+            ended = success_tail.step_success_gate(
+                self._success_credit,
+                self._success_tail,
+                fired,
                 terminations.time_outs.cpu().numpy(),
                 np.array([fault is not None for fault in self._arm_faults()]),
                 self._env.episode_length_buf.cpu().numpy(),
@@ -334,7 +372,10 @@ class RobolabEnv(EnvProtocol):
             self._env.reset_eval_state()  # unfreeze terminated envs so the next trial runs on the cached env
         assert self._env is not None  # built above (key change) or already live (cached)
         assert self._success_tail is not None
+        assert self._success_credit is not None
         self._success_tail.reset()
+        self._success_credit.reset()
+        self._native_terminated = None
         self._grip.zero_()
         self._shown_chains = [None] * self._num_envs
         # RoboLab's own episode runner resets twice — the first randomizes, the second settles the freshly
@@ -343,12 +384,10 @@ class RobolabEnv(EnvProtocol):
         obs, _extras = self._env.reset()
         state = token.get(keys.TOKEN_STATE)
         if state is not None:
-            # Exact-state replay (a demo's own scene). RoboLab records states env-origin relative
-            # (``scene.get_state(is_relative=True)``), so restore them the same way. The recorded entries
-            # overlay the scene's own post-reset state: ``reset_to`` wants every scene entity, and a
-            # recording may predate entities that never move (e.g. the table joined the scene's rigid
-            # objects for contact sensing after the shipped demos were recorded).
-            merged = self._merged_state(self._env.scene.get_state(is_relative=True), state)
+            # A recording is env-origin relative and wxyz. It overlays the post-reset state, because
+            # ``reset_to`` wants every entity and an older recording can lack the static ones (the table).
+            live = scene_state_from_isaaclab(self._env.scene.get_state(is_relative=True))
+            merged = scene_state_to_isaaclab(self._merged_state(live, state))
             obs, _extras = self._env.reset_to(merged, None, is_relative=True)
         self._faults = self._arm_faults()
         # Zero progress: the recorder's infos still hold the prior trial until a step refreshes them.
@@ -375,8 +414,10 @@ class RobolabEnv(EnvProtocol):
         if token.get(keys.TOKEN_STATE) is not None:
             raise ValueError('a slot that resets alone restores no recorded state')
         assert self._success_tail is not None  # built with the env
+        assert self._success_credit is not None  # built with the env
         self._end_episode([slot])
         self._success_tail.reset([slot])
+        self._success_credit.reset([slot])
         self._grip[slot] = 0.0
         self._shown_chains[slot] = None
         env_ids = torch.tensor([slot], dtype=torch.long, device=self._env.device)
@@ -417,6 +458,16 @@ class RobolabEnv(EnvProtocol):
         active = set(self._env.active_env_ids)
         return [slot not in active for slot in range(self._num_envs)]
 
+    def _slot_vector(self, value: Any, dtype: Any) -> np.ndarray:
+        """Convert a per-clone tensor or array to a 1-D numpy vector of length ``_num_envs``."""
+        if value is None:
+            raise RuntimeError('expected a per-clone step signal, got None')
+        raw = value.detach().cpu() if hasattr(value, 'detach') else value
+        vec = np.asarray(raw, dtype=dtype).ravel()
+        if vec.size != self._num_envs:
+            raise RuntimeError(f'expected {self._num_envs} slot values, got {vec.size}')
+        return vec
+
     @telemetry.traced(telemetry.SPAN_ENV_STEP)
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         assert self._env is not None  # step is only served after a reset built the env
@@ -426,7 +477,13 @@ class RobolabEnv(EnvProtocol):
         while not self._timeline.is_playing():
             self._kit_app.update()
         succeeded_earlier = self._success_tail.succeeded()
-        obs, _reward, _term, _trunc, _info = self._env.step(self._action(actions))
+        self._native_terminated = None
+        obs, reward, _term, trunc, _info = self._env.step(self._action(actions))
+        if self._native_terminated is None:
+            raise RuntimeError('RoboLab termination wrapper did not capture native termination for this step')
+        rewards = self._slot_vector(reward, np.float64)
+        terms = self._slot_vector(self._native_terminated, bool)
+        truncs = self._slot_vector(trunc, bool)
         now = success_tail.verdict_faults(self._arm_faults(), succeeded_earlier)
         self._faults = [first or fault for first, fault in zip(self._faults, now, strict=True)]
         # ``done``/``success`` key off RoboLab's frozen-env accounting, not the raw term/trunc flags: a
@@ -443,6 +500,9 @@ class RobolabEnv(EnvProtocol):
                     protocol.FRAME_OBS: observed[slot],
                     protocol.FRAME_DONE: frozen[slot] or fault is not None,
                     protocol.FRAME_SUCCESS: frozen[slot] and fault is None and bool(results[slot]['success']),
+                    protocol.FRAME_REWARD: float(rewards[slot]),
+                    protocol.FRAME_TERMINATED: bool(terms[slot]),
+                    protocol.FRAME_TRUNCATED: bool(truncs[slot]),
                     **({protocol.FRAME_FAULT: fault} if fault is not None else {}),
                 }
                 for slot, fault in enumerate(self._faults)
@@ -452,7 +512,7 @@ class RobolabEnv(EnvProtocol):
 
     def _measured_q(self) -> torch.Tensor:
         """Every slot's measured arm joints, ``(num_envs, len(_joint_ids))``."""
-        return self._robot.data.joint_pos[:, self._joint_ids]
+        return as_torch(self._robot.data.joint_pos)[:, self._joint_ids]
 
     def _merged_state(self, base: Any, overlay: Any) -> Any:
         """The scene's live state tree with the recording's entries written over it, as device tensors.
