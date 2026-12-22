@@ -42,6 +42,7 @@ from .guard import (
     refuse_box_without_guard,
     shared_attachments,
     shared_box,
+    shared_gripper,
     workspace_bounds_meta,
 )
 from .ik import frame_transform
@@ -1407,7 +1408,7 @@ class Robot(pimm.ControlSystem):
         return sk.load_arm(
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
-            sk.gripper_table('robotiq_2f85'),
+            shared_gripper('robotiq_2f85', guard),
             shared_attachments(guard.attachments),
             gripper_self_pairs=True,
         )
@@ -1504,6 +1505,7 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.MAX_REFERENCE_SPEED: self._max_reference_speed,
             roboarm_keys.MAX_GRIPPER_POINT_SPEED: self._max_gripper_point_speed,
             roboarm_keys.CLIP_SELF_COLLISION: guard is not None and guard.clip_self_collision,
+            roboarm_keys.GRIPPER_HULLS: guard is not None and guard.gripper_hulls,
             roboarm_keys.ATTACHMENTS: [] if guard is None else [dataclasses.asdict(a) for a in guard.attachments],
         }
         if bounds is not None:
