@@ -118,11 +118,15 @@ def _check_gt_state_contract(env: DroidEnv) -> None:
         f'the batch sensor filters {filtered} bodies, not the {len(env._objects)} objects'
     )
     out = validate.reset(env, _TOKEN)
+    assert out[protocol.FRAME_ROBOT_META][keys.SUBTASKS], 'the reset states no subtasks of the task'
     validate.check_gt_state(env, out[protocol.FRAME_OBS], reset=True)
     for _ in range(validate.SETTLE_STEPS):
         out = validate.step(env, _HOLD)
     validate.check_gt_state(env, out[protocol.FRAME_OBS], reset=False)
-    print(f'  gt_state: OK ({len(env._objects)} objects with pose and contact; bool progress; reset frame clean)')
+    print(
+        f'  gt_state: OK ({len(env._objects)} objects with pose and contact; bool progress; every condition after a '
+        'step; reset frame clean)'
+    )
 
 
 def _check_grip(env: DroidEnv) -> None:

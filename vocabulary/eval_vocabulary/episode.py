@@ -56,12 +56,20 @@ SUBTASK_SCORE_INDEX = 3
 # condition at that index of the group's chain in that subtask as done. `<subtask>` is the 0-based index of the
 # subtask. It equals the count at `SUBTASK_COMPLETED_INDEX` while the subtask is current. `<group>` is RoboLab's
 # name for the chain, often an object name. A subtask's signals have samples while it is the current subtask, and
-# on the step that completes it.
+# on the step that completes it. A done condition stays done when it stops to hold;
+# `<GT_STATE_SIGNAL>.<GT_STATE_CONDITIONS>.<subtask>.<group>.<index>.<condition>`, True when the condition holds at
+# that step, in the layout of `GT_STATE_PROGRESS`. Every condition of every subtask has a sample at each step after
+# the first step of the episode, and none on the frame of a reset.
 GT_STATE_SIGNAL = 'gt_state'
 GT_STATE_OBJECTS = 'objects'
 GT_STATE_POSE = 'pose'
 GT_STATE_GRIPPER_CONTACT = 'gripper_contact'
 GT_STATE_PROGRESS = 'progress'
+GT_STATE_CONDITIONS = 'conditions'
+# The static item that lists the subtasks of a RoboLab task, in the order of `<subtask>`. Each subtask holds its
+# `name`, its weight in the task score (`score`), its `logical` ('all', 'any' or 'choose'), the `k` of 'choose', and
+# its `chains`: each a `group` and its `conditions` in order, each a `name` and its share of the chain's `score`.
+ROBOLAB_SUBTASKS = 'robolab.subtasks'
 
 # ABC's task evaluator records each of its metrics as the signal `<ABC_TASK_EVAL_SIGNAL>.<metric>`, under ABC's name.
 ABC_TASK_EVAL_SIGNAL = 'task_eval'

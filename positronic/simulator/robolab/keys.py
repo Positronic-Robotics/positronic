@@ -43,6 +43,9 @@ GT_STATE_OBJECTS = 'objects'
 GT_STATE_POSE = 'pose'
 GT_STATE_GRIPPER_CONTACT = 'gripper_contact'
 GT_STATE_PROGRESS = 'progress'
+GT_STATE_CONDITIONS = 'conditions'
+# The subtasks of the task, as RoboLab scores them, in the robot meta of a reset and in the statics of an episode.
+SUBTASKS = 'robolab.subtasks'
 
 # The robots an env server can put in the RoboLab scenes: the DROID rig (a Franka arm with a Robotiq 2F-85), or the
 # two-arm i2rt YAM. A keys module imports nothing, so the names are strings and ``ROBOTS`` lists them.
