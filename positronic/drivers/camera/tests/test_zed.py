@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from positronic_model_server.stereo_depth import StereoCamera
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
@@ -623,6 +624,16 @@ def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_a
     assert answer.result() is None
     assert len(sdk.cameras) == 2
     assert [meta for _, meta in opened.emitted] == [_open_meta(532.0, LEFT_CX), _open_meta(532.25, LEFT_CX)]
+
+
+def test_the_meta_of_a_camera_with_a_right_view_gives_the_geometry_of_the_pair(zed_module: types.ModuleType):
+    clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
+    camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=(640, 360))
+    camera.open_meta._bind(opened, clock=clock)
+    _drive(camera.run(stop, clock), clock, until=0.05)
+    [(_, open_meta)] = opened.emitted
+    pair = StereoCamera.from_zed_meta({**camera.meta, **open_meta}, width=1280)
+    assert pair == StereoCamera(width=1280, focal=532.0, baseline_m=BASELINE_M, infinity_disparity=-0.5)
 
 
 @pytest.mark.parametrize(
