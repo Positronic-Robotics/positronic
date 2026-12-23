@@ -209,6 +209,7 @@ def openpi_model(
     openpi_ws_port: int,
     infer_timeout: float,
     transform_actions: Callable[[np.ndarray], np.ndarray] | None = None,
+    license: str | None = None,
 ) -> Model:
     """One OpenPI checkpoint under ``checkpoints_dir``: ``checkpoint``, else the latest one, served by a
     serve_policy.py subprocess.
@@ -217,6 +218,8 @@ def openpi_model(
     itself via fsspec[gcs] (pos3 handles only s3://), and there are no numeric-step subdirs to
     resolve — the dir is the single model.
     """
+    if license is not None and (not isinstance(license, str) or not license.strip()):
+        raise ValueError('model.license must be a nonempty string')
     checkpoints_dir = checkpoints_dir.rstrip('/')
     if checkpoints_dir.startswith('gs://'):
         checkpoint_id = checkpoints_dir.rsplit('/', 1)[-1]
@@ -227,22 +230,21 @@ def openpi_model(
         checkpoint_dir = run_with_progress(
             lambda: pos3.download(checkpoint_path), f'Downloading checkpoint {checkpoint_id}'
         )
+    meta = {
+        policy_keys.CHECKPOINT_ID: checkpoint_id,
+        policy_keys.TYPE: 'openpi',
+        policy_keys.CONFIG_NAME: config_name,
+        policy_keys.CHECKPOINT_PATH: checkpoint_path,
+        policy_keys.EXPERIMENT_NAME: checkpoints_dir.rsplit('/', 1)[-1],
+    }
+    if license is not None:
+        meta[policy_keys.LICENSE] = license
     subproc = OpenpiSubprocess(
         checkpoint_dir=str(checkpoint_dir), config_name=config_name, infer_timeout=infer_timeout, ws_port=openpi_ws_port
     )
     try:
         subproc.start()
-        policy = OpenpiModel(
-            subproc,
-            {
-                policy_keys.CHECKPOINT_ID: checkpoint_id,
-                policy_keys.TYPE: 'openpi',
-                policy_keys.CONFIG_NAME: config_name,
-                policy_keys.CHECKPOINT_PATH: checkpoint_path,
-                policy_keys.EXPERIMENT_NAME: checkpoints_dir.rsplit('/', 1)[-1],
-            },
-            transform_actions=transform_actions,
-        )
+        policy = OpenpiModel(subproc, meta, transform_actions=transform_actions)
         # The subprocess compiles the model on its first inference, which outlasts a rig's inference timeout.
         warmup(policy, openpi.warm_observation())
     except Exception:

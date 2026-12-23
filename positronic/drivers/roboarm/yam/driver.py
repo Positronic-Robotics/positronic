@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, runtime_check
 import numpy as np
 
 import pimm
+from pimm.logging import LogEvery
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
@@ -43,22 +44,11 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import Attachment, SetpointRest, refuse_box_while_moving
-from ..heat import (
-    Hold,
-    MissedPark,
-    Overheat,
-    PoweredOff,
-    Stop,
-    StopRule,
-    StopWords,
-    hold_off,
-    open_between_holds,
-    overheat_fault,
-)
-from ..idle_park import IdleTimer, ParkingArm, serve_then_park
-from ..models import YAM_JOINT_NAMES, bundled_yam_model
-from ..motion import Motion
+from ..guard import Attachment, SetpointRest, gripper_report, refuse_box_while_moving
+from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
+from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
+from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
+from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
 from ..pose_follow import PoseFollow
 from ..servo import Servo
@@ -78,8 +68,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Joints 2 and 3 rest on their lower mechanical stops at zero.
-_PARK_JOINTS = np.zeros(6)
 # The menagerie "home" keyframe, folded up and back.
 _START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 _OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
@@ -532,10 +520,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._attachments = attachments
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose, attachments) if obstacles.boxes else None
         self._follow: PoseFollow | None = None  # None while no stream of world poses runs
-        self._follow_cut_counted = False  # whether the guard counted a cut of the followed joints since a command
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
-        self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
-        self._warned_at = -np.inf  # when a target out of reach was last logged
+        self._out_of_reach = LogEvery(logger, clock, self._LOG_EVERY_S)
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
         self.meta_out = meta_out
@@ -621,6 +607,11 @@ class _Arm(DriverRun[command.CommandType]):
         """Convert measured open width to the closed-fraction grip convention."""
         return aperture.flip_grip(obs[_GRIPPER_POS][0])
 
+    def _gripper(self, obs: dict[str, np.ndarray], grip: float) -> 'sk.GripperReport':
+        """What ``obs``, read in this tick, reports of the gripper on its way to ``grip``, for the checks of the
+        guard."""
+        return gripper_report(self.read_grip(obs), grip, self.clock.now())
+
     def publish(self, obs: dict[str, np.ndarray], status: RobotStatus | None = None) -> None:
         """Publish the measured state: ERROR after a failed move, else AVAILABLE, the setpoint once the chain received
         a command, and the arm meta when the gripper force cap changed. Each control step of each move publishes. In
@@ -631,7 +622,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.ERROR if self.moves.errored else RobotStatus.AVAILABLE
         q = obs[_JOINT_POS]
         if self._guard is not None:
-            self._guard.record_depth(q, obs[_GRIPPER_POS][0])
+            self._guard.record_depth(q, self._gripper(obs, self.read_grip(obs)).measured(self.clock.now()))
         report = None if self._guard is None else self._guard.report
         temperatures = self._temperatures(obs)
         effort = float(obs[_GRIPPER_EFF][0]) if _GRIPPER_EFF in obs else None
@@ -656,16 +647,15 @@ class _Arm(DriverRun[command.CommandType]):
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
+        grip = aperture.flip_grip(open_width)
         if self._guard is not None:
-            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
             obs = self.observations()
             read = obs[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
-                opening = sk.Opening(obs[_GRIPPER_POS][0], open_width)
+                opening = self._gripper(obs, grip).to_commanded(self.clock.now())
                 guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ, opening)
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
@@ -674,7 +664,7 @@ class _Arm(DriverRun[command.CommandType]):
         sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
-        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo)
+        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), grip, from_servo)
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
         self._follow = None
@@ -844,13 +834,9 @@ class _Arm(DriverRun[command.CommandType]):
             servo.start(sent, self._sent_at, self._stream_speeds)
         if receipt is not None:
             servo.aim(goal, now)
-            self._servo_cut_counted = False
 
         def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
-            asked = np.clip(joints, *self._joint_range)
-            guarded = self._guarded(start, asked, grip, count=not self._servo_cut_counted)
-            self._servo_cut_counted |= not np.array_equal(guarded, asked)
-            return guarded
+            return self._guarded(start, joints, grip, new_command=receipt is not None)
 
         out = servo.step(now, guard)
         speeds = np.zeros(len(YAM_JOINT_NAMES)) if out.stalled else self._stream_speeds
@@ -880,16 +866,17 @@ class _Arm(DriverRun[command.CommandType]):
             self._servo_step(goal, grip, receipt)
             return
         follow = self._follow or PoseFollow(
-            self._kin, *self._joint_range, self._stream, self.clock, self._TUCK, self._blocked, self._warn_out_of_reach
+            self._kin,
+            *self._joint_range,
+            self._stream,
+            self.clock,
+            self._TUCK,
+            self._blocked,
+            lambda warning: self._out_of_reach.warning(warning, key='out of reach'),
         )
-        if follow is not self._follow or receipt is not None:
-            self._follow_cut_counted = False
         joints = follow.step(goal, sent, receipt is not None)
-        # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
-        # command, so the first cut since each command counts
-        asked = np.clip(joints, *self._joint_range)
-        joints = self._guarded(sent, asked, grip, count=not self._follow_cut_counted)
-        self._follow_cut_counted |= not np.array_equal(joints, asked)
+        # The guard cuts the followed joints as it cuts a joint target
+        joints = self._guarded(sent, joints, grip, new_command=receipt is not None)
         top = self._stream.turn_speed_rad_s if follow.turning else None
         self.command_step_toward(joints, grip, receipt, top)
         self._follow = follow
@@ -897,13 +884,6 @@ class _Arm(DriverRun[command.CommandType]):
     # A folded turn folds the arm to joints 2 to 6 of _TUCK, which keep every point of the arm within 0.21 m of the
     # axis of joint 1
     _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
-
-    def _warn_out_of_reach(self, warning: str) -> None:
-        """Log ``warning`` of a followed target out of reach, at most each ``_LOG_EVERY_S``."""
-        now = self.clock.now()
-        if now - self._warned_at >= self._LOG_EVERY_S:
-            logger.warning(warning)
-            self._warned_at = now
 
     def _unblocked(self, q: np.ndarray) -> bool:
         return not self._blocked(q)
@@ -928,7 +908,7 @@ class _Arm(DriverRun[command.CommandType]):
         except ChainFault:
             self.hold.holds()
             raise
-        if np.all(np.abs(joints - _PARK_JOINTS) <= parked_within_rad):
+        if np.all(np.abs(joints - YAM_PARK_JOINTS) <= parked_within_rad):
             return None
         self.hold.holds()
         return 'the YAM arm lies away from its parking pose, as after a fall'
@@ -989,19 +969,18 @@ class _Arm(DriverRun[command.CommandType]):
             ik=lambda pose: self._ik(pose, q),
         )
 
-    def _guarded(self, q: np.ndarray, target: np.ndarray, grip: float, *, count: bool = True) -> np.ndarray:
+    def _guarded(self, q: np.ndarray, target: np.ndarray, grip: float, *, new_command: bool = True) -> np.ndarray:
         """``target`` inside the joint range, cut where the guard stops the straight move to it from the joints sent
         last, or from ``q`` before the first command, while the gripper moves from the measured opening to ``grip``.
-        The report of the guard keeps it, and with ``count`` counts the cut."""
+        The report of the guard keeps it, and counts its command once at each side that cuts it. ``new_command`` is
+        False for a later target of the same command."""
         target = np.clip(target, *self._joint_range)
         if self._guard is None:
             return target
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
         start = q if self._setpoint is None else self._setpoint.q
         others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
-        opening = sk.Opening(self.observations()[_GRIPPER_POS][0], aperture.flip_grip(grip))
-        return self._guard.commit(start, target, others, count=count, opening=opening)
+        opening = self._gripper(self.observations(), grip).to_commanded(self.clock.now())
+        return self._guard.commit(start, target, others, new_command=new_command, opening=opening)
 
     def streamed_goal(self, cmd: command.CommandType, q: np.ndarray, grip: float) -> np.ndarray | geom.Transform3D:
         """The goal of a streamed command: joints, guarded for the gripper move to ``grip``, or an arm-base pose that
@@ -1098,8 +1077,8 @@ class _Arm(DriverRun[command.CommandType]):
         """
         sent = None if self._setpoint is None else self._setpoint.q
         start = np.asarray(self.observations()[_JOINT_POS] if sent is None else sent, dtype=np.float64)
-        travel_s = max(tuning.min_ramp_s, float(np.max(np.abs(reference - start))) / tuning.max_speed_rad_s)
-        # When the joints sent reach ``reference``: later than ``travel_s`` where an obstacle held them back
+        travel = travel_s(start, reference, tuning.max_speed_rad_s, tuning.min_ramp_s)
+        # When the joints sent reach ``reference``: later than ``travel`` where an obstacle held them back
         ramp_end_s = None
         window: deque[_SettleReading] = deque()  # the readings since the ramp ended
         started = self.clock.now()
@@ -1110,12 +1089,12 @@ class _Arm(DriverRun[command.CommandType]):
             obs = self.observations()
             sent = None if self._setpoint is None else self._setpoint.q
             behind = sent is not None and np.max(np.abs(sent - reference)) > 1e-9
-            if ramp_end_s is None and elapsed >= travel_s and not behind:
+            if ramp_end_s is None and elapsed >= travel and not behind:
                 ramp_end_s = elapsed
             # An obstacle can hold the ramp back to twice its travel time
-            ramp_end = min(2 * travel_s, elapsed if ramp_end_s is None else ramp_end_s)
+            ramp_end = min(2 * travel, elapsed if ramp_end_s is None else ramp_end_s)
 
-            if elapsed >= travel_s:
+            if elapsed >= travel:
                 window.append(
                     _SettleReading(
                         elapsed, np.asarray(obs[_JOINT_POS], dtype=np.float64), self._arrived(obs, goal, grip, tuning)
@@ -1131,7 +1110,7 @@ class _Arm(DriverRun[command.CommandType]):
             if elapsed > ramp_end + tuning.settle_timeout_s:
                 return obs, self._end_at_timeout(obs, goal, grip, window, elapsed, tuning)
 
-            self._ramp(start, reference, grip, elapsed / travel_s, obs, receipt, tuning.max_speed_rad_s)
+            self._ramp(start, reference, grip, elapsed / travel, obs, receipt, tuning.max_speed_rad_s)
             yield self.limiter.wait()
 
     @staticmethod
@@ -1214,7 +1193,7 @@ class _Arm(DriverRun[command.CommandType]):
         logger.info('Moving the arm to the parking pose')
         try:
             reference = yield from self._settle_onto(
-                _PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
+                YAM_PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
             )
         except (ChainFault, Stop):
             raise
@@ -1356,7 +1335,7 @@ class _Arm(DriverRun[command.CommandType]):
             if self._setpoint is not None:
                 self.command_target(self._setpoint.q, self.read_grip(obs), goal=target)
             yield self.limiter.wait()
-            target = self._guarded(q, asked, _OPEN_GRIP, count=False)  # the first target of the move counted the cut
+            target = self._guarded(q, asked, _OPEN_GRIP, new_command=False)
         return target
 
     def sync_move(
@@ -1491,7 +1470,7 @@ class _Serving:
     failed_move: Exception | None
     # Counts nothing for an arm held where it lies, until a command
     idle: IdleTimer = field(default_factory=lambda: IdleTimer(None))
-    parking: Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]] | None = None
+    parking: IdlePark[tuple[np.ndarray, float, Exception | None]] = field(default_factory=IdlePark)
 
 
 class _Lost(NamedTuple):
@@ -1648,7 +1627,7 @@ class Robot(ParkingArm):
         # False, it opens the chain, moves the arm to the start pose and answers those calls. An arm that does not reach
         # the parking pose stays powered where it stopped and reads ERROR.
         self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
-        self._stops = StopRule(_WORDS, heat_limits, self.power_off, MotorsHot, MissedPark.BLOCK)
+        self._stops = StopRule(_WORDS, heat_limits, self.power_off, MotorsHot)
         # Off until a message says otherwise; a stream of world poses runs on the servo where it was on as the stream
         # started (``yam/README.md``).
         self.servo_on = pimm.DefaultingReceiver[bool](self, default=False)
@@ -1928,7 +1907,7 @@ class Robot(ParkingArm):
         before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
         error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
         with pimm.calls.raise_to(call):
-            refuse_box_while_moving(arm.rest_s(), moving=serving.parking is not None)
+            refuse_box_while_moving(arm.rest_s(), moving=serving.parking.running)
             self._take_box(call.request)
             if call.request is not None:
                 self._guard_box = call.request
@@ -1958,7 +1937,7 @@ class Robot(ParkingArm):
                         self._set_bounds(arm, serving, call)
                     asked, receipt, q = self._take_request(arm, fingers, serving, clock)
                     taken = yield from self._dispatch(arm, serving, asked, receipt, q, clock)
-                    if (step := self._advance_parking(serving)) is None:
+                    if (step := serving.parking.step()) is None:
                         arm.step_toward(serving.goal, serving.grip_target, taken)
                         # Synchronous moves can take seconds; publish a fresh observation.
                         arm.publish(arm.observations())
@@ -1966,16 +1945,13 @@ class Robot(ParkingArm):
                     fingers.answer()  # the width a settled finger move is answered with is published
                     yield step
         finally:
-            if serving.parking is not None:
-                serving.parking.close()
+            serving.parking.close()
 
     @staticmethod
     def _park_for_power_off(arm: _Arm, serving: _Serving) -> Generator[pimm.Command, None, None]:
         """Stop an idle park and park the arm. A park that does not arrive sets ``failed_move``, and the arm holds where
         it stopped and reads ERROR."""
-        if serving.parking is not None:
-            serving.parking.close()
-            serving.parking = None
+        serving.parking.close()
         serving.goal, serving.grip_target, serving.failed_move = yield from arm.park(arm.read_grip(arm.observations()))
         serving.idle.parked()
 
@@ -2002,9 +1978,7 @@ class Robot(ParkingArm):
                 answers.enter_context(self._answer_failed_setup(call))
             arm.refuse_while_hot()
             if move:
-                if serving.parking is not None:
-                    serving.parking.close()
-                    serving.parking = None
+                serving.parking.close()
                 serving.goal, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
                 self._refuse_bounds_calls()
                 serving.idle.commanded(clock.now())
@@ -2020,19 +1994,24 @@ class Robot(ParkingArm):
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
-            idle_park_off = not self.idle_park_on.value
+            park_on = self.idle_park_on.value
             arm.servo_on = self.servo_on.value
-            if serving.parking is not None and (grip is not None or asked is not None or idle_park_off):
-                serving.parking.close()
-                serving.parking = None
+            if serving.parking.stop_on_request(park_on, grip, asked) is ParkTick.STOPPED:
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
                 serving.idle.commanded(clock.now())
             if grip is not None:
                 serving.grip_target = grip
                 serving.idle.commanded(clock.now())
-            if idle_park_off:
+            if not park_on:
                 serving.idle.switched_off(clock.now())
             return asked, receipt, arm.observations()[_JOINT_POS]
+
+    @staticmethod
+    def _end_park(serving: _Serving, parked: tuple[np.ndarray, float, Exception | None]) -> None:
+        """Hold where an idle park ended, and keep its failure."""
+        serving.goal, serving.grip_target, failure = parked
+        if failure is not None:
+            serving.failed_move = failure
 
     def _dispatch(
         self,
@@ -2062,23 +2041,9 @@ class Robot(ParkingArm):
                 taken = receipt
             serving.idle.commanded(clock.now())
         elif serving.failed_move is None and serving.idle.due(clock.now(), self._park_after_idle_s):
-            serving.parking = arm.park(arm.read_grip(arm.observations()))
-            serving.idle.parked()
+            park = arm.park(arm.read_grip(arm.observations()))
+            serving.parking.start(park, lambda parked: self._end_park(serving, parked), serving.idle)
         return taken
-
-    @staticmethod
-    def _advance_parking(serving: _Serving) -> pimm.Command | None:
-        """Step an idle park and return its command; None when no park runs."""
-        if serving.parking is None:
-            return None
-        try:
-            return next(serving.parking)
-        except StopIteration as done:
-            serving.goal, serving.grip_target, failure = done.value
-            if failure is not None:
-                serving.failed_move = failure
-            serving.parking = None
-            return None
 
 
 class _FakeYam:

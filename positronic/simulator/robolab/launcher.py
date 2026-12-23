@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import configuronic as cfn
+from positronic_model_server import termination
 
 from positronic.simulator.env_server.launcher import ensure_pinned_checkout, serve_subprocess, setup_lock, terminate
 from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE
@@ -214,10 +215,11 @@ def main() -> None:
         parser.error('--robot-env and --robot-dir go together')
     env, env_dir = _env_and_dir(args.robot) if args.robot_env is None else (args.robot_env, args.robot_dir)
     proc = _spawn(args.host, args.port, env, env_dir, args.max_envs, args.join_deadline, tuple(args.task_lib))
-    try:
-        sys.exit(proc.wait())
-    finally:
-        terminate(proc)
+    with termination.sigterm_calls(sys.exit):
+        try:
+            sys.exit(proc.wait())
+        finally:
+            terminate(proc)
 
 
 if __name__ == '__main__':

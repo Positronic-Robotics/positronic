@@ -25,6 +25,7 @@ from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab import launcher
+from positronic.tests.testing_sigterm import SLEEP, check_sigterm_ends_the_child
 
 
 class _StubProcess:
@@ -395,6 +396,16 @@ def test_a_shared_server_of_a_robot_from_another_package_gets_its_module_directo
 
     assert _flag(spawned[0], '--robot') == 'one_arm_env:OneArmEnv'
     assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(_OUTSIDE_SERVER_DIR)]
+
+
+def _run_the_shared_server() -> None:
+    launcher._spawn = lambda *args: subprocess.Popen(SLEEP)
+    sys.argv = ['launcher', '--max-envs', '8', '--port', '9000']
+    launcher.main()
+
+
+def test_sigterm_ends_the_shared_server_with_its_launcher():
+    check_sigterm_ends_the_child(_run_the_shared_server)
 
 
 def test_a_robot_env_without_its_directory_is_refused(spawned, monkeypatch):

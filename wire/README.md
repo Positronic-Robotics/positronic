@@ -53,7 +53,7 @@ client end alone.
 The WebSocket server uses Uvicorn directly; the gRPC server uses `grpcio`'s `grpc.aio` API.
 Each server transport has its own optional installation extra.
 
-`positronic.offboard` owns `InferenceClient`, the legacy `PolicyServer`, and v1/v2 robot-command
+`positronic.offboard` owns `InferenceClient`, the legacy `PolicyServer`, and v2 robot-command
 encoding. `positronic-wire` does not depend on either server package.
 
 ## The client interface

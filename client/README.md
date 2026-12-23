@@ -159,6 +159,12 @@ Each command prints the organization it uses on stderr, for example `org: acme (
 These commands print typed JSON with exact integer units and configured currency amounts.
 Quote a numeric-looking text argument with inner quotes, for example `--transaction-key='"20261005"'`.
 
+`credits ledger` lists what changed the credits, `credits expiry` prints the time at which they expire, and
+`account settings` turns the emails about runs off and on ([usage](../positronic/cli/account/history.md)).
+`PlatformClient.list_ledger(org)`, `credit_expiry(org)`, `user_settings()` and `set_user_settings(settings)` do the same.
+
+`credits pricing` prints the public price list, which `PlatformClient.pricing()` reads with no key.
+
 ## Eval plans
 
 An eval is a list of tasks. The platform offers named evals, and a customer composes one: an
@@ -209,22 +215,40 @@ it names, and the caller must be a member of that org. The org's approvals decid
 tasks and the endpoint kinds it may use. The platform refuses a `nebius_competition` plan. `--org`
 states a `private_eval` on the command line.
 
-`rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
-`yam`, a bimanual YAM, `yam_d405`, a bimanual YAM with Intel RealSense D405 cameras, `trossen`, a bimanual
-Trossen WidowX AI, `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, or `abc`, the
-ABC simulator. The client refuses every other name, and the refusal lists these seven.
-`RigShape.is_real_robot` is true for a real robot and false for a simulator. `RigShape.arms` names the shape
-whose arms a rig of that shape has: `yam` for `yam_d405`, and the shape itself for each other shape.
-A plan that names none runs on a `franka`. The platform picks the rig of that shape. A plan that names an eval runs on the
-embodiment the eval pins, and it is refused when it names a `rig_shape` other than `franka`. The
-platform runs every task of a plan on the rig its `rig_shape` names. Each task in `catalog.tasks` lists the shapes it runs on in
-`embodiments`. A plan that states its tasks is refused when the `arms` of its `rig_shape` is not one of a task's
-`embodiments`, and the error names the task and the shapes it accepts. So a plan of two-arm tasks
-states `rig_shape: yam`, or `rig_shape: yam_d405` for the same arms with D405 cameras.
+`rig_shape` names the embodiment that a plan with its own tasks runs on: a real robot or a simulator. The platform
+owns the list of real robots, and the list changes. Read it before you file a plan:
+
+```python
+for robot in client.catalog_embodiments().embodiments:
+    print(robot.id, robot.arms, robot.title, robot.description)
+```
+
+The list holds the real robots that a new plan can name now, for the organizations of the key. It holds no simulator.
+Each entry states:
+
+- `id`: the `rig_shape` that the plan states
+- `arms`: the name to look for in the `embodiments` of a task in `catalog.tasks`
+- `title`: a short name
+- `description`: the arms and their joints, the gripper, and the cameras with their observation keys
+
+A new robot needs no new client. `RigShape` is a `str` that takes each name, and it has constants for the names that
+this release knows, such as `RigShape.franka`. The platform refuses a plan for a real robot that is not on the list
+with `bad_request`, and `PlatformError.embodiments` holds the names that the plan can state. A platform that does not
+have the list answers 404, which raises `PlatformError` with `http_status` 404.
+
+The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, and `abc`, the ABC
+simulator.
+
+A plan that names no `rig_shape` runs on a `franka`, a single-arm Franka. A station is one rig. Each station of that
+shape can take episodes of the plan, so one plan can run on more than one station. To name one station, see
+[Choose the station](#choose-the-station). A plan that names an eval runs on the embodiment the eval pins, and it is
+refused when it names a `rig_shape` other than `franka`. A plan that states its tasks is refused when the `arms` of its robot
+is not one of a task's `embodiments`, and the error names the task and the names it accepts. For example, the `arms`
+of `yam_d405`, a bimanual YAM with Intel RealSense D405 cameras, is `yam`, so it runs the tasks that list `yam`.
 
 ```yaml
 request_type: {type: private_eval, org: acme}
-rig_shape: franka                        # franka | yam | yam_d405 | molmospaces | robolab | abc | trossen
+rig_shape: franka                        # an `id` of `catalog.embodiments`, or a simulator
 tasks:
   - eight-spoons-into-grey-tote          # a bare id takes the plan's endpoints and counts
   - task_id: marker-in-mug               # a mapping overrides for that task alone
@@ -372,10 +396,57 @@ with no grant. Its credits pay for the run ([Credit accounts](#credit-accounts))
 registered user. A `served` endpoint, or a task that a grant adds, needs a grant: write to
 hi@phail.ai.
 
+### Choose the station
+
+Two stations of one `rig_shape` can differ, for example in the images that their cameras send. A plan that states its
+own tasks can name one station. Then only that station runs the plan:
+
+```yaml
+rig_shape: franka
+station: bench-b                         # an `id` in the `stations` of the robot in `catalog.embodiments`
+```
+
+Each entry of `catalog.embodiments` lists the `stations` of that robot that a plan of the key can name:
+
+- `id`: the `station` that the plan states
+- `title` and `description`: text for a person
+- `paused`: whether the station takes no episode now
+- `images` and `images_at`: the camera images in the newest recording of the station, and the time of that recording.
+  The next episode can have other images
+
+`stations` is empty where the key can choose no station. `stations` is null or absent where the platform does not list
+them. `paused`, `images` and `images_at` are null or absent where the platform does not give them. A new station needs
+no new client: `StationName` is a `str` that takes each name.
+
+The platform decides which organizations can choose a station, and refuses the others with `forbidden`. It refuses a
+station that the plan cannot name with `bad_request`, and `PlatformError.stations` holds the names that the plan can
+state. A platform that does not know the field `station` refuses the plan.
+
+`submissions.get` answers `station`, the station that the plan is set to. It is null where the plan is set to no one
+station. The account that filed a plan can change its station until the plan ends:
+
+```python
+client.set_station(created.submission_id, StationName('bench-a'))
+```
+
+`positronic eval station --id=<hex id> --station=<name>` does the same. It prints
+`station: not available` on a platform that cannot change the station. Before you name a station, know that:
+
+- A named station gives the plan no priority. The plan can wait longer, because the other stations do not take it.
+- While the station is paused, the plan waits.
+- The place in the queue counts the plans for each station of the `rig_shape`.
+- After a change, the recorded episodes stay, and an episode that started ends on its station. So one plan can have
+  episodes from two stations.
+- A station sends an additional camera image, for example a right stereo view, only to a policy server that names the
+  key of that image in its [needs](../positronic/policy/docs/needs.md#the-check-in-a-run).
+- A retry under the same transaction key states the same `station` as the first request, also after a change.
+- A DAgger plan that names a station stays on that station.
+- A plan that `resumes` another one does not take its station. State `station` again.
+
 ### Ask for a human correction
 
 Add `dagger: true` at the top of a private plan with explicit tasks. Set `rig_shape` to a real robot.
-The client refuses `dagger: true` on a simulator.
+The platform refuses `dagger: true` on a simulator.
 Confirm that the platform accepts attended orders on that rig. A bimanual rig needs a model for both arms.
 The rig operator normally wears the headset. For a remote wearer, add one line to the plan.
 
@@ -427,6 +498,23 @@ its success rate minus the rate of the earlier plan that the report compares wit
 also carries `reason`, `report`, `replay` and `report_versions`, the delivered reports of a rig plan, oldest first. Each view of
 `submissions.get` carries the same row in `summary`. A platform that does not send these fields leaves them absent.
 `positronic eval list` and `positronic eval status` print the success and the change.
+
+A row also carries `phase`, what the run does now or waits for, `filed_by`, the name of the person who filed the run, and
+`charge`, its credit units on hold and charged. `list_submissions` takes the filters `search`, `status` and `kind`, and
+`order=ListOrder.newest_first`. A platform older than one of them ignores it, so check the rows of the answer.
+
+`console_url` is the address of a page on the console, which asks for a sign-in. The answer to `submissions.create`, each
+row of `submissions.list` and each entry of `report_versions` carry it. An entry of `report_versions` also carries its
+`id`, `what_changed`, the changes of a correction in plain sentences, and `link`, the page of that one report.
+`PlatformClient.get_report(id, version)` answers the HTML document of one report. `version` is the `id` of an entry, and
+the last entry is the latest report. A script reads a report with this method, and not from the address in `report.url`.
+`PlatformClient.get_interim_report(id)` answers the report of a rig plan from the results that it has now.
+
+`PlatformClient.list_episodes(id)` answers every episode of a run in the order of the plan: its `number`, `task`,
+`endpoint`, `outcome`, `duration_s`, `replay` and `console_url`. `outcome` is null for an episode that did not run, or
+whose attempt does not count. `get_replay_grant(id, eval, episode)` answers the address of a private replay and a
+credential for it, and `read_replay` reads a file of that replay
+([usage](../positronic/cli/eval/pages.md#in-python)).
 
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
 `episodes_total`, and for each task the count per endpoint, the cap, the preset, each side, the
@@ -548,7 +636,9 @@ endpoints:
 
 `positronic eval catalog` prints what the key may name: `catalog.evals` lists the evals a plan
 names, and `catalog.tasks` the tasks a plan may compose, each with the `embodiments` it runs on, for
-example `["franka", "yam"]` or `["yam"]`. Every registered user sees the evals a submission can name,
+example `["franka", "yam"]` or `["yam"]`. `catalog.embodiments` lists the real robots that a new plan can name now, each
+with its `title` and `description` ([Eval plans](#eval-plans)). Where the platform does not list them, the command prints the evals and the tasks,
+and one line on stderr. Every registered user sees the evals a submission can name,
 and the tasks that its personal organization can run. A customer grant adds the rig's evals and
 tasks, filtered to the entries offered to the grant's client.
 
@@ -556,7 +646,7 @@ From Python, `PlatformClient` takes and answers the models in `platform_client.e
 `platform_client.catalog`. The rollouts coordinator's request record is a subclass of `EvalPlan`, so the ask has one
 definition.
 
-`ResolvedPlan.rig_shape` names the plan's rig shape. Missing or invalid shapes fail response validation.
+`ResolvedPlan.rig_shape` names the plan's rig shape. A missing shape fails response validation.
 
 ## Public evals, labels and scores
 
@@ -585,12 +675,17 @@ uv run positronic eval run --from-file=positronic/cli/examples/yam_plan.yaml --o
 uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
+uv run positronic eval station --id=<hex id> --station=<name>
 uv run positronic eval catalog
 uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval station` changes the station that runs the rest of a rig plan ([Choose the station](#choose-the-station)).
+`eval list` takes filters and an order ([usage](../positronic/cli/eval/list.md)).
 `eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
+`eval report`, `eval episodes` and `eval open` read the reports and the episodes of a run and open its pages ([usage](../positronic/cli/eval/pages.md)).
+`eval share` makes, lists and closes the links that open a page of a run for a person with no account ([usage](../positronic/cli/eval/share.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 
@@ -605,10 +700,12 @@ The command can exit with status 3 after the platform filed the run, for example
 the client's timeout. Run the command again with the same key: the platform returns the run that it filed. A run
 again without a key files a second run. The same key with a different request is refused as a conflict.
 
-The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, and `account credits account`,
-`get-purchase` and `list-purchases`. They print the data as JSON on stdout. `eval list --json` prints every
-page as one page, with `next` null. `eval catalog --json` prints the evals and the tasks as one object, with
-`tasks` null where the key may compose no plan. A refusal by the platform prints its error envelope as JSON on
+The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, `eval report`, `eval episodes`, each
+`eval share` command, and `account credits account`, `get-purchase`, `list-purchases`, `ledger`, `expiry` and `pricing`.
+`account settings` and `eval station` take it too. They print the data as JSON on stdout. `eval list --json` prints
+every page as one page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one object. `tasks` and
+`embodiments` are null where the key may compose no plan, and `embodiments` is also null where
+the platform does not list them. A refusal by the platform prints its error envelope as JSON on
 stdout. Any other failure prints its message on stderr. The exit status is the same with and without `--json`.
 
 An argument that a command does not declare, or a required argument that is missing, stops with a traceback

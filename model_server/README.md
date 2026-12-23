@@ -151,8 +151,8 @@ own `ServedHostPort`. Both listeners can be passed to one server and share its l
 ## Protocol compatibility
 
 The shared server sends v3 results without interpreting robot-command fields or reshaping chunks.
-Updated Positronic clients select this behavior while preserving v1/v2 command decoding for legacy
-servers. A client that only supports v1/v2 rejects v3 during opening. Upgrade clients before migrating
+Updated Positronic clients select this behavior while preserving v2 command decoding for legacy
+servers. A client that does not support v3 rejects it during opening. Upgrade clients before migrating
 their endpoint. Legacy servers and their server-side codecs remain supported in `positronic.offboard`.
 
 ## Client pipeline descriptions
@@ -210,6 +210,9 @@ shaped `(..., H, W, 3)`, casts pixels to uint8 and preserves every leading dimen
 `encode_frame` is the function that writes the JPEG bytes of each frame; the default is `pillow_jpeg`.
 The receiver recognizes each encoded value without a field schema. The same functions encode
 observations or model results, including returned images.
+
+`encode_png16` sends a uint16 depth image shaped `(H, W)` as a 16-bit PNG. It is lossless, and the receiver
+gets the same uint16 array. `encode_frame` writes the PNG bytes; the default is `pillow_png16`.
 
 `serialization.JpegEncoding(path, quality)` selects a nested mapping/list value, with an empty path
 selecting the whole result. Supply these selectors through `Session.output_images` for returned

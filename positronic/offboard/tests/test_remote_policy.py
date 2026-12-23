@@ -70,6 +70,7 @@ from positronic.policy.codecs import (
     ChangeEEFrame,
     ChangesOnly,
     Codec,
+    EncodeDepth,
     EncodeVideo,
     EndCommand,
     Metadata,
@@ -462,14 +463,16 @@ class TestACancelledSessionOpening:
         assert fake_clock.now <= min(deadline, 2.0 + CANCEL_POLL_S)
 
     def test_a_transport_close_error_does_not_replace_the_discard(self, fake_clock, caplog):
-        conn = fake_clock.connection((1.0, _ready('discarded', version=protocol.ProtocolVersion.V1)))
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'discarded', protocol.END_SESSION: True})
+        conn = fake_clock.connection((1.0, _ready('discarded')), (0.0, end_ack))
         with patch.object(conn, 'close', side_effect=OSError('wire close failed')):
             with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now > 0):
                 InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
         assert 'wire close failed' in caplog.text
 
     def test_a_failed_discard_check_after_ready_is_not_retried(self, fake_clock):
-        conn = fake_clock.connection((1.0, _ready('first', version=protocol.ProtocolVersion.V1)))
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'first', protocol.END_SESSION: True})
+        conn = fake_clock.connection((1.0, _ready('first')), (0.0, end_ack))
         fake = _FakeWire(conn, fake_clock.connection((0.0, _ready('second'))))
 
         def cancelled():
@@ -496,7 +499,8 @@ class TestACancelledSessionOpening:
         assert fake_clock.now == 1.0 + ack_s
 
     def test_unexpected_discard_cleanup_failure_reaches_the_caller(self, fake_clock):
-        conn = fake_clock.connection((1.0, _ready('ready', version=protocol.ProtocolVersion.V1)))
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'ready', protocol.END_SESSION: True})
+        conn = fake_clock.connection((1.0, _ready('ready')), (0.0, end_ack))
         with (
             patch.object(conn, 'close', side_effect=TypeError('bad close')),
             pytest.raises(TypeError, match='bad close'),
@@ -832,7 +836,7 @@ class TestADroppedConnectionReconnects:
 
         assert session.infer({'image': 'test'}) == {'action_data': [1, 2]}
         dropped.close.assert_called_once()
-        assert session.session_id == (None if version is protocol.ProtocolVersion.V1 else 'second')
+        assert session.session_id == 'second'
 
     @pytest.mark.parametrize('version', list(protocol.ProtocolVersion))
     @pytest.mark.parametrize(
@@ -2350,20 +2354,13 @@ def test_a_remote_server_that_states_its_frames_gets_the_pose_on_one_session(sid
     client.new_session.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    'version, schedule',
-    [
-        (protocol.ProtocolVersion.V1, spec.component('chunked_schedule', version=1)),
-        (protocol.ProtocolVersion.V2, spec.component('chunked_schedule', version=2, fps=10)),
-    ],
-    ids=['v1', 'v2'],
-)
-def test_a_v1_or_v2_server_whose_client_stack_states_the_frame_gets_the_pose_in_that_frame(version, schedule):
+def test_a_v2_server_whose_client_stack_states_the_frame_gets_the_pose_in_that_frame():
     frame = ChangeEEFrame(cfg_codecs.franka_hand_frame.instantiate(), keys=(keys.EE_POSE,))
+    schedule = spec.component('chunked_schedule', version=2, fps=10)
     policy, session = _mock_remote_policy(
         {offboard_keys.LOCAL_STACK: spec.sequence(frame.to_spec(), schedule)}, infer_return=[{keys.TARGET_GRIP: 0.5}]
     )
-    session.protocol_version = version
+    session.protocol_version = protocol.ProtocolVersion.V2
 
     assert run_robot_rollout(policy, ticks=5).result()[eval_keys.TERMINATED] is True
     expected = (Transform3D(np.array([0.1, 0.2, 0.3])) * FRANKA_HAND_FRAME).as_vector(Rotation.Representation.QUAT)
@@ -2419,6 +2416,38 @@ def test_a_remote_server_that_repeats_its_client_stack_frame_in_its_metadata_run
     })
     session.protocol_version = protocol.ProtocolVersion.V3
     assert _recorded_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
+
+
+def _policy_stating_offsets(in_metadata: list[float], in_stack: list[float]) -> RemotePolicy:
+    """A server whose metadata and declared stack each state an offset of ``keys.EE_POSE`` from ``GRIPPER_SITE``."""
+    frame = spec.component('change_ee_frame', site=GRIPPER_SITE, transform=in_stack, keys=[keys.EE_POSE])
+    policy, session = _mock_remote_policy({
+        offboard_keys.LOCAL_STACK: spec.sequence(frame, spec.component('chunked_schedule', version=2, fps=10)),
+        roboarm_keys.EE_FRAMES: {keys.EE_POSE: {'site': GRIPPER_SITE, 'offset': in_metadata}},
+    })
+    session.protocol_version = protocol.ProtocolVersion.V3
+    return policy
+
+
+ROUNDED_OFFSET = [0.0, 0.05, 0.0, 0.7071068, 0.0, 0.0, -0.7071068]
+
+
+def test_a_server_that_states_one_rounded_quaternion_in_its_metadata_and_its_stack_runs(runtime: Executor):
+    runtime.start(_policy_stating_offsets(ROUNDED_OFFSET, ROUNDED_OFFSET)).close()
+    recorded = parse_ee_frames(runtime.metadata_snapshot()[roboarm_keys.EE_FRAMES])
+    assert recorded == {keys.EE_POSE: EEFrame.model_validate({'site': GRIPPER_SITE, 'offset': ROUNDED_OFFSET})}
+
+
+@pytest.mark.parametrize(
+    'other_offset',
+    [[0.0, 0.051, 0.0, 0.7071068, 0.0, 0.0, -0.7071068], [0.0, 0.05, 0.0, 0.7071068, 0.0, 0.0, 0.7071068]],
+    ids=['translation', 'rotation'],
+)
+def test_a_server_whose_metadata_and_stack_state_different_offsets_is_refused(
+    runtime: Executor, other_offset: list[float]
+):
+    with pytest.raises(PolicyCommandError, match=f'two different {roboarm_keys.EE_FRAMES}'):
+        runtime.start(_policy_stating_offsets(ROUNDED_OFFSET, other_offset))
 
 
 WRIST_NEEDS = Needs(observations=(keys.WRIST_IMAGE,))
@@ -2585,6 +2614,33 @@ def test_a_server_whose_needs_name_no_image_gets_every_image(
     policy, session = _policy_stating_needs(needs, version=version)
     sent = _first_observation_sent(policy, session, runtime, *DROID_IMAGES)
     assert all(name in sent for name in DROID_IMAGES)
+
+
+def _policy_encoding_depth(version: protocol.ProtocolVersion = protocol.ProtocolVersion.V3):
+    """A server whose declared stack sends the depth image ``DEPTH`` as the field ``depth``."""
+    encode = EncodeDepth({'depth': (DEPTH, (3, 2))}).to_spec()
+    stack = spec.sequence(encode, spec.component('chunked_schedule', version=2, fps=10))
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack})
+    session.protocol_version = version
+    return policy, session
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_a_server_whose_stack_encodes_depth_gets_the_depth_image_as_a_lossless_png(
+    runtime: Executor, version: protocol.ProtocolVersion
+):
+    policy, session = _policy_encoding_depth(version)
+    sent = _first_observation_sent(policy, session, runtime)
+    assert keys.TASK not in sent and DEPTH not in sent
+    depth = serialization.deserialise(serialization.serialise(sent['depth']))
+    np.testing.assert_array_equal(depth, np.zeros((2, 3), dtype=np.uint16))
+
+
+def test_a_run_with_no_depth_stops_a_server_whose_stack_encodes_depth_before_it_gets_an_observation():
+    policy, session = _policy_encoding_depth()
+    with pytest.raises(UnmetNeeds, match=re.escape(f'observation {DEPTH}: the run gives no')):
+        run_robot_rollout(policy, commands=[]).result()
+    session.infer.assert_not_called()
 
 
 def test_policy_meta_holds_only_client_values_and_makes_no_call():

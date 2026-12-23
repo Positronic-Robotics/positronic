@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from positronic import geom
+from positronic.drivers.gripper import aperture
 
 from . import BoxSide, GuardReport, JointBrakeReport
 from . import keys as roboarm_keys
@@ -116,17 +117,34 @@ class Guard:
     ``box`` None starts the arm with no box. With ``clip_self_collision``, the guard stops each joint move before two
     arm links, the gripper and an arm link, or an attachment and an arm link, come too close. ``attachments`` join the
     checks of the box and of the self-collision clip.
+
+    A side of the box meets each part of the gripper at the capsule around it. With ``gripper_hulls``, it meets the part
+    at the hull of its mesh, which does not reach as far. Turn it on only for a box whose sides were measured with the
+    hulls: at a side that was measured with the capsules, the fingers then go past the surface.
     """
 
     box: WorkspaceBox | None = None
     clip_self_collision: bool = True
     attachments: tuple[Attachment, ...] = ()
+    gripper_hulls: bool = False
 
 
 def refuse_box_without_guard(box: WorkspaceBox | None, guard: 'Guard | ArmGuard | None') -> None:
     """Refuse a set_bounds call that asks for ``box`` on an arm with no ``guard``: raise ValueError."""
     if box is not None and guard is None:
         raise ValueError('a workspace box needs a guard in the arm config')
+
+
+def _sides_past(guard: 'sk.Guard', q: np.ndarray) -> list[str]:
+    """The sides of ``guard`` whose floor a part of the arm at the joints ``q`` is past."""
+    return sorted({row.side for row in guard.distances(q).planes if row.distance < row.floor})
+
+
+def refuse_box_past_rest(guard: 'sk.Guard', rest: np.ndarray) -> None:
+    """Refuse the box of ``guard`` where a part of the arm at its rest joints ``rest`` is past a side: raise
+    ValueError."""
+    if sides := _sides_past(guard, rest):
+        raise ValueError(f'the arm at rest is past the {", ".join(sides)} side of the workspace box')
 
 
 def shared_sides(sides: Mapping[BoxSide, Side]) -> list['sk.Side']:
@@ -154,6 +172,13 @@ def shared_attachments(attachments: Iterable[Attachment]) -> list['sk.Attachment
     import shared_kinematics as sk  # noqa: PLC0415
 
     return [sk.Attachment.model_validate(a, from_attributes=True) for a in attachments]
+
+
+def shared_gripper(name: str, guard: Guard) -> 'sk.GripperTable':
+    """The table of the gripper ``name`` of ``shared_kinematics``, with the shape that ``guard`` checks."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.gripper_table(name, hulls=guard.gripper_hulls)
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
@@ -207,25 +232,35 @@ def workspace_bounds_meta(
     }
 
 
+def gripper_report(grip: float, wanted: float, at: float) -> 'sk.GripperReport':
+    """The report that gives the checks of an ``ArmGuard`` their opening, for a gripper that reads ``grip`` at the clock
+    time ``at`` and moves to ``wanted``, both 0 open to 1 closed. A reading past either end counts as that end."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.GripperReport(aperture.flip_grip(grip), aperture.flip_grip(wanted), at)
+
+
 class GuardTally:
     """The ``GuardReport`` that the guard of an arm keeps while the arm holds a workspace box, from the time that the
     box was set. A side that is not a ``BoxSide`` raises ValueError."""
 
     def __init__(self) -> None:
-        self._bindings = dict.fromkeys(BoxSide, 0)
-        self._self_bindings = 0
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        self._holds = sk.HoldCount([side.value for side in BoxSide])
         self._deepest = dict.fromkeys(BoxSide, 0.0)
         self._committed_target: np.ndarray | None = None
 
-    def commit(self, target: np.ndarray, clip: 'sk.ClipResult', *, count: bool = True) -> np.ndarray:
-        """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. With ``count``, where it
-        cuts ``target``, count each side and the self pairs that stopped the move."""
+    def commit(self, target: np.ndarray, clip: 'sk.ClipResult', *, new_command: bool) -> np.ndarray:
+        """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. Where it cuts ``target``,
+        each side and the self pairs that stopped the move hold the command. ``new_command`` says that ``target`` is
+        the first of its command: a command counts once at a side."""
         committed = np.asarray(clip.q, dtype=np.float64)
         self._committed_target = committed
-        if count and not np.array_equal(committed, target):
-            for side in clip.bound_sides:
-                self._bindings[BoxSide(side)] += 1
-            self._self_bindings += int(clip.self_bound)
+        if new_command:
+            self._holds.start_command()
+        if not np.array_equal(committed, target):
+            self._holds.hold(clip)
         return committed
 
     def record_depth(self, distances: 'sk.Distances') -> None:
@@ -236,7 +271,8 @@ class GuardTally:
 
     @property
     def report(self) -> GuardReport:
-        return GuardReport(dict(self._bindings), self._self_bindings, dict(self._deepest), self._committed_target)
+        bindings = {BoxSide(side): count for side, count in self._holds.sides.items()}
+        return GuardReport(bindings, self._holds.self_pairs, dict(self._deepest), self._committed_target)
 
 
 class ArmGuard:
@@ -284,10 +320,14 @@ class ArmGuard:
         """``opening`` as the keyword argument of a ``shared_kinematics`` guard call: none for None, every opening."""
         return {} if opening is None else {'opening': opening}
 
-    def blocks(self, q: np.ndarray) -> bool:
-        """Whether a part of the arm at the joints ``q`` is past the floor of a side, or a self pair is nearer than its
-        limit: the guard stops each move into such joints."""
-        distances = self._guard.distances(q)
+    def sides_past(self, q: np.ndarray) -> list[str]:
+        """The sides whose floor a part of the arm at ``q`` is past."""
+        return _sides_past(self._guard, q)
+
+    def blocks(self, q: np.ndarray, opening: 'sk.Opening | float | None' = None) -> bool:
+        """Whether a part of the arm at the joints ``q`` and the gripper ``opening`` of ``clip`` is past the floor of a
+        side, or a self pair is nearer than its limit: the guard stops each move into such joints."""
+        distances = self._guard.distances(q, **self._opening_kwargs(opening))
         if any(row.distance < row.floor for row in distances.planes):
             return True
         return any(row.clearance < self._guard.self_pair_limit(i) for i, row in enumerate(distances.pairs))
@@ -329,15 +369,15 @@ class ArmGuard:
         q_to: np.ndarray,
         others: Sequence[np.ndarray] = (),
         *,
-        count: bool = True,
+        new_command: bool = True,
         opening: 'sk.Opening | float | None' = None,
     ) -> np.ndarray:
-        """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
-        counts the cut."""
+        """``clip`` for the target of a move that the arm takes: the report keeps the target, and counts its command
+        once at each side that cuts it. ``new_command`` is False for a later target of the same command."""
         clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
         if self._tally is None:
             return np.asarray(clip.q, dtype=np.float64)
-        return self._tally.commit(q_to, clip, count=count)
+        return self._tally.commit(q_to, clip, new_command=new_command)
 
     def step(
         self,

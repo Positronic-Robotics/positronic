@@ -121,8 +121,8 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 | `robot_state.q` | float32 | (7,) | Joint positions (radians) |
 | `robot_state.dq` | float32 | (7,) | Joint velocities (radians/s) |
 | `robot_state.ee_wrench` | float32 | (6,) | External force and torque on the end effector: `fx, fy, fz` (N), `tx, ty, tz` (N·m). A Franka rig sends the libfranka estimate `K_F_ext_hat_K`, in the libfranka end-effector frame. That frame can differ from the `robot_state.ee_pose` point. libfranka sets all six values to zero when the arm is near or in a singularity ([`robot_state.h`](https://github.com/frankarobotics/libfranka/blob/0.21.3/include/franka/robot_state.h#L341-L349)), and the driver sends them unchanged. An all-zero wrench from a Franka rig, live or recorded, means that libfranka has no estimate. An arm that does not measure the wrench sends no such key |
-| `robot_state.guard.bindings` | int64 | (5,) | Only while the arm holds a workspace box. Per side of the box, in the order `desk`, `front`, `left`, `right`, `back`: how many moves the guard shortened or braked at that side since the box was set. An arm with no box sends no `robot_state.guard.*` key |
-| `robot_state.guard.self_bindings` | int | scalar | Only while the arm holds a workspace box. How many moves the guard shortened or braked to keep the arm links apart since the box was set |
+| `robot_state.guard.bindings` | int64 | (5,) | Only while the arm holds a workspace box. Per side of the box, in the order `desk`, `front`, `left`, `right`, `back`: how many commands of the arm ended short at that side since the box was set. On a YAM and a Trossen arm, a command counts once at each side that holds it, on however many ticks. On a Franka arm, each move that the guard shortened or braked counts, and a pose that the pose solver holds short of the side does not. A target out of reach or past a joint limit does not count. An arm with no box sends no `robot_state.guard.*` key |
+| `robot_state.guard.self_bindings` | int | scalar | Only while the arm holds a workspace box. How many commands ended short to keep the arm links apart since the box was set, counted as `robot_state.guard.bindings` counts them |
 | `robot_state.guard.deepest` | float64 | (5,) | Only while the arm holds a workspace box. Per side, in the order of `robot_state.guard.bindings`: the deepest that a bounded part of the arm went past its floor at that side since the box was set (m). 0 when no part went past |
 | `robot_state.guard.committed_target` | float32 | (7,) | Only while the arm holds a workspace box. The joint target of the last move after the guard (radians). The arm moves to it in place of the commanded target. No key before the first move |
 | `robot_state.joint_brake.braked_ticks` | int64 | (7,) | Only from a Franka arm. Per joint: how many 1 ms control ticks the joint range brake slowed the reference toward a limit of the joint since the connection to the arm. A rise between two samples is a brake event of that joint, and the rise in ticks is its length in ms. Every other arm sends no `robot_state.joint_brake.*` key |
@@ -362,8 +362,20 @@ carries one `(H, W, 3)` frame or a `(T, H, W, 3)` stack:
 }
 ```
 
-`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle both
-envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array. A
+A depth image that a client stack sends with `encode_depth` travels as one 16-bit PNG, which keeps
+each value:
+
+```python
+# uint16 depth image (H, W) in millimetres -> msgpack
+{
+    b"__png16__": True,
+    b"data": png_bytes,  # one 16-bit PNG
+}
+```
+
+`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle these
+envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array, and
+each PNG back to a uint16 array. A
 server that does not use it decodes the frames itself, or sets `compress_images=False`.
 
 The session handshake and inference envelopes are defined in the
@@ -473,7 +485,7 @@ endpoint in `--policy.wire`.
 
 ## See Also
 
-- [Offboard Protocol](../positronic/offboard/README.md) – full Protocol v1 specification
+- [Offboard Protocol](../positronic/offboard/README.md) – full protocol specification
 - [Codecs Guide](../positronic/policy/codecs/README.md) – reusable codecs and vendor recipes
 - [Inference Guide](inference.md) – local and remote inference patterns
 - [Training Workflow](training-workflow.md) – training with public datasets

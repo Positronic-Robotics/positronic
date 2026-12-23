@@ -1,16 +1,19 @@
-"""`positronic eval status|list|cancel|catalog|download` — what the runs you sent to the platform are doing."""
+"""`positronic eval status|list|cancel|station|catalog|download` — what the runs you sent to the platform are doing."""
 
 import sys
+from collections.abc import Callable
+from http import HTTPStatus
 from pathlib import Path
+from typing import TypeVar
 
 import configuronic as cfn
 import httpx
-from platform_client.catalog import EvalListResponse, TaskListResponse, TaskSummary
+from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, EvalListResponse, TaskSummary
 from platform_client.client import DEFAULT_TIMEOUT_S, PlatformClient
-from platform_client.enums import ErrorCode
+from platform_client.enums import ErrorCode, ListOrder, StationName
 from platform_client.errors import PlatformError
 from platform_client.ids import SubmissionId
-from platform_client.requests import CancelRequest
+from platform_client.requests import CancelRequest, SubmissionListQuery
 from platform_client.responses import (
     EVAL_FIELD,
     EVALS_FIELD,
@@ -25,14 +28,28 @@ from platform_client.responses import (
     EndpointOutcome,
     EvalView,
     FinishedSubmissionView,
+    Phase,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
     Success,
 )
 from positronic_evals.evals import EvalRef
+from pydantic import BaseModel, ValidationError
 
-from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_id, refusing_bad_input
+from positronic.cli.account.coupons import credits_text
+from positronic.cli.account.gateway import (
+    CommandFailed,
+    Fault,
+    gateway,
+    is_newest_first,
+    needs_route,
+    not_available,
+    one_line,
+    parse_id,
+    parse_order,
+    refusing_bad_input,
+)
 
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
@@ -72,11 +89,24 @@ def _change_text(change: Change) -> str:
     return f'{change.points:+.1f} points against {change.alias or change.reference}'
 
 
+def _phase_text(phase: Phase) -> str:
+    """`queued, 3 in the queue`, or `awaiting_labels, 4 episodes wait for a label`."""
+    place = f', {phase.queue_position} in the queue' if phase.queue_position is not None else ''
+    labels = f', {phase.awaiting_label} episodes wait for a label' if phase.awaiting_label is not None else ''
+    return f'{phase.name}{place}{labels}'
+
+
 def _summary_lines(row: SubmissionListRow) -> list[str]:
-    """The success and the change of a run, where the platform gives them."""
+    """What `row` says of a run and its view does not, where the platform gives it."""
+    phase = [] if row.phase is None else [f'Phase: {_phase_text(row.phase)}']
+    filed_by = [] if row.filed_by is None else [f'Filed by: {row.filed_by}']
+    credit = []
+    if (charge := row.charge) is not None:
+        credit = [f'Credits: {credits_text(charge.charged_units)} charged, {credits_text(charge.held_units)} on hold']
     success = [] if row.success is None else [f'Success: {_success_text(row.success)}']
     change = [] if row.change is None else [f'Change: {_change_text(row.change)}']
-    return success + change
+    console = [] if row.console_url is None else [f'Console: {row.console_url}']
+    return phase + filed_by + success + change + credit + console
 
 
 @cfn.config()
@@ -103,23 +133,57 @@ def status(id: str, platform_url: str | None = None, json: bool = False):
             print(f'  {line}')
 
 
-def _every_submission(client: PlatformClient) -> list[SubmissionListRow]:
-    """Every page of `submissions.list`, oldest first."""
+def _every_submission(client: PlatformClient, query: SubmissionListQuery) -> list[SubmissionListRow]:
+    """Every run that `query` keeps, in its order. A platform that ignores a filter or the order is refused."""
     rows: list[SubmissionListRow] = []
     cursor: SubmissionId | None = None
     while True:
-        page = client.list_submissions(after=cursor)
+        page = client.list_submissions(
+            after=cursor, order=query.order, search=query.search, status=query.status, kind=query.kind
+        )
+        if any(
+            (query.status is not None and row.status not in query.status)
+            or (query.kind is not None and row.kind is not query.kind)
+            for row in page.submissions
+        ):
+            raise not_available('filter', 'filter the list of runs')
         rows += page.submissions
         if page.next is None:
-            return rows
+            break
         cursor = page.next
+    if query.order is ListOrder.newest_first and not is_newest_first(row.received_at for row in rows):
+        raise not_available('order', 'list the newest run first')
+    return rows
 
 
 @cfn.config()
-def list_submissions(platform_url: str | None = None, json: bool = False):
-    """List the runs this API key can see, oldest first. `--json` prints every page as one JSON page."""
+def list_submissions(
+    search: object = None,
+    status: object = None,
+    kind: object = None,
+    newest_first: object = False,
+    platform_url: str | None = None,
+    json: bool = False,
+):
+    """List the runs this API key can see, oldest first. `--json` prints every page as one JSON page.
+
+    `--search` keeps the runs whose eval or alias holds the text, `--status=running,blocked` the runs of these
+    statuses, and `--kind=sim|rig` the runs of a simulator or of a rig. `--newest-first` turns the order around.
+    """
+    if search is not None and not isinstance(search, str):
+        raise CommandFailed(f'the search is text; quote it: --search=\'"{search}"\'', Fault.USAGE)
+    # The CLI reads `a,b` as a tuple.
+    statuses = status.split(',') if isinstance(status, str) else status
+    asked = {'order': parse_order(newest_first), 'search': search, 'status': statuses, 'kind': kind}
+    try:
+        query = SubmissionListQuery.model_validate(asked)
+    except ValidationError as exc:
+        raise CommandFailed(one_line(exc), Fault.USAGE) from exc
     with gateway(platform_url, refusal_as_json=json) as client:
-        rows = _every_submission(client)
+        rows = _every_submission(client, query)
+    # A note and no refusal: the platform owns what a search compares.
+    if search is not None and any(search.lower() not in f'{row.eval or ""}\n{row.alias or ""}'.lower() for row in rows):
+        print('some runs do not show the text: a platform that is too old to search lists each run', file=sys.stderr)
     if json:
         print(SubmissionListResponse(submissions=rows).model_dump_json(indent=2))
         return
@@ -130,9 +194,10 @@ def list_submissions(platform_url: str | None = None, json: bool = False):
         episodes = f' {row.episodes.done}/{row.episodes.total} episodes' if row.episodes.total else ''
         success = f' {_success_text(row.success)}' if row.success is not None else ''
         change = f', {_change_text(row.change)}' if row.change is not None else ''
+        console = f' {row.console_url}' if row.console_url is not None else ''
         print(
             f'submission {row.id} {row.received_at:%Y-%m-%d %H:%M} {row.status.name}{named}{alias}{episodes}'
-            f'{success}{change}'
+            f'{success}{change}{console}'
         )
 
 
@@ -146,41 +211,88 @@ def cancel(id: str, platform_url: str | None = None):
     print(f'{result.status.name}, quota {"refunded" if result.refunded else "charged"}')
 
 
+@cfn.config()
+def set_station(id: str, station: object, platform_url: str | None = None, json: bool = False):
+    """Set the station, one robot, that runs the rest of a rig plan. `positronic eval catalog` lists the stations.
+
+    The recorded episodes stay, so a plan can have episodes from two stations. While the station is paused, the plan
+    waits. A station that you name gives the plan no priority. `--json` prints the answer as JSON.
+    """
+    run = parse_id(id, SubmissionId)
+    if not isinstance(station, str):
+        raise CommandFailed(f'{station!r} is no station name: pass --station=<station>', Fault.USAGE)
+    with refusing_bad_input():
+        named = StationName(station)
+    with gateway(platform_url, refusal_as_json=json) as client:
+        with needs_route('station', 'change the station of a run', read_subject=lambda: client.get_submission(run)):
+            answer = client.set_station(run, named)
+    print(answer.model_dump_json(indent=2) if json else f'submission {answer.id} station {answer.station}')
+
+
 class CatalogView(EvalListResponse):
-    """What `catalog --json` prints: the evals, and the tasks, or null where the key may compose no plan."""
+    """What `catalog --json` prints: the evals, the tasks and the embodiments.
+
+    The tasks and the embodiments are null where the key may compose no plan. The embodiments are also null
+    where the platform does not list them.
+    """
 
     tasks: list[TaskSummary] | None
+    embodiments: list[EmbodimentSummary] | None
 
 
-def _tasks_or_none(client: PlatformClient) -> TaskListResponse | None:
-    """`catalog.tasks`, or None where the key belongs to no organization. The refusal goes to stderr."""
+Answer = TypeVar('Answer', bound=BaseModel)
+
+
+def _unless_forbidden(name: str, read: Callable[[], Answer]) -> Answer | None:
+    """What `read` answers, or None where the key belongs to no organization. The refusal goes to stderr."""
     try:
-        return client.catalog_tasks()
+        return read()
     except PlatformError as exc:
         if exc.code is not ErrorCode.forbidden:
             raise
-        print(f'tasks: {exc.code.name}: {exc.message}', file=sys.stderr)
+        print(f'{name}: {exc.code.name}: {exc.message}', file=sys.stderr)
+        return None
+
+
+def _embodiments_or_none(client: PlatformClient) -> EmbodimentListResponse | None:
+    """`catalog.embodiments`, or None where the platform has no such route or the key belongs to no organization."""
+    try:
+        return _unless_forbidden('embodiments', client.catalog_embodiments)
+    except PlatformError as exc:
+        if exc.http_status != HTTPStatus.NOT_FOUND:
+            raise
+        print('embodiments: not available: this platform does not list them', file=sys.stderr)
         return None
 
 
 @cfn.config()
 def catalog(platform_url: str | None = None, json: bool = False):
-    """Print what this key may name: the evals a plan names, and the tasks a plan composes.
+    """Print what this key may name: the evals a plan names, the tasks it composes, and the real robots it runs on.
 
-    A key in no organization composes no plan, so `catalog.tasks` refuses it; the evals print, and
-    the refusal goes to stderr. Both print as JSON. `--json` prints them as one `CatalogView`, and a
-    refusal of the evals as JSON too.
+    Each real robot lists the stations that a plan of this key can name. A key in no organization composes no plan, so
+    the platform refuses it the tasks and the embodiments. The evals print, and each refusal goes to stderr. Where the
+    platform does not list the embodiments or their stations, one line on stderr says so. Each list prints as JSON.
+    `--json` prints them as one `CatalogView`, and a refusal of the evals as JSON too.
     """
     with gateway(platform_url, refusal_as_json=json) as client:
         evals = client.catalog_evals()
-        tasks = _tasks_or_none(client)
+        tasks = _unless_forbidden('tasks', client.catalog_tasks)
+        embodiments = _embodiments_or_none(client)
+    if embodiments is not None and any(robot.stations is None for robot in embodiments.embodiments):
+        print('stations: not available: this platform does not list them', file=sys.stderr)
     if json:
-        view = CatalogView(evals=evals.evals, tasks=None if tasks is None else tasks.tasks)
+        view = CatalogView(
+            evals=evals.evals,
+            tasks=None if tasks is None else tasks.tasks,
+            embodiments=None if embodiments is None else embodiments.embodiments,
+        )
         print(view.model_dump_json(indent=2))
         return
     print(evals.model_dump_json(indent=2))
     if tasks is not None:
         print(tasks.model_dump_json(indent=2))
+    if embodiments is not None:
+        print(embodiments.model_dump_json(indent=2))
 
 
 def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:

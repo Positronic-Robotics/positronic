@@ -13,8 +13,8 @@ from positronic.drivers import vendor_import
 from positronic.drivers.roboarm import BoxSide
 from positronic.drivers.roboarm import keys as roboarm_keys
 
-from ..guard import ArmGuard, Attachment, shared_attachments
-from ..models import bundled_yam_model
+from ..guard import ArmGuard, Attachment, refuse_box_past_rest, shared_attachments
+from ..models import YAM_PARK_JOINTS, bundled_yam_model
 from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
 
 if TYPE_CHECKING:
@@ -49,8 +49,8 @@ class YamGuard(ArmGuard):
     keeps the ``GuardReport`` since it took the box.
 
     ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
-    ``attachments`` join the box, the self pairs and the claims. A side whose name is not a ``BoxSide`` raises
-    ValueError.
+    ``attachments`` join the box, the self pairs and the claims. A side whose name is not a ``BoxSide``, or a box that
+    the arm at ``YAM_PARK_JOINTS`` is past, raises ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
@@ -80,14 +80,16 @@ class YamGuard(ArmGuard):
         self.set_box(box)
 
     def set_box(self, box: 'sk.Box') -> None:
-        """Keep the commands inside ``box`` from now on, and start a new report. A box that the guard refuses raises
-        ValueError and changes nothing."""
+        """Keep the commands inside ``box`` from now on, and start a new report. A box that the guard refuses, or that
+        the arm at park is past, raises ValueError and changes nothing."""
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
         if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
             raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
-        self.take(sk.guard(self._model, box), box, self._pose)
+        guard = sk.guard(self._model, box)
+        refuse_box_past_rest(guard, YAM_PARK_JOINTS)
+        self.take(guard, box, self._pose)
 
     def swept(self, segments: Sequence[Segment], grow_m: float) -> np.ndarray:
         """Capsules that hold each part of the arm over each straight joint move of ``segments``, grown by ``grow_m``,

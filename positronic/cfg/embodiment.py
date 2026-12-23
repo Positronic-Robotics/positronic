@@ -216,8 +216,8 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
 # its near edge and 0.88 m apart, and each arm faces the other: the left arm turns -90 deg about z, the right arm
 # +90 deg. The positions are taped to about 0.01 m, the turns are eye estimates, and the base height is not measured.
 @cfn.config(
-    left_ip='192.168.1.4',
-    right_ip='192.168.1.5',
+    left_ip='192.168.1.5',
+    right_ip='192.168.1.4',
     mounts={
         keys.LEFT_ARM: [0.35, 0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, -math.sqrt(0.5)],
         keys.RIGHT_ARM: [0.35, -0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)],

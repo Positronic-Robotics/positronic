@@ -33,7 +33,17 @@ from positronic.drivers.utils import (
     log_failure,
 )
 
-from . import BoxSide, GuardReport, JointBrakeReport, MoveHold, RobotStatus, SelfPairDistance, State, command
+from . import (
+    BoxSide,
+    GuardReport,
+    JointBrakeReport,
+    JointTargetCommands,
+    MoveHold,
+    RobotStatus,
+    SelfPairDistance,
+    State,
+    command,
+)
 from .guard import (
     Guard,
     GuardSlots,
@@ -43,8 +53,10 @@ from .guard import (
     refuse_box_without_guard,
     shared_attachments,
     shared_box,
+    shared_gripper,
     workspace_bounds_meta,
 )
+from .idle_park import IdleTimer
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -1180,7 +1192,7 @@ class _Brakes:
         self._clock = clock
         self._after_idle_s = after_idle_s
         self._closed = False
-        self._idle_since = clock.now()
+        self._idle = IdleTimer(clock.now())
 
     def close(self) -> None:
         """Halt the control loop and lock the brakes."""
@@ -1193,7 +1205,7 @@ class _Brakes:
     def record_opened(self) -> None:
         """Record brakes that ``Desk.prepare()`` opened, and count the idle time from now."""
         self._closed = False
-        self._idle_since = self._clock.now()
+        self._idle.commanded(self._clock.now())
 
     @contextlib.contextmanager
     def opened(self) -> Iterator[None]:
@@ -1207,7 +1219,7 @@ class _Brakes:
         try:
             yield
         finally:
-            self._idle_since = self._clock.now()
+            self._idle.commanded(self._clock.now())
 
     def close_if_idle(self, goal: pf.Goal) -> None:
         """Close the brakes once the idle time passes with the arm at rest. A close that fails ends the driver's control
@@ -1219,9 +1231,9 @@ class _Brakes:
         if self._closed or self._session.desk is None or self._after_idle_s is None:
             return
         if goal.status == pf.GoalStatus.IN_FLIGHT:
-            self._idle_since = self._clock.now()
+            self._idle.commanded(self._clock.now())
             return
-        if self._clock.now() - self._idle_since < self._after_idle_s:
+        if not self._idle.due(self._clock.now(), self._after_idle_s):
             return
         logger.info(f'No command and no move for {self._after_idle_s}s, closing the brakes')
         try:
@@ -1311,7 +1323,7 @@ class Robot(pimm.ControlSystem):
             )
         self._ip = ip
         self._relative_dynamics_factor = relative_dynamics_factor
-        self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
+        self.commands = JointTargetCommands(self)
         # Where the fingers of the gripper on the arm are and go; the box guard holds them at those openings. With no
         # message, or none for 0.25 s, the guard holds them at every opening.
         self.gripper_move = pimm.ControlSystemReceiver[GripperMove](self)
@@ -1426,7 +1438,7 @@ class Robot(pimm.ControlSystem):
         return sk.load_arm(
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
-            sk.gripper_table('robotiq_2f85'),
+            shared_gripper('robotiq_2f85', guard),
             shared_attachments(guard.attachments),
             gripper_self_pairs=True,
         )
@@ -1524,6 +1536,7 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.MAX_REFERENCE_SPEED: self._max_reference_speed,
             roboarm_keys.MAX_GRIPPER_POINT_SPEED: self._max_gripper_point_speed,
             roboarm_keys.CLIP_SELF_COLLISION: guard is not None and guard.clip_self_collision,
+            roboarm_keys.GRIPPER_HULLS: guard is not None and guard.gripper_hulls,
             roboarm_keys.ATTACHMENTS: [] if guard is None else [dataclasses.asdict(a) for a in guard.attachments],
         }
         if bounds is not None:
@@ -1828,8 +1841,7 @@ class Robot(pimm.ControlSystem):
         if control_calls_due and (asked_to_recover := list(self.recover.incoming())):
             self._recover(session, arm, brakes, asked_to_recover)
 
-    @staticmethod
-    def _serve_next_request(arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
+    def _serve_next_request(self, arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
         """Make the move that the next request asks for. With no request, close the brakes once the arm is idle."""
         asked, receipt = arm.next_request()
         if isinstance(asked, pimm.calls.Call):
@@ -1837,7 +1849,9 @@ class Robot(pimm.ControlSystem):
                 yield from arm.sync_move(asked, receipt)
         elif asked is not None:
             with brakes.opened(), log_failure(asked):
-                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+                target = arm.to_joints(asked)
+                arm.command_target(target, asked.mode, receipt=receipt)
+                self.commands.report(target, receipt)
         else:
             brakes.close_if_idle(goal)
 

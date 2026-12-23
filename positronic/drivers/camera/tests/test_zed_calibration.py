@@ -186,6 +186,25 @@ def test_the_maps_send_each_rectified_pixel_to_the_raw_pixel_that_the_lens_model
         assert np.abs(mapped - expected).max() < 1.0, (mapped, expected)
 
 
+@pytest.mark.parametrize('size', [(640, 360), (320, 360)])
+@pytest.mark.parametrize(('path', 'rectification', 'eye'), CASES)
+def test_the_maps_at_a_smaller_size_read_the_raw_point_that_the_full_size_maps_read_at_the_scaled_pixel(
+    path: Path, rectification: Rectification, eye: Eye, size: tuple[int, int]
+):
+    calibration = read_calibration(path, HD720, model=rectification.model)
+    full_x, full_y = cv2.convertMaps(*rectification_maps(calibration, rectification, eye), cv2.CV_32FC1)
+    small_x, small_y = cv2.convertMaps(*rectification_maps(calibration, rectification, eye, size), cv2.CV_32FC1)
+    factor_x, factor_y = 1280 // size[0], 720 // size[1]
+
+    # Pixel x of an area shrink by `factor` covers the raw pixels from factor * x to factor * x + factor - 1
+    raw_x, raw_y = (small_x + 0.5) * factor_x - 0.5, (small_y + 0.5) * factor_y - 0.5
+
+    assert small_x.shape == (size[1], size[0])
+    # The maps hold 1/32 of a pixel. The grid of a resize is (factor - 1) / 2 pixels away.
+    np.testing.assert_allclose(raw_x, full_x[::factor_y, ::factor_x], atol=factor_x / 32)
+    np.testing.assert_allclose(raw_y, full_y[::factor_y, ::factor_x], atol=factor_y / 32)
+
+
 def _sensor_points(
     calibration: StereoCalibration, rectification: Rectification, scene_mm: np.ndarray, eye: Eye
 ) -> np.ndarray:
