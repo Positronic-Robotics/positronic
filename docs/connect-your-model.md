@@ -140,6 +140,9 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 
 Your server receives every key each step. It gets no pose whose frame it does not state. It gets an output of a camera only when its `needs` entry names the key of the output. When that entry names a camera, it gets only the cameras that the entry names. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
 
+A server can compute depth from the left and the right view of a stereo camera
+([Depth from a stereo camera](../model_server/STEREO_DEPTH.md)).
+
 On the Franka DROID rig of an eval plan, each call carries `image.wrist`, `image.exterior` and `image.exterior_2`.
 The plan sets which side camera is `image.exterior` ([Eval plans](../client/README.md#eval-plans)).
 
