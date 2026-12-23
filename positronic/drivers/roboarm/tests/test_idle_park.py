@@ -3,7 +3,7 @@ from collections.abc import Callable, Generator, Iterator
 import pytest
 
 import pimm
-from positronic.drivers.roboarm.idle_park import ParkingArm, RunEnd, serve_then_park
+from positronic.drivers.roboarm.idle_park import ParkingArm, RunEnd, serve_then_park, stops_idle_park
 from positronic.tests.testing_coutils import ManualCommandReceiver
 
 IDLE_S = 60.0
@@ -58,6 +58,16 @@ def _parking(parked: list[str | None]) -> Callable[[str | None], Generator[pimm.
         yield pimm.Sleep(2.0)
 
     return park
+
+
+@pytest.mark.parametrize(
+    ('park_on', 'grip', 'asked', 'stops'),
+    [(True, None, None, False), (False, None, None, True), (True, 0.5, None, True), (True, None, 'home', True)],
+)
+def test_a_tick_stops_an_idle_park_with_the_park_off_a_grip_or_a_request(
+    park_on: bool, grip: float | None, asked: str | None, stops: bool
+):
+    assert stops_idle_park(park_on, grip, asked) is stops
 
 
 def test_a_run_that_ends_parks_the_arm_and_raises_nothing():

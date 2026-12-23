@@ -912,6 +912,57 @@ def test_an_idle_park_turned_on_again_parks_after_the_idle_time_counted_from_the
     np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
 
 
+def _part_way_to_rest(arm: FakeArm, clock: MockClock, loop: Iterator[pimm.Command]) -> np.ndarray:
+    """Start the idle park and run it part of the way to rest; return where the arm reads then."""
+    _settle(loop)
+    clock.advance(IDLE_S)
+    _settle(loop, 20)
+    q = _joints(arm)
+    assert 0.2 < q[1] < HOME[1] - 0.2, 'the idle park runs'
+    return q
+
+
+def test_a_command_during_the_idle_park_takes_the_arm():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    commands.push(command.JointPosition(HOME))
+    lowest = stopped[1]
+    for _ in range(400):
+        next(loop)
+        lowest = min(lowest, _joints(arm)[1])
+    assert lowest > stopped[1] - 0.1, 'the arm went on toward rest'
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_a_grip_during_the_idle_park_holds_the_arm_where_it_stopped():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    grip = ManualCommandReceiver()
+    driver.target_grip._bind(grip)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    grip.push(1.0)
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), stopped, atol=0.1)
+
+
+def test_an_idle_park_turned_off_while_it_runs_holds_the_arm_where_it_stopped():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    switch = ManualCommandReceiver()
+    driver.idle_park_on._bind(switch)
+    switch.push(True)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    switch.push(False)
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), stopped, atol=0.1)
+
+
 def test_an_arm_parks_once_and_a_ready_call_takes_it_home_again(world: pimm.World):
     arm, clock = FakeArm(), MockClock()
     driver, _, loop = _driven(arm, clock)
