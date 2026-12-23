@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [0.4.21] - 2026-12-23
+
+Client 0.47.80 and its CLI read more of a run. They list the episodes of a run, read its delivered reports and the interim report of a rig plan, and give its address on the console. They read the credit history, the expiry of credits and the price list, and turn the emails about runs off and on. `positronic eval list` takes a search, filters and an order. `positronic eval catalog` lists the real robots that a plan can name. A task of a plan can set the instruction of the policy with `prompt`.
+
+The client also has the calls for three functions that the platform does not serve yet:
+
+- The platform refuses a plan that states `station`, and `positronic eval station` prints that the function is not available.
+- Share links are not enabled on the platform, so each `positronic eval share` command fails.
+- Private replays are not enabled on the platform, so `get_replay_grant()` fails.
+
+Check these changes before you update:
+
+- The client no longer speaks session protocol v1. It refuses a policy server that announces no `protocol_version`, and the error tells you to rebuild the server. Each server built with positronic 0.2.1 or older is such a server. Rebuild it with 0.3.0 or later.
+- `RigShape` is a `str`, not an enum. It has no stored number, no iteration, no `is_real_robot` and no `arms`. Read `arms` from `catalog_embodiments()`.
+- The `trossen` embodiment swaps its two default controller addresses. The left arm is now 192.168.1.5, and the right arm is 192.168.1.4. A rig with the other order states `left_ip` and `right_ip`.
+- A YAM arm refuses a workspace box that the arm at its park pose is past. Its fingertips now stop at a side of the box, not 5 mm before it.
+- A program that serves an env server outside a `World` must handle SIGTERM itself. If it does not, the server stays alive.
+
+The release also adds the start pose `trossen_staged`, and a takeover from a model with leader arms ([teleop](../positronic/teleop/README.md#take-over-with-leader-arms)).
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.80 |
+| `positronic-evals` | 0.2.30 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.4.0 |
+| `positronic-wire` | 0.12.13 |
+
 ### Teleop
 - [Phone touch controls](../positronic/teleop/README.md#touch-controls-on-a-phone) let an operator watch a camera, steer one arm and change the grip together. Drag or tilt the phone to steer. If the video stops or the connection drops, tap Control again after recovery. Touch requires single-arm clutch control. Use the headset for DAgger takeover.
 - `positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE` sets the control mode of each arm command that the teleoperator sends, also in a takeover from a model. With the DROID impedance, the fingers of a Franka can press below the bottom side of its workspace box, as far as the box allows. Before, each command ran under the stiff native law of the arm, which keeps the fingers above that side. The default is the native law, as before ([teleop](../positronic/teleop/README.md#control-mode))
