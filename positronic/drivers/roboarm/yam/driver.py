@@ -44,20 +44,9 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import Attachment, SetpointRest, refuse_box_while_moving
-from ..heat import (
-    Hold,
-    MissedPark,
-    Overheat,
-    PoweredOff,
-    Stop,
-    StopRule,
-    StopWords,
-    hold_off,
-    open_between_holds,
-    overheat_fault,
-)
-from ..idle_park import IdleTimer, ParkingArm, serve_then_park
+from ..guard import Attachment, SetpointRest, gripper_report, refuse_box_while_moving
+from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
+from ..idle_park import IdleTimer, ParkingArm, serve_then_park, stops_idle_park
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
@@ -620,17 +609,10 @@ class _Arm(DriverRun[command.CommandType]):
         """Convert measured open width to the closed-fraction grip convention."""
         return aperture.flip_grip(obs[_GRIPPER_POS][0])
 
-    @classmethod
-    def _measured_opening(cls, obs: dict[str, np.ndarray]) -> float:
-        """The gripper opening for the guard, 0 closed to 1 open. The chain can read a little past either
-        end, which counts as that end."""
-        return aperture.flip_grip(cls.read_grip(obs))
-
-    def _opening_to(self, obs: dict[str, np.ndarray], grip: float) -> 'sk.Opening':
-        """The openings that the gripper passes from the measured one to ``grip``."""
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-        return sk.Opening(self._measured_opening(obs), aperture.flip_grip(grip))
+    def _gripper(self, obs: dict[str, np.ndarray], grip: float) -> 'sk.GripperReport':
+        """What ``obs``, read in this tick, reports of the gripper on its way to ``grip``, for the checks of the
+        guard."""
+        return gripper_report(self.read_grip(obs), grip, self.clock.now())
 
     def publish(self, obs: dict[str, np.ndarray], status: RobotStatus | None = None) -> None:
         """Publish the measured state: ERROR after a failed move, else AVAILABLE, the setpoint once the chain received
@@ -642,7 +624,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.ERROR if self.moves.errored else RobotStatus.AVAILABLE
         q = obs[_JOINT_POS]
         if self._guard is not None:
-            self._guard.record_depth(q, self._measured_opening(obs))
+            self._guard.record_depth(q, self._gripper(obs, self.read_grip(obs)).measured(self.clock.now()))
         report = None if self._guard is None else self._guard.report
         temperatures = self._temperatures(obs)
         effort = float(obs[_GRIPPER_EFF][0]) if _GRIPPER_EFF in obs else None
@@ -675,7 +657,7 @@ class _Arm(DriverRun[command.CommandType]):
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
-                opening = self._opening_to(obs, grip)
+                opening = self._gripper(obs, grip).to_commanded(self.clock.now())
                 guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ, opening)
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
@@ -1007,7 +989,7 @@ class _Arm(DriverRun[command.CommandType]):
             return target
         start = q if self._setpoint is None else self._setpoint.q
         others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
-        opening = self._opening_to(self.observations(), grip)
+        opening = self._gripper(self.observations(), grip).to_commanded(self.clock.now())
         return self._guard.commit(start, target, others, count=count, opening=opening)
 
     def streamed_goal(self, cmd: command.CommandType, q: np.ndarray, grip: float) -> np.ndarray | geom.Transform3D:
@@ -1655,7 +1637,7 @@ class Robot(ParkingArm):
         # False, it opens the chain, moves the arm to the start pose and answers those calls. An arm that does not reach
         # the parking pose stays powered where it stopped and reads ERROR.
         self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
-        self._stops = StopRule(_WORDS, heat_limits, self.power_off, MotorsHot, MissedPark.BLOCK)
+        self._stops = StopRule(_WORDS, heat_limits, self.power_off, MotorsHot)
         # Off until a message says otherwise; a stream of world poses runs on the servo where it was on as the stream
         # started (``yam/README.md``).
         self.servo_on = pimm.DefaultingReceiver[bool](self, default=False)
@@ -2027,9 +2009,9 @@ class Robot(ParkingArm):
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
-            idle_park_off = not self.idle_park_on.value
+            park_on = self.idle_park_on.value
             arm.servo_on = self.servo_on.value
-            if serving.parking is not None and (grip is not None or asked is not None or idle_park_off):
+            if serving.parking is not None and stops_idle_park(park_on, grip, asked):
                 serving.parking.close()
                 serving.parking = None
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
@@ -2037,7 +2019,7 @@ class Robot(ParkingArm):
             if grip is not None:
                 serving.grip_target = grip
                 serving.idle.commanded(clock.now())
-            if idle_park_off:
+            if not park_on:
                 serving.idle.switched_off(clock.now())
             return asked, receipt, arm.observations()[_JOINT_POS]
 

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from enum import IntEnum, unique
+from enum import IntEnum, StrEnum, unique
 from typing import ClassVar, get_type_hints
 
 from positronic_evals.slug import Name
@@ -192,6 +192,13 @@ class Executor(IntEnum):
     rig = 2
 
 
+class ListOrder(StrEnum):
+    """The order of a list that the platform answers page by page."""
+
+    oldest_first = 'oldest_first'
+    newest_first = 'newest_first'
+
+
 @unique
 class EndpointKind(IntEnum):
     """Where a policy comes from: an address the caller provides (`remote`), a checkpoint the
@@ -307,3 +314,25 @@ class TeleopOperator(IntEnum):
     INVALID = 0
     rig_operator = 1
     remote = 2
+
+
+@unique
+class ShareKind(IntEnum):
+    """What a share link opens: one report, a replay, or one episode of a replay."""
+
+    INVALID = 0
+    report = 1
+    replay = 2
+    episode = 3
+
+
+@unique
+class ShareState(IntEnum):
+    """Where a share link is. A `pending` link has no address yet. A `revoking` link can still open."""
+
+    INVALID = 0
+    pending = 1
+    live = 2
+    revoking = 3
+    revoked = 4
+    ended = 5

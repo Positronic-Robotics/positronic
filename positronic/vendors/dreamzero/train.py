@@ -1,7 +1,6 @@
 """DreamZero fine-tuning: wraps upstream Hydra training pipeline."""
 
 import os
-import subprocess
 from pathlib import Path
 
 import configuronic as cfn
@@ -165,7 +164,7 @@ def main(
     env['HYDRA_FULL_ERROR'] = '1'
 
     print(f'Running command: `{" ".join(command)}`')
-    subprocess.run(command, check=True, cwd=str(root), env=env)
+    utils.run_and_pass_sigterm(command, cwd=str(root), env=env)
 
 
 # h100x1: DeepSpeed ZeRO-2 is required — the 14B model doesn't fit on a single H100 without it.

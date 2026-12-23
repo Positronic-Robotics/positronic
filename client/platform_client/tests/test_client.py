@@ -28,16 +28,21 @@ from platform_client.client import (
 from platform_client.enums import (
     BoardVisibility,
     ErrorCode,
+    Executor,
     KeyStatus,
+    ListOrder,
     OnExhausted,
     QuotaSubject,
     ReasonCode,
     RigShape,
+    ShareKind,
+    ShareState,
     SubmissionStatus,
     Wire,
 )
 from platform_client.errors import EMBODIMENTS_DETAIL, EVALS_DETAIL, REASON_CODE_DETAIL, TASKS_DETAIL, PlatformError
 from platform_client.eval_plan import (
+    REVEAL_SECRETS,
     Endpoint,
     EvalPlan,
     HostPortAddress,
@@ -55,6 +60,7 @@ from platform_client.ids import (
     PackageId,
     PurchaseId,
     ReportVersionId,
+    ShareId,
     SubmissionId,
     TransactionKey,
 )
@@ -72,7 +78,7 @@ from platform_client.leaderboards import (
     LeaderboardTaskId,
 )
 from platform_client.policy_images import PolicyImage
-from platform_client.requests import BillingPurchaseCreateRequest, CancelRequest, RegisterRequest
+from platform_client.requests import BillingPurchaseCreateRequest, CancelRequest, RegisterRequest, ShareCreateRequest
 from platform_client.responses import (
     QUOTA_SUBMISSIONS_DAY,
     ArtifactListResponse,
@@ -83,9 +89,11 @@ from platform_client.responses import (
     PendingSubmissionView,
     RankingsResponse,
     RegisterResponse,
+    ReplayGrant,
     ResolvedPlan,
     SubmissionCreateResponse,
     SubmissionListResponse,
+    UserSettings,
 )
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
@@ -94,7 +102,6 @@ from pydantic import SecretStr, ValidationError
 BASE = 'http://gateway.test'
 KEY = ApiKey('pk_live_secret')
 AT = '2026-03-04T05:06:07Z'
-EPISODE_KEY = 'episodes/0000/meta.json'
 # What a platform built against this client names in every answer.
 SERVES_THIS_CLIENT = {PLATFORM_VERSION_HEADER: str(CLIENT_VERSION)}
 
@@ -586,6 +593,9 @@ def test_get_submission_sends_the_hex_id_and_resolves_the_variant():
     assert dict(gateway.request().url.params) == {'id': '1f'}
 
 
+EPISODE_KEY = 'episodes/0000/meta.json'
+
+
 def test_list_artifacts_parses_every_entry_and_its_cursor():
     # The cursor is the LAST key of the page, not the first key of the one after it: `after` is
     # exclusive, so a first-unseen cursor would skip one object at every page boundary.
@@ -658,6 +668,303 @@ def test_a_platform_that_serves_no_report_raises_its_refusal():
     with pytest.raises(PlatformError) as refused:
         make_client(gateway).get_report(SubmissionId(0x1F), REPORT_VERSION)
     assert (refused.value.http_status, refused.value.code) == (404, ErrorCode.not_found)
+
+
+def test_the_lists_send_the_order_and_each_filter():
+    gateway = Gateway(200, {'submissions': [], 'next': None})
+    make_client(gateway).list_submissions(
+        order=ListOrder.newest_first,
+        search='demo',
+        status=[SubmissionStatus.running, SubmissionStatus.blocked],
+        kind=Executor.rig,
+    )
+    assert sorted(gateway.request().url.params.multi_items()) == [
+        ('kind', 'rig'),
+        ('order', 'newest_first'),
+        ('search', 'demo'),
+        ('status', 'blocked'),
+        ('status', 'running'),
+    ]
+
+    gateway = Gateway(200, {'purchases': [], 'next': None})
+    make_client(gateway).list_purchases(OrgSlug('acme'), order=ListOrder.newest_first)
+    assert gateway.request().url.params['order'] == 'newest_first'
+
+
+def test_a_listed_run_carries_its_phase_its_filer_and_its_charge():
+    row = {
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'running',
+        'received_at': AT,
+        'phase': {'name': 'a phase of a newer platform', 'queue_position': None, 'awaiting_label': 4},
+        'filed_by': 'A Person',
+        'charge': {'held_units': 0, 'charged_units': 90_000_000_000},
+    }
+    (listed,) = make_client(Gateway(200, {'submissions': [row], 'next': None})).list_submissions().submissions
+    assert listed.phase is not None and (listed.phase.name, listed.phase.awaiting_label) == (row['phase']['name'], 4)
+    assert listed.charge is not None and listed.charge.charged_units == 90_000_000_000
+    assert listed.filed_by == 'A Person'
+
+
+def test_the_price_list_needs_no_key():
+    gateway = Gateway(
+        200, {'units_per_credit': 60_000_000_000, 'credit_price': None, 'rig': None, 'sim': [], 'sim_examples': []}
+    )
+    http = httpx.Client(base_url=BASE, transport=httpx.MockTransport(gateway))
+    assert PlatformClient(client=http).pricing().units_per_credit == 60_000_000_000
+    assert AUTH_HEADER not in gateway.request().headers
+
+
+LEDGER_CHARGE = {
+    'id': 41,
+    'created_at': AT,
+    'kind': 'a kind of a newer platform',
+    'posted_delta': -90_000_000_000,
+    'reserved_delta': -120_000_000_000,
+    'submission': '1f',
+}
+
+
+def test_list_ledger_reads_a_charge_and_the_page_before_an_entry():
+    gateway = Gateway(200, {'entries': [LEDGER_CHARGE], 'next': 41})
+
+    page = make_client(gateway).list_ledger(OrgSlug('acme'), before=60, limit=1)
+
+    assert gateway.request().url.path == routes.BILLING_LEDGER_LIST
+    assert dict(gateway.request().url.params) == {'org': 'acme', 'before': '60', 'limit': '1'}
+    (entry,) = page.entries
+    assert (entry.kind, entry.posted_delta, entry.submission) == (LEDGER_CHARGE['kind'], -90_000_000_000, 0x1F)
+    assert page.next == 41
+
+
+@pytest.mark.parametrize(
+    ('answer', 'units'), [({'at': AT, 'units': 60_000_000_000}, 60_000_000_000), (None, None)], ids=['credits', 'none']
+)
+def test_credit_expiry_reads_the_credits_that_expire(answer: dict[str, object] | None, units: int | None):
+    gateway = Gateway(200, {'expiring': answer})
+    expiring = make_client(gateway).credit_expiry(OrgSlug('acme')).expiring
+    assert dict(gateway.request().url.params) == {'org': 'acme'}
+    assert (expiring.units if expiring is not None else None) == units
+
+
+def test_the_settings_of_a_user_are_read_and_changed():
+    gateway = Gateway(200, {'run_emails': False})
+    client = make_client(gateway)
+
+    assert client.user_settings() == UserSettings(run_emails=False)
+    assert gateway.request().url.path == routes.USERS_SETTINGS_GET
+
+    assert client.set_user_settings(UserSettings(run_emails=False)) == UserSettings(run_emails=False)
+    assert gateway.request().url.path == routes.USERS_SETTINGS_SET
+    assert json.loads(gateway.request().content) == {'run_emails': False}
+
+
+@pytest.mark.parametrize(('dark', 'sent'), [(False, 'false'), (True, 'true')])
+def test_get_interim_report_answers_the_document_in_the_palette_asked_for(dark: bool, sent: str):
+    asked: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(200, html='<p>Interim</p>', headers=SERVES_THIS_CLIENT)
+
+    http = httpx.Client(base_url=BASE, transport=httpx.MockTransport(answer))
+    report = PlatformClient(client=http, api_key=KEY).get_interim_report(SubmissionId(0x1F), dark=dark)
+
+    assert report == '<p>Interim</p>'
+    assert asked[0].url.path == routes.SUBMISSIONS_INTERIM_REPORT
+    assert dict(asked[0].url.params) == {'id': '1f', 'dark': sent}
+
+
+def test_list_episodes_reads_an_episode_with_a_result_and_one_with_none():
+    page = 'https://replays.example/r/token/episode/0'
+    gateway = Gateway(
+        200,
+        {
+            'episodes': [
+                {
+                    'eval': None,
+                    'number': 1,
+                    'task': 'stack-the-cubes',
+                    'endpoint': 'baseline',
+                    'outcome': 'an outcome of a newer platform',
+                    'duration_s': 12.5,
+                    'replay': {'url': page, 'expires_at': AT},
+                    'console_url': 'https://console.example/requests/1f/episodes/1',
+                },
+                {
+                    'eval': 'fake.smoke',
+                    'number': 2,
+                    'task': 'stack-the-cubes',
+                    'endpoint': 'baseline',
+                    'outcome': None,
+                    'duration_s': None,
+                    'replay': None,
+                },
+            ]
+        },
+    )
+
+    first, second = make_client(gateway).list_episodes(SubmissionId(0x1F)).episodes
+
+    assert dict(gateway.request().url.params) == {'id': '1f'}
+    assert (first.number, first.outcome, first.duration_s) == (1, 'an outcome of a newer platform', 12.5)
+    assert first.replay is not None and first.replay.url == page
+    assert (second.eval, second.outcome, second.replay, second.console_url) == ('fake.smoke', None, None, None)
+
+
+REPLAY_PAGE = 'https://pages.example/p/30d/token/episode/2'
+GRANT = 'eyJhbGciOiJFZERTQSJ9.placeholder.signature'
+GRANT_ANSWER = {'url': REPLAY_PAGE, 'grant': GRANT, 'grant_expires_at': AT}
+
+
+def test_a_replay_grant_names_the_episode_and_hides_the_grant():
+    gateway = Gateway(200, GRANT_ANSWER)
+
+    grant = make_client(gateway).get_replay_grant(SubmissionId(0x1F), eval=EvalRef('fake.smoke'), episode=3)
+
+    assert dict(gateway.request().url.params) == {'id': '1f', 'eval': 'fake.smoke', 'episode': '3'}
+    assert (grant.url, grant.grant.get_secret_value()) == (REPLAY_PAGE, GRANT)
+    assert all(GRANT not in shown for shown in (repr(grant), str(grant), grant.model_dump_json()))
+
+
+def test_a_replay_grant_that_cannot_be_read_does_not_show_the_grant():
+    with pytest.raises(ValidationError) as refused:
+        make_client(Gateway(200, {'grant': GRANT})).get_replay_grant(SubmissionId(0x1F))
+    assert GRANT not in str(refused.value)
+
+
+@pytest.mark.parametrize(('status', 'code'), [(404, 'not_found'), (503, 'upstream_unavailable')])
+def test_a_run_with_no_private_replay_raises_the_refusal_of_the_platform(status: int, code: str):
+    gateway = Gateway(status, {'error': {'code': code, 'message': 'refused'}})
+    with pytest.raises(PlatformError) as refused:
+        make_client(gateway).get_replay_grant(SubmissionId(0x1F))
+    assert (refused.value.http_status, refused.value.code.name) == (status, code)
+
+
+SHARE_LINK = 'https://share.example/s/placeholder-secret/'
+SHARE = {
+    'id': '2a',
+    'submission_id': '1f',
+    'kind': 'episode',
+    'report_version': None,
+    'eval': 'fake.smoke',
+    'episode': 3,
+    'state': 'live',
+    'url': SHARE_LINK,
+    'created_by': 'a0',
+    'created_by_name': 'Ada',
+    'created_at': AT,
+    'ends_at': AT,
+    'revoked_at': None,
+}
+
+
+def test_a_share_request_keeps_its_transaction_key_when_it_is_sent_again():
+    gateway = Gateway(200, SHARE)
+    client = make_client(gateway)
+    request = ShareCreateRequest(submission_id=SubmissionId(0x1F), kind=ShareKind.episode, episode=3)
+
+    client.create_share(request)
+    first = gateway.body()
+    client.create_share(request)
+
+    assert gateway.body() == first
+    assert (first['submission_id'], first['kind'], first['episode']) == ('1f', 'episode', 3)
+    other = ShareCreateRequest(submission_id=SubmissionId(0x1F), kind=ShareKind.replay)
+    assert other.transaction_key != request.transaction_key
+
+
+def test_a_share_shows_its_link_only_in_a_dump_that_asks_for_it():
+    gateway = Gateway(200, {'shares': [SHARE], 'next': '2a'})
+
+    page = make_client(gateway).list_shares(SubmissionId(0x1F), after=ShareId(0x2B), limit=1)
+
+    assert dict(gateway.request().url.params) == {'submission_id': '1f', 'after': '2b', 'limit': '1'}
+    (share,) = page.shares
+    assert share.url is not None and share.url.get_secret_value() == SHARE_LINK
+    assert all(SHARE_LINK not in shown for shown in (repr(page), str(share), page.model_dump_json()))
+    assert SHARE_LINK in page.model_dump_json(context={REVEAL_SECRETS: True})
+
+
+@pytest.mark.parametrize(
+    ('sent', 'read'), [({'is_rebuilding': True}, True), ({'is_rebuilding': False}, False), ({}, False)]
+)
+def test_a_share_says_that_its_replay_is_built_again(sent: dict[str, bool], read: bool):
+    page = make_client(Gateway(200, {'shares': [SHARE | sent], 'next': None})).list_shares()
+    assert page.shares[0].is_rebuilding is read
+
+
+def test_a_share_that_cannot_be_read_does_not_show_its_link():
+    with pytest.raises(ValidationError) as refused:
+        make_client(Gateway(200, {'shares': [{'url': SHARE_LINK}], 'next': None})).list_shares()
+    assert SHARE_LINK not in str(refused.value)
+
+
+def test_a_revoked_share_has_no_link():
+    gateway = Gateway(200, SHARE | {'state': 'revoked', 'url': None, 'revoked_at': AT})
+    share = make_client(gateway).revoke_share(ShareId(0x2A))
+    assert gateway.body() == {'id': '2a'}
+    assert (share.state, share.url) == (ShareState.revoked, None)
+
+
+def _pages_client(status: int, asked: list[httpx.Request]) -> PlatformClient:
+    """A client of a pages host that answers `status` to each read."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(status, content=b'recording', headers={'location': 'https://other.example/'})
+
+    http = httpx.Client(base_url=BASE, transport=httpx.MockTransport(answer), follow_redirects=True)
+    return PlatformClient(client=http, api_key=KEY)
+
+
+@pytest.mark.parametrize(
+    ('address', 'read'),
+    [
+        (None, REPLAY_PAGE),
+        ('/p/30d/token/episodes/2.rrd', 'https://pages.example/p/30d/token/episodes/2.rrd'),
+        ('https://pages.example/p/30d/token/', 'https://pages.example/p/30d/token/'),
+    ],
+)
+def test_read_replay_sends_the_grant_and_not_the_key_to_the_host_of_the_replay(address: str | None, read: str):
+    asked: list[httpx.Request] = []
+
+    content = _pages_client(200, asked).read_replay(ReplayGrant.model_validate(GRANT_ANSWER), address)
+
+    assert content == b'recording'
+    (request,) = asked
+    assert str(request.url) == read
+    assert request.headers[AUTH_HEADER] == f'Bearer {GRANT}'
+    assert not [value for value in request.headers.values() if KEY in value]
+
+
+@pytest.mark.parametrize(
+    ('url', 'address'),
+    [
+        (REPLAY_PAGE, 'https://other.example/p/30d/token/'),
+        (REPLAY_PAGE, '//other.example/p/30d/token/'),
+        (REPLAY_PAGE, 'https://pages.example:8443/p/30d/token/'),
+        (REPLAY_PAGE, 'http://pages.example/p/30d/token/'),
+        ('http://pages.example/p/30d/token/', None),
+    ],
+)
+def test_read_replay_sends_the_grant_to_no_other_host_and_not_in_clear(url: str, address: str | None):
+    asked: list[httpx.Request] = []
+    grant = ReplayGrant.model_validate({**GRANT_ANSWER, 'url': url})
+    with pytest.raises(ValueError, match='https') as refused:
+        _pages_client(200, asked).read_replay(grant, address)
+    assert asked == [] and GRANT not in str(refused.value)
+
+
+@pytest.mark.parametrize('status', [302, 403])
+def test_a_replay_file_that_the_host_does_not_give_is_a_failure_without_the_grant(status: int):
+    asked: list[httpx.Request] = []
+    with pytest.raises(PlatformError, match=f'pages.example answered HTTP {status}') as refused:
+        _pages_client(status, asked).read_replay(ReplayGrant.model_validate(GRANT_ANSWER))
+    assert refused.value.http_status == status
+    assert GRANT not in str(refused.value)
+    assert len(asked) == 1
 
 
 def test_a_redirect_is_a_failure_rather_than_a_body_to_parse():
@@ -812,8 +1119,6 @@ LEADERBOARD_DESCRIPTOR = {
     'metrics': [{'key': 'primary', 'name': 'success_rate', 'decimals': 2}],
     'ranked_by': 'primary',
 }
-LEADERBOARD_PART = {'leaderboard': 'example-board', 'version': '2a'}
-EPISODE_COLUMN = {'name': 'Result'}
 
 
 def test_list_leaderboards_names_the_tag_and_parses_each_leaderboard():
@@ -894,6 +1199,9 @@ def test_get_leaderboard_names_the_slug_and_parses_the_rows():
     assert dict(gateway.request().url.params) == {'leaderboard': 'example-org/example-board'}
 
 
+LEADERBOARD_PART = {'leaderboard': 'example-board', 'version': '2a'}
+
+
 def test_the_charts_of_a_task_name_the_version_and_the_task():
     gateway = Gateway(200, {**LEADERBOARD_PART, 'task': 'stack-the-cubes', 'windows': [0.0, 1.0]})
 
@@ -915,6 +1223,9 @@ def test_a_part_asked_with_no_version_or_task_sends_neither():
     gateway = Gateway(200, {**LEADERBOARD_PART, 'windows': []})
     make_client(gateway).leaderboard_charts(LeaderboardRef('example-board'))
     assert dict(gateway.request().url.params) == {'leaderboard': 'example-board'}
+
+
+EPISODE_COLUMN = {'name': 'Result'}
 
 
 def test_the_episodes_and_the_progress_name_the_version():
@@ -1116,10 +1427,21 @@ def test_every_endpoint_has_exactly_one_method():
         'catalog_tasks',
         'catalog_embodiments',
         'get_report',
+        'get_interim_report',
+        'list_episodes',
+        'get_replay_grant',
+        'create_share',
+        'list_shares',
+        'revoke_share',
         'billing_account',
         'create_purchase',
         'get_purchase',
         'list_purchases',
+        'list_ledger',
+        'pricing',
+        'credit_expiry',
+        'user_settings',
+        'set_user_settings',
         'program_terms',
         'program_entry',
         'accept_platform_terms',
@@ -1259,14 +1581,6 @@ PLAN = EvalPlan(
     episodes_per_endpoint=10,
 )
 
-SUBMISSION_ROW = {
-    'id': '2a',
-    'user_id': 'a0',
-    'status': 'running',
-    'episodes': {'total': 10, 'done': 0, 'outstanding': 10},
-    'received_at': '2026-03-04T05:06:07Z',
-}
-
 
 def test_create_submission_posts_a_whole_plan_and_parses_the_id():
     gateway = Gateway(200, {'submission_id': '2a', 'status': 'pending'})
@@ -1369,6 +1683,15 @@ def test_a_run_carries_its_episode_counts_into_the_view():
     assert view.status is SubmissionStatus.running and view.episodes.outstanding == 7
     assert gateway.request().url.path == routes.SUBMISSIONS_GET
     assert dict(gateway.request().url.params) == {'id': '2a'}
+
+
+SUBMISSION_ROW = {
+    'id': '2a',
+    'user_id': 'a0',
+    'status': 'running',
+    'episodes': {'total': 10, 'done': 0, 'outstanding': 10},
+    'received_at': '2026-03-04T05:06:07Z',
+}
 
 
 def test_list_submissions_sends_the_cursor_and_parses_the_next():

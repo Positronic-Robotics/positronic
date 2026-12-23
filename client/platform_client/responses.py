@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Annotated, Any, Self
 
-from platform_client.billing import CreditQuote, RequestBilling
+from platform_client.billing import Charge, CreditQuote, RequestBilling
 from platform_client.boards import BoardRef
 from platform_client.enums import (
     BoardVisibility,
@@ -36,8 +36,10 @@ from positronic_evals.slug import Slugged, slug_of
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    ConfigDict,
     Discriminator,
     Field,
+    SecretStr,
     SerializerFunctionWrapHandler,
     Tag,
     model_serializer,
@@ -396,6 +398,13 @@ class MeResponse(BaseModel):
         return next((limit for limit in self.quota if limit.key == key), None)
 
 
+class UserSettings(BaseModel):
+    """The settings of the caller: the answer of `users.settings.get`, and the body and the answer of
+    `users.settings.set`. `run_emails` says whether the caller gets the emails about the runs that they filed."""
+
+    run_emails: bool
+
+
 class _ReasonBearing(BaseModel):
     """A flat submission row whose `reason_code` is absent unless `status` is `errored`."""
 
@@ -467,6 +476,19 @@ class ReportVersion(BaseModel):
     what_changed: str | None = None
 
 
+class Phase(BaseModel):
+    """What a run does now, or what it waits for.
+
+    `name` is `preparing`, `queued`, `starting`, `running`, `waiting_to_resume`, `awaiting_labels`, `scoring`,
+    `awaiting_report` or `done`. A platform can add a name. `queue_position` is the place in the queue of a run that
+    waits for one. `awaiting_label` counts the episodes that wait for their label.
+    """
+
+    name: str
+    queue_position: int | None = None
+    awaiting_label: int | None = None
+
+
 class SubmissionListRow(_ReasonBearing):
     """One row of `submissions.list`. `user_id` attributes it — an admin listing spans users.
 
@@ -476,8 +498,10 @@ class SubmissionListRow(_ReasonBearing):
     `kind` names what runs it. `reason` is the text that names why a run failed or what a blocked run waits on.
     `success` is absent until a verdict can decide an episode. `change` is absent where the run has no report, or its
     report compares with no plan. `report` and `replay` are the links of a finished run. `report_versions` lists the
-    delivered reports of a rig plan, oldest first. `console_url` is the address of the run on the console. A platform
-    that does not send these fields leaves each one absent.
+    delivered reports of a rig plan, oldest first. `console_url` is the address of the run on the console. `phase` is
+    absent on a failed, cancelled or blocked run. `filed_by` is the name of the person who filed the run. `charge` is
+    absent on a run that the credit ledger does not hold. A platform that does not send these fields leaves each one
+    absent.
     """
 
     id: SubmissionId
@@ -497,6 +521,9 @@ class SubmissionListRow(_ReasonBearing):
     replay: ReplayLink | None = None
     report_versions: list[ReportVersion] = Field(default_factory=list)
     console_url: str | None = None
+    phase: Phase | None = None
+    filed_by: str | None = None
+    charge: Charge | None = None
 
 
 class SubmissionListResponse(BaseModel):
@@ -711,6 +738,42 @@ SubmissionView = Annotated[
     | Annotated[BlockedSubmissionView, Tag(slug_of(SubmissionStatus.blocked))],
     Discriminator(_status_tag),
 ]
+
+
+class SubmissionEpisode(BaseModel):
+    """One episode of a run. `number` is its place from 1 in its `eval`, or in the rig plan, where `eval` is None.
+
+    `outcome` is `success`, `failure`, `timeout` or `safety` where the episode judges the policy, `error` for a fault of
+    the system, `discarded` where its setup or its task was invalid, and `unlabeled` while it waits for its label. It is
+    None for an episode that did not run, or whose attempt does not count. A platform can add an outcome. `replay` is
+    the page of this one episode, and `console_url` is the address of the episode on the console.
+    """
+
+    eval: EvalRef | None = None
+    number: int = Field(ge=1)
+    task: str
+    endpoint: str
+    outcome: str | None = None
+    duration_s: float | None = None
+    replay: ReplayLink | None = None
+    console_url: str | None = None
+
+
+class SubmissionEpisodesResponse(BaseModel):
+    """`submissions.episodes` — every episode of a run, in the order of the plan."""
+
+    episodes: list[SubmissionEpisode] = Field(default_factory=list)
+
+
+class ReplayGrant(BaseModel):
+    """`submissions.replay` — the address of a private replay page, and the grant that opens each file of that replay
+    until `grant_expires_at`. The grant is a credential: no dump, repr or validation error shows it."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    url: str
+    grant: SecretStr
+    grant_expires_at: AwareDatetime
 
 
 class CancelResponse(BaseModel):
