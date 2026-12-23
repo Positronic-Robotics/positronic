@@ -55,7 +55,7 @@ from ..guard import (
     refuse_box_while_moving,
     refuse_box_without_guard,
 )
-from ..heat import Hold, MissedPark, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
+from ..heat import Hold, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park, stops_idle_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from ..pose_follow import DEFAULT_FOLLOW, FollowTuning, PoseFollow
@@ -220,7 +220,6 @@ class _Arm(DriverRun[command.CommandType]):
         self.travelling = False
         self.at_home = False  # the last travel to the pose a run opens at arrived there
         self.idle = IdleTimer(None)  # counts from the end of each travel home
-        self._opened_at: np.ndarray | None = None  # the pose the run opened at, once the travel there began
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
@@ -541,11 +540,6 @@ class _Arm(DriverRun[command.CommandType]):
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
         return clip_to_range(joints, self._q_lower, self._q_upper)
 
-    def _cut(self, joints: np.ndarray) -> bool:
-        """Whether the guard cuts the straight move to ``joints`` from the setpoint."""
-        wanted = self._within_limits(joints)
-        return not np.array_equal(self._clipped(wanted), wanted)
-
     def track(self, cmd: command.CommandType, receipt: CommandReceipt | None) -> None:
         """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival.
 
@@ -629,7 +623,6 @@ class _Arm(DriverRun[command.CommandType]):
         ``once`` makes one travel from an arm that takes moves. ``while_faulted`` runs on each tick that waits for
         control."""
         self.travelling = True
-        self._opened_at = joints
         try:
             while not self.should_stop.value:
                 if not once:
@@ -646,28 +639,18 @@ class _Arm(DriverRun[command.CommandType]):
     def _to_rest(
         self, *, at_teardown: bool, each_tick: Callable[[], _Travel] | None = None
     ) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to rest, by the pose the run opened at where the guard cuts the travel, and answer how it ended.
-        ``each_tick`` runs on each tick of either travel, as in ``travel_to``."""
-        if self._opened_at is not None and self._cut(TROSSEN_REST_JOINTS):
-            status = yield from self.travel_to(
-                self._opened_at, 'the pose it opened at', at_teardown=at_teardown, each_tick=each_tick
-            )
-            if status is MoveStatus.MOVING:
-                return status
+        """Travel to rest, and answer how the travel ended: BOUNDED where the guard cuts it, and GAVE_UP with no travel
+        while the link is down or a joint runs too fast. ``each_tick`` runs on each tick, as in ``travel_to``."""
         if self.link_down or self.overspeed:
             return MoveStatus.GAVE_UP
-        status = yield from self.travel_to(
-            TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, past_guard=True, each_tick=each_tick
-        )
-        return status
+        return (yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, each_tick=each_tick))
 
     def parking(self) -> Generator[pimm.Command, None, MoveStatus]:
         """Travel to rest on the way out, and again after a link that drops or a joint that runs too fast. Answer how
         the last travel ended.
 
         The controller holds the arm only at rest, and the run sets it idle next, so an arm left anywhere else
-        falls. A travel that times out because the arm is blocked is not tried again. Where the guard cuts the
-        travel to rest, the arm goes by the pose the run opened at, and then on to rest past the guard.
+        falls. A travel that times out because the arm is blocked, or that the guard cuts, is not tried again.
         """
         deadline = self.clock.now() + 2 * self._pace.move_timeout_s  # two whole travels, so a retry has time to finish
         while True:
@@ -721,7 +704,6 @@ class _Arm(DriverRun[command.CommandType]):
         what: str,
         *,
         at_teardown: bool = False,
-        past_guard: bool = False,
         each_tick: Callable[[], _Travel] | None = None,
     ) -> Generator[pimm.Command, None, MoveStatus]:
         """Put the arm at ``joints`` and yield until it reads back there. Answer ARRIVED there, BOUNDED where the
@@ -729,16 +711,12 @@ class _Arm(DriverRun[command.CommandType]):
 
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
-        abandon the travel before it began. With ``past_guard``, a travel that the guard cuts goes on to
-        ``joints``, and the cut is logged. Each other step calls ``raise_stop``.
+        abandon the travel before it began. Each other step calls ``raise_stop``.
         ``each_tick`` runs on each tick after the read, and where it answers STOPS the travel stops there and
         answers MOVING.
         """
         wanted = self._within_limits(joints)
-        target = self._clipped(wanted) if past_guard else self._guarded(wanted)
-        if past_guard and not np.array_equal(target, wanted):
-            logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
-            target = wanted
+        target = self._guarded(wanted)
         arrived = MoveStatus.ARRIVED if np.array_equal(target, joints) else MoveStatus.BOUNDED
         self._held(target)
         self._anchor = self._travel_to = self._follow = None
@@ -1015,8 +993,8 @@ class Robot(ParkingArm):
         :param base_pose: Arm-base mount pose in the world frame; None keeps everything in the arm-base frame.
         :param guard: The workspace box and the self-collision clip of the arm. Each joint target and the travel
             home stop where the guard stops them, and a blocking move that the guard shortens answers BOUNDED. A box
-            that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. So a travel to
-            rest that the guard cuts goes by the pose the run opened at, and then on to rest past the guard. None
+            that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. A travel to rest
+            that the guard cuts ends at the guard, and the arm holds there as after any park short of rest. None
             guards nothing, and a ``set_bounds`` call with a box answers with an error. A guard needs
             ``shared_kinematics``.
         :param park_after_idle_s: Park at rest after this many seconds with no arm or gripper command while
@@ -1064,7 +1042,7 @@ class Robot(ParkingArm):
         # While True, the arm parks at rest and goes idle with no session, as for an overheat but with no fault
         self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
         words = StopWords(f'The arm at {ip}', 'goes idle', f'the arm at {ip} is idle at rest while power_off is on')
-        self._stops = StopRule(words, heat_limits, self.power_off, Overheat, MissedPark.HOLD_THEN_PARK_AGAIN)
+        self._stops = StopRule(words, heat_limits, self.power_off, Overheat)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
 
@@ -1146,14 +1124,18 @@ class Robot(ParkingArm):
             arm.readings_withheld = True
 
         def park() -> Generator[pimm.Command, None, Hold | None]:
-            arrived = (yield from arm.parking()) is MoveStatus.ARRIVED
-            return None if arrived or (stop is None and not self.power_off.value) else hold
+            return None if (yield from arm.parking()) is MoveStatus.ARRIVED else hold
 
         def hold() -> Iterator[pimm.Command]:
-            logger.error(f'The arm at {self._ip} did not reach rest, so it holds where it stopped until the run stops')
+            logger.critical(
+                f'The arm at {self._ip} did not reach rest, so it holds where it stopped until its link drops: a '
+                'person must power it off'
+            )
             arm.moves.errored = True  # the state says ERROR: the arm takes no move while it holds
+            arm.moves.abandon(None)
+            arm.fingers.abandon(None)
             arm.hold()
-            while not should_stop.value:
+            while not arm.link_down:
                 arm.read()
                 arm.publish()
                 yield arm.limiter.wait()
