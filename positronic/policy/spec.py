@@ -21,6 +21,7 @@ from positronic.policy.codecs import (
     EncodeVideo,
     EndCommand,
     FlipGrip,
+    GripOpening,
     Metadata,
     TransformImages,
 )
@@ -78,6 +79,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         BinarizeGripTraining,
         BinarizeGripInference,
         FlipGrip,
+        GripOpening,
         Metadata,
         TransformImages,
         ChangeEEFrame,

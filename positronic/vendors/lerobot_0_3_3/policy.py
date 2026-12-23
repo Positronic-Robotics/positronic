@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 
 import configuronic as cfn
@@ -10,10 +11,11 @@ from lerobot.constants import CHECKPOINTS_DIR, PRETRAINED_MODEL_DIR
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.pretrained import PreTrainedPolicy
 
+from positronic import keys
 from positronic.offboard.spec import Model
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
-from positronic.policy.codecs import ACTION
+from positronic.policy.codecs import ACTION, SplitActionChunk
 from positronic.policy.codecs.observation import TASK_FIELD
 from positronic.utils.checkpoints import resolve_checkpoint
 from positronic.vendors.lerobot_0_3_3.backbone import register_all
@@ -57,8 +59,8 @@ def warm_observation(config: PreTrainedConfig) -> dict[str, Any]:
     return obs
 
 
-def _infer(policy: PreTrainedPolicy, device: str, obs: Obs) -> list[dict[str, Any]]:
-    """One model call: an observation in, an action chunk out."""
+def _infer(policy: PreTrainedPolicy, device: str, obs: Obs) -> np.ndarray:
+    """One model call: an observation in, an action chunk out, one row per step."""
     obs_int = {}
     for key, val in obs.items():
         if key == TASK_FIELD:
@@ -72,20 +74,34 @@ def _infer(policy: PreTrainedPolicy, device: str, obs: Obs) -> list[dict[str, An
             obs_int[key] = torch.as_tensor(val).to(device)
 
     action = policy.predict_action_chunk(obs_int)
-    action = action.squeeze(0).cpu().numpy()
-    return [{ACTION: a} for a in action]
+    return action.squeeze(0).cpu().numpy()
 
 
 class LerobotModel(Model):
-    """A loaded LeRobot model accepting encoded observations and returning action chunks."""
+    """A loaded LeRobot model accepting encoded observations and returning action chunks.
 
-    def __init__(self, policy: PreTrainedPolicy, device: str | None = None, extra_meta: dict[str, Any] | None = None):
+    With ``arms``, each action row holds the actions of those arms one after another, in equal parts, and the chunk
+    returns each part as the action of its arm.
+    """
+
+    def __init__(
+        self,
+        policy: PreTrainedPolicy,
+        device: str | None = None,
+        extra_meta: dict[str, Any] | None = None,
+        arms: Sequence[str] = (),
+    ):
         self._device = device or _detect_device()
         self._policy = policy.to(self._device)
         self._meta = extra_meta or {}
+        self._fields = [keys.arm_channel(ACTION, arm) for arm in arms]
 
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]]:
-        return _infer(self._policy, self._device, obs)
+        actions = _infer(self._policy, self._device, obs)
+        if not self._fields:
+            return [{ACTION: action} for action in actions]
+        parts = np.split(actions, len(self._fields), axis=1)
+        return SplitActionChunk().decode(dict(zip(self._fields, parts, strict=True)))
 
     def meta(self) -> dict[str, Any]:
         return self._meta

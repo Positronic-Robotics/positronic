@@ -54,6 +54,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('end_on_field', 1): _args(),
     ('flip_grip', 1): _args(),
     ('flip_grip', 2): _args(optional=('arms', 'commands_path')),
+    ('grip_opening', 1): _args(required=('travel', 'arms')),
     ('hold_latest_commands', 1): _args(required=('fps',)),
     ('hold_latest_commands', 2): _args(required=('fps',), optional=('synchronous',)),
     ('inference_schedule', 1): _args(

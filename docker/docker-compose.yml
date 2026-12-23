@@ -119,6 +119,17 @@ services:
     ports:
       - "8000:8000"
 
+  lerobot-0_7-server:
+    <<: *positronic-common
+    container_name: lerobot-0_7-server
+    entrypoint: ["uv", "run", "--python", "3.13", "--extra", "lerobot_0_7", "python", "-m",
+                 "positronic.vendors.lerobot_0_7.server"]
+    environment:
+      HOME: /root
+      HF_TOKEN:
+    ports:
+      - "8000:8000"
+
   molmoact2-server:
     <<: *positronic-common
     container_name: molmoact2-server

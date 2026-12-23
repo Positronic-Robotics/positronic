@@ -36,7 +36,7 @@ if [ $# -lt 2 ]; then
   cat >&2 <<'EOF'
 Usage: bash workflows/nebius/serve.sh <vendor> <endpoint-name> [server args...]
 
-Vendors: lerobot_0_3_3 | lerobot | openpi | gr00t | molmoact2
+Vendors: lerobot_0_3_3 | lerobot | lerobot_0_7 | openpi | gr00t | molmoact2
 
 The endpoint name must be unique in the project (lowercase alphanumeric + dashes).
 Remaining arguments forward to the vendor's server CLI.
@@ -80,6 +80,8 @@ GRPC_CONFIG=positronic.offboard.server.grpc
 case "$VENDOR" in
   lerobot_0_3_3) IMAGE="positro/positronic:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra lerobot_0_3_3 python) ;;
   lerobot)       IMAGE="positro/positronic:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra lerobot python) ;;
+  lerobot_0_7)   IMAGE="positro/positronic:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra lerobot_0_7 python)
+                 ENV_FLAGS=("${HF_ENV_FLAGS[@]}") ;;
   # openpi.server imports `openpi_client` at module top → needs --extra openpi
   openpi)        IMAGE="positro/openpi:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra openpi python) ;;
   gr00t)         IMAGE="positro/gr00t:${IMAGE_TAG}"
@@ -90,7 +92,7 @@ case "$VENDOR" in
                  ENV_FLAGS=("${HF_ENV_FLAGS[@]}" --env PYTHONPATH=/opt/positronic-vendors) ;;
   molmoact2)     IMAGE="positro/positronic:${IMAGE_TAG}"; SERVER_LAUNCH+=(--extra molmoact2 python) ;;
   *)
-    echo "Unknown vendor: '$VENDOR'. Supported: lerobot_0_3_3 | lerobot | openpi | gr00t | molmoact2" >&2
+    echo "Unknown vendor: '$VENDOR'. Supported: lerobot_0_3_3 | lerobot | lerobot_0_7 | openpi | gr00t | molmoact2" >&2
     exit 1
     ;;
 esac

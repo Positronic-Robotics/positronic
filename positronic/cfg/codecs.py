@@ -13,6 +13,8 @@ from positronic.drivers.roboarm.models import (
     FRANKA_HAND_FRAME,
     GRIPPER_SITE,
     PANDA_HAND_FRAME,
+    TROSSEN_FINGER_TRAVEL,
+    TROSSEN_JOINT_NAMES,
     YAM_GRASP_SITE_FRAME,
     EEFrame,
 )
@@ -22,6 +24,7 @@ from positronic.policy.codecs import (
     BinarizeGripTraining,
     ChangeEEFrame,
     FlipGrip,
+    GripOpening,
     Metadata,
     Resample,
     SetControlMode,
@@ -133,6 +136,18 @@ def absolute_pos_action(rotation_rep: str | None, tgt_ee_pose_key: str, tgt_grip
 def joint_actions_for_arms(arms, num_joints):
     """Decode each named arm's joint targets and grip independently."""
     return reduce(and_, (AbsoluteJointsAction(channel_suffix=arm, num_joints=num_joints) for arm in arms))
+
+
+def trossen_bimanual(views: dict[str, str], image_size: tuple[int, int]):
+    """The codec of a two-arm Trossen checkpoint in the LeRobot format. Its state and its action hold, per arm, 6 joints
+    and the finger opening in metres, left arm first. ``views`` maps each image feature to a camera of the rig."""
+    state = {}
+    for arm in keys.BIMANUAL_ARMS:
+        state[keys.arm_signal(keys.JOINTS, arm)] = len(TROSSEN_JOINT_NAMES)
+        state[keys.arm_channel(keys.GRIP, arm)] = 1
+    obs = general_obs(state_name='observation.state', state_features=state, image_mappings=views, image_size=image_size)
+    action = joint_actions_for_arms(keys.BIMANUAL_ARMS, len(TROSSEN_JOINT_NAMES))
+    return GripOpening(TROSSEN_FINGER_TRAVEL, keys.BIMANUAL_ARMS) | (obs & action)
 
 
 @cfn.config(num_joints=7)
