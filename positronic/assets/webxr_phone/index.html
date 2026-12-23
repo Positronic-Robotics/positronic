@@ -162,8 +162,9 @@
       // The fields of the state object, as the server names them.
       const STATE_FIELD = {
         phase: 'phase', control: 'control', cameras: 'cameras', shown: 'shown', tracked: 'tracked',
-        trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec', paused: 'paused', approval: 'approval',
+        trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec', paused: 'paused', confirmTap: 'confirm_tap',
       };
+      const CONFIRM_TAP = { yes: 'yes', handBack: 'hand_back' };
       const PHASE = { idle: 'idle', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
 
       function phaseText(state) {
@@ -190,6 +191,49 @@
         const drag = hint.textContent;
         const phaseEl = document.getElementById('phase');
         let shownPhase = null;
+        function render(state) {
+          const phase = state[STATE_FIELD.phase];
+          if (phase !== shownPhase && PHASES_THAT_OPEN_THE_GRIP.includes(phase)) setGrip(0.0);
+          shownPhase = phase;
+          phaseEl.textContent = phaseText(state);
+          const control = state[STATE_FIELD.control] === true;
+          configs.control.el.classList.toggle('btn--control-on', control);
+          configs.control.el.classList.toggle('btn--control-off', !control);
+          const running = phase === PHASE.running;
+          const holdTime = running ? `hold ${state[STATE_FIELD.hold] ?? 1} s` : '';
+          const paused = state[STATE_FIELD.paused];
+          const correction = !touch && paused != null && running;
+          if (!touch) {
+            slider.inert = correction && !control;
+            if (slider.inert) releaseSlider();
+            hint.textContent = slider.inert ? (paused ? 'Resume to use the gripper.' : 'Take over to use the gripper.') : drag;
+          }
+          if (correction) {
+            phaseEl.textContent = paused ? 'Correction paused' : control ? 'Operator selected' : 'Model selected';
+            configs.control.label = paused ? 'Resume' : control ? 'Pause' : 'Take over';
+            configs.control.status = '';
+          } else {
+            configs.control.label = touch ? (control ? 'Stop control' : 'Start control') : 'Control';
+            configs.control.status = touch ? '' : 'tap: on / off';
+          }
+          applyVisual('control');
+          const tap = state[STATE_FIELD.confirmTap];
+          const approval = tap === CONFIRM_TAP.yes;
+          // Ready, Cancel, Yes and No send only a count. A delayed release after the
+          // service advances the trial must not look like a tap for the model.
+          configs.trial.countOnly = configs.cancel.countOnly = approval || !running;
+          const handBack = tap === CONFIRM_TAP.handBack;
+          if (approval) phaseEl.textContent += '. Check the request before answering.';
+          configs.cancel.label = approval ? 'No' : running ? 'Give up' : 'Cancel';
+          configs.cancel.status = approval ? '' : holdTime;
+          applyVisual('cancel');
+          configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
+          configs.trial.el.classList.toggle('btn--task-running', running);
+          configs.trial.label = approval ? 'Yes' : handBack ? 'Tap for model' : trialLabel(phase);
+          configs.trial.status = approval ? '' : handBack ? `${holdTime} to complete` : holdTime;
+          applyVisual('trial');
+        }
+
         const show = async () => {
           try {
             const requestAt = performance.now();
@@ -197,43 +241,7 @@
             if (!response.ok) throw new Error(response.statusText);
             const state = await response.json();
             touch?.update(state, requestAt);
-            const phase = state[STATE_FIELD.phase];
-            if (phase !== shownPhase && PHASES_THAT_OPEN_THE_GRIP.includes(phase)) setGrip(0.0);
-            shownPhase = phase;
-            phaseEl.textContent = phaseText(state);
-            const control = state[STATE_FIELD.control] === true;
-            configs.control.el.classList.toggle('btn--control-on', control);
-            configs.control.el.classList.toggle('btn--control-off', !control);
-            const running = phase === PHASE.running;
-            const holdTime = running ? `hold ${state[STATE_FIELD.hold] ?? 1} s` : '';
-            const paused = state[STATE_FIELD.paused];
-            const correction = !touch && paused != null && running;
-            if (!touch) {
-              slider.inert = correction && !control;
-              if (slider.inert) releaseSlider();
-              hint.textContent = slider.inert ? (paused ? 'Resume to use the gripper.' : 'Take over to use the gripper.') : drag;
-            }
-            if (correction) {
-              phaseEl.textContent = paused ? 'Correction paused' : control ? 'Operator selected' : 'Model selected';
-              configs.control.label = paused ? 'Resume' : control ? 'Pause' : 'Take over';
-              configs.control.status = '';
-            } else {
-              configs.control.label = touch ? (control ? 'Stop control' : 'Start control') : 'Control';
-              configs.control.status = touch ? '' : 'tap: on / off';
-            }
-            applyVisual('control');
-            const approval = correction && state[STATE_FIELD.approval];
-            const handBack = correction && (paused || control);
-            configs.trial.handBack = handBack && !approval;
-            if (approval) phaseEl.textContent += '. Check the request before answering.';
-            configs.cancel.label = approval ? 'No' : running ? 'Give up' : 'Cancel';
-            configs.cancel.status = approval ? '' : holdTime;
-            applyVisual('cancel');
-            configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
-            configs.trial.el.classList.toggle('btn--task-running', running);
-            configs.trial.label = approval ? 'Yes' : handBack ? 'Tap for model' : trialLabel(phase);
-            configs.trial.status = approval ? '' : handBack ? `${holdTime} to complete` : holdTime;
-            applyVisual('trial');
+            render(state);
           } catch (e) {
             console.error('Cannot read the trial state:', e);
             touch?.interrupt();
@@ -249,14 +257,14 @@
       function setupButtons(setGrip, releaseSlider) {
         const configs = {
           cancel: {
-            idx: BUTTON.stick,
+            idx: BUTTON.stick, countOnly: true,
             el: document.getElementById('btnCancel'),
             label: 'Cancel',
             status: '',
             classes: { off: 'btn--cancel-off', on: 'btn--cancel-on' }
           },
           control: { idx: BUTTON.a, el: document.getElementById('btnA'), label: 'Control', status: 'tap: on / off' },
-          trial: { idx: BUTTON.b, el: document.getElementById('btnB'), label: 'Ready', status: 'hold: Complete' }
+          trial: { idx: BUTTON.b, countOnly: true, el: document.getElementById('btnB'), label: 'Ready', status: 'hold: Complete' }
         };
         const pressed = { cancel: false, control: false, trial: false };
 
@@ -276,16 +284,17 @@
         const setPressed = (name, value) => {
           if (pressed[name] === value || (value && touch && !touch.press(name))) return;
           pressed[name] = value;
-          buttons[configs[name].idx] = value ? 1.0 : 0.0;
-          if (value) presses[configs[name].idx] += 1;
+          const config = configs[name];
+          buttons[config.idx] = value && (touch || !config.countOnly) ? 1.0 : 0.0;
+          if (value) presses[config.idx] += 1;
           applyVisual(name);
         };
 
         const releases = Object.keys(configs).map(name => {
           applyVisual(name);
-          return hold(configs[name].el, () => setPressed(name, true), null, released => {
+          return hold(configs[name].el, () => setPressed(name, true), null, lifted => {
             // A cancelled gesture must never look like a short tap to start the model.
-            if (!released && !touch && pressed[name] && configs[name].handBack) {
+            if (!lifted && !touch && name === 'trial' && pressed[name]) {
               app.sendControllers({left: null, right: null});
             }
             setPressed(name, false);

@@ -22,7 +22,7 @@ import positronic.cfg.webxr
 from positronic import geom
 from positronic.drivers.roboarm.command import ControlModeType
 from positronic.drivers.webrtc import VIEW_IMAGE
-from positronic.drivers.webxr import Frontend, WebXR
+from positronic.drivers.webxr import Frontend, SessionMode, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
@@ -30,7 +30,7 @@ from .clutch import CONTROLLER_AXES
 from .controls import Control
 from .leader import LeaderArm
 from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
-from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Phase, StereoLayout, TeleopService, TrialState
+from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Event, Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
 
 if TYPE_CHECKING:
@@ -63,13 +63,16 @@ class PageState:
     shown_image_count: int = 0
     # In a headset takeover, control off can mean either a pause or a return to the model.
     paused: bool | None = None
-    approval: bool = False
+    # The action of the next tap of B, including handback on a leader takeover.
+    confirm_tap: Event | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
         state = {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
         if self.paused is None:
-            del state['paused'], state['approval']
+            del state['paused']
+        if self.confirm_tap is None:
+            del state['confirm_tap']
         return state
 
 
@@ -192,7 +195,7 @@ class _Bridge(pimm.ControlSystem):
             state.touch_grip,
             image_count,
             state.paused,
-            state.approval,
+            state.confirm_tap,
         )
         self.page_state.emit(page_state.to_json())
 
@@ -313,6 +316,9 @@ def operator_controls(
     if webxr is not None:
         if pedal is not None:
             raise ValueError('the teleop service takes its controls from one of a headset and a pedal')
+        if webxr.session_mode is SessionMode.VR:
+            # Both a PlayStation VR2 and a Quest can request immersive VR.
+            return OperatorControls({**HEADSET_CONTROL_NAMES, Control.CLUTCH: 'A/Cross', Control.CONFIRM: 'B/Circle'})
         return OperatorControls(HEADSET_CONTROL_NAMES)
     if not leaders:
         raise ValueError('with no headset, the teleop service needs leader arms, as a pedal or the window has no pose')

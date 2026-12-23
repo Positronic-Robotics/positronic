@@ -38,7 +38,8 @@ from positronic.drivers.webxr import (
 from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 from .command import PageState
-from .service import Button, Phase, TeleopService
+from .controls import hand_back_tap_sec
+from .service import Button, Event, Phase, TeleopService
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,8 @@ class _Hand:
         self._buttons = ControllerButtons(_buttons(), (0,) * len(_buttons()))
         # Start and duration of the current circle. A delayed poll must not prolong the movement.
         self.motion: tuple[float, float] | None = None
-        self._tap_until = 0.0
+        self._sample_sec = max(self._period_sec, 1 / view_fps)
+        self._tap_sec = 0.0
         self._stop = threading.Event()
         self._error: Exception | None = None
         self._thread = threading.Thread(target=self._send, name='scripted-headset', daemon=True)
@@ -93,9 +95,14 @@ class _Hand:
         )
         self._buttons = ControllerButtons(values, presses)
 
+    def check_tap_rate(self, hold_sec: float) -> None:
+        """Leave time to send and read both edges before the tap expires."""
+        if self._sample_sec >= hand_back_tap_sec(hold_sec) / 2:
+            raise ValueError('Raise rate_hz and view_fps so the service can read a short handback tap')
+
     def tap_hand_back(self, hold_sec: float) -> None:
-        """Pulse B without counting a press that could answer Yes. Release even if the page stops replying."""
-        self._tap_until = time.monotonic() + min(0.15, hold_sec / 4)
+        """Pulse B with its nonzero count from Ready. A new press could answer Yes."""
+        self._tap_sec = hand_back_tap_sec(hold_sec) / 2
 
     def hold_complete(self) -> None:
         """Hold B without a press. Only a press can answer Yes or ready a later assignment."""
@@ -120,11 +127,15 @@ class _Hand:
 
     def _send(self) -> None:
         next_send = time.monotonic()
+        tap_until = 0.0
         try:
             while not self._stop.is_set():
                 now = time.monotonic()
                 buttons = self._buttons
-                if now < self._tap_until:
+                # Start the pulse on its first send. A delayed page poll must not prolong it.
+                if self._tap_sec:
+                    tap_until, self._tap_sec = now + self._tap_sec, 0.0
+                if now < tap_until:
                     buttons = ControllerButtons(_buttons(Button.B), buttons.presses)
                 message = controller_message({RIGHT: self._pose(now)}, {RIGHT: buttons})
                 self._websocket.send(json.dumps(message))
@@ -217,9 +228,14 @@ def _press_until(
 
 
 def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> None:
-    page.until(lambda state: state.phase is Phase.READY_WAIT)
+    def awaits_ready(state: PageState) -> bool:
+        if state.takeover is not None or state.paused is not None:
+            raise RuntimeError('Expected an ordinary trial. Use --handoffs for a takeover')
+        return state.phase is Phase.READY_WAIT
+
+    page.until(awaits_ready)
     # A trial that ends at once after Ready, for example by a short timeout, can end before this poll sees it run.
-    ready = _press_until(page, hand, Button.B, lambda state: state.phase is not Phase.READY_WAIT, response_sec)
+    ready = _press_until(page, hand, Button.B, lambda state: not awaits_ready(state), response_sec)
     if ready.phase is not Phase.RUNNING:
         logger.warning('The trial ended before the scripted headset saw it run')
         return
@@ -304,6 +320,7 @@ class _Takeover:
             raise RuntimeError('The service must support pausing a correction before scripted handoffs')
         if not ready.cameras:
             raise RuntimeError('The trial must declare its cameras before Ready')
+        self._hand.check_tap_rate(ready.hold_sec)
 
         def has_views(state: PageState) -> bool:
             if state.phase is not Phase.RUNNING or state.takeover != ready.takeover or not state.tracked:
@@ -313,7 +330,7 @@ class _Takeover:
         def selected(state: PageState, operator: bool) -> bool:
             if not has_views(state):
                 raise RuntimeError('The trial lost a camera feed')
-            if state.paused is not False or state.approval:
+            if state.paused is not False or state.confirm_tap == Event.YES:
                 raise RuntimeError('The scripted trial paused, needs approval or lost its takeover controls')
             return state.control == operator
 

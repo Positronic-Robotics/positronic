@@ -17,10 +17,17 @@ class Control(StrEnum):
     CANCEL = 'cancel'
 
 
+def hand_back_tap_sec(hold_sec: float) -> float:
+    """The longest tap for a handback. A shortfall on a hold must not start the model."""
+    return min(0.3, hold_sec / 2)
+
+
 @dataclass(frozen=True)
 class ControlSample:
     """One sample of the controls of a device: the controls that are down, and the press count of each control. With
-    ``restarted``, the device counts from 0 again, so the counts of this sample are the counts to count from."""
+    ``restarted``, the device counts from 0 again, so the counts of this sample are the counts to count from.
+    A handback tap needs a nonzero confirm count on both edges. A device that cancels a tap, for example on
+    focus loss or stale input, sends zero. A scripted pulse keeps the Ready count to avoid answering Yes."""
 
     down: frozenset[Control]
     presses: Mapping[Control, int]

@@ -1,7 +1,6 @@
 # Changelog
 
 ## [Unreleased]
-
 ### Teleoperation
 - During a [headset takeover](../positronic/teleop/README.md#take-over-from-a-model), press A to take over, pause or resume. Tap B to return control to the model on release. Holding B for Complete keeps control away from the model, including with leader arms. Update the service, console and scripted headset together. Earlier services hand back on A.
 

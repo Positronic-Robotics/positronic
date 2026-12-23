@@ -23,11 +23,12 @@ from positronic.drivers.webxr import RIGHT, ControllerButtons
 from positronic.policy.base import PolicyEnd
 from positronic.policy.keys import END
 from positronic.teleop import protocol
+from positronic.teleop.controls import ControlSample
 from positronic.teleop.protocol import session_query
-from positronic.teleop.service import Button, Phase, TeleopService
+from positronic.teleop.service import Button, ControlMap, Event, Phase, TeleopService
 from positronic.teleop.stereo import STEREO_PATH, StereoSwitch
 from positronic.teleop.tests.conftest import TeleopConnection
-from positronic.teleop.window import STATIC_DIR, Window, WindowStatus, window_app
+from positronic.teleop.window import STATIC_DIR, KeySample, Window, WindowStatus, window_app
 from positronic.tests.testing_inference import free_port
 
 
@@ -103,7 +104,7 @@ def test_the_window_offers_no_ready(window, waiting):
     assert 'id="ready"' not in window.get('/').text
     status = window.get('/status').json()
     assert status['phase'] == 'ready_wait'
-    assert status['lines'] == ['Human trial', 'Press B: Ready', 'Press the stick: Cancel']
+    assert status['lines'] == ['Human trial', 'Press B: Ready', 'Press the right stick: Cancel']
 
 
 def test_cancel_from_the_window_cancels_the_trial(window, waiting):
@@ -222,8 +223,22 @@ def test_the_page_sends_enter_as_confirm_and_escape_as_cancel_and_counts_no_repe
         {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
         {'down': [], 'presses': {'confirm': 1, 'cancel': 0}},
         {'down': ['cancel'], 'presses': {'confirm': 1, 'cancel': 1}},
-        {'down': [], 'presses': {'confirm': 1, 'cancel': 1}},
+        {'down': [], 'presses': {'confirm': 0, 'cancel': 0}},
     ]
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+@pytest.mark.parametrize(('end', 'expected'), [(['blur'], []), (['up', 'Enter'], [Event.HAND_BACK])])
+def test_only_a_physical_release_of_enter_hands_back_to_the_model(end: list[str], expected: list[Event]):
+    keys = _window_key_samples([['up', 'Enter'], ['down', 'Enter', False], end])
+    controls = ControlMap(1)
+    events = []
+    for i, sample in enumerate(keys):
+        state = KeySample.model_validate(sample)
+        events.extend(
+            controls.events(ControlSample(frozenset(state.down), state.presses), i * 100_000_000, hand_back=True)
+        )
+    assert events == expected
 
 
 def test_the_window_serves_the_keys_module_of_its_page(window: TestClient):

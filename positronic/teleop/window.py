@@ -74,7 +74,7 @@ async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, came
 
 class KeySample(BaseModel):
     """The controls that keys of the window give: the ones that are down, and the press count of each since the page
-    loaded."""
+    loaded or lost focus."""
 
     down: list[Control]
     presses: dict[Control, NonNegativeInt]

@@ -70,7 +70,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
 from .contact import ContactChange, ContactSense
-from .controls import Control, ControlSample
+from .controls import Control, ControlSample, hand_back_tap_sec
 from .leader import KeyClutch, LeaderArm, LeaderFollow
 from .protocol import (
     EE_POSE,
@@ -173,7 +173,7 @@ HEADSET_LAYOUT: Mapping[str, Mapping[Control, Button]] = MappingProxyType({
 HEADSET_CONTROL_NAMES: Mapping[Control, str] = MappingProxyType({
     Control.CLUTCH: 'A',
     Control.CONFIRM: 'B',
-    Control.CANCEL: 'the stick',
+    Control.CANCEL: 'the right stick',
 })
 
 # The name in the view of each control that a key of the operator window gives. The clutch is the key clutch.
@@ -196,8 +196,7 @@ class ControlMap:
     def __init__(self, hold_sec: float):
         check_finite_positive(hold_sec, 'hold_sec')
         self._hold_ns = round(hold_sec * 1e9)
-        # Leave a gap between a tap and Complete. A shortfall on a hold must not start the model.
-        self._tap_ns = min(300_000_000, self._hold_ns // 2)
+        self._tap_ns = round(hand_back_tap_sec(hold_sec) * 1e9)
         self._hand_back_press: int | None = None
         # The time at which each control went down, while it is down.
         self._down_since: dict[Control, int] = {}
@@ -223,9 +222,13 @@ class ControlMap:
             return {}
         if any(count < previous[control] for control, count in sample.presses.items()):
             return {}
-        return {
+        presses = {
             control: count - previous[control] for control, count in sample.presses.items() if count > previous[control]
         }
+        # A higher count proves a release, even if we missed every sample with the button up.
+        for control in sample.down & presses.keys():
+            self._down_since[control] = now_ns
+        return presses
 
     def observe(self, sample: ControlSample, now_ns: int) -> None:
         """Record the state of the controls, outside a trial. A press here does nothing, and a control that is down
@@ -277,8 +280,9 @@ class ControlMap:
         if hand_back and not answers and not sample.restarted and Control.CONFIRM not in unseen:
             count = sample.presses.get(Control.CONFIRM)
             if Control.CONFIRM in sample.down:
-                # A tap needs both edges. A script can send them without a press count that could approve a request.
-                if count == press or (since is None and new_presses.get(Control.CONFIRM, 0) <= 1):
+                # WebXR resets the count to zero for stale input. A script retains its Ready count
+                # without adding a new press that could approve a request.
+                if count and (count == press or (since is None and new_presses.get(Control.CONFIRM, 0) <= 1)):
                     self._hand_back_press = count
             elif press is not None and count == press and since is not None and now_ns - since <= self._tap_ns:
                 events.append(Event.HAND_BACK)
@@ -346,7 +350,8 @@ class TrialState:
     touch_grip: float | None = None
     # A headset takeover can hold the arms while the wearer moves their hands. None outside this mode.
     paused: bool | None = None
-    approval: bool = False
+    # What a tap of Confirm does in the running trial. A hold can still end the trial.
+    confirm_tap: Event | None = None
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -866,6 +871,18 @@ class TeleopService:
             self._sample = _Sample(now_ns, filtered, tracked, controls, hands)
             self._changed.notify_all()
 
+    def _confirm_tap(self) -> Event | None:
+        """What a new tap can do after the presses already in the queue. Hold the lock."""
+        if self._phase is not Phase.RUNNING:
+            return None
+        if self._help is not None and self._help.request.kind is HelpKind.APPROVE:
+            return Event.YES
+        if self._takeover and self._events:
+            # A headset clutch takes, pauses or resumes. All three keep the operator in control.
+            # A handback or an end gives up that control. A leader needs its pedal held at the frame.
+            return Event.HAND_BACK if self._events[-1][1] is Event.CLUTCH else None
+        return Event.HAND_BACK if self._taken else None
+
     def _take_buttons(
         self,
         controller: str,
@@ -897,14 +914,15 @@ class TeleopService:
                     self._stereo_camera = None
             self._ready = answer
         elif self._phase is Phase.RUNNING:
-            answers = self._help is not None and self._help.request.kind is HelpKind.APPROVE
+            tap = self._confirm_tap()
+            answers = tap is Event.YES
             unseen: set[Control] = set()
             if answers and touch is not None:
                 after = max(self._touch_after, self._help_after)
                 for control, image in ((Control.CONFIRM, touch.confirm_image), (Control.CANCEL, touch.cancel_image)):
                     if stop_only or image is None or touch.image is None or not after < image <= touch.image:
                         unseen.add(control)
-            for event in control_map.events(state, now_ns, answers, hand_back=self._taken, unseen=unseen):
+            for event in control_map.events(state, now_ns, answers, hand_back=tap is Event.HAND_BACK, unseen=unseen):
                 if stop_only and event is not Event.GIVE_UP:
                     continue
                 if event is Event.CLUTCH:
@@ -1030,7 +1048,7 @@ class TeleopService:
             self._touch_trial,
             self._touch_grip,
             bool(self._holds) and self._phase is Phase.RUNNING if self._takeover else None,
-            self._help is not None and self._help.request.kind is HelpKind.APPROVE,
+            self._confirm_tap(),
         )
 
     def state(self) -> TrialState:
@@ -1441,7 +1459,7 @@ class TeleopService:
         lines: list[str | Badge] = [snapshot.state.task] if snapshot.answered else []
         if snapshot.help is not None:
             lines.extend((Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason))
-            if snapshot.state.approval and not snapshot.takeover:
+            if snapshot.state.confirm_tap is Event.YES and not snapshot.takeover:
                 lines.append('Tap Complete for Yes or Give up for No')
         return HeadsetView(self._view(snapshot.images.get(snapshot.shown), lines), None)
 
@@ -1529,7 +1547,8 @@ class TeleopService:
         cancel_name = self._control_names.get(Control.CANCEL)
         confirm = self._control_names[Control.CONFIRM]
         if self._takeover:
-            return f'Press {self.hold_sec:g} s: {confirm} to complete, right stick to give up'
+            give_up = '' if cancel_name is None else f', {cancel_name} to give up'
+            return f'Press {self.hold_sec:g} s: {confirm} to complete{give_up}'
         duration = f' {self.hold_sec:g} s' if self._leader_takeover else ''
         give_up = '' if cancel_name is None else f'. Hold {cancel_name}{duration}: Give up'
         return f'Hold {confirm}{duration}: Complete{give_up}'
@@ -1551,7 +1570,7 @@ class TeleopService:
                 controls = [Badge(f'Operator selected. Press {clutch} to pause.', self.CONTROL_ON_COLOUR)]
             else:
                 controls = [Badge(f'Model selected. Press {clutch} to take over.', self.CONTROL_OFF_COLOUR)]
-            if snapshot.taken and not snapshot.state.approval:
+            if snapshot.state.confirm_tap is Event.HAND_BACK:
                 controls.append(f'Tap {self._control_names[Control.CONFIRM]} to return control to the model.')
         else:
             controls = self._control_lines(snapshot)
@@ -1560,7 +1579,7 @@ class TeleopService:
                 Badge('Operator holds the arms', self.CONTROL_ON_COLOUR)
                 if snapshot.taken
                 else Badge('Model selected', self.CONTROL_OFF_COLOUR),
-                *(() if snapshot.state.approval else (self._leader_takeover_line(),)),
+                *(() if snapshot.state.confirm_tap is Event.YES else (self._leader_takeover_line(),)),
                 *controls,
             ]
         return controls
@@ -1595,14 +1614,14 @@ class TeleopService:
         request: tuple[str | Badge, ...] = ()
         ends: tuple[str, ...] = (self._end_line(),)
         if snapshot.help is not None:
-            approve = snapshot.state.approval
+            awaits_approval = snapshot.state.confirm_tap is Event.YES
             request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason)
-            if approve:
+            if awaits_approval:
                 request += (self._answer_line(),)
             elif not (snapshot.takeover or snapshot.leader_takeover):
                 request += ('Control on: help. Control off: hand back',)
             # A press of B or of the stick answers an approve request, so it does not hold.
-            ends = () if approve else ends
+            ends = () if awaits_approval else ends
         controls = self._driving_lines(snapshot)
         lines = (*request, *controls, *ends)
         return ViewText((snapshot.state.task, *lines) if task else lines, footer)
@@ -1855,6 +1874,8 @@ class TeleopService:
         last = next((event for _, event in reversed(events) if event in (Event.CLUTCH, Event.HAND_BACK)), None)
         pressed = key_pressed or (not key_held and last is Event.CLUTCH)
         if self._taken and last is Event.HAND_BACK:
+            self._key_clutch.release()
+            self._key_held = key_held = pressed = False
             self._holds = {}
             self._log('The operator hands the arms back to the model')
             for follow in self._follows.values():
