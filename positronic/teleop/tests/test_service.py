@@ -2320,6 +2320,29 @@ def test_a_pedal_press_in_the_first_sample_of_a_leader_trial_is_ready(
     run.close()
 
 
+def test_a_left_press_in_a_leader_trial_does_not_engage_the_left_arm_in_the_next_headset_trial(
+    both_service: TeleopService, socket_path: Path, runtime: Executor
+):
+    headset = _Headset(both_service)
+    with headset, _Pedal(both_service) as pedal:
+        run = _readied_run(both_service, pedal, runtime, socket_path, arms='BIMANUAL', teleop_input='LEADERS')
+        headset.left_buttons = _buttons(a=1.0)
+        headset._samples(3)
+        headset.left_buttons = _buttons()
+        headset._samples(3)
+        # The left controller is out of sight until the next headset trial runs
+        headset.left_pose = None
+        left, headset._left_buttons = headset.left_buttons, cast(ControllerButtons, None)
+        run.close()
+        _until_cleared(both_service)
+        run = _readied_run(both_service, headset, runtime, socket_path, arms='BIMANUAL')
+        headset.left_pose, headset._left_buttons = LEFT_HAND, left
+        headset._samples(5)
+        _drive(run, 0.3, obs=BIMANUAL_OBS)
+        assert not both_service.state().control, 'the left press of the leader trial engages no arm'
+        run.close()
+
+
 def test_leader_control_names_need_leader_arms_and_a_confirm(socket_path: Path, leaders: dict[str | None, _Leader]):
     with pytest.raises(ValueError, match='leader_control_names needs leader arms'):
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leader_control_names=LEADER_PEDALS)

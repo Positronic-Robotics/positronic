@@ -900,13 +900,13 @@ class TeleopService:
     ) -> None:
         """Take one sample of the controllers, by ``LEFT`` and ``RIGHT``. A controller that the headset does not track
         is absent or ``None``."""
-        # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. With
-        # leader arms, only the right controller counts.
-        leaders = self._trial_input.uses_leaders
+        # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. When
+        # the headset gives the controls of the leader arms, only the right controller counts.
+        right_only = self._trial_input.uses_leaders and len(self._inputs) == 1
         tracked = {
             name: state
             for name, state in buttons.items()
-            if state is not None and len(state.values) > max(Button) and (not leaders or name == RIGHT)
+            if state is not None and len(state.values) > max(Button) and (not right_only or name == RIGHT)
         }
         self._take(poses, tracked, {})
 
