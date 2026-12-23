@@ -32,7 +32,13 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAMERA_MATRIX, CAMERAS, CAPTURE_TIME, HANDOFF_TIME, CameraFrame
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import (
+    COMMAND_EMITTED_WALL,
+    HARNESS_STEP,
+    HARNESS_WALL,
+    HARNESS_WORLD,
+    REQUESTED_JOINTS,
+)
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointPosition, from_wire, to_wire
@@ -2974,6 +2980,32 @@ def test_sampling_records_privileged_data_without_exposing_it_to_the_policy():
             if name in (POSITION, GROUND_TRUTH):
                 assert timestamps[HARNESS_WORLD] == timestamps[RECEIVED_WORLD]
                 assert timestamps[HARNESS_WALL] == timestamps[RECEIVED_WALL]
+
+
+def test_the_recorder_skips_a_late_manual_request_and_a_request_without_a_command_time() -> None:
+    signal = keys.arm_signal(REQUESTED_JOINTS, 'left')
+    with _episode_ports(privileged=(signal, GROUND_TRUTH)) as h:
+        h.commands.forward, commands = h.world.local_pipe()
+        h.manual.emit({MOTOR: 3})
+        next(h.loop)
+        manual = pimm.read_updated(commands)
+        assert manual is not None and manual.data == 3
+
+        h.observation.emit(0)
+        h.privileged[GROUND_TRUTH].emit(42)
+        answer = h.caller(Rollout(Task('Wait', None), Hold(), h.dataset))
+        next(h.loop)
+        h.privileged[signal].emit(3, time=pimm.Time(**{COMMAND_EMITTED_WALL: manual.time[EMITTED_WALL]}))
+        h.world.clock.advance_to_ns(1_000_000)
+        next(h.loop)
+        h.privileged[signal].emit(4)
+        h.done.emit({eval_keys.SUCCESS: True})
+        next(h.loop)
+
+        assert answer.done() and answer.result()[eval_keys.SUCCESS]
+        records = h.dataset.episodes[0].records
+        assert all(name != signal for name, _, _ in records)
+        assert [data for name, data, _ in records if name == GROUND_TRUTH] == [42]
 
 
 def test_disabled_recording_does_not_read_privileged_data_or_add_sampling_wakeups():

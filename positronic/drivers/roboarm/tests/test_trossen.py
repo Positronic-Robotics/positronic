@@ -912,6 +912,57 @@ def test_an_idle_park_turned_on_again_parks_after_the_idle_time_counted_from_the
     np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
 
 
+def _part_way_to_rest(arm: FakeArm, clock: MockClock, loop: Iterator[pimm.Command]) -> np.ndarray:
+    """Start the idle park and run it part of the way to rest; return where the arm reads then."""
+    _settle(loop)
+    clock.advance(IDLE_S)
+    _settle(loop, 20)
+    q = _joints(arm)
+    assert 0.2 < q[1] < HOME[1] - 0.2, 'the idle park runs'
+    return q
+
+
+def test_a_command_during_the_idle_park_takes_the_arm():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    commands.push(command.JointPosition(HOME))
+    lowest = stopped[1]
+    for _ in range(400):
+        next(loop)
+        lowest = min(lowest, _joints(arm)[1])
+    assert lowest > stopped[1] - 0.1, 'the arm went on toward rest'
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_a_grip_during_the_idle_park_holds_the_arm_where_it_stopped():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    grip = ManualCommandReceiver()
+    driver.target_grip._bind(grip)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    grip.push(1.0)
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), stopped, atol=0.1)
+
+
+def test_an_idle_park_turned_off_while_it_runs_holds_the_arm_where_it_stopped():
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    switch = ManualCommandReceiver()
+    driver.idle_park_on._bind(switch)
+    switch.push(True)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    switch.push(False)
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), stopped, atol=0.1)
+
+
 def test_an_arm_parks_once_and_a_ready_call_takes_it_home_again(world: pimm.World):
     arm, clock = FakeArm(), MockClock()
     driver, _, loop = _driven(arm, clock)
@@ -1104,6 +1155,14 @@ def test_a_slower_move_speed_plans_a_longer_move_and_waits_longer_before_it_give
         answer.result()
 
 
+def _power_off(arm: FakeArm, clock: MockClock, loop: Iterator[pimm.Command]) -> None:
+    """Power the arm off by hand, as a person does for an arm that holds short of rest, and run the loop to its end."""
+    arm.frozen = True
+    next(loop)
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    _drain(loop)
+
+
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
     arm = FakeArm()
     clock = MockClock()
@@ -1119,15 +1178,35 @@ def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
     stop.stopped = True
     next(loop)  # the run leaves its loop and starts resting the arm
     clock.advance(trossen_pace.MOVE_TIMEOUT_S + 1)  # an arm that cannot move cannot be rested either
-    _drain(loop)
-
+    _settle(loop, 5)
     assert answer.done()
+    _power_off(arm, clock, loop)
     with pytest.raises(MoveAbandoned):
         answer.result()
 
 
 def _resting(arm: FakeArm) -> np.ndarray:
     return np.asarray(arm.get_robot_output().joint.arm.positions)
+
+
+def test_a_park_that_starts_with_a_joint_running_too_fast_sends_no_goal_until_it_slows():
+    """A goal to an arm with a joint that runs too fast drives it on at speed: the arm holds where it reads."""
+    arm = FakeArm()
+    stop = StopFlag()
+    _, _, loop = _driven(arm, stop=stop)
+    _homed(loop)
+    arm.velocities = np.full(ARM, 10.0)
+    next(loop)  # the run reads the fast joint and stands down
+    arm.goals.clear()
+
+    stop.stopped = True
+    for _ in range(5):
+        next(loop)
+    assert all(np.allclose(goal[:ARM], HOME, atol=0.05) for goal in arm.goals), 'no goal goes towards rest'
+
+    arm.velocities = np.zeros(ARM)
+    _drain(loop)
+    np.testing.assert_allclose(_resting(arm), np.zeros(ARM), atol=0.1)
 
 
 def test_a_park_that_a_joint_runs_too_fast_in_is_tried_again_before_the_arm_goes_idle():
@@ -1173,8 +1252,8 @@ def test_a_park_that_the_link_drops_in_is_tried_again_on_a_new_session():
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle
 
 
-def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
-    """A blocked arm cannot be parked, and holding it on past the time limit only keeps the run from ending."""
+def test_a_park_that_stays_blocked_holds_the_arm_until_its_link_drops():
+    """Let go away from rest, the arm falls: the run holds it where it stopped until a person powers it off."""
     arm = FakeArm()
     clock = MockClock()
     stop = StopFlag()
@@ -1184,10 +1263,13 @@ def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
     arm.blocked = True
     stop.stopped = True
     next(loop)
-    clock.advance(trossen_pace.MOVE_TIMEOUT_S + 1)
-    _drain(loop)
+    clock.advance(2 * trossen_pace.MOVE_TIMEOUT_S + 1)
+    _settle(loop, 600)
 
-    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position, 'the run holds the arm, and does not let it go'
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+    _power_off(arm, clock, loop)
     assert arm.cleaned_up
 
 

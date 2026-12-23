@@ -12,7 +12,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from platform_client.boards import BoardRef
-from platform_client.enums import ShareKind
+from platform_client.enums import Executor, ListOrder, ShareKind, SubmissionStatus
 from platform_client.ids import (
     CouponCode,
     LeaderboardVersionId,
@@ -207,12 +207,20 @@ class LeaderboardChartsQuery(LeaderboardPartQuery):
 
 
 class SubmissionListQuery(BaseModel):
-    """`submissions.list` — the page after the last id seen. A `limit` above the gateway's cap is clamped to it."""
+    """`submissions.list` — the page after the last id seen. A `limit` above the gateway's cap is clamped to it.
+
+    `search` keeps the runs whose eval or alias holds the text, without regard to case. `status` keeps the runs of each
+    status that it names, and `kind` the runs of the simulator or of the rig. Each run of the answer matches all three.
+    """
 
     model_config = INPUT_MODEL_CONFIG
 
     after: SubmissionId | None = None
     limit: int | None = Field(default=None, gt=0)
+    order: ListOrder | None = None
+    search: str | None = None
+    status: list[Slugged[SubmissionStatus]] | None = None
+    kind: Slugged[Executor] | None = None
 
 
 class BillingOrgQuery(BaseModel):
@@ -231,6 +239,7 @@ class BillingPurchaseListQuery(BaseModel):
     org: OrgSlug = Field(min_length=1)
     after: PurchaseId | None = Field(default=None, min_length=1)
     limit: PurchasePageLimit = DEFAULT_PURCHASE_PAGE_SIZE
+    order: ListOrder | None = None
 
 
 class BillingLedgerListQuery(BaseModel):

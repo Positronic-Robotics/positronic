@@ -12,7 +12,17 @@ from platform_client.requests import (
 )
 
 from positronic.cli.account.coupons import credits_text
-from positronic.cli.account.gateway import CommandFailed, Fault, gateway, needs_route, parse_count, refusing_bad_input
+from positronic.cli.account.gateway import (
+    CommandFailed,
+    Fault,
+    gateway,
+    is_newest_first,
+    needs_route,
+    not_available,
+    parse_count,
+    parse_order,
+    refusing_bad_input,
+)
 
 
 def _text(token: object, field: str) -> str:
@@ -85,22 +95,27 @@ def list_purchases(
     org: object = None,
     after: object | None = None,
     limit: object = DEFAULT_PURCHASE_PAGE_SIZE,
+    newest_first: object = False,
     platform_url: str | None = None,
     json: bool = False,
 ):
-    """Print one purchase history page. Pass its next cursor as after to continue."""
+    """Print one purchase history page, oldest first, or newest first with `--newest-first`. Pass its next cursor as
+    after to continue."""
+    order = parse_order(newest_first)
     named = _named_org(org)
     cursor = PurchaseId(_text(after, 'after')) if after is not None else None
     page_limit = parse_count(limit, '--limit')
     with gateway(platform_url, refusal_as_json=json) as client:
-        result = client.list_purchases(_org(client, named), after=cursor, limit=page_limit)
+        result = client.list_purchases(_org(client, named), after=cursor, limit=page_limit, order=order)
+    if order is not None and not is_newest_first(purchase.created_at for purchase in result.purchases):
+        raise not_available('order', 'list the newest purchase first')
     print(result.model_dump_json(indent=2))
 
 
 def _entry_line(entry: LedgerEntry) -> str:
     """One ledger entry: each amount that it changes, in credits with a sign."""
     changes = [
-        f'{name} {"-" if units < 0 else "+"}{credits_text(abs(units))}'
+        f'{name} {"+" if units > 0 else ""}{credits_text(units)}'
         for name, units in (('credits', entry.posted_delta), ('on hold', entry.reserved_delta))
         if units
     ]

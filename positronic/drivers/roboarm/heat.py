@@ -7,7 +7,7 @@ import logging
 import math
 from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass
-from enum import Enum, IntEnum, auto
+from enum import IntEnum
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
@@ -129,14 +129,8 @@ class PoweredOff(Stop):
     """The ``power_off`` input is on: the arm parks as for an overheat, with no fault."""
 
 
-class MissedPark(Enum):
-    """What a driver does after it holds an arm whose park stopped short of rest."""
-
-    BLOCK = auto()  # the hold ends only with the control loop of the arm, and the arm is let go where it holds
-    HOLD_THEN_PARK_AGAIN = auto()  # the hold ends with the run, and the arm parks once more before it is let go
-
-
-Hold = Callable[[], Iterator[pimm.Command]]  # keeps an arm where its park stopped short of rest
+# Keeps an arm where its park stopped short of rest until a person acts: it ends only with the control loop of the arm
+Hold = Callable[[], Iterator[pimm.Command]]
 
 
 @dataclass(frozen=True)
@@ -160,7 +154,6 @@ class StopRule:
     limits: HeatLimits
     power_off: pimm.SignalReceiver[bool]
     overheat: type[Overheat]
-    missed_park: MissedPark
 
     def check(self, temperatures: MotorTemperatures | None) -> None:
         """Raise ``overheat`` for a motor at a stop level. ``temperatures`` is None for an arm that reads none."""
@@ -189,13 +182,10 @@ class StopRule:
         self, park: Callable[[], Generator[pimm.Command, None, Hold | None]]
     ) -> Iterator[pimm.Command]:
         """Park the arm at rest before the driver lets it go: let go away from rest, the arm falls. Where ``park``
-        answers a ``Hold``, the hold keeps the arm where it stopped, and then the arm parks again as ``missed_park``
-        says."""
-        if (hold := (yield from park())) is None:
-            return
-        yield from hold()
-        if self.missed_park is MissedPark.HOLD_THEN_PARK_AGAIN:
-            yield from park()
+        answers a ``Hold``, the hold keeps the arm where it stopped until a person acts, and the arm is let go where it
+        holds."""
+        if (hold := (yield from park())) is not None:
+            yield from hold()
 
 
 def overheat_fault(words: StopWords, hot: Overheat) -> DeviceFault:

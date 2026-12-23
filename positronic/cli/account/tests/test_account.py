@@ -2,6 +2,8 @@
 
 import json
 import os
+from collections.abc import Callable
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -31,8 +33,9 @@ from positronic.cli.account import commands
 from positronic.cli.account import gateway as gateway_module
 from positronic.cli.account.credits import account, buy, expiry, get_purchase, ledger, list_purchases
 from positronic.cli.account.gateway import CREDENTIAL_ENV, CommandFailed, Fault
+from positronic.cli.account.pricing import pricing
 from positronic.cli.account.register import register
-from positronic.cli.conftest import BASE, USER, WHEN, refusal
+from positronic.cli.conftest import BASE, USER, WHEN, StubPlatform, refusal
 
 CREATED = RegisterResponse(
     user_id=USER, artifact_location='s3://b/users/a0/', api_key=ApiKey('pk_new'), key_status=KeyStatus.created
@@ -534,6 +537,7 @@ def test_credit_commands_are_in_the_real_account_tree():
         'list-purchases': list_purchases,
         'ledger': ledger,
         'expiry': expiry,
+        'pricing': pricing,
     }
 
 
@@ -544,6 +548,25 @@ def test_purchase_history_cli_reads_the_page_after_an_opaque_purchase(platform, 
     printed = capsys.readouterr()
     assert PurchaseListResponse.model_validate_json(printed.out) == NO_PURCHASES
     assert printed.err == 'org: acme (from --org)\n'
+
+
+@pytest.mark.parametrize('listed', ['newest_first', 'oldest_first'])
+def test_purchase_history_newest_first_refuses_a_platform_that_ignores_the_order(
+    listed: str, platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    older = _purchase()
+    newer = older.model_copy()
+    newer.created_at = older.created_at + timedelta(days=1)
+    purchases = [newer, older] if listed == 'newest_first' else [older, newer]
+    platform.answer(PurchaseListResponse(purchases=purchases, next=None))
+    if listed == 'newest_first':
+        run_command(list_purchases, org='acme', newest_first=True)
+        assert platform.request.url.params['order'] == 'newest_first'
+        assert PurchaseListResponse.model_validate_json(capsys.readouterr().out).purchases == purchases
+        return
+    with pytest.raises(CommandFailed, match='order: not available') as refused:
+        run_command(list_purchases, org='acme', newest_first=True)
+    assert refused.value.fault is Fault.PLATFORM
 
 
 def test_sole_organization_purchase_history_cli_keeps_the_continuation(platform, run_command, capsys):
