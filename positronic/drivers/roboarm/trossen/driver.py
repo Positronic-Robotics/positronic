@@ -22,8 +22,9 @@ itself once either half stops working, and resumes from wherever it finds the ar
 import contextlib
 import logging
 from collections.abc import Callable, Generator, Iterator, Sequence
+from enum import Enum, auto
 from types import SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 
@@ -45,15 +46,26 @@ from positronic.drivers.utils import (
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import Guard, SetpointRest, WorkspaceBox, clip_to_range, refuse_box_while_moving, refuse_box_without_guard
-from ..heat import Hold, MissedPark, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
-from ..idle_park import IdleTimer, ParkingArm, serve_then_park
+from ..guard import (
+    Guard,
+    SetpointRest,
+    WorkspaceBox,
+    clip_to_range,
+    gripper_report,
+    refuse_box_while_moving,
+    refuse_box_without_guard,
+)
+from ..heat import Hold, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
+from ..idle_park import IdleTimer, ParkingArm, serve_then_park, stops_idle_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
 from ..pose_follow import DEFAULT_FOLLOW, FollowTuning, PoseFollow
 from .guard import TrossenGuard
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import TrossenKinematics
 from .pace import DEFAULT_PACE_LIMITS, Pace, PaceLimits
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
 with vendor_import(
@@ -119,6 +131,21 @@ def _connect(ip: str) -> Any:
             driver.cleanup()
         raise
     return driver
+
+
+class _Travel(Enum):
+    """What a travel does after a tick."""
+
+    GOES_ON = auto()
+    STOPS = auto()
+
+
+class _Requests(NamedTuple):
+    """The requests of one tick: a grip for the fingers, and a call or a setpoint for the arm with its receipt."""
+
+    grip: float | None
+    asked: pimm.calls.Call[command.CommandType, MoveStatus] | command.CommandType | None
+    receipt: CommandReceipt | None
 
 
 class _Arm(DriverRun[command.CommandType]):
@@ -189,11 +216,10 @@ class _Arm(DriverRun[command.CommandType]):
         # Whether the arm is in position mode. `set_all_positions` needs it, and the controller refuses a
         # goal without it -- which reads as a dead command channel and sends the run through recovery.
         self.controlled = False
-        # On a travel that the driver makes on its own, home or to rest, where no command is read
+        # On a travel that the driver makes on its own, home or to rest
         self.travelling = False
         self.at_home = False  # the last travel to the pose a run opens at arrived there
         self.idle = IdleTimer(None)  # counts from the end of each travel home
-        self._opened_at: np.ndarray | None = None  # the pose the run opened at, once the travel there began
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
@@ -241,6 +267,16 @@ class _Arm(DriverRun[command.CommandType]):
         """
         travelled = (float(metres) - self._grip_closed) / self._grip_travel
         return float(np.clip(1.0 - travelled, 0.0, 1.0))
+
+    @property
+    def _gripper(self) -> 'sk.GripperReport':
+        """What the arm reported of its fingers last, for the checks of the guard."""
+        return gripper_report(self._grip_at(self._output.joint.gripper.position), self._grip_wanted, self._stamp_at)
+
+    @property
+    def _opening(self) -> 'sk.Opening':
+        """The openings of the gripper move in flight."""
+        return self._gripper.to_commanded(self.clock.now())
 
     def limit_violation(self) -> str:
         """What reads outside the range the controller faults outside of, if anything.
@@ -371,7 +407,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
         top = self._follow_tuning.turn_speed_rad_s if self._follow is not None and self._follow.turning else None
-        target = self._pace.stream_step(self.q, self._wanted, self._guard, self.clock.now(), top)
+        target = self._pace.stream_step(self.q, self._wanted, self._guard, self.clock.now(), top, self._opening)
         if not np.array_equal(target, self._target):
             self._target, self._arm_unsent = target, True
 
@@ -446,7 +482,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._follow_tuning,
                 self.clock,
                 self._TUCK,
-                lambda q: self._guard is not None and self._guard.blocks(q),
+                lambda q: self._guard is not None and self._guard.blocks(q, self._opening),
                 lambda warning: self._complaints.warning(warning, key='target out of reach'),
             )
         # Followed from the joints last asked for, not from the ones read back: the arm stands off from what
@@ -485,7 +521,8 @@ class _Arm(DriverRun[command.CommandType]):
         return clipped
 
     def _clipped(self, target: np.ndarray) -> np.ndarray:
-        """``target``, cut where the guard stops the straight move to it from the setpoint."""
+        """``target``, cut where the guard stops the straight move to it from the setpoint, at every gripper opening:
+        the controller plans that move whole, and a gripper command can come on the way."""
         return target if self._guard is None else self._guard.clip(self._target, target)
 
     def _guarded(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
@@ -493,13 +530,15 @@ class _Arm(DriverRun[command.CommandType]):
         ``count`` counts."""
         return target if self._guard is None else self._guard.commit(self._target, target, count=count)
 
+    def _guarded_stream(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
+        """``_guarded`` for a streamed target, at the openings of the gripper move in flight: ``advance`` checks each
+        step of the stream again."""
+        if self._guard is None:
+            return target
+        return self._guard.commit(self._target, target, count=count, opening=self._opening)
+
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
         return clip_to_range(joints, self._q_lower, self._q_upper)
-
-    def _cut(self, joints: np.ndarray) -> bool:
-        """Whether the guard cuts the straight move to ``joints`` from the setpoint."""
-        wanted = self._within_limits(joints)
-        return not np.array_equal(self._clipped(wanted), wanted)
 
     def track(self, cmd: command.CommandType, receipt: CommandReceipt | None) -> None:
         """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival.
@@ -512,7 +551,7 @@ class _Arm(DriverRun[command.CommandType]):
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
         asked = self._target_of(cmd)
-        self._wanted = self._guarded(asked)
+        self._wanted = self._guarded_stream(asked)
         self._follow_cut_counted = not np.array_equal(self._wanted, asked)
         self._travel_to = goal
         self._goal_time = _STREAM_GOAL_TIME_S
@@ -532,7 +571,7 @@ class _Arm(DriverRun[command.CommandType]):
         if last:
             self._travel_to = None
         try:
-            self._wanted = self._guarded(self._target_of(command.CartesianPosition(goal)))
+            self._wanted = self._guarded_stream(self._target_of(command.CartesianPosition(goal)))
         # rules-allow: swallowed-error — a travel the arm cannot finish ends here, and the run outlives it
         except ValueError as exc:
             self._travel_to = None
@@ -544,7 +583,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self._follow is None or self._anchor is None or self._goal_time != _STREAM_GOAL_TIME_S:
             return
         asked = self._within_limits(self._follow.step(self._anchor, self._target, False))
-        self._wanted = self._guarded(asked, count=not self._follow_cut_counted)
+        self._wanted = self._guarded_stream(asked, count=not self._follow_cut_counted)
         self._follow_cut_counted |= not np.array_equal(self._wanted, asked)
 
     def taking_control(
@@ -584,7 +623,6 @@ class _Arm(DriverRun[command.CommandType]):
         ``once`` makes one travel from an arm that takes moves. ``while_faulted`` runs on each tick that waits for
         control."""
         self.travelling = True
-        self._opened_at = joints
         try:
             while not self.should_stop.value:
                 if not once:
@@ -598,21 +636,21 @@ class _Arm(DriverRun[command.CommandType]):
             self.travelling = False
             self.idle.commanded(self.clock.now())
 
-    def _to_rest(self, *, at_teardown: bool) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to rest, by the pose the run opened at where the guard cuts the travel, and answer how it ended."""
-        if self._opened_at is not None and self._cut(TROSSEN_REST_JOINTS):
-            yield from self.travel_to(self._opened_at, 'the pose it opened at', at_teardown=at_teardown)
+    def _to_rest(
+        self, *, at_teardown: bool, each_tick: Callable[[], _Travel] | None = None
+    ) -> Generator[pimm.Command, None, MoveStatus]:
+        """Travel to rest, and answer how the travel ended: BOUNDED where the guard cuts it, and GAVE_UP with no travel
+        while the link is down or a joint runs too fast. ``each_tick`` runs on each tick, as in ``travel_to``."""
         if self.link_down or self.overspeed:
             return MoveStatus.GAVE_UP
-        return (yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, past_guard=True))
+        return (yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown, each_tick=each_tick))
 
     def parking(self) -> Generator[pimm.Command, None, MoveStatus]:
         """Travel to rest on the way out, and again after a link that drops or a joint that runs too fast. Answer how
         the last travel ended.
 
         The controller holds the arm only at rest, and the run sets it idle next, so an arm left anywhere else
-        falls. A travel that times out because the arm is blocked is not tried again. Where the guard cuts the
-        travel to rest, the arm goes by the pose the run opened at, and then on to rest past the guard.
+        falls. A travel that times out because the arm is blocked, or that the guard cuts, is not tried again.
         """
         deadline = self.clock.now() + 2 * self._pace.move_timeout_s  # two whole travels, so a retry has time to finish
         while True:
@@ -621,32 +659,64 @@ class _Arm(DriverRun[command.CommandType]):
                 return status
             yield from self.taking_control(until=deadline)
 
-    def idle_parking(self) -> Generator[pimm.Command, None, MoveStatus]:
+    def _take_requests(self) -> _Requests:
+        """Take this tick's requests for the fingers and the arm, and put the grip on the finger setpoint."""
+        # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
+        reading = self._grip_at(self._output.joint.gripper.position)
+        if (grip := grip_setpoint(self.fingers, reading, self.clock.now())) is not None:
+            self._grip_wanted, self._grip_unsent = grip, True
+        self.settle()
+        asked = self.moves.next_request()
+        return _Requests(grip, asked, self.moves.take())
+
+    def idle_parking(self, park_on: Callable[[], bool]) -> Generator[pimm.Command, None, MoveStatus]:
         """Travel to rest after a time with no command, and answer how the travel ended. A ``ready`` call takes the arm
-        home again."""
+        home again.
+
+        A request for the arm or the fingers, or ``park_on`` off, stops the travel and answers MOVING: the arm holds
+        where it reads, and takes the request in the same tick.
+        """
         self.travelling, self.at_home = True, False
         self.idle.parked()
+
+        taken: list[_Requests] = []  # the requests that stop the travel
+
+        def stop_on_request() -> _Travel:
+            requests = self._take_requests()
+            if not stops_idle_park(park_on(), requests.grip, requests.asked):
+                return _Travel.GOES_ON
+            taken.append(requests)
+            self.hold()
+            self.idle.commanded(self.clock.now())
+            return _Travel.STOPS
+
         try:
-            return (yield from self._to_rest(at_teardown=False))
+            status = yield from self._to_rest(at_teardown=False, each_tick=stop_on_request)
         finally:
             self.travelling = False
+        if taken:
+            self.drive(taken[0])
+        return status
 
     def travel_to(
-        self, joints: np.ndarray, what: str, *, at_teardown: bool = False, past_guard: bool = False
+        self,
+        joints: np.ndarray,
+        what: str,
+        *,
+        at_teardown: bool = False,
+        each_tick: Callable[[], _Travel] | None = None,
     ) -> Generator[pimm.Command, None, MoveStatus]:
         """Put the arm at ``joints`` and yield until it reads back there. Answer ARRIVED there, BOUNDED where the
         joint limits or the guard cut ``joints``, and GAVE_UP where the travel stops short.
 
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
-        abandon the travel before it began. With ``past_guard``, a travel that the guard cuts goes on to
-        ``joints``, and the cut is logged. Each other step calls ``raise_stop``.
+        abandon the travel before it began. Each other step calls ``raise_stop``.
+        ``each_tick`` runs on each tick after the read, and where it answers STOPS the travel stops there and
+        answers MOVING.
         """
         wanted = self._within_limits(joints)
-        target = self._clipped(wanted) if past_guard else self._guarded(wanted)
-        if past_guard and not np.array_equal(target, wanted):
-            logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
-            target = wanted
+        target = self._guarded(wanted)
         arrived = MoveStatus.ARRIVED if np.array_equal(target, joints) else MoveStatus.BOUNDED
         self._held(target)
         self._anchor = self._travel_to = self._follow = None
@@ -671,6 +741,8 @@ class _Arm(DriverRun[command.CommandType]):
                     self.stand_down()
                     logger.error(f'The arm at {self.ip} ran too fast on its way to {what}; it holds where it is')
                     return MoveStatus.GAVE_UP
+                if each_tick is not None and each_tick() is _Travel.STOPS:
+                    return MoveStatus.MOVING
                 if self.clock.now() >= deadline:  # a goal left there moves the arm once nothing blocks it
                     self.hold()
                     logger.error(f'The arm at {self.ip} stopped at {np.round(self.q, 3)}, short of {what}')
@@ -786,16 +858,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._note_link(now)
         logger.info(f'The arm at {self.ip} answers again')
 
-    def drive(self) -> None:
-        """Take this tick's requests for the arm and the fingers, and put the setpoint they ask for on the link. A
-        request, or a move that runs, starts the idle time again."""
-        # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
-        reading = self._grip_at(self._output.joint.gripper.position)
-        if (grip := grip_setpoint(self.fingers, reading, self.clock.now())) is not None:
-            self._grip_wanted, self._grip_unsent = grip, True
-        self.settle()
-        asked = self.moves.next_request()
-        receipt = self.moves.take()
+    def drive(self, requests: _Requests | None = None) -> None:
+        """Take this tick's requests for the arm and the fingers, where ``requests`` does not hold them already, and
+        put the setpoint they ask for on the link. A request, or a move that runs, starts the idle time again."""
+        grip, asked, receipt = self._take_requests() if requests is None else requests
         if isinstance(asked, pimm.calls.Call):
             self.sync_move(asked, receipt)
         elif asked is not None:
@@ -863,7 +929,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.AVAILABLE
         velocities = np.asarray(self._output.joint.arm.velocities, dtype=np.float64)
         if self._guard is not None:
-            self._guard.record_depth(self.q)
+            self._guard.record_depth(self.q, self._gripper.measured(self.clock.now()))
         report = None if self._guard is None else self._guard.report
         self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, self.temperatures)
         self.out.emit(self.state)
@@ -927,8 +993,8 @@ class Robot(ParkingArm):
         :param base_pose: Arm-base mount pose in the world frame; None keeps everything in the arm-base frame.
         :param guard: The workspace box and the self-collision clip of the arm. Each joint target and the travel
             home stop where the guard stops them, and a blocking move that the guard shortens answers BOUNDED. A box
-            that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. So a travel to
-            rest that the guard cuts goes by the pose the run opened at, and then on to rest past the guard. None
+            that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. A travel to rest
+            that the guard cuts ends at the guard, and the arm holds there as after any park short of rest. None
             guards nothing, and a ``set_bounds`` call with a box answers with an error. A guard needs
             ``shared_kinematics``.
         :param park_after_idle_s: Park at rest after this many seconds with no arm or gripper command while
@@ -976,7 +1042,7 @@ class Robot(ParkingArm):
         # While True, the arm parks at rest and goes idle with no session, as for an overheat but with no fault
         self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
         words = StopWords(f'The arm at {ip}', 'goes idle', f'the arm at {ip} is idle at rest while power_off is on')
-        self._stops = StopRule(words, heat_limits, self.power_off, Overheat, MissedPark.HOLD_THEN_PARK_AGAIN)
+        self._stops = StopRule(words, heat_limits, self.power_off, Overheat)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
 
@@ -1058,14 +1124,18 @@ class Robot(ParkingArm):
             arm.readings_withheld = True
 
         def park() -> Generator[pimm.Command, None, Hold | None]:
-            arrived = (yield from arm.parking()) is MoveStatus.ARRIVED
-            return None if arrived or (stop is None and not self.power_off.value) else hold
+            return None if (yield from arm.parking()) is MoveStatus.ARRIVED else hold
 
         def hold() -> Iterator[pimm.Command]:
-            logger.error(f'The arm at {self._ip} did not reach rest, so it holds where it stopped until the run stops')
+            logger.critical(
+                f'The arm at {self._ip} did not reach rest, so it holds where it stopped until its link drops: a '
+                'person must power it off'
+            )
             arm.moves.errored = True  # the state says ERROR: the arm takes no move while it holds
+            arm.moves.abandon(None)
+            arm.fingers.abandon(None)
             arm.hold()
-            while not should_stop.value:
+            while not arm.link_down:
                 arm.read()
                 arm.publish()
                 yield arm.limiter.wait()
@@ -1173,7 +1243,8 @@ class Robot(ParkingArm):
                 if not self.idle_park_on.value:
                     arm.idle.switched_off(arm.clock.now())
                 elif not missed and arm.idle.due(arm.clock.now(), self._park_after_idle_s):
-                    missed = (yield from arm.idle_parking()) is not MoveStatus.ARRIVED
+                    status = yield from arm.idle_parking(lambda: self.idle_park_on.value)
+                    missed = status not in (MoveStatus.ARRIVED, MoveStatus.MOVING)
             arm.publish()
             arm.moves.answer()
             arm.fingers.answer()

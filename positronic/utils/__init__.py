@@ -4,6 +4,7 @@ import os
 import platform
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ import numpy as np
 import pos3
 import psutil
 import yaml
+from positronic_model_server import termination
 from positronic_model_server.store_profile import write_store_profile
 
 from positronic import __file__ as pkg_init_file
@@ -173,6 +175,18 @@ def flatten_dict(d: dict, prefix: str = '') -> dict:
 def package_assets_path(relative_path: str) -> str:
     pdg_dir = Path(pkg_init_file).resolve().parent
     return str(pdg_dir / relative_path)
+
+
+def run_and_pass_sigterm(command: Sequence[str], timeout: float | None = None, **popen_args: Any) -> None:
+    """``subprocess.run`` with ``check=True``, where SIGTERM ends the command first and then this process."""
+    with subprocess.Popen(command, **popen_args) as proc, termination.sigterm_calls(proc.terminate):
+        try:
+            status = proc.wait(timeout)
+        except BaseException:  # As ``subprocess.run`` does on Ctrl-C and at the timeout.
+            proc.kill()
+            raise
+    if status:
+        raise subprocess.CalledProcessError(status, command)
 
 
 def find_uv_lock(start_dir: Path) -> Path | None:

@@ -20,9 +20,11 @@ import numpy as np
 import pytest
 import rerun as rr
 from av.container import InputContainer
+from eval_vocabulary.outcome import SUCCESSFUL_ITEMS, TOTAL_ITEMS
 from fastapi.testclient import TestClient
 
 from positronic import keys
+from positronic.cfg import analysis, dataset_viewer
 from positronic.dataset import Dataset, Time
 from positronic.dataset.dataset import FilterDataset
 from positronic.dataset.episode import META_PATH, Episode, EpisodeContainer
@@ -66,6 +68,7 @@ from positronic.dataset_viewer.web_app import (
     app_state,
     download_link,
 )
+from positronic.drivers.recording import REQUESTED_JOINTS
 
 OUTCOME = 'eval.outcome'
 OBJECT = 'eval.object'
@@ -517,6 +520,42 @@ def test_an_exported_duration_runs_from_the_first_sample_when_a_command_stream_s
     export_all(load_all_datasets(tmp_path / 'dataset'), out, ep_table_cfg=duration, max_resolution=64, assets=False)
 
     assert json.loads((out / 'api/episodes.json').read_text())['episodes'] == [[0, [10.0]]]
+
+
+@pytest.mark.parametrize('signal', [None, REQUESTED_JOINTS, keys.arm_signal(REQUESTED_JOINTS, 'left')])
+@pytest.mark.parametrize(
+    ('group', 'rate'), [(analysis.checkpoint_table(), 'UPH'), (dataset_viewer.finetune_group_by_task(), 'uph')]
+)
+def test_exported_rates_use_the_recording_span_without_joint_requests(
+    tmp_path: Path, group: GroupTableConfig, rate: str, signal: str | None
+) -> None:
+    with LocalDatasetWriter(tmp_path / 'dataset') as writer, writer.new_episode() as episode:
+        episode.set_static(keys.TASK, 'pick')
+        episode.set_static('units', 2)
+        episode.set_static('model', 'test')
+        episode.set_static('checkpoint', 'test')
+        episode.set_static(SUCCESSFUL_ITEMS, 2)
+        episode.set_static(TOTAL_ITEMS, 3)
+        for second in (1, 12):
+            episode.append(keys.JOINTS, np.zeros(7, dtype=np.float32), Time(**{RECORDED_TIME: second * 1_000_000_000}))
+        for second in (2, 11):
+            episode.append(keys.GRIP, 0.5, Time(**{RECORDED_TIME: second * 1_000_000_000}))
+        if signal is not None:
+            episode.append(signal, np.zeros(7, dtype=np.float32), Time(**{RECORDED_TIME: 13_000_000_000}))
+    out = tmp_path / 'out'
+    columns = {**analysis.episodes_table(), **dataset_viewer.finetune_episodes_table()}
+    raw = GroupTableConfig(
+        group_keys=keys.TASK,
+        group_fn=lambda episodes: {'start': episodes[0].bounds(RECORDED_TIME).start},
+        format_table={keys.TASK: columns[keys.TASK], 'start': ColumnConfig(label='Start')},
+    )
+    groups = {'rates': group, 'raw': raw}
+    export_all(load_all_datasets(tmp_path / 'dataset'), out, ep_table_cfg=columns, group_tables=groups, assets=False)
+    table = json.loads((out / 'api/groups/rates' / UNFILTERED_FILE).read_text())
+    column = [c['key'] for c in table['columns']].index(rate)
+    assert table['episodes'][0][1][column][0] == pytest.approx(720)
+    unfiltered = json.loads((out / 'api/groups/raw' / UNFILTERED_FILE).read_text())
+    assert unfiltered['episodes'][0][1] == ['pick', 13_000_000_000 if signal is not None else 2_000_000_000]
 
 
 def test_an_episode_with_a_signal_of_no_rows_is_exported(tmp_path):

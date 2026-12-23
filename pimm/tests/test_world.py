@@ -12,7 +12,7 @@ import time
 import traceback
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
@@ -20,9 +20,11 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
+import psutil
 import pytest
 
 from pimm.core import (
+    Clock,
     Command,
     ControlSystem,
     ControlSystemEmitter,
@@ -1429,49 +1431,11 @@ class TestFakeConnectors:
             # Start the control systems
             scheduler = world.start([producer, consumer])
 
-            # Emit from real emitter - should not raise error
             producer.emitter.emit('test_data')
-
+            # FakeReceiver._bind raises, so the run ends without error only if World never bound it
             list(scheduler)
 
-            # Fake receiver should not be bound, so emit should succeed
-            # but the data goes nowhere
-
-    def test_fake_emitter_to_real_receiver_no_data_flow(self):
-        """Test that connecting FakeEmitter to real receiver prevents data flow."""
-        producer = DummyControlSystem('producer', steps=1)
-        consumer = DummyControlSystem('consumer', steps=1)
-
-        fake_emitter = FakeEmitter(producer)
-
-        with World() as world:
-            world.connect(fake_emitter, consumer.receiver)
-
-            scheduler = world.start([producer, consumer])
-            list(scheduler)
-
-            # Consumer receiver should remain uninitialized
             assert consumer.receiver.read() is None
-
-    def test_real_emitter_to_fake_receiver_no_data_flow(self):
-        """Test that connecting real emitter to FakeReceiver prevents data flow."""
-        producer = DummyControlSystem('producer', steps=1)
-        consumer = DummyControlSystem('consumer', steps=1)
-
-        fake_receiver = FakeReceiver(consumer)
-
-        with World() as world:
-            world.connect(producer.emitter, fake_receiver)
-
-            scheduler = world.start([producer, consumer])
-
-            # Emit data from real emitter
-            producer.emitter.emit('test_message', time=Time(source=123))
-
-            list(scheduler)
-
-            # Data should not flow to fake receiver (connection was ignored)
-            # No error should occur
 
     def test_both_fake_connectors_no_error(self):
         """Test that connecting FakeEmitter to FakeReceiver causes no errors."""
@@ -2535,6 +2499,122 @@ def test_a_signalled_parent_leaves_no_child_running(tmp_path, parent_signal):
     parent.wait(timeout=30)
     _wait_until_gone(child)
     assert (tmp_path / SHUT_DOWN_FILE).exists()
+
+
+def _mapped_buffers(pid: int) -> set[Path]:
+    """The shared-memory buffers that a process maps, apart from its semaphores."""
+    mapped = re.findall(r'(/dev/shm/\S+)$', Path(f'/proc/{pid}/maps').read_text(), re.MULTILINE)
+    return {path for path in map(Path, mapped) if not path.name.startswith('sem.')}
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads the buffers of a process from /proc')
+def test_a_killed_parent_leaves_no_buffer_and_no_process(tmp_path: Path):
+    parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path)])
+    child = _wait_for_probe_child(parent, tmp_path)
+    deadline = time.monotonic() + 30
+    while not (buffers := _mapped_buffers(parent.pid)):
+        assert time.monotonic() < deadline, 'the parent never read a frame'
+        time.sleep(0.01)
+    processes = psutil.Process(parent.pid).children(recursive=True)
+    parent.kill()
+    parent.wait(timeout=30)
+    assert child in {process.pid for process in processes}
+    for process in processes:
+        _wait_until_gone(process.pid)
+    assert (tmp_path / SHUT_DOWN_FILE).exists()
+    assert not {buffer for buffer in buffers if buffer.exists()}
+
+
+_CLOSE_A_WORLD_AND_SKIP_THE_FINALIZERS = """
+import os
+import sys
+from pathlib import Path
+
+import psutil
+
+from pimm.world import World
+
+with World() as world:
+    world.mp_pipes()
+processes = psutil.Process().children(recursive=True)
+Path(sys.argv[1]).write_text(' '.join(str(process.pid) for process in processes))
+os._exit(0)
+"""
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
+def test_a_process_that_skips_its_finalizers_after_a_world_leaves_no_process(tmp_path: Path):
+    # Python stops a manager in a finalizer, and `os._exit` runs none.
+    pids = tmp_path / 'pids'
+    subprocess.run([sys.executable, '-c', _CLOSE_A_WORLD_AND_SKIP_THE_FINALIZERS, str(pids)], check=True, timeout=60)
+    assert pids.read_text()
+    for pid in pids.read_text().split():
+        _wait_until_gone(int(pid))
+
+
+class Camera(ControlSystem):
+    """Sends frames once it has a setting, so each side of the World creates a shared-memory buffer."""
+
+    def __init__(self):
+        self.setting = ControlSystemReceiver(self)
+        self.frames = ControlSystemEmitter(self)
+
+    def run(self, should_stop: SignalReceiver[bool], clock: Clock) -> Iterator[Command]:
+        while not should_stop.value:
+            if self.setting.read() is not None:
+                self.frames.emit(DummySMValue(1))
+            yield Sleep(0.01)
+
+
+def _raise(error: Exception) -> None:
+    raise error
+
+
+@contextmanager
+def _signal_handlers_of_a_plain_process() -> Iterator[None]:
+    """Set aside the handlers of the test runner."""
+    handlers = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
+    previous = {signum: signal.signal(signum, handler) for signum, handler in handlers.items()}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads the buffers of a process from /proc')
+@pytest.mark.parametrize(
+    ('end', 'effect'),
+    [
+        pytest.param(lambda camera_pid: None, nullcontext(), id='return'),
+        pytest.param(lambda camera_pid: _raise(ValueError()), pytest.raises(ValueError), id='error'),
+        pytest.param(
+            lambda camera_pid: signal.raise_signal(signal.SIGINT), pytest.raises(KeyboardInterrupt), id='sigint'
+        ),
+        pytest.param(lambda camera_pid: signal.raise_signal(signal.SIGTERM), pytest.raises(SystemExit), id='sigterm'),
+        pytest.param(
+            lambda camera_pid: os.kill(camera_pid, signal.SIGKILL),
+            pytest.raises(BackgroundProcessError),
+            id='killed_child',
+        ),
+        pytest.param(lambda camera_pid: os.kill(camera_pid, signal.SIGTERM), nullcontext(), id='terminated_child'),
+    ],
+)
+def test_an_ended_world_leaves_no_buffer(end: Callable[[int], None], effect: AbstractContextManager[object]):
+    earlier_buffers = _mapped_buffers(os.getpid())
+    camera = Camera()
+    with effect, _signal_handlers_of_a_plain_process(), World() as world:
+        setting, frames = world.pair(camera.setting), world.pair(camera.frames)
+        world.start([], camera)
+        setting.emit(DummySMValue(1))
+        deadline = time.monotonic() + 60
+        while frames.read() is None:
+            assert time.monotonic() < deadline, 'the camera sent no frame'
+            time.sleep(0.01)
+        buffers = _mapped_buffers(os.getpid()) - earlier_buffers
+        end(world.background_processes[0].pid)
+    assert len(buffers) == 2
+    assert not {buffer for buffer in buffers if buffer.exists()}
 
 
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')

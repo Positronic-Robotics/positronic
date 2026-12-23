@@ -58,3 +58,10 @@ and uses the instruction for that run as its `task`.
 Each label needs exactly one sample per step. Each observation uses its last sample at or before the step.
 The reader raises an error for missing samples. It keeps the step number and aligns `harness.world`
 to the latest selected sample at that step. Other timelines keep the original sample times.
+
+`DaggerDataset` rejects `driver.requested_joints` and its arm-specific names as observations or labels.
+A [joint request](../drivers/recording/README.md#joint-requests-from-the-franka-driver) for a model command
+can arrive on an operator step. First match the report to its original command by exact emission time.
+Use that command's step to check that the operator had control and the manager reported no hold.
+Check the guard and fault records and verify the operator's handback in the replay.
+A request alone cannot show which target the guard committed or where the arm stopped.

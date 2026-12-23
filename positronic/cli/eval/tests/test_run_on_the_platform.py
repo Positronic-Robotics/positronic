@@ -57,6 +57,17 @@ def test_an_eval_is_a_name_beside_a_file_of_that_name(platform, run_command, tmp
     assert platform.body['eval'] == 'fake.smoke'
 
 
+def test_a_filed_run_prints_its_console_address(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    address = f'https://console.example/requests/{ID}'
+    platform.answer(_created(SubmissionStatus.pending, console_url=address))
+
+    run_command(run, eval='fake.smoke', policy_image='org/p:v1', org='acme')
+
+    assert capsys.readouterr().out.splitlines() == [f'submission {ID} (pending)', f'console {address}']
+
+
 def test_an_image_rejected_at_the_door_fails_the_command(platform, run_command, capsys):
     # Terminal at the door and charged: a zero exit would let a script read it as a run that happened.
     platform.answer(_created(SubmissionStatus.errored, reason_code=ReasonCode.image_unpullable))

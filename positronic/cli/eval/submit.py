@@ -77,6 +77,8 @@ def submit(
     print(f'submission {submission.submission_id} ({submission.status.name})')
     if submission.policy_image_digest is not None:
         print(f'digest {submission.policy_image_digest}')
+    if submission.console_url is not None:
+        print(f'console {submission.console_url}')
     # These terminal statuses can never carry a result, so the submission fails rather than returns.
     if submission.status in NO_RESULT_STATUSES:
         reason = submission.reason_code.name if submission.reason_code is not None else submission.status.name
