@@ -624,13 +624,6 @@ class _Arm(DriverRun[command.CommandType]):
             self.travelling = False
             self.idle.commanded(self.clock.now())
 
-    def _to_rest(self, *, at_teardown: bool) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to rest, and answer how the travel ended: BOUNDED where the guard cuts it, and GAVE_UP with no travel
-        while the link is down or a joint runs too fast."""
-        if self.link_down or self.overspeed:
-            return MoveStatus.GAVE_UP
-        return (yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=at_teardown))
-
     def parking(self) -> Generator[pimm.Command, None, MoveStatus]:
         """Travel to rest on the way out, and again after a link that drops or a joint that runs too fast. Answer how
         the last travel ended.
@@ -640,7 +633,9 @@ class _Arm(DriverRun[command.CommandType]):
         """
         deadline = self.clock.now() + 2 * self._pace.move_timeout_s  # two whole travels, so a retry has time to finish
         while True:
-            status = yield from self._to_rest(at_teardown=True)
+            status = MoveStatus.GAVE_UP  # no travel while the link is down or a joint runs too fast
+            if not (self.link_down or self.overspeed):
+                status = yield from self.travel_to(TROSSEN_REST_JOINTS, 'rest', at_teardown=True)
             if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
                 return status
             yield from self.taking_control(until=deadline)
@@ -675,12 +670,9 @@ class _Arm(DriverRun[command.CommandType]):
         return MoveStatus.GAVE_UP
 
     def idle_parking(self) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to rest after a time with no command, one step on each tick that the run loop reads the arm and the
-        arm takes moves. Answer ARRIVED at rest, BOUNDED where the guard cuts the travel, and GAVE_UP at the move
-        timeout, where the arm holds.
-
-        A new session or a joint that runs too fast holds the arm where it reads, so the travel starts again from there.
-        """
+        """Travel to rest, one step on each tick that the arm takes moves. Answer ARRIVED at rest, BOUNDED where the
+        guard cuts the travel, and GAVE_UP at the move timeout, where the arm holds. A new session or a joint that runs
+        too fast holds the arm where it reads, and the travel aims again from there."""
         self.travelling, self.at_home = True, False
         try:
             target, arrived, deadline = self._aim(TROSSEN_REST_JOINTS, 'rest')
@@ -1165,9 +1157,8 @@ class Robot(ParkingArm):
             refuse_box_without_guard(box, guard)
             if arm.link_down:
                 raise ConnectionError(f'the link to the arm at {self._ip} is down')
-            refuse_box_while_moving(
-                arm.rest_s(), moving=not arm.controlled or arm.overspeed or arm.moves.active or arm.travelling
-            )
+            moving = not arm.controlled or arm.overspeed or arm.moves.active or arm.travelling
+            refuse_box_while_moving(arm.rest_s(), moving=moving)
             if guard is not None:
                 guard.set_box(box)
             self._emit_arm_meta(guard)
@@ -1190,79 +1181,59 @@ class Robot(ParkingArm):
         for call in calls:
             self._ready(arm, call)
 
-    def _drive(
-        self, arm: _Arm, parking: IdlePark[MoveStatus], parked: Callable[[MoveStatus], None], *, may_park: bool
-    ) -> pimm.Command | None:
-        """Take this tick's requests, and step an idle park that runs. Else drive the arm, and where ``may_park``, start
-        an idle park once it is due; ``parked`` takes its answer. A request, or ``idle_park_on`` off, stops a park: the
-        arm holds where it reads and takes the request. Return the command of a park step; None otherwise."""
-        requests = arm.take_requests()
-        if parking.stop_on_request(self.idle_park_on.value, requests.grip, requests.asked) is ParkTick.STOPPED:
-            arm.hold()
-            arm.idle.commanded(arm.clock.now())
-        if parking.running:
-            return parking.step()
-        arm.drive(requests)
-        if not self.idle_park_on.value:
-            arm.idle.switched_off(arm.clock.now())
-        elif may_park and arm.idle.due(arm.clock.now(), self._park_after_idle_s):
-            parking.start(arm.idle_parking(), parked, arm.idle)
-            return parking.step()
-        return None
-
-    def _drive_each_tick(
-        self, arm: _Arm, guard: TrossenGuard | None, parking: IdlePark[MoveStatus], should_stop: pimm.SignalReceiver
+    def _serve(
+        self, arm: _Arm, guard: TrossenGuard | None, asked: _Calls, should_stop: pimm.SignalReceiver
     ) -> Iterator[pimm.Command]:
-        """Drive the arm each tick until the run stops, and step its idle park in ``parking``."""
+        """Take the arm to the pose a run opens at and answer ``asked``, then drive it each tick until the run stops,
+        and step an idle park after a time with no command. Each tick, as each step of a travel, calls ``raise_stop``.
+        A request, or ``idle_park_on`` off, stops the park: the arm holds where it reads and takes the request."""
+        yield from self._home_then_answer(arm, asked, self._opening(arm))
+        for call in self.set_bounds.incoming():
+            call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
         missed = not arm.at_home  # a travel the driver chose stopped short, so no idle park moves the arm
 
         def parked(status: MoveStatus) -> None:
             nonlocal missed
             missed = status is not MoveStatus.ARRIVED
 
-        while not should_stop.value:
-            arm.read()
-            arm.raise_stop()
-            for call in self.set_bounds.incoming():
-                self._set_bounds(arm, guard, call)
-            if calls := self._asked():
-                travels = arm.controlled and not (arm.link_down or arm.overspeed)
-                travels = travels and (arm.moves.errored or not arm.at_home)
-                if travels:
-                    parking.close()
-                travel = arm.going_home(self._home_joints, once=True) if travels else iter(())
-                yield from self._home_then_answer(arm, calls, travel)
-                if travels:
-                    missed = not arm.at_home
-            step = None
-            if arm.link_down:
-                arm.recover()  # get the arm back first, so the state that goes out says where it is
-                arm.settle()
-            elif not arm.controlled:  # the arm was too fast to take when the session opened
-                arm.take_control()
-            elif arm.overspeed:  # a joint past its limit faults the controller and drops the arm
-                arm.stand_down()
-                arm.settle()
-            else:
-                step = self._drive(arm, parking, parked, may_park=not missed)
-            arm.publish()
-            arm.moves.answer()
-            arm.fingers.answer()
-            yield step or arm.limiter.wait()
-
-    def _serve(
-        self, arm: _Arm, guard: TrossenGuard | None, asked: _Calls, should_stop: pimm.SignalReceiver
-    ) -> Iterator[pimm.Command]:
-        """Take the arm to the pose a run opens at and answer ``asked``, then drive it each tick until the run stops,
-        and park it at rest after a time with no command. Each tick, as each step of a travel, calls ``raise_stop``."""
-        yield from self._home_then_answer(arm, asked, self._opening(arm))
-        for call in self.set_bounds.incoming():
-            call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
-        parking = IdlePark[MoveStatus]()
-        try:
-            yield from self._drive_each_tick(arm, guard, parking, should_stop)
-        finally:
-            parking.close()
+        with IdlePark[MoveStatus]() as parking:
+            while not should_stop.value:
+                arm.read()
+                arm.raise_stop()
+                for call in self.set_bounds.incoming():
+                    self._set_bounds(arm, guard, call)
+                if calls := self._asked():
+                    travels = arm.controlled and not (arm.link_down or arm.overspeed)
+                    travels = travels and (arm.moves.errored or not arm.at_home)
+                    if travels:
+                        parking.close()
+                    travel = arm.going_home(self._home_joints, once=True) if travels else iter(())
+                    yield from self._home_then_answer(arm, calls, travel)
+                    if travels:
+                        missed = not arm.at_home
+                step = None
+                if arm.link_down:
+                    arm.recover()  # get the arm back first, so the state that goes out says where it is
+                    arm.settle()
+                elif not arm.controlled:  # the arm was too fast to take when the session opened
+                    arm.take_control()
+                elif arm.overspeed:  # a joint past its limit faults the controller and drops the arm
+                    arm.stand_down()
+                    arm.settle()
+                else:
+                    grip, request, _ = requests = arm.take_requests()
+                    park_on, now = self.idle_park_on.value, arm.clock.now()
+                    if parking.stop_on_request(park_on, grip, request, arm.idle, now) is ParkTick.STOPPED:
+                        arm.hold()
+                    if not parking.running:
+                        arm.drive(requests)
+                        if not missed and arm.idle.due(arm.clock.now(), self._park_after_idle_s):
+                            parking.start(arm.idle_parking(), parked, arm.idle)
+                    step = parking.step()
+                arm.publish()
+                arm.moves.answer()
+                arm.fingers.answer()
+                yield step or arm.limiter.wait()
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         guard = None if self._guard is None else TrossenGuard(self._guard)  # its box holds across the sessions
