@@ -14,7 +14,7 @@ from positronic.dataset import Time
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.utilities.migrate_remote import migrate_dataset
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD, REQUESTED_JOINTS
 from positronic.eval import keys as eval_keys
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, CONTROL_SOURCE, MIX, NO_SOURCE
@@ -186,6 +186,16 @@ def test_a_missing_sample_cannot_take_a_label_or_frame_from_another_step(tmp_pat
     write_record(tmp_path, [BASE, MANAGER, MANAGER], **options)
     with pytest.raises(ValueError, match=match):
         _ = DaggerDataset(LocalDataset(tmp_path), observations, LABELS, TERMS)[0]
+
+
+@pytest.mark.parametrize('signal', [REQUESTED_JOINTS, keys.arm_signal(REQUESTED_JOINTS, 'left')])
+def test_the_reader_refuses_a_joint_report_as_an_observation_or_a_label(tmp_path: Path, signal: str) -> None:
+    write_record(tmp_path, [BASE, MANAGER])
+    records = LocalDataset(tmp_path)
+    with pytest.raises(ValueError, match=signal):
+        DaggerDataset(records, [keys.JOINTS, signal], LABELS, TERMS)
+    with pytest.raises(ValueError, match=signal):
+        DaggerDataset(records, [keys.JOINTS], [*LABELS, signal], TERMS)
 
 
 def test_an_observation_name_does_not_include_child_signals(tmp_path):
