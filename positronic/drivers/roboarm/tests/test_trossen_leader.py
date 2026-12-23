@@ -1,3 +1,4 @@
+import logging
 import time
 from collections.abc import Callable
 from ipaddress import IPv4Address
@@ -12,7 +13,7 @@ from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS
 from positronic.drivers.roboarm.trossen import leader as leader_module
 from positronic.drivers.roboarm.trossen.leader import TRAVEL_PEAK_ACCEL, TRAVEL_PEAK_SPEED, TrossenLeader
 from positronic.drivers.roboarm.trossen.pace import MIN_MOVE_TIME_S
-from positronic.teleop.leader import LeaderReading
+from positronic.teleop.leader import LeaderReading, RestOutcome
 
 HZ = 500
 JOINTS = np.array([0.1, 0.9, 0.7, 0.0, -0.2, 0.3])
@@ -259,13 +260,15 @@ def test_a_leader_that_cannot_be_freed_closes_the_controller():
 
 
 def test_the_exit_drives_the_leader_to_rest_before_it_sets_the_arm_idle(caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.INFO)
     arm = FakeLeader()
     with _leader(arm) as leader:
         _until(lambda: leader.reading() is not None)
+        assert leader.rest() is RestOutcome.AT_REST
+        assert arm.modes[-1] is trossen_arm.Mode.position
     goal, _ = arm.travels[-1]
     np.testing.assert_allclose(goal, [*TROSSEN_REST_JOINTS, OPEN_M])
-    rest_at = arm.modes.index(trossen_arm.Mode.position)
-    assert arm.modes[rest_at + 1 :] == [trossen_arm.Mode.idle]
+    assert arm.modes[-2:] == [trossen_arm.Mode.position, trossen_arm.Mode.idle]
     assert 'is at rest' in caplog.text
     assert arm.cleaned_up
 
@@ -279,8 +282,10 @@ def test_a_leader_that_does_not_come_to_rest_goes_idle_after_the_travel_time_and
     with _leader(arm) as leader:
         _until(lambda: leader.reading() is not None)
         started = time.monotonic()
+        assert leader.rest() is RestOutcome.NOT_AT_REST
+        assert arm.modes[-1] is trossen_arm.Mode.position, 'a leader that is not at rest stays held'
     waited = time.monotonic() - started
-    assert MIN_MOVE_TIME_S <= waited < MIN_MOVE_TIME_S + 3.0
+    assert 2 * MIN_MOVE_TIME_S <= waited < 2 * MIN_MOVE_TIME_S + 6.0
     assert arm.modes[-1] is trossen_arm.Mode.idle
     assert '0.20 rad from rest, and it can fall when it goes idle' in caplog.text
 

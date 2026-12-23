@@ -2,6 +2,7 @@
 arms. A leader and its follower are the same arm model, so a joint target needs no inverse kinematics."""
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Protocol
 
 import numpy as np
@@ -17,6 +18,13 @@ class LeaderReading:
     joints: np.ndarray
     grip: float
     taken_ns: int
+
+
+class RestOutcome(Enum):
+    """Where a leader arm is after its travel to rest."""
+
+    AT_REST = 'at rest'
+    NOT_AT_REST = 'not at rest'
 
 
 class LeaderArm(Protocol):
