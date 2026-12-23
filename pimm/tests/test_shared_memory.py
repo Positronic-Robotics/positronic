@@ -484,6 +484,32 @@ class TestSharedMemoryAcrossProcesses:
             assert msg is not None
             assert msg.time['capture'] == 1 and msg.data.array.tolist() == [1.0, 1.0]
 
+    @pytest.mark.parametrize('unread_frames', [0, 1])
+    def test_a_frame_that_its_emit_copied_in_part_is_not_delivered(
+        self, monkeypatch: pytest.MonkeyPatch, unread_frames: int
+    ):
+        def copy_in_part(self: NumpySMAdapter, buffer: memoryview) -> None:
+            buffer[: self.array.nbytes // 2] = self.array.tobytes()[: self.array.nbytes // 2]
+            raise InterruptedError
+
+        with World() as world:
+            emitter, reader = _single_pipe(world, TransportMode.SHARED_MEMORY)
+            data = NumpySMAdapter((2,), np.dtype(np.float32))
+            for _ in range(unread_frames):
+                data.array[:] = 1.0
+                emitter.emit(data)
+
+            data.array[:] = 2.0
+            with monkeypatch.context() as patch, pytest.raises(InterruptedError):
+                patch.setattr(NumpySMAdapter, 'set_to_buffer', copy_in_part)
+                emitter.emit(data)
+            assert reader.read() is None
+
+            emitter.emit(data)
+            msg = reader.read()
+            assert msg is not None
+            assert msg.updated and msg.data.array.tolist() == [2.0, 2.0]
+
 
 class TestBroadcastCommunication:
     """Test broadcast communication (one emitter, multiple receivers)."""

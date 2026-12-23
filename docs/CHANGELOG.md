@@ -90,6 +90,7 @@ The release also adds the start pose `trossen_staged`, and a takeover from a mod
 
 ### Runtime
 - A `pimm.World` unlinks the shared-memory buffer of each of its pipes when it exits. Before, each buffer that a background process made stayed in `/dev/shm`, also after a normal close. Where a SIGKILL ends the main process, Python's resource tracker unlinks the buffers once the background processes end, and the manager process of the pipes ends too. The files of an earlier version stay until a reboot or a manual delete; their names start with `psm_`
+- A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over after 0.5 s. A payload that an emit copied only in part is not delivered
 
 ## [0.4.20] - 2026-12-21
 

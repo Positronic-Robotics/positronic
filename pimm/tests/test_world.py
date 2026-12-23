@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
@@ -43,7 +43,13 @@ from pimm.core import (
 )
 from pimm.logging import LOG_LEVEL_ENV
 from pimm.shared_memory import SMCompliant
-from pimm.tests.sigterm_probe import CHILD_PID_FILE, POLL_WITHOUT_SLEEP, SHUT_DOWN_FILE
+from pimm.tests.sigterm_probe import (
+    CHILD_PID_FILE,
+    KILLED_IN_A_READ,
+    KILLED_IN_AN_EMIT,
+    POLL_WITHOUT_SLEEP,
+    SHUT_DOWN_FILE,
+)
 from pimm.tests.testing import MockClock
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD, Time
 from pimm.utils import map as pimm_map
@@ -58,6 +64,7 @@ from pimm.world import (
     VirtualClock,
     World,
     _bg_wrapper,
+    _PipeLock,
     _stop_when_orphaned,
     _StopFlag,
 )
@@ -2631,6 +2638,16 @@ def test_a_parent_killed_while_it_reads_the_stop_flag_leaves_no_child_running(tm
 
 
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
+@pytest.mark.parametrize('killed_in', [KILLED_IN_A_READ, KILLED_IN_AN_EMIT])
+def test_a_parent_killed_while_it_copies_a_frame_leaves_no_child_running(tmp_path: Path, killed_in: str):
+    parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path), killed_in])
+    child = _wait_for_probe_child(parent, tmp_path)
+    assert parent.wait(timeout=30) == -signal.SIGKILL
+    _wait_until_gone(child)
+    assert (tmp_path / SHUT_DOWN_FILE).exists()
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
 def test_a_sigterm_to_the_process_group_still_runs_the_protected_child_shutdown(tmp_path):
     parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path)], start_new_session=True)
     child = _wait_for_probe_child(parent, tmp_path)
@@ -2660,6 +2677,39 @@ def test_a_child_whose_parent_is_alive_keeps_running():
         assert not _becomes_set_within(stop, 1.0)
     finally:
         stop.set()
+
+
+@pytest.mark.parametrize('live_parent', [os.getpid, os.getppid])
+def test_a_long_hold_of_a_pipe_lock_is_respected_while_the_parent_is_alive(live_parent: Callable[[], int]):
+    lock, entered = _PipeLock(mp.get_context('spawn'), live_parent()), threading.Event()
+
+    def enter() -> None:
+        with lock:
+            entered.set()
+
+    waiter = threading.Thread(target=enter)
+    with lock:
+        waiter.start()
+        assert not entered.wait(1.2)
+    assert entered.wait(5)
+    waiter.join()
+
+
+def test_one_waiter_at_a_time_holds_the_pipe_lock_of_a_dead_parent():
+    lock, held = _PipeLock(mp.get_context('spawn'), parent_pid=-1), threading.Lock()
+    lock.__enter__()  # the hold that the dead parent never releases
+
+    def is_only_holder() -> bool:
+        with lock:
+            alone = held.acquire(blocking=False)
+            time.sleep(0.2)
+            if alone:
+                held.release()
+            return alone
+
+    with ThreadPoolExecutor(2) as pool:
+        waiters = [pool.submit(is_only_holder) for _ in range(2)]
+        assert [waiter.result(timeout=10) for waiter in waiters] == [True, True]
 
 
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:
