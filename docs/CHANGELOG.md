@@ -16,6 +16,7 @@
 
 ### Evals
 - A RoboLab chain of subtask conditions earns them in order, at most one new condition per step. A condition counts only after its chain has earned the condition before it in the episode. A banana that the arm grabs and lets go above its bin earns `object_grabbed` and not the rest of `grabbed → outside_of → dropped`, and an object pushed to its goal with no grab earns nothing. A `logical='all'` list of conditions, such as `[grabbed, right_of, dropped]`, is one chain in list order; an `'any'` list keeps one chain for each condition. When RoboLab moves a chain back, the chain can earn its conditions again up to the furthest one it earned, so an object let go above its goal earns the goal when it lands. `reset_credit.ResetCredit` becomes `subtask_credit.SubtaskCredit`, which also keeps the rule for a condition that holds at reset
+- `serve_molmo_spaces` takes `hook_env`, and the launcher command takes `--hook-env DIR NAME=VALUE`: environment variables for the env server of each hook file under a directory of the hook root. The env server of a hook file gets the variables of each such directory that holds the file, and the variables of the innermost directory win. A directory outside the hook root is refused, and so is `PYTHONPATH`, which holds the env server modules
 
 ## [0.4.21] - 2026-12-23
 
