@@ -133,7 +133,7 @@ ZED_MINI_SERIAL, ZED_2I_SERIAL = 10000001, 20000001
 
 
 def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_calibration_and_camera_matrices_of_each_camera(
-    monkeypatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
     monkeypatch.setenv(camera.FRANKA_WRIST_ZED_SERIAL_ENV, str(ZED_MINI_SERIAL))
