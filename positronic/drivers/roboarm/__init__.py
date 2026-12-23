@@ -3,16 +3,23 @@
 This package provides drivers for various robot arms including Franka, Kinova, and SO-101.
 """
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
+from typing import TYPE_CHECKING
 
 import numpy as np
 
+import pimm
 from positronic import geom
+from positronic.drivers.recording import COMMAND_EMITTED_WALL
 
 # Import command submodule to make it accessible as roboarm.command
 from . import command
+
+if TYPE_CHECKING:
+    from positronic.drivers.utils import CommandReceipt
 
 
 class RobotStatus(IntEnum):
@@ -195,6 +202,26 @@ class State(ABC):
         return None
 
 
+class JointTargetCommands(pimm.ControlSystemReceiver[command.CommandType]):
+    """The command port of an arm that reports the joint target it requests for each streamed command."""
+
+    def __init__(self, owner: pimm.ControlSystem):
+        super().__init__(owner)
+        self.requested_joints = pimm.ControlSystemEmitter[pimm.shared_memory.NumpySMAdapter](owner)
+
+    def report(self, target: np.ndarray, receipt: 'CommandReceipt | None') -> None:
+        if not self.requested_joints.num_bound or receipt is None or receipt.emitted_wall_ns is None:
+            return
+        stamp = pimm.Time(**{COMMAND_EMITTED_WALL: receipt.emitted_wall_ns})
+        try:
+            self.requested_joints.emit(pimm.shared_memory.NumpySMAdapter.lazy_init(target, None), time=stamp)
+        except (OSError, EOFError, BufferError) as exc:
+            # An optional recording can miss a request the arm has already received.
+            logging.getLogger(__name__).error(
+                'Cannot record the joint request at %d ns: %s', receipt.emitted_wall_ns, exc
+            )
+
+
 @dataclass(frozen=True)
 class Setpoint:
     """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed.
@@ -209,6 +236,7 @@ __all__ = [
     'BoxSide',
     'GuardReport',
     'JointBrakeReport',
+    'JointTargetCommands',
     'MotorTemperatures',
     'MoveHold',
     'RobotStatus',

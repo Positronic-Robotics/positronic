@@ -2,7 +2,7 @@
 ``shared_kinematics`` 0.1.2 or later, which carries the WidowX AI tables."""
 
 import pickle
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -98,6 +98,12 @@ def test_with_a_desk_no_setpoint_of_a_streamed_target_below_it_takes_the_gripper
     arm, setpoints = _streamed(Guard(DESK), BELOW)
     assert min(_gripper_height(q) for q in setpoints) > 0.0
     assert _gripper_height(_held(arm)) < _gripper_height(HOME)  # the arm moved toward the desk
+
+
+def test_a_desk_stops_the_gripper_at_its_capsules_unless_the_guard_turns_the_hulls_on():
+    at_hulls, _ = _streamed(Guard(DESK, gripper_hulls=True), BELOW)
+    at_capsules, _ = _streamed(Guard(DESK), BELOW)
+    assert _gripper_height(_held(at_hulls)) < _gripper_height(_held(at_capsules)) - 0.003
 
 
 def test_with_a_desk_a_streamed_target_above_it_reaches_the_arm():
@@ -252,7 +258,16 @@ def test_with_a_desk_a_run_still_ends_with_the_arm_idle_at_rest():
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle
 
 
-def test_a_run_whose_travel_to_rest_the_guard_cuts_goes_by_home_and_ends_idle_at_rest(world):
+def _holds_at_the_guard(arm: FakeArm, loop: Iterator[pimm.Command]) -> None:
+    """Assert that the run holds ``arm`` short of rest, inside the box, and that it never travels home on its way."""
+    _settle(loop, 600)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position, 'the run holds the arm, and does not let it go'
+    assert not TrossenGuard(Guard(DESK)).blocks(_held(arm))
+    assert np.abs(_held(arm)).max() > 0.1, 'the arm holds short of rest'
+    assert not any(np.allclose(goal[:ARM], HOME, atol=1e-6) for goal in arm.goals), 'no travel goes by home'
+
+
+def test_a_run_whose_travel_to_rest_the_guard_cuts_holds_the_arm_where_the_guard_stops_it(world: pimm.World):
     arm = FakeArm()
     stop = StopFlag()
     driver, loop = _driven(arm, Guard(DESK), stop=stop)
@@ -268,28 +283,20 @@ def test_a_run_whose_travel_to_rest_the_guard_cuts_goes_by_home_and_ends_idle_at
     arm.goals.clear()
 
     stop.stopped = True
-    _drain(loop)
-
-    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
-    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
-    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
-    np.testing.assert_allclose(arm.goals[0][:ARM], HOME, atol=1e-6)
+    _holds_at_the_guard(arm, loop)
 
 
-def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_goes_on_to_rest_past_the_guard():
+def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_holds_the_arm_where_the_guard_stops_it():
     arm = FakeArm(np.append(CUT_PARK, 0.0))
     stop = StopFlag()
     driver = trossen_driver.Robot('192.168.1.4', CUT_PARK.tolist(), guard=Guard(DESK), connect=lambda ip: arm)
     loop = driver.run(stop, MockClock())
     _homed(loop)
     np.testing.assert_allclose(_held(arm), CUT_PARK, atol=1e-6)
+    arm.goals.clear()
 
     stop.stopped = True
-    _drain(loop)
-
-    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
-    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
-    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    _holds_at_the_guard(arm, loop)
 
 
 def test_a_driver_with_a_guard_pickles_for_a_background_run():
@@ -582,7 +589,7 @@ def fingertip_table(monkeypatch: pytest.MonkeyPatch) -> None:
     changes = {'left_finger': hull, 'right_finger': {'in_planes': False}}
     capsules = [{**capsule.model_dump(), **changes.get(capsule.name, {})} for capsule in table.capsules]
     changed = type(table).model_validate({**table.model_dump(), 'capsules': capsules})
-    monkeypatch.setattr(sk, 'gripper_table', lambda gripper: changed)
+    monkeypatch.setattr(sk, 'gripper_table', lambda gripper, *, hulls: changed)
 
 
 def _tip_height(joints: np.ndarray, opening: float) -> float:
@@ -648,3 +655,15 @@ def test_with_the_telemetry_stopped_the_deepest_pass_is_that_of_the_lowest_finge
     clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
     next(loop)
     assert states.emitted[-1][1].guard.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, 0.0), abs=1e-4)
+
+
+@pytest.mark.usefixtures('fingertip_table')
+def test_a_read_that_fails_once_leaves_the_deepest_pass_at_the_opening_read_just_before():
+    states, clock = RecordingEmitter(), MockClock()
+    arm = FakeArm([*BELOW, GRIP_OPEN_M])
+    _, loop = _driven(arm, Guard(DESK), clock, states=states)
+    next(loop)
+    arm.raises = trossen_driver.trossen_arm.RuntimeError('the link dropped one read')
+    clock.advance(0.01)
+    next(loop)
+    assert states.emitted[-1][1].guard.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, 1.0), abs=1e-4)

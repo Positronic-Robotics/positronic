@@ -15,17 +15,25 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic import geom, telemetry
+from pimm.time import EMITTED_WALL, EMITTED_WORLD
+from positronic import geom, keys, telemetry, wire
+from positronic.cfg import embodiment
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.cfg.hardware.roboarm import DROID_WRIST_CAMERA
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.drivers.fakes.robotiq import FakeRobotiq2F
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka
+from positronic.drivers.recording import COMMAND_EMITTED_WALL, HARNESS_STEP, REQUESTED_JOINTS
+from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka, models
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox, shared_box
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
+from positronic.eval import Embodiment, Task
+from positronic.eval import keys as eval_keys
+from positronic.policy import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.harness import Harness, Rollout
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -712,6 +720,203 @@ def test_a_joint_command_near_or_past_a_soft_limit_reaches_the_arm_a_margin_insi
 def test_a_joint_command_a_margin_inside_the_soft_limits_reaches_the_arm_unchanged(desk, caplog, target):
     np.testing.assert_array_equal(_streamed_target(command.JointPosition(positions=target)), target)
     assert 'soft limits' not in caplog.text
+
+
+def test_the_recorder_refuses_a_second_source_of_joint_requests(desk: FakeDesk):
+    driver = _driver(FakeArm(PARK))
+    rig = embodiment.droid.target(driver, FakeRobotiq2F(), {})
+    assert isinstance(rig, Embodiment)
+    with pimm.World(virtual_time=True) as world, pytest.raises(ValueError, match=REQUESTED_JOINTS):
+        wire.wire_embodiment(world, Harness(rig), rig, privileged={REQUESTED_JOINTS: driver.state})
+
+
+def test_a_report_keeps_the_target_and_time_of_one_command_across_shared_memory(
+    desk: FakeDesk, world: pimm.World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm = FakeArm(PARK)
+    arm.committed_target = JOGGED
+    driver = _driver(arm, guard=Guard(attachments=(DROID_WRIST_CAMERA,)))
+    feed = ManualCommandReceiver[command.CommandType]()
+    driver.commands._bind(feed)
+    sender, reports = world.mp_pipes()
+    assert isinstance(reports, pimm.SignalReceiver)
+    driver.commands.requested_joints._bind(sender, clock=world.clock)
+    run = _start_run(world, driver)
+    assert reports.read() is None
+
+    monkeypatch.setattr(arm, 'inverse_kinematics_with_limits', lambda pose: PAST_J4)
+    pose = command.CartesianPosition(geom.Transform3D.identity)
+    stamp = 2**53 + 1
+    feed.push(pose, ts=stamp)
+    run.tick()
+    first = pimm.read_updated(reports)
+    assert first is not None
+    assert first.time[COMMAND_EMITTED_WALL] == stamp
+    np.testing.assert_array_equal(first.data.array, arm.targets[-1])
+    np.testing.assert_array_equal(first.data.array, _park_with_j4(J4_HIGHEST))
+    run.tick()
+    assert pimm.read_updated(reports) is None
+
+    # The later request replaces the unread pose report. Only its own command can match it.
+    feed.push(pose, ts=stamp + 1)
+    run.tick()
+    feed.push(command.JointPosition(JOGGED), ts=stamp + 2)
+    run.tick()
+    last = pimm.read_updated(reports)
+    assert last is not None
+    assert last.time[COMMAND_EMITTED_WALL] == stamp + 2
+    np.testing.assert_array_equal(last.data.array, JOGGED)
+    assert pimm.read_updated(reports) is None
+
+    arm.error = 1
+    feed.push(pose, ts=stamp + 3)
+    run.tick()
+    arm.error = 0
+    run.tick()
+    run.stop.stopped = True
+    _drive(run.loop)
+    assert pimm.read_updated(reports) is None
+
+
+def test_a_command_without_an_emission_time_still_moves_but_produces_no_report(
+    desk: FakeDesk, world: pimm.World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    reports = RecordingEmitter[pimm.shared_memory.NumpySMAdapter]()
+    driver.commands.requested_joints._bind(reports, clock=world.clock)
+    run = _start_run(world, driver)
+    unstamped = pimm.Message(command.JointPosition(JOGGED), time=pimm.Time(**{EMITTED_WORLD: 100}))
+    monkeypatch.setattr(driver.commands, 'read', lambda: unstamped)
+    run.tick()
+    np.testing.assert_array_equal(arm.targets[-1], JOGGED)
+    assert reports.emitted == []
+
+
+def test_a_lost_report_leaves_the_arm_running_and_logs_only_the_recording_failure(
+    desk: FakeDesk, world: pimm.World, caplog: pytest.LogCaptureFixture
+) -> None:
+    reason = 'recording pipe closed'
+
+    class Disconnected(pimm.SignalEmitter[pimm.shared_memory.NumpySMAdapter]):
+        def _emit(self, data: pimm.shared_memory.NumpySMAdapter, time: pimm.Time) -> None:
+            raise BrokenPipeError(reason)
+
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    feed = ManualCommandReceiver[command.CommandType]()
+    driver.commands._bind(feed)
+    driver.commands.requested_joints._bind(Disconnected(), clock=world.clock)
+    run = _start_run(world, driver)
+    feed.push(command.JointPosition(JOGGED), ts=100)
+    run.tick()
+    feed.push(command.JointPosition(PARK), ts=200)
+    run.tick()
+    np.testing.assert_array_equal(arm.targets[-2:], [JOGGED, PARK])
+    failures = [record for record in caplog.records if reason in record.message]
+    assert all(record.levelno == logging.ERROR for record in failures)
+    for stamp in (100, 200):
+        assert any(str(stamp) in record.message for record in failures)
+
+
+@pytest.mark.parametrize('failure', [Call.INVERSE_KINEMATICS, Call.SET_CONTROL_MODE, Call.SET_TARGET_JOINTS])
+def test_a_failed_streamed_command_adds_no_joint_request(
+    desk: FakeDesk, world: pimm.World, monkeypatch: pytest.MonkeyPatch, failure: Call
+) -> None:
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    feed = ManualCommandReceiver[command.CommandType]()
+    driver.commands._bind(feed)
+    reports = RecordingEmitter[pimm.shared_memory.NumpySMAdapter]()
+    driver.commands.requested_joints._bind(reports, clock=world.clock)
+    run = _start_run(world, driver)
+    pose = command.CartesianPosition(geom.Transform3D.identity, mode=IMPEDANCE)
+    feed.push(pose, ts=100)
+    run.tick()
+
+    def refuse(target: np.ndarray) -> None:
+        raise RuntimeError('send failed')
+
+    if failure is Call.INVERSE_KINEMATICS:
+        arm.ik_raises = ValueError('out of reach')
+    elif failure is Call.SET_CONTROL_MODE:
+        arm.mode_raises = ValueError('mode refused')
+    else:
+        monkeypatch.setattr(arm, 'set_target_joints', refuse)
+    feed.push(pose, ts=200)
+    run.tick()
+    if failure is Call.SET_TARGET_JOINTS:
+        _reconnect_to(monkeypatch, FakeArm(PARK, goal_status=franka.pf.GoalStatus.REACHED))
+        answer = run.recover(None)
+        for _ in range(20):
+            if answer.done():
+                break
+            run.tick()
+        assert answer.result() is RecoveryOutcome.CLEARED
+    run.tick()
+    assert [time[COMMAND_EMITTED_WALL] for time, _ in reports.emitted] == [100]
+
+
+def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inputs(
+    desk: FakeDesk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm = FakeArm(PARK)
+    monkeypatch.setattr(arm, 'inverse_kinematics_with_limits', lambda pose: PAST_J4)
+    driver = _driver(arm, guard=Guard(attachments=(DROID_WRIST_CAMERA,)))
+    gripper = FakeRobotiq2F()
+    rig = embodiment.droid.target(driver, gripper, {})
+    assert isinstance(rig, Embodiment)
+    rig.ready_handlers.pop(eval_keys.GRIPPER)
+    rig.simulated = True
+    pose = command.CartesianPosition(geom.Transform3D.identity)
+
+    class Requests(Policy):
+        def __init__(self, *moves: command.CommandType):
+            self.moves = moves
+
+        def meta(self) -> dict[str, Any]:
+            return models.ee_frames_entry({keys.TARGET_EE_POSE: models.EEFrame(site=GRIPPER_SITE)})
+
+        def run(self, runtime: Runtime) -> PolicyRun:
+            observation = yield
+            for request in self.moves:
+                assert REQUESTED_JOINTS not in observation
+                observation = yield Step({keys.ROBOT_COMMAND: request}, runtime.time_ns + 20_000_000)
+            return PolicyEnd.COMPLETE
+
+    with pimm.World(virtual_time=True) as world:
+        harness = Harness(rig)
+        wire.wire_embodiment(world, harness, rig)
+        ask = world.pair(harness.perform_task)
+        loop = world.start([harness, driver, gripper])
+        gripper.grip.emit(0.5)
+        moves = Requests(pose, command.JointPosition(JOGGED), pose)
+        for trial in (
+            Rollout(Task('Move without recording', 1.0), moves, None),
+            Rollout(Task('Wait', 1.0), Requests(), LocalDatasetWriter(tmp_path)),
+            Rollout(Task('Move', 1.0), moves, LocalDatasetWriter(tmp_path)),
+            Rollout(Task('Move', 1.0), moves, LocalDatasetWriter(tmp_path)),
+        ):
+            answer = ask(trial)
+            for _ in range(2000):
+                next(loop)
+                if answer.done():
+                    break
+            assert answer.result()[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+        world.request_stop()
+        list(loop)
+
+    episodes = LocalDataset(tmp_path)
+    assert len(episodes) == 3
+    assert REQUESTED_JOINTS not in episodes[0]
+    for episode in episodes[1:]:
+        reports = episode[REQUESTED_JOINTS]
+        first, last = episode[keys.TARGET_EE_POSE].timestamps(EMITTED_WALL)
+        [middle] = episode[keys.TARGET_JOINTS].timestamps(EMITTED_WALL)
+        assert list(reports.timestamps(COMMAND_EMITTED_WALL)) == [first, middle, last]
+        assert list(reports.timestamps(HARNESS_STEP)) == [1, 2, 3]
+        clamped = _park_with_j4(J4_HIGHEST)
+        np.testing.assert_array_equal(list(reports.values()), [clamped, JOGGED, clamped])
 
 
 def test_a_run_of_clamped_commands_logs_its_first_command_and_its_length(desk, caplog):
@@ -4331,7 +4536,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
         collision_coeff=3.0,
         max_reference_speed=0.5,
         max_gripper_point_speed=None,
-        guard=Guard(attachments=(CAMERA,)),
+        guard=Guard(attachments=(CAMERA,), gripper_hulls=True),
     )
     [meta] = [data for _, data in _start_run(world, driver).arm_meta.emitted]
 
@@ -4353,6 +4558,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
     assert static[roboarm_keys.COLLISION_THRESHOLDS]['lower_force_threshold_acceleration'] == [30.0] * 6
     assert (static[roboarm_keys.MAX_REFERENCE_SPEED], static[roboarm_keys.MAX_GRIPPER_POINT_SPEED]) == (0.5, None)
     assert static[roboarm_keys.CLIP_SELF_COLLISION] is True
+    assert static[roboarm_keys.GRIPPER_HULLS] is True
     assert static[roboarm_keys.ATTACHMENTS] == [
         {
             'name': 'camera',
@@ -4375,6 +4581,15 @@ def test_an_arm_with_no_load_and_no_guard_sends_the_zero_load_that_it_runs_with_
     assert franka.Load(**meta[roboarm_keys.LOAD]) == arm.load
     assert meta[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [40.0] * 7
     assert (meta[roboarm_keys.CLIP_SELF_COLLISION], meta[roboarm_keys.ATTACHMENTS]) == (False, [])
+    assert meta[roboarm_keys.GRIPPER_HULLS] is False
+
+
+def test_the_meta_of_a_guard_that_does_not_name_the_gripper_shape_states_the_capsules(
+    desk: FakeDesk, world: pimm.World
+):
+    [meta] = [data for _, data in _start_run(world, _driver(FakeArm(PARK), guard=Guard())).arm_meta.emitted]
+
+    assert meta[roboarm_keys.GRIPPER_HULLS] is False
 
 
 class _BuiltArm:
@@ -4470,6 +4685,20 @@ def test_a_guard_with_no_box_gives_the_arm_no_box(monkeypatch):
     assert built.kwargs['workspace_bounds'] is None
     assert built.kwargs['clip_joint_targets_self_collision'] is False
     assert built.kwargs['arm_model'] is not None
+
+
+@needs_arm_model
+def test_a_side_meets_the_gripper_at_its_capsules_unless_the_guard_turns_the_hulls_on(monkeypatch: pytest.MonkeyPatch):
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    desk = shared_box(WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)}))
+    hand_down = np.array([0.0, 0.4, 0.0, -2.2, 0.0, 2.6, 0.0])  # the gripper is the lowest part
+
+    def lowest(guard: Guard) -> float:
+        model = _built_arm(monkeypatch, guard=guard).kwargs['arm_model']
+        return min(row.distance for row in sk.guard(model, desk).distances(hand_down, opening=1.0).planes)
+
+    assert lowest(Guard(gripper_hulls=True)) - lowest(Guard()) == pytest.approx(0.019, abs=0.001)
 
 
 @needs_arm_model

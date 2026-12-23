@@ -23,7 +23,13 @@ from positronic.dataset.episode import EpisodeWriter
 from positronic.dataset.serializers import Serializer, expand_suffixed
 from positronic.drivers.camera import CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import (
+    COMMAND_EMITTED_WALL,
+    HARNESS_STEP,
+    HARNESS_WALL,
+    HARNESS_WORLD,
+    is_joint_request,
+)
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES, WORKSPACE_BOUNDS
@@ -546,6 +552,7 @@ class Harness(pimm.ControlSystem):
             )
         self._recording_period_ns = round(1e9 / recording_hz)
         self._writer: EpisodeWriter | None = None
+        self._recording_started_wall_ns: int
         self._recorded_signals: set[str] = set()
         self._recorded_privileged: set[str] = set()
         self._obs_by_signal: dict[str, dict[str, Any] | pimm.SignalError | None] = {}
@@ -756,6 +763,13 @@ class Harness(pimm.ControlSystem):
         if driver_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = driver_ms
 
+    def _is_new_privileged_sample(self, name: str, message: pimm.Message) -> bool:
+        if is_joint_request(name):
+            # A manual or unrecorded command can reach the driver after the next recording starts.
+            sent = message.time.get(COMMAND_EMITTED_WALL)
+            return message.updated and sent is not None and sent > self._recording_started_wall_ns
+        return message.updated or name not in self._recorded_privileged
+
     def _sample(
         self,
         step_ms: dict[str, float] | None = None,
@@ -789,7 +803,7 @@ class Harness(pimm.ControlSystem):
                 message = receiver.read()
                 if message is None or isinstance(message.data, pimm.SignalError):
                     continue
-                if message.updated or name not in self._recorded_privileged:
+                if self._is_new_privileged_sample(name, message):
                     self._convert_and_record(name, message, None, timing=timing)
                     self._recorded_privileged.add(name)
 
@@ -969,6 +983,7 @@ class Harness(pimm.ControlSystem):
                         writer = dataset.new_episode()
                         self._writer = writer.__enter__()
                         stack.push(telemetry.traced(telemetry_keys.SPAN_RECORD_IO)(writer.__exit__))
+                        self._recording_started_wall_ns = self._record_time()[EMITTED_WALL]
                 yield
         finally:
             self._writer = None
