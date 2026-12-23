@@ -181,6 +181,28 @@ def shared_gripper(name: str, guard: Guard) -> 'sk.GripperTable':
     return sk.gripper_table(name, hulls=guard.gripper_hulls)
 
 
+def shared_arm(
+    urdf: str,
+    arm: 'sk.ArmTable',
+    gripper: 'sk.GripperTable',
+    attachments: Iterable[Attachment],
+    *,
+    clip_self_collision: bool,
+    base_pose: np.ndarray | None = None,
+) -> 'sk.ArmModel':
+    """The arm model of ``shared_kinematics`` with the gripper and the ``attachments``, and the arm base at
+    ``base_pose`` (4x4). With ``clip_self_collision`` False it has no self pair, so its guard keeps no part of the arm
+    clear of another part."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    parts = shared_attachments(attachments)
+    model = sk.load_arm(urdf, arm, gripper, parts, base_pose=base_pose, gripper_self_pairs=clip_self_collision)
+    if clip_self_collision:
+        return model
+    no_pairs = sk.SelfCollision([], [], model.self_collision.clearance)
+    return sk.ArmModel(model.chain, model.bodies, no_pairs, model.base_pose)
+
+
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
     return sorted(planes, key=lambda plane: plane.name.encode())
 
