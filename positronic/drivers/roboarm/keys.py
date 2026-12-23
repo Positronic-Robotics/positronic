@@ -72,3 +72,5 @@ MAX_GRIPPER_POINT_SPEED = 'max_gripper_point_speed'
 # arm that its guard checks, each a dumped ``guard.Attachment``.
 CLIP_SELF_COLLISION = 'clip_self_collision'
 ATTACHMENTS = 'attachments'
+# Whether an arm's guard holds the gripper at a side by the hulls of its meshes, else by its capsules.
+GRIPPER_HULLS = 'gripper_hulls'

@@ -485,7 +485,7 @@ endpoint in `--policy.wire`.
 
 ## See Also
 
-- [Offboard Protocol](../positronic/offboard/README.md) – full Protocol v1 specification
+- [Offboard Protocol](../positronic/offboard/README.md) – full protocol specification
 - [Codecs Guide](../positronic/policy/codecs/README.md) – reusable codecs and vendor recipes
 - [Inference Guide](inference.md) – local and remote inference patterns
 - [Training Workflow](training-workflow.md) – training with public datasets

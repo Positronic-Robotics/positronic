@@ -12,7 +12,7 @@ from positronic_model_server.keys import EFFECTIVE_PARAMS
 from positronic import keys
 from positronic.dataset import Dataset, Episode, Signal, Time
 from positronic.dataset.episode import META_UID, EpisodeContainer
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD, is_joint_request
 from positronic.eval import keys as eval_keys
 from positronic.eval import only_keep_written_signals
 from positronic.policy import PolicyEnd
@@ -46,6 +46,9 @@ class DaggerDataset(Dataset):
         self._records = records
         self._labels = frozenset(labels)
         self._names = self._labels.union(observations)
+        for signal in self._names:
+            if is_joint_request(signal):
+                raise ValueError(f'{signal} can arrive on a later step. Match it to its original command before use')
         self._allowed = frozenset(allowed_licenses)
 
     _TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.{TAKEOVER}'
