@@ -191,7 +191,7 @@ class InputControls:
     names: Mapping[Control, str]
 
     @property
-    def leaders(self) -> bool:
+    def uses_leaders(self) -> bool:
         return self.teleop_input is TeleopInput.LEADERS
 
     @property
@@ -816,7 +816,7 @@ class TeleopService:
         is absent or ``None``."""
         # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. With
         # leader arms, only the right controller counts.
-        leaders = self._trial_input.leaders
+        leaders = self._trial_input.uses_leaders
         tracked = {
             name: state
             for name, state in buttons.items()
@@ -867,7 +867,7 @@ class TeleopService:
             )
             if lost_touch or stop_only:
                 self._release_touch()
-            leaders = self._trial_input.leaders
+            leaders = self._trial_input.uses_leaders
             pedal_lost = leaders and (pedal is None or RIGHT in lost or silent)
             if pedal_lost or (leaders and pedal is not None and Control.CLUTCH not in pedal.down):
                 self._unhold_pedal(now_ns)
@@ -1052,7 +1052,7 @@ class TeleopService:
             self._remote,
             self._takeover_start,
             valid_until,
-            self._key_clutch.seconds_left(time.monotonic_ns()) if self._trial_input.leaders else None,
+            self._key_clutch.seconds_left(time.monotonic_ns()) if self._trial_input.uses_leaders else None,
             self._touch_trial,
             self._touch_grip,
         )
@@ -1270,7 +1270,7 @@ class TeleopService:
         """Arm the key clutch of the running trial that leader arms drive, or release it, from the window on the
         station screen (`KeyClutch`). A release turns following off at once."""
         with self._locked():  # One change of the key clutch, and the follows of at most two arms.
-            if not self._trial_input.leaders or self._phase is not Phase.RUNNING:
+            if not self._trial_input.uses_leaders or self._phase is not Phase.RUNNING:
                 raise NoLeaderTrial('no trial that leader arms drive runs')
             was_off = self._key_clutch.seconds_left(time.monotonic_ns()) is None
             self._key_clutch.press(time.monotonic_ns())
@@ -1528,8 +1528,8 @@ class TeleopService:
         for arm, on in snapshot.controls:
             name = self._arm_name(arm)
             turn = f', turn: {snapshot.turns[arm]}' if arm in snapshot.turns else ''
-            clutch = trial_input.clutch_name(RIGHT if trial_input.leaders else ARM_CONTROLLERS[arm])
-            if trial_input.leaders:
+            clutch = trial_input.clutch_name(RIGHT if trial_input.uses_leaders else ARM_CONTROLLERS[arm])
+            if trial_input.uses_leaders:
                 keys_only = trial_input.keys_only
                 to_off = f'press {KEY_CLUTCH_NAME}' if snapshot.key_held or keys_only else f'release {clutch}'
                 to_on = f'press {KEY_CLUTCH_NAME}' if keys_only else f'hold {clutch}'
@@ -1550,7 +1550,7 @@ class TeleopService:
 
     @staticmethod
     def _lost_input(trial_input: InputControls, arms: Collection[str | None]) -> str:
-        if trial_input.leaders:
+        if trial_input.uses_leaders:
             return 'the pedal or a leader arm'
         if len(arms) > 1:
             return 'both controllers'
@@ -1707,7 +1707,7 @@ class TeleopService:
         with self._locked():
             self._clear_trial('a new trial starts')
             self._trial_input = self.session_input(settings)
-            leaders = self._trial_input.leaders
+            leaders = self._trial_input.uses_leaders
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
             takeover = settings.takeover and not leaders
             self._takeover = {ARM_CONTROLLERS[arm]: arm for arm in settings.arms.value} if takeover else {}
@@ -2317,7 +2317,7 @@ class TeleopModel(Model):
         if self._open:
             raise RuntimeError('the teleop service serves one session at a time')
         settings = SessionParams.from_json(**params)
-        leaders = self._service.leaders if self._service.session_input(settings).leaders else {}
+        leaders = self._service.leaders if self._service.session_input(settings).uses_leaders else {}
         if leaders and set(settings.arms.value) - leaders.keys():
             driven = tuple(leaders)
             raise ValueError(f'the session asks for the arms {settings.arms.value}, and leader arms drive {driven}')
@@ -2341,7 +2341,7 @@ class TeleopModel(Model):
             return session
 
     def _session(self, settings: SessionParams) -> TeleopSession:
-        leaders = self._service.leaders if self._service.session_input(settings).leaders else {}
+        leaders = self._service.leaders if self._service.session_input(settings).uses_leaders else {}
         joint_counts = {arm: leader.joint_count for arm, leader in leaders.items()} if leaders else None
         stack = self.client_stack(
             settings,
