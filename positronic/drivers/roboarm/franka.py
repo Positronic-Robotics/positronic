@@ -1421,6 +1421,8 @@ class Robot(pimm.ControlSystem):
             'workspace_bounds': None if box is None else Robot._workspace_bounds(box),
             'clip_joint_targets_self_collision': guard.clip_self_collision,
             'arm_model': Robot._arm_model(guard),
+            # The guard can move a clamped target along a side, and that slide keeps the margin of the clamp
+            'joint_limit_margin': _Arm._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD,
         }
 
     @functools.cached_property
