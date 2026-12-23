@@ -8,7 +8,7 @@ import pytest
 from pimm.core import Clock, Message, NoOpEmitter, NoOpReceiver, SignalEmitter, SignalReceiver, Sleep, Yield
 from pimm.shared_memory import NumpySMAdapter
 from pimm.time import EMITTED_WALL, Time
-from pimm.world import MAX_PICKLED_TIME_BYTES, MultiprocessReceiver, TransportMode, World
+from pimm.world import MAX_PICKLED_TIME_BYTES, MultiprocessReceiver, TransportMode, World, _SharedTime
 
 
 class TestNumpySMAdapter:
@@ -483,6 +483,32 @@ class TestSharedMemoryAcrossProcesses:
             msg = reader.read()
             assert msg is not None
             assert msg.time['capture'] == 1 and msg.data.array.tolist() == [1.0, 1.0]
+
+    @pytest.mark.parametrize('unread_frames', [0, 1])
+    @pytest.mark.parametrize(('part', 'write'), [(_SharedTime, 'set'), (NumpySMAdapter, 'set_to_buffer')])
+    def test_an_emit_cut_short_delivers_no_frame(
+        self, monkeypatch: pytest.MonkeyPatch, part: type, write: str, unread_frames: int
+    ):
+        def cut_short(*_: object) -> None:
+            raise InterruptedError
+
+        with World() as world:
+            emitter, reader = _single_pipe(world, TransportMode.SHARED_MEMORY)
+            data = NumpySMAdapter((2,), np.dtype(np.float32))
+            for _ in range(unread_frames):
+                data.array[:] = 1.0
+                emitter.emit(data)
+
+            data.array[:] = 2.0
+            with monkeypatch.context() as patch, pytest.raises(InterruptedError):
+                patch.setattr(part, write, cut_short)
+                emitter.emit(data)
+            assert reader.read() is None
+
+            emitter.emit(data)
+            msg = reader.read()
+            assert msg is not None
+            assert msg.updated and msg.data.array.tolist() == [2.0, 2.0]
 
 
 class TestBroadcastCommunication:

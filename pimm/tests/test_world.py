@@ -1,3 +1,4 @@
+import copy
 import gc
 import logging
 import multiprocessing as mp
@@ -12,17 +13,20 @@ import time
 import traceback
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest import mock
 from unittest.mock import Mock
 
+import psutil
 import pytest
 
 from pimm.core import (
+    Clock,
     Command,
     ControlSystem,
     ControlSystemEmitter,
@@ -41,7 +45,14 @@ from pimm.core import (
 )
 from pimm.logging import LOG_LEVEL_ENV
 from pimm.shared_memory import SMCompliant
-from pimm.tests.sigterm_probe import CHILD_PID_FILE, POLL_WITHOUT_SLEEP, SHUT_DOWN_FILE
+from pimm.tests.sigterm_probe import (
+    CHILD_PID_FILE,
+    KILLED_IN_A_READ,
+    KILLED_IN_A_TIME_WRITE,
+    KILLED_IN_AN_EMIT,
+    POLL_WITHOUT_SLEEP,
+    SHUT_DOWN_FILE,
+)
 from pimm.tests.testing import MockClock
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD, Time
 from pimm.utils import map as pimm_map
@@ -56,6 +67,7 @@ from pimm.world import (
     VirtualClock,
     World,
     _bg_wrapper,
+    _PipeLock,
     _stop_when_orphaned,
     _StopFlag,
 )
@@ -2499,6 +2511,122 @@ def test_a_signalled_parent_leaves_no_child_running(tmp_path, parent_signal):
     assert (tmp_path / SHUT_DOWN_FILE).exists()
 
 
+def _mapped_buffers(pid: int) -> set[Path]:
+    """The shared-memory buffers that a process maps, apart from its semaphores."""
+    mapped = re.findall(r'(/dev/shm/\S+)$', Path(f'/proc/{pid}/maps').read_text(), re.MULTILINE)
+    return {path for path in map(Path, mapped) if not path.name.startswith('sem.')}
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads the buffers of a process from /proc')
+def test_a_killed_parent_leaves_no_buffer_and_no_process(tmp_path: Path):
+    parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path)])
+    child = _wait_for_probe_child(parent, tmp_path)
+    deadline = time.monotonic() + 30
+    while not (buffers := _mapped_buffers(parent.pid)):
+        assert time.monotonic() < deadline, 'the parent never read a frame'
+        time.sleep(0.01)
+    processes = psutil.Process(parent.pid).children(recursive=True)
+    parent.kill()
+    parent.wait(timeout=30)
+    assert child in {process.pid for process in processes}
+    for process in processes:
+        _wait_until_gone(process.pid)
+    assert (tmp_path / SHUT_DOWN_FILE).exists()
+    assert not {buffer for buffer in buffers if buffer.exists()}
+
+
+_CLOSE_A_WORLD_AND_SKIP_THE_FINALIZERS = """
+import os
+import sys
+from pathlib import Path
+
+import psutil
+
+from pimm.world import World
+
+with World() as world:
+    world.mp_pipes()
+processes = psutil.Process().children(recursive=True)
+Path(sys.argv[1]).write_text(' '.join(str(process.pid) for process in processes))
+os._exit(0)
+"""
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
+def test_a_process_that_skips_its_finalizers_after_a_world_leaves_no_process(tmp_path: Path):
+    # Python stops a manager in a finalizer, and `os._exit` runs none.
+    pids = tmp_path / 'pids'
+    subprocess.run([sys.executable, '-c', _CLOSE_A_WORLD_AND_SKIP_THE_FINALIZERS, str(pids)], check=True, timeout=60)
+    assert pids.read_text()
+    for pid in pids.read_text().split():
+        _wait_until_gone(int(pid))
+
+
+class Camera(ControlSystem):
+    """Sends frames once it has a setting, so each side of the World creates a shared-memory buffer."""
+
+    def __init__(self):
+        self.setting = ControlSystemReceiver(self)
+        self.frames = ControlSystemEmitter(self)
+
+    def run(self, should_stop: SignalReceiver[bool], clock: Clock) -> Iterator[Command]:
+        while not should_stop.value:
+            if self.setting.read() is not None:
+                self.frames.emit(DummySMValue(1))
+            yield Sleep(0.01)
+
+
+def _raise(error: Exception) -> None:
+    raise error
+
+
+@contextmanager
+def _signal_handlers_of_a_plain_process() -> Iterator[None]:
+    """Set aside the handlers of the test runner."""
+    handlers = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
+    previous = {signum: signal.signal(signum, handler) for signum, handler in handlers.items()}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads the buffers of a process from /proc')
+@pytest.mark.parametrize(
+    ('end', 'effect'),
+    [
+        pytest.param(lambda camera_pid: None, nullcontext(), id='return'),
+        pytest.param(lambda camera_pid: _raise(ValueError()), pytest.raises(ValueError), id='error'),
+        pytest.param(
+            lambda camera_pid: signal.raise_signal(signal.SIGINT), pytest.raises(KeyboardInterrupt), id='sigint'
+        ),
+        pytest.param(lambda camera_pid: signal.raise_signal(signal.SIGTERM), pytest.raises(SystemExit), id='sigterm'),
+        pytest.param(
+            lambda camera_pid: os.kill(camera_pid, signal.SIGKILL),
+            pytest.raises(BackgroundProcessError),
+            id='killed_child',
+        ),
+        pytest.param(lambda camera_pid: os.kill(camera_pid, signal.SIGTERM), nullcontext(), id='terminated_child'),
+    ],
+)
+def test_an_ended_world_leaves_no_buffer(end: Callable[[int], None], effect: AbstractContextManager[object]):
+    earlier_buffers = _mapped_buffers(os.getpid())
+    camera = Camera()
+    with effect, _signal_handlers_of_a_plain_process(), World() as world:
+        setting, frames = world.pair(camera.setting), world.pair(camera.frames)
+        world.start([], camera)
+        setting.emit(DummySMValue(1))
+        deadline = time.monotonic() + 60
+        while frames.read() is None:
+            assert time.monotonic() < deadline, 'the camera sent no frame'
+            time.sleep(0.01)
+        buffers = _mapped_buffers(os.getpid()) - earlier_buffers
+        end(world.background_processes[0].pid)
+    assert len(buffers) == 2
+    assert not {buffer for buffer in buffers if buffer.exists()}
+
+
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
 @pytest.mark.parametrize('attempt', range(5))
 def test_a_parent_killed_while_it_reads_the_stop_flag_leaves_no_child_running(tmp_path, attempt):
@@ -2508,6 +2636,16 @@ def test_a_parent_killed_while_it_reads_the_stop_flag_leaves_no_child_running(tm
     child = _wait_for_probe_child(parent, tmp_path)
     parent.kill()
     parent.wait(timeout=30)
+    _wait_until_gone(child)
+    assert (tmp_path / SHUT_DOWN_FILE).exists()
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
+@pytest.mark.parametrize('killed_in', [KILLED_IN_A_READ, KILLED_IN_AN_EMIT, KILLED_IN_A_TIME_WRITE])
+def test_a_parent_killed_while_it_copies_a_frame_leaves_no_child_running(tmp_path: Path, killed_in: str):
+    parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path), killed_in])
+    child = _wait_for_probe_child(parent, tmp_path)
+    assert parent.wait(timeout=30) == -signal.SIGKILL
     _wait_until_gone(child)
     assert (tmp_path / SHUT_DOWN_FILE).exists()
 
@@ -2542,6 +2680,142 @@ def test_a_child_whose_parent_is_alive_keeps_running():
         assert not _becomes_set_within(stop, 1.0)
     finally:
         stop.set()
+
+
+_DEAD_PID = -1
+
+
+def _lock_of_dead_parent() -> tuple[_PipeLock, _PipeLock]:
+    """The lock as the dead parent had it, and as each child has it."""
+    of_parent = _PipeLock(mp.get_context('spawn'), _DEAD_PID)
+    return of_parent, copy.copy(of_parent)
+
+
+def _two_children_hold_in_turn(lock: _PipeLock, *, second_comes_in_the_first_hold: bool = False) -> bool:
+    held, inside, alone = threading.Lock(), threading.Event(), []
+
+    def hold() -> None:
+        with lock:
+            got_it = held.acquire(blocking=False)
+            inside.set()
+            time.sleep(0.2)
+            if got_it:
+                held.release()
+        alone.append(got_it)
+
+    children = [threading.Thread(target=hold, daemon=True) for _ in range(2)]
+    children[0].start()
+    if second_comes_in_the_first_hold:
+        assert inside.wait(5)
+    children[1].start()
+    for child in children:
+        child.join(timeout=5)
+    return alone == [True, True]
+
+
+def _set_under(lock: _PipeLock, flag: _StopFlag) -> None:
+    with lock:
+        flag.set()
+
+
+def test_a_child_waits_for_a_long_hold_of_its_live_parent():
+    ctx = mp.get_context('spawn')
+    lock, entered = _PipeLock(ctx, os.getpid()), _StopFlag(ctx)
+    child = ctx.Process(target=_set_under, args=(lock, entered))
+    with lock:
+        child.start()
+        assert not _becomes_set_within(entered, 3)
+    assert _becomes_set_within(entered, 30)
+    child.join()
+
+
+def _get_killed_in_the_wait(lock: _PipeLock, started: _StopFlag) -> None:
+    with mock.patch('time.sleep', lambda _: os.kill(os.getpid(), signal.SIGKILL)):
+        started.set()
+        with lock:
+            pass
+
+
+def test_a_child_killed_while_it_waits_for_the_parent_does_not_block_its_sibling():
+    ctx = mp.get_context('spawn')
+    lock, started, entered = _PipeLock(ctx, os.getpid()), _StopFlag(ctx), _StopFlag(ctx)
+    killed = ctx.Process(target=_get_killed_in_the_wait, args=(lock, started))
+    sibling = ctx.Process(target=_set_under, args=(lock, entered), daemon=True)
+    with lock:
+        killed.start()
+        assert _becomes_set_within(started, 30)
+        killed.join(timeout=2)
+        killed.kill()  # for a wait that does not sleep
+        killed.join()
+        assert killed.exitcode == -signal.SIGKILL
+    sibling.start()
+    try:
+        assert _becomes_set_within(entered, 30)
+    finally:
+        sibling.kill()
+        sibling.join()
+
+
+def test_a_child_waits_for_a_long_hold_of_a_live_sibling_after_the_parent_died():
+    _, lock = _lock_of_dead_parent()
+    entered = _new_stop_flag()
+    sibling = threading.Thread(target=_set_under, args=(lock, entered), daemon=True)
+    with lock:
+        sibling.start()
+        assert not _becomes_set_within(entered, 1.2)
+    assert _becomes_set_within(entered, 5)
+
+
+def test_children_take_the_lock_of_a_dead_parent_in_turn():
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()  # nothing releases it
+    assert _two_children_hold_in_turn(lock)
+
+
+def test_children_hold_the_lock_in_turn_where_the_parent_released_it_after_their_wait(monkeypatch: pytest.MonkeyPatch):
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()
+    releases = iter([lock_of_parent])
+
+    def release_and_die(parent_pid: int) -> bool:
+        for held in releases:
+            held.__exit__()
+        return True
+
+    monkeypatch.setattr('pimm.world._parent_is_gone', release_and_die)
+    assert _two_children_hold_in_turn(lock, second_comes_in_the_first_hold=True)
+
+
+def test_children_hold_the_lock_in_turn_where_a_sibling_released_it_after_their_wait(monkeypatch: pytest.MonkeyPatch):
+    _, lock = _lock_of_dead_parent()
+    waited, released = threading.Event(), threading.Event()
+
+    def sibling() -> None:
+        with lock:
+            waited.wait(1)
+        released.set()
+
+    def is_gone_once_the_sibling_released(parent_pid: int) -> bool:
+        waited.set()
+        return released.wait(5)
+
+    monkeypatch.setattr('pimm.world._parent_is_gone', is_gone_once_the_sibling_released)
+    threading.Thread(target=sibling, daemon=True).start()
+    time.sleep(0.1)
+    assert _two_children_hold_in_turn(lock, second_comes_in_the_first_hold=True)
+
+
+def test_an_interrupted_wait_for_the_lock_leaves_it_to_the_siblings(monkeypatch: pytest.MonkeyPatch):
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()
+
+    def interrupt(parent_pid: int) -> bool:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr('pimm.world._parent_is_gone', interrupt)
+        lock.__enter__()
+    assert _two_children_hold_in_turn(lock)
 
 
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:

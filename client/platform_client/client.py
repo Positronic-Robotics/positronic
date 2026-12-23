@@ -33,7 +33,7 @@ from platform_client.billing import (
 )
 from platform_client.boards import BoardRef
 from platform_client.catalog import EmbodimentListResponse, EvalListResponse, TaskListResponse
-from platform_client.enums import Executor, ListOrder, SubmissionStatus
+from platform_client.enums import Executor, ListOrder, StationName, SubmissionStatus
 from platform_client.errors import PlatformError
 from platform_client.eval_plan import REVEAL_SECRETS, EvalPlan
 from platform_client.identity_providers import longest_register_timeout
@@ -77,6 +77,7 @@ from platform_client.requests import (
     ShareCreateRequest,
     ShareListQuery,
     ShareRevokeRequest,
+    StationRequest,
     SubmissionArtifactsQuery,
     SubmissionGetQuery,
     SubmissionInterimReportQuery,
@@ -94,6 +95,7 @@ from platform_client.responses import (
     RegisterResponse,
     ReplayGrant,
     ResolvedPlan,
+    StationResponse,
     SubmissionCreateResponse,
     SubmissionEpisodesResponse,
     SubmissionListResponse,
@@ -446,6 +448,12 @@ class PlatformClient:
 
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
         return self._post(routes.SUBMISSIONS_CANCEL, request, CancelResponse)
+
+    def set_station(self, submission_id: SubmissionId, station: StationName) -> StationResponse:
+        """Set the station that runs the rest of a rig plan that has not ended. Recorded episodes stay. The same call
+        again changes nothing, so repeat it after a 503 or no answer."""
+        request = StationRequest(id=submission_id, station=station)
+        return self._post(routes.SUBMISSIONS_STATION, request, StationResponse)
 
     def rankings(self, *, board: BoardRef) -> RankingsResponse:
         """One board by slug."""

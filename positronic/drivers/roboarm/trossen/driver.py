@@ -33,7 +33,6 @@ from pimm.logging import LogEvery
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault
-from positronic.drivers.gripper import aperture
 from positronic.drivers.utils import (
     CommandReceipt,
     DriverRun,
@@ -47,7 +46,15 @@ from positronic.drivers.utils import (
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import Guard, SetpointRest, WorkspaceBox, clip_to_range, refuse_box_while_moving, refuse_box_without_guard
+from ..guard import (
+    Guard,
+    SetpointRest,
+    WorkspaceBox,
+    clip_to_range,
+    gripper_report,
+    refuse_box_while_moving,
+    refuse_box_without_guard,
+)
 from ..heat import Hold, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
 from ..idle_park import IdleTimer, ParkingArm, serve_then_park, stops_idle_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
@@ -262,21 +269,14 @@ class _Arm(DriverRun[command.CommandType]):
         return float(np.clip(1.0 - travelled, 0.0, 1.0))
 
     @property
-    def _measured_opening(self) -> float | None:
-        """The gripper opening that the arm reports, 0 closed to 1 open; None where the telemetry stopped."""
-        if self._stream_stale:
-            return None
-        return aperture.flip_grip(self._grip_at(self._output.joint.gripper.position))
+    def _gripper(self) -> 'sk.GripperReport':
+        """What the arm reported of its fingers last, for the checks of the guard."""
+        return gripper_report(self._grip_at(self._output.joint.gripper.position), self._grip_wanted, self._stamp_at)
 
     @property
-    def _opening(self) -> 'sk.Opening | None':
-        """The openings of the gripper move in flight; None, every opening, with no guard or no measured one."""
-        measured = self._measured_opening
-        if self._guard is None or measured is None:
-            return None
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-        return sk.Opening(measured, aperture.flip_grip(self._grip_wanted))
+    def _opening(self) -> 'sk.Opening':
+        """The openings of the gripper move in flight."""
+        return self._gripper.to_commanded(self.clock.now())
 
     def limit_violation(self) -> str:
         """What reads outside the range the controller faults outside of, if anything.
@@ -929,7 +929,7 @@ class _Arm(DriverRun[command.CommandType]):
             status = RobotStatus.AVAILABLE
         velocities = np.asarray(self._output.joint.arm.velocities, dtype=np.float64)
         if self._guard is not None:
-            self._guard.record_depth(self.q, self._measured_opening)
+            self._guard.record_depth(self.q, self._gripper.measured(self.clock.now()))
         report = None if self._guard is None else self._guard.report
         self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, self.temperatures)
         self.out.emit(self.state)
