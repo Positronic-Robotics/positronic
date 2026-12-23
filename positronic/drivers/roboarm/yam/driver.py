@@ -44,7 +44,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import Attachment, SetpointRest, gripper_report, refuse_box_while_moving
+from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
@@ -78,6 +78,7 @@ _TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'  # in C per motor, from a hard
 # rules-allow: stranded-definition — the vendor's observation contract keeps each i2rt key in this block
 _GRIPPER_EFF = 'gripper_eff'  # the torque in Nm that the gripper motor reads, from i2rt's hardware and sim chains
 _JOINT_LIMITS = 'joint_limits'  # the arm's (lower, upper) per joint in the vendor's get_robot_info()
+_KP = 'kp'  # the position gain per motor in Nm/rad, in get_robot_info()
 _GRAVITY_COMP_FACTOR = 'gravity_comp_factor'  # the factor per motor that the chain runs, in get_robot_info()
 # The Coulomb friction per motor that the chain adds, and whether it adds it, in get_robot_info()
 _COULOMB_FRICTION, _USE_COULOMB_FRICTION = 'coulomb_friction', 'use_coulomb_friction'
@@ -540,6 +541,15 @@ class _Arm(DriverRun[command.CommandType]):
         return self.vendor.get_robot_info()
 
     @functools.cached_property
+    def _spring(self) -> JointSpring | None:
+        """None for a chain with no gains, as the sim chain of i2rt: its joints press on nothing. The hardware chain
+        adds the gravity torque of its model, so its joints rest at the joints sent."""
+        if (gains := self._robot_info.get(_KP)) is None:
+            return None
+        stiffness = np.asarray(gains, dtype=np.float64)[: len(YAM_JOINT_NAMES)]
+        return JointSpring(stiffness, sag=np.zeros_like(stiffness))
+
+    @functools.cached_property
     def _joint_range(self) -> tuple[np.ndarray, np.ndarray]:
         """The limits the chain reports, less ``_CHAIN_LIMIT_MARGIN_RAD``."""
         limits = np.asarray(self._robot_info[_JOINT_LIMITS], dtype=np.float64)
@@ -657,8 +667,16 @@ class _Arm(DriverRun[command.CommandType]):
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
-                opening = self._gripper(obs, grip).to_commanded(self.clock.now())
-                guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ, opening)
+                gripper, now = self._gripper(obs, grip), self.clock.now()
+                guarded = self._guard.step(
+                    np.clip(sent, *self._joint_range),
+                    read,
+                    inside,
+                    1 / _CONTROL_HZ,
+                    gripper.to_commanded(now),
+                    spring=self._spring,
+                    measured=gripper.measured(now),
+                )
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
                 joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
@@ -2070,6 +2088,7 @@ class _FakeYam:
         self._vel = np.zeros(7)
         self.last_command: np.ndarray | None = None
         self.joint_limits = np.array([[-np.inf, np.inf]] * 6)  # the limits it reports; the echo has none
+        self.kp = np.array([80.0, 80.0, 80.0, 10.0, 10.0, 10.0, 20.0])  # the gains that i2rt gives the hardware chain
         # The compensation it reports, under i2rt's names; the echo models no gravity and no friction
         self.gravity_comp_factor = np.ones(7)
         self.use_coulomb_friction = False
@@ -2081,6 +2100,7 @@ class _FakeYam:
     def get_robot_info(self) -> dict[str, Any]:
         return {
             _JOINT_LIMITS: self.joint_limits.copy(),
+            _KP: self.kp.copy(),
             _GRAVITY_COMP_FACTOR: self.gravity_comp_factor.copy(),
             _USE_COULOMB_FRICTION: self.use_coulomb_friction,
             _COULOMB_FRICTION: self._coulomb_friction.copy(),

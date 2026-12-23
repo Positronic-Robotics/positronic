@@ -20,7 +20,7 @@ from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.arm_state import SixJointState
-from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, Attachment, SetpointRest, Side, bounds_hash
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, Attachment, JointSpring, SetpointRest, Side, bounds_hash
 from positronic.drivers.roboarm.models import YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, MenagerieYam
@@ -57,6 +57,23 @@ def test_a_streamed_target_across_the_mid_plane_stops_the_arm_short_of_it(judge_
     assert off.nearest[harness.MID_PLANE.name].distance < -0.1
     assert on.nearest[harness.MID_PLANE.name].distance >= 0.0
     assert not on.contacts
+
+
+def test_the_guard_steps_with_the_gains_and_the_gripper_opening_that_the_chain_reports(monkeypatch: pytest.MonkeyPatch):
+    springs, openings = [], []
+    step = YamGuard.step
+
+    def spied(self: YamGuard, *args: Any, spring: JointSpring | None, measured: 'Opening'):
+        springs.append(spring)
+        openings.append(measured)
+        return step(self, *args, spring=spring, measured=measured)
+
+    monkeypatch.setattr(YamGuard, 'step', spied)
+    harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    gains = yam._FakeYam().get_robot_info()[yam._KP][:6]
+    assert springs
+    assert all(np.array_equal(s.stiffness, gains) and not np.any(s.sag) for s in springs)
+    assert all(opening.start == opening.end for opening in openings)  # the fingers read at one opening
 
 
 def test_a_blocking_move_across_the_mid_plane_answers_bounded_where_the_guard_cut_it(judge_model):
@@ -614,8 +631,8 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     floor = 0.02  # where the guard holds joint 2, within a park correction of the stop
     step = YamGuard.step
 
-    def held_above_the_stop(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
-        joints = step(guard, sent, read, target, dt, opening).copy()
+    def held_above_the_stop(guard: YamGuard, *args: Any, **kwargs: Any):
+        joints = step(guard, *args, **kwargs).copy()
         joints[harness.SAG_JOINT] = max(joints[harness.SAG_JOINT], floor)
         return joints
 
@@ -642,11 +659,11 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
     held_from, held_steps = -0.2, 10  # the guard holds the arm for 10 ticks once joint 1 passes held_from
     step, held = YamGuard.step, []
 
-    def held_for_a_while(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
+    def held_for_a_while(guard: YamGuard, sent: np.ndarray, *args: Any, **kwargs: Any):
         if sent[0] < held_from and len(held) < held_steps:
             held.append(sent)
             return sent.copy()
-        return step(guard, sent, read, target, dt, opening)
+        return step(guard, sent, *args, **kwargs)
 
     monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
     away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
