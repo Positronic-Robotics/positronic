@@ -127,7 +127,8 @@
         function setGrip(val) {
           gripValue = clamp(val, 0.0, 1.0);
           buttons[BUTTON.trigger] = gripValue;
-          const pct = gripValue * 100;
+          const fraction = touch ? PADDING_FRAC + gripValue * (1 - 2 * PADDING_FRAC) : gripValue;
+          const pct = fraction * 100;
           handle.style.left = `${pct}%`;
           fill.style.width = `${pct}%`;
           valueEl.textContent = gripValue.toFixed(2);
@@ -295,7 +296,8 @@
       document.getElementById('useTouch').onclick = () => {
         if (touch) return;
         touch = startTouch(app, {
-          controllerChannel, buttons, presses, setGrip, trigger: BUTTON.trigger, releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE,
+          controllerChannel, buttons, presses, setGrip, trigger: BUTTON.trigger, cancel: BUTTON.stick,
+          releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE,
         });
       };
     </script>

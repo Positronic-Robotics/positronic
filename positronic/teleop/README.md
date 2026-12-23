@@ -400,7 +400,7 @@ Conversion for training picks its own keys from the recording.
   starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera, the
   use of Y and the use of the left stick, with the Quest names as for B and A.
 - The touch page shows one camera at a time. Tap a camera name below the video to select it.
-  For a stereo camera, the phone shows the left image.
+  Touch uses the numbered mono images even on a stereo camera. A delayed stereo pair cannot refresh the view.
 - Each frame request carries the camera images at 640 x 480, as JPEG. A camera with another aspect gets black bars.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a

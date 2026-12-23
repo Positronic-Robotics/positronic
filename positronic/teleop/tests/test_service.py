@@ -3792,6 +3792,29 @@ def _stereo_trial(
         connection.close()
 
 
+def test_touch_counts_the_numbered_mono_image_even_when_old_stereo_pairs_arrive(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    camera = keys.EXTERIOR_IMAGE
+    service.take_stereo(camera, _stereo_pair(200, 100), 90.0)
+    connection = connect(socket_path, session_query(cameras=[camera], stereo_camera=camera))
+    _touch_ready(service)
+    connection.wait_open()
+    image = encode_jpeg(np.full((VIEW_SIZE[1], VIEW_SIZE[0], 3), 50, np.uint8))
+    frame = {**FRAME_REQUEST, camera: image, keys.camera_delivery(camera): 0}
+    start = service.shown_image_count()
+    assert connection.frame(frame) == {}
+    for _ in range(20):
+        service.take_stereo(camera, _stereo_pair(200, 100), 90.0)
+    assert service.shown_image_count() == start
+    frame[keys.camera_output(camera, keys.DELIVERY)] = 1
+    assert connection.frame(frame) == {}
+    service.take_stereo(camera, _stereo_pair(220, 110), 90.0)
+    assert connection.frame(frame) == {}
+    assert service.shown_image_count() == start + 1
+    assert _main_level(service.phone_view().image) == 50
+
+
 def test_the_phone_shows_the_left_eye_of_the_stereo_camera(socket_path: Path, connect: Callable[..., TeleopConnection]):
     with _stereo_trial(socket_path, connect) as (service, _):
         view = service.phone_view()
@@ -5285,6 +5308,59 @@ def test_touch_sends_the_image_at_each_button_press_even_when_the_video_advances
 
 
 @needs_node
+def test_immediate_restart_uses_the_first_grip_after_a_service_stop():
+    result = _run_page_module(
+        'core.js',
+        _PHONE
+        + """
+        state.touch_grip = .8;
+        await start();
+        await step({control: true, shown_image_count: 2});
+        get('openGrip').onpointerdown(point(1, 0));
+        const stale = await step({shown_image_count: 3});
+        const off = await step({control: false, shown_image_count: 4});
+        get('btnA').onpointerdown(point(2, 0));
+        now += 33;
+        tick();
+        const restarted = sent.at(-1);
+        await step({control: true, shown_image_count: 5});
+        get('openGrip').onpointerdown(point(3, 0));
+        const opened = await step({shown_image_count: 6});
+        console.log(JSON.stringify({stale, off, restarted, opened}));
+        """,
+        [],
+    )
+    assert result['stale']['buttons'][Button.TRIGGER] == 0
+    assert result['off']['buttons'][Button.TRIGGER] == result['restarted']['buttons'][Button.TRIGGER] == 0.8
+    assert result['restarted']['presses'][Button.A] == 1
+    assert result['opened']['buttons'][Button.TRIGGER] == 0
+
+
+@needs_node
+@pytest.mark.parametrize('grip', [0.0, 0.2, 0.8, 1.0])
+def test_pressing_the_displayed_grip_handle_does_not_move_the_gripper(grip: float):
+    result = _run_page_module(
+        'core.js',
+        _PHONE
+        + f'state.touch_grip = {grip};'
+        + """
+        await start();
+        await step({control: true, shown_image_count: 2});
+        const x = parseFloat(get('sliderHandle').style.left);
+        get('gripSlider').onpointerdown(point(1, x));
+        const held = await step({shown_image_count: 3});
+        get('gripSlider').onpointermove(point(1, 15));
+        const open = await step({shown_image_count: 4});
+        get('gripSlider').onpointermove(point(1, 85));
+        const closed = await step({shown_image_count: 5});
+        console.log(JSON.stringify([held, open, closed]));
+        """,
+        [],
+    )
+    assert [sample['buttons'][Button.TRIGGER] for sample in result] == pytest.approx([grip, 0, 1])
+
+
+@needs_node
 def test_touch_cannot_engage_before_the_first_grip_reading():
     result = _run_page_module(
         'core.js',
@@ -5415,6 +5491,44 @@ def test_a_give_up_press_during_a_video_stall_cannot_answer_when_video_recovers_
     assert result['buttons'][Button.STICK] == 1
     assert result['touch']['image'] == 2
     assert result['touch']['cancel_image'] is None
+
+
+@needs_node
+@pytest.mark.parametrize('frozen', [True, False])
+def test_a_give_up_hold_survives_one_frame_per_second_while_control_is_off(frozen: bool):
+    result = _run_page_module(
+        'core.js',
+        _PHONE
+        + f'const frozen = {json.dumps(frozen)};'
+        + """
+        await start();
+        if (frozen) for (let i = 0; i < 8; i++) await step();
+        const baseline = sent.at(-1);
+        get('btnCancel').onpointerdown(point(1, 0));
+        const held = [];
+        for (let i = 0; i < 24; i++) {
+          if (i % 8 === 2) state.shown_image_count++;
+          held.push(await step());
+        }
+        get('btnCancel').onpointerup(point(1, 0));
+        const released = await step({shown_image_count: 5});
+        console.log(JSON.stringify({baseline, held, released}));
+        """,
+        [],
+    )
+    buttons = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    controls = ControlMap(1.0)
+    baseline = result['baseline']
+    controls.observe(buttons.sample(ControllerButtons(tuple(baseline['buttons']), tuple(baseline['presses']))), 0)
+    events = []
+    for i, sample in enumerate(result['held'], 1):
+        assert sample is not None and sample['position'] == baseline['position']
+        assert sample['buttons'][Button.STICK] == 1
+        assert sample['touch']['cancel_image'] == (None if frozen else 1)
+        pressed = ControllerButtons(tuple(sample['buttons']), tuple(sample['presses']))
+        events.extend(controls.events(buttons.sample(pressed), i * 125_000_000))
+    assert events == [Event.GIVE_UP]
+    assert result['released']['buttons'][Button.STICK] == 0
 
 
 @needs_node

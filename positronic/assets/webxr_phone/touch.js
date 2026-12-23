@@ -42,7 +42,7 @@ function gravity(event) {
 }
 
 export function startTouch({ signaling, sendControllers }, controls) {
-  const { controllerChannel, buttons, presses, setGrip, trigger, releaseAll, releaseSlider, fields, phases } = controls;
+  const { controllerChannel, buttons, presses, setGrip, trigger, cancel, releaseAll, releaseSlider, fields, phases } = controls;
   const get = id => document.getElementById(id);
   const root = get('touch'), video = root.querySelector('video'), notice = root.querySelector('.notice');
   if (!window.RTCPeerConnection || !video.requestVideoFrameCallback) {
@@ -251,7 +251,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
       interrupt();
     }
     polls.push({ count: next[fields.imageCount], requestAt });
-    if (!next[fields.control] && !driving && Number.isFinite(next[fields.grip])) {
+    if (next[fields.control] === false && Number.isFinite(next[fields.grip])) {
       sentGrip = next[fields.grip];
       setGrip(sentGrip);
     }
@@ -269,6 +269,9 @@ export function startTouch({ signaling, sendControllers }, controls) {
     const running = state[fields.phase] === phases.running;
     const image = liveImage(now);
     const stalled = running && image === null;
+    // Keep a continuous Give up hold through brief recoveries, with the image from the original press.
+    const givingUp = running && !driving && state[fields.control] === false && buttons[cancel] === 1;
+    const stopOnly = stalled || (givingUp && sending === 'giveUp');
     const previousChannel = channel;
     channel = activeChannel();
     const lostChannel = previousChannel !== null && previousChannel !== channel;
@@ -284,7 +287,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
     else if (!state[fields.shown]) pause = 'Touch needs a camera';
     else if (requested !== null) pause = 'Changing camera';
     // Each button sample carries a pose. Release the clutch before accepting a new Give up hold.
-    else if (stalled && (sending === 'controls' || waitingForOff || state[fields.control] !== false)) {
+    else if (stalled && ((sending === 'controls' && !givingUp) || waitingForOff || state[fields.control] !== false)) {
       pause = 'Paused · waiting for live video';
     } else if (waitingForOff || (state[fields.control] && (!state[fields.tracked] || sending === 'giveUp'))) {
       pause = 'Waiting for control to stop';
@@ -317,9 +320,9 @@ export function startTouch({ signaling, sendControllers }, controls) {
     right.touch = { trial: state[fields.trial], image, ...answerImages };
     sendControllers({ left: null, right });
     sentGrip = buttons[trigger];
-    sending = stalled ? 'giveUp' : 'controls';
-    get('btnA').disabled = !running || stalled || (!moving && !haveGrip);
-    get('btnB').disabled = stalled;
+    sending = stopOnly ? 'giveUp' : 'controls';
+    get('btnA').disabled = !running || stopOnly || (!moving && !haveGrip);
+    get('btnB').disabled = stopOnly;
     get('btnCancel').disabled = false;
   }
   setInterval(tick, 33);

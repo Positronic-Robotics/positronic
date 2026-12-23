@@ -874,8 +874,12 @@ class TeleopService:
                     or required & lost
                 ):
                     return
-            if answer is ReadyAnswer.READY and touch is None:
-                self._touch_trial = None
+            if answer is ReadyAnswer.READY:
+                if touch is None:
+                    self._touch_trial = None
+                else:
+                    # Only the mono feed carries delivery numbers. Buffered stereo pairs can outlive a stopped camera.
+                    self._stereo_camera = None
             self._ready = answer
         elif self._phase is Phase.RUNNING:
             answers = self._help is not None and self._help.request.kind is HelpKind.APPROVE
