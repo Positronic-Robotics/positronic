@@ -115,6 +115,8 @@ class SessionParams:
     ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
     session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
     ``remote`` says that the teleoperator is away from the computer of the service, so no notice shows there.
+    With ``tool_rotation``, while the headset shows the wrist camera of an arm, a turn of the hand turns that arm's
+    gripper about its own axes (`Tracker`). ``None`` takes the ``tool_rotation`` of the service.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -128,6 +130,7 @@ class SessionParams:
     takeover: bool = False
     stereo_camera: str | None = None
     remote: bool = False
+    tool_rotation: bool | None = None
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -141,6 +144,8 @@ class SessionParams:
             raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
         if not isinstance(self.remote, bool):
             raise ValueError(f'remote must be a boolean, got {self.remote!r}')
+        if self.tool_rotation is not None and not isinstance(self.tool_rotation, bool):
+            raise ValueError(f'tool_rotation must be a boolean or null, got {self.tool_rotation!r}')
         if self.takeover and self.operator_position is None:
             raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
