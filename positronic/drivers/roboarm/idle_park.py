@@ -40,6 +40,11 @@ class IdleTimer:
         return self._since is not None and park_after_s is not None and now - self._since >= park_after_s
 
 
+def stops_idle_park(park_on: bool, grip: float | None, request: object | None) -> bool:
+    """Whether a tick stops an idle park: ``park_on`` off, a ``grip`` for the fingers, or a ``request`` for the arm."""
+    return not park_on or grip is not None or request is not None
+
+
 class ParkingArm(pimm.ControlSystem):
     """An arm driver that parks its arm at rest when its run ends, and after ``park_after_idle_s`` with no command
     while ``idle_park_on`` is on. Each driver moves its own arm to rest.
