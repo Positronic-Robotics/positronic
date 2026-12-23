@@ -46,4 +46,10 @@ The meta of a camera, for example its camera matrix, travels on ask too. A polic
 `keys.camera_meta_of(camera)`, for example `camera_meta.exterior`. The episode statics hold the same meta under the key
 of the camera. It is not a recorded signal.
 
-The recording stores each output as a signal of its own, at the time of its frame.
+The recording stores each driver output as a signal of its own, at the time of its frame.
+
+The harness reserves `keys.camera_delivery(image)` for the delivery number of each image.
+For example, `image.wrist.delivery` and `image.wrist.delivery_right` share a number when both images arrive together.
+If the right view comes on a separate port, its number advances only when that port delivers a new message.
+A new camera message advances it even if the pixels and the simulation time did not change. Repeated reads keep
+the number. This observation travels only on request. The recorder already stores one entry per delivery.

@@ -27,11 +27,13 @@ from platform_client.billing import (
     CouponRedemption,
     CreditExpiry,
     LedgerListResponse,
+    Pricing,
     PurchaseListResponse,
     PurchaseView,
 )
 from platform_client.boards import BoardRef
 from platform_client.catalog import EmbodimentListResponse, EvalListResponse, TaskListResponse
+from platform_client.enums import Executor, ListOrder, SubmissionStatus
 from platform_client.errors import PlatformError
 from platform_client.eval_plan import REVEAL_SECRETS, EvalPlan
 from platform_client.identity_providers import longest_register_timeout
@@ -42,6 +44,7 @@ from platform_client.ids import (
     OrgSlug,
     PurchaseId,
     ReportVersionId,
+    ShareId,
     SubmissionId,
 )
 from platform_client.leaderboards import (
@@ -71,6 +74,9 @@ from platform_client.requests import (
     LeaderboardQuery,
     RankingsQuery,
     RegisterRequest,
+    ShareCreateRequest,
+    ShareListQuery,
+    ShareRevokeRequest,
     SubmissionArtifactsQuery,
     SubmissionGetQuery,
     SubmissionInterimReportQuery,
@@ -94,6 +100,7 @@ from platform_client.responses import (
     SubmissionView,
     UserSettings,
 )
+from platform_client.shares import ShareListResponse, ShareView
 from platform_client.terms import (
     AcceptTermsRequest,
     Program,
@@ -280,6 +287,10 @@ class PlatformClient:
     def billing_account(self, org: OrgSlug) -> BillingAccount:
         return self._get(routes.BILLING_ACCOUNT, BillingAccount, query=BillingOrgQuery(org=org))
 
+    def pricing(self) -> Pricing:
+        """The public price list. It sends no key."""
+        return self._get(routes.PRICING_GET, Pricing, auth=Auth.NONE)
+
     def create_purchase(self, request: BillingPurchaseCreateRequest) -> PurchaseView:
         return self._post(routes.BILLING_PURCHASES_CREATE, request, PurchaseView)
 
@@ -287,10 +298,16 @@ class PlatformClient:
         return self._get(routes.BILLING_PURCHASES_GET, PurchaseView, query=BillingPurchaseGetQuery(id=purchase_id))
 
     def list_purchases(
-        self, org: OrgSlug, *, after: PurchaseId | None = None, limit: int = DEFAULT_PURCHASE_PAGE_SIZE
+        self,
+        org: OrgSlug,
+        *,
+        after: PurchaseId | None = None,
+        limit: int = DEFAULT_PURCHASE_PAGE_SIZE,
+        order: ListOrder | None = None,
     ) -> PurchaseListResponse:
-        """Read one history page. Pass its `next` as `after` until `next` is None."""
-        query = BillingPurchaseListQuery(org=org, after=after, limit=limit)
+        """Read one history page, oldest first. Pass its `next` as `after` until `next` is None. A platform older than
+        `order` ignores it."""
+        query = BillingPurchaseListQuery(org=org, after=after, limit=limit, order=order)
         return self._get(routes.BILLING_PURCHASES_LIST, PurchaseListResponse, query=query)
 
     def list_ledger(self, org: OrgSlug, *, before: int | None = None, limit: int | None = None) -> LedgerListResponse:
@@ -317,11 +334,22 @@ class PlatformClient:
         return self._post(routes.SUBMISSIONS_RESOLVE, plan, ResolvedPlan)
 
     def list_submissions(
-        self, *, after: SubmissionId | None = None, limit: int | None = None
+        self,
+        *,
+        after: SubmissionId | None = None,
+        limit: int | None = None,
+        order: ListOrder | None = None,
+        search: str | None = None,
+        status: list[SubmissionStatus] | None = None,
+        kind: Executor | None = None,
     ) -> SubmissionListResponse:
         """One page of the caller's submissions, oldest first — or every user's, for an admin or
-        service principal. Pass a page's `next` as `after` for the page after it."""
-        query = SubmissionListQuery(after=after, limit=limit)
+        service principal. Pass a page's `next` as `after` for the page after it.
+
+        `search`, `status` and `kind` keep the runs that match each of them (`SubmissionListQuery`). A platform older
+        than a filter or than `order` ignores it.
+        """
+        query = SubmissionListQuery(after=after, limit=limit, order=order, search=search, status=status, kind=kind)
         return self._get(routes.SUBMISSIONS_LIST, SubmissionListResponse, query=query)
 
     # The view is a discriminated union rather than a model, so it validates through an adapter.
@@ -397,6 +425,24 @@ class PlatformClient:
                 response.status_code, f'{file.host} answered HTTP {response.status_code} for a file of the replay'
             )
         return response.content
+
+    def create_share(self, request: ShareCreateRequest) -> ShareView:
+        """Make a link that opens a page of a run for a person with no account. The caller is a member of the
+        organization of the run. After a 502, a 503 or no answer, send the same `request` again."""
+        return self._post(routes.SHARES_CREATE, request, ShareView)
+
+    def list_shares(
+        self, submission_id: SubmissionId | None = None, *, after: ShareId | None = None, limit: int | None = None
+    ) -> ShareListResponse:
+        """One page of the share links of the caller's organizations, newest first, or of one submission. Pass its
+        `next` as `after` until `next` is None."""
+        query = ShareListQuery(submission_id=submission_id, after=after, limit=limit)
+        return self._get(routes.SHARES_LIST, ShareListResponse, query=query)
+
+    def revoke_share(self, share: ShareId) -> ShareView:
+        """Close a share link. The answer is `revoked` after the platform confirms that the link opens nothing. After a
+        502 or a 503 the link can still open: call this again."""
+        return self._post(routes.SHARES_REVOKE, ShareRevokeRequest(id=share), ShareView)
 
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
         return self._post(routes.SUBMISSIONS_CANCEL, request, CancelResponse)

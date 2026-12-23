@@ -23,7 +23,13 @@ from positronic.dataset.episode import EpisodeWriter
 from positronic.dataset.serializers import Serializer, expand_suffixed
 from positronic.drivers.camera import CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import (
+    COMMAND_EMITTED_WALL,
+    HARNESS_STEP,
+    HARNESS_WALL,
+    HARNESS_WORLD,
+    is_joint_request,
+)
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES, WORKSPACE_BOUNDS
@@ -548,6 +554,7 @@ class Harness(pimm.ControlSystem):
             )
         self._recording_period_ns = round(1e9 / recording_hz)
         self._writer: EpisodeWriter | None = None
+        self._recording_started_wall_ns: int
         self._recorded_signals: set[str] = set()
         # The privileged inputs read in this episode. A receiver can hold a message across episodes, so the first
         # read records it even when it is not updated.
@@ -561,6 +568,7 @@ class Harness(pimm.ControlSystem):
         self._ending_fault: DeviceFault | None = None
         # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
         self._frame_ns_by_signal: dict[str, int] = {}
+        self._camera_delivery = 0
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
         # The count of the steps that the policy gave in this episode, which each sample has on ``HARNESS_STEP``. It
@@ -748,6 +756,17 @@ class Harness(pimm.ControlSystem):
             self._append(values, timestamps, timing)
         return values
 
+    def _number_camera_outputs(self, values: dict[str, Any]) -> None:
+        """Give each image from one grab the same number. An independent port advances on its own."""
+        self._camera_delivery += 1
+        for image in tuple(values):
+            if keys.camera_of(image) is None:
+                continue
+            delivery = keys.camera_delivery(image)
+            if delivery in values:
+                raise ValueError(f'The camera output {delivery!r} is reserved for the delivery number')
+            values[delivery] = self._camera_delivery
+
     def _time_frame(
         self, name: str, stamps: pimm.Time, emitted_ns: int | None, step_ms: dict[str, float] | None
     ) -> None:
@@ -770,6 +789,33 @@ class Harness(pimm.ControlSystem):
             self._telemetry.frame_read(wait_ms)
         if driver_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = driver_ms
+
+    def _is_new_privileged_sample(self, name: str, message: pimm.Message) -> bool:
+        if is_joint_request(name):
+            # A manual or unrecorded command can reach the driver after the next recording starts.
+            sent = message.time.get(COMMAND_EMITTED_WALL)
+            return message.updated and sent is not None and sent > self._recording_started_wall_ns
+        return message.updated or name not in self._read_privileged
+
+    def _sample_privileged(
+        self, name: str, message: pimm.Message, timing: Callable[[], AbstractContextManager[object]]
+    ) -> None:
+        """Record a new message of the privileged input ``name``, or count the error it carries and time how long it
+        holds one."""
+        first_read = message.updated or name not in self._read_privileged
+        is_new_sample = self._is_new_privileged_sample(name, message)
+        self._read_privileged.add(name)
+        assert self._clock is not None, 'an episode records only inside run'
+        now_ns = self._clock.now_ns()
+        if isinstance(message.data, pimm.SignalError):
+            self._privileged_fault_since_ns.setdefault(name, now_ns)
+            if first_read:
+                self._privileged_faults[name] = self._privileged_faults.get(name, 0) + 1
+            return
+        if (since_ns := self._privileged_fault_since_ns.pop(name, None)) is not None:
+            self._privileged_fault_ns[name] = self._privileged_fault_ns.get(name, 0) + now_ns - since_ns
+        if is_new_sample:
+            self._convert_and_record(name, message, None, timing=timing)
 
     def _sample(
         self,
@@ -796,27 +842,16 @@ class Harness(pimm.ControlSystem):
                 if is_frame:
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
-                    self._obs_by_signal[name] = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    values = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    if keys.camera_of(name) is not None:
+                        self._number_camera_outputs(values)
                     if is_frame and emitted_ns is not None:
                         self._frame_ns_by_signal[name] = emitted_ns
+                    self._obs_by_signal[name] = values
         if self._writer is not None:
             for name, receiver in self.privileged.items():
-                message = receiver.read()
-                if message is None:
-                    continue
-                first_read = message.updated or name not in self._read_privileged
-                self._read_privileged.add(name)
-                assert self._clock is not None, 'an episode records only inside run'
-                now_ns = self._clock.now_ns()
-                if isinstance(message.data, pimm.SignalError):
-                    self._privileged_fault_since_ns.setdefault(name, now_ns)
-                    if first_read:
-                        self._privileged_faults[name] = self._privileged_faults.get(name, 0) + 1
-                    continue
-                if (since_ns := self._privileged_fault_since_ns.pop(name, None)) is not None:
-                    self._privileged_fault_ns[name] = self._privileged_fault_ns.get(name, 0) + now_ns - since_ns
-                if first_read:
-                    self._convert_and_record(name, message, None, timing=timing)
+                if (message := receiver.read()) is not None:
+                    self._sample_privileged(name, message, timing)
 
     def read_obs(self, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
         """Read sensors, reusing each signal's serialized fields until a new message arrives. Leave out every pose
@@ -994,6 +1029,7 @@ class Harness(pimm.ControlSystem):
                         writer = dataset.new_episode()
                         self._writer = writer.__enter__()
                         stack.push(telemetry.traced(telemetry_keys.SPAN_RECORD_IO)(writer.__exit__))
+                        self._recording_started_wall_ns = self._record_time()[EMITTED_WALL]
                 yield
         finally:
             self._writer = None

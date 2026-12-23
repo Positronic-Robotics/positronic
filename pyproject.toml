@@ -46,12 +46,12 @@ dependencies = [
     # (.github/workflows/release.yaml). Pinned exactly, because that package guarantees no
     # backwards compatibility: a floating requirement would let a fresh install of THIS release
     # resolve a contract it was never built against.
-    "positronic-platform-client==0.47.77",
+    "positronic-platform-client==0.47.79",
     # The client side of every wire and the facts both ends share. A workspace member in a clone;
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
     "positronic-wire[websocket,grpc]==0.12.13",
-    "positronic-model-server[websocket,grpc]==0.3.25",
+    "positronic-model-server[websocket,grpc]==0.4.0",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
     "positronic-eval-vocabulary==0.7.8",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
@@ -101,7 +101,7 @@ hardware = [
 franka = [
     "positronic-franka>=0.12.22; sys_platform == 'linux'",
     # The arm model that a guard of the arm needs, and the FR3 joint speed curve of the torque loop reference.
-    "shared-kinematics>=0.1.10",
+    "shared-kinematics>=0.1.13",
 ]
 # The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
 # needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
@@ -144,13 +144,13 @@ lance = [
 yam = [
     "i2rt",  # i2rt YAM arm: joint-space position-PD + gravity-comp over CAN; not on PyPI, see [tool.uv.sources]
     # The arm model that the YAM guard needs, and the joint stream of the YAM driver.
-    "shared-kinematics>=0.1.12",
+    "shared-kinematics>=0.1.13",
 ]
 trossen = [
     # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
     "trossen-arm>=1.11,<1.12",
     # The arm model that the Trossen guard needs, and the range brake of the gripper.
-    "shared-kinematics>=0.1.10",
+    "shared-kinematics>=0.1.13",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
@@ -194,7 +194,7 @@ dev = [
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
     "positronic[scenes]",  # the type check reads the scene builder's imports
-    "shared-kinematics>=0.1.12",  # the guard tests build the arm models
+    "shared-kinematics>=0.1.13",  # the guard tests build the arm models
 ]
 
 [tool.uv.workspace]

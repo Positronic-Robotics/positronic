@@ -32,7 +32,13 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAMERA_MATRIX, CAMERAS, CAPTURE_TIME, HANDOFF_TIME, CameraFrame
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import (
+    COMMAND_EMITTED_WALL,
+    HARNESS_STEP,
+    HARNESS_WALL,
+    HARNESS_WORLD,
+    REQUESTED_JOINTS,
+)
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointPosition, from_wire, to_wire
@@ -218,7 +224,8 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     step()
     first, now, tick = calls[-1]
     assert now == tick == 0
-    assert set(first) == {keys.WRIST_IMAGE, POSITION, keys.DESCRIPTOR}
+    delivery = keys.camera_output(keys.WRIST_IMAGE, keys.DELIVERY)
+    assert set(first) == {keys.WRIST_IMAGE, POSITION, keys.DESCRIPTOR, delivery}
     assert first[keys.DESCRIPTOR] == 'test'
     np.testing.assert_array_equal(first[keys.WRIST_IMAGE], [1, 2])
     assert all(serializer.call_count == 1 for serializer in serializers.values())
@@ -226,6 +233,12 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     step()
     assert calls[-1][0][keys.WRIST_IMAGE] is first[keys.WRIST_IMAGE]
     assert all(serializer.call_count == 1 for serializer in serializers.values())
+    assert calls[-1][0][delivery] == first[delivery]
+    emitters[keys.WRIST_IMAGE].emit(frame)
+    step()
+    repeated = calls[-1][0]
+    np.testing.assert_array_equal(repeated[keys.WRIST_IMAGE], first[keys.WRIST_IMAGE])
+    assert repeated[delivery] > first[delivery]
 
     frame[:] = [4, 5]
     emitters[keys.WRIST_IMAGE].emit(frame)
@@ -235,14 +248,14 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     assert current[POSITION] == 3
     np.testing.assert_array_equal(current[keys.WRIST_IMAGE], [4, 5])
     np.testing.assert_array_equal(first[keys.WRIST_IMAGE], [1, 2])
-    assert serializers[keys.WRIST_IMAGE].call_count == 2
+    assert serializers[keys.WRIST_IMAGE].call_count == 3
     assert serializers[POSITION].call_count == 1
 
     cast(VirtualClock, world.clock).advance_to_ns(1_000_000)
     step()
     assert calls[-1][1:] == (1_000_000, 1)
     assert calls[-1][0][keys.WRIST_IMAGE] is current[keys.WRIST_IMAGE]
-    assert serializers[keys.WRIST_IMAGE].call_count == 2
+    assert serializers[keys.WRIST_IMAGE].call_count == 3
     assert serializers[POSITION].call_count == 1
 
 
@@ -2342,6 +2355,24 @@ def _camera_frame(grab: int) -> CameraFrame:
     return CameraFrame.lazy_init_outputs(np.full((2, 4, 3), grab, np.uint8), outputs, None)
 
 
+def test_an_independent_camera_output_keeps_its_delivery_when_only_the_primary_updates():
+    primary = keys.EXTERIOR_IMAGE
+    right = keys.camera_output(primary, keys.RIGHT_VIEW)
+    image = np.zeros((2, 4, 3), dtype=np.uint8)
+    with _episode_ports(observed=(primary, right)) as h:
+        h.observation.emit(1)
+        h.device_observations[primary].emit(image)
+        h.device_observations[right].emit(image)
+        first = h.harness.read_obs(frozenset(), {})
+        h.device_observations[primary].emit(image)
+        second = h.harness.read_obs(frozenset(), {})
+        h.device_observations[right].emit(image)
+        third = h.harness.read_obs(frozenset(), {})
+    main_id, right_id = keys.camera_delivery(primary), keys.camera_delivery(right)
+    assert first[main_id] < second[main_id] == third[main_id]
+    assert first[right_id] == second[right_id] < third[right_id]
+
+
 def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamps_them_with_one_time():
     class EveryTenMs(Policy):
         def __init__(self) -> None:
@@ -2368,6 +2399,8 @@ def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamp
 
     outputs = (keys.RIGHT_VIEW, OTHER_OUTPUT)
     names = (keys.EXTERIOR_IMAGE, *(keys.camera_output(keys.EXTERIOR_IMAGE, output) for output in outputs))
+    for obs in policy.observations:
+        assert len({obs[keys.camera_delivery(name)] for name in names}) == 1
     grabs = [[obs[name] for name in names] for obs in policy.observations]
     layout = [((2, 4, 3), np.uint8), ((1, 2, 3), np.uint8), ((3,), np.uint16)]
     assert [[(array.shape, array.dtype) for array in grab] for grab in grabs] == [layout] * 4
@@ -2999,6 +3032,32 @@ def test_held_privileged_error_counts_once_and_to_the_end_of_each_episode():
             assert [data.tolist() for name, data, _ in episode.records if name == GROUND_TRUTH] == [[7]]
             assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{DEPTH}'] == 1
             assert episode.static[f'{policy_keys.PRIVILEGED_FAULT_NS}.{DEPTH}'] == 9 * FRAME_NS
+
+
+def test_the_recorder_skips_a_late_manual_request_and_a_request_without_a_command_time() -> None:
+    signal = keys.arm_signal(REQUESTED_JOINTS, 'left')
+    with _episode_ports(privileged=(signal, GROUND_TRUTH)) as h:
+        h.commands.forward, commands = h.world.local_pipe()
+        h.manual.emit({MOTOR: 3})
+        next(h.loop)
+        manual = pimm.read_updated(commands)
+        assert manual is not None and manual.data == 3
+
+        h.observation.emit(0)
+        h.privileged[GROUND_TRUTH].emit(42)
+        answer = h.caller(Rollout(Task('Wait', None), Hold(), h.dataset))
+        next(h.loop)
+        h.privileged[signal].emit(3, time=pimm.Time(**{COMMAND_EMITTED_WALL: manual.time[EMITTED_WALL]}))
+        h.world.clock.advance_to_ns(1_000_000)
+        next(h.loop)
+        h.privileged[signal].emit(4)
+        h.done.emit({eval_keys.SUCCESS: True})
+        next(h.loop)
+
+        assert answer.done() and answer.result()[eval_keys.SUCCESS]
+        records = h.dataset.episodes[0].records
+        assert all(name != signal for name, _, _ in records)
+        assert [data for name, data, _ in records if name == GROUND_TRUTH] == [42]
 
 
 def test_disabled_recording_does_not_read_privileged_data_or_add_sampling_wakeups():
