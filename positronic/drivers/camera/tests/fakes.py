@@ -1,8 +1,15 @@
-"""A fake vendor extension unit of a ZED, which `fcntl.ioctl` reaches in the place of the camera."""
+"""A fake vendor extension unit of a ZED, which `fcntl.ioctl` reaches in the place of the camera, and a recorder of
+stereo frames."""
 
 import ctypes
+import typing
 
-from positronic.drivers.camera import zed_isp
+import numpy as np
+
+import pimm
+from positronic import keys
+from positronic.drivers.camera import CameraFrame, zed_isp
+from positronic.tests.testing_coutils import RecordingEmitter
 
 
 class FakeExtensionUnit:
@@ -51,3 +58,16 @@ class FakeExtensionUnit:
             data[17 : 17 + len(self._answer)] = self._answer
             ctypes.memmove(query.data, bytes(data), len(data))
         return 0
+
+
+class StereoCopies(RecordingEmitter):
+    """A `RecordingEmitter` that keeps a copy of the two views of each stereo frame, as a shared memory reader does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.views: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def _emit(self, data: typing.Any, time: pimm.Time) -> None:
+        super()._emit(data, time)
+        if isinstance(data, CameraFrame):
+            self.views.append((data.array.copy(), data.outputs[keys.RIGHT_VIEW].copy()))
