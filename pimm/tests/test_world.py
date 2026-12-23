@@ -2699,17 +2699,15 @@ def test_one_waiter_at_a_time_holds_the_pipe_lock_of_a_dead_parent():
     lock, held = _PipeLock(mp.get_context('spawn'), parent_pid=-1), threading.Lock()
     lock.__enter__()  # the hold that the dead parent never releases
 
-    def is_only_holder() -> bool:
+    def hold_alone() -> None:
         with lock:
-            alone = held.acquire(blocking=False)
+            assert held.acquire(blocking=False), 'both waiters hold the lock'
             time.sleep(0.2)
-            if alone:
-                held.release()
-            return alone
+            held.release()
 
     with ThreadPoolExecutor(2) as pool:
-        waiters = [pool.submit(is_only_holder) for _ in range(2)]
-        assert [waiter.result(timeout=10) for waiter in waiters] == [True, True]
+        for waiter in [pool.submit(hold_alone) for _ in range(2)]:
+            waiter.result(timeout=10)
 
 
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:
