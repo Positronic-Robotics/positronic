@@ -1,5 +1,6 @@
 import errno
 import logging
+import time
 from abc import abstractmethod
 from collections.abc import Generator
 from dataclasses import dataclass, field
@@ -14,11 +15,13 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
+from positronic.drivers.camera import CAPTURE_TIME, FRAME_NUMBER, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 
 with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
     # `linuxpy` is in the `hardware` extra, which the type check venv does not install.
     from linuxpy.video.device import (  # pyright: ignore[reportMissingImports]
+        BufferFlag,
         Device,
         Frame,
         PixelFormat,
@@ -37,6 +40,8 @@ class _Stream:
     capture: VideoCapture
     # The time by which the open must send its first image.
     first_image_by: float
+    # The frame number of sequence number 0, because V4L2 restarts the sequence at each open.
+    first_frame_number: int
     decoders: dict[str, av.CodecContext] = field(default_factory=dict)
     image_at: float | None = None
 
@@ -89,6 +94,7 @@ class V4l2Camera(pimm.ControlSystem):
         # The open that a run holds. Built in `run`, so the instance stays picklable.
         self._stream: _Stream | None = None
         self._error: DeviceFault | None = None
+        self._next_frame_number = 0
 
     @abstractmethod
     def _device_node(self) -> Path:
@@ -133,7 +139,12 @@ class V4l2Camera(pimm.ControlSystem):
             self._close(capture, device)
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} did not open: {e}'))
             return
-        self._stream = _Stream(device, capture, first_image_by=clock.now() + self.FIRST_FRAME_SEC)
+        self._stream = _Stream(
+            device,
+            capture,
+            first_image_by=clock.now() + self.FIRST_FRAME_SEC,
+            first_frame_number=self._next_frame_number,
+        )
         self._error = None
 
     def _set_controls(self, device: Device) -> None:
@@ -175,9 +186,21 @@ class V4l2Camera(pimm.ControlSystem):
         image = data.reshape((frame.height, frame.width, bytes_per_pixel))
         return [self._rgb_image(image, frame.pixel_format)]
 
-    def _frame_time(self, frame) -> pimm.Time | None:
-        """The times that the camera gives ``frame``, or None, so that each image carries only its emit time."""
-        return None
+    def _frame_number(self, stream: _Stream, frame: Frame) -> int:
+        return stream.first_frame_number + frame.buff.sequence
+
+    def _frame_time(self, frame: Frame) -> pimm.Time:
+        """The number of ``frame``, and its capture time and the hand-off now, both on the host's monotonic clock.
+
+        A frame that the kernel stamps on no known clock has its number only.
+        """
+        assert self._stream is not None, 'a frame comes from an open camera'
+        number = self._frame_number(self._stream, frame)
+        if frame.flags & BufferFlag.TIMESTAMP_MASK != BufferFlag.TIMESTAMP_MONOTONIC:
+            return pimm.Time(**{FRAME_NUMBER: number})
+        stamp = frame.buff.timestamp
+        capture_ns = stamp.secs * 1_000_000_000 + stamp.usecs * 1_000
+        return pimm.Time(**{FRAME_NUMBER: number, CAPTURE_TIME: capture_ns, HANDOFF_TIME: time.monotonic_ns()})
 
     def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
         """The RGB image of the raw ``image``, which holds 2 bytes a pixel for packed YUV and 3 bytes else."""
@@ -204,6 +227,8 @@ class V4l2Camera(pimm.ControlSystem):
         except OSError as e:
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} is lost: {e}'))
             return
+        if frame is not None:
+            self._next_frame_number = self._frame_number(stream, frame) + 1
         for image in [] if frame is None else self._images(stream, frame):
             self._send(image, frame)
             stream.image_at = clock.now()

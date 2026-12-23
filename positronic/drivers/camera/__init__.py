@@ -11,6 +11,10 @@ from positronic import keys
 # Two instants of a frame on the camera's own clock: when the sensor took it, and when the driver sent it.
 CAPTURE_TIME = 'camera.capture'
 HANDOFF_TIME = 'camera.handoff'
+# The number of a frame in the count of its V4L2 driver. A gap of n is n frames that the driver counted and the camera
+# system did not send. The count goes on after a reopen, which does not count the frames lost while the camera was
+# away.
+FRAME_NUMBER = 'camera.frame_number'
 # The meta of each camera of a rig, keyed by its image signal, in the statics of each episode.
 CAMERAS = 'cameras'
 # The 3x3 camera matrix of the image that a camera sends, in the meta of the camera.

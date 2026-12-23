@@ -15,8 +15,9 @@ import pytest
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from pimm.tests.testing import MockClock, wire_call
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import linux_video
+from positronic.drivers.camera import CAPTURE_TIME, FRAME_NUMBER, HANDOFF_TIME, linux_video
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.tests.testing_coutils import RecordingEmitter
@@ -41,6 +42,13 @@ class PixelFormat(enum.Enum):
     MJPEG = 'MJPG'
 
 
+class BufferFlag(enum.IntFlag):
+    TIMESTAMP_UNKNOWN = 0x0
+    TIMESTAMP_MONOTONIC = 0x2000
+    TIMESTAMP_COPY = 0x4000
+    TIMESTAMP_MASK = 0xE000
+
+
 class V4L2Error(Exception):
     """The error ``linuxpy`` raises for a request that the device does not support."""
 
@@ -51,6 +59,8 @@ class FakeCamera:
     An open takes ``open_sec``. A device opened before the camera left stays dead. A device opened by
     ``frames_stop_at`` sends no frame from then on. A device sends a frame each ``frame_interval`` seconds from its
     open: the next packet of its own entry in ``streams``, or else ``frame_bytes`` grey bytes in ``pixel_format``.
+    The device counts the frames in ``dropped``, by their number since its open, and does not send them. Each frame
+    has ``flags``, and the time of ``clock`` as its time.
     A camera with ``can_capture`` false is a node with no capture capability, whose capture refuses to open.
     """
 
@@ -66,11 +76,14 @@ class FakeCamera:
         open_sec: float = 0.0,
         streams: tuple[list[bytes], ...] = (),
         can_capture: bool = True,
+        dropped: frozenset[int] = frozenset(),
+        flags: BufferFlag = BufferFlag.TIMESTAMP_MONOTONIC,
     ):
         self.clock = clock
         self.lost_at, self.back_at, self.frames_stop_at = lost_at, back_at, frames_stop_at
         self.frame_bytes, self.pixel_format, self.frame_interval = frame_bytes, pixel_format, frame_interval
         self.open_sec, self.streams, self.can_capture = open_sec, streams, can_capture
+        self.dropped, self.flags = dropped, flags
         self.devices: list[FakeDevice] = []
 
     def is_away(self) -> bool:
@@ -93,6 +106,7 @@ class FakeDevice:
         self.format: tuple | None = None
         self.fps: int | None = None
         self._last_frame_at = -NEVER
+        self._frames = 0
 
     def open(self) -> None:
         if self.camera.is_away():
@@ -119,13 +133,27 @@ class FakeDevice:
         if stopped or now - self._last_frame_at < self.camera.frame_interval:
             return None
         self._last_frame_at = now
+        sequence = self._frames
+        self._frames += 1
+        if sequence in self.camera.dropped:
+            return None
         if self.packets is not None:
             data = next(self.packets, None)
             if data is None:
                 return None
         else:
             data = np.full(self.camera.frame_bytes, GREY, dtype=np.uint8).tobytes()
-        return types.SimpleNamespace(data=data, width=WIDTH, height=HEIGHT, pixel_format=self.camera.pixel_format)
+        time_us = round(now * 1_000_000)
+        return types.SimpleNamespace(
+            data=data,
+            width=WIDTH,
+            height=HEIGHT,
+            pixel_format=self.camera.pixel_format,
+            flags=self.camera.flags,
+            buff=types.SimpleNamespace(
+                sequence=sequence, timestamp=types.SimpleNamespace(secs=time_us // 1_000_000, usecs=time_us % 1_000_000)
+            ),
+        )
 
 
 class FakeCapture:
@@ -152,6 +180,7 @@ def _camera(monkeypatch, fake: FakeCamera, frames: RecordingEmitter) -> linux_vi
     monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
     monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
     monkeypatch.setattr(linux_video, 'V4L2Error', V4L2Error)
+    monkeypatch.setattr(linux_video, 'BufferFlag', BufferFlag)
     camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'YUYV')
     assert isinstance(camera.frame, pimm.ControlSystemEmitter)
     camera.frame._bind(frames, clock=fake.clock)
@@ -220,6 +249,56 @@ def test_each_yuyv_frame_is_sent_as_an_rgb_image_that_the_recorder_reads(monkeyp
     assert np.ptp(stored) == 0 and abs(int(stored[0, 0, 0]) - GREY) <= 2
     (device,) = fake.devices
     assert device.format == ('capture', WIDTH, HEIGHT, 'YUYV') and device.fps == FPS
+
+
+def _image_times(frames: RecordingEmitter) -> list[pimm.Time]:
+    return [stamp for stamp, data in frames.emitted if not isinstance(data, pimm.SignalError)]
+
+
+def test_a_frame_number_that_the_device_skips_is_a_gap_in_the_frame_index_of_the_saved_episode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    loop = _camera(monkeypatch, FakeCamera(clock, dropped=frozenset({3})), frames).run(StopFlag(), clock)
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        for _ in range(5):
+            image = Serializers.camera_images(_drive_to_next_image(loop, clock, frames))
+            episode.append('image.wrist', image, _image_times(frames)[-1])
+
+    [saved] = LocalDataset(tmp_path)
+    signal = saved.signals['image.wrist']
+    assert list(signal.timestamps(FRAME_NUMBER)) == [0, 1, 2, 4, 5]
+    captures = np.array(signal.timestamps(CAPTURE_TIME))
+    # The driver polls, so each fake frame is up to one poll late.
+    np.testing.assert_allclose(np.diff(captures) * FPS / 1e9, [1, 1, 2, 1], atol=0.15)
+
+
+def test_the_frame_numbers_go_on_after_a_reopen(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
+    clock, frames = MockClock(), RecordingEmitter()
+    camera = _camera(monkeypatch, FakeCamera(clock, lost_at=LOST_AT, back_at=BACK_AT), frames)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=5.0)
+    sent = len(_images(frames))
+    _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + 0.5)
+
+    times = _image_times(frames)
+    assert 0 < sent < len(times)
+    assert [stamp[FRAME_NUMBER] for stamp in times] == list(range(len(times)))
+    assert times[sent][CAPTURE_TIME] - times[sent - 1][CAPTURE_TIME] > (BACK_AT - LOST_AT) * 1e9
+
+
+@pytest.mark.parametrize('flags', [BufferFlag.TIMESTAMP_UNKNOWN, BufferFlag.TIMESTAMP_COPY])
+def test_a_frame_whose_time_is_not_on_the_monotonic_clock_carries_its_number_and_no_capture_time(
+    monkeypatch: pytest.MonkeyPatch, flags: BufferFlag
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    loop = _camera(monkeypatch, FakeCamera(clock, flags=flags), frames).run(StopFlag(), clock)
+    _drive_to_next_image(loop, clock, frames)
+
+    [stamp] = _image_times(frames)
+    assert stamp[FRAME_NUMBER] == 0
+    assert CAPTURE_TIME not in stamp and HANDOFF_TIME not in stamp
 
 
 def test_the_camera_runs_opencv_on_one_thread(monkeypatch: pytest.MonkeyPatch):
