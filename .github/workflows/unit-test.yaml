@@ -92,9 +92,13 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      # A change to the roboarm drivers or guards runs every random seed of the arm-to-arm and Trossen follow tests;
+      # any other pull request runs the tests' default few seeds. The nightly workflow runs every seed.
       - name: Run tests (shard ${{ matrix.shard }}/2)
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
+          ARM_TO_ARM_SEEDS: ${{ needs.changes.outputs.yam == 'true' && '40' || '5' }}
+          TROSSEN_FOLLOW_SEEDS: ${{ needs.changes.outputs.yam == 'true' && '12' || '3' }}
         run: >-
           uv run --locked python -m utilities.shard_tests --shards 2 --shard ${{ matrix.shard }}
           --ignore positronic/drivers/roboarm/tests/test_yam.py
