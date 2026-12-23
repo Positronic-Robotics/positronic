@@ -490,6 +490,10 @@ class ArmGuard:
         the box: the step loses only its part into the side. With None, nothing limits the press. The press counts at
         the opening ``measured``, where the fingers are now. None is every opening: a pad that presses at one of them
         counts, so an old gripper report gives this.
+
+        The limit acts on the steps of the arm: it cuts a step that adds press over the cap, and takes off no press that
+        is there. Fingers that open at a tilt while the arm rests on a side can press harder than the cap, and the press
+        stays until the arm lifts or the fingers go back.
         """
         if spring is not None and self._press_cap is not None:
             target = self._capped(sent, read, target, spring, self._press_cap, measured)
