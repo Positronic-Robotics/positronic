@@ -131,7 +131,7 @@ These are the public codec classes exported by this package. Each name links to 
 | Codec | What it does | When to use it |
 |-------|--------------|----------------|
 | [`StateObservationCodec`](observation.py) | Concatenates fields into float32 vectors and carries the task prompt. | Build model state vectors from robot observations. |
-| [`SelectObservationFields`](observation.py) | Selects and renames literal input fields. Contributes no decoded commands. | Build an observation branch that runs beside an action decoder. |
+| [`SelectObservationFields`](observation.py) | Selects and renames literal input fields. Contributes no decoded commands. A field named in `optional` is left out when its source is absent. Every other field is required. `optional` publishes version 2. | Build an observation branch that runs beside an action decoder. |
 | [`ChangesOnly`](observation.py) | Encodes selected fields in full once, then includes each field when its value changes. | Reuse per-session values as described in [Stateful inference codecs](#stateful-inference-codecs). |
 | [`RenameObservationFields`](observation.py) | Renames literal top-level inference fields. Training columns and decoded actions pass through. | The model's inference input names differ from the training column names. |
 | [`PackFields`](observation.py) | Arranges model inputs and outputs and adds or removes batch dimensions. | Match the model’s field layout in either direction. |
@@ -192,7 +192,7 @@ that path back into model values, such as an RTC prefix.
 
 | Codec | What it does | When to use it |
 |-------|--------------|----------------|
-| [`TransformImages`](image.py) | Resizes RGB images and frame stacks with explicit dimensions and mode. | Limit upload size or match the model’s image preparation. |
+| [`TransformImages`](image.py) | Resizes RGB images and frame stacks with explicit dimensions and mode. `crop` cuts each frame to a `CropBox` first. | Limit upload size or match the model’s image preparation. |
 | [`EncodeImages`](image.py) | Inference: JPEG-encodes images recursively, selecting uint8 RGB arrays automatically. Supports explicit paths, JPEG quality and the encoder library. `JpegEncoder.OPENCV` encodes the images on parallel threads and publishes version 2. | Reduce network payload size with lossy image compression after preparing the model inputs. |
 | [`EncodeVideo`](image.py) | Encodes the image at each path as one H.264 access unit. The receiver decodes each stream in encoding order with `AnnexBDecoder`. | Send the camera images of a run to a server that keeps a decoder for each stream, such as the teleop service. |
 | [`EncodeDepth`](image.py) | Inference: sends uint16 depth images as 16-bit PNG, each fitted to its size as `image_observation` fits an image. Its `meta` states the depth keys as needs. | Send the depth of a camera to a model that takes depth. |
@@ -201,6 +201,8 @@ Choose `ResizeMode.BOUND` to shrink within bounds, `PAD` to fit and pad to the e
 `STRETCH` to resize exactly, allowing distortion. Bilinear is the default interpolation;
 `Resample.AREA` and `Resample.LINEAR` produce different pixels, so choose the filter to match the model.
 `Resample.LINEAR` is OpenCV bilinear with no antialiasing, the fastest filter, and publishes version 2.
+A `CropBox` gives the left, top, right and bottom edges in fractions of the frame width and height. `crop` publishes
+version 3.
 Each filter keeps the pixel centres: a point at `(u, v)` of a `w x h` image goes to
 `(w' / w * (u + 0.5) - 0.5, h' / h * (v + 0.5) - 0.5)` of the `w' x h'` image, before any `PAD` padding.
 [The `cameras` static](../../drivers/camera/README.md) applies this to a camera matrix.

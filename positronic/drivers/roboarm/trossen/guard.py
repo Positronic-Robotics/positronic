@@ -5,7 +5,7 @@ import numpy as np
 from positronic.drivers import vendor_import
 
 from .. import keys as roboarm_keys
-from ..guard import ArmGuard, Guard, WorkspaceBox, refuse_box_past_rest, shared_attachments, shared_box, shared_gripper
+from ..guard import ArmGuard, Guard, WorkspaceBox, refuse_box_past_rest, shared_arm, shared_box, shared_gripper
 from ..models import TROSSEN_REST_JOINTS, bundled_trossen_model
 
 _HINT = 'Re-run with the trossen extra:\n  uv run --locked --extra trossen ...\n'
@@ -21,17 +21,13 @@ class TrossenGuard(ArmGuard):
         with vendor_import('shared_kinematics', 'the Trossen guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        model = sk.load_arm(
+        self._model = shared_arm(
             bundled_trossen_model()[roboarm_keys.URDF],
             sk.arm_table('wxai'),
             shared_gripper('wxai_v0_follower', guard),
-            shared_attachments(guard.attachments),
-            gripper_self_pairs=guard.clip_self_collision,
+            guard.attachments,
+            clip_self_collision=guard.clip_self_collision,
         )
-        if not guard.clip_self_collision:
-            no_pairs = sk.SelfCollision([], [], model.self_collision.clearance)
-            model = sk.ArmModel(model.chain, model.bodies, no_pairs, model.base_pose)
-        self._model = model
         self.set_box(guard.box)
 
     def set_box(self, box: WorkspaceBox | None) -> None:

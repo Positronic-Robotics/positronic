@@ -178,7 +178,6 @@ class _Arm(DriverRun[command.CommandType]):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
         self._follow_tuning = follow
         self._follow: PoseFollow | None = None  # None while no stream of Cartesian targets runs
-        self._follow_cut_counted = False  # whether the guard counted a cut of the followed joints since a command
         self._stops = stops
         self.fingers = fingers
         self._guard = guard
@@ -525,17 +524,17 @@ class _Arm(DriverRun[command.CommandType]):
         the controller plans that move whole, and a gripper command can come on the way."""
         return target if self._guard is None else self._guard.clip(self._target, target)
 
-    def _guarded(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
-        """``_clipped`` for the target of a move that the arm takes, which the report of the guard keeps, and with
-        ``count`` counts."""
-        return target if self._guard is None else self._guard.commit(self._target, target, count=count)
+    def _guarded(self, target: np.ndarray, *, new_command: bool = True) -> np.ndarray:
+        """``_clipped`` for the target of a move that the arm takes: the report of the guard keeps it, and counts its
+        command once at each side that cuts it. ``new_command`` is False for a later target of the same command."""
+        return target if self._guard is None else self._guard.commit(self._target, target, new_command=new_command)
 
-    def _guarded_stream(self, target: np.ndarray, *, count: bool = True) -> np.ndarray:
+    def _guarded_stream(self, target: np.ndarray, *, new_command: bool = True) -> np.ndarray:
         """``_guarded`` for a streamed target, at the openings of the gripper move in flight: ``advance`` checks each
         step of the stream again."""
         if self._guard is None:
             return target
-        return self._guard.commit(self._target, target, count=count, opening=self._opening)
+        return self._guard.commit(self._target, target, new_command=new_command, opening=self._opening)
 
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
         return clip_to_range(joints, self._q_lower, self._q_upper)
@@ -550,9 +549,7 @@ class _Arm(DriverRun[command.CommandType]):
         # Composed before `_target_of`, which steps the anchor a delta is measured from, and kept only
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
-        asked = self._target_of(cmd)
-        self._wanted = self._guarded_stream(asked)
-        self._follow_cut_counted = not np.array_equal(self._wanted, asked)
+        self._wanted = self._guarded_stream(self._target_of(cmd))
         self._travel_to = goal
         self._goal_time = _STREAM_GOAL_TIME_S
         self._receipt = receipt
@@ -571,7 +568,7 @@ class _Arm(DriverRun[command.CommandType]):
         if last:
             self._travel_to = None
         try:
-            self._wanted = self._guarded_stream(self._target_of(command.CartesianPosition(goal)))
+            self._wanted = self._guarded_stream(self._target_of(command.CartesianPosition(goal)), new_command=False)
         # rules-allow: swallowed-error — a travel the arm cannot finish ends here, and the run outlives it
         except ValueError as exc:
             self._travel_to = None
@@ -579,12 +576,11 @@ class _Arm(DriverRun[command.CommandType]):
 
     def follow_on(self) -> None:
         """Follow the pose that a Cartesian stream last asked for one more tick, where a stream runs and no command
-        came. The guard counts the first cut of the followed joints since the last command."""
+        came."""
         if self._follow is None or self._anchor is None or self._goal_time != _STREAM_GOAL_TIME_S:
             return
         asked = self._within_limits(self._follow.step(self._anchor, self._target, False))
-        self._wanted = self._guarded_stream(asked, count=not self._follow_cut_counted)
-        self._follow_cut_counted |= not np.array_equal(self._wanted, asked)
+        self._wanted = self._guarded_stream(asked, new_command=False)
 
     def taking_control(
         self, until: float | None = None, while_faulted: Callable[[], None] = lambda: None

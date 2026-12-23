@@ -509,7 +509,9 @@ class Harness(pimm.ControlSystem):
     handles completions before advancing time, including unrestricted chains of calls at one instant.
 
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
-    them. Each pass resets the sampling deadline. Harness appends commands after emission and waits for writer
+    them. Each pass resets the sampling deadline. The episode statics count the error messages of each privileged
+    input under ``policy_keys.PRIVILEGED_FAULTS`` and the time it held an error under
+    ``policy_keys.PRIVILEGED_FAULT_NS``. Harness appends commands after emission and waits for writer
     finalization before answering the rollout. A rollout without a writer records nothing. Each pass of the episode
     loop moves the values that the policy records with ``runtime.record`` into the recording for at most
     ``LOG_DRAIN_BUDGET_NS``, and the episode end moves the rest. A ``done`` payload that names an item outside
@@ -554,7 +556,13 @@ class Harness(pimm.ControlSystem):
         self._writer: EpisodeWriter | None = None
         self._recording_started_wall_ns: int
         self._recorded_signals: set[str] = set()
-        self._recorded_privileged: set[str] = set()
+        # The privileged inputs read in this episode. A receiver can hold a message across episodes, so the first
+        # read records it even when it is not updated.
+        self._read_privileged: set[str] = set()
+        self._privileged_faults: dict[str, int] = {}
+        self._privileged_fault_ns: dict[str, int] = {}
+        # The sample time at which each privileged input that holds an error began to hold it.
+        self._privileged_fault_since_ns: dict[str, int] = {}
         self._obs_by_signal: dict[str, dict[str, Any] | pimm.SignalError | None] = {}
         # The first fault of a kind in ``_ENDING_FAULTS`` that a signal carried in this episode.
         self._ending_fault: DeviceFault | None = None
@@ -673,6 +681,13 @@ class Harness(pimm.ControlSystem):
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
         meta.update(task.meta)
+        assert self._clock is not None, 'an episode records only inside run'
+        now_ns = self._clock.now_ns()
+        for name in self.privileged:
+            # An error that the input still holds at the end counts until now.
+            held_ns = now_ns - self._privileged_fault_since_ns.get(name, now_ns)
+            meta[f'{policy_keys.PRIVILEGED_FAULTS}.{name}'] = self._privileged_faults.get(name, 0)
+            meta[f'{policy_keys.PRIVILEGED_FAULT_NS}.{name}'] = self._privileged_fault_ns.get(name, 0) + held_ns
         if self._instruction is not None:
             meta[keys.TASK] = self._instruction
         return meta
@@ -780,7 +795,27 @@ class Harness(pimm.ControlSystem):
             # A manual or unrecorded command can reach the driver after the next recording starts.
             sent = message.time.get(COMMAND_EMITTED_WALL)
             return message.updated and sent is not None and sent > self._recording_started_wall_ns
-        return message.updated or name not in self._recorded_privileged
+        return message.updated or name not in self._read_privileged
+
+    def _sample_privileged(
+        self, name: str, message: pimm.Message, timing: Callable[[], AbstractContextManager[object]]
+    ) -> None:
+        """Record a new message of the privileged input ``name``, or count the error it carries and time how long it
+        holds one."""
+        first_read = message.updated or name not in self._read_privileged
+        is_new_sample = self._is_new_privileged_sample(name, message)
+        self._read_privileged.add(name)
+        assert self._clock is not None, 'an episode records only inside run'
+        now_ns = self._clock.now_ns()
+        if isinstance(message.data, pimm.SignalError):
+            self._privileged_fault_since_ns.setdefault(name, now_ns)
+            if first_read:
+                self._privileged_faults[name] = self._privileged_faults.get(name, 0) + 1
+            return
+        if (since_ns := self._privileged_fault_since_ns.pop(name, None)) is not None:
+            self._privileged_fault_ns[name] = self._privileged_fault_ns.get(name, 0) + now_ns - since_ns
+        if is_new_sample:
+            self._convert_and_record(name, message, None, timing=timing)
 
     def _sample(
         self,
@@ -815,12 +850,8 @@ class Harness(pimm.ControlSystem):
                     self._obs_by_signal[name] = values
         if self._writer is not None:
             for name, receiver in self.privileged.items():
-                message = receiver.read()
-                if message is None or isinstance(message.data, pimm.SignalError):
-                    continue
-                if self._is_new_privileged_sample(name, message):
-                    self._convert_and_record(name, message, None, timing=timing)
-                    self._recorded_privileged.add(name)
+                if (message := receiver.read()) is not None:
+                    self._sample_privileged(name, message, timing)
 
     def read_obs(self, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
         """Read sensors, reusing each signal's serialized fields until a new message arrives. Leave out every pose
@@ -1003,7 +1034,10 @@ class Harness(pimm.ControlSystem):
         finally:
             self._writer = None
             self._recorded_signals.clear()
-            self._recorded_privileged.clear()
+            self._read_privileged.clear()
+            self._privileged_faults.clear()
+            self._privileged_fault_ns.clear()
+            self._privileged_fault_since_ns.clear()
             self._obs_by_signal.clear()
             self._ending_fault = None
             self._frame_ns_by_signal.clear()

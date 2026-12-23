@@ -16,9 +16,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import numpy as np
 
 import pimm
+from pimm.time import EMITTED_WORLD
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault, raise_as_device_fault
+from positronic.drivers.gripper.aperture import GripperMove
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.utils import (
     CommandReceipt,
@@ -480,6 +482,8 @@ class _Arm(DriverRun[command.CommandType]):
     _RECOVERY_DEADLINE_S = 15.0
     # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
     _LOOP_HZ = 1000
+    # The gripper sends at 200 Hz, and a read from another process takes a round trip to the pipe manager.
+    _GRIPPER_READ_PERIOD_S = 0.01
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
     # The goal statuses that end a move, and the answer each gives
     _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
@@ -490,6 +494,7 @@ class _Arm(DriverRun[command.CommandType]):
         self,
         sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
+        gripper_move: pimm.SignalReceiver[GripperMove],
         out: pimm.SignalEmitter[FrankaState],
         dynamics_factor: float,
         should_stop: pimm.SignalReceiver,
@@ -503,6 +508,8 @@ class _Arm(DriverRun[command.CommandType]):
         at_rest_joint_speed: float,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=self._LOOP_HZ)
+        self._gripper_move = gripper_move
+        self._gripper_read_due_at = 0.0
         self.holds = holds
         self._at_rest_joint_speed = at_rest_joint_speed
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
@@ -613,6 +620,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
         """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
+        self._report_gripper_move()
         if status is None:
             faulted = self.moves.errored or _arm_fault(st) is not None
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
@@ -623,6 +631,20 @@ class _Arm(DriverRun[command.CommandType]):
         self.state.encode(st, status, self._joint_speed_limits, self._fault_counts)
         self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
         self.emit_state()
+
+    def _report_gripper_move(self) -> None:
+        """Give each new gripper reading to pf, whose guard holds the fingers at every opening once they stop. A
+        reading that waited while this loop stood still is no news of the fingers."""
+        if self.clock.now() < self._gripper_read_due_at:
+            return
+        self._gripper_read_due_at = self.clock.now() + self._GRIPPER_READ_PERIOD_S
+        message = self._gripper_move.read()
+        if message is None or not message.updated:
+            return
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        if self.clock.now() - message.time[EMITTED_WORLD] / 1e9 < sk.GripperReport.FRESH_S:
+            self.robot.set_gripper_opening(*message.data)
 
     @property
     def rejects_moves(self) -> bool:
@@ -1308,6 +1330,10 @@ class Robot(pimm.ControlSystem):
         self._ip = ip
         self._relative_dynamics_factor = relative_dynamics_factor
         self.commands = JointTargetCommands(self)
+        # Where the fingers of the gripper on the arm are and go, as `move` of `Robotiq2F` sends it: the box guard holds
+        # them at those openings. Whoever builds the world connects the two. With no link, or no reading for 0.25 s, the
+        # guard holds them at every opening. It matters only with `Guard.gripper_hulls`, which is off by default.
+        self.gripper_move = pimm.ControlSystemReceiver[GripperMove](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         # Answers once the arm takes moves. A failed libfranka call holds an ARM fault on ``state``; a ready call
         # answers with it, and only a recover call reconnects, through Desk.
@@ -1431,6 +1457,8 @@ class Robot(pimm.ControlSystem):
             'workspace_bounds': None if box is None else Robot._workspace_bounds(box),
             'clip_joint_targets_self_collision': guard.clip_self_collision,
             'arm_model': Robot._arm_model(guard),
+            # The guard can move a clamped target along a side, and that slide keeps the margin of the clamp
+            'joint_limit_margin': _Arm._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD,
         }
 
     @functools.cached_property
@@ -1464,6 +1492,7 @@ class Robot(pimm.ControlSystem):
         return _Arm(
             self.sync_move,
             self.commands,
+            self.gripper_move,
             self.state,
             self._relative_dynamics_factor,
             should_stop,
