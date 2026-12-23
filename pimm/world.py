@@ -105,6 +105,9 @@ class _SharedTime:
         self._size.value = 0
 
 
+_LOCK_RETRY_S = 1e-5
+
+
 class _PipeLock:
     """The lock of a pipe. A child takes it over from a parent that died with it.
 
@@ -113,7 +116,8 @@ class _PipeLock:
 
     def __init__(self, ctx: BaseContext, parent_pid: int):
         self._lock = ctx.Lock()
-        # A child holds it around ``_lock``, so a child that waits for ``_lock`` waits for the parent alone.
+        # A child takes ``_lock`` only while it holds this one, so a child that finds ``_lock`` taken knows that the
+        # parent has it.
         self._children = ctx.Lock()
         self._parent_pid = parent_pid
         self._in_child = False
@@ -126,16 +130,22 @@ class _PipeLock:
         if not self._in_child:
             self._lock.acquire()
             return
+        while not self._try_enter():
+            time.sleep(_LOCK_RETRY_S)
+
+    def _try_enter(self) -> bool:
+        entered = False
         self._children.acquire()
         try:
-            while not self._lock.acquire(timeout=_ORPHAN_POLL_S):
-                if _parent_is_gone(self._parent_pid):
-                    # The parent can release the lock after the wait and then die, so take it if it is free.
-                    self._lock.acquire(block=False)
-                    return
-        except BaseException:
-            self._children.release()
-            raise
+            entered = self._lock.acquire(block=False)
+            if not entered and _parent_is_gone(self._parent_pid):
+                # The parent can release the lock after the try and then die, so take it if it is free.
+                self._lock.acquire(block=False)
+                entered = True
+            return entered
+        finally:
+            if not entered:
+                self._children.release()
 
     def __exit__(self, *_: object) -> None:
         try:

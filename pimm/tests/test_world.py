@@ -19,6 +19,7 @@ from multiprocessing.context import SpawnProcess
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest import mock
 from unittest.mock import Mock
 
 import psutil
@@ -2726,6 +2727,33 @@ def test_a_child_waits_for_a_long_hold_of_its_live_parent():
         assert not _becomes_set_within(entered, 3)
     assert _becomes_set_within(entered, 30)
     child.join()
+
+
+def _get_killed_in_the_wait(lock: _PipeLock, started: _StopFlag) -> None:
+    with mock.patch('time.sleep', lambda _: os.kill(os.getpid(), signal.SIGKILL)):
+        started.set()
+        with lock:
+            pass
+
+
+def test_a_child_killed_while_it_waits_for_the_parent_does_not_block_its_sibling():
+    ctx = mp.get_context('spawn')
+    lock, started, entered = _PipeLock(ctx, os.getpid()), _StopFlag(ctx), _StopFlag(ctx)
+    killed = ctx.Process(target=_get_killed_in_the_wait, args=(lock, started))
+    sibling = ctx.Process(target=_set_under, args=(lock, entered), daemon=True)
+    with lock:
+        killed.start()
+        assert _becomes_set_within(started, 30)
+        killed.join(timeout=2)
+        killed.kill()  # for a wait that does not sleep
+        killed.join()
+        assert killed.exitcode == -signal.SIGKILL
+    sibling.start()
+    try:
+        assert _becomes_set_within(entered, 30)
+    finally:
+        sibling.kill()
+        sibling.join()
 
 
 def test_a_child_waits_for_a_long_hold_of_a_live_sibling_after_the_parent_died():
