@@ -113,31 +113,36 @@ class _PipeLock:
 
     def __init__(self, ctx: BaseContext, parent_pid: int):
         self._lock = ctx.Lock()
-        self._holder_pid = ctx.RawValue(ctypes.c_int, 0)
-        # Nothing releases it, so that only one child takes over the lock.
-        self._takeover = ctx.Lock()
+        # A child holds it around ``_lock``, so a child that waits for ``_lock`` waits for the parent alone.
+        self._children = ctx.Lock()
         self._parent_pid = parent_pid
-        self._pid = os.getpid()
+        self._in_child = False
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        self._pid = os.getpid()
+        self._in_child = True
 
     def __enter__(self) -> None:
-        while not self._lock.acquire(timeout=_ORPHAN_POLL_S):
-            if self._parent_died_with_it() and self._takeover.acquire(block=False):
-                break
-        self._holder_pid.value = self._pid
+        if not self._in_child:
+            self._lock.acquire()
+            return
+        self._children.acquire()
+        try:
+            while not self._lock.acquire(timeout=_ORPHAN_POLL_S):
+                if _parent_is_gone(self._parent_pid):
+                    # The parent can release the lock after the wait and then die, so take it if it is free.
+                    self._lock.acquire(block=False)
+                    return
+        except BaseException:
+            self._children.release()
+            raise
 
     def __exit__(self, *_: object) -> None:
-        self._holder_pid.value = 0
-        self._lock.release()
-
-    def _parent_died_with_it(self) -> bool:
-        if self._pid == self._parent_pid or not _parent_is_gone(self._parent_pid):
-            return False
-        # A process killed between the lock and its record leaves 0.
-        return self._holder_pid.value in (0, self._parent_pid)
+        try:
+            self._lock.release()
+        finally:
+            if self._in_child:
+                self._children.release()
 
 
 class MultiprocessEmitter(SignalEmitter[T]):

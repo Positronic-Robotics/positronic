@@ -2684,6 +2684,34 @@ def test_a_child_whose_parent_is_alive_keeps_running():
 _DEAD_PID = -1
 
 
+def _lock_of_dead_parent() -> tuple[_PipeLock, _PipeLock]:
+    """The lock as the dead parent had it, and as each child has it."""
+    of_parent = _PipeLock(mp.get_context('spawn'), _DEAD_PID)
+    return of_parent, copy.copy(of_parent)
+
+
+def _two_children_hold_in_turn(lock: _PipeLock, *, second_comes_in_the_first_hold: bool = False) -> bool:
+    held, inside, alone = threading.Lock(), threading.Event(), []
+
+    def hold() -> None:
+        with lock:
+            got_it = held.acquire(blocking=False)
+            inside.set()
+            time.sleep(0.2)
+            if got_it:
+                held.release()
+        alone.append(got_it)
+
+    children = [threading.Thread(target=hold, daemon=True) for _ in range(2)]
+    children[0].start()
+    if second_comes_in_the_first_hold:
+        assert inside.wait(5)
+    children[1].start()
+    for child in children:
+        child.join(timeout=5)
+    return alone == [True, True]
+
+
 def _set_under(lock: _PipeLock, flag: _StopFlag) -> None:
     with lock:
         flag.set()
@@ -2700,48 +2728,66 @@ def test_a_child_waits_for_a_long_hold_of_its_live_parent():
     child.join()
 
 
-@pytest.mark.parametrize('parent_pid', [lambda: _DEAD_PID, os.getpid], ids=['after_the_parent_died', 'in_the_parent'])
-def test_a_long_hold_of_this_process_is_not_taken_over(parent_pid: Callable[[], int]):
-    lock, entered = _PipeLock(mp.get_context('spawn'), parent_pid()), _new_stop_flag()
-    waiter = threading.Thread(target=_set_under, args=(lock, entered), daemon=True)
+def test_a_child_waits_for_a_long_hold_of_a_live_sibling_after_the_parent_died():
+    _, lock = _lock_of_dead_parent()
+    entered = _new_stop_flag()
+    sibling = threading.Thread(target=_set_under, args=(lock, entered), daemon=True)
     with lock:
-        waiter.start()
+        sibling.start()
         assert not _becomes_set_within(entered, 1.2)
     assert _becomes_set_within(entered, 5)
-    waiter.join()
 
 
-@pytest.mark.parametrize('recorded_pid', [_DEAD_PID, 0], ids=['in_its_hold', 'before_it_recorded_its_hold'])
-def test_one_waiter_at_a_time_holds_the_pipe_lock_of_a_dead_parent(monkeypatch: pytest.MonkeyPatch, recorded_pid: int):
-    with monkeypatch.context() as patch:
-        patch.setattr(os, 'getpid', lambda: recorded_pid)
-        lock_of_parent = _PipeLock(mp.get_context('spawn'), _DEAD_PID)
-    lock = copy.copy(lock_of_parent)
+def test_children_take_the_lock_of_a_dead_parent_in_turn():
+    lock_of_parent, lock = _lock_of_dead_parent()
     lock_of_parent.__enter__()  # nothing releases it
+    assert _two_children_hold_in_turn(lock)
 
-    both_saw_it = threading.Barrier(2)
-    parent_died_with_it = lock._parent_died_with_it
 
-    def see_it_together() -> bool:
-        died = parent_died_with_it()
-        both_saw_it.wait(timeout=10)
-        return died
+def test_children_hold_the_lock_in_turn_where_the_parent_released_it_after_their_wait(monkeypatch: pytest.MonkeyPatch):
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()
+    releases = iter([lock_of_parent])
 
-    monkeypatch.setattr(lock, '_parent_died_with_it', see_it_together)
-    held, holds = threading.Lock(), []
+    def release_and_die(parent_pid: int) -> bool:
+        for held in releases:
+            held.__exit__()
+        return True
 
-    def hold() -> None:
+    monkeypatch.setattr('pimm.world._parent_is_gone', release_and_die)
+    assert _two_children_hold_in_turn(lock, second_comes_in_the_first_hold=True)
+
+
+def test_children_hold_the_lock_in_turn_where_a_sibling_released_it_after_their_wait(monkeypatch: pytest.MonkeyPatch):
+    _, lock = _lock_of_dead_parent()
+    waited, released = threading.Event(), threading.Event()
+
+    def sibling() -> None:
         with lock:
-            holds.append('alone' if held.acquire(blocking=False) else 'with the other')
-            time.sleep(0.2)
-            held.release()
+            waited.wait(1)
+        released.set()
 
-    waiters = [threading.Thread(target=hold, daemon=True) for _ in range(2)]
-    for waiter in waiters:
-        waiter.start()
-    for waiter in waiters:
-        waiter.join(timeout=5)
-    assert holds == ['alone', 'alone']
+    def is_gone_once_the_sibling_released(parent_pid: int) -> bool:
+        waited.set()
+        return released.wait(5)
+
+    monkeypatch.setattr('pimm.world._parent_is_gone', is_gone_once_the_sibling_released)
+    threading.Thread(target=sibling, daemon=True).start()
+    time.sleep(0.1)
+    assert _two_children_hold_in_turn(lock, second_comes_in_the_first_hold=True)
+
+
+def test_an_interrupted_wait_for_the_lock_leaves_it_to_the_siblings(monkeypatch: pytest.MonkeyPatch):
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()
+
+    def interrupt(parent_pid: int) -> bool:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr('pimm.world._parent_is_gone', interrupt)
+        lock.__enter__()
+    assert _two_children_hold_in_turn(lock)
 
 
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:
