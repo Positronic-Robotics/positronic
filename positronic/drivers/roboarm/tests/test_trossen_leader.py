@@ -281,6 +281,24 @@ def test_the_exit_drives_the_leader_to_rest_before_it_sets_the_arm_idle(caplog: 
     assert arm.cleaned_up
 
 
+def test_a_reopened_leader_does_not_travel_to_the_rest_of_its_last_session_when_its_link_comes_back(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr('positronic.drivers.roboarm.trossen.leader._RECONNECT_EVERY_S', 0.0)
+    arm = FakeLeader()
+    leader = _leader(arm)
+    with leader:
+        _until(lambda: leader.reading() is not None)
+    travels, sessions = len(arm.travels), arm.sessions
+    with leader:
+        arm.raises = trossen_arm.RuntimeError('link down')
+        _until(lambda: arm.sessions == sessions + 1)
+        stamp = arm.stamp
+        _until(lambda: arm.stamp >= stamp + 5)
+        assert len(arm.travels) == travels
+        assert arm.modes[-1] is trossen_arm.Mode.external_effort
+
+
 def test_a_leader_that_does_not_come_to_rest_goes_idle_after_the_travel_time_and_says_that_it_can_fall(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):

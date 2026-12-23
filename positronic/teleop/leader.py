@@ -196,108 +196,18 @@ class LeaderLink:
         self._running = False
         self._owner = threading.Thread(target=self._own, name=LINK_THREAD_NAME, daemon=True)
 
-    def start(self) -> None:
-        """Start the owner thread, once. A command before the start or after the close gets an answer at once."""
-        # Bounded: one flag write
-        with self._sending:
-            self._running = True
-        self._owner.start()
-
-    def open(self) -> None:
-        """Open each leader, unless they are held. Raise the failure of a leader that does not open, with each leader
-        closed again."""
-        self._send(_Ask.OPEN).result()
-
-    def start_opening(self) -> None:
-        """Open each leader, unless they are held, and do not wait. A failure is in the log, and the next ``open``
-        tries again."""
-        self._send(_Ask.START_OPENING)
-
-    def release_later(self) -> None:
-        """Release held leaders ``hold_sec`` from now, unless a later command comes first."""
-        self._send(_Ask.RELEASE_LATER)
-
-    def release(self) -> None:
-        """Release held leaders once the commands before it are done, and do not wait."""
-        self._send(_Ask.RELEASE)
-
-    def close(self) -> None:
-        """Close the held leaders, at rest or not, once the commands before it are done, and end the owner thread."""
-        self._send(_Ask.CLOSE).result()
-        if self._owner.ident is not None:
-            self._owner.join()
-
-    @staticmethod
-    def _answer_not_running(command: _Command) -> None:
-        if command.ask is _Ask.CLOSE:
-            command.reply.set_result(None)
-        else:
-            command.reply.set_exception(RuntimeError('The leader link does not run, so it takes no command'))
-
-    def _send(self, ask: _Ask) -> Future[None]:
-        command = _Command(ask, time.monotonic(), Future())
-        # Bounded: one flag read and one put on a queue with no size limit
-        with self._sending:
-            running = self._running
-            if running:
-                self._commands.put(command)
-        if not running:
-            self._answer_not_running(command)
-        return command.reply
-
-    def _own(self) -> None:
-        try:
-            while not self._closed:
-                self._serve()
-        finally:
-            # Bounded: one flag write
-            with self._sending:
-                self._running = False
-            while True:
-                try:
-                    self._answer_not_running(self._commands.get_nowait())
-                except queue.Empty:
-                    break
-
-    def _serve(self) -> None:
-        """Do the next command, or a later release when its time comes first."""
-        timeout = None if self._release_at is None else max(0.0, self._release_at - time.monotonic())
-        try:
-            command = self._commands.get(timeout=timeout)
-        except queue.Empty:
-            command = _Command(_Ask.RELEASE, time.monotonic(), Future())
-        try:
-            self._do(command)
-        # rules-allow: swallowed-error — a caller that waits gets the failure, and the next open tries again
-        except Exception as error:
-            command.reply.set_exception(error)
-            if command.ask not in self._WAITED:
-                logger.exception(f'The leader arms did not {command.ask.value}')
-        except BaseException as error:
-            command.reply.set_exception(error)
-            raise
-        else:
-            command.reply.set_result(None)
-
-    def _do(self, command: _Command) -> None:
-        match command.ask:
-            case _Ask.OPEN | _Ask.START_OPENING:
-                self._release_at = None
-                self._open()
-            case _Ask.RELEASE_LATER:
-                if self._hold_sec is not None and self.state is LinkState.HELD:
-                    self._release_at = command.sent + self._hold_sec
-            case _Ask.RELEASE:
-                self._release_at = None
-                self._release(final=False)
-            case _Ask.CLOSE:
-                self._release_at = None
-                self._closed = True
-                self._release(final=True)
-
     def _set(self, state: LinkState) -> None:
         logger.info(f'The leader arms: {self.state} -> {state}')
         self.state = state
+
+    @staticmethod
+    def _rest(name: str | None, leader: LeaderArm) -> RestOutcome:
+        """Drive ``leader`` to rest. A failure is in the log, and the leader is not at rest."""
+        try:
+            return leader.rest()
+        except Exception:
+            logger.exception(f'The leader arm {name} did not travel to rest')
+            return RestOutcome.NOT_AT_REST
 
     def _open(self) -> None:
         if self.state is LinkState.HELD:
@@ -312,15 +222,6 @@ class LeaderLink:
             self._set(LinkState.CLOSED)
             raise
         self._set(LinkState.HELD)
-
-    @staticmethod
-    def _rest(name: str | None, leader: LeaderArm) -> RestOutcome:
-        """Drive ``leader`` to rest. A failure is in the log, and the leader is not at rest."""
-        try:
-            return leader.rest()
-        except Exception:
-            logger.exception(f'The leader arm {name} did not travel to rest')
-            return RestOutcome.NOT_AT_REST
 
     def _release(self, final: bool) -> None:
         """Drive each held leader to rest, and close the leaders if each one is at rest, or with ``final``. Else free
@@ -345,6 +246,105 @@ class LeaderLink:
         self._set(LinkState.HELD)
         if failures:
             raise ExceptionGroup('A leader arm is not free', failures)
+
+    def _do(self, command: _Command) -> None:
+        match command.ask:
+            case _Ask.OPEN | _Ask.START_OPENING:
+                self._release_at = None
+                self._open()
+            case _Ask.RELEASE_LATER:
+                if self._hold_sec is not None and self.state is LinkState.HELD:
+                    self._release_at = command.sent + self._hold_sec
+            case _Ask.RELEASE:
+                self._release_at = None
+                self._release(final=False)
+            case _Ask.CLOSE:
+                self._release_at = None
+                self._closed = True
+                self._release(final=True)
+
+    def _serve(self) -> None:
+        """Do the next command, or a later release when its time comes first."""
+        timeout = None if self._release_at is None else max(0.0, self._release_at - time.monotonic())
+        try:
+            command = self._commands.get(timeout=timeout)
+        except queue.Empty:
+            command = _Command(_Ask.RELEASE, time.monotonic(), Future())
+        try:
+            self._do(command)
+        # rules-allow: swallowed-error — a caller that waits gets the failure, and the next open tries again
+        except Exception as error:
+            command.reply.set_exception(error)
+            if command.ask not in self._WAITED:
+                logger.exception(f'The leader arms did not {command.ask.value}')
+        except BaseException as error:
+            command.reply.set_exception(error)
+            raise
+        else:
+            command.reply.set_result(None)
+
+    @staticmethod
+    def _answer_not_running(command: _Command) -> None:
+        if command.ask is _Ask.CLOSE:
+            command.reply.set_result(None)
+        else:
+            command.reply.set_exception(RuntimeError('The leader link does not run, so it takes no command'))
+
+    def _own(self) -> None:
+        try:
+            while not self._closed:
+                self._serve()
+        finally:
+            # Bounded: one flag write
+            with self._sending:
+                self._running = False
+            while True:
+                try:
+                    self._answer_not_running(self._commands.get_nowait())
+                except queue.Empty:
+                    break
+
+    def start(self) -> None:
+        """Start the owner thread, once. A command before the start or after the close gets an answer at once."""
+        # Bounded: one flag write
+        with self._sending:
+            self._running = True
+        self._owner.start()
+
+    def _send(self, ask: _Ask) -> Future[None]:
+        command = _Command(ask, time.monotonic(), Future())
+        # Bounded: one flag read and one put on a queue with no size limit
+        with self._sending:
+            running = self._running
+            if running:
+                self._commands.put(command)
+        if not running:
+            self._answer_not_running(command)
+        return command.reply
+
+    def open(self) -> None:
+        """Open each leader, unless they are held. Raise the failure of a leader that does not open, with each leader
+        closed again."""
+        self._send(_Ask.OPEN).result()
+
+    def start_opening(self) -> None:
+        """Open each leader, unless they are held, and do not wait. A failure is in the log, and the next ``open``
+        tries again."""
+        self._send(_Ask.START_OPENING)
+
+    def release_later(self) -> None:
+        """Release held leaders ``hold_sec`` from now, unless a later command comes first."""
+        self._send(_Ask.RELEASE_LATER)
+
+    def release(self) -> None:
+        """Release held leaders once the commands before it are done, and do not wait."""
+        self._send(_Ask.RELEASE)
+
+    def close(self) -> None:
+        """Close the held leaders, at rest or not, once the commands before it are done, and end the owner thread."""
+        self._send(_Ask.CLOSE).result()
+        if self._owner.ident is not None:
+            self._owner.join()
 
 
 class LeaderFollow:
