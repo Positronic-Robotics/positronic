@@ -4,6 +4,7 @@
 
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
+- The policy gets the camera meta that the episode records, also where the meta of the `Task` states the `cameras` static. Before, `camera_meta.<camera>` came from the statics of the rig alone. An episode whose task alone stated the camera meta recorded it, but failed with `UnmetNeeds` where the policy needs it ([meta of a camera](../positronic/CAMERA_OUTPUTS.md#who-gets-an-output))
 
 ## [0.4.21] - 2026-12-23
 
