@@ -68,3 +68,18 @@ def test_the_headset_gives_its_buttons_and_a_pedal_its_pedals():
 def test_a_headset_and_a_pedal_together_are_refused():
     with pytest.raises(ValueError, match='one of a headset and a pedal'):
         command.operator_controls(HEADSET, PEDAL, LEADERS)
+
+
+def test_an_input_for_each_session_gives_the_headset_its_buttons_and_the_leaders_the_pedal_or_the_window_keys():
+    with_pedal = command.operator_controls(HEADSET, PEDAL, LEADERS, input_per_session=True)
+    assert with_pedal.names == HEADSET_CONTROL_NAMES and not with_pedal.window_keys
+    assert with_pedal.leader_names == {Control.CLUTCH: PedalPosition.LEFT, Control.CONFIRM: PedalPosition.RIGHT}
+    assert command.operator_controls(HEADSET, None, LEADERS, input_per_session=True) == command.OperatorControls(
+        HEADSET_CONTROL_NAMES, window_keys=True, leader_names=WINDOW_CONTROL_NAMES
+    )
+
+
+@pytest.mark.parametrize(('webxr', 'leaders'), [(None, LEADERS), (HEADSET, None)], ids=['no_headset', 'no_leaders'])
+def test_an_input_for_each_session_needs_a_headset_and_leader_arms(webxr: Any, leaders: Any):
+    with pytest.raises(ValueError, match='needs a headset and leader arms'):
+        command.operator_controls(webxr, None, leaders, input_per_session=True)

@@ -15,6 +15,7 @@
 
 ### Teleop
 - A teleop session can name its input with the session parameter `teleop_input`: `HEADSET` or `LEADERS`. A session that names none uses the input of the service, as before. The service refuses a session that names an input that it does not take
+- `positronic teleop --input_per_session=True` takes the headset and the leader arms in one service. Each session picks its input with `teleop_input`, and a session that names none uses the headset. The leaders take the controls from the pedal or the keys of the window ([teleop](../positronic/teleop/README.md#the-headset-and-leader-arms-in-one-service))
 
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered

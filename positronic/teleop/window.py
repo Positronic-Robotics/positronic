@@ -25,6 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.status import WS_1008_POLICY_VIOLATION
 
 from .controls import Control, ControlSample
+from .protocol import TeleopInput
 from .service import Badge, NoLeaderTrial, NotWaiting, Phase, TeleopService
 from .stereo import STEREO_PATH, StereoMeta, StereoSwitch
 
@@ -45,7 +46,7 @@ class WindowStatus(BaseModel):
     clutch_key: bool
     # The time until the key clutch holds, 0 while it holds, or None while it is off
     clutch_in: float | None
-    # Whether the keys of the window give the controls (`ControlSample`)
+    # Whether the keys of the window give the controls of the trial (`ControlSample`)
     keys: bool
     needs_window_prompt: bool
     # The lines of the headset view with no task: what to press, and the state of each arm
@@ -118,6 +119,7 @@ def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
 
     def status() -> WindowStatus:
         state, text = service.text_snapshot(task=False)
+        leaders = state.teleop_input is TeleopInput.LEADERS
         return WindowStatus(
             phase=state.phase,
             button_view=state.button_view,
@@ -125,9 +127,9 @@ def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
             control=state.control,
             cameras=list(state.cameras),
             tracked=state.tracked,
-            clutch_key=bool(service.leaders) and not state.waiting_for_robot,
+            clutch_key=leaders and not state.waiting_for_robot,
             clutch_in=state.key_clutch_in,
-            keys=keys,
+            keys=keys and leaders,
             needs_window_prompt=state.needs_window_prompt,
             lines=[line.text if isinstance(line, Badge) else line for line in text.lines],
         )
