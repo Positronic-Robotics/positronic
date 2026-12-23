@@ -1485,9 +1485,6 @@ class TeleopService:
     def _turn_name(tool: bool) -> str:
         return 'tool' if tool else 'world'
 
-    def _tool_rotation_of(self, settings: SessionParams) -> bool:
-        return self.tool_rotation if settings.tool_rotation is None else settings.tool_rotation
-
     def _turns_in_tool_axes(self, arm: str | None) -> bool:
         """Whether a turn of the hand turns the gripper of ``arm`` about its own axes now. Hold the lock."""
         umi = self._operator_position is None
@@ -1633,6 +1630,9 @@ class TeleopService:
             self._remote = settings.remote
             self._heads_up_until = time.monotonic() + self.heads_up_limit
             self._heads_ups += 1
+
+    def _tool_rotation_of(self, settings: SessionParams) -> bool:
+        return self.tool_rotation if settings.tool_rotation is None else settings.tool_rotation
 
     def resume_dropped_trial(self, settings: SessionParams) -> ResumeOutcome:
         """Resume the trial whose session dropped after its first frame request, as the next session of its client.
