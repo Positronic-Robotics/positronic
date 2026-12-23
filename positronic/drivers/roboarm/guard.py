@@ -174,13 +174,6 @@ def shared_attachments(attachments: Iterable[Attachment]) -> list['sk.Attachment
     return [sk.Attachment.model_validate(a, from_attributes=True) for a in attachments]
 
 
-def shared_gripper(name: str, guard: Guard) -> 'sk.GripperTable':
-    """The table of the gripper ``name`` of ``shared_kinematics``, with the shape that ``guard`` checks."""
-    import shared_kinematics as sk  # noqa: PLC0415
-
-    return sk.gripper_table(name, hulls=guard.gripper_hulls)
-
-
 def shared_arm(
     urdf: str,
     arm: 'sk.ArmTable',
@@ -201,6 +194,13 @@ def shared_arm(
         return model
     no_pairs = sk.SelfCollision([], [], model.self_collision.clearance)
     return sk.ArmModel(model.chain, model.bodies, no_pairs, model.base_pose)
+
+
+def shared_gripper(name: str, guard: Guard) -> 'sk.GripperTable':
+    """The table of the gripper ``name`` of ``shared_kinematics``, with the shape that ``guard`` checks."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.gripper_table(name, hulls=guard.gripper_hulls)
 
 
 def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:

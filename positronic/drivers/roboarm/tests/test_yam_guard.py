@@ -154,73 +154,6 @@ def test_a_gripper_that_reads_a_little_past_its_travel_keeps_the_arm_at_the_side
     assert 0.0 <= nearest[harness.DESK_TOP.name].distance < 0.002
 
 
-# From the start pose the gripper turns back into the base of the arm, above the desk top
-INTO_THE_BASE = command.JointPosition(np.array([0.0, 1.48, 0.62, -1.4, 0.0, 0.0]))
-
-
-def _at_the_end(trace: harness.Trace) -> np.ndarray:
-    """The joints that the driver sent last before the end of the case."""
-    return trace.sent[trace.times - trace.start_s <= trace.case.duration_s][-1, :6]
-
-
-@pytest.mark.parametrize('kind', [harness.Kind.JOINTS, harness.Kind.BLOCKING])
-@pytest.mark.parametrize('from_call', [False, True], ids=['box_at_start', 'box_of_a_call'])
-def test_the_self_collision_clip_stops_the_gripper_at_the_base_of_the_arm_unless_it_is_off(
-    kind: harness.Kind, from_call: bool
-):
-    at_start, called = (None, BOX) if from_call else (BOX, None)
-    case = dataclasses.replace(_one_step(INTO_THE_BASE, kind), duration_s=8.0)  # a blocking move takes over 3 s
-    on, off = (
-        harness.run_case(case, bounds=called, base_pose=harness.RIGHT_MOUNT, box=at_start, clip_self_collision=clip)
-        for clip in (True, False)
-    )
-    assert on.guard is not None and on.guard.self_bindings == 1
-    assert np.max(np.abs(_at_the_end(on) - INTO_THE_BASE.positions)) > 0.1
-    assert off.guard is not None and off.guard.self_bindings == 0
-    assert off.guard.bindings == dict.fromkeys(BoxSide, 0)
-    np.testing.assert_allclose(_at_the_end(off), INTO_THE_BASE.positions, atol=1e-6)
-
-
-def test_a_new_box_keeps_the_self_collision_clip_off():
-    with pimm.World() as world:
-        run = _at_rest(world, box=BOX, clip_self_collision=False)
-        run.set_bounds(_desk_at(harness.DESK_Z - 0.01)).result()
-        run.commands.push(INTO_THE_BASE)
-        run.run_for(3.0)
-    guard = _last_state(run).guard
-    assert guard is not None and guard.self_bindings == 0
-    np.testing.assert_allclose(_last_state(run).q, INTO_THE_BASE.positions, atol=0.01)
-
-
-@pytest.mark.parametrize('cmd', [ACROSS, TILTED_BELOW_DESK], ids=['mid_plane', 'desk'])
-def test_a_side_holds_the_arm_at_the_same_joints_with_the_self_collision_clip_off(cmd: command.CommandType):
-    kind = harness.Kind.JOINTS if isinstance(cmd, command.JointPosition) else harness.Kind.POSE
-    on, off = (
-        harness.run_case(_one_step(cmd, kind), base_pose=harness.RIGHT_MOUNT, box=BOX, clip_self_collision=clip)
-        for clip in (True, False)
-    )
-    assert on.guard is not None and sum(on.guard.bindings.values()) > 0
-    assert off.guard is not None and off.guard.bindings == on.guard.bindings
-    np.testing.assert_array_equal(off.guard.committed_target, on.guard.committed_target)
-    np.testing.assert_array_equal(off.sent, on.sent)
-
-
-def test_the_claims_of_an_arm_are_the_same_with_the_self_collision_clip_off():
-    into_the_base = (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), INTO_THE_BASE.positions)
-    on, off = (YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, WRIST_CAMERA, clip) for clip in (True, False))
-    np.testing.assert_array_equal(off.swept([into_the_base], 0.01), on.swept([into_the_base], 0.01))
-
-
-@pytest.mark.parametrize('clip', [True, False])
-def test_the_arm_meta_records_whether_the_guard_runs_the_self_collision_clip(clip: bool):
-    with pimm.World() as world:
-        run = _at_rest(world, clip_self_collision=clip)
-        no_guard = _last_arm_meta(run)[roboarm_keys.CLIP_SELF_COLLISION]
-        run.set_bounds(BOX).result()
-        guarded = _last_arm_meta(run)[roboarm_keys.CLIP_SELF_COLLISION]
-    assert (no_guard, guarded) == (False, clip)
-
-
 def test_an_arm_with_no_box_reports_no_guard():
     trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
     assert trace.guard is None
@@ -503,6 +436,73 @@ def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none():
     assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
     assert _last_state(run).guard is None
     np.testing.assert_allclose(_last_state(run).q, ACROSS.positions, atol=0.01)  # past the mid plane
+
+
+# From the start pose the gripper turns back into the base of the arm, above the desk top
+INTO_THE_BASE = command.JointPosition(np.array([0.0, 1.48, 0.62, -1.4, 0.0, 0.0]))
+
+
+def _at_the_end(trace: harness.Trace) -> np.ndarray:
+    """The joints that the driver sent last before the end of the case."""
+    return trace.sent[trace.times - trace.start_s <= trace.case.duration_s][-1, :6]
+
+
+@pytest.mark.parametrize('kind', [harness.Kind.JOINTS, harness.Kind.BLOCKING])
+@pytest.mark.parametrize('from_call', [False, True], ids=['box_at_start', 'box_of_a_call'])
+def test_the_self_collision_clip_stops_the_gripper_at_the_base_of_the_arm_unless_it_is_off(
+    kind: harness.Kind, from_call: bool
+):
+    at_start, called = (None, BOX) if from_call else (BOX, None)
+    case = dataclasses.replace(_one_step(INTO_THE_BASE, kind), duration_s=8.0)  # a blocking move takes over 3 s
+    on, off = (
+        harness.run_case(case, bounds=called, base_pose=harness.RIGHT_MOUNT, box=at_start, clip_self_collision=clip)
+        for clip in (True, False)
+    )
+    assert on.guard is not None and on.guard.self_bindings == 1
+    assert np.max(np.abs(_at_the_end(on) - INTO_THE_BASE.positions)) > 0.1
+    assert off.guard is not None and off.guard.self_bindings == 0
+    assert off.guard.bindings == dict.fromkeys(BoxSide, 0)
+    np.testing.assert_allclose(_at_the_end(off), INTO_THE_BASE.positions, atol=1e-6)
+
+
+def test_a_new_box_keeps_the_self_collision_clip_off():
+    with pimm.World() as world:
+        run = _at_rest(world, box=BOX, clip_self_collision=False)
+        run.set_bounds(_desk_at(harness.DESK_Z - 0.01)).result()
+        run.commands.push(INTO_THE_BASE)
+        run.run_for(3.0)
+    guard = _last_state(run).guard
+    assert guard is not None and guard.self_bindings == 0
+    np.testing.assert_allclose(_last_state(run).q, INTO_THE_BASE.positions, atol=0.01)
+
+
+@pytest.mark.parametrize('cmd', [ACROSS, TILTED_BELOW_DESK], ids=['mid_plane', 'desk'])
+def test_a_side_holds_the_arm_at_the_same_joints_with_the_self_collision_clip_off(cmd: command.CommandType):
+    kind = harness.Kind.JOINTS if isinstance(cmd, command.JointPosition) else harness.Kind.POSE
+    on, off = (
+        harness.run_case(_one_step(cmd, kind), base_pose=harness.RIGHT_MOUNT, box=BOX, clip_self_collision=clip)
+        for clip in (True, False)
+    )
+    assert on.guard is not None and sum(on.guard.bindings.values()) > 0
+    assert off.guard is not None and off.guard.bindings == on.guard.bindings
+    np.testing.assert_array_equal(off.guard.committed_target, on.guard.committed_target)
+    np.testing.assert_array_equal(off.sent, on.sent)
+
+
+def test_the_claims_of_an_arm_are_the_same_with_the_self_collision_clip_off():
+    into_the_base = (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), INTO_THE_BASE.positions)
+    on, off = (YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, WRIST_CAMERA, clip) for clip in (True, False))
+    np.testing.assert_array_equal(off.swept([into_the_base], 0.01), on.swept([into_the_base], 0.01))
+
+
+@pytest.mark.parametrize('clip', [True, False])
+def test_the_arm_meta_records_whether_the_guard_runs_the_self_collision_clip(clip: bool):
+    with pimm.World() as world:
+        run = _at_rest(world, clip_self_collision=clip)
+        no_guard = _last_arm_meta(run)[roboarm_keys.CLIP_SELF_COLLISION]
+        run.set_bounds(BOX).result()
+        guarded = _last_arm_meta(run)[roboarm_keys.CLIP_SELF_COLLISION]
+    assert (no_guard, guarded) == (False, clip)
 
 
 def _stream(run: harness._Run, cmd: command.CommandType, seconds: float, rate_hz: float = 30.0) -> None:
