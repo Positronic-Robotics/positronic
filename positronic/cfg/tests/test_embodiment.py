@@ -19,7 +19,7 @@ from positronic.cfg.hardware import camera, gripper, roboarm
 from positronic.dataset.episode import _is_valid_static_value
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAMERAS, zed_uvc
+from positronic.drivers.camera import CAMERA_MATRIX, CAMERAS, EYE_SIZE, RIGHT_CAMERA_MATRIX, zed_uvc
 from positronic.drivers.camera.linux_video import LinuxVideo
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import (
@@ -171,10 +171,10 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_calibration_a
     }
     assert wrist['camera_matrix'] == [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
     assert exterior['rectification']['camera'] == 'rectified'
-    assert (exterior['eye_size'], exterior['right_size']) == ([1280, 720], [640, 360])
+    assert (exterior[EYE_SIZE], exterior['right_size']) == ([1280, 720], [640, 360])
     half = np.diag([0.5, 0.5, 1.0])
-    np.testing.assert_allclose(exterior['right_camera_matrix'], half @ np.array(exterior['camera_matrix']))
-    assert (wrist['right_size'], wrist['right_camera_matrix']) == (None, None)
+    np.testing.assert_allclose(exterior[RIGHT_CAMERA_MATRIX], half @ np.array(exterior[CAMERA_MATRIX]))
+    assert (wrist['right_size'], wrist[RIGHT_CAMERA_MATRIX]) == (None, None)
 
 
 def test_loading_the_configs_imports_no_yam_code():

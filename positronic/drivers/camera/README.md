@@ -31,8 +31,8 @@ A ZED camera with a `right_size`, `[width, height]`, sends the rectified right v
 null where `right_size` is null.
 
 Pixel `(u, v)` of the right view is pixel `(u / sx, v / sy)` of the rectified right image at `eye_size`, where `sx` and
-`sy` are the scales of the width and of the height. So `right_camera_matrix` holds `fx`, `cx` times `sx` and `fy`, `cy`
-times `sy`, with no shift of a part of a pixel.
+`sy` are the scales of the width and of the height. So `right_camera_matrix` holds the `fx` and `cx` of that image times
+`sx`, and its `fy` and `cy` times `sy`, with no shift of a part of a pixel.
 
 A left view that a reader shrinks has the grid of the next section, also with `cv2.INTER_AREA`. At half size, the same
 point is 0.25 pixels further left and further up in that grid than in the grid of the right view. Use the matrix of the
@@ -50,7 +50,7 @@ fx' = sx * fx        cx' = sx * (cx + 0.5) - 0.5
 fy' = sy * fy        cy' = sy * (cy + 0.5) - 0.5
 ```
 
-For a right view, start from `right_camera_matrix` and `right_size`.
+The same rule gives the matrix of a resized right view, from `right_camera_matrix` and `right_size`.
 
 `ResizeMode.PAD` then moves the image by its padding. Add `(W - w') // 2` to `cx'` and `(H - h') // 2` to `cy'`,
 where `W x H` is the size that the codec states.
