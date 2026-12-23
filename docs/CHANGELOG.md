@@ -37,6 +37,9 @@
 ### Replay
 - An episode page of the dataset viewer that is opened with `?embed` fits a frame in another page. It shows the task, the publisher and the Static Data button in one row over the viewer. It hides the site menu, the dataset title, the episode number with its arrows, and the episode path and size. The page of a static export does the same. Without the parameter, the page shows each part as before
 
+### Evals
+- A simulator eval that is killed while it clones or checks out the source of its benchmark does not break the next eval. Before, the next eval failed on the half-made checkout until someone deleted it. A half-made clone of an earlier version must still be deleted by hand
+
 ### Vendors
 - The OpenPI server accepts `--model.license` to declare the checkpoint terms in its handshake. It omits the license by default. Clients cannot set it.
 - `positronic.vendors.lerobot_0_7` loads a checkpoint of LeRobot 0.7, with the extra `lerobot_0_7` (Python 3.12 or later). Each session runs its own LeRobot `PolicyRunner` over one copy of the weights, and a call returns the whole action chunk. `arms` splits each action among the arms. With `subtask_interval`, a policy that generates text, such as `fineart_vla`, names the next subtask of the task, and its actions follow that subtask. The vendors `lerobot` and `lerobot_0_3_3` do not change ([lerobot_0_7](../positronic/vendors/lerobot_0_7/README.md))
