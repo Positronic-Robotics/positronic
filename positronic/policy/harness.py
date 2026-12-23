@@ -734,6 +734,17 @@ class Harness(pimm.ControlSystem):
             self._append(values, timestamps, timing)
         return values
 
+    def _number_camera_outputs(self, values: dict[str, Any]) -> None:
+        """Give each image from one grab the same number. An independent port advances on its own."""
+        self._camera_delivery += 1
+        for image in tuple(values):
+            if keys.camera_of(image) is None:
+                continue
+            delivery = keys.camera_delivery(image)
+            if delivery in values:
+                raise ValueError(f'The camera output {delivery!r} is reserved for the delivery number')
+            values[delivery] = self._camera_delivery
+
     def _time_frame(
         self, name: str, stamps: pimm.Time, emitted_ns: int | None, step_ms: dict[str, float] | None
     ) -> None:
@@ -756,17 +767,6 @@ class Harness(pimm.ControlSystem):
             self._telemetry.frame_read(wait_ms)
         if driver_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = driver_ms
-
-    def _number_camera_outputs(self, values: dict[str, Any]) -> None:
-        """Give each image from one grab the same number. An independent port advances on its own."""
-        self._camera_delivery += 1
-        for image in tuple(values):
-            if keys.camera_of(image) is None:
-                continue
-            delivery = keys.camera_delivery(image)
-            if delivery in values:
-                raise ValueError(f'The camera output {delivery!r} is reserved for the delivery number')
-            values[delivery] = self._camera_delivery
 
     def _sample(
         self,
