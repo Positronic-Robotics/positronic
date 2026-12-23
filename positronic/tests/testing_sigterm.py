@@ -46,14 +46,15 @@ def check_sigterm_ends_the_child(run: Callable[..., object], *args: object) -> N
     process = context.Process(target=_run_and_report, args=(sender, run, args))
     process.start()
     sender.close()
-    assert receiver.poll(_DEADLINE_S), 'the process waits for no child'
-    child = psutil.Process(receiver.recv())
+    child = None
     try:
+        assert receiver.poll(_DEADLINE_S), 'the process waits for no child'
+        child = psutil.Process(receiver.recv())
         process.terminate()
         process.join(_DEADLINE_S)
         assert process.exitcode == -signal.SIGTERM
         assert not child.is_running(), 'the child outlived the process'
     finally:
         process.kill()
-        if child.is_running():
+        if child is not None and child.is_running():
             child.kill()
