@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, get_args
@@ -65,15 +66,29 @@ def snapshot(deployment: PolicyDeployment, obs: dict[str, Any], output: Any) -> 
     }
 
 
+def _assert_same(actual: Any, saved: Any, where: str) -> None:
+    """Compare two JSON values. The last bits of a float are free, because the math library of each platform rounds its
+    own way."""
+    if isinstance(saved, float) and isinstance(actual, float):
+        assert math.isclose(actual, saved, rel_tol=1e-6, abs_tol=1e-7), f'{where}: {actual!r} is not {saved!r}'
+    elif isinstance(saved, dict) and isinstance(actual, dict):
+        assert actual.keys() == saved.keys(), where
+        for name, value in saved.items():
+            _assert_same(actual[name], value, f'{where}.{name}')
+    elif isinstance(saved, list) and isinstance(actual, list):
+        assert len(actual) == len(saved), where
+        for index, value in enumerate(saved):
+            _assert_same(actual[index], value, f'{where}[{index}]')
+    else:
+        assert type(actual) is type(saved) and actual == saved, f'{where}: {actual!r} is not {saved!r}'
+
+
 def check_snapshots(path: Path, snapshots: dict[str, dict[str, Any]]) -> None:
     """Compare ``snapshots`` with the file at ``path``. With no file, save them there and fail."""
     if not path.exists():
         path.write_text(json.dumps(snapshots, indent=1) + '\n')
         raise AssertionError(f'{path} did not exist. The test saved it; read it and run the test again')
-    saved = json.loads(path.read_text())
-    assert set(snapshots) == set(saved)
-    for name, snapshot_ in snapshots.items():
-        assert json.loads(json.dumps(snapshot_)) == saved[name], name
+    _assert_same(json.loads(json.dumps(snapshots)), json.loads(path.read_text()), path.parent.parent.name)
 
 
 def textured_frame(height: int, width: int, seed: int) -> np.ndarray:
