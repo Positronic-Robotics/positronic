@@ -8,7 +8,7 @@ See [GR00T serving](../vendors/gr00t/README.md#serve) for its CLI and session co
 ## Protocol
 
 The protocol connects clients to callable models. Each deployment declares a client stack of
-processors and codecs, with an optional codec around the server call.
+processors and codecs. A `PolicyServer` deployment can also have a codec and a model input around the server call.
 
 ### Wires
 
@@ -238,7 +238,7 @@ Published `chunked_schedule` v2/v3 and `rtc_schedule` v1 include playback, inclu
 Unsupported versions fail with supported-version information.
 `positronic_version` identifies the server build for diagnostics, not compatibility selection.
 
-`positronic.offboard.server` serves v2, including its optional server codec. `positronic_model_server.server`
+`positronic.offboard.server` serves v2, including its optional server codec and model input. `positronic_model_server.server`
 serves v3: the same session envelopes carry native model results without robot-command interpretation. Its
 full codec pipeline runs on the client, and image compression is explicitly selected by client components.
 See [the lightweight server contract](../../model_server/README.md) for readiness, parameters and cleanup.
@@ -541,11 +541,19 @@ For a server on the gRPC wire, add `--policy.wire=grpc`, or `--policy.wire=grpc_
 
 ### `server.PolicyServer`
 
-Serves one `Model` through a `PolicyDeployment` with explicit `local` and `codec` arguments. The server
+Serves one `Model` through a `PolicyDeployment` with explicit `local`, `codec` and `model_input` arguments. The server
 calls `build_model` once, when `serve` starts, and the model it returns owns the loaded resources and
 reports its checkpoint in `meta()`. `build_model` warms the model before it returns: it runs one inference
-with `server_utils.warmup`, on an observation that the model defines. Server codecs wrap the model's call;
-the client receives one stack spec containing its processors and codecs.
+with `server_utils.warmup`, on an observation that the model defines. The client receives one stack spec containing its processors and codecs.
+
+Two optional codecs wrap the model's call on the server, `codec` outside `model_input`:
+
+- `codec` converts between the robot and generic data. It selects the observation fields, prepares the state and the
+  images, and decodes each action to robot commands.
+- `model_input` holds the format of one model: its field names, its image layout, its prompts. It encodes the output of
+  `codec` for the model, and decodes the model's output to plain data (arrays, numbers, strings) for `codec`.
+
+The session metadata holds the `meta` of both. The two must not state different values under one name.
 
 ```python
 from positronic.offboard.server import PolicyServer
@@ -562,7 +570,8 @@ pipeline = PolicyDeployment(
         ChunkedSchedule(fps=15, horizon_sec=1.0),
         TransformImages(224, 224, mode=ResizeMode.BOUND),
     ),
-    codec=my_model_codec,
+    codec=my_robot_codec,
+    model_input=MyModelInput(),
 )
 server = PolicyServer(build_my_model, pipeline)
 server.serve([WebsocketWire(ServedHostPort('0.0.0.0', 8000))])
@@ -594,7 +603,7 @@ many minutes with no session and no keepalive call.
 ### `server.serve`
 
 The CLI entry point for `PolicyServer` deployments. A vendor binds `model` and `pipeline` and exposes named configurations as subcommands.
-`--model.checkpoints_dir=...` names the checkpoint for LeRobot and OpenPI. `--pipeline.*` configures the client stack and server codec.
+`--model.checkpoints_dir=...` names the checkpoint for LeRobot and OpenPI. `--pipeline.*` configures the client stack, the codec and the model input.
 `--websocket.served_address.port=9000` moves the WebSocket listener. `--grpc=@positronic.offboard.server.grpc` adds a gRPC listener.
 GR00T has its own [standalone CLI](../vendors/gr00t/README.md#serve), with `--model.model_source=...` and `--grpc=@gr00t_serving.server.grpc`.
 
