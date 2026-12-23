@@ -11,7 +11,7 @@ from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic import keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
-from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
+from positronic.policy.codecs import Codec, EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
 from positronic.policy.needs import observations_entry
 from positronic.policy.processors import DelayEstimate, TrajectoryMerge
@@ -20,6 +20,18 @@ from positronic.vendors import dream
 
 # The cameras that the stream uploads, in order.
 CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
+
+
+class PredictionSeconds(Codec):
+    """Pass the server time of a prediction to ``DreamStream``, beside the decoded commands."""
+
+    WIRE_NAME = 'dream_prediction_seconds'
+
+    def _decode_single(self, data: dict) -> dict:
+        return {dream.PREDICTION_SECONDS: data[dream.PREDICTION_SECONDS]} if dream.PREDICTION_SECONDS in data else {}
+
+    def to_spec(self) -> dict:
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
 
 class DreamStream(Policy):
