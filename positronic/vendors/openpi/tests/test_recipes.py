@@ -68,6 +68,11 @@ def test_yam_abc_cuts_the_still_ends_and_keeps_a_pause_between_motions(tmp_path)
     assert {len(rows[name]) for name in (recipes.STATE, *CAMERAS)} == {5}
 
 
+def test_yam_abc_keeps_a_motion_that_settles_within_the_tolerance_of_every_setpoint(tmp_path):
+    _, rows = _export(tmp_path, [0, 0, 0.015, 0.009, 0.009])
+    np.testing.assert_allclose(np.asarray(rows[ACTION])[:, 0], [100, 100.015], atol=1e-4)
+
+
 def test_yam_abc_refuses_a_recording_in_which_no_arm_moves(tmp_path):
     with pytest.raises(ValueError, match='never moves'):
         _export(tmp_path, [1, 1, 1])

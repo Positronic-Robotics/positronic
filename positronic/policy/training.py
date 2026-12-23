@@ -49,11 +49,14 @@ class TrimStillEnds(EpisodeTransform):
         left_first = np.flatnonzero((np.abs(values - values[0]) > self._tolerance).any(axis=1))
         if not len(left_first):
             raise ValueError(f'{self._signal!r} never moves by more than {self._tolerance}')
-        before_last = np.flatnonzero((np.abs(values - values[-1]) > self._tolerance).any(axis=1))
+        unsettled = (np.abs(values - values[-1]) > self._tolerance).any(axis=1)
+        # A small motion can stay within the tolerance of its last value from the start.
+        unsettled[: left_first[0]] = True
+        settled = np.flatnonzero(unsettled)[-1] + 1
         timeline = recording_timeline(signal.timelines)
         times = signal.timestamps(timeline)
-        # A time slice leaves its stop out, and the record at `before_last[-1] + 1` is the first settled one.
-        return slice(Time(**{timeline: times[left_first[0] - 1]}), Time(**{timeline: times[before_last[-1] + 1] + 1}))
+        # A time slice leaves its stop out, and the span keeps the first settled record.
+        return slice(Time(**{timeline: times[left_first[0] - 1]}), Time(**{timeline: times[settled] + 1}))
 
     def __call__(self, episode: Episode) -> Episode:
         span = self._moving_span(episode)
