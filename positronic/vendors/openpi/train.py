@@ -52,10 +52,10 @@ def main(
         command.extend(['--checkpoint-base-dir', output_dir.parent.parent.as_posix()])
         command.extend(extra_args)
 
-        env = os.environ.copy()
-        env.update({'HF_LEROBOT_HOME': local_input_dir.parent.as_posix(), 'XLA_PYTHON_CLIENT_MEM_FRACTION': '0.995'})
+        # Print only these variables: the inherited environment can hold secrets.
+        env = {'HF_LEROBOT_HOME': local_input_dir.parent.as_posix(), 'XLA_PYTHON_CLIENT_MEM_FRACTION': '0.995'}
         print(f'Running command: `{" ".join(command)}`\n with env: {env}')
-        utils.run_and_pass_sigterm(command, env=env, cwd=openpi_root)
+        utils.run_and_pass_sigterm(command, env=os.environ | env, cwd=openpi_root)
 
 
 if __name__ == '__main__':
