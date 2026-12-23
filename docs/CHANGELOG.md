@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Runtime
+- A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
+
 ## [0.4.21] - 2026-12-23
 
 Client 0.47.80 and its CLI read more of a run. They list the episodes of a run, read its delivered reports and the interim report of a rig plan, and give its address on the console. They read the credit history, the expiry of credits and the price list, and turn the emails about runs off and on. `positronic eval list` takes a search, filters and an order. `positronic eval catalog` lists the real robots that a plan can name. A task of a plan can set the instruction of the policy with `prompt`.
@@ -90,7 +93,6 @@ The release also adds the start pose `trossen_staged`, and a takeover from a mod
 
 ### Runtime
 - A `pimm.World` unlinks the shared-memory buffer of each of its pipes when it exits. Before, each buffer that a background process made stayed in `/dev/shm`, also after a normal close. Where a SIGKILL ends the main process, Python's resource tracker unlinks the buffers once the background processes end, and the manager process of the pipes ends too. The files of an earlier version stay until a reboot or a manual delete; their names start with `psm_`
-- A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
 
 ## [0.4.20] - 2026-12-21
 
