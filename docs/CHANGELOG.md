@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Inference
+- `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
+- `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.
+
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
 
@@ -86,8 +90,6 @@ The release also adds the start pose `trossen_staged`, and a takeover from a mod
 - `openpi/train.py` and `openpi/stats.py` print their command and only the variables that they set for it, not the whole environment
 
 ### Inference
-- `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
-- `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.
 - `positronic eval run` kills an env server that does not end within 10 s of SIGTERM also where the server runs below `uv`, as the LIBERO and RoboLab servers do. Before, it killed only `uv`, and the server stayed alive with its GPU memory
 - The harness gives the recorder the copy of each updated observation array that the policy reads. Before, it gave the recorder a second copy. Each signal writer of a local dataset takes its own copy, so a policy that writes into its observation does not change the record. The harness still copies each output array of a policy, which the policy can write into after the step
 - A server that gets SIGTERM closes its model before the process ends, as it does on Ctrl-C: `PolicyServer`, and `ModelServer` of `positronic-model-server` 0.3.24. A model that runs its backend in a child process stops that process there. Before, SIGTERM ended the server first, so the child kept its port and its GPU memory. SIGTERM during the load of the model ends the server when the load ends. The exit status stays the one of SIGTERM
