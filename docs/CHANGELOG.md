@@ -5,6 +5,9 @@
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
 
+### Hardware
+- The YAM arm config, `yam_bimanual` and the YAM driver take `clip_self_collision`, as the `Guard` of a Franka or a Trossen arm does. False turns off the checks that keep two links of the arm, its gripper or its attachments clear of each other. The guard then holds the arm at the sides of its workspace box only. The default, True, changes nothing. The arm meta of a YAM arm states `clip_self_collision`, so each episode records it. It is False for an arm that runs no guard
+
 ## [0.4.21] - 2026-12-23
 
 Client 0.47.80 and its CLI read more of a run. They list the episodes of a run, read its delivered reports and the interim report of a rig plan, and give its address on the console. They read the credit history, the expiry of credits and the price list, and turn the emails about runs off and on. `positronic eval list` takes a search, filters and an order. `positronic eval catalog` lists the real robots that a plan can name. A task of a plan can set the instruction of the policy with `prompt`.
