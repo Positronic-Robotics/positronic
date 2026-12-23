@@ -2397,13 +2397,19 @@ def test_a_service_with_leaders_and_no_headset_opens_them_at_its_start_and_close
     assert [(leader.opens, leader.rests, leader.closes) for leader in leaders.values()] == [(1, 1, 1), (1, 1, 1)]
 
 
+def _link_threads() -> int:
+    return sum(thread.name == LINK_THREAD_NAME for thread in threading.enumerate())
+
+
 def test_a_service_with_leaders_and_no_headset_does_not_start_when_a_leader_does_not_open(
     socket_path: Path, leaders: dict[str | None, _Leader]
 ):
     leaders[keys.RIGHT_ARM].open_fails = ConnectionError('the leader does not answer')
+    before = _link_threads()
     with pytest.raises(ConnectionError, match='the leader does not answer'):
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders).__enter__()
     assert leaders[keys.LEFT_ARM].closes == leaders[keys.LEFT_ARM].opens
+    assert _link_threads() == before
 
 
 def test_leader_control_names_need_leader_arms_and_a_confirm(socket_path: Path, leaders: dict[str | None, _Leader]):
@@ -2413,16 +2419,14 @@ def test_leader_control_names_need_leader_arms_and_a_confirm(socket_path: Path, 
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, leader_control_names={})
 
 
-def test_a_service_that_refuses_its_settings_leaves_no_leader_thread(
+def test_a_service_runs_no_leader_thread_before_it_starts_or_when_it_refuses_its_settings(
     socket_path: Path, leaders: dict[str | None, _Leader]
 ):
-    def link_threads() -> int:
-        return sum(thread.name == LINK_THREAD_NAME for thread in threading.enumerate())
-
-    before = link_threads()
+    before = _link_threads()
+    TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders)
     with pytest.raises(ValueError, match='meet_rad'):
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, meet_rad=0.0)
-    assert link_threads() == before
+    assert _link_threads() == before
 
 
 def test_a_service_with_both_inputs_takes_the_contact_buzz_for_the_headset(

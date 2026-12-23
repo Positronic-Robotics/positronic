@@ -669,8 +669,6 @@ class TeleopService:
         if leader_control_names is not None and not self.leaders:
             raise ValueError('leader_control_names needs leader arms')
         both = leader_control_names is not None
-        # With no headset, the leaders stay open from the start to the stop of the service
-        self._leaders_per_session = both
         if self.leaders and not both and self._new_contact_sense is not None:
             raise ValueError('the contact buzz needs a controller in the hand, and leader arms drive this service')
         check_finite_positive(meet_rad, 'meet_rad')
@@ -824,7 +822,6 @@ class TeleopService:
         self._wire: WebsocketWire | None = None
         self._server: ModelServer | None = None
         self._thread: threading.Thread | None = None
-        # Last, since its owner thread runs from here on
         self.leader_link = LeaderLink(self.leaders, leader_hold_sec if both else None) if self.leaders else None
 
     @staticmethod
@@ -848,9 +845,12 @@ class TeleopService:
         return self._wire.served_address
 
     def __enter__(self) -> 'TeleopService':
-        if self.leader_link is not None and not self._leaders_per_session:
-            self.leader_link.open()
         try:
+            if self.leader_link is not None:
+                self.leader_link.start()
+                # With no headset, the leaders stay open from the start to the stop of the service
+                if len(self._inputs) == 1:
+                    self.leader_link.open()
             return self._start()
         except BaseException:
             if self.leader_link is not None:
@@ -890,12 +890,14 @@ class TeleopService:
         with self._changed:
             self._stopping = True
             self._changed.notify_all()
-        self._server.shutdown()
-        self._thread.join(timeout=10)
-        if self._travel_watch is not None:
-            self._travel_watch.join(timeout=10)
-        if self.leader_link is not None:
-            self.leader_link.close()
+        try:
+            self._server.shutdown()
+            self._thread.join(timeout=10)
+            if self._travel_watch is not None:
+                self._travel_watch.join(timeout=10)
+        finally:
+            if self.leader_link is not None:
+                self.leader_link.close()
 
     def _watch_travels(self) -> None:
         """Free each leader that travels while no frame request came within the silence limit, until the service
@@ -2781,5 +2783,5 @@ class TeleopModel(Model):
     def _release(self) -> None:
         self._service.ask_for_stereo(None)
         if self._service.leader_link is not None:
-            self._service.leader_link.idle()
+            self._service.leader_link.release_later()
         self._open = False

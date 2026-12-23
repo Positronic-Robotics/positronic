@@ -149,13 +149,9 @@ class _Ask(Enum):
 
     OPEN = 'open'
     START_OPENING = 'start opening'
-    IDLE = 'idle'
+    RELEASE_LATER = 'release later'
     RELEASE = 'release'
     CLOSE = 'close'
-
-
-# The commands whose caller waits for the reply, and so gets their failure
-_WAITED = frozenset({_Ask.OPEN, _Ask.CLOSE})
 
 
 @dataclass(frozen=True)
@@ -170,13 +166,16 @@ class LeaderLink:
     """The connection of the leader arms of a teleop service. A leader session opens it, and a release closes it with
     each leader at rest.
 
-    One owner thread holds the state and does each open, travel and close. Each method sends it a command in order;
-    ``open`` and ``close`` wait for its reply. ``open`` and ``start_opening`` open the leaders unless they are held.
-    ``release`` releases held leaders at once, and ``idle`` ``hold_sec`` after its call, unless a command that comes
-    later cancels it. A release drives each leader to rest, and closes the leaders once each one is at rest. A leader
-    that is not at rest frees each leader and keeps them all held, until the next release. ``close`` closes them at
-    the stop, at rest or not, and ends the owner thread.
+    One owner thread holds the state and does each open, travel and close; ``start`` starts it. Each method sends it a
+    command in order; ``open`` and ``close`` wait for its reply. ``open`` and ``start_opening`` open the leaders unless
+    they are held. ``release`` releases held leaders at once, and ``release_later`` ``hold_sec`` after its call, unless
+    a command that comes later cancels it. A release drives each leader to rest, and closes the leaders once each one
+    is at rest. A leader that is not at rest frees each leader and keeps them all held, until the next release.
+    ``close`` closes them at the stop, at rest or not, and ends the owner thread.
     """
+
+    # The commands whose caller waits for the reply, and so gets their failure
+    _WAITED = frozenset({_Ask.OPEN, _Ask.CLOSE})
 
     def __init__(self, leaders: Mapping[str | None, LeaderArm], hold_sec: float | None):
         if hold_sec is not None:
@@ -186,16 +185,22 @@ class LeaderLink:
         # Only the owner thread writes the state and the fields below it
         self.state = LinkState.CLOSED
         self._opened = ExitStack()
-        # The `time.monotonic()` instant of the release of an idle
+        # The `time.monotonic()` instant of a later release
         self._release_at: float | None = None
         # Whether a close has ended the work of the owner
         self._closed = False
         self._commands: queue.SimpleQueue[_Command] = queue.SimpleQueue()
-        # The lock makes the stop of the owner and a new command one order, so that no command waits for an owner
-        # that has stopped
+        # The lock puts the start and the stop of the owner and each new command in one order, so that no command
+        # waits for an owner that does not run
         self._sending = threading.Lock()
-        self._stopped = False
+        self._running = False
         self._owner = threading.Thread(target=self._own, name=LINK_THREAD_NAME, daemon=True)
+
+    def start(self) -> None:
+        """Start the owner thread, once. A command before the start or after the close gets an answer at once."""
+        # Bounded: one flag write
+        with self._sending:
+            self._running = True
         self._owner.start()
 
     def open(self) -> None:
@@ -208,9 +213,9 @@ class LeaderLink:
         tries again."""
         self._send(_Ask.START_OPENING)
 
-    def idle(self) -> None:
+    def release_later(self) -> None:
         """Release held leaders ``hold_sec`` from now, unless a later command comes first."""
-        self._send(_Ask.IDLE)
+        self._send(_Ask.RELEASE_LATER)
 
     def release(self) -> None:
         """Release held leaders once the commands before it are done, and do not wait."""
@@ -219,40 +224,43 @@ class LeaderLink:
     def close(self) -> None:
         """Close the held leaders, at rest or not, once the commands before it are done, and end the owner thread."""
         self._send(_Ask.CLOSE).result()
-        self._owner.join()
+        if self._owner.ident is not None:
+            self._owner.join()
 
     def _send(self, ask: _Ask) -> Future[None]:
         command = _Command(ask, time.monotonic(), Future())
+        # Bounded: one flag read and one put on a queue with no size limit
         with self._sending:
-            stopped = self._stopped
-            if not stopped:
+            running = self._running
+            if running:
                 self._commands.put(command)
-        if stopped:
-            self._answer_stopped(command)
+        if not running:
+            self._answer_not_running(command)
         return command.reply
 
     @staticmethod
-    def _answer_stopped(command: _Command) -> None:
+    def _answer_not_running(command: _Command) -> None:
         if command.ask is _Ask.CLOSE:
             command.reply.set_result(None)
         else:
-            command.reply.set_exception(RuntimeError('The leader arms are closed: their teleop service has stopped'))
+            command.reply.set_exception(RuntimeError('The leader link does not run, so it takes no command'))
 
     def _own(self) -> None:
         try:
             while not self._closed:
                 self._serve()
         finally:
+            # Bounded: one flag write
             with self._sending:
-                self._stopped = True
+                self._running = False
             while True:
                 try:
-                    self._answer_stopped(self._commands.get_nowait())
+                    self._answer_not_running(self._commands.get_nowait())
                 except queue.Empty:
                     break
 
     def _serve(self) -> None:
-        """Do the next command, or the release of an idle when its time comes first."""
+        """Do the next command, or a later release when its time comes first."""
         timeout = None if self._release_at is None else max(0.0, self._release_at - time.monotonic())
         try:
             command = self._commands.get(timeout=timeout)
@@ -263,7 +271,7 @@ class LeaderLink:
         # rules-allow: swallowed-error — a caller that waits gets the failure, and the next open tries again
         except Exception as error:
             command.reply.set_exception(error)
-            if command.ask not in _WAITED:
+            if command.ask not in self._WAITED:
                 logger.exception(f'The leader arms did not {command.ask.value}')
         except BaseException as error:
             command.reply.set_exception(error)
@@ -276,7 +284,7 @@ class LeaderLink:
             case _Ask.OPEN | _Ask.START_OPENING:
                 self._release_at = None
                 self._open()
-            case _Ask.IDLE:
+            case _Ask.RELEASE_LATER:
                 if self._hold_sec is not None and self.state is LinkState.HELD:
                     self._release_at = command.sent + self._hold_sec
             case _Ask.RELEASE:
