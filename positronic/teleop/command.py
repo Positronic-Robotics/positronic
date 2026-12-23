@@ -61,10 +61,16 @@ class PageState:
     touch_trial: str | None = None
     touch_grip: float | None = None
     shown_image_count: int = 0
+    # In a headset takeover, control off can mean either a pause or a return to the model.
+    paused: bool | None = None
+    approval: bool = False
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
-        return {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
+        state = {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
+        if self.paused is None:
+            del state['paused'], state['approval']
+        return state
 
 
 # The field of a page input that chooses the camera of the headset: a camera name, or null for the camera of the
@@ -185,6 +191,8 @@ class _Bridge(pimm.ControlSystem):
             state.touch_trial,
             state.touch_grip,
             image_count,
+            state.paused,
+            state.approval,
         )
         self.page_state.emit(page_state.to_json())
 

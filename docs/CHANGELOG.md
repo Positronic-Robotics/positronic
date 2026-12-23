@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Teleoperation
+- During a [headset takeover](../positronic/teleop/README.md#take-over-from-a-model), press A to take over, pause or resume. Tap B to return control to the model on release. Holding B for Complete keeps control away from the model, including with leader arms. Update the service, console and scripted headset together. Earlier services hand back on A.
+
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
 

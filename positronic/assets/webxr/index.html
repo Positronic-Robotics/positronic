@@ -92,7 +92,8 @@
         const ROUTES = { state: '/state', input: '/input' };
         const STATE_FIELD = {
           phase: 'phase', control: 'control', cameras: 'cameras', live: 'live', shown: 'shown', chosen: 'chosen',
-          tracked: 'tracked', takeover: 'takeover', holdSec: 'hold_sec', validUntil: 'valid_until', stereo: 'stereo',
+          tracked: 'tracked', takeover: 'takeover', paused: 'paused', approval: 'approval',
+          holdSec: 'hold_sec', validUntil: 'valid_until', stereo: 'stereo',
         };
         // The fields of an input: the camera of the headset, a name or null for the camera of the session; whether
         // the view comes with no camera image, so that the clear panel shows only the text; and whether it comes with
@@ -286,7 +287,7 @@
           panel.classList.toggle('cameras--shown', Array.isArray(names));
           if (!Array.isArray(names)) return;
           const phase = document.getElementById('phase');
-          phase.textContent = PHASE_TEXT[state[STATE_FIELD.phase]] || '';
+          phase.textContent = state[STATE_FIELD.paused] ? 'Correction paused' : PHASE_TEXT[state[STATE_FIELD.phase]] || '';
           phase.dataset.phase = state[STATE_FIELD.phase] || '';
           const live = state[STATE_FIELD.live] || [];
           const shown = state[STATE_FIELD.shown];

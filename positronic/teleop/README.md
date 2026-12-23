@@ -116,7 +116,7 @@ gripper.
 
 Use `session_query(takeover=True)` for one arm or `session_query(takeover=True, arms="BIMANUAL")` for two.
 Keep the right controller in view for one arm and both controllers in view for two. This mode requires a clutch.
-With two arms, **A** switches both together. **X** does nothing. Each hand controls its own arm and trigger.
+With two arms, **A** takes, pauses or resumes both together. **X** does nothing. Each hand controls its own arm and trigger.
 The rig waits for each headset reply before sending a command. A press uses the grip from that step.
 A dropped reply ends the attempt. The headset service bounds the wait by its controller silence limit.
 For a simulated takeover, set `Task.inference_charge` to `InferenceCharge.NONE`. The simulation clock stops during a headset call.
@@ -126,12 +126,29 @@ A real rig uses wall time.
 2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
 3. Use the trigger to catch the grip. Each takeover starts from the last grip command that `SwitchHold` sent.
    Before the first command, `SwitchHold` supplies the measured grip. A takeover requires this wrapper.
-4. Press **A** again to hand control back to the model. You can take over again.
-5. Hold **B** for Complete or hold the stick for Give up.
+4. To reposition your hand, press **A** to pause. Keep each controller in view. The model stays out.
+   The arm holds its measured pose at the pause and the last grip command. Move your hand, then press **A**
+   to resume from the current arm pose. Catch the grip again.
+5. To return control to the model, **tap B and release it**. The model can move the arm on release.
+   Check for **Model selected**. You can hand back during a pause and take over again later.
+6. To end the trial yourself, hold **B** for Complete or press and hold the right stick for Give up.
+   The default is 1 second.
+   Keep holding until the trial ends. A short tap of **B** can start the model.
 
-The headset shows the selected source. The rig can hold a command at a switch.
+The service must see the press and release within 300 ms, or half the configured hold time if shorter.
+A release between that limit and a full hold does nothing. A full hold ends the trial without a handback.
+While an approval request waits, **B** means Yes and the stick means No. Neither ends the trial or hands back.
+
+The headset shows who controls the arm. The rig can hold a command at a switch.
+During a pause, the manager keeps sending the fixed target and marks the steps with `policy.manager.hold`.
+The DAgger reader skips those steps when it extracts corrections. Use the same build for the service,
+the console and the scripted headset. Reload the page after an update. Older services return control
+to the model on **A**. Rig clients through 0.4.20 drop the hold mark even with a new service.
+Use a client and a recording reader that preserve the mark (0.4.21 or later). Check a paused recording
+before collecting training data.
+
 The headset sends a missing pose when WebXR marks a grip position as emulated.
-If the service sees a required pose or its buttons missing, it fails the trial even while the model drives.
+A missing required pose or button sample fails the trial, even during a pause or while the model drives.
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
 The headset counts each loss of a controller, and sends the count in each later sample.
 So a loss fails the trial also when its sample does not reach the service.
@@ -151,7 +168,8 @@ as a takeover with controllers does.
    (`policy.manager.hold`), so they are no correction. Once a leader meets its arm, the leader is free, and the arm
    follows it.
 3. Release **A** to hold the arms again. Hold **A** again to drive.
-4. Press **B** to hand the arms back to the model. Hold **B** for Complete or hold the stick for Give up.
+4. Tap **B** to hand the arms back to the model on release. The same tap and hold times apply as above.
+   Hold **B** for Complete or hold the stick for Give up. Neither hold hands back.
 
 A loss of the pedal, or of a leader that the arm follows, fails the trial.
 
@@ -162,7 +180,7 @@ Run `positronic teleop --webxr=None` with `--leaders` and no `--pedal`. The keys
 | Key | Press | Hold |
 |---|---|---|
 | **Space** | The clutch holds after a countdown. The next press releases it at once. | |
-| **Enter** | Ready, or Yes to an approve request | Complete |
+| **Enter** | Ready, Yes to an approve request, or tap to hand back during a takeover | Complete |
 | **Escape** | Cancel, or No to an approve request | Give up |
 
 The window must have the focus. When it loses the focus, each key goes up. The page sends the keys 10 times a second.
@@ -201,10 +219,12 @@ cause, for example `Control off: connection lost (A: on)`. Control stays off whe
 A or X. The service logs each change of the phase and of control, with its cause. The window and the phone page show
 "Control on" while control of at least one arm is on.
 
-The phone is one controller, so a phone drives only a one-arm session. In a one-arm session, the left controller
+The phone is one controller, so a phone drives only a one-arm session. In a takeover, use pose tracking.
+The screen shows **Take over**, **Pause** or **Resume**. Use **Tap for model** to hand back,
+or hold it for the time shown to complete the task. A cancelled handback gesture stops the attempt. Touch mode cannot take over. In a one-arm session, the left controller
 drives no arm.
 
-The phone page shows the phase above its buttons. It colours Control green while control is on and grey while it is
+In an ordinary trial, the phone shows the phase above its buttons. It colours Control green while control is on and grey while it is
 off. The B button is labelled with what it does: Ready, or Complete while the trial runs. It pulses orange while the
 trial waits for Ready, and it is green while the trial runs. At each new trial and at each end the page opens the grip
 slider, so a closed gripper does not close again at the next Control.
@@ -323,8 +343,9 @@ the client stack. It carries two fields:
 The headset and touch video show the request. The buttons in the controls table answer it.
 On touch, wait for a new camera image with the request. Tap **Complete** for Yes or **Give up** for No.
 An earlier press cannot answer the request, even if you hold the button.
-Phone pose tracking uses the same buttons, but its page does not show the request. A session in MuJoCo with
-`--policy=.dagger` and a base that asks for help has these steps:
+Phone pose tracking uses the same buttons. Its page does not show the reason for the request.
+The example below uses `--policy=.dagger` in MuJoCo with an ordinary helper session.
+With `takeover=True`, use **A** to pause and tap **B** to hand back in step 6.
 
 1. Press B: Ready. The trial starts.
 2. The base asks to approve. The robot holds. The headset shows "Help request" on red, the reason of the request, and
@@ -572,8 +593,9 @@ at the stop through the return motion.
 The script presses Ready and waits for all camera feeds: 2 s for the first image of each camera, and `--response_sec`
 for the page to show it. It leaves the model selected for
 `--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
-circle for `--trial_sec`, then A selects the model again. The script sends each press once. A press that the page
-does not show within `--response_sec`, lost tracking or a missing camera stops the script. After the last interval it holds B for Complete, without
+circle for `--trial_sec`, then a short B tap selects the model on release. The script sends each press once.
+It refuses an older service before Ready. An unconfirmed switch, a pause, an approval request, lost tracking
+or a missing camera stops the script. After the last interval it holds B for Complete, without
 a new press that could approve a request or ready another trial. The service sets the hold duration.
 A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.
 Check `policy.control.source` and measured motion to confirm which corrections reached the arm.
@@ -588,7 +610,7 @@ one service serves runs with different parameters. A parameter that the run does
 |---|---|---|
 | `operator_position` | a member of `positronic.teleop.clutch.OperatorPosition`, for example `BACK`, or `None` for UMI mode, where control is always on and the hand pose is the robot pose | `FRONT` |
 | `arms` | a member of `positronic.teleop.protocol.Arms`: `ONE` for one arm, on the right controller, or `BIMANUAL` for two arms (see [Two arms](#two-arms)) | `ONE` |
-| `takeover` | switch between a model and the operator with the right clutch (see [Take over from a model](#take-over-from-a-model)) | `False` |
+| `takeover` | take, pause or resume control with the right clutch and tap B to hand back (see [Take over from a model](#take-over-from-a-model)) | `False` |
 | `remote` | the teleoperator is away from the computer of the service, so the dialog of the trial and of the heads-up does not show there | `False` |
 | `cameras` | the cameras that the person sees, in that order | none |
 | `headset_camera` | the camera of `cameras` that the headset shows | the first one |

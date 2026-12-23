@@ -74,6 +74,7 @@ class _Hand:
         self._buttons = ControllerButtons(_buttons(), (0,) * len(_buttons()))
         # Start and duration of the current circle. A delayed poll must not prolong the movement.
         self.motion: tuple[float, float] | None = None
+        self._tap_until = 0.0
         self._stop = threading.Event()
         self._error: Exception | None = None
         self._thread = threading.Thread(target=self._send, name='scripted-headset', daemon=True)
@@ -91,6 +92,10 @@ class _Hand:
             for count, value, was in zip(previous.presses, values, previous.values, strict=True)
         )
         self._buttons = ControllerButtons(values, presses)
+
+    def tap_hand_back(self, hold_sec: float) -> None:
+        """Pulse B without counting a press that could answer Yes. Release even if the page stops replying."""
+        self._tap_until = time.monotonic() + min(0.15, hold_sec / 4)
 
     def hold_complete(self) -> None:
         """Hold B without a press. Only a press can answer Yes or ready a later assignment."""
@@ -117,7 +122,11 @@ class _Hand:
         next_send = time.monotonic()
         try:
             while not self._stop.is_set():
-                message = controller_message({RIGHT: self._pose(time.monotonic())}, {RIGHT: self._buttons})
+                now = time.monotonic()
+                buttons = self._buttons
+                if now < self._tap_until:
+                    buttons = ControllerButtons(_buttons(Button.B), buttons.presses)
+                message = controller_message({RIGHT: self._pose(now)}, {RIGHT: buttons})
                 self._websocket.send(json.dumps(message))
                 next_send += self._period_sec
                 now = time.monotonic()
@@ -249,6 +258,13 @@ class _Takeover:
             raise TimeoutError(f'The headset page did not acknowledge {button.name}')
         time.sleep(self._hand.hold_sec)
 
+    def _hand_back(self, hold_sec: float, seen: Callable[[PageState], bool]) -> None:
+        self._hand.tap_hand_back(hold_sec)
+        time.sleep(min(0.05, hold_sec / 8))
+        if self._page.until(seen, within=self._response_sec) is None:
+            raise TimeoutError('The headset page did not confirm a handback')
+        time.sleep(self._hand.hold_sec)
+
     def _finish(self, hold_sec: float, model_selected: Callable[[PageState], bool]) -> None:
         def ended(state: PageState) -> bool:
             if state.phase is not Phase.RUNNING:
@@ -265,6 +281,17 @@ class _Takeover:
             self._hand.buttons = _buttons()
         logger.warning('Trial stopped. Completion unconfirmed. Check the recorded policy end, sources and verdict.')
 
+    def _monitor(self, selected: Callable[[PageState], bool], seconds: float) -> None:
+        """Keep checking the selected source. Allow the full response time on the last read."""
+        until = time.monotonic() + seconds
+        while True:
+            if not selected(self._page.state(self._response_sec)):
+                raise RuntimeError('Control changed during a scripted interval')
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(_STATE_POLL_SEC, remaining))
+
     def run(self, count: int, model_sec: float, trial_sec: float) -> None:
         ready = self._page.until(
             lambda state: state.phase is Phase.READY_WAIT and state.tracked, within=self._response_sec
@@ -273,6 +300,8 @@ class _Takeover:
             raise TimeoutError('Start the scripted handoffs while the station waits for Ready')
         if ready.takeover is None or ready.hold_sec is None:
             raise RuntimeError('The service must show a single-arm takeover before Ready')
+        if ready.paused is None:
+            raise RuntimeError('The service must support pausing a correction before scripted handoffs')
         if not ready.cameras:
             raise RuntimeError('The trial must declare its cameras before Ready')
 
@@ -284,18 +313,9 @@ class _Takeover:
         def selected(state: PageState, operator: bool) -> bool:
             if not has_views(state):
                 raise RuntimeError('The trial lost a camera feed')
+            if state.paused is not False or state.approval:
+                raise RuntimeError('The scripted trial paused, needs approval or lost its takeover controls')
             return state.control == operator
-
-        def hold(operator: bool, seconds: float) -> None:
-            # Monitor for the full interval. The last read still gets the full response time.
-            until = time.monotonic() + seconds
-            while True:
-                if not selected(self._page.state(self._response_sec), operator):
-                    raise RuntimeError('Control changed during a scripted interval')
-                remaining = until - time.monotonic()
-                if remaining <= 0:
-                    return
-                time.sleep(min(_STATE_POLL_SEC, remaining))
 
         self._press(Button.B, lambda state: state.phase is not Phase.READY_WAIT)
         # A takeover feed counts as live for FEED_SEC after an image, so the first image gets as long. The page then
@@ -303,15 +323,15 @@ class _Takeover:
         if self._page.until(has_views, within=TeleopService.FEED_SEC + self._response_sec) is None:
             raise TimeoutError('The trial did not show all camera feeds')
         for _ in range(count):
-            hold(False, model_sec)
+            self._monitor(lambda state: selected(state, False), model_sec)
             self._press(Button.A, lambda state: selected(state, True))
             if not selected(self._page.state(self._response_sec), True):
                 raise RuntimeError('Control returned to the model before the hand moved')
             self._hand.motion = (time.monotonic(), trial_sec)
-            hold(True, trial_sec)
-            self._press(Button.A, lambda state: selected(state, False))
+            self._monitor(lambda state: selected(state, True), trial_sec)
+            self._hand_back(ready.hold_sec, lambda state: selected(state, False))
             self._hand.motion = None
-        hold(False, model_sec)
+        self._monitor(lambda state: selected(state, False), model_sec)
         self._finish(ready.hold_sec, lambda state: selected(state, False))
 
 

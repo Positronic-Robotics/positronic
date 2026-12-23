@@ -20,12 +20,12 @@ export function hold(button, start, move, stop) {
   button.onpointermove = event => {
     if (owner === event.pointerId) move?.(event);
   };
-  const release = () => {
+  const release = (released = false) => {
     owner = null;
-    stop?.();
+    stop?.(released);
   };
   button.onpointerup = button.onpointercancel = button.onlostpointercapture = event => {
-    if (event.pointerId === owner) release();
+    if (event.pointerId === owner) release(event.type === 'pointerup');
   };
   return release;
 }

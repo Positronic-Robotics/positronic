@@ -11,7 +11,7 @@ from enum import StrEnum
 class Control(StrEnum):
     # Control of the arms on or off. With leader arms, a deadman: the arms follow only while it is down.
     CLUTCH = 'clutch'
-    # A press is Ready, Yes or a hand back, and a hold is Complete.
+    # A press is Ready or Yes, a short tap hands back on release, and a hold is Complete.
     CONFIRM = 'confirm'
     # A press is Cancel or No, and a hold is Give up.
     CANCEL = 'cancel'
