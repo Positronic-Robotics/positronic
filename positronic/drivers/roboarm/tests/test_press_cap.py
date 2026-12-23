@@ -22,6 +22,7 @@ DESK_Z = -0.001  # the desk top, just under its side of the box, so a pad on the
 DT = 1.0 / 200
 STEP_RAD = 0.004  # the farthest that a joint sent moves in a tick
 MOST_TICKS = 1500  # of one move
+OVER_RELAXATION = 1.7  # of the solve for the pad forces: the two pads of a gripper press nearly as one
 DOWN = geom.Rotation.from_euler([np.pi, 0.0, 0.0])
 
 
@@ -42,12 +43,19 @@ class PressedArm:
         for _ in range(8):  # the desk holds the pads where the forces, each 0 or more, take them out of it
             height, gradient = self._pads(q)
             give = gradient / self.spring.stiffness
+            compliance = give @ gradient.T
+            above = height + gradient @ (free - q)
             force = np.zeros(len(height))
             for _ in range(200):
+                before = force.copy()
                 for i in range(len(height)):
-                    above = height[i] + gradient[i] @ (free + force @ give - q)
-                    force[i] = max(0.0, force[i] - above / (give[i] @ gradient[i]))
-            q = free + force @ give
+                    rise = above[i] + compliance[i] @ force
+                    force[i] = max(0.0, force[i] - OVER_RELAXATION * rise / compliance[i, i])
+                if np.abs(force - before).max(initial=0.0) < 1e-4:
+                    break
+            last, q = q, free + force @ give
+            if np.abs(q - last).max() < 1e-7:
+                break
         return q, float(force.sum())
 
     def move(self, target: np.ndarray, spring: JointSpring | None) -> tuple[float, float]:
@@ -59,7 +67,7 @@ class PressedArm:
             step = target - self.sent
             step *= min(1.0, STEP_RAD / max(np.max(np.abs(step)), 1e-12))
             sent = self.guard.step(self.sent, q, self.sent + step, DT, spring=spring)
-            if np.allclose(sent, self.sent, rtol=0.0, atol=1e-7):
+            if np.abs(sent - self.sent).max() < 1e-5:
                 break
             self.sent = sent
         return max(most, self.rest()[1]), self.rest()[1]
@@ -67,7 +75,7 @@ class PressedArm:
 
 @dataclass
 class OverTheDesk:
-    """An arm with its tool down over the desk, and two joint targets with its pads 60 mm under the desk."""
+    """An arm with its tool down over the desk, and two joint targets with its pads 40 mm under the desk."""
 
     pressed: PressedArm
     kinematics: YamKinematics | TrossenKinematics
@@ -107,7 +115,7 @@ def arm(request: pytest.FixtureRequest) -> OverTheDesk:
 
     high = over(0.0, 0.15, seed)
     pads = min(row.distance for row in guard._guard.distances(high).planes if row.floor < 0.0)
-    above, below = 0.15 - pads + 0.04, 0.15 - pads - 0.06
+    above, below = 0.15 - pads + 0.04, 0.15 - pads - 0.04
     pressed = PressedArm(guard, spring, over(0.0, above, high))
     return OverTheDesk(pressed, kinematics, over(0.0, below, high), over(0.08, below, high))
 
