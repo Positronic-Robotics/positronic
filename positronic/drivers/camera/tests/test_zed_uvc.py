@@ -14,18 +14,21 @@ import numpy as np
 import pytest
 
 import pimm
+from pimm.shared_memory import NumpySMAdapter
 from pimm.tests.testing import MockClock, wire_call
+from positronic import keys
 from positronic.drivers.camera import (
     CAMERA_MATRIX,
     CAPTURE_TIME,
     EYE_SIZE,
     HANDOFF_TIME,
+    CameraFrame,
     linux_video,
     usb,
     zed_isp,
     zed_uvc,
 )
-from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
+from positronic.drivers.camera.tests.fakes import FakeExtensionUnit, StereoCopies
 from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
     BT601_LIMITED,
@@ -715,8 +718,8 @@ def _stereo_switch(camera: zed_uvc.ZedUvcCamera) -> ManualCommandReceiver[bool]:
     return switch
 
 
-def _first_frame_and_pair(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time, np.ndarray], ...]:
-    """The time and the image of the first frame and of the first stereo pair, with ``stereo`` bound and on."""
+def _first_frame_and_pair_messages(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time, NumpySMAdapter], ...]:
+    """The time and the message of the first frame and of the first stereo pair, with ``stereo`` bound and on."""
     clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
     assert isinstance(camera.frame, pimm.ControlSystemEmitter)
     camera.frame._bind(frames, clock=clock)
@@ -724,11 +727,16 @@ def _first_frame_and_pair(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time
     _stereo_switch(camera).push(True)
     for command in camera.run(StopFlag(), clock):
         if pairs.emitted:
-            return tuple((stamp, data.array.copy()) for stamp, data in (frames.emitted[0], pairs.emitted[0]))
+            return frames.emitted[0], pairs.emitted[0]
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
         assert clock.now() < 1.0, 'no stereo pair in 1 s'
     raise AssertionError('the loop ended before it sent a stereo pair')
+
+
+def _first_frame_and_pair(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time, np.ndarray], ...]:
+    """The time and the image of the first frame and of the first stereo pair, with ``stereo`` bound and on."""
+    return tuple((stamp, data.array.copy()) for stamp, data in _first_frame_and_pair_messages(camera))
 
 
 def test_a_bound_stereo_channel_sends_pairs_only_while_it_is_on_and_the_frames_go_on(monkeypatch: pytest.MonkeyPatch):
@@ -848,6 +856,109 @@ def test_a_camera_fault_goes_to_the_stereo_channel_too(
     assert [data for _, data in pairs.emitted] == [error]
 
 
+RIGHT_SIZE = (640, 360)
+
+
+def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_right_view_of_one_grab(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # The left sensor and the right sensor of each grab have the grey levels of one pair
+    levels = [(60, 180), (90, 150)]
+    grabs = [_yuyv(HEIGHT, 2 * WIDTH, left, 128, 128) for left, _ in levels]
+    for grab, (_, right) in zip(grabs, levels, strict=True):
+        grab[:, WIDTH:, 0] = right
+    camera, opened = _camera(monkeypatch, grabs[0], right_size=RIGHT_SIZE)
+    clock, frames = MockClock(), StereoCopies()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+
+    for command in camera.run(StopFlag(), clock):
+        if len(frames.views) == 4:
+            break
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        opened[0].frame = grabs[opened[0].reads % 2]
+
+    assert {(left.shape, right.shape, right.dtype.name) for left, right in frames.views} == {
+        ((HEIGHT, WIDTH, 3), (360, 640, 3), 'uint8')
+    }
+    assert [(np.median(left), np.median(right)) for left, right in frames.views] == levels * 2
+
+
+def _spot_frame(raw_point: tuple[int, int]) -> np.ndarray:
+    """A side-by-side frame with one soft bright spot, on a grey ground of level 40, at ``raw_point`` of the right
+    sensor."""
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 40, 128, 128)
+    y, x = np.indices((HEIGHT, WIDTH))
+    distance = np.hypot(x - raw_point[0], y - raw_point[1])
+    frame[:, WIDTH:, 0] = np.rint(40 + 160 * np.exp(-0.5 * (distance / 6) ** 2))
+    return frame
+
+
+def _spot_centre(image: np.ndarray) -> np.ndarray:
+    """The centre (x, y) of the brightness of the spot of `_spot_frame`, to a part of a pixel."""
+    brightness = image[..., 1] - 40.0
+    row, column = np.unravel_index(np.argmax(brightness), brightness.shape)
+    top, left = row - 25, column - 25
+    window = brightness[top : row + 26, left : column + 26]
+    y, x = np.indices(window.shape)
+    return np.array([left + (window * x).sum() / window.sum(), top + (window * y).sum() / window.sum()])
+
+
+@pytest.mark.parametrize('raw_point', [(300, 200), (900, 560)])
+@pytest.mark.parametrize('right_size', [RIGHT_SIZE, (416, 234), (WIDTH, HEIGHT)])
+def test_a_point_at_u_v_of_the_right_view_is_at_u_v_times_the_shrink_factor_of_the_full_size_right_image(
+    monkeypatch: pytest.MonkeyPatch, right_size: tuple[int, int], raw_point: tuple[int, int]
+):
+    camera, _ = _camera(monkeypatch, _spot_frame(raw_point), right_size=right_size)
+
+    (_, frame), (_, pair) = _first_frame_and_pair_messages(camera)
+
+    assert isinstance(frame, CameraFrame)
+    factor = np.array([WIDTH, HEIGHT]) / right_size
+    full_size_centre = _spot_centre(pair.array[:, WIDTH:])
+    # The grid of a resize puts the point (factor - 1) / (2 * factor) pixels away, which is 0.25 at 640x360
+    np.testing.assert_allclose(_spot_centre(frame.outputs[keys.RIGHT_VIEW]), full_size_centre / factor, atol=0.05)
+
+
+def test_the_right_view_and_the_left_view_are_the_same_with_the_stereo_pairs_on_and_off(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    noise = np.random.default_rng(0).integers(1, 256, size=(HEIGHT, 2 * WIDTH, 2), dtype=np.uint8)
+    camera, _ = _camera(monkeypatch, noise, right_size=RIGHT_SIZE)
+    clock, frames = MockClock(), StereoCopies()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    next(camera.run(StopFlag(), clock))
+    [(left, right)] = frames.views
+    with_pairs, _ = _camera(monkeypatch, noise, right_size=RIGHT_SIZE)
+    alone, _ = _camera(monkeypatch, noise)
+
+    (_, frame), (_, pair) = _first_frame_and_pair_messages(with_pairs)
+    _, (_, pair_alone) = _first_frame_and_pair(alone)
+
+    assert isinstance(frame, CameraFrame)
+    np.testing.assert_array_equal(frame.outputs[keys.RIGHT_VIEW], right)
+    np.testing.assert_array_equal(frame.array, left)
+    np.testing.assert_array_equal(pair.array, pair_alone)
+
+
+def test_a_camera_with_no_right_size_sends_the_left_view_alone(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    (_, frame), _ = _first_frame_and_pair_messages(camera)
+
+    assert not isinstance(frame, CameraFrame)
+
+
+@pytest.mark.parametrize('right_size', [(0, 360), (WIDTH + 1, HEIGHT), (WIDTH, HEIGHT + 1)])
+def test_a_right_size_below_1_or_above_the_size_of_one_sensor_refuses_to_build(
+    monkeypatch: pytest.MonkeyPatch, right_size: tuple[int, int]
+):
+    with pytest.raises(ValueError, match='right_size'):
+        _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), right_size=right_size)
+
+
 # A focal length far below the sensor's, so the corners of the image see past the sensor
 WIDE = Rectification(focal_px=200.0)
 CONVERSIONS = [
@@ -953,6 +1064,13 @@ def test_the_meta_of_a_camera_states_its_colour_conversion_its_sharpening_and_it
     assert meta['colour'] == {'matrix': [list(row) for row in BT601_FULL.matrix], 'y_offset': BT601_FULL.y_offset}
     assert meta['sharpening'] == 0.25
     assert meta['border_rgb'] == [40, 80, 120]
+
+
+def test_the_meta_of_a_camera_states_the_size_of_its_right_view(monkeypatch: pytest.MonkeyPatch):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+
+    assert _camera(monkeypatch, frame)[0].meta['right_size'] is None
+    assert _camera(monkeypatch, frame, right_size=RIGHT_SIZE)[0].meta['right_size'] == [640, 360]
 
 
 def test_the_meta_of_a_camera_states_the_sharpening_of_the_sdk_by_default(monkeypatch):
