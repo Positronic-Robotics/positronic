@@ -786,7 +786,7 @@ class CancelResponse(BaseModel):
     refunded: bool
 
 
-class StationResponse(BaseModel):
+class StationResponse(BaseModel):  # NOLINT(dup_struct): an answer can gain a field, and StationRequest refuses one
     """`submissions.station` — the station that the plan is set to after the call."""
 
     id: SubmissionId
