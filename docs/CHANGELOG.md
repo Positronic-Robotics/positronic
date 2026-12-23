@@ -6,6 +6,9 @@
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
 - `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.
 
+### Teleop
+- One headset page at a time has control of `positronic teleop`. Before, two headsets in VR both moved the arm. The first headset that sends controller data has control until its page closes, or until another headset takes it after 3 s with no data. Another headset gets the video and the notice "Another headset has control". While a trial runs, a headset page that was already open does not take the control that another one lost. The clutch of each arm goes off at each change, so the new operator presses A first ([teleop](../positronic/teleop/README.md))
+
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
 
