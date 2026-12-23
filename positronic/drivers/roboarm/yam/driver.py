@@ -54,7 +54,7 @@ from ..pose_follow import PoseFollow
 from ..servo import Servo
 from . import chain_log
 from .arm_to_arm import Claim
-from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
+from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
 from .grasp import Grasp, GraspTuning, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
@@ -477,7 +477,7 @@ class _Arm(DriverRun[command.CommandType]):
         kinematics: YamKinematics,
         state: SixJointState,
         meta_out: pimm.SignalEmitter[dict[str, Any]],
-        ee_mass: float | None,
+        compensation: Compensation,
         gripper_force_cap_n: float | None,
         take_gripper_force_cap: Callable[[], float | None],
         grasp_tuning: GraspTuning | None,
@@ -526,7 +526,7 @@ class _Arm(DriverRun[command.CommandType]):
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
         self.meta_out = meta_out
-        self._ee_mass = ee_mass
+        self._compensation = compensation
         self._force_cap_n = gripper_force_cap_n  # the gripper force cap in force
         self._take_gripper_force_cap = take_gripper_force_cap
         self._grasp_tuning = grasp_tuning
@@ -541,13 +541,18 @@ class _Arm(DriverRun[command.CommandType]):
         return self.vendor.get_robot_info()
 
     @functools.cached_property
-    def _spring(self) -> JointSpring | None:
-        """None for a chain with no gains, as the sim chain of i2rt: its joints press on nothing. The hardware chain
-        adds the gravity torque of its model, so its joints rest at the joints sent."""
-        if (gains := self._robot_info.get(_KP)) is None:
+    def _spring_at(self) -> Callable[[np.ndarray], JointSpring] | None:
+        """The spring of the joints where they read ``q``: each joint sags by the gravity torque that its factor lacks
+        to ``balance_factor``. None for a chain with no gains, as the sim chain of i2rt, or with no ``balance_factor``.
+        """
+        gains, balance = self._robot_info.get(_KP), self._compensation.balance_factor
+        if gains is None or balance is None:
             return None
-        stiffness = np.asarray(gains, dtype=np.float64)[: len(YAM_JOINT_NAMES)]
-        return JointSpring(stiffness, sag=np.zeros_like(stiffness))
+        arm = slice(len(YAM_JOINT_NAMES))
+        stiffness = np.asarray(gains, dtype=np.float64)[arm]
+        lack = np.asarray(balance) - np.asarray(self._robot_info[_GRAVITY_COMP_FACTOR], dtype=np.float64)[arm]
+        gravity = GravityModel(self._compensation.ee_mass)
+        return lambda q: JointSpring(stiffness, sag=-lack * gravity.torque(q) / stiffness)
 
     @functools.cached_property
     def _joint_range(self) -> tuple[np.ndarray, np.ndarray]:
@@ -567,7 +572,7 @@ class _Arm(DriverRun[command.CommandType]):
         info = self._robot_info
         meta = {
             roboarm_keys.GRAVITY_COMP_FACTOR: np.asarray(info[_GRAVITY_COMP_FACTOR], np.float64).tolist(),
-            roboarm_keys.EE_MASS: self._ee_mass,
+            roboarm_keys.EE_MASS: self._compensation.ee_mass,
             roboarm_keys.ATTACHMENTS: [asdict(part) for part in self._attachments],
             roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
@@ -674,7 +679,7 @@ class _Arm(DriverRun[command.CommandType]):
                     inside,
                     1 / _CONTROL_HZ,
                     gripper.to_commanded(now),
-                    spring=self._spring,
+                    spring=None if self._spring_at is None else self._spring_at(read),
                     measured=gripper.measured(now),
                 )
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
@@ -695,9 +700,15 @@ class _Arm(DriverRun[command.CommandType]):
         """How long the joints sent rest; 0 before the first send."""
         return self._rest.seconds(self.clock.now())
 
+    def set_press_limit(self) -> None:
+        """Let the pads of the arm press on the sides of its box where the spring of the joints is known."""
+        if self._guard is not None:
+            self._guard.let_pads_press(self._spring_at is not None)
+
     def take_guard(self, guard: YamGuard | None) -> None:
         """Guard each command with ``guard`` from now on, and emit the arm meta with its box."""
         self._guard = guard
+        self.set_press_limit()
         self.emit_meta()
 
     def _since_sent(self) -> float:
@@ -1776,7 +1787,7 @@ class Robot(ParkingArm):
                 kinematics,
                 state,
                 self.arm_meta,
-                self._compensation.ee_mass,
+                self._compensation,
                 self._gripper_force_cap_n,
                 self._take_gripper_force_cap,
                 self._grasp_tuning,
@@ -1814,6 +1825,7 @@ class Robot(ParkingArm):
         _set_coulomb_friction(vendor, self._compensation, self._sim)
         _limit_gripper(vendor, self._grasp_tuning, lambda: self._gripper_force_cap_n)
         self.robot_meta.emit(meta)
+        arm.set_press_limit()
         arm.emit_meta()
         arm.refuse_while_hot()
         serving = yield from self._start_or_hold(arm, clock, held)

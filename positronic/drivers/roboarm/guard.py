@@ -1,3 +1,4 @@
+import logging
 import struct
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ from . import keys as roboarm_keys
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
+
+logger = logging.getLogger(__name__)
 
 # A set_bounds call needs the joints that a driver sends to rest this long, in s
 BOUNDS_AT_REST_S = 0.2
@@ -313,22 +316,34 @@ class ArmGuard:
     """The checks of one arm on the ``shared_kinematics`` guard that ``take`` sets: the clip of each move, the step of
     each tick, the report since the guard took a box with a side, and the box as the arm meta holds it."""
 
-    _guard: 'sk.Guard'  # set by `take`, which each subclass calls as it is made
+    # Set by `take`, which each subclass calls as it is made: the guard in force, and the two that it is chosen from
+    _guard: 'sk.Guard'
+    _guard_with_allowance: 'sk.Guard'
+    _guard_without_allowance: 'sk.Guard'  # each pad stops at each side
 
-    def __init__(self) -> None:
+    def __init__(self, *, pads_press: bool = False) -> None:
         self._tally: GuardTally | None = None
+        self._pads_press = pads_press  # as `let_pads_press` sets it
         self._press_cap: float | None = None  # in N; None where the box lets no pad past a side
         self._bounds_meta: dict[str, Any] | None = None
         # The capsule sets of other bodies last given, and the same as `shared_kinematics` bodies
         self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
 
+    def _choose_guard(self) -> None:
+        self._guard = self._guard_with_allowance if self._pads_press else self._guard_without_allowance
+
     def take(self, guard: 'sk.Guard', box: 'sk.Box | None', base_pose: np.ndarray) -> None:
         """Check with ``guard`` from now on, and start a new report where ``box`` has a side. ``base_pose`` places the
         arm base in the frame of ``box``."""
         planes = [] if box is None else box.planes()
-        self._guard = guard
-        may_pass_a_side = any(plane.pad_allowance > 0.0 for plane in planes)
-        self._press_cap = box.press_cap if box is not None and may_pass_a_side else None
+        self._guard_with_allowance = self._guard_without_allowance = guard
+        self._press_cap = None
+        if box is not None and any(plane.pad_allowance > 0.0 for plane in planes):
+            import shared_kinematics as sk  # noqa: PLC0415
+
+            self._press_cap = box.press_cap
+            self._guard_without_allowance = sk.guard(guard.model, box.model_copy(update={'finger_bend_travel': 0.0}))
+        self._choose_guard()
         self._tally = GuardTally() if box is not None and box.sides else None
         self._bounds_meta = None
         if box is not None and planes:
@@ -336,6 +351,14 @@ class ArmGuard:
             self._bounds_meta = workspace_bounds_meta(
                 planes, base_pose, speed, cap, bounds_hash(planes, base_pose, speed, cap)
             )
+
+    def let_pads_press(self, allowed: bool) -> None:
+        """Whether a pad may go past a side as far as the box lets it. An arm with no known ``JointSpring`` has no limit
+        of the press, so its pads stop at each side."""
+        self._pads_press = allowed
+        self._choose_guard()
+        if not allowed and self._press_cap is not None:
+            logger.warning('The arm has no known joint spring, so its pads stop at each side of the box')
 
     @property
     def report(self) -> GuardReport | None:
