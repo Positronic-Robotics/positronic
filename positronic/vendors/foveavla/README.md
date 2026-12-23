@@ -59,7 +59,8 @@ source view. The rig plays 8 of the 16 steps at 15 Hz under DROID's impedance, a
 FoveaVLA's DROID client does.
 
 These differ from FoveaVLA's DROID client: the images travel as JPEG, the server downscales the left view to the
-640x360 stereo size by area averaging, and the ZED keeps its self-calibration on.
+640x360 stereo size by area averaging, on the pixel grid that the ZED SDK gives the right view, and the ZED keeps its
+self-calibration on.
 
 ## Licence
 

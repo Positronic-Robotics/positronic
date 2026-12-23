@@ -34,10 +34,40 @@ def test_the_full_view_is_the_left_view_fit_into_224_with_bilinear_and_black_ban
 def test_the_stereo_pair_is_both_views_at_640x360(rig_obs: dict):
     request = codecs.droid.instantiate().encode(rig_obs)
 
-    left = cv2.resize(rig_obs[keys.EXTERIOR_IMAGE], (640, 360), interpolation=cv2.INTER_AREA)
-    np.testing.assert_array_equal(request['observation/fast_foundation_left_rgb'], left)
+    assert request['observation/fast_foundation_left_rgb'].shape == (360, 640, 3)
     right = rig_obs[keys.camera_output(keys.EXTERIOR_IMAGE, keys.RIGHT_VIEW)]
     np.testing.assert_array_equal(request['observation/fast_foundation_right_rgb'], right)
+
+
+def test_a_left_view_at_640x360_reaches_foveavla_unchanged(rig_obs: dict):
+    left = rig_obs[keys.EXTERIOR_IMAGE][:360, :640]
+
+    request = codecs.droid.instantiate().encode(rig_obs | {keys.EXTERIOR_IMAGE: left})
+
+    np.testing.assert_array_equal(request['observation/fast_foundation_left_rgb'], left)
+
+
+# The left view of an HD720 and of an HD1080 camera.
+@pytest.mark.parametrize('shrink', [2, 3])
+def test_the_stereo_pair_keeps_the_disparity_of_a_right_view_that_the_zed_sdk_resized(rig_obs: dict, shrink: int):
+    disparity = 20
+    height, width = 360 * shrink, 640 * shrink
+    noise = np.random.default_rng(0).uniform(0, 255, (height, width + disparity * shrink, 3))
+    scene = cv2.normalize(cv2.GaussianBlur(noise, (0, 0), 2 * shrink), None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    # Pixel u of a view that the SDK resizes is pixel shrink * u of the full view.
+    right = scene[::shrink, disparity * shrink :: shrink]
+    views = {keys.EXTERIOR_IMAGE: scene[:, :width], keys.camera_output(keys.EXTERIOR_IMAGE, keys.RIGHT_VIEW): right}
+
+    request = codecs.droid.instantiate().encode(rig_obs | views)
+
+    left, right = (
+        request[f'observation/fast_foundation_{side}_rgb'].mean(axis=2, dtype=np.float64) for side in ('left', 'right')
+    )
+    # The offset that is left between the views after a shift by the disparity, by least squares on the gradient.
+    left, right = left[:, disparity:], right[:, :-disparity]
+    gradient = np.stack([slope.ravel() for slope in np.gradient(right)], axis=1)
+    (offset_y, offset_x), *_ = np.linalg.lstsq(gradient, (left - right).ravel())
+    np.testing.assert_allclose((disparity - offset_x, offset_y), (disparity, 0.0), atol=0.02)
 
 
 def test_the_geometry_is_the_source_size_with_fx_in_its_pixels_and_the_baseline_in_metres(rig_obs: dict):
