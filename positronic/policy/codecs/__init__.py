@@ -13,7 +13,7 @@ from .action import (
 from .base import Codec, PolicyCommandError
 from .end import EndCommand
 from .geometry import ChangeEEFrame, ConvertPose
-from .gripper import BinarizeGripInference, BinarizeGripTraining, FlipGrip
+from .gripper import BinarizeGripInference, BinarizeGripTraining, FlipGrip, GripOpening
 from .image import EncodeDepth, EncodeImages, EncodeVideo, JpegEncoder, Resample, ResizeMode, TransformImages
 from .metadata import (
     ACTION,

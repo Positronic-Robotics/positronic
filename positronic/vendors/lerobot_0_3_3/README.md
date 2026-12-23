@@ -121,6 +121,8 @@ cd docker && docker compose run --rm --service-ports lerobot-0_3_3-server ee \
 
 **Subcommands:** Every pipeline name is one (`lerobot-0_3_3-server joints_ik`), and `serve` is `ee`. `phail`, `sim_stack`, and `demo` serve a bound checkpoint through those pipelines (e.g. `lerobot-0_3_3-server phail`).
 
+`trossen_stationary` serves an ACT checkpoint in the format of the two-arm Trossen AI Stationary datasets (`lerobot-0_3_3-server trossen_stationary`). Left is the arm on the left of the top view, in the datasets and on the `trossen` embodiment.
+
 ## Troubleshooting
 
 See vendor-specific guides and [Model Selection Guide](../../../docs/model-selection.md) for issues.
