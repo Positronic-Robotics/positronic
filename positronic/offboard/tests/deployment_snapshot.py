@@ -10,6 +10,8 @@ import numpy as np
 
 from positronic.drivers.roboarm import command
 from positronic.offboard.spec import PolicyDeployment
+from positronic.policy.codecs import Codec
+from positronic.policy.spec import from_spec
 
 # An array with more elements than this is saved as a digest.
 _MAX_VALUES = 32
@@ -37,23 +39,30 @@ def _saved(value: Any) -> Any:
 
 def snapshot(deployment: PolicyDeployment, obs: dict[str, Any], output: Any) -> dict[str, Any]:
     """The client stack and the metadata of ``deployment``, the input its model gets for ``obs``, and the commands
-    the client gets when the model returns ``output``."""
-    inputs = []
+    the client gets when the model returns ``output``. The codec that a client builds from the spec of ``codec`` must
+    give the same."""
 
-    def model(model_input: dict[str, Any]) -> Any:
-        inputs.append(model_input)
-        return output
+    def served(codec: Codec) -> dict[str, Any]:
+        inputs = []
 
-    codec = deployment.server_codec
-    assert codec is not None
-    commands = codec.wrap(model)(obs)
-    return _saved({
+        def model(model_input: dict[str, Any]) -> Any:
+            inputs.append(model_input)
+            return output
+
+        commands = codec.wrap(model)(obs)
+        return _saved({'model_input': inputs[0], 'commands': commands})
+
+    assert deployment.codec is not None and deployment.server_codec is not None and deployment.model_input is not None
+    result = served(deployment.server_codec)
+    declared = from_spec(json.loads(json.dumps(deployment.codec.to_spec())))
+    assert isinstance(declared, Codec)
+    assert served(declared | deployment.model_input) == result, 'the declared codec differs from the codec'
+    return {
         'local_stack': deployment.local.to_spec(),
         'compress_images': deployment.compress_images,
-        'meta': deployment.meta(),
-        'model_input': inputs[0],
-        'commands': commands,
-    })
+        'meta': _saved(deployment.meta()),
+        **result,
+    }
 
 
 def check_snapshots(path: Path, snapshots: dict[str, dict[str, Any]]) -> None:
