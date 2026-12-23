@@ -5,6 +5,9 @@
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
 
+### Hardware
+- When a pad of a Franka reaches the press cap of a side of its workspace box in the torque loop, the arm now slides along the side with the press at the cap. Before, the arm stopped there. The cap does not change. Also, a target that the box moves along a side keeps each joint 0.05 rad inside its soft limits, the same margin that the driver keeps for each target. Before, such a target could take a joint up to its soft limit. The `franka` extra needs `positronic-franka` 0.12.23
+
 ## [0.4.21] - 2026-12-23
 
 Client 0.47.80 and its CLI read more of a run. They list the episodes of a run, read its delivered reports and the interim report of a rig plan, and give its address on the console. They read the credit history, the expiry of credits and the price list, and turn the emails about runs off and on. `positronic eval list` takes a search, filters and an order. `positronic eval catalog` lists the real robots that a plan can name. A task of a plan can set the instruction of the policy with `prompt`.
