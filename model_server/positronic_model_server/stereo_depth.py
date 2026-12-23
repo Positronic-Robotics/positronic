@@ -67,7 +67,7 @@ def stereo_depth(match: StereoMatcher, left: np.ndarray, right: np.ndarray, came
 
 
 # onnxruntime takes the first one that it has for each part of a model.
-PROVIDERS = ('TensorrtExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider')
+PROVIDERS = ('CUDAExecutionProvider', 'CPUExecutionProvider')
 
 
 class OnnxStereoMatcher:
@@ -87,6 +87,8 @@ class OnnxStereoMatcher:
     def __init__(self, model: Path, providers: Sequence[str | tuple[str, dict[str, Any]]] = PROVIDERS):
         import onnxruntime  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
+        # Finds CUDA and cuDNN where pip installed them.
+        onnxruntime.preload_dlls()
         installed = onnxruntime.get_available_providers()
         names = [provider if isinstance(provider, str) else provider[0] for provider in providers]
         self._session = onnxruntime.InferenceSession(

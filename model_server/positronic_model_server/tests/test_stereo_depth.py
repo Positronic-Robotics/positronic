@@ -107,7 +107,9 @@ class _Session:
 def installed_providers(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """The providers of a fake ``onnxruntime``: one for a GPU, and the processor."""
     installed = ['CUDAExecutionProvider', 'CPUExecutionProvider']
-    fake = SimpleNamespace(get_available_providers=lambda: installed, InferenceSession=_Session)
+    fake = SimpleNamespace(
+        preload_dlls=lambda: None, get_available_providers=lambda: installed, InferenceSession=_Session
+    )
     monkeypatch.setitem(sys.modules, 'onnxruntime', fake)
     return installed
 
