@@ -14,12 +14,13 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.client import HTTPConnection
 from importlib.util import find_spec
+from pathlib import Path
 from types import FrameType, SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
-from positronic_model_server import keys, protocol, serialization, server_wire, spec
+from positronic_model_server import gpu, keys, protocol, serialization, server_wire, spec
 from positronic_model_server import server as server_module
 from positronic_model_server.server import Model, ModelServer, PreparationCancelled, Session
 from positronic_wire import wire
@@ -264,6 +265,29 @@ def test_sessions_keep_parameters_history_and_native_results(start):
     assert operations.count('close_session') == 2
     assert set(processes) == {os.getpid()}
     assert len(set(threads)) == 1
+
+
+def test_the_handshake_names_each_card_that_the_server_sees(
+    start: Callable[..., Running], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    nvidia_smi = tmp_path / 'nvidia-smi'
+    nvidia_smi.write_text('#!/bin/sh\necho "0, GPU-aaaa0000, NVIDIA RTX PRO 6000 Blackwell Server Edition"\n')
+    nvidia_smi.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.delenv(gpu.CUDA_VISIBLE_DEVICES, raising=False)
+    peer = start().session()
+    assert peer.metadata[keys.GPUS] == ['NVIDIA RTX PRO 6000 Blackwell Server Edition']
+    peer.close()
+
+
+def test_the_handshake_states_no_cards_where_the_server_cannot_tell(
+    start: Callable[..., Running], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv('PATH', str(tmp_path))
+    peer = start().session()
+    assert keys.GPUS in peer.metadata
+    assert peer.metadata[keys.GPUS] is None
+    peer.close()
 
 
 @pytest.mark.parametrize('query', ['unknown=1', 'scale=1&scale=2', 'scale=NaN', 'scale="wrong"'])
