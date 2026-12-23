@@ -1,44 +1,72 @@
-"""Server-side DROID observation and action conversion for non-commercial G0.5 evaluation."""
+"""The DROID codec and the model input for non-commercial G0.5 evaluation."""
+
+from dataclasses import dataclass
+from typing import Any
 
 import configuronic as cfn
 import numpy as np
 
 from positronic import keys
 from positronic.cfg import codecs
-from positronic.drivers.roboarm import command
-from positronic.policy.codecs import BinarizeGripInference, Codec, FlipGrip
+from positronic.policy.codecs import (
+    BinarizeGripInference,
+    Codec,
+    FlipGrip,
+    JointPositionAction,
+    Metadata,
+    SelectObservationFields,
+)
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_finite_positive
 from positronic.vendors.galaxea import protocol
 
+# The fields that hold the joints and the grip between the codec and the model input, in both directions. The images
+# and the task go under their names in ``protocol``.
+JOINTS = 'joints'
+GRIP = 'grip'
 
-class DroidCodec(Codec):
-    """Map a DROID observation to G0.5 inputs, and a G0.5 prediction to a joint command and a grip target.
 
-    The grip passes through as it comes, under ``keys.GRIP``: ``droid`` composes ``FlipGrip``, which flips that key
-    to Galaxea's aperture (1 = open).
-    An absent gripper prediction emits no gripper command, preserving the driver's last target.
-    Arm predictions are required. The upstream processor owns resizing and normalization. ``meta`` states the cameras
-    as needs.
+@dataclass(frozen=True)
+class DroidSettings:
+    """The observation fields that ``droid`` reads, and the rate in Hz at which G0.5 observes and acts."""
+
+    exterior_camera: str = keys.EXTERIOR_IMAGE
+    wrist_camera: str = keys.WRIST_IMAGE
+    joint_key: str = keys.JOINTS
+    task_key: str = keys.TASK
+    fps: float = 15.0
+
+    def __post_init__(self):
+        check_finite_positive(self.fps, 'fps')
+
+
+@cfn.config(settings=cfn.Config(DroidSettings))
+def droid(settings: DroidSettings):
+    """The DROID observation and joint commands under DROID impedance, with the grip in Galaxea's aperture (1 = open).
+
+    A grip above 0.8 closes the gripper fully, and a grip at or below it plays as it is, as in Galaxea's DROID client
+    (``eval/main.py`` of OpenGalaxea/droid-franka-client). ``meta`` states the cameras as needs.
+    """
+    cameras = {protocol.EXTERIOR_IMAGE: settings.exterior_camera, protocol.WRIST_IMAGE: settings.wrist_camera}
+    obs = Metadata(observations_entry(cameras.values())) | SelectObservationFields({
+        **cameras,
+        JOINTS: settings.joint_key,
+        GRIP: keys.GRIP,
+        protocol.TASK: settings.task_key,
+    })
+    pair = obs & JointPositionAction(JOINTS, GRIP, protocol.RIGHT_ARM_WIDTH)
+    return codecs.droid_execution(action=BinarizeGripInference(threshold=0.8, close_only=True) | FlipGrip() | pair)
+
+
+class GalaxeaModelInput(Codec):
+    """Make a G0.5 request from the fields that ``droid`` sends, and the joints and the grip from a G0.5 prediction.
+
+    A prediction must hold the arm and the gripper. The grip is clipped to [0, 1]. The upstream processor owns resizing
+    and normalization.
     """
 
-    def __init__(
-        self,
-        exterior_camera: str = keys.EXTERIOR_IMAGE,
-        wrist_camera: str = keys.WRIST_IMAGE,
-        joint_key: str = keys.JOINTS,
-        task_key: str = keys.TASK,
-        fps: float = 15.0,
-    ):
-        check_finite_positive(fps, 'fps')
-        self._cameras = {protocol.EXTERIOR_IMAGE: exterior_camera, protocol.WRIST_IMAGE: wrist_camera}
-        self._joint_key = joint_key
-        self._task_key = task_key
-        self.fps = fps
-
-    @property
-    def meta(self) -> dict:
-        return observations_entry(self._cameras.values())
+    def __init__(self, fps: float):
+        self._fps = fps
 
     @staticmethod
     def _vector(value, size: int, name: str) -> np.ndarray:
@@ -56,38 +84,27 @@ class DroidCodec(Codec):
             raise ValueError(f'{name} must be a nonempty uint8 HWC RGB image, got {image.shape}, {image.dtype}')
         return np.ascontiguousarray(image.transpose(2, 0, 1))
 
-    def encode(self, data: dict) -> dict:
-        grip = self._vector(data[keys.GRIP], 1, keys.GRIP)
+    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        grip = self._vector(data[GRIP], 1, GRIP)
         if np.any((grip < 0) | (grip > 1)):
             raise ValueError('Observed grip must be in [0, 1]')
         return {
             protocol.IMAGES: {
-                **{name: self._image(data[key], key) for name, key in self._cameras.items()},
+                **{name: self._image(data[name], name) for name in (protocol.EXTERIOR_IMAGE, protocol.WRIST_IMAGE)},
                 protocol.DUMMY_WRIST_RIGHT: np.zeros((3, 224, 224), dtype=np.uint8),
             },
             protocol.STATE: {
-                protocol.RIGHT_ARM: self._vector(data[self._joint_key], protocol.RIGHT_ARM_WIDTH, self._joint_key),
+                protocol.RIGHT_ARM: self._vector(data[JOINTS], protocol.RIGHT_ARM_WIDTH, JOINTS),
                 protocol.RIGHT_GRIPPER: grip,
             },
-            protocol.TASK: data[self._task_key],
-            protocol.FREQUENCY: self.fps,
+            protocol.TASK: data[protocol.TASK],
+            protocol.FREQUENCY: self._fps,
             protocol.EMBODIMENT_TYPE: protocol.DROID_FRANKA,
         }
 
-    def _decode_single(self, data: dict) -> dict:
-        joints = self._vector(data[protocol.RIGHT_ARM], protocol.RIGHT_ARM_WIDTH, protocol.RIGHT_ARM)
-        result = {keys.ROBOT_COMMAND: command.JointPosition(positions=joints)}
-        if protocol.RIGHT_GRIPPER in data:
-            grip = self._vector(data[protocol.RIGHT_GRIPPER], 1, protocol.RIGHT_GRIPPER)
-            result[keys.TARGET_GRIP] = float(np.clip(grip[0], 0.0, 1.0))
-        return result
-
-
-@cfn.config(codec=cfn.Config(DroidCodec))
-def droid(codec: DroidCodec):
-    """``codec`` under DROID impedance, with the grip in Galaxea's aperture.
-
-    A grip above 0.8 closes the gripper fully, and a grip at or below it plays as it is, as in Galaxea's DROID client
-    (``eval/main.py`` of OpenGalaxea/droid-franka-client).
-    """
-    return codecs.droid_execution(action=BinarizeGripInference(threshold=0.8, close_only=True) | FlipGrip() | codec)
+    def _decode_single(self, data: dict[str, Any]) -> dict[str, Any]:
+        grip = self._vector(data[protocol.RIGHT_GRIPPER], 1, protocol.RIGHT_GRIPPER)
+        return {
+            JOINTS: self._vector(data[protocol.RIGHT_ARM], protocol.RIGHT_ARM_WIDTH, protocol.RIGHT_ARM),
+            GRIP: float(np.clip(grip[0], 0.0, 1.0)),
+        }

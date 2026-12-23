@@ -19,8 +19,13 @@ def observation():
     }
 
 
+def _server_codec(**settings):
+    settings = codecs.DroidSettings(**settings)
+    return codecs.droid(settings=settings) | codecs.GalaxeaModelInput(settings.fps)
+
+
 def test_observation_preserves_rgb_pixels_and_maps_state(observation):
-    encoded = codecs.droid().encode(observation)
+    encoded = _server_codec().encode(observation)
     np.testing.assert_array_equal(
         encoded[protocol.IMAGES][protocol.EXTERIOR_IMAGE], observation[keys.EXTERIOR_IMAGE].transpose(2, 0, 1)
     )
@@ -36,7 +41,7 @@ def test_observation_preserves_rgb_pixels_and_maps_state(observation):
 
 @pytest.mark.parametrize('grip', [0.0, 0.2, 1.0])
 def test_gripper_round_trip_keeps_canonical_endpoints(observation, grip):
-    codec = codecs.droid()
+    codec = _server_codec()
     observation[keys.GRIP] = grip
     state = codec.encode(observation)[protocol.STATE]
     action = codec.decode(state)
@@ -46,53 +51,53 @@ def test_gripper_round_trip_keeps_canonical_endpoints(observation, grip):
 
 @pytest.mark.parametrize(('prediction', 'target'), [(-0.2, 1.0), (1.2, 0.0)])
 def test_gripper_predictions_are_clipped_after_inversion(prediction, target):
-    action = codecs.droid().decode({protocol.RIGHT_ARM: [0.0] * 7, protocol.RIGHT_GRIPPER: [prediction]})
+    action = _server_codec().decode({protocol.RIGHT_ARM: [0.0] * 7, protocol.RIGHT_GRIPPER: [prediction]})
     assert action[keys.TARGET_GRIP] == target
 
 
 @pytest.mark.parametrize(('aperture', 'target'), [(0.1, 1.0), (0.15, 1.0), (0.25, 0.75), (0.5, 0.5), (0.9, 0.1)])
 def test_the_gripper_closes_fully_above_0_8_and_plays_a_partial_grip_at_or_below_it(aperture, target):
-    action = codecs.droid().decode({protocol.RIGHT_ARM: [0.0] * 7, protocol.RIGHT_GRIPPER: [aperture]})
+    action = _server_codec().decode({protocol.RIGHT_ARM: [0.0] * 7, protocol.RIGHT_GRIPPER: [aperture]})
     assert action[keys.TARGET_GRIP] == pytest.approx(target)
 
 
-def test_missing_gripper_emits_only_arm_command():
-    result = codecs.DroidCodec().decode({protocol.RIGHT_ARM: [0.0] * 7})
-    assert set(result) == {keys.ROBOT_COMMAND}
+def test_missing_gripper_is_an_error():
+    with pytest.raises(KeyError, match=protocol.RIGHT_GRIPPER):
+        _server_codec().decode({protocol.RIGHT_ARM: [0.0] * 7})
 
 
 def test_missing_arm_is_an_error():
     with pytest.raises(KeyError, match=protocol.RIGHT_ARM):
-        codecs.DroidCodec().decode({protocol.RIGHT_GRIPPER: [0.5]})
+        _server_codec().decode({protocol.RIGHT_GRIPPER: [0.5]})
 
 
 @pytest.mark.parametrize('arm', [[0.0] * 6, [[0.0] * 7], [float('nan')] * 7, [float('inf')] * 7])
 def test_malformed_arm_predictions_fail(arm):
     with pytest.raises(ValueError, match='finite'):
-        codecs.DroidCodec().decode({protocol.RIGHT_ARM: arm})
+        _server_codec().decode({protocol.RIGHT_ARM: arm, protocol.RIGHT_GRIPPER: [0.5]})
 
 
 @pytest.mark.parametrize('grip', [[float('nan')], [float('inf')], [0.0, 1.0]])
 def test_invalid_gripper_is_not_treated_as_missing(grip):
     with pytest.raises(ValueError, match='finite'):
-        codecs.DroidCodec().decode({protocol.RIGHT_ARM: [0.0] * 7, protocol.RIGHT_GRIPPER: grip})
+        _server_codec().decode({protocol.RIGHT_ARM: [0.0] * 7, protocol.RIGHT_GRIPPER: grip})
 
 
 def test_the_grip_key_is_the_one_flip_grip_flips():
     with pytest.raises(TypeError, match='grip_key'):
-        codecs.DroidCodec(grip_key='gripper')
+        codecs.DroidSettings(grip_key='gripper')
 
 
 def test_camera_keys_are_configurable(observation):
     observation['front'] = observation.pop(keys.EXTERIOR_IMAGE)
     observation['hand'] = observation.pop(keys.WRIST_IMAGE)
-    encoded = codecs.DroidCodec(exterior_camera='front', wrist_camera='hand').encode(observation)
+    encoded = _server_codec(exterior_camera='front', wrist_camera='hand').encode(observation)
     assert encoded[protocol.IMAGES][protocol.WRIST_IMAGE].shape == (3, 4, 5)
 
 
 def test_the_droid_codec_states_the_cameras_that_it_reads_as_needs():
     assert stated_needs(codecs.droid().meta).observations == (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)
-    configured = codecs.DroidCodec(exterior_camera='front', wrist_camera='hand')
+    configured = codecs.droid(settings=codecs.DroidSettings(exterior_camera='front', wrist_camera='hand'))
     assert stated_needs(configured.meta).observations == ('front', 'hand')
 
 
@@ -100,17 +105,17 @@ def test_the_droid_codec_states_the_cameras_that_it_reads_as_needs():
 def test_invalid_camera_input_fails(observation, image):
     observation[keys.WRIST_IMAGE] = image
     with pytest.raises(ValueError, match='RGB image'):
-        codecs.DroidCodec().encode(observation)
+        _server_codec().encode(observation)
 
 
 @pytest.mark.parametrize('fps', [0, -1, float('nan'), float('inf')])
 def test_invalid_frequency_fails(fps):
     with pytest.raises(ValueError, match='fps'):
-        codecs.DroidCodec(fps=fps)
+        codecs.DroidSettings(fps=fps)
 
 
 def test_full_chunk_uses_droid_control_mode(observation):
-    codec = codecs.droid(codec=codecs.DroidCodec(fps=10))
+    codec = _server_codec(fps=10)
     raw = [{protocol.RIGHT_ARM: [float(i)] * 7, protocol.RIGHT_GRIPPER: [i / 31]} for i in range(32)]
     trajectory = codec.decode(raw)
     assert len(trajectory) == 32

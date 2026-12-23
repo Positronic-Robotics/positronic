@@ -64,7 +64,7 @@ def backend():
 
 
 def test_live_adapter_returns_full_chunk_and_converts_grip(backend):
-    codec = codecs.droid()
+    codec = codecs.droid() | codecs.GalaxeaModelInput(15.0)
     model = server.GalaxeaModel(backend, 5, {})
     infer = codec.wrap(partial(model, session_id='episode'))
     obs = {
@@ -137,23 +137,6 @@ def test_inference_timeout_closes_connection():
         model._connections['episode'] = connection
         model({}, session_id='episode')
     assert connection.closed
-
-
-def test_vendor_codec_stays_on_server_side():
-    pipeline = server.pipeline()
-    local, remote_half = pipeline.local, pipeline.codec
-    assert remote_half is not None
-    assert 'DroidCodec' not in str(local.to_spec())
-    assert (
-        remote_half.encode({
-            keys.JOINTS: np.zeros(7),
-            keys.GRIP: 0,
-            keys.EXTERIOR_IMAGE: np.zeros((1, 1, 3), dtype=np.uint8),
-            keys.WRIST_IMAGE: np.zeros((1, 1, 3), dtype=np.uint8),
-            keys.TASK: '',
-        })[protocol.STATE][protocol.RIGHT_GRIPPER]
-        == 1
-    )
 
 
 def test_model_load_failure_stops_child(monkeypatch):
