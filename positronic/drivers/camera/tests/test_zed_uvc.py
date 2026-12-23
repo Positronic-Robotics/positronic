@@ -2,6 +2,7 @@
 
 import enum
 import errno
+import json
 import logging
 import os
 import shutil
@@ -26,6 +27,7 @@ from positronic.drivers.camera import (
     EYE_SIZE,
     FRAME_NUMBER,
     HANDOFF_TIME,
+    RIGHT_CAMERA_MATRIX,
     CameraFrame,
     linux_video,
     usb,
@@ -966,6 +968,23 @@ def test_a_point_at_u_v_of_the_right_view_is_at_u_v_times_the_shrink_factor_of_t
     np.testing.assert_allclose(_spot_centre(frame.outputs[keys.RIGHT_VIEW]), full_size_centre / factor, atol=0.05)
 
 
+@pytest.mark.parametrize('raw_point', [(300, 200), (900, 560)])
+@pytest.mark.parametrize('right_size', [RIGHT_SIZE, (416, 234), (320, 360)])
+def test_the_right_view_shows_a_raw_point_where_the_right_camera_matrix_of_the_meta_puts_it(
+    monkeypatch: pytest.MonkeyPatch, right_size: tuple[int, int], raw_point: tuple[int, int]
+):
+    camera, _ = _camera(monkeypatch, _spot_frame(raw_point), right_size=right_size)
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+    rotation, _ = rectified(calibration, DEFAULT_RECTIFICATION, Eye.RIGHT)
+    lens, matrix = calibration.right, np.array(camera.meta[RIGHT_CAMERA_MATRIX])
+
+    _, right = _views(camera, 1)[0]
+
+    raw = np.array([[raw_point]], dtype=np.float64)
+    expected = cv2.undistortPoints(raw, lens.camera_matrix, lens.distortion, R=rotation, P=matrix)[0, 0]
+    np.testing.assert_allclose(_spot_centre(right), expected, atol=0.05)
+
+
 def test_the_right_view_and_the_left_view_are_the_same_with_the_stereo_pairs_on_and_off(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1112,6 +1131,27 @@ def test_the_meta_of_a_camera_states_the_size_of_its_right_view(monkeypatch: pyt
 
     assert _camera(monkeypatch, frame)[0].meta['right_size'] is None
     assert _camera(monkeypatch, frame, right_size=RIGHT_SIZE)[0].meta['right_size'] == [640, 360]
+
+
+def test_the_meta_of_a_camera_states_the_size_of_the_image_of_its_camera_matrix(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    assert camera.meta[EYE_SIZE] == [WIDTH, HEIGHT]
+
+
+def test_the_meta_of_a_camera_states_the_camera_matrix_scaled_to_the_size_of_its_right_view(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rectification = Rectification(camera=CameraMatrix(Resolution.HD720, 700.5, 701.25, 640.125, 360.0625))
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+
+    without = _camera(monkeypatch, frame, rectification=rectification)[0].meta
+    meta = _camera(monkeypatch, frame, rectification=rectification, right_size=RIGHT_SIZE)[0].meta
+
+    assert without[RIGHT_CAMERA_MATRIX] is None
+    assert meta[RIGHT_CAMERA_MATRIX] == [[350.25, 0.0, 320.0625], [0.0, 350.625, 180.03125], [0.0, 0.0, 1.0]]
+    assert meta[CAMERA_MATRIX] == without[CAMERA_MATRIX]
+    assert json.loads(json.dumps(meta)) == meta
 
 
 def test_the_meta_of_a_camera_states_the_sharpening_of_the_sdk_by_default(monkeypatch):

@@ -12,7 +12,14 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic import keys
-from positronic.drivers.camera import CAMERA_MATRIX, EYE_SIZE, CameraFrame, StereoSource, ZedDriver
+from positronic.drivers.camera import (
+    CAMERA_MATRIX,
+    EYE_SIZE,
+    CameraFrame,
+    StereoSource,
+    ZedDriver,
+    scaled_camera_matrix,
+)
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
     BufferFlag,  # pyright: ignore[reportAttributeAccessIssue]
@@ -153,8 +160,8 @@ def video_node(serial: int) -> Path:
 class ZedUvcMeta:
     """What shapes each image of a `ZedUvcCamera`: the model of the camera, its stream, its image settings, the factory
     calibration, the rectification with the camera matrix of the image, the colour conversion and the host sharpening.
-    The model is None where the config does not name it. The size of the right view is None where the driver sends no
-    right view."""
+    The model is None where the config does not name it. The size and the camera matrix of the right view are None where
+    the driver sends no right view."""
 
     driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
     model: str | None
@@ -166,12 +173,15 @@ class ZedUvcMeta:
     calibration: StereoCalibration
     rectification: Rectification
     camera_matrix: Array
+    # The size of the image of `camera_matrix`
+    eye_size: tuple[int, int]
     # The distance between the two lenses, in metres
     baseline: float
     colour: YuvToRgb
     sharpening: float
     border_rgb: tuple[int, int, int]
     right_size: tuple[int, int] | None
+    right_camera_matrix: Array | None
 
 
 class ZedUvcCamera(V4l2Camera, StereoSource):
@@ -246,6 +256,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
     def meta(self) -> dict[str, Any]:
         """The `ZedUvcMeta` of this camera, as JSON values."""
         _, camera_matrix = rectified(self.calibration, self.rectification)
+        eye_size, right_size = self.calibration.resolution.size, self.right_size
         meta = ZedUvcMeta(
             model=self.model,
             serial=self.serial,
@@ -256,11 +267,15 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
             calibration=self.calibration,
             rectification=self.rectification,
             camera_matrix=camera_matrix,
+            eye_size=eye_size,
             baseline=float(np.linalg.norm(self.calibration.translation)) / 1000,
             colour=self.colour,
             sharpening=self.sharpening,
             border_rgb=self.border_rgb,
-            right_size=self.right_size,
+            right_size=right_size,
+            right_camera_matrix=(
+                None if right_size is None else scaled_camera_matrix(camera_matrix, eye_size, right_size)
+            ),
         )
         return TypeAdapter(ZedUvcMeta).dump_python(meta, mode='json')
 

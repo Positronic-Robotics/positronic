@@ -132,7 +132,7 @@ ZED_FIXTURES = Path(zed_uvc.__file__).parent / 'tests' / 'fixtures'
 ZED_MINI_SERIAL, ZED_2I_SERIAL = 10000001, 20000001
 
 
-def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_serial_calibration_and_camera_matrix_of_each_camera(
+def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_calibration_and_camera_matrices_of_each_camera(
     monkeypatch, tmp_path
 ):
     monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
@@ -140,8 +140,12 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_serial_calibr
     monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, str(ZED_2I_SERIAL))
     monkeypatch.setenv(camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, 'hd720,700.5,701.25,640.125,360.0625')
     monkeypatch.delenv(camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV, raising=False)
+    monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, '1')
     monkeypatch.setattr(zed_uvc, 'calibration_file', lambda serial, directory: ZED_FIXTURES / f'SN{serial}.conf')
-    built = embodiment.droid.override(robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake).instantiate()
+    monkeypatch.delenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, raising=False)
+    cameras = {**camera.droid, keys.EXTERIOR_IMAGE: camera.droid_3cam[keys.EXTERIOR_IMAGE]}
+    droid = embodiment.droid.override(robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake, cameras=cameras)
+    built = droid.instantiate()
     assert built.camera_meta_sources == {}
 
     with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
@@ -167,6 +171,10 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_serial_calibr
     }
     assert wrist['camera_matrix'] == [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
     assert exterior['rectification']['camera'] == 'rectified'
+    assert (exterior['eye_size'], exterior['right_size']) == ([1280, 720], [640, 360])
+    half = np.diag([0.5, 0.5, 1.0])
+    np.testing.assert_allclose(exterior['right_camera_matrix'], half @ np.array(exterior['camera_matrix']))
+    assert (wrist['right_size'], wrist['right_camera_matrix']) == (None, None)
 
 
 def test_loading_the_configs_imports_no_yam_code():

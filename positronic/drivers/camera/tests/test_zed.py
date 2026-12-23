@@ -3,6 +3,7 @@
 import enum
 import importlib.util
 import inspect
+import json
 import logging
 import os
 import sys
@@ -16,7 +17,15 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME, CameraFrame
+from positronic.drivers.camera import (
+    BASELINE,
+    CAMERA_MATRIX,
+    CAPTURE_TIME,
+    EYE_SIZE,
+    HANDOFF_TIME,
+    RIGHT_CAMERA_MATRIX,
+    CameraFrame,
+)
 from positronic.drivers.camera.tests.fakes import StereoCopies, with_lost_blocks
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
@@ -613,10 +622,10 @@ def _matrix(focal: float, cx: float) -> dict[str, list[list[float]]]:
 
 
 def _open_meta(focal: float, cx: float) -> dict[str, typing.Any]:
-    return {**_matrix(focal, cx), BASELINE: BASELINE_M}
+    return {**_matrix(focal, cx), EYE_SIZE: list(LENS_SIZE), BASELINE: BASELINE_M, RIGHT_CAMERA_MATRIX: None}
 
 
-def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_at_that_open(
+def test_each_open_sends_the_camera_matrix_its_image_size_and_the_baseline_that_the_sdk_gives_at_that_open(
     zed_module: types.ModuleType, world: pimm.World
 ):
     clock, stop, frames, opened = MockClock(), StopFlag(), RecordingEmitter(), RecordingEmitter()
@@ -630,6 +639,26 @@ def test_each_open_sends_the_camera_matrix_and_the_baseline_that_the_sdk_gives_a
     assert answer.result() is None
     assert len(sdk.cameras) == 2
     assert [meta for _, meta in opened.emitted] == [_open_meta(532.0, LEFT_CX), _open_meta(532.25, LEFT_CX)]
+
+
+@pytest.mark.parametrize(
+    ('right_size', 'right_matrix'),
+    [
+        ((640, 360), [[266.0, 0.0, 320.0], [0.0, 266.0, 179.75], [0.0, 0.0, 1.0]]),
+        ((320, 360), [[133.0, 0.0, 160.0], [0.0, 266.0, 179.75], [0.0, 0.0, 1.0]]),
+    ],
+)
+def test_an_open_sends_the_camera_matrix_of_the_right_lens_scaled_to_the_right_size_beside_the_full_size_left_one(
+    zed_module: types.ModuleType, right_size: tuple[int, int], right_matrix: list[list[float]]
+):
+    clock, frames, opened = MockClock(), RecordingEmitter(), RecordingEmitter()
+    camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=right_size)
+    camera.open_meta._bind(opened, clock=clock)
+    _drive(camera.run(StopFlag(), clock), clock, until=0.05)
+
+    [meta] = [meta for _, meta in opened.emitted]
+    assert meta == {**_open_meta(532.0, LEFT_CX), RIGHT_CAMERA_MATRIX: right_matrix}
+    assert json.loads(json.dumps(meta)) == meta
 
 
 @pytest.mark.parametrize(

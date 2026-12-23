@@ -15,6 +15,8 @@ import cv2
 import numpy as np
 from pydantic import PlainSerializer, PlainValidator
 
+from positronic.drivers.camera import scaled_camera_matrix
+
 SDK_CALIBRATION_DIR = Path('/usr/local/zed/settings')
 
 
@@ -280,21 +282,21 @@ def rectification_maps(
     """The `cv2.remap` maps, in fixed point, from the raw image of ``eye`` to its rectified image.
 
     With a ``size``, a width and a height, both images have that size, and the raw image is an `INTER_AREA` resize of
-    the full-size one. Pixel (u, v) of the rectified image is then pixel (u / s, v / t) of the full-size one, where s
-    and t are the scales of the width and of the height. A view that the ZED SDK resizes has this grid.
+    the full-size one. The rectified image then has the grid of `scaled_camera_matrix`, as a view that the ZED SDK
+    resizes.
     """
     rotation, camera = rectified(calibration, rectification, eye)
     lens = calibration.left if eye is Eye.LEFT else calibration.right
     full_size = calibration.resolution.size
     if size is None:
         size = full_size
-    scale = np.diag([size[0] / full_size[0], size[1] / full_size[1], 1.0])
     # The area shrink keeps the corner of the image: x goes to s * (x + 0.5) - 0.5
-    shrink = scale.copy()
-    shrink[:2, 2] = (np.diag(scale)[:2] - 1) / 2
+    raw_camera = scaled_camera_matrix(lens.camera_matrix, full_size, size)
+    raw_camera[:2, 2] += (np.divide(size, full_size) - 1) / 2
+    camera = scaled_camera_matrix(camera, full_size, size)
     fisheye = lens.model is DistortionModel.FISHEYE
     init_maps = cv2.fisheye.initUndistortRectifyMap if fisheye else cv2.initUndistortRectifyMap
-    return init_maps(shrink @ lens.camera_matrix, lens.distortion, rotation, scale @ camera, size, cv2.CV_16SC2)
+    return init_maps(raw_camera, lens.distortion, rotation, camera, size, cv2.CV_16SC2)
 
 
 @dataclass(frozen=True)
