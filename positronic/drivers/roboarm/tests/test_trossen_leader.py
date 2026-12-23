@@ -44,6 +44,9 @@ class FakeLeader:
         self.travels: list[tuple[list[float], float]] = []
         # Whether an arm that travels is at once at the goal of the travel
         self.arrives = True
+        # Whether an arm that travels moves at a steady speed to the goal in the goal time, instead
+        self.glides = False
+        self._glide: tuple[np.ndarray, np.ndarray, float, float] | None = None
 
     def configure(self, model: Any, end_effector: Any, ip: str, clear_error: bool, timeout: float) -> None:
         assert end_effector is trossen_arm.StandardEndEffector.wxai_v0_leader
@@ -60,7 +63,9 @@ class FakeLeader:
     def set_all_positions(self, goal_positions: list[float], goal_time: float, blocking: bool) -> None:
         assert self.modes[-1] is trossen_arm.Mode.position and not blocking
         self.travels.append((list(goal_positions), goal_time))
-        if self.arrives:
+        if self.glides:
+            self._glide = (self.positions.copy(), np.array(goal_positions, dtype=float), time.monotonic(), goal_time)
+        elif self.arrives:
             self.positions = np.array(goal_positions, dtype=float)
 
     def get_joint_characteristics(self) -> list[Any]:
@@ -82,6 +87,9 @@ class FakeLeader:
             raise self.raises
         if not self.frozen:
             self.stamp += 1
+        if self._glide is not None:
+            start, goal, started, seconds = self._glide
+            self.positions = start + min(1.0, (time.monotonic() - started) / seconds) * (goal - start)
         arm = SimpleNamespace(positions=self.positions[:6].copy())
         gripper = SimpleNamespace(position=float(self.positions[6]))
         return SimpleNamespace(
@@ -288,6 +296,35 @@ def test_a_leader_that_does_not_come_to_rest_goes_idle_after_the_travel_time_and
     assert 2 * MIN_MOVE_TIME_S <= waited < 2 * MIN_MOVE_TIME_S + 6.0
     assert arm.modes[-1] is trossen_arm.Mode.idle
     assert '0.20 rad from rest, and it can fall when it goes idle' in caplog.text
+
+
+def test_a_rest_during_a_travel_that_passes_rest_waits_for_its_own_travel(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(leader_module, 'REST_MARGIN_S', 0.1)
+    arm = FakeLeader()
+    arm.positions, arm.glides = np.append(TROSSEN_REST_JOINTS, OPEN_M), True
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        leader.travel_to(TROSSEN_REST_JOINTS + 1.0)
+        _until(lambda: len(arm.travels) == 1)
+        assert leader.rest() is RestOutcome.AT_REST
+        assert len(arm.travels) == 2, 'the rest travel ran'
+        assert np.max(np.abs(_reading(leader).joints - TROSSEN_REST_JOINTS)) <= leader_module.REST_TOLERANCE_RAD
+
+
+def test_a_rest_waits_for_the_time_of_its_own_travel_from_where_the_running_travel_ends(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(leader_module, 'REST_MARGIN_S', 0.1)
+    monkeypatch.setattr(leader_module, 'TRAVEL_PEAK_SPEED', 1.0)
+    arm = FakeLeader()
+    arm.positions, arm.glides = np.append(TROSSEN_REST_JOINTS + 0.1, OPEN_M), True
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        leader.travel_to(TROSSEN_REST_JOINTS + 1.5)
+        _until(lambda: len(arm.travels) == 1)
+        assert leader.rest() is RestOutcome.AT_REST
+        _, seconds = arm.travels[1]
+    assert seconds > 2 * MIN_MOVE_TIME_S, 'the rest travel starts where the running travel ends'
 
 
 def test_a_leader_with_no_reading_goes_idle_with_no_travel(caplog: pytest.LogCaptureFixture):
