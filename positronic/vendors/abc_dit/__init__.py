@@ -11,7 +11,7 @@ ACTIONS = 'actions'
 # of them there are. The new chunk starts with those actions.
 ACTION_PREFIX = 'action_prefix'
 PREFIX_LENGTH = 'prefix_length'
-# A request field the codec sets for `server.py` only: how many actions of each chunk the client plays. The server
+# A request field the model input sets for `server.py` only: how many actions of each chunk the client plays. The server
 # removes it before ABC's server gets the request.
 EXECUTED_ACTIONS = 'executed_actions'
 # The camera names that ABC's ``images`` field carries.

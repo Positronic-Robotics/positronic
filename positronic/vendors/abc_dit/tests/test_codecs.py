@@ -2,12 +2,12 @@ import numpy as np
 import pytest
 
 from positronic import keys
+from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm import command
-from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
+from positronic.policy.codecs import ACTION
 from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.vendors import abc_dit
 from positronic.vendors.abc_dit import codecs
-from positronic.vendors.abc_dit.server import CROPPED_UPLOAD_SIZE
 
 TASK = 'put the plastic bottles in the bin'
 
@@ -33,8 +33,15 @@ def _obs(**changes) -> dict:
     return {**obs, **changes}
 
 
-def _encode(obs: dict) -> dict:
-    return codecs.multitask_200k.instantiate().encode(obs)
+def _encode(
+    obs: dict,
+    crops: dict[str, CropBox] | None = None,
+    prompts: dict[str, str] = codecs.MULTITASK_200K_PROMPTS,
+    prompt_prefix: str = codecs.SIM_PROMPT_PREFIX,
+    action_prefix: codecs.ActionPrefix | None = None,
+) -> dict:
+    model_input = codecs.AbcModelInput(prompts, prompt_prefix, action_prefix)
+    return (codecs.multitask_200k(crops=crops) | model_input).encode(obs)
 
 
 def test_the_state_is_abcs_14_d_layout_left_arm_first_with_gripper_widths():
@@ -82,9 +89,9 @@ def test_a_task_gets_the_prompt_the_checkpoint_trained_under():
 
 
 def test_an_empty_prompt_prefix_sends_the_trained_prompt_without_the_sim_prefix():
-    codec = codecs.multitask_200k.override(prompt_prefix='').instantiate()
+    request = _encode(_obs(**{keys.TASK: 'hang mug on mug rack'}), prompt_prefix='')
 
-    assert codec.encode(_obs(**{keys.TASK: 'hang mug on mug rack'}))[abc_dit.PROMPT] == 'hang the mug on the mug rack'
+    assert request[abc_dit.PROMPT] == 'hang the mug on the mug rack'
 
 
 @pytest.mark.parametrize(
@@ -107,26 +114,22 @@ def test_an_empty_prompt_prefix_sends_the_trained_prompt_without_the_sim_prefix(
     ],
 )
 def test_the_real_prompts_send_the_wording_of_abcs_real_teleoperation_data(task, prompt):
-    codec = codecs.multitask_200k.override(prompts=codecs.ABC_130K_PROMPTS, prompt_prefix='').instantiate()
+    request = _encode(_obs(**{keys.TASK: task}), prompts=codecs.ABC_130K_PROMPTS, prompt_prefix='')
 
-    assert codec.encode(_obs(**{keys.TASK: task}))[abc_dit.PROMPT] == prompt
+    assert request[abc_dit.PROMPT] == prompt
 
 
 def test_the_sim_prompts_refuse_a_task_that_only_abcs_real_data_holds():
-    codec = codecs.multitask_200k.instantiate()
-
     with pytest.raises(ValueError, match='no prompt for the task'):
-        codec.encode(_obs(**{keys.TASK: 'build the wood block tower'}))
+        _encode(_obs(**{keys.TASK: 'build the wood block tower'}))
 
 
 def test_the_real_prompts_refuse_the_task_that_abcs_real_data_does_not_hold():
-    codec = codecs.multitask_200k.override(prompts=codecs.ABC_130K_PROMPTS, prompt_prefix='').instantiate()
-
     with pytest.raises(ValueError, match='no prompt for the task'):
-        codec.encode(_obs(**{keys.TASK: 'hang mug on mug rack'}))
+        _encode(_obs(**{keys.TASK: 'hang mug on mug rack'}), prompts=codecs.ABC_130K_PROMPTS, prompt_prefix='')
 
 
-def _framed_view(box: codecs.CropBox, height: int = 600, width: int = 960) -> np.ndarray:
+def _framed_view(box: CropBox, height: int = 600, width: int = 960) -> np.ndarray:
     """A black frame with a white rectangle that fills `box`."""
     view = np.zeros((height, width, 3), dtype=np.uint8)
     view[round(box.top * height) : round(box.bottom * height), round(box.left * width) : round(box.right * width)] = 255
@@ -137,7 +140,7 @@ def _framed_view(box: codecs.CropBox, height: int = 600, width: int = 960) -> np
 def test_each_yambox_view_is_cropped_to_its_box_and_fills_abcs_view(size):
     obs = _obs(**{key: _framed_view(box, *size) for key, box in codecs.YAMBOX_CROPS.items()})
 
-    images = codecs.multitask_200k.override(crops=codecs.YAMBOX_CROPS).instantiate().encode(obs)[abc_dit.IMAGES]
+    images = _encode(obs, crops=codecs.YAMBOX_CROPS)[abc_dit.IMAGES]
 
     for view in images.values():
         assert view.shape == (3, 168, 224)
@@ -147,9 +150,8 @@ def test_each_yambox_view_is_cropped_to_its_box_and_fills_abcs_view(size):
 
 def test_the_wide_top_crop_sends_the_whole_exterior_frame_and_crops_the_wrist_views():
     frames = {key: _framed_view(box) for key, box in codecs.YAMBOX_CROPS.items()}
-    codec = codecs.AbcObservationCodec({TASK: 'p'}, crops=codecs.CROPS[codecs.Crop.YAMBOX_WIDE_TOP])
 
-    images = codec.encode(_obs(**frames))[abc_dit.IMAGES]
+    images = _encode(_obs(**frames), crops=codecs.CROPS[codecs.Crop.YAMBOX_WIDE_TOP])[abc_dit.IMAGES]
 
     # The 16:10 frame pads to 224x140 inside 224x168, so 14 black rows lie above and below it.
     top = images[abc_dit.TOP_CAMERA]
@@ -160,17 +162,16 @@ def test_the_wide_top_crop_sends_the_whole_exterior_frame_and_crops_the_wrist_vi
         assert (images[camera][:, 1:-1, :] == 255).all()
 
 
-def test_a_codec_with_an_action_prefix_tells_the_server_the_prefix_and_the_played_actions():
+def test_a_model_input_with_an_action_prefix_tells_the_server_the_prefix_and_the_played_actions():
     prefix = codecs.ActionPrefix(length=4, executed=16)
-    codec = codecs.AbcObservationCodec({TASK: 'p'}, action_prefix=prefix)
 
-    request = codec.encode(_obs())
+    request = _encode(_obs(), action_prefix=prefix)
 
     assert request[abc_dit.PREFIX_LENGTH] == 4
     assert request[abc_dit.EXECUTED_ACTIONS] == 16
-    assert codec.meta[codecs.PREFIX_LENGTH_META] == 4
-    without = codecs.AbcObservationCodec({TASK: 'p'})
-    assert abc_dit.PREFIX_LENGTH not in without.encode(_obs()) and without.meta[codecs.PREFIX_LENGTH_META] == 0
+    assert codecs.AbcModelInput({}, action_prefix=prefix).meta[codecs.PREFIX_LENGTH_META] == 4
+    assert abc_dit.PREFIX_LENGTH not in _encode(_obs())
+    assert codecs.AbcModelInput({}).meta[codecs.PREFIX_LENGTH_META] == 0
 
 
 @pytest.mark.parametrize(('length', 'executed'), [(0, 16), (8, 16), (4, 3), (7, 24), (True, 16), (4.0, 16), (4, 16.0)])
@@ -179,21 +180,21 @@ def test_an_action_prefix_the_checkpoint_did_not_train_on_or_that_overflows_a_ch
         codecs.ActionPrefix(length=length, executed=executed)
 
 
-def test_the_codec_metadata_names_its_crop_boxes_and_prompt_prefix():
-    meta = codecs.multitask_200k.override(crops=codecs.YAMBOX_CROPS, prompt_prefix='').instantiate().meta
+def test_the_metadata_names_the_crop_boxes_the_prompt_prefix_and_the_prompts():
+    crops = codecs.multitask_200k(crops=codecs.YAMBOX_CROPS).meta[codecs.CROPS_META]
+    meta = codecs.AbcModelInput(codecs.MULTITASK_200K_PROMPTS).meta
 
-    assert meta[codecs.CROPS_META][keys.EXTERIOR_IMAGE] == pytest.approx([4 / 15, 0.32, 5 / 6, 1.0])
+    assert crops[keys.EXTERIOR_IMAGE] == pytest.approx([4 / 15, 0.32, 5 / 6, 1.0])
     assert meta[codecs.PROMPT_PREFIX_META] == ''
     assert meta[codecs.PROMPTS_META][TASK] == 'throw plastic bottles in bin'
 
 
 def test_a_crop_box_keeps_only_the_part_of_the_view_inside_it():
-    box = codecs.CropBox(0.5, 0.0, 1.0, 1.0)
+    box = CropBox(0.5, 0.0, 1.0, 1.0)
     view = np.zeros((300, 400, 3), dtype=np.uint8)
     view[:, 200:] = 200
-    codec = codecs.AbcObservationCodec({TASK: 'p'}, crops={keys.EXTERIOR_IMAGE: box})
 
-    images = codec.encode(_obs(**{keys.EXTERIOR_IMAGE: view}))[abc_dit.IMAGES]
+    images = _encode(_obs(**{keys.EXTERIOR_IMAGE: view}), crops={keys.EXTERIOR_IMAGE: box})[abc_dit.IMAGES]
 
     # The 200x300 crop pads to 224x168 with black columns; its content is the right half only.
     assert images[abc_dit.TOP_CAMERA][:, :, 60:-60].min() == 200
@@ -201,31 +202,9 @@ def test_a_crop_box_keeps_only_the_part_of_the_view_inside_it():
     assert images[abc_dit.LEFT_CAMERA][:, 84, 112].tolist() == [20, 100, 200]
 
 
-@pytest.mark.parametrize('crop', list(codecs.Crop))
-def test_a_generic_transform_with_the_same_crop_and_pad_gives_each_view_of_abcs_upload_size(crop: codecs.Crop):
-    width, height = CROPPED_UPLOAD_SIZE
-    rows, columns = np.mgrid[0:height, 0:width]
-    texture = np.stack([127 + 100 * np.sin(columns / 7.0) * np.cos(rows / 11.0), columns, rows], axis=-1)
-    frame = np.clip(texture, 0, 255).astype(np.uint8)
-    boxes = codecs.CROPS[crop]
-    obs = _obs(**dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), frame))
-
-    images = codecs.AbcObservationCodec({TASK: 'p'}, crops=boxes).encode(obs)[abc_dit.IMAGES]
-
-    for camera, key in (
-        (abc_dit.TOP_CAMERA, keys.EXTERIOR_IMAGE),
-        (abc_dit.LEFT_CAMERA, keys.WRIST_LEFT_IMAGE),
-        (abc_dit.RIGHT_CAMERA, keys.WRIST_RIGHT_IMAGE),
-    ):
-        generic = TransformImages(*codecs.VIEW_SIZE, mode=ResizeMode.PAD, crop=boxes.get(key), paths=[[key]]).encode(
-            obs
-        )[key]
-        np.testing.assert_array_equal(images[camera], generic.transpose(2, 0, 1), strict=True)
-
-
 def test_a_crop_box_for_a_camera_the_codec_does_not_read_is_refused():
     with pytest.raises(ValueError, match='name no camera'):
-        codecs.AbcObservationCodec({TASK: 'p'}, crops={'image.side': codecs.FULL_FRAME})
+        codecs.multitask_200k(crops={'image.side': codecs.FULL_FRAME})
 
 
 def test_a_task_the_checkpoint_did_not_train_on_is_refused():
