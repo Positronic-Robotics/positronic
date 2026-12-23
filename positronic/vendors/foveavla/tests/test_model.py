@@ -12,7 +12,7 @@ from positronic_wire import wire
 
 from positronic import keys
 from positronic.policy.codecs import ACTION
-from positronic.vendors.foveavla import codecs
+from positronic.vendors.foveavla import Stage, codecs
 from positronic.vendors.foveavla import model as model_module
 from positronic.vendors.foveavla.model import FoveaVLAModel, FoveaVLAServer
 
@@ -47,6 +47,8 @@ class FakeFoveaVLA(wire.ClientConnection):
 
     def __init__(self, boxes: Iterable[Answer], metadata: dict):
         self.requests: list[dict] = []
+        # The stage of each answer that the client read.
+        self.read: list[Stage] = []
         self.closed = False
         self._boxes = iter(boxes)
         self._frames = [serialize(metadata)]
@@ -60,7 +62,10 @@ class FakeFoveaVLA(wire.ClientConnection):
             self._frames.append(serialize({'__openpi_response_kind__': 'staged_inference', **answer}))
 
     def recv(self, timeout: float | None = None) -> bytes:
-        return self._frames.pop(0)
+        frame = self._frames.pop(0)
+        if (stage := deserialize(frame).get('stage')) is not None:
+            self.read.append(Stage(stage))
+        return frame
 
     def close(self, timeout: float | None = None) -> str:
         self.closed = True

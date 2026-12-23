@@ -128,10 +128,13 @@ brew install jpeg-turbo ffmpeg                        # macOS
 git clone git@github.com:Positronic-Robotics/positronic.git
 cd positronic
 
-uv venv -p 3.11               # optional but keeps the interpreter isolated
-source .venv/bin/activate     # activate the venv if you created one
+uv venv -p 3.11
+source .venv/bin/activate     # activate the venv
 uv sync --locked              # core + dev tooling; dev is a default group, so no flag is needed
 ```
+
+Do not skip `uv venv -p 3.11` on Ubuntu 24.04. Without it, `uv sync` takes the Python of the system. That Python has no
+headers, and `evdev` needs them to compile, so `uv sync` fails.
 
 Install hardware extras only when you need physical robot drivers (Linux only):
 

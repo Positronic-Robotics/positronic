@@ -3,6 +3,7 @@
 from typing import Any
 
 import configuronic as cfn
+import cv2
 import numpy as np
 
 from positronic import keys
@@ -22,6 +23,20 @@ def full_view(image: np.ndarray) -> np.ndarray:
     """``image`` fit in the square view and padded with black, as FoveaVLA's ``image_tools.resize_with_pad``."""
     size = foveavla.VIEW_SIZE
     return transform_frame(image, size, size, mode=ResizeMode.PAD, resample=Resample.BILINEAR)
+
+
+def stereo_view(view: np.ndarray) -> np.ndarray:
+    """``view`` at the size of the stereo pair, on the pixel grid of a view that the ZED SDK resizes.
+
+    For a shrink of ``s``, pixel ``u`` of that grid is at pixel ``s * u`` of the full view.
+    """
+    height, width = view.shape[:2]
+    stereo_width, stereo_height = foveavla.STEREO_SIZE
+    # The area resize puts pixel u at s * u + (s - 1) / 2.
+    shift_x, shift_y = (width / stereo_width - 1) / 2, (height / stereo_height - 1) / 2
+    shift = np.array([[1.0, 0.0, shift_x], [0.0, 1.0, shift_y]])
+    shifted = cv2.warpAffine(view, shift, (width, height), borderMode=cv2.BORDER_REPLICATE)
+    return transform_frame(shifted, stereo_width, stereo_height, mode=ResizeMode.STRETCH, resample=Resample.AREA)
 
 
 class FoveaVLAObservation(Codec):
@@ -51,19 +66,13 @@ class FoveaVLAObservation(Codec):
         if fx <= 0.0 or not BASELINE_RANGE_M[0] <= baseline_m <= BASELINE_RANGE_M[1]:
             raise ValueError(f'Invalid stereo geometry of {self._image}: fx={fx}, baseline={baseline_m} m')
         height, width = left.shape[:2]
-        stereo_width, stereo_height = foveavla.STEREO_SIZE
-        # FoveaVLA's client reads the pair from the ZED SDK at this size, with a filter that the SDK does not state.
-        stereo_left, stereo_right = (
-            transform_frame(view, stereo_width, stereo_height, mode=ResizeMode.STRETCH, resample=Resample.AREA)
-            for view in (left, right)
-        )
         return {
             foveavla.JOINT_POSITION: np.asarray(data[keys.JOINTS], dtype=np.float64),
             foveavla.GRIPPER_POSITION: np.asarray(data[keys.GRIP], dtype=np.float64).reshape(1),
             foveavla.PROMPT: data[keys.TASK],
             foveavla.EXTERIOR_IMAGE: full_view(left),
-            foveavla.LEFT_RGB: stereo_left,
-            foveavla.RIGHT_RGB: stereo_right,
+            foveavla.LEFT_RGB: stereo_view(left),
+            foveavla.RIGHT_RGB: stereo_view(right),
             foveavla.SOURCE_SIZE: np.asarray([width, height], dtype=np.int32),
             foveavla.FX: np.float32(fx),
             foveavla.BASELINE_M: np.float32(baseline_m),

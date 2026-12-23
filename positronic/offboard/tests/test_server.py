@@ -636,6 +636,16 @@ def test_warmup_calls_the_model_without_closing_it(make_mock_model):
     policy.close.assert_not_called()
 
 
+def test_warmup_runs_each_call_in_one_session_and_then_ends_it(make_mock_model: Callable[..., MagicMock]):
+    policy = make_mock_model([], {})
+
+    warmup(policy, {}, calls=2)
+
+    [first, second] = [call.kwargs['session_id'] for call in policy.call_args_list]
+    assert first == second
+    policy.end_session.assert_called_once_with(first)
+
+
 def test_warmup_failure_propagates_without_closing_the_model(make_mock_model):
     policy = make_mock_model([], {})
     policy.side_effect = RuntimeError('shape mismatch')
