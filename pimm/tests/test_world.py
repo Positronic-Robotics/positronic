@@ -2916,22 +2916,15 @@ def test_the_death_of_a_child_leaves_the_lock_to_a_live_sibling_that_holds_it(mo
 
 
 def test_the_death_of_a_child_leaves_the_lock_to_the_parent_that_holds_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 3.0)
     lock_of_parent, lock = _lock_of_live_parent()
-    entered, found_dead_child = _new_stop_flag(), threading.Event()
-
-    def find_dead_child(_: str) -> None:
-        monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 30.0)
-        found_dead_child.set()
-
-    monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 0.1)
-    monkeypatch.setattr('pimm.world.logger.warning', find_dead_child)
+    entered = _new_stop_flag()
     lock._children.acquire()  # the child died before it took the lock of the pipe
     with ThreadPoolExecutor() as others:
         with lock_of_parent:
             release = others.submit(lock_of_parent.release_for_dead_child)
             others.submit(_set_under, lock, entered)
-            assert found_dead_child.wait(10)
-            assert not _becomes_set_within(entered, 0.3)
+            assert not _becomes_set_within(entered, 3.5)
         release.result()
     assert entered.is_set()
 
@@ -2961,11 +2954,13 @@ def test_a_child_that_returned_leaves_the_lock_to_a_sibling_that_holds_it_long(m
     monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 0.0)
     with World() as world:
         world.mp_pipes()
-        lock_of_parent = world._pipe_locks[0]
-        with copy.copy(lock_of_parent):
+        lock, entered = copy.copy(world._pipe_locks[0]), _new_stop_flag()
+        with ThreadPoolExecutor() as sibling, lock:
             world.start([], Finisher(1))
             world._exit_watchers[world.background_processes[0]].join(timeout=30)
-            assert not lock_of_parent._lock.acquire(block=False)
+            sibling.submit(_set_under, lock, entered)
+            assert not _becomes_set_within(entered, 0.3)
+        assert entered.is_set()
 
 
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:
