@@ -1654,6 +1654,32 @@ def test_an_idle_error_on_an_observation_with_no_ready_handler_of_its_name_asks_
     assert _ready_calls(h) == {CAMERA: 0, ARM: 0}
 
 
+def test_a_privileged_device_in_error_repairs_and_the_next_episode_records_it():
+    with _episode_ports(devices=(DEPTH,), privileged=(DEPTH,)) as h:
+        h.observation.emit(0)
+        h.privileged[DEPTH].emit(DeviceFault('camera lost', FaultKind.CAMERA))
+        next(h.loop)
+        repair = next(h.ready[DEPTH].incoming())
+        h.privileged[DEPTH].emit(np.array([1]))
+        repair.set_result(None)
+        next(h.loop)
+        assert list(h.ready[DEPTH].incoming()) == []
+
+        answer = h.caller(Rollout(Task('after repair', None), Positions(), h.dataset))
+        h.instruction.emit('after repair')
+        next(h.loop)
+        next(h.ready[DEPTH].incoming()).set_result(None)
+        for _ in range(3):
+            next(h.loop)
+        h.done.emit({eval_keys.SUCCESS: True})
+        next(h.loop)
+        assert answer.result()[eval_keys.SUCCESS]
+        [episode] = h.dataset.episodes
+        assert [data.tolist() for name, data, _ in episode.records if name == DEPTH] == [[1]]
+        assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{DEPTH}'] == 0
+        assert episode.static[f'{policy_keys.PRIVILEGED_FAULT_NS}.{DEPTH}'] == 0
+
+
 def test_idle_manual_commands_pass_through(episode_harness):
     h = episode_harness
     h.manual.emit({MOTOR: 3})

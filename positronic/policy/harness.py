@@ -606,7 +606,8 @@ class Harness(pimm.ControlSystem):
         yield from self._wait(should_stop, pimm.calls.all_of([ready(None) for ready in self.ready.values()]))
 
     def _ready_devices_in_error(self) -> None:
-        """Ask each device whose observation of the same name carries a ``pimm.SignalError`` to be ready.
+        """Ask each device whose observation or privileged input of the same name carries a ``pimm.SignalError`` to
+        be ready.
 
         Log the error of a device that does not repair. The next call finds its error and asks again.
         """
@@ -619,8 +620,13 @@ class Harness(pimm.ControlSystem):
                 answer.result()
             except Exception as e:
                 logging.error(f'{name} is not ready after the harness asked: {e}')
-        for name in (self.ready.keys() & self._embodiment.observations.keys()) - self._repairs.keys():
-            message = self.observations[name].read()
+        for name in self.ready.keys() - self._repairs.keys():
+            if name in self._embodiment.observations:
+                message = self.observations[name].read()
+            elif name in self.privileged:
+                message = self.privileged[name].read()
+            else:
+                continue
             if message is not None and isinstance(message.data, pimm.SignalError):
                 logging.warning(f'{name} sends an error, so the harness asks it to be ready: {message.data}')
                 self._repairs[name] = self.ready[name](None)
