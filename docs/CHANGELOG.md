@@ -2,6 +2,49 @@
 
 ## [Unreleased]
 
+### Inference
+- `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
+- `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.
+
+### Runtime
+- A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
+
+### Hardware
+- The guard of a Franka holds the fingers of the Robotiq gripper at the sides of the box at their measured opening, down to the opening that the gripper moves to. Before, it held them at every opening at once, so also an open hand kept the lowest shape, that of the closed fingers. This changes a move only with `Guard.gripper_hulls`: an open hand can then go up to 13 mm lower at a desk, and a closed hand up to 15 mm nearer to a wall beside its fingers. A close command counts as closed at once. Turn the hulls on only for a box that was measured with them. `Robotiq2F.move` sends each reading as a `GripperMove`, and `gripper_move` of the arm takes it. No embodiment links the two: connect them with `world.connect(gripper.move, robot_arm.gripper_move)`. Without the link, or 0.25 s after the last reading, as while the gripper activates or holds an error, the guard holds the fingers at every opening, as before. The `franka` extra needs `positronic-franka` 0.12.23
+- When a pad of a Franka reaches the press cap of a side of its workspace box in the torque loop, the arm now slides along the side with the press at the cap. Before, the arm stopped there. The cap does not change. Also, a target that the box moves along a side keeps each joint 0.05 rad inside its soft limits, the same margin that the driver keeps for each target. Before, such a target could take a joint up to its soft limit. The `franka` extra needs `positronic-franka` 0.12.23
+- The YAM arm config, `yam_bimanual` and the YAM driver take `clip_self_collision`, as the `Guard` of a Franka or a Trossen arm does. False turns off the checks that keep two links of the arm, its gripper or its attachments clear of each other. The guard then holds the arm at the sides of its workspace box only. The default, True, changes nothing. The arm meta of a YAM arm states `clip_self_collision`, so each episode records it. It is False for an arm that runs no guard
+
+### Evals
+- A RoboLab chain of subtask conditions earns them in order, at most one new condition per step. A condition counts only after its chain has earned the condition before it in the episode. A banana that the arm grabs and lets go above its bin earns `object_grabbed` and not the rest of `grabbed → outside_of → dropped`, and an object pushed to its goal with no grab earns nothing. A `logical='all'` list of conditions, such as `[grabbed, right_of, dropped]`, is one chain in list order; an `'any'` list keeps one chain for each condition. When RoboLab moves a chain back, the chain can earn its conditions again up to the furthest one it earned, so an object let go above its goal earns the goal when it lands. `reset_credit.ResetCredit` becomes `subtask_credit.SubtaskCredit`, which also keeps the rule for a condition that holds at reset
+
+## [0.4.21] - 2026-12-23
+
+Client 0.47.80 and its CLI read more of a run. They list the episodes of a run, read its delivered reports and the interim report of a rig plan, and give its address on the console. They read the credit history, the expiry of credits and the price list, and turn the emails about runs off and on. `positronic eval list` takes a search, filters and an order. `positronic eval catalog` lists the real robots that a plan can name. A task of a plan can set the instruction of the policy with `prompt`.
+
+The client also has the calls for three functions that the platform does not serve yet:
+
+- The platform refuses a plan that states `station`, and `positronic eval station` prints that the function is not available.
+- Share links are not enabled on the platform, so each `positronic eval share` command fails.
+- Private replays are not enabled on the platform, so `get_replay_grant()` fails.
+
+Check these changes before you update:
+
+- The client no longer speaks session protocol v1. It refuses a policy server that announces no `protocol_version`, and the error tells you to rebuild the server. Each server built with positronic 0.2.1 or older is such a server. Rebuild it with 0.3.0 or later.
+- `RigShape` is a `str`, not an enum. It has no stored number, no iteration, no `is_real_robot` and no `arms`. Read `arms` from `catalog_embodiments()`.
+- The `trossen` embodiment swaps its two default controller addresses. The left arm is now 192.168.1.5, and the right arm is 192.168.1.4. A rig with the other order states `left_ip` and `right_ip`.
+- A YAM arm refuses a workspace box that the arm at its park pose is past. Its fingertips now stop at a side of the box, not 5 mm before it.
+- A program that serves an env server outside a `World` must handle SIGTERM itself. If it does not, the server stays alive.
+
+The release also adds the start pose `trossen_staged`, and a takeover from a model with leader arms ([teleop](../positronic/teleop/README.md#take-over-with-leader-arms)).
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.80 |
+| `positronic-evals` | 0.2.30 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.4.0 |
+| `positronic-wire` | 0.12.13 |
+
 ### Teleop
 - [Phone touch controls](../positronic/teleop/README.md#touch-controls-on-a-phone) let an operator watch a camera, steer one arm and change the grip together. Drag or tilt the phone to steer. If the video stops or the connection drops, tap Control again after recovery. Touch requires single-arm clutch control. Use the headset for DAgger takeover.
 - `positronic teleop --control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE` sets the control mode of each arm command that the teleoperator sends, also in a takeover from a model. With the DROID impedance, the fingers of a Franka can press below the bottom side of its workspace box, as far as the box allows. Before, each command ran under the stiff native law of the arm, which keeps the fingers above that side. The default is the native law, as before ([teleop](../positronic/teleop/README.md#control-mode))
@@ -17,6 +60,7 @@
 - `PlatformClient.list_ledger()` answers what changed the credits of an organization, one page at a time, and `credit_expiry()` the time at which its available credits expire. `user_settings()` and `set_user_settings()` read and change `run_emails`, the switch of the emails about the runs that a user files. `positronic account credits ledger`, `positronic account credits expiry` and `positronic account settings` do the same ([usage](../positronic/cli/account/history.md)). `positronic-platform-client` goes to 0.47.77
 - `PlatformClient.create_share()`, `list_shares()` and `revoke_share()` make, list and close the links that open a report, a replay or an episode for a person with no account. `positronic eval share create`, `list` and `revoke` do the same ([usage](../positronic/cli/eval/share.md)). `positronic-platform-client` goes to 0.47.78
 - `PlatformClient.list_submissions()` takes `search`, `status`, `kind` and `order`, and `list_purchases()` takes `order`. `positronic eval list` takes `--search`, `--status`, `--kind` and `--newest-first`, and `positronic account credits list-purchases` takes `--newest-first`. A row of `submissions.list` carries `phase`, what the run does now, `filed_by` and `charge`, and `positronic eval status` prints them. `PlatformClient.pricing()` and `positronic account credits pricing` read the public price list. `positronic-platform-client` goes to 0.47.79
+- A plan that states its tasks can name `station`, the one station of its `rig_shape` that runs it. Each entry of `catalog_embodiments()` lists the `stations` that a plan of the key can name, `get_submission()` answers the `station` of the plan, and `set_station()` changes it. `PlatformError.stations` holds the names that the plan can state. `positronic eval station` changes the station, `eval status` prints it, and `eval catalog` lists the stations. A dump of the plan leaves the field out while it is None ([Choose the station](../client/README.md#choose-the-station)). `positronic-platform-client` goes to 0.47.80
 
 ### Datasets
 - A Franka inference recording can now include the joint angles the driver requested for a streamed command. [Match the request](../positronic/drivers/recording/README.md#joint-requests-from-the-franka-driver) to the original command by its exact emission time. The guard can still change the target. The policy receives no new observation
@@ -24,6 +68,7 @@
 - A signal writer keeps the times of its unwritten rows in int64 arrays, not in lists of Python integers. A full pass of the garbage collector stops each thread of the process. It visited each of these times, so it took longer as an episode went on. Now it does not visit them, and the write of a chunk does not convert each time from a Python integer. The files that the writers write do not change
 
 ### Hardware
+- On a YAM and a Trossen arm, `robot_state.guard.bindings` and `robot_state.guard.self_bindings` count a command once at each side of the box that holds it, and once for the arm links, with `HoldCount` of `shared-kinematics`. Before, a streamed `CartesianDelta` to a Trossen arm counted again on each tick that a side cut, and a pose that came to a second side later did not count there. No arm motion changes, and the count of a Franka arm stays as it was
 - The guards of the YAM and Trossen arms take the opening of the fingers from `GripperReport` of `shared-kinematics`, as the guard of the Franka arm does. On a Trossen arm, one read of the controller that fails no longer adds a pass of the closed fingers to `robot_state.guard.deepest`: a reading holds for 0.25 s
 - The guard of the Trossen arm holds the fingers at the sides of the box at the opening that the arm reports, up to the opening that the gripper moves to. Before, it held them at every opening at once. A planned move, such as a sync move or the travel to rest, still keeps every opening clear, because the controller plans it whole and a gripper command can come on the way. `guard.deepest` in the state reads the reported opening. The gripper table of `shared-kinematics` 0.1.12 has the same finger shape at each opening, so with that release no move changes. A gripper move alone does not move the arm: when the fingers open past a side, the next arm target goes no deeper
 - A YAM arm with a workspace box keeps running where its gripper reads a little below 0 or above 1. The guard refused such an opening, so the driver did not open, and its shutdown could not hold or park the arm. A reading past either end now counts as that end
@@ -40,7 +85,6 @@
 - An episode page of the dataset viewer that is opened with `?embed` fits a frame in another page. It shows the task, the publisher and the Static Data button in one row over the viewer. It hides the site menu, the dataset title, the episode number with its arrows, and the episode path and size. The page of a static export does the same. Without the parameter, the page shows each part as before
 
 ### Evals
-- A RoboLab chain of subtask conditions earns them in order, at most one new condition per step. A condition counts only after its chain has earned the condition before it in the episode. A banana that the arm grabs and lets go above its bin earns `object_grabbed` and not the rest of `grabbed → outside_of → dropped`, and an object pushed to its goal with no grab earns nothing. A `logical='all'` list of conditions, such as `[grabbed, right_of, dropped]`, is one chain in list order; an `'any'` list keeps one chain for each condition. When RoboLab moves a chain back, the chain can earn its conditions again up to the furthest one it earned, so an object let go above its goal earns the goal when it lands. `reset_credit.ResetCredit` becomes `subtask_credit.SubtaskCredit`, which also keeps the rule for a condition that holds at reset
 - A simulator eval that is killed while it clones or checks out the source of its benchmark does not break the next eval. Before, the next eval failed on the half-made checkout until someone deleted it. A half-made clone of an earlier version must still be deleted by hand
 
 ### Vendors

@@ -23,6 +23,7 @@ from positronic.cfg.hardware.roboarm import DROID_WRIST_CAMERA
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.fakes.robotiq import FakeRobotiq2F
 from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.gripper.aperture import GripperMove
 from positronic.drivers.recording import COMMAND_EMITTED_WALL, HARNESS_STEP, REQUESTED_JOINTS
 from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka, models
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -220,6 +221,8 @@ class FakeArm:
         # The flange pose every state reports, and the flange pose each IK call was asked for.
         self.flange_pose = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
         self.workspace_bounds: _Bounds | None = None
+        # The measured and the commanded opening of each gripper report.
+        self.gripper_openings: list[tuple[float, float]] = []
         # What the guard reports in each state while the arm holds a box.
         self.bindings: dict[str, int] = {}
         self.deepest: dict[str, float] = {}
@@ -337,6 +340,9 @@ class FakeArm:
     def set_load(self, *load) -> None:
         self._record(Call.SET_LOAD)
         self.load = load
+
+    def set_gripper_opening(self, measured: float, commanded: float) -> None:
+        self.gripper_openings.append((measured, commanded))
 
     def set_workspace_bounds(self, bounds) -> None:
         """Hold ``bounds``, a ``pf.WorkspaceBounds``, or no box for None; raise as pf does while a move is in flight."""
@@ -4666,6 +4672,20 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
     assert built.kwargs['clip_joint_targets_self_collision'] is True
 
 
+@needs_arm_model
+def test_a_slide_of_the_guard_keeps_each_joint_in_the_range_that_the_driver_clamps_targets_to(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    built = _built_arm(monkeypatch, guard=Guard())
+    margin = built.kwargs['joint_limit_margin']
+    joints = [link for link in built.kwargs['arm_model'].chain.links if link.joint >= 0]
+    arm = _arm(_driver(FakeArm(PARK), manage_desk=False), MockClock())
+    highest, lowest = (arm.to_joints(command.JointPosition(np.full(len(PARK), q))) for q in (10.0, -10.0))
+
+    np.testing.assert_array_equal([joint.upper - margin for joint in joints], highest)
+    np.testing.assert_array_equal([joint.lower + margin for joint in joints], lowest)
+
+
 def test_a_box_takes_a_side_by_its_string_and_refuses_a_side_that_the_state_cannot_report():
     assert list(WorkspaceBox(sides={'desk': Side('surface', (0.0, 0.0, 1.0), 0.0)}).sides) == [BoxSide.DESK]  # pyright: ignore[reportArgumentType]
     with pytest.raises(ValueError, match='top'):
@@ -5584,3 +5604,53 @@ def test_a_move_held_through_an_arm_error_is_timed_from_its_first_read_and_a_jog
     spans = [s for s in telemetry.read_spans(telemetry.spans_path(tmp_path, 'arm')) if s.name == SPAN_DRIVER_COMMAND]
     assert [s.attrs[ATTR_COMMAND_SYNC] for s in spans] == [True]
     assert spans[0].start_ns < cleared_ns <= spans[0].end_ns
+
+
+@needs_arm_model
+def test_the_driver_reports_each_gripper_reading_to_the_guard_once():
+    arm = FakeArm(PARK)
+    driver, clock, readings = _driver(arm, manage_desk=False), MockClock(), ManualCommandReceiver()
+    driver.gripper_move._bind(readings)
+    loop = driver.run(StopFlag(), clock)
+    _run_for(loop, clock, 0.1)
+    assert arm.gripper_openings == []
+    readings.push(GripperMove(1.0, 0.0), clock.now_ns())
+    _run_for(loop, clock, 0.2)
+    readings.push(GripperMove(0.4, 0.0), clock.now_ns())
+    _run_for(loop, clock, 0.3)
+    assert arm.gripper_openings == [(1.0, 0.0), (0.4, 0.0)]
+
+
+@needs_arm_model
+def test_the_driver_reports_the_gripper_during_a_blocking_move(world: pimm.World):
+    arm = FakeArm(PARK)
+    driver, clock, readings = _driver(arm, manage_desk=False), MockClock(), ManualCommandReceiver()
+    driver.gripper_move._bind(readings)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), clock)
+    _run_for(loop, clock, 0.1)
+    arm.goal_status = franka.pf.GoalStatus.IN_FLIGHT
+    answer = move(command.JointPosition(PARK + 0.1))
+    _run_for(loop, clock, 0.2)
+    readings.push(GripperMove(1.0, 0.0), clock.now_ns())
+    _run_for(loop, clock, 0.3)
+    assert not answer.done()
+    assert arm.gripper_openings == [(1.0, 0.0)]
+
+
+@needs_arm_model
+def test_a_gripper_reading_that_waited_while_the_loop_stood_still_does_not_reach_the_guard():
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    arm = FakeArm(PARK)
+    driver, clock, readings = _driver(arm, manage_desk=False), MockClock(), ManualCommandReceiver()
+    driver.gripper_move._bind(readings)
+    loop = driver.run(StopFlag(), clock)
+    _run_for(loop, clock, 0.1)
+    readings.push(GripperMove(1.0, 1.0), clock.now_ns())
+    clock.advance(sk.GripperReport.FRESH_S)
+    _run_for(loop, clock, clock.now() + 0.1)
+    assert arm.gripper_openings == []
+    readings.push(GripperMove(0.4, 0.0), clock.now_ns())
+    _run_for(loop, clock, clock.now() + 0.1)
+    assert arm.gripper_openings == [(0.4, 0.0)]
