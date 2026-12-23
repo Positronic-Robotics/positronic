@@ -1,4 +1,4 @@
-"""`positronic eval status|list|cancel|catalog|download`: reading back what the platform did, over a stub transport.
+"""`positronic eval status|list|cancel|station|catalog|download`: a run on the platform, over a stub transport.
 
 The gateway plumbing every command shares — the key, the URL, a refusal — is checked here, on the
 commands that require a key.
@@ -17,13 +17,14 @@ from platform_client.catalog import (
     EmbodimentSummary,
     EvalListResponse,
     EvalSummary,
+    StationSummary,
     TaskListResponse,
     TaskSummary,
 )
 from platform_client.client import PlatformClient
-from platform_client.enums import ErrorCode, Executor, ReasonCode, RigShape, SubmissionStatus
+from platform_client.enums import ErrorCode, Executor, ReasonCode, RigShape, StationName, SubmissionStatus
 from platform_client.ids import SubmissionId
-from platform_client.requests import CancelRequest
+from platform_client.requests import CancelRequest, StationRequest
 from platform_client.responses import (
     SUMMARY_FIELD,
     ArtifactEntry,
@@ -43,6 +44,7 @@ from platform_client.responses import (
     ReplayLink,
     ReportLink,
     Scores,
+    StationResponse,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
@@ -56,7 +58,16 @@ from positronic.cli import _internal_main
 from positronic.cli.account import gateway as gateway_module
 from positronic.cli.account.gateway import CommandFailed, Fault
 from positronic.cli.conftest import BASE, ID, KEY, SUBMISSION, USER, WHEN, StubPlatform, refusal
-from positronic.cli.eval.submissions import LINKS_FILE, CatalogView, cancel, catalog, download, list_submissions, status
+from positronic.cli.eval.submissions import (
+    LINKS_FILE,
+    CatalogView,
+    cancel,
+    catalog,
+    download,
+    list_submissions,
+    set_station,
+    status,
+)
 
 PENDING = PendingSubmissionView(id=SUBMISSION, received_at=WHEN, queued_at=WHEN, queue_position=3)
 PARTIAL = ErroredSubmissionView(
@@ -87,6 +98,16 @@ def test_status_prints_the_fields_of_the_variant_it_got(platform, run_command, c
     assert [line for line in out[1:] if line.startswith(('  id:', '  status:'))] == []
 
 
+def test_status_prints_the_station_of_a_plan(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer(BlockedSubmissionView(id=SUBMISSION, reason='the rig is not ready', station=StationName('bench-b')))
+
+    run_command(status, id=ID)
+
+    assert '  station: bench-b' in capsys.readouterr().out.splitlines()
+
+
 def test_status_prints_the_score_of_a_failed_run_over_the_episodes_that_closed(platform, run_command, capsys):
     platform.answer(PARTIAL)
 
@@ -107,6 +128,7 @@ def test_status_prints_no_score_for_a_failed_run_that_published_no_episodes(plat
         f'submission {ID} errored',
         '  resolved: None',
         '  resumes: None',
+        '  station: None',
         '  reason_code: policy_oom',
         '  reason: out of memory',
         '  started_at: None',
@@ -397,8 +419,9 @@ EVAL = EvalSummary(id=EvalRef('fake.smoke'), embodiment='franka', tasks=['a'], c
 TASK = TaskSummary(id=TaskRef('eight-spoons-into-grey-tote'), embodiments=[RigShape.franka], task='spoons')
 EVALS_ANSWER = (EvalListResponse(evals=[EVAL]), 200)
 TASKS_ANSWER = (TaskListResponse(tasks=[TASK]), 200)
+STATION = StationSummary(id=StationName('bench-b'), title='Bench B', description='By the window', paused=False)
 EMBODIMENT = EmbodimentSummary(
-    id=RigShape.yam_d405, arms=RigShape.yam, title='Bimanual YAM', description='Two 6-joint arms'
+    id=RigShape.yam_d405, arms=RigShape.yam, title='Bimanual YAM', description='Two 6-joint arms', stations=[STATION]
 )
 EMBODIMENTS_ANSWER = (EmbodimentListResponse(embodiments=[EMBODIMENT]), 200)
 IN_NO_ORG = (refusal(ErrorCode.forbidden, 'this key belongs to no org'), 403)
@@ -450,8 +473,9 @@ def test_catalog_json_prints_every_list_as_one_value(
 
     run_command(catalog, json=True)
 
-    view = CatalogView.model_validate_json(capsys.readouterr().out)
-    assert view == CatalogView(evals=[EVAL], tasks=[TASK], embodiments=[EMBODIMENT])
+    out, err = capsys.readouterr()
+    assert CatalogView.model_validate_json(out) == CatalogView(evals=[EVAL], tasks=[TASK], embodiments=[EMBODIMENT])
+    assert err == ''
 
 
 def test_catalog_json_prints_null_lists_where_the_key_belongs_to_no_org(
@@ -487,6 +511,21 @@ def test_catalog_prints_the_rest_where_the_platform_has_no_embodiment_list(
     assert err.splitlines() == ['embodiments: not available: this platform does not list them']
 
 
+def test_catalog_says_that_the_platform_does_not_list_the_stations(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    listed = EmbodimentListResponse(embodiments=[EMBODIMENT]).model_dump(mode='json')
+    del listed['embodiments'][0]['stations']
+    platform.answer_by_route({**CATALOG_ANSWERS, routes.CATALOG_EMBODIMENTS: (listed, 200)})
+
+    run_command(catalog, json=True)
+
+    out, err = capsys.readouterr()
+    view = CatalogView.model_validate_json(out)
+    assert view.embodiments is not None and view.embodiments[0].stations is None
+    assert err.splitlines() == ['stations: not available: this platform does not list them']
+
+
 def test_catalog_fails_where_the_platform_fails_to_list_the_embodiments(
     platform: StubPlatform, run_command: Callable[..., object]
 ):
@@ -514,6 +553,64 @@ def test_cancel_reports_a_run_the_platform_does_not_hold(platform, run_command):
 
     with pytest.raises(SystemExit, match='no such submission'):
         run_command(cancel, id=ID)
+
+
+def test_station_sets_the_station_of_a_plan(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    answer = StationResponse(id=SUBMISSION, station=StationName('bench-b'))
+    platform.answer(answer)
+
+    run_command(set_station, id=ID, station='bench-b')
+    assert platform.request.url.path == routes.SUBMISSIONS_STATION
+    assert StationRequest.model_validate(platform.body) == StationRequest(id=SUBMISSION, station=StationName('bench-b'))
+    assert capsys.readouterr().out == f'submission {ID} station bench-b\n'
+
+    run_command(set_station, id=ID, station='bench-b', json=True)
+    assert StationResponse.model_validate_json(capsys.readouterr().out) == answer
+
+
+@pytest.mark.parametrize('no_route', [NO_SUCH_ROUTE, NOT_FOUND_ENVELOPE], ids=['no-envelope', 'envelope'])
+def test_station_says_that_the_platform_cannot_change_it(
+    platform: StubPlatform, run_command: Callable[..., object], no_route: tuple[dict, int]
+):
+    platform.answer_by_route({routes.SUBMISSIONS_STATION: no_route, routes.SUBMISSIONS_GET: (PENDING, 200)})
+
+    with pytest.raises(CommandFailed, match='station: not available: this platform does not change') as caught:
+        run_command(set_station, id=ID, station='bench-b')
+
+    assert caught.value.fault is Fault.PLATFORM
+
+
+def test_station_reports_a_run_the_platform_does_not_hold(platform: StubPlatform, run_command: Callable[..., object]):
+    platform.answer_by_route({routes.SUBMISSIONS_STATION: NO_SUBMISSION, routes.SUBMISSIONS_GET: NO_SUBMISSION})
+
+    with pytest.raises(CommandFailed, match='no such submission') as caught:
+        run_command(set_station, id=ID, station='bench-b')
+
+    assert caught.value.fault is Fault.CALLER
+
+
+def test_station_prints_the_stations_on_offer_where_the_platform_refuses_one(
+    platform: StubPlatform, run_command: Callable[..., object]
+):
+    platform.answer(refusal(ErrorCode.bad_request, 'no such station', stations=['bench-a']), status=400)
+
+    with pytest.raises(CommandFailed, match=r'(?s)no such station.*stations: \["bench-a"\]') as caught:
+        run_command(set_station, id=ID, station='bench-b')
+
+    assert caught.value.fault is Fault.CALLER
+
+
+@pytest.mark.parametrize('name', [True, 7, '', 'two words'])
+def test_station_refuses_a_value_that_is_no_name_before_any_call(
+    platform: StubPlatform, run_command: Callable[..., object], name: object
+):
+    with pytest.raises(CommandFailed, match='station name') as caught:
+        run_command(set_station, id=ID, station=name)
+
+    assert caught.value.fault is Fault.USAGE
+    assert platform.sent == []
 
 
 def test_a_refusal_that_is_not_a_missing_record_is_not_read_as_the_other_kind(platform, run_command):

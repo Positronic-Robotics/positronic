@@ -30,6 +30,7 @@ from platform_client.enums import (
     RequestType,
     RigShape,
     StartPose,
+    StationName,
     SubmissionStatus,
     TeleopOperator,
     Wire,
@@ -212,6 +213,16 @@ def test_a_rig_shape_equals_its_name_and_survives_a_copy():
 def test_a_rig_shape_takes_a_name_this_client_has_never_seen():
     assert RigShape('hexapod') == RigShape('hexapod')
     assert f'{RigShape("hexapod")}' == 'hexapod'
+
+
+def test_a_station_takes_a_name_this_client_has_never_seen():
+    assert StationName('bench-b') == 'bench-b'
+
+
+@pytest.mark.parametrize('value', ['', 'two words'])
+def test_a_value_that_is_no_name_is_no_station(value: str):
+    with pytest.raises(ValueError, match='not a station name'):
+        StationName(value)
 
 
 @pytest.mark.parametrize('value', ['', 'two words'])

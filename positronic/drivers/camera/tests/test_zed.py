@@ -16,8 +16,8 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic import keys
 from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME, CameraFrame
+from positronic.drivers.camera.tests.fakes import StereoCopies
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -1232,23 +1232,10 @@ def test_a_depth_step_past_max_depth_raises_when_the_camera_is_made(zed_module: 
         zed_module.SLCamera(depth_mode='neural', max_depth=0.5, depth_step_mm=600)
 
 
-class _StereoCopies(RecordingEmitter):
-    """A `RecordingEmitter` that keeps a copy of the two views of each stereo frame, as a shared memory reader does."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.views: list[tuple[np.ndarray, np.ndarray]] = []
-
-    def _emit(self, data: typing.Any, time: pimm.Time) -> None:
-        super()._emit(data, time)
-        if isinstance(data, CameraFrame):
-            self.views.append((data.array.copy(), data.outputs[keys.RIGHT_VIEW].copy()))
-
-
 def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_rectified_right_view_of_one_grab(
     zed_module: types.ModuleType,
 ):
-    clock, frames, size = MockClock(), _StereoCopies(), types.SimpleNamespace(width=64, height=36)
+    clock, frames, size = MockClock(), StereoCopies(), types.SimpleNamespace(width=64, height=36)
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=LIT)
     loop = _camera(zed_module, sdk, frames, right_size=(size.width, size.height)).run(StopFlag(), clock)
     _drive(loop, clock, until=0.2)
@@ -1305,7 +1292,7 @@ def test_a_bound_stereo_channel_leaves_the_retrieve_and_the_pixels_of_the_right_
 
     def right_views(stereo_bound: bool) -> tuple[list[tuple[str, tuple[int, int] | None]], list[np.ndarray], int]:
         retrieves.clear()
-        clock, frames, pairs = MockClock(), _StereoCopies(), RecordingEmitter()
+        clock, frames, pairs = MockClock(), StereoCopies(), RecordingEmitter()
         camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=(64, 36))
         if stereo_bound:
             camera.stereo._bind(pairs, clock=clock)
@@ -1326,7 +1313,7 @@ def test_a_bound_stereo_channel_leaves_the_retrieve_and_the_pixels_of_the_right_
 def test_a_grab_whose_stereo_pair_the_sdk_does_not_give_still_sends_its_frame_with_the_right_view(
     zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch
 ):
-    clock, frames, pairs = MockClock(), _StereoCopies(), RecordingEmitter()
+    clock, frames, pairs = MockClock(), StereoCopies(), RecordingEmitter()
     camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=(64, 36))
     camera.stereo._bind(pairs, clock=clock)
     _stereo_switch(camera).push(True)
