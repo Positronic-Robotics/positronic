@@ -3,10 +3,12 @@ arms. A leader and its follower are the same arm model, so a joint target needs 
 
 import logging
 import math
+import queue
 import threading
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping
+from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import Protocol
@@ -138,16 +140,38 @@ class LinkState(StrEnum):
     RELEASING = 'releasing'
 
 
+class _Ask(Enum):
+    """What a caller asks of the owner thread of a `LeaderLink`."""
+
+    OPEN = 'open'
+    START_OPENING = 'start opening'
+    IDLE = 'idle'
+    RELEASE = 'release'
+    CLOSE = 'close'
+
+
+# The commands whose caller waits for the reply, and so gets their failure
+_WAITED = frozenset({_Ask.OPEN, _Ask.CLOSE})
+
+
+@dataclass(frozen=True)
+class _Command:
+    ask: _Ask
+    # The `time.monotonic()` instant at which the caller sent it
+    sent: float
+    reply: Future[None]
+
+
 class LeaderLink:
     """The connection of the leader arms of a teleop service. A leader session opens it, and a release closes it with
     each leader at rest.
 
-    ``open`` and ``start_opening`` want the leaders: they open them unless they are held. ``release``, and ``idle``
-    after ``hold_sec``, want them no more: a held link releases at once, and an opening link releases once it is
-    held. A release drives each leader to rest in a thread of its own, and closes the leaders once each one is at
-    rest. A leader that is not at rest frees each leader and keeps them all held, until the next release. ``close``
-    closes them at the stop, at rest or not. Each change of the state happens under one lock, in bounded steps; the
-    opens, the travels and the log run outside it.
+    One owner thread holds the state and does each open, travel and close. Each method sends it a command in order;
+    ``open`` and ``close`` wait for its reply. ``open`` and ``start_opening`` open the leaders unless they are held.
+    ``release`` releases held leaders at once, and ``idle`` ``hold_sec`` after its call, unless a command that comes
+    later cancels it. A release drives each leader to rest, and closes the leaders once each one is at rest. A leader
+    that is not at rest frees each leader and keeps them all held, until the next release. ``close`` closes them at
+    the stop, at rest or not, and ends the owner thread.
     """
 
     def __init__(self, leaders: Mapping[str | None, LeaderArm], hold_sec: float | None):
@@ -155,116 +179,127 @@ class LeaderLink:
             check_finite_positive(hold_sec, 'hold_sec')
         self._leaders = leaders
         self._hold_sec = hold_sec
-        self._changed = threading.Condition()
+        # Only the owner thread writes the state and the fields below it
         self.state = LinkState.CLOSED
         self._opened = ExitStack()
-        # Whether a session wants the leaders, and a count of the requests, so that a timer of an older idle does
-        # nothing
-        self._wanted = False
-        self._requests = 0
-        self._closing = False
-        self._timer: threading.Timer | None = None
-        # The transitions to log once the lock is free
-        self._log_lines: list[str] = []
-
-    @contextmanager
-    def _locked(self) -> Iterator[None]:
-        """Hold the lock for one bounded change of the state, and log its transitions after the lock is free."""
-        with self._changed:
-            yield
-            lines, self._log_lines = self._log_lines, []
-        for line in lines:
-            logger.info(line)
-
-    def _set(self, state: LinkState) -> None:
-        """Hold the lock."""
-        self._log_lines.append(f'The leader arms: {self.state} -> {state}')
-        self.state = state
-        self._changed.notify_all()
-
-    def _request(self, wanted: bool) -> None:
-        """Record a new request, and cancel the timer of an older idle. Hold the lock."""
-        self._wanted = wanted
-        self._requests += 1
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-
-    def _claim_release(self) -> bool:
-        """Claim the release of held leaders that no session wants. Hold the lock."""
-        if self.state is not LinkState.HELD or self._wanted or self._closing:
-            return False
-        self._set(LinkState.RELEASING)
-        return True
-
-    def _start_release(self) -> None:
-        threading.Thread(target=self._release, args=(False,), name='teleop-leader-release', daemon=True).start()
+        # The `time.monotonic()` instant of the release of an idle
+        self._release_at: float | None = None
+        # Whether a close has ended the work of the owner
+        self._closed = False
+        self._commands: queue.SimpleQueue[_Command] = queue.SimpleQueue()
+        # The lock makes the stop of the owner and a new command one order, so that no command waits for an owner
+        # that has stopped
+        self._sending = threading.Lock()
+        self._stopped = False
+        self._owner = threading.Thread(target=self._own, name='teleop-leader-link', daemon=True)
+        self._owner.start()
 
     def open(self) -> None:
         """Open each leader, unless they are held. Raise the failure of a leader that does not open, with each leader
         closed again."""
-        with self._locked():
-            self._request(wanted=True)
-            self._changed.wait_for(lambda: self.state in (LinkState.CLOSED, LinkState.HELD))
-            if self.state is LinkState.HELD:
-                return
-            self._set(LinkState.OPENING)
+        self._send(_Ask.OPEN).result()
+
+    def start_opening(self) -> None:
+        """Open each leader, unless they are held, and do not wait. A failure is in the log, and the next ``open``
+        tries again."""
+        self._send(_Ask.START_OPENING)
+
+    def idle(self) -> None:
+        """Release held leaders ``hold_sec`` from now, unless a later command comes first."""
+        self._send(_Ask.IDLE)
+
+    def release(self) -> None:
+        """Release held leaders once the commands before it are done, and do not wait."""
+        self._send(_Ask.RELEASE)
+
+    def close(self) -> None:
+        """Close the held leaders, at rest or not, once the commands before it are done, and end the owner thread."""
+        self._send(_Ask.CLOSE).result()
+        self._owner.join()
+
+    def _send(self, ask: _Ask) -> Future[None]:
+        command = _Command(ask, time.monotonic(), Future())
+        with self._sending:
+            stopped = self._stopped
+            if not stopped:
+                self._commands.put(command)
+        if stopped:
+            self._answer_stopped(command)
+        return command.reply
+
+    @staticmethod
+    def _answer_stopped(command: _Command) -> None:
+        if command.ask is _Ask.CLOSE:
+            command.reply.set_result(None)
+        else:
+            command.reply.set_exception(RuntimeError('The leader arms are closed: their teleop service has stopped'))
+
+    def _own(self) -> None:
+        try:
+            while not self._closed:
+                self._serve()
+        finally:
+            with self._sending:
+                self._stopped = True
+            while True:
+                try:
+                    self._answer_stopped(self._commands.get_nowait())
+                except queue.Empty:
+                    break
+
+    def _serve(self) -> None:
+        """Do the next command, or the release of an idle when its time comes first."""
+        timeout = None if self._release_at is None else max(0.0, self._release_at - time.monotonic())
+        try:
+            command = self._commands.get(timeout=timeout)
+        except queue.Empty:
+            command = _Command(_Ask.RELEASE, time.monotonic(), Future())
+        try:
+            self._do(command)
+        # rules-allow: swallowed-error — a caller that waits gets the failure, and the next open tries again
+        except Exception as error:
+            command.reply.set_exception(error)
+            if command.ask not in _WAITED:
+                logger.exception(f'The leader arms did not {command.ask.value}')
+        except BaseException as error:
+            command.reply.set_exception(error)
+            raise
+        else:
+            command.reply.set_result(None)
+
+    def _do(self, command: _Command) -> None:
+        match command.ask:
+            case _Ask.OPEN | _Ask.START_OPENING:
+                self._release_at = None
+                self._open()
+            case _Ask.IDLE:
+                if self._hold_sec is not None and self.state is LinkState.HELD:
+                    self._release_at = command.sent + self._hold_sec
+            case _Ask.RELEASE:
+                self._release_at = None
+                self._release(final=False)
+            case _Ask.CLOSE:
+                self._release_at = None
+                self._closed = True
+                self._release(final=True)
+
+    def _set(self, state: LinkState) -> None:
+        logger.info(f'The leader arms: {self.state} -> {state}')
+        self.state = state
+
+    def _open(self) -> None:
+        if self.state is LinkState.HELD:
+            return
+        self._set(LinkState.OPENING)
         try:
             with ExitStack() as opened:
                 for leader in self._leaders.values():
                     opened.enter_context(leader)
                 self._opened = opened.pop_all()
         except BaseException:
-            with self._locked():
-                self._set(LinkState.CLOSED)
+            self._set(LinkState.CLOSED)
             raise
-        with self._locked():
-            self._set(LinkState.HELD)
-            # A release or an idle that came while the leaders opened
-            release = self._claim_release()
-        if release:
-            self._start_release()
-
-    def start_opening(self) -> None:
-        """Open each leader in a thread of its own. A failure is in the log, and the next ``open`` tries again."""
-
-        def open_or_log() -> None:
-            try:
-                self.open()
-            # rules-allow: swallowed-error — the next `open` of a leader session opens again and raises the failure
-            except Exception:
-                logger.exception('The leader arms did not open')
-
-        threading.Thread(target=open_or_log, name='teleop-leader-open', daemon=True).start()
-
-    def idle(self) -> None:
-        """Release the leaders ``hold_sec`` from now, unless a request comes first."""
-        if self._hold_sec is None:
-            return
-        with self._locked():
-            if self.state not in (LinkState.OPENING, LinkState.HELD):
-                return
-            self._request(wanted=True)
-            self._timer = threading.Timer(self._hold_sec, self._release_after, (self._requests,))
-            self._timer.daemon = True
-            self._timer.start()
-
-    def _release_after(self, requests: int) -> None:
-        with self._locked():
-            if requests != self._requests:
-                return
-            self._wanted = False
-            release = self._claim_release()
-        if release:
-            self._start_release()
-
-    def release(self) -> None:
-        """Release the leaders that no session wants now: at once when they are held, or once they are."""
-        with self._locked():
-            self._request(wanted=False)
-            release = self._claim_release()
-        if release:
-            self._start_release()
+        self._set(LinkState.HELD)
 
     @staticmethod
     def _rest(name: str | None, leader: LeaderArm) -> RestOutcome:
@@ -276,32 +311,24 @@ class LeaderLink:
             return RestOutcome.NOT_AT_REST
 
     def _release(self, final: bool) -> None:
-        """Drive each leader to rest, and close the leaders if each one is at rest, or with ``final``. Else free each
-        leader, and hold them all."""
+        """Drive each held leader to rest, and close the leaders if each one is at rest, or with ``final``. Else free
+        each leader, and hold them all."""
+        if self.state is not LinkState.HELD:
+            return
+        self._set(LinkState.RELEASING)
         outcomes = [self._rest(name, leader) for name, leader in self._leaders.items()]
         if all(outcome is RestOutcome.AT_REST for outcome in outcomes) or final:
             try:
                 self._opened.close()
             finally:
-                with self._locked():
-                    self._set(LinkState.CLOSED)
+                self._set(LinkState.CLOSED)
             return
         logger.error('A leader arm is not at rest, so the leader arms stay held. The next release tries again')
-        for leader in self._leaders.values():
-            leader.travel_to(None)
-        with self._locked():
+        try:
+            for leader in self._leaders.values():
+                leader.travel_to(None)
+        finally:
             self._set(LinkState.HELD)
-
-    def close(self) -> None:
-        """Wait for an open or a release that runs, and close the held leaders, at rest or not."""
-        with self._locked():
-            self._closing = True
-            self._request(wanted=False)
-            self._changed.wait_for(lambda: self.state in (LinkState.CLOSED, LinkState.HELD))
-            if self.state is LinkState.CLOSED:
-                return
-            self._set(LinkState.RELEASING)
-        self._release(final=True)
 
 
 class LeaderFollow:
