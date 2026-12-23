@@ -463,7 +463,8 @@ class TeleopService:
 
     ``tool_rotation`` is the tool rotation of a session that does not set it (`SessionParams`). With it on, only the
     arm whose wrist camera (`WRIST_CAMERAS`) the headset shows turns its gripper about its own axes. When a change of
-    the shown camera changes the mapping of an arm under control, its control starts again at once from its target.
+    the shown camera changes the mapping of an arm under control, its control goes on at once from its target, with
+    the shift axes of its clutch.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -2029,8 +2030,8 @@ class TeleopService:
         umi = tracker.is_umi_mode
         tool = self._turns_in_tool_axes(arm)
         if pose is not None and target is not None and tracker.on and not umi and tracker.tool_rotation != tool:
-            # A view change starts control again from the target, so the target does not jump
-            tracker.turn_on(target, pose, tool)
+            # A view change goes on from the target, so the target does not jump
+            tracker.change_turn_mapping(target, pose, tool)
             self._log(f'{name} turn: {self._turn_name(tool)} (the shown camera changed)')
         clutches = [] if umi else [event for source, event in events if source == controller and event is Event.CLUTCH]
         for _ in clutches:

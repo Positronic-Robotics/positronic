@@ -543,8 +543,8 @@ At rest each gripper points across the table, so in a wrist view a roll of the h
 rotation on, while the headset shows the wrist camera of an arm, a turn of the hand turns the gripper of that arm about
 its own axes. So a roll of the hand rolls the gripper about its approach axis. A shift of the hand stays in the world
 mapping. The other arm, and both arms in each other view, keep the world mapping. When the view changes while control
-is on, control starts again at once from the last target, so the target does not jump. The control line of each arm
-names its turn mapping: `tool` or `world`. `positronic.teleop.clutch.TOOL_AXES` puts the controller axes on the gripper
+is on, the new turn mapping starts at once from the last target, so the target does not jump. The shift axes stay as
+the clutch set them. The control line of each arm names its turn mapping: `tool` or `world`. `positronic.teleop.clutch.TOOL_AXES` puts the controller axes on the gripper
 frame of the Trossen model.
 
 Tool rotation is off by default. Turn it on for the service with `positronic teleop --tool_rotation=True`. Turn it on

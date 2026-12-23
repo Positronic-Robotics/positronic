@@ -68,6 +68,11 @@ class Tracker:
         # Copies: a driver can hand out views of the state that it writes again at each tick
         self._robot_start, self._hand_start = robot_pos.copy(), hand_pos.copy()
 
+    def change_turn_mapping(self, robot_pos: geom.Transform3D, hand_pos: geom.Transform3D, tool_rotation: bool):
+        """Go on from ``robot_pos`` at ``hand_pos`` with the turn mapping ``tool_rotation``. The shift axes stay."""
+        self.tool_rotation = tool_rotation
+        self._robot_start, self._hand_start = robot_pos.copy(), hand_pos.copy()
+
     def turn_off(self):
         if self.is_umi_mode:
             return

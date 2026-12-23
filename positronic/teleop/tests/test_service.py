@@ -1303,6 +1303,29 @@ def test_with_tool_rotation_a_view_change_starts_the_new_mapping_from_the_target
     connection.close()
 
 
+def test_with_tool_rotation_a_view_change_keeps_the_shift_axes_of_the_clutch(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    """The controller turns about the vertical after control comes on. A shift then moves the arm as before the view
+    change."""
+    connection = _both_on(service, socket_path, connect, tool_rotation=True)
+    heading = geom.Rotation.from_rotvec(np.array([0.0, 0.6, 0.0]))  # y is up in the headset
+    turned = {name: geom.Transform3D(hand.translation, heading * hand.rotation) for name, hand in HELD_HANDS.items()}
+    _arm_targets(service, connection, turned)
+    service.choose_camera(keys.WRIST_LEFT_IMAGE)
+    switched = _arm_targets(service, connection, turned)
+    shift = np.array([0.05, 0.02, -0.04])
+    shifted = {name: geom.Transform3D(hand.translation + shift, hand.rotation) for name, hand in turned.items()}
+    after = _arm_targets(service, connection, shifted)
+    for arm in ACROSS_POSES:
+        controller = service_module.ARM_CONTROLLERS[arm]
+        expected = (
+            _world_target(arm, shifted[controller]).translation - _world_target(arm, turned[controller]).translation
+        )
+        np.testing.assert_allclose(after[arm].translation - switched[arm].translation, expected, atol=1e-6)
+    connection.close()
+
+
 FOLLOWER_JOINTS = {
     keys.LEFT_ARM: np.array([0.0, 0.5, -0.5, 0.0, 0.2, 0.0]),
     keys.RIGHT_ARM: np.array([0.1, 0.4, -0.4, 0.0, 0.1, 0.0]),
