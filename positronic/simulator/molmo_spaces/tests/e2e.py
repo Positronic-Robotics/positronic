@@ -9,9 +9,11 @@ mesa software EGL — ``EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1``). Run
 """
 
 import argparse
+import sys
 
 import numpy as np
 from eval_vocabulary.episode import MOLMO_REWARD_SIGNAL, MOLMO_TASK_METRICS_SIGNAL
+from positronic_model_server import termination
 
 from positronic import keys
 from positronic.dataset.serializers import expand_suffixed
@@ -91,6 +93,7 @@ def run(bench: mapping.BenchmarkPath | None, *, episodes: int = 1, steps: int = 
     print('E2E PASSED')
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description='Drive the MolmoSpaces env server over the socket.')
     parser.add_argument(
