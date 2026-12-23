@@ -272,6 +272,8 @@ def bundled_franka_model() -> dict:
 
 YAM_JOINT_NAMES = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6')
 YAM_JOINTS = len(YAM_JOINT_NAMES)
+# Where the driver parks the arm: joints 2 and 3 rest on their lower mechanical stops at zero.
+YAM_PARK_JOINTS = np.zeros(YAM_JOINTS)
 # The state and each action of a two-YAM policy: per arm, left first, the joints and then the grip.
 BIMANUAL_YAM_JOINTS_GRIP_WIDTH = (YAM_JOINTS + 1) * len(keys.BIMANUAL_ARMS)
 YAM_WRIST_LINK = 'link6'

@@ -21,7 +21,8 @@ import pimm
 import positronic.cfg.webxr
 from positronic import geom
 from positronic.drivers.roboarm.command import ControlModeType
-from positronic.drivers.webxr import WebXR
+from positronic.drivers.webrtc import VIEW_IMAGE
+from positronic.drivers.webxr import Frontend, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
@@ -57,6 +58,9 @@ class PageState:
     valid_until: float | None = None
     # The layout of a side-by-side view, or None for a mono view
     stereo: StereoLayout | None = None
+    touch_trial: str | None = None
+    touch_grip: float | None = None
+    shown_image_count: int = 0
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -89,9 +93,10 @@ class _Bridge(pimm.ControlSystem):
     # How many view periods the bridge waits with no new image or page change before it sends the view again.
     REFRESH_PERIODS = 2
 
-    def __init__(self, service: TeleopService, view_fps: float = 30.0):
+    def __init__(self, service: TeleopService, view_fps: float = 30.0, frontend: Frontend = Frontend.HEADSET):
         check_finite_positive(view_fps, 'view_fps')
         self._service = service
+        self._frontend = frontend
         self._view_period_sec = 1 / view_fps
         self.controller_positions = pimm.ControlSystemReceiver(self)
         self.buttons = pimm.ControlSystemReceiver(self)
@@ -153,13 +158,17 @@ class _Bridge(pimm.ControlSystem):
                 changed or now >= last_view + self.REFRESH_PERIODS * self._view_period_sec
             ):
                 last_view, sent_count, page_changed = now, image_count, False
-                self._send_view()
+                self._send_view(image_count)
             next_slot = last_view + self._view_period_sec
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
-    def _send_view(self) -> None:
-        view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
-        self.view.emit(view.image)
+    def _send_view(self, image_count: int) -> None:
+        if self._frontend is Frontend.PHONE:
+            view = self._service.phone_view()
+            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count}))
+        else:
+            view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
+            self.view.emit(view.image)
         state, cameras = self._service.page_snapshot()
         page_state = PageState(
             state.phase,
@@ -173,6 +182,9 @@ class _Bridge(pimm.ControlSystem):
             self._service.hold_sec,
             state.valid_until,
             view.stereo,
+            state.touch_trial,
+            state.touch_grip,
+            image_count,
         )
         self.page_state.emit(page_state.to_json())
 
@@ -432,7 +444,7 @@ def serve(
         control_names=control_names,
         control_mode=control_mode,
     )
-    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
+    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps, webxr.frontend)
     ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
     ready_text = (
         f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press {ready_button}, '

@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
-from functools import partial
+from functools import partial, singledispatch
 from typing import Any, final
 
 from positronic.dataset.transforms import signals
@@ -254,6 +254,12 @@ class Identity(EpisodeTransform):
                 continue
             container[k] = v
         return EpisodeContainer(container, episode.meta)
+
+
+@singledispatch
+def _without_signals(episode: Episode, exclude: Callable[[str], bool]) -> Episode:
+    """An episode view without the signals that match the predicate."""
+    return Identity(remove=[name for name in episode if exclude(name)])(episode)
 
 
 def map_signals(function: Callable[[Any], Any], fields: Sequence[str]) -> EpisodeTransform:

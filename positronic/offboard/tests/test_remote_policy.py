@@ -463,14 +463,16 @@ class TestACancelledSessionOpening:
         assert fake_clock.now <= min(deadline, 2.0 + CANCEL_POLL_S)
 
     def test_a_transport_close_error_does_not_replace_the_discard(self, fake_clock, caplog):
-        conn = fake_clock.connection((1.0, _ready('discarded', version=protocol.ProtocolVersion.V1)))
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'discarded', protocol.END_SESSION: True})
+        conn = fake_clock.connection((1.0, _ready('discarded')), (0.0, end_ack))
         with patch.object(conn, 'close', side_effect=OSError('wire close failed')):
             with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now > 0):
                 InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
         assert 'wire close failed' in caplog.text
 
     def test_a_failed_discard_check_after_ready_is_not_retried(self, fake_clock):
-        conn = fake_clock.connection((1.0, _ready('first', version=protocol.ProtocolVersion.V1)))
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'first', protocol.END_SESSION: True})
+        conn = fake_clock.connection((1.0, _ready('first')), (0.0, end_ack))
         fake = _FakeWire(conn, fake_clock.connection((0.0, _ready('second'))))
 
         def cancelled():
@@ -497,7 +499,8 @@ class TestACancelledSessionOpening:
         assert fake_clock.now == 1.0 + ack_s
 
     def test_unexpected_discard_cleanup_failure_reaches_the_caller(self, fake_clock):
-        conn = fake_clock.connection((1.0, _ready('ready', version=protocol.ProtocolVersion.V1)))
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'ready', protocol.END_SESSION: True})
+        conn = fake_clock.connection((1.0, _ready('ready')), (0.0, end_ack))
         with (
             patch.object(conn, 'close', side_effect=TypeError('bad close')),
             pytest.raises(TypeError, match='bad close'),
@@ -833,7 +836,7 @@ class TestADroppedConnectionReconnects:
 
         assert session.infer({'image': 'test'}) == {'action_data': [1, 2]}
         dropped.close.assert_called_once()
-        assert session.session_id == (None if version is protocol.ProtocolVersion.V1 else 'second')
+        assert session.session_id == 'second'
 
     @pytest.mark.parametrize('version', list(protocol.ProtocolVersion))
     @pytest.mark.parametrize(
@@ -2351,20 +2354,13 @@ def test_a_remote_server_that_states_its_frames_gets_the_pose_on_one_session(sid
     client.new_session.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    'version, schedule',
-    [
-        (protocol.ProtocolVersion.V1, spec.component('chunked_schedule', version=1)),
-        (protocol.ProtocolVersion.V2, spec.component('chunked_schedule', version=2, fps=10)),
-    ],
-    ids=['v1', 'v2'],
-)
-def test_a_v1_or_v2_server_whose_client_stack_states_the_frame_gets_the_pose_in_that_frame(version, schedule):
+def test_a_v2_server_whose_client_stack_states_the_frame_gets_the_pose_in_that_frame():
     frame = ChangeEEFrame(cfg_codecs.franka_hand_frame.instantiate(), keys=(keys.EE_POSE,))
+    schedule = spec.component('chunked_schedule', version=2, fps=10)
     policy, session = _mock_remote_policy(
         {offboard_keys.LOCAL_STACK: spec.sequence(frame.to_spec(), schedule)}, infer_return=[{keys.TARGET_GRIP: 0.5}]
     )
-    session.protocol_version = version
+    session.protocol_version = protocol.ProtocolVersion.V2
 
     assert run_robot_rollout(policy, ticks=5).result()[eval_keys.TERMINATED] is True
     expected = (Transform3D(np.array([0.1, 0.2, 0.3])) * FRANKA_HAND_FRAME).as_vector(Rotation.Representation.QUAT)
