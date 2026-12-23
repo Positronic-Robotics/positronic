@@ -497,7 +497,7 @@ which takes the shake of the hand out of the target and lags the hand by 32 ms. 
    ```bash
    uv run --locked --extra hardware --extra trossen positronic eval run \
      --eval=@positronic.cfg.eval.real.trossen.bimanual --eval.trial_count=10 \
-     --eval.embodiment.left_ip=192.168.1.4 --eval.embodiment.right_ip=192.168.1.5 \
+     --eval.embodiment.left_ip=192.168.1.5 --eval.embodiment.right_ip=192.168.1.4 \
      --policy=@positronic.cfg.policy.teleop_trossen \
      --output_dir=~/datasets/trossen_demos
    ```
