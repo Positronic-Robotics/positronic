@@ -14,8 +14,6 @@ import pytest
 
 from positronic.simulator.robolab import contact_pairs
 
-_OBJECTS = ['table', 'bin', 'lizard', 'cube']
-
 
 def _in_module(module: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     def move(check: Callable[..., Any]) -> Callable[..., Any]:
@@ -58,6 +56,9 @@ class _Term:
 @dataclass
 class _Subtask:
     conditions: dict[str, list[tuple[Callable[..., Any], float]]]
+
+
+_OBJECTS = ['table', 'bin', 'lizard', 'cube']
 
 
 def _env_cfg(success: _Term, subtasks: list[_Subtask] | None = None) -> Any:

@@ -14,10 +14,6 @@ from inspect import signature
 from itertools import combinations
 from typing import Any
 
-# The modules whose checks read only pairs of the objects in their arguments, or no contact. A module below one of
-# them counts too.
-_KNOWN_CHECK_MODULES = ('robolab.core.task.conditionals', 'isaaclab.envs.mdp')
-
 
 def _checks(env_cfg: Any) -> Iterator[tuple[Callable[..., Any], Mapping[str, Any]]]:
     """Each check of the task's terminations and subtasks, with its keyword arguments."""
@@ -42,6 +38,11 @@ def _names(value: Any) -> Iterator[str]:
     elif isinstance(value, (list, tuple, set)):
         for item in value:
             yield from _names(item)
+
+
+# The modules whose checks read only pairs of the objects in their arguments, or no contact. A module below one of
+# them counts too.
+_KNOWN_CHECK_MODULES = ('robolab.core.task.conditionals', 'isaaclab.envs.mdp')
 
 
 def _states_its_reads(check: Callable[..., Any], arguments: Mapping[str, Any]) -> bool:
