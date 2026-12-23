@@ -106,13 +106,18 @@ class _SharedTime:
 
 
 _LOCK_RETRY_S = 1e-5
+# Far longer than a live process holds the lock of a pipe, for one copy of a payload.
+_LONGEST_HOLD_S = 1.0
 
 
 class _PipeLock:
-    """The lock of a pipe. A child takes it over from a parent that died with it.
+    """The lock of a pipe. A child takes it over from a parent that died with it, and the parent releases it for a
+    child that died with it.
 
-    A process killed while it holds a lock never releases it, so a child of a killed parent could wait forever.
+    A process killed while it holds a lock never releases it, so the other processes of the pipe could wait forever.
     """
+
+    _release_for_dead_child_lock = threading.Lock()
 
     def __init__(self, ctx: BaseContext, parent_pid: int):
         self._lock = ctx.Lock()
@@ -153,6 +158,16 @@ class _PipeLock:
         finally:
             if self._in_child:
                 self._children.release()
+
+    def release_for_dead_child(self) -> None:
+        """Release what a dead child holds. Only the parent calls it."""
+        with self._release_for_dead_child_lock:
+            if not self._children.acquire(timeout=_LONGEST_HOLD_S):
+                logger.warning('A background process died inside a read or an emit; releasing the lock of its pipe')
+                # The dead child has ``_children``, so only it or the parent can have ``_lock``.
+                self._lock.acquire(timeout=_LONGEST_HOLD_S)
+                self._lock.release()
+            self._children.release()
 
 
 class MultiprocessEmitter(SignalEmitter[T]):
@@ -574,10 +589,12 @@ def _bg_wrapper(
     parent_component_levels: Mapping[str, int],
     shutdown_policy: ShutdownPolicy,
     parent_pid: int,
+    loop_ended: ctypes.c_bool,
     process_scope: ProcessScope | None = None,
     manager_lease: Connection | None = None,
 ):
-    """``manager_lease`` stays open until this process ends (see ``World._exit_without_a_lease``)."""
+    """``manager_lease`` stays open until this process ends (see ``World._exit_without_a_lease``). ``loop_ended`` is set
+    once the loop ended, so a process that ends with it unset died, perhaps inside a pipe's lock."""
     if shutdown_policy is ShutdownPolicy.WAIT_FOR_COMPLETION:
         # Stop only on the parent's stop flag, so the device finishes its shutdown.
         for signum in _STOP_SIGNALS:
@@ -621,6 +638,7 @@ def _bg_wrapper(
         # control system reads this flag, in this process and in the parent.
         logger.info(f'Stopping background process by {name}')
         stop_flag.set()
+        loop_ended.value = True
 
 
 class _WallOnlyClock(SystemClock):
@@ -688,6 +706,7 @@ class World:
         self._protected_foreground_loops: list[Iterator[Command]] = []
         self._foreground_cleanup: list[Callable[[], None]] = []
         self._cleanup_emitters_readers = []
+        self._pipe_locks: list[_PipeLock] = []
         self._manager_lease = None
         self.entered = False
         self._previous_handlers: dict[int, Callable[[int, FrameType | None], object] | int] = {}
@@ -1265,8 +1284,8 @@ class World:
         """
         self._drive(self.start(main_process, background))
 
-    def _stop_when_ended(self, process: BaseProcess) -> threading.Thread:
-        """Stop the World once ``process`` ends, however it ends."""
+    def _watch_end(self, process: BaseProcess, loop_ended: ctypes.c_bool) -> threading.Thread:
+        """Stop the World once ``process`` ends, however it ends. Release the pipe locks that it died with."""
         name, sentinel = process.name, process.sentinel
 
         def watch() -> None:
@@ -1274,6 +1293,9 @@ class World:
             if not self._stop_flag.is_set():
                 logger.warning(f'{name}: the background process ended without a stop; stopping the World')
                 self.request_stop()
+            if not loop_ended.value:
+                for lock in self._pipe_locks:
+                    lock.release_for_dead_child()
 
         watcher = threading.Thread(target=watch, name=f'{name}.exit-watch', daemon=True)
         watcher.start()
@@ -1295,6 +1317,7 @@ class World:
             self._background_names[name] += 1
             if self._background_names[name] > 1:
                 name = f'{name}.{self._background_names[name]}'
+            loop_ended = self._mp_ctx.RawValue(ctypes.c_bool, False)
             p = self._mp_ctx.Process(
                 target=_bg_wrapper,
                 args=(
@@ -1305,6 +1328,7 @@ class World:
                     parent_component_levels,
                     shutdown_policy,
                     os.getpid(),
+                    loop_ended,
                     self._process_scope,
                     self._manager_lease,
                 ),
@@ -1327,7 +1351,7 @@ class World:
                     'inside the background process or run them in the main process.'
                 ) from e
             self.background_processes.append(p)
-            self._exit_watchers[p] = self._stop_when_ended(p)
+            self._exit_watchers[p] = self._watch_end(p, loop_ended)
             logger.info(f'Started background process {name} (pid {p.pid})')
 
     def local_pipe(self, maxsize: int = 1) -> tuple[SignalEmitter[T], SignalReceiver[T]]:
@@ -1414,6 +1438,7 @@ class World:
         sm_queues = [self._manager.Queue() for _ in range(num_receivers)]
         # Every emit and read touches these, and a manager proxy costs a round trip per access.
         lock = _PipeLock(self._mp_ctx, os.getpid())
+        self._pipe_locks.append(lock)
         time_value = _SharedTime(self._mp_ctx)
         up_values = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
         error_flags = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
