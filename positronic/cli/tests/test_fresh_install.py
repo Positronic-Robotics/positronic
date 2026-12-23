@@ -1,4 +1,5 @@
-"""Every documented command runs from a bare `uv`, against a platform that answers everything.
+"""Every documented command runs, against a platform that answers everything. One command of each entry point runs
+from a bare `uv`.
 
 The commands and the example scripts are what a new user types first, so what is checked here is
 the whole of that first experience: a checkout, no installation step, no packages on the path, and
@@ -16,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from datetime import datetime
@@ -31,6 +33,9 @@ from platform_client.ids import OrgSlug
 from platform_client.responses import QUOTA_SUBMISSIONS_DAY
 from platform_client.terms import Program, ProgramEntry, ProgramEntryResponse, Terms, TermsResponse
 
+from positronic.cli import _internal_main as positronic_main
+from positronic.cli.examples import walkthrough
+from positronic.cli.examples.nebius_competition import standings
 from positronic.cli.examples.nebius_competition.leaderboards import LEADERBOARD_TAG
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -125,6 +130,9 @@ ANSWERS: dict[str, object] = {
     },
     routes.CATALOG_EVALS: {'evals': [{'id': 'fake.smoke', 'embodiment': 'franka', 'tasks': [], 'composable': True}]},
     routes.CATALOG_TASKS: {'tasks': [{'id': TASK, 'embodiments': ['franka', 'yam'], 'task': 'spoons into a tote'}]},
+    routes.CATALOG_EMBODIMENTS: {
+        'embodiments': [{'id': 'yam_d405', 'arms': 'yam', 'title': 'YAM', 'description': 'Two 6-joint arms'}]
+    },
     routes.LEADERBOARDS_LIST: {
         'tag': LEADERBOARD_TAG,
         'leaderboards': [
@@ -191,21 +199,24 @@ def platform_url() -> Iterator[str]:
 UV_RUN_TIMEOUT_S = 900
 
 
-def run_from_a_clean_environment(
-    command: list[str], *, platform_url: str, config_dir: Path
-) -> subprocess.CompletedProcess:
-    """Run one documented command as a user with nothing installed would."""
-    # An inherited interpreter or import path would let the command succeed on packages `uv run`
-    # never had to provide, which is exactly the claim under test. The config directory is this
-    # test's own, so `account register` does not write over the key record of the box it runs on.
-    env = {
-        'PATH': os.environ['PATH'],
-        'HOME': os.environ['HOME'],
+def platform_env(platform_url: str, config_dir: Path) -> dict[str, str]:
+    """The variables a documented command reads. The config directory is the test's own, so `account register`
+    does not write over the key record of the box it runs on."""
+    return {
         CONFIG_DIR_ENV: str(config_dir),
         API_URL_ENV: platform_url,
         API_KEY_ENV: 'pk_live_fake',
         CREDENTIAL_ENV: 'token',
     }
+
+
+def run_from_a_clean_environment(
+    command: list[str], *, platform_url: str, config_dir: Path
+) -> subprocess.CompletedProcess:
+    """Run one documented command as a user with nothing installed would."""
+    # An inherited interpreter or import path would let the command succeed on packages `uv run`
+    # never had to provide, which is exactly the claim under test.
+    env = {'PATH': os.environ['PATH'], 'HOME': os.environ['HOME'], **platform_env(platform_url, config_dir)}
     return subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=UV_RUN_TIMEOUT_S)
 
 
@@ -269,16 +280,40 @@ DOCUMENTED_COMMANDS = {
 }
 
 
+# One command for each entry point runs through a bare `uv`. That proves `uv run` builds the environment for the
+# entry point. The other commands of an entry point use the same environment, so they run in this process.
+FROM_A_CLEAN_ENVIRONMENT = ('account-register', 'walkthrough', 'standings-list')
+
+# The function that each entry point of a documented command calls.
+ENTRY_POINTS = {
+    'positronic': positronic_main,
+    'positronic/cli/examples/walkthrough.py': walkthrough.main,
+    'positronic/cli/examples/nebius_competition/standings.py': standings.main,
+}
+
+
 # Longer than the subprocess timeout, so a slow install fails on that timeout and keeps its output.
 @pytest.mark.timeout(UV_RUN_TIMEOUT_S + 60)
-@pytest.mark.parametrize('command', DOCUMENTED_COMMANDS.values(), ids=DOCUMENTED_COMMANDS.keys())
-def test_a_documented_command_runs_with_nothing_installed(
-    command: list[str], platform_url: str, uv: str, tmp_path: Path
-):
+@pytest.mark.parametrize('name', FROM_A_CLEAN_ENVIRONMENT)
+def test_a_documented_command_runs_with_nothing_installed(name: str, platform_url: str, uv: str, tmp_path: Path):
+    command = DOCUMENTED_COMMANDS[name]
     # Through the resolved `uv`, so what ran is the one the fixture found rather than whatever a
     # subprocess PATH would have picked.
     result = run_from_a_clean_environment([uv, *command[1:]], platform_url=platform_url, config_dir=tmp_path)
     assert result.returncode == 0, f'{" ".join(command)} failed:\n{result.stdout}\n{result.stderr}'
+
+
+@pytest.mark.parametrize('name', sorted(DOCUMENTED_COMMANDS.keys() - set(FROM_A_CLEAN_ENVIRONMENT)))
+def test_a_documented_command_runs(name: str, platform_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _uv, _run, entry_point, *arguments = DOCUMENTED_COMMANDS[name]
+    for key, value in platform_env(platform_url, tmp_path).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr(sys, 'argv', [entry_point, *arguments])
+    try:
+        ENTRY_POINTS[entry_point]()
+    except SystemExit as exc:
+        assert exc.code in (0, None), f'{" ".join(DOCUMENTED_COMMANDS[name])} failed: {exc.code}'
 
 
 README_FILES = (REPO_ROOT / 'client' / 'README.md', REPO_ROOT / 'positronic' / 'cli' / 'examples' / 'README.md')

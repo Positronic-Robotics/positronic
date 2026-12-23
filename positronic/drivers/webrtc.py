@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 # The label of the data channel that the page opens for the timing of the frames.
 TIMING_CHANNEL = 'timing'
+# The source image number of a view. Several video frames can show the same source image.
+VIEW_IMAGE = 'view.image'
 
 # The largest video payload of an RTP packet. With the RTP and SRTP headers, the packet fits a UDP datagram that a path
 # with the minimum MTU of IPv6 (1280 bytes), such as a VPN tunnel, carries whole. A relay can drop the fragments of a
@@ -242,6 +244,7 @@ class FrameSent(BaseModel):
     from the frames that it shows."""
 
     frame: int
+    image: int | None = None
 
 
 class VideoReport(BaseModel):
@@ -302,7 +305,7 @@ class _ConnectionClock:
 
 class FrameTrack(MediaStreamTrack):
     """The video track of the RGB frames that ``next_frame`` gives, each one time. ``next_frame`` takes the time of the
-    last frame, and gives ``None`` until a newer frame comes. ``on_frame`` takes the pts of each frame of the track."""
+    last frame, and gives ``None`` until a newer frame comes. ``on_frame`` takes its pts and source image number."""
 
     kind = 'video'
     # How often the track looks for a new frame.
@@ -312,7 +315,7 @@ class FrameTrack(MediaStreamTrack):
         self,
         next_frame: Callable[[pimm.Time | None], pimm.Message | None],
         clock: _ConnectionClock,
-        on_frame: Callable[[int], None],
+        on_frame: Callable[[int, int | None], None],
     ):
         super().__init__()
         self._next_frame = next_frame
@@ -333,7 +336,7 @@ class FrameTrack(MediaStreamTrack):
         frame = av.VideoFrame.from_ndarray(even, format='rgb24')
         frame.pts = self._clock.ticks()
         frame.time_base = VIDEO_TIME_BASE
-        self._on_frame(frame.pts)
+        self._on_frame(frame.pts, message.time.get(VIEW_IMAGE))
         return frame
 
 
@@ -356,8 +359,8 @@ class _Timing:
         if self._channel is not None and self._channel.readyState == 'open':
             self._channel.send(message.model_dump_json())
 
-    def frame_sent(self, pts: int) -> None:
-        self._send(FrameSent(frame=pts))
+    def frame_sent(self, pts: int, image: int | None) -> None:
+        self._send(FrameSent(frame=pts, image=image))
 
     def _take(self, data: str | bytes) -> None:
         try:

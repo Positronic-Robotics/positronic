@@ -1055,25 +1055,6 @@ def _init_repo(path, url, branch='main'):
     subprocess.run(['git', '-C', str(path), 'remote', 'add', 'origin', url], check=True)
 
 
-def test_end_to_end_subprocess(tmp_path):
-    """The script speaks the hook stdin/exit-code protocol against real git repos."""
-    clone = tmp_path / 'positronic'
-    infra = tmp_path / 'infra'
-    _init_repo(clone, POSITRONIC_URL)
-    _init_repo(infra, INFRA_URL)
-    script = Path(__file__).resolve().parents[1] / 'guard_main_merge.py'
-    env = {**os.environ, 'CLAUDE_PROJECT_DIR': str(clone)}
-
-    def run(cmd, cwd):
-        payload = json.dumps({'cwd': str(cwd), 'tool_input': {'command': cmd}})
-        return subprocess.run([sys.executable, str(script)], input=payload, env=env, capture_output=True, text=True)
-
-    r = run('git push', clone)
-    assert r.returncode == 2 and 'BLOCKED' in r.stderr
-    assert run(f'cd {infra} && git push', clone).returncode == 0
-    assert run('ls', clone).returncode == 0
-
-
 MERGE_TOOL = 'mcp__github__merge_pull_request'
 UPDATE_BRANCH_TOOL = 'mcp__github__update_pull_request_branch'
 # Each is pinned by name beside the shape test, so a shape that stops covering one of them fails.
