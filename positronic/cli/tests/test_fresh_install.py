@@ -109,6 +109,7 @@ ANSWERS: dict[str, object] = {
         ]
     },
     routes.SUBMISSIONS_CANCEL: {'status': 'cancelled', 'refunded': True},
+    routes.SUBMISSIONS_STATION: {'id': SUBMISSION, 'station': 'bench-b'},
     # `eval download` writes nothing into the checkout from an empty listing.
     routes.SUBMISSIONS_ARTIFACTS: {'artifacts': []},
     routes.LEADERBOARDS_GET: {
@@ -265,6 +266,7 @@ DOCUMENTED_COMMANDS = {
     'eval-status': ['uv', 'run', 'positronic', 'eval', 'status', f'--id={SUBMISSION}'],
     'eval-list': ['uv', 'run', 'positronic', 'eval', 'list'],
     'eval-cancel': ['uv', 'run', 'positronic', 'eval', 'cancel', f'--id={SUBMISSION}'],
+    'eval-station': ['uv', 'run', 'positronic', 'eval', 'station', f'--id={SUBMISSION}', '--station=bench-b'],
     'eval-catalog': ['uv', 'run', 'positronic', 'eval', 'catalog'],
     'eval-download': ['uv', 'run', 'positronic', 'eval', 'download', f'--id={SUBMISSION}', '--output_dir=downloaded'],
     'walkthrough': [
