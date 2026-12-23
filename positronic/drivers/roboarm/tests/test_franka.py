@@ -24,10 +24,10 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.fakes.robotiq import FakeRobotiq2F
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import COMMAND_EMITTED_WALL, HARNESS_STEP, REQUESTED_JOINTS
-from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka
+from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka, models
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
-from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE, EEFrame, ee_frames_entry
+from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.eval import Embodiment, Task
@@ -875,7 +875,7 @@ def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inp
             self.moves = moves
 
         def meta(self) -> dict[str, Any]:
-            return ee_frames_entry({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
+            return models.ee_frames_entry({keys.TARGET_EE_POSE: models.EEFrame(site=GRIPPER_SITE)})
 
         def run(self, runtime: Runtime) -> PolicyRun:
             observation = yield

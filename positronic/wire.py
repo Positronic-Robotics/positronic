@@ -1,7 +1,6 @@
 import functools
+import operator
 from collections.abc import Mapping
-
-import numpy as np
 
 import pimm
 from positronic import keys, telemetry, telemetry_keys
@@ -69,18 +68,6 @@ def wire(  # noqa: C901
     return ds_agent
 
 
-class _JointReports(pimm.SignalReceiver):
-    """Joint requests for the recorder, each delivered once even when an episode starts on a held signal."""
-
-    def __init__(self, source: pimm.SignalReceiver[pimm.shared_memory.NumpySMAdapter]) -> None:
-        self._source = source
-
-    def read(self) -> pimm.Message[np.ndarray] | None:
-        if (report := pimm.read_updated(self._source)) is None:
-            return None
-        return pimm.Message(pimm.message_value(report).array, report.time)
-
-
 def wire_embodiment(
     world: pimm.World,
     harness: Harness,
@@ -102,7 +89,11 @@ def wire_embodiment(
             signal = keys.arm_signal(REQUESTED_JOINTS, name.partition('.')[2] or None)
             if signal in policy_signals or signal in privileged:
                 raise ValueError(f'The driver already records {signal}')
-            world.connect(cmd.dest.requested_joints, harness.privileged[signal], receiver_wrapper=_JointReports)
+            world.connect(
+                cmd.dest.requested_joints,
+                harness.privileged[signal],
+                receiver_wrapper=pimm.map(operator.attrgetter('array')),
+            )
     for name, handler in embodiment.ready_handlers.items():
         world.connect(harness.ready[name], handler)
     for name, handler in embodiment.prepare_handlers.items():
