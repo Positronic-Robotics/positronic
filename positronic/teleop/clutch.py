@@ -26,19 +26,15 @@ class Tracker:
     controller in the frame of the headset, as the operator holds it. With None, a shift right in the room is a shift
     right of the robot, whichever way the controller points.
 
-    With ``tool_rotation`` at `turn_on`, a turn of the hand turns the gripper about its own axes: ``tool_axes`` puts
-    the axes of the controller in the frame of the gripper. A shift stays in the axes above.
+    With ``tool_rotation`` at `turn_on`, a turn of the hand turns the gripper about its own axes, through
+    `TOOL_AXES`. A shift stays in the axes above.
     """
 
     def __init__(
-        self,
-        operator_position: geom.Transform3D | None,
-        controller_axes: geom.Rotation | None = CONTROLLER_AXES,
-        tool_axes: geom.Rotation = TOOL_AXES,
+        self, operator_position: geom.Transform3D | None, controller_axes: geom.Rotation | None = CONTROLLER_AXES
     ):
         self._operator_position = operator_position
         self._controller_axes = controller_axes
-        self._tool_axes = tool_axes
         self.tool_rotation = False
         # The axes of the moves of the hand in the robot frame
         self._axes = geom.Rotation.identity
@@ -85,10 +81,8 @@ class Tracker:
         axes, start, robot = self._axes, self._hand_start, self._robot_start
         shift = axes(tracker_pos.translation - start.translation)
         if self.tool_rotation:
-            tool = self._tool_axes
-            return geom.Transform3D(
-                robot.translation + shift, robot.rotation * tool * start.rotation.inv * tracker_pos.rotation * tool.inv
-            )
+            turn = TOOL_AXES * start.rotation.inv * tracker_pos.rotation * TOOL_AXES.inv
+            return geom.Transform3D(robot.translation + shift, robot.rotation * turn)
         turn = axes * tracker_pos.rotation * start.rotation.inv * axes.inv
         return geom.Transform3D(robot.translation + shift, turn * robot.rotation)
 

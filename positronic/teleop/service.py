@@ -1475,7 +1475,9 @@ class TeleopService:
             self._key_clutch.held(time.monotonic_ns()),
             self._leader_takeover,
             self._taken,
-            {arm: self._turn_name(self._tool_view(arm)) for arm in self._trackers} if self._tool_rotation else {},
+            {arm: self._turn_name(self._turns_in_tool_axes(arm)) for arm in self._trackers}
+            if self._tool_rotation
+            else {},
         )
 
     @staticmethod
@@ -1485,7 +1487,7 @@ class TeleopService:
     def _tool_rotation_of(self, settings: SessionParams) -> bool:
         return self.tool_rotation if settings.tool_rotation is None else settings.tool_rotation
 
-    def _tool_view(self, arm: str | None) -> bool:
+    def _turns_in_tool_axes(self, arm: str | None) -> bool:
         """Whether a turn of the hand turns the gripper of ``arm`` about its own axes now. Hold the lock."""
         umi = self._operator_position is None
         return self._tool_rotation and not umi and self._shown_camera() == WRIST_CAMERAS.get(arm)
@@ -2025,7 +2027,7 @@ class TeleopService:
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
-        tool = self._tool_view(arm)
+        tool = self._turns_in_tool_axes(arm)
         if pose is not None and target is not None and tracker.on and not umi and tracker.tool_rotation != tool:
             # A view change starts control again from the target, so the target does not jump
             tracker.turn_on(target, pose, tool)
