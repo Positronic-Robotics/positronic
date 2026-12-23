@@ -19,6 +19,7 @@ from pimm.shared_memory import NumpySMAdapter
 from pimm.tests.testing import MockClock, wire_call
 from positronic import keys
 from positronic.drivers.camera import (
+    BASELINE,
     CAMERA_MATRIX,
     CAPTURE_TIME,
     EYE_SIZE,
@@ -1101,6 +1102,13 @@ def test_the_meta_of_a_camera_carries_the_factory_calibration_that_it_reads(monk
         np.testing.assert_array_equal(recorded[side]['distortion'], lens.distortion)
     np.testing.assert_array_equal(recorded['rotation_vector'], calibration.rotation_vector)
     np.testing.assert_array_equal(recorded['translation'], calibration.translation)
+
+
+def test_the_meta_of_a_camera_states_the_distance_between_its_lenses_in_metres(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    # The length of (119.69498, -0.06864, 0.66456) mm, the translation in the calibration file
+    assert camera.meta[BASELINE] == pytest.approx(0.119697, abs=1e-6)
 
 
 def test_the_meta_of_a_camera_with_a_camera_matrix_states_it_as_the_setting_and_as_the_camera_of_the_image(monkeypatch):

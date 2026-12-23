@@ -177,6 +177,8 @@ class ZedUvcMeta:
     calibration: StereoCalibration
     rectification: Rectification
     camera_matrix: Array
+    # The distance between the two lenses, in metres
+    baseline: float
     colour: YuvToRgb
     sharpening: float
     border_rgb: tuple[int, int, int]
@@ -263,6 +265,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
             calibration=self.calibration,
             rectification=self.rectification,
             camera_matrix=camera_matrix,
+            baseline=float(np.linalg.norm(self.calibration.translation)) / 1000,
             colour=self.colour,
             sharpening=self.sharpening,
             border_rgb=self.border_rgb,
