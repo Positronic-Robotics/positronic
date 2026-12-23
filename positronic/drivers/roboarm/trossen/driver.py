@@ -655,6 +655,25 @@ class _Arm(DriverRun[command.CommandType]):
         asked = self.moves.next_request()
         return _Requests(grip, asked, self.moves.take())
 
+    def _aim(self, joints: np.ndarray, what: str) -> tuple[np.ndarray, MoveStatus, float]:
+        """Hold the arm at ``joints``, within the joint limits and the guard, for the controller to plan the move there.
+        Answer the target, the status of an arrival there, and the clock time the travel times out at."""
+        wanted = self._within_limits(joints)
+        target = self._guarded(wanted)
+        self._held(target)
+        self._anchor = self._travel_to = self._follow = None
+        self._goal_time = self._pace.move_time(self.q, target)
+        self._arm_unsent = True
+        logger.info(f'The arm at {self.ip} travels to {what}, in {self._goal_time:.1f} s')
+        arrived = MoveStatus.ARRIVED if np.array_equal(target, joints) else MoveStatus.BOUNDED
+        return target, arrived, self.clock.now() + self._pace.move_timeout_s
+
+    def _short_of(self, what: str) -> MoveStatus:
+        """Hold the arm where a travel to ``what`` timed out, and answer GAVE_UP."""
+        self.hold()  # a goal left there moves the arm once nothing blocks it
+        logger.error(f'The arm at {self.ip} stopped at {np.round(self.q, 3)}, short of {what}')
+        return MoveStatus.GAVE_UP
+
     def idle_parking(self) -> Generator[pimm.Command, None, MoveStatus]:
         """Travel to rest after a time with no command, one step on each tick that the run loop reads the arm and the
         arm takes moves. Answer ARRIVED at rest, BOUNDED where the guard cuts the travel, and GAVE_UP at the move
@@ -677,25 +696,6 @@ class _Arm(DriverRun[command.CommandType]):
         finally:
             self.travelling = False
             self._goal_time = _STREAM_GOAL_TIME_S
-
-    def _aim(self, joints: np.ndarray, what: str) -> tuple[np.ndarray, MoveStatus, float]:
-        """Hold the arm at ``joints``, within the joint limits and the guard, for the controller to plan the move there.
-        Answer the target, the status of an arrival there, and the clock time the travel times out at."""
-        wanted = self._within_limits(joints)
-        target = self._guarded(wanted)
-        self._held(target)
-        self._anchor = self._travel_to = self._follow = None
-        self._goal_time = self._pace.move_time(self.q, target)
-        self._arm_unsent = True
-        logger.info(f'The arm at {self.ip} travels to {what}, in {self._goal_time:.1f} s')
-        arrived = MoveStatus.ARRIVED if np.array_equal(target, joints) else MoveStatus.BOUNDED
-        return target, arrived, self.clock.now() + self._pace.move_timeout_s
-
-    def _short_of(self, what: str) -> MoveStatus:
-        """Hold the arm where a travel to ``what`` timed out, and answer GAVE_UP."""
-        self.hold()  # a goal left there moves the arm once nothing blocks it
-        logger.error(f'The arm at {self.ip} stopped at {np.round(self.q, 3)}, short of {what}')
-        return MoveStatus.GAVE_UP
 
     def travel_to(
         self, joints: np.ndarray, what: str, *, at_teardown: bool = False
@@ -1190,19 +1190,25 @@ class Robot(ParkingArm):
         for call in calls:
             self._ready(arm, call)
 
-    def _serve(
-        self, arm: _Arm, guard: TrossenGuard | None, asked: _Calls, should_stop: pimm.SignalReceiver
-    ) -> Iterator[pimm.Command]:
-        """Take the arm to the pose a run opens at and answer ``asked``, then drive it each tick until the run stops,
-        and park it at rest after a time with no command. Each tick, as each step of a travel, calls ``raise_stop``."""
-        yield from self._home_then_answer(arm, asked, self._opening(arm))
-        for call in self.set_bounds.incoming():
-            call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
-        parking = IdlePark[MoveStatus]()
-        try:
-            yield from self._drive_each_tick(arm, guard, parking, should_stop)
-        finally:
-            parking.close()
+    def _drive(
+        self, arm: _Arm, parking: IdlePark[MoveStatus], parked: Callable[[MoveStatus], None], *, may_park: bool
+    ) -> pimm.Command | None:
+        """Take this tick's requests, and step an idle park that runs. Else drive the arm, and where ``may_park``, start
+        an idle park once it is due; ``parked`` takes its answer. A request, or ``idle_park_on`` off, stops a park: the
+        arm holds where it reads and takes the request. Return the command of a park step; None otherwise."""
+        requests = arm.take_requests()
+        if parking.stop_on_request(self.idle_park_on.value, requests.grip, requests.asked) is ParkTick.STOPPED:
+            arm.hold()
+            arm.idle.commanded(arm.clock.now())
+        if parking.running:
+            return parking.step()
+        arm.drive(requests)
+        if not self.idle_park_on.value:
+            arm.idle.switched_off(arm.clock.now())
+        elif may_park and arm.idle.due(arm.clock.now(), self._park_after_idle_s):
+            parking.start(arm.idle_parking(), parked, arm.idle)
+            return parking.step()
+        return None
 
     def _drive_each_tick(
         self, arm: _Arm, guard: TrossenGuard | None, parking: IdlePark[MoveStatus], should_stop: pimm.SignalReceiver
@@ -1244,25 +1250,19 @@ class Robot(ParkingArm):
             arm.fingers.answer()
             yield step or arm.limiter.wait()
 
-    def _drive(
-        self, arm: _Arm, parking: IdlePark[MoveStatus], parked: Callable[[MoveStatus], None], *, may_park: bool
-    ) -> pimm.Command | None:
-        """Take this tick's requests, and step an idle park that runs. Else drive the arm, and where ``may_park``, start
-        an idle park once it is due; ``parked`` takes its answer. A request, or ``idle_park_on`` off, stops a park: the
-        arm holds where it reads and takes the request. Return the command of a park step; None otherwise."""
-        requests = arm.take_requests()
-        if parking.stop_on_request(self.idle_park_on.value, requests.grip, requests.asked) is ParkTick.STOPPED:
-            arm.hold()
-            arm.idle.commanded(arm.clock.now())
-        if parking.running:
-            return parking.step()
-        arm.drive(requests)
-        if not self.idle_park_on.value:
-            arm.idle.switched_off(arm.clock.now())
-        elif may_park and arm.idle.due(arm.clock.now(), self._park_after_idle_s):
-            parking.start(arm.idle_parking(), parked, arm.idle)
-            return parking.step()
-        return None
+    def _serve(
+        self, arm: _Arm, guard: TrossenGuard | None, asked: _Calls, should_stop: pimm.SignalReceiver
+    ) -> Iterator[pimm.Command]:
+        """Take the arm to the pose a run opens at and answer ``asked``, then drive it each tick until the run stops,
+        and park it at rest after a time with no command. Each tick, as each step of a travel, calls ``raise_stop``."""
+        yield from self._home_then_answer(arm, asked, self._opening(arm))
+        for call in self.set_bounds.incoming():
+            call.set_exception(RuntimeError('the arm takes a box only at rest, and it travelled home'))
+        parking = IdlePark[MoveStatus]()
+        try:
+            yield from self._drive_each_tick(arm, guard, parking, should_stop)
+        finally:
+            parking.close()
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         guard = None if self._guard is None else TrossenGuard(self._guard)  # its box holds across the sessions
