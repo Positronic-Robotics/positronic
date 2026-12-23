@@ -96,9 +96,9 @@ confirms that the person holds the controller. The window on the laptop offers o
 | The trial runs | tap **Control** | press A | press Cross (✕) | control on or off (the clutch) |
 | Control is on | the slider | the trigger | the trigger | the grip |
 | The trial runs | hold **Complete** for 1 s | hold B for 1 s | hold Circle (○) for 1 s | Complete: the episode ends |
-| The trial runs | hold **Hold: Give up** for 1 s | hold the stick for 1 s | hold the stick for 1 s | Give up: the episode ends |
+| The trial runs | hold **Give up** for 1 s | hold the stick for 1 s | hold the stick for 1 s | Give up: the episode ends |
 | An approve request waits | tap **Complete** | press B | press Circle (○) | Yes (see Help requests) |
-| An approve request waits | tap **Hold: Give up** | press the stick | press the stick | No (see Help requests) |
+| An approve request waits | tap **Give up** | press the stick | press the stick | No (see Help requests) |
 
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
@@ -243,20 +243,20 @@ Use touch for ordinary single-arm teleoperation with a clutch and a camera.
 Touch cannot drive DAgger, leader arms or a session in UMI mode. The browser needs WebRTC and video frame callbacks.
 Open the phone URL with its pairing key. Tap **Use touch controls**, then **Ready** when the trial starts.
 
-1. Wait for video. Tap **Control**.
+1. Wait for a new camera image and the gripper reading. Tap **Start control**.
 2. Drag on the pad to move across the work surface. Release to stop. Hold **Up** or **Down** to change height.
 3. Use **Open grip**, **Close grip** or the slider. You can move and adjust the grip together.
-4. Tap a camera name to change the view. Wait for new frames, then tap **Control** again.
+4. Tap a camera name to change the view. Wait for new frames, then tap **Start control** again.
 
-For tilt steering, tap **Enable tilt** if shown. Allow motion access. Your browser can require trusted HTTPS.
-At a comfortable angle, press and hold **Hold to tilt**. Tilt from that angle to move. Release to stop.
+For tilt steering, tap **Enable phone tilt** if shown. Allow motion access. Your browser can require trusted HTTPS.
+At a comfortable angle, press and hold **Hold to tilt phone**. Tilt from that angle to move. Release to stop.
 If the phone has no recent angle, release the button, move the phone slightly and hold again.
 Both steering methods keep the gripper orientation fixed.
 
 Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
 Delayed touch samples also release the arm and grip, even if samples continue to arrive.
 If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
-Wait for live video and tap **Control** to resume. Reload the page to switch back to pose tracking.
+Wait for live video and tap **Start control** to resume. Reload the page to switch back to pose tracking.
 The robot waits for each touch reply up to the service silence limit. If that connection drops, start a new trial.
 The phone integrates motion while Control is on. It cannot wait in the background as a DAgger manager.
 
@@ -432,12 +432,14 @@ Conversion for training picks its own keys from the recording.
    uv run positronic teleop --webxr=@positronic.cfg.webxr.iphone
    ```
 
-2. In terminal 2, start a run of 20 trials:
+2. In terminal 2, start a run of 20 trials. For touch controls, include
+   `--inference_charge=none --max_real_time_factor=1` as shown. For pose tracking, omit these two flags.
 
    ```bash
    uv run positronic eval run \
      --eval=@positronic.cfg.eval.sim.positronic.stack_cubes_collect --eval.seed=1 \
      --policy=@positronic.cfg.policy.teleop_collect \
+     --inference_charge=none --max_real_time_factor=1 \
      --output_dir=~/datasets/stack_cubes_demos
    ```
 
@@ -450,15 +452,17 @@ Conversion for training picks its own keys from the recording.
      on by the trial count (1, 21, 41, ...), or leave out `--eval.seed` to get a random scene for each trial. Use a new
      `--output_dir` for each session too.
 
-3. On the phone, open the page URL that the service prints, with its key, tap **ENTER VR**, and allow the camera and the motion sensors. Hold the phone upright.
+3. Open the phone URL that the service prints, with its key. Tap **Use touch controls**.
+   For pose tracking, tap **ENTER VR** instead, allow the camera and motion sensors and hold the phone upright.
 4. For each trial:
-   1. When the phase line says "Human trial: tap Ready", hold the phone in a working pose and tap
-      **Ready**.
-   2. Tap **Control** and move the phone: the arm follows. Use the slider for the grip. Tap **Control** again to pause,
-      for example to change how you hold the phone.
-   3. Do the task. Then hold **Complete** for 1 s if you did it, or hold **Hold: Give up** for 1 s if you
-      did not.
-   4. The sim resets the scene, and the next trial waits for Ready.
+   1. Tap **Ready**. For touch, wait for a new camera image and the gripper reading.
+   2. Tap **Start control** to use the [touch controls](#touch-controls-on-a-phone). Tap **Stop control** to pause.
+      In pose tracking, tap **Control** and move the phone. Use the grip slider. Tap **Control** again to pause.
+   3. Hold **Complete** for 1 s if you did the task. Otherwise hold **Give up** for 1 s.
+   4. Wait for the simulation to reset before you tap **Ready** again.
+
+If the phone keeps pausing for live video, check the simulation's rendering speed.
+Rendering four views on a CPU can leave too long a gap between pictures. Use a machine with GPU rendering.
 
 The run ends after its last trial. Press Ctrl-C in terminal 2 to end it earlier.
 
@@ -614,7 +618,8 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
      --served_address=@positronic.teleop.command.network
    ```
 
-2. On the machine of the run, set the same token, and dial the laptop:
+2. On the machine of the run, set the same token and dial the laptop. The example uses touch controls.
+   For pose tracking, omit the two timing flags.
 
    ```bash
    export AUTH_TOKEN=<the same string>
@@ -622,6 +627,7 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
      --eval=@positronic.cfg.eval.sim.positronic.stack_cubes_collect \
      --policy=@positronic.cfg.policy.teleop_network --policy.address.host=<laptop> \
      --policy.address.query=@positronic.cfg.policy.teleop_collect_query \
+     --inference_charge=none --max_real_time_factor=1 \
      --output_dir=~/datasets/stack_cubes_demos
    ```
 
@@ -666,22 +672,20 @@ and vary how you come to the object.
 ## Limits
 
 - A Cancel while the trial waits for Ready ends the whole `eval run`. The end of the ready limit does the same. To skip
-  a trial, tap Ready, and then hold **Hold: Give up**: the episode records a Give up. When no controller data came in
+  a trial, tap Ready, and then hold **Give up**: the episode records a Give up. When no controller data came in
   the wait, the error of the ready limit says so.
 - In phone pose tracking, watch the window on the laptop. Touch controls show the selected camera on the phone.
 - MolmoSpaces runs slowly and with jerks on a Mac, and the person feels it.
-- A sim run must charge inference time, as `eval run` does by default. With `--inference_charge=none` the sim
-  stops while each call runs, so a person cannot control the run. The service does not refuse such a run.
+- Touch waits for each reply. In simulation it requires `--inference_charge=none` to pause the clock during each call.
+  Use `--max_real_time_factor=1` to keep the simulation at or below real time. Pose tracking uses the default charge.
 - The service waits for Ready while it prepares the session, before the episode starts. So the wait is outside the
   recording and the time limit. The wait blocks the control loop of the World. The service ends the wait after 120 s.
   A Ctrl-C during the wait closes the session, and the service stops the wait.
 - The service serves one session at a time, and refuses a second one. Each trial opens a new session.
 - The scripted headset sends only the right controller, so it does the trials of one-arm sessions only.
-- In ordinary teleop, when the connection drops after the first frame request and before the second one, the client opens the session
-  again. The trial continues without a second Ready. With touch controls, changes to the session settings require
-  a new Ready.
-  The service keeps such a trial for 45 s. A session that ends before
-  its first frame request ends its trial at once, so the next session waits for Ready.
+- A dropped touch session always ends the trial. The next trial needs a new Ready.
+  In ordinary pose tracking, a session that drops between the first two frame requests can resume within 45 s.
+  A session that ends before its first frame request ends its trial at once.
 - Each frame request carries the camera images, so the images go at the rate of the frames, about the rate of the
   headset. A slow network can feel it.
 - When the service is down, a trial fails after the connect deadline of the client (900 s).

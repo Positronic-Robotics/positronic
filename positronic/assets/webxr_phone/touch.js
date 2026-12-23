@@ -67,9 +67,13 @@ export function startTouch({ signaling, sendControllers }, controls) {
   // A press count can first arrive in a later sample, after the picture changed.
   function press(name) {
     const image = sending === 'controls' ? liveImage(performance.now()) : null;
-    if (name === 'control' && image === null) {
-      if (driving) interrupt();
-      return false;
+    if (name === 'control') {
+      // The service may already have stopped since its last status report. Never toggle it back on.
+      if (driving || state[fields.control]) {
+        interrupt();
+        return false;
+      }
+      if (image === null || !Number.isFinite(state[fields.grip])) return false;
     }
     if (name === 'trial') answerImages.confirm_image = image;
     if (name === 'cancel') answerImages.cancel_image = image;
@@ -83,16 +87,23 @@ export function startTouch({ signaling, sendControllers }, controls) {
     speed[2] = y / length;
     knob.style.transform = `translate(${speed[0] * pad.clientWidth * 0.34}px, ${speed[2] * pad.clientHeight * 0.32}px)`;
   }
+  function allowMotion() {
+    if (driving && state[fields.control] && liveImage(performance.now()) !== null) return true;
+    interrupt();
+    return false;
+  }
   function drag(event) {
+    if (!allowMotion()) return;
     const rect = pad.getBoundingClientRect();
     steer(2 * (event.clientX - rect.left) / rect.width - 1, 2 * (event.clientY - rect.top) / rect.height - 1);
   }
   const releasePad = hold(pad, drag, drag, () => steer(0, 0));
   const heights = ['up', 'down'].map((id, index) => hold(get(id), () => {
-    speed[1] = index === 0 ? 1 : -1;
+    if (allowMotion()) speed[1] = index === 0 ? 1 : -1;
   }, null, () => { speed[1] = 0; }));
   let angle = null, neutral = null, tiltedAt = -Infinity;
   const releaseTilt = hold(tilt, () => {
+    if (!allowMotion()) return;
     releasePad();
     if (!angle || performance.now() - tiltedAt > 500) {
       tilt.textContent = 'Move phone, then hold again';
@@ -112,8 +123,8 @@ export function startTouch({ signaling, sendControllers }, controls) {
       return;
     }
     tiltedAt = performance.now();
-    if (tilt.textContent === 'Move phone, then hold again') tilt.textContent = 'Hold to tilt';
-    if (!neutral) return;
+    if (tilt.textContent === 'Move phone, then hold again') tilt.textContent = 'Hold to tilt phone';
+    if (!neutral || !allowMotion()) return;
     const curve = x => Math.sign(x) * Math.max(0, Math.abs(x) - 0.025) / 0.24;
     steer(curve(angle[0] - neutral[0]), curve(angle[2] * neutral[1] - angle[1] * neutral[2]));
   });
@@ -121,7 +132,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
   const orientation = window.DeviceOrientationEvent;
   if (!orientation) tilt.hidden = true;
   else if (orientation.requestPermission) {
-    tilt.textContent = 'Enable tilt';
+    tilt.textContent = 'Enable phone tilt';
     tilt.onpointerdown = null;
     tilt.onclick = async () => {
       try {
@@ -136,12 +147,14 @@ export function startTouch({ signaling, sendControllers }, controls) {
         tilt.textContent = 'Tilt blocked';
         return;
       }
-      tilt.textContent = 'Hold to tilt';
+      tilt.textContent = 'Hold to tilt phone';
       tilt.onclick = null;
       tilt.onpointerdown = pressTilt;
     };
   }
-  const grips = ['openGrip', 'closeGrip'].map((id, value) => hold(get(id), () => setGrip(value)));
+  const grips = ['openGrip', 'closeGrip'].map((id, value) => hold(get(id), () => {
+    if (allowMotion()) setGrip(value);
+  }));
 
   const motionButtons = root.querySelectorAll('.movement button');
   let driving = false;
@@ -207,8 +220,10 @@ export function startTouch({ signaling, sendControllers }, controls) {
         const button = document.createElement('button');
         button.textContent = name.replace(/^image\./, '').replaceAll('_', ' ');
         button.onclick = async () => {
-          if (!connected() || name === state[fields.shown]) return;
+          if (name === state[fields.shown]) return;
+          // Camera selection uses HTTP. A busy controller channel can delay only the release.
           interrupt();
+          if (!signaling.isReady) return;
           requested = name;
           requestedAt = performance.now();
           try {
@@ -283,7 +298,9 @@ export function startTouch({ signaling, sendControllers }, controls) {
     const moving = running && !stalled && state[fields.control] === true && state[fields.tracked] === true;
     if (moving !== driving) enableMotion(moving);
     pad.inert = !moving || tilt.getAttribute('aria-pressed') === 'true';
-    let hint = !running ? 'Tap Ready to start' : moving ? 'Drag to move · release to stop' : 'Tap Control to move';
+    let hint = !running ? 'Tap Ready to start' : moving ? 'Drag to move · release to stop' : 'Tap Start control to move';
+    const haveGrip = Number.isFinite(state[fields.grip]);
+    if (running && !haveGrip) hint = 'Waiting for the gripper';
     if (stalled) hint = 'Paused · waiting for live video';
     if (tilt.getAttribute('aria-pressed') === 'true' && now - tiltedAt > 500) {
       releaseTilt();
@@ -301,10 +318,10 @@ export function startTouch({ signaling, sendControllers }, controls) {
     sendControllers({ left: null, right });
     sentGrip = buttons[trigger];
     sending = stalled ? 'giveUp' : 'controls';
-    get('btnA').disabled = !running || stalled;
+    get('btnA').disabled = !running || stalled || (!moving && !haveGrip);
     get('btnB').disabled = stalled;
     get('btnCancel').disabled = false;
   }
   setInterval(tick, 33);
-  return { update, interrupt, press };
+  return { update, interrupt, press, allowMotion };
 }

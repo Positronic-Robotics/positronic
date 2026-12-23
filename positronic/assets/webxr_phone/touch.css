@@ -11,12 +11,17 @@ body.touch { height: 100dvh; box-sizing: border-box; grid-template-rows: 1fr aut
 #touch nav, #touch .tools, .touch .buttons { display: flex; gap: 6px; }
 #touch nav { overflow-x: auto; }
 #touch button, .touch .btn { flex: 1; min-width: 0; touch-action: none; }
-#touch nav button { min-width: max-content; text-transform: capitalize; touch-action: pan-x; }
+#touch nav button { min-width: min-content; font-size: 14px; padding: 4px; text-transform: capitalize; touch-action: pan-x; }
 #touch button:active, #touch button[aria-pressed=true] { background: #50e2bd; color: #052a26; }
 #touch button:disabled, .touch .btn:disabled, #pad[inert], .slider[inert] { opacity: .55; }
 #touch .notice { text-align: center; font-weight: 600; font-size: 14px; }
 #touch .axes { display: grid; gap: 6px; grid-template-columns: 2fr 1fr; height: clamp(100px,20dvh,185px); }
-#pad { grid-row: span 2; background: #142b3b; border: 1px solid #3c5263; border-radius: 18px; display: grid; place-items: center; color: #becdd6; font-size: 13px; touch-action: none; }
+#pad { grid-row: span 2; grid-template-columns: repeat(3,1fr); background: #142b3b; border: 1px solid #3c5263; border-radius: 18px; display: grid; place-items: center; color: #becdd6; font-size: 13px; touch-action: none; }
+#pad span:first-child, #pad span:last-child { grid-column: span 3; }
+.gripRange { display: none; }
+.touch .gripRange { display: inline; }
+.touch .btn--control-off:enabled { background: #2162a4; }
+.touch .btn--control-on:enabled { background: #ffd27a; }
 #pad i { background: #56dcbd; height: 36px; width: 36px; border-radius: 50%; }
 .touch .hud { position: static; display: block; padding: 0; }
 .touch .panel { padding: 0; background: none; backdrop-filter: none; gap: 0; }

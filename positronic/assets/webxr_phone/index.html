@@ -56,13 +56,13 @@
         <div class="notice" role="status"></div>
         <div class="axes">
           <div id="pad" aria-label="Drag to steer">
-            <span>Forward</span><i></i><span>Back</span>
+            <span>Forward</span><span>Left</span><i></i><span>Right</span><span>Back</span>
           </div>
           <button id="up">↑ Up</button>
           <button id="down">↓ Down</button>
         </div>
         <div class="tools">
-          <button id="tilt" aria-pressed="false">Hold to tilt</button>
+          <button id="tilt" aria-pressed="false">Hold to tilt phone</button>
           <button id="openGrip">Open grip</button>
           <button id="closeGrip">Close grip</button>
         </div>
@@ -71,7 +71,7 @@
     <div class="hud">
       <div class="panel">
         <div class="row" style="margin-bottom: 10px;">
-          <div style="font-weight:600;">Gripper</div>
+          <div style="font-weight:600;">Gripper<span class="gripRange"> · 0 open · 1 closed</span></div>
           <div class="value" id="sliderValue">0.00</div>
         </div>
         <div class="slider" id="gripSlider" aria-label="Gripper slider">
@@ -134,6 +134,7 @@
         }
 
         function updateFromEvent(ev) {
+          if (touch && !touch.allowMotion()) return;
           const rect = slider.getBoundingClientRect();
           const x = ev.clientX - rect.left;
           const xNorm = clamp(x / rect.width, 0, 1);
@@ -155,7 +156,7 @@
       // The fields of the state object, as the server names them.
       const STATE_FIELD = {
         phase: 'phase', control: 'control', cameras: 'cameras', shown: 'shown', tracked: 'tracked',
-        trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count',
+        trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec',
       };
       const PHASE = { idle: 'idle', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
 
@@ -194,13 +195,20 @@
             const control = state[STATE_FIELD.control] === true;
             configs.control.el.classList.toggle('btn--control-on', control);
             configs.control.el.classList.toggle('btn--control-off', !control);
-            configs.cancel.label = phase === PHASE.running ? 'Hold: Give up' : 'Cancel';
-            applyVisual('cancel');
             const running = phase === PHASE.running;
+            const holdTime = running ? `hold ${state[STATE_FIELD.hold] ?? 1} s` : '';
+            if (touch) {
+              configs.control.label = control ? 'Stop control' : 'Start control';
+              configs.control.status = '';
+              applyVisual('control');
+            }
+            configs.cancel.label = running ? 'Give up' : 'Cancel';
+            configs.cancel.status = holdTime;
+            applyVisual('cancel');
             configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
             configs.trial.el.classList.toggle('btn--task-running', running);
             configs.trial.label = trialLabel(phase);
-            configs.trial.status = running ? 'hold 1 s' : '';
+            configs.trial.status = holdTime;
             applyVisual('trial');
           } catch (e) {
             console.error('Cannot read the trial state:', e);

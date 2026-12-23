@@ -1125,7 +1125,10 @@ class TeleopService:
             if self._phase is not Phase.RUNNING:
                 return
             if deliveries is not None:
-                images = {k: v for k, v in images.items() if deliveries[k] > self._deliveries.get(k, -1)}
+                # The first observation can still hold a picture from before Ready.
+                for name in images:
+                    self._deliveries.setdefault(name, deliveries[name])
+                images = {k: v for k, v in images.items() if deliveries[k] > self._deliveries[k]}
                 self._deliveries.update((name, deliveries[name]) for name in images)
             self._images.update(images)
             self._seen.update(dict.fromkeys(images, now))
