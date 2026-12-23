@@ -4672,6 +4672,20 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
     assert built.kwargs['clip_joint_targets_self_collision'] is True
 
 
+@needs_arm_model
+def test_a_slide_of_the_guard_keeps_each_joint_in_the_range_that_the_driver_clamps_targets_to(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    built = _built_arm(monkeypatch, guard=Guard())
+    margin = built.kwargs['joint_limit_margin']
+    joints = [link for link in built.kwargs['arm_model'].chain.links if link.joint >= 0]
+    arm = _arm(_driver(FakeArm(PARK), manage_desk=False), MockClock())
+    highest, lowest = (arm.to_joints(command.JointPosition(np.full(len(PARK), q))) for q in (10.0, -10.0))
+
+    np.testing.assert_array_equal([joint.upper - margin for joint in joints], highest)
+    np.testing.assert_array_equal([joint.lower + margin for joint in joints], lowest)
+
+
 def test_a_box_takes_a_side_by_its_string_and_refuses_a_side_that_the_state_cannot_report():
     assert list(WorkspaceBox(sides={'desk': Side('surface', (0.0, 0.0, 1.0), 0.0)}).sides) == [BoxSide.DESK]  # pyright: ignore[reportArgumentType]
     with pytest.raises(ValueError, match='top'):

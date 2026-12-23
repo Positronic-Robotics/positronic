@@ -56,6 +56,13 @@ LOG_META = 'policy_log'
 LOG_VERSION = 'version'
 LOG_DROPPED = 'dropped'
 LOG_REJECTED = 'rejected'
+# The static item f'{PRIVILEGED_FAULTS}.{name}' counts the ``pimm.SignalError`` messages that the Harness read from the
+# privileged input ``name`` in the episode in place of data. Each message counts once, and an error held from before
+# the episode counts at its first read. A camera driver holds one error until it is ready again, so one dropout of
+# any length counts 1; f'{PRIVILEGED_FAULT_NS}.{name}' gives how long the input held an error, from the first sample
+# that read it to the next sample that read data, or to the episode's end.
+PRIVILEGED_FAULTS = 'privileged_faults'
+PRIVILEGED_FAULT_NS = 'privileged_fault_ns'
 
 OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'
