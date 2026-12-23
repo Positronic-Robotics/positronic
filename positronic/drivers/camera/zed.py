@@ -651,7 +651,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             self._emit_stereo(camera, capture_ns)
         return GrabOutcome.NO_IMAGE if frame is None else GrabOutcome.SENT
 
-    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         # 0 runs each OpenCV call on the calling thread, so the camera process starts no pool of OpenCV threads.
         cv2.setNumThreads(0)
         fps_counter = pimm.utils.RateCounter('Camera')
@@ -685,15 +685,18 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         yield from self._open_or_hold(should_stop)
         while not should_stop.value:
             # Grab first, so a ready call asked while the camera opened finds the frame that open gave.
-            outcome = None
             if self._error is None:
                 outcome = self._grab_frame(clock)
                 fps_counter.tick()
+                if outcome is GrabOutcome.SENT:
+                    # A grab waits for its image, so the sleep below only takes time from the frame after it. With a
+                    # second grab here, two frames share one sleep.
+                    self._grab_frame(clock)
+                    fps_counter.tick()
             for call in self.ready.incoming():
                 yield from self._make_ready(call, clock, should_stop)
             for call in self.recover.incoming():
                 yield from self._recover(call, clock, should_stop)
-            # The next grab waits for its image, so a sleep after a sent frame would only make the driver late for it.
-            yield pimm.Yield() if outcome is GrabOutcome.SENT else pimm.Sleep(0.01)
+            yield pimm.Sleep(0.01)
         if self._camera is not None:
             self._camera.close()

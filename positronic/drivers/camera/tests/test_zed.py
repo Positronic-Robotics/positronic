@@ -550,8 +550,8 @@ def _readier(world: pimm.World, camera) -> pimm.calls.Caller[None, None]:
 def _drive(loop: pimm.Run[None], clock: MockClock, until: float) -> None:
     """Drive ``loop`` on ``clock`` until the clock reaches ``until`` or the loop returns."""
     for command in loop:
-        if isinstance(command, pimm.Sleep):
-            clock.advance(command.seconds)
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
         if clock.now() >= until:
             return
 
