@@ -1,10 +1,13 @@
+import logging
 import math
+import threading
 import time
 from collections.abc import Callable
 
 import numpy as np
 import pytest
 
+from positronic.teleop import leader as leader_module
 from positronic.teleop.leader import (
     KeyClutch,
     LeaderFollow,
@@ -218,12 +221,16 @@ class _Arm:
         self.at_rest = True
         self.open_fails: Exception | None = None
         self.rest_fails: Exception | None = None
+        self.travels: list[np.ndarray | None] = []
+        # The opens wait for this event
+        self.may_open = threading.Event()
+        self.may_open.set()
 
     def reading(self) -> None:
         return None
 
     def travel_to(self, joints: np.ndarray | None) -> None:
-        pass
+        self.travels.append(joints)
 
     def rest(self) -> RestOutcome:
         self.rests += 1
@@ -232,6 +239,7 @@ class _Arm:
         return RestOutcome.AT_REST if self.at_rest else RestOutcome.NOT_AT_REST
 
     def __enter__(self) -> '_Arm':
+        assert self.may_open.wait(10), 'the test never let the leader open'
         if self.open_fails is not None:
             raise self.open_fails
         self.opens += 1
@@ -331,3 +339,106 @@ def test_a_link_with_no_hold_time_stays_held_when_it_idles():
     assert link.state is LinkState.HELD
     link.close()
     assert arms['left'].closes == 1
+
+
+def test_a_leader_that_is_not_at_rest_after_a_release_is_free_before_the_link_is_held_again():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    arms['right'].at_rest = False
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.open()
+    link.release()
+    _until(lambda: arms['right'].rests == 1 and link.state is LinkState.HELD)
+    assert [arm.travels for arm in arms.values()] == [[None], [None]]
+    link.close()
+
+
+def test_a_release_while_the_leaders_open_releases_them_once_they_are_held():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    arms['left'].may_open.clear()
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start_opening()
+    _until(lambda: link.state is LinkState.OPENING)
+    link.release()
+    assert link.state is LinkState.OPENING, 'a release does not wait for the open'
+    arms['left'].may_open.set()
+    _until(lambda: link.state is LinkState.CLOSED)
+    assert (arms['left'].opens, arms['left'].rests, arms['left'].closes) == (1, 1, 1)
+
+
+def test_an_idle_while_the_leaders_open_releases_them_after_its_hold_time():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    arms['left'].may_open.clear()
+    link = LeaderLink(arms, hold_sec=0.2)
+    link.start_opening()
+    _until(lambda: link.state is LinkState.OPENING)
+    link.idle()
+    time.sleep(0.4)
+    arms['left'].may_open.set()
+    _until(lambda: link.state is LinkState.CLOSED)
+    assert arms['left'].closes == 1
+
+
+class _Timers:
+    """The timers that the link starts, which the test fires by hand."""
+
+    def __init__(self):
+        self.started: list[Callable[[], None]] = []
+
+    def __call__(self, interval: float, function: Callable[..., None], args: tuple) -> '_Timers':
+        self.started.append(lambda: function(*args))
+        return self
+
+    daemon = True
+
+    def start(self) -> None:
+        pass
+
+    def cancel(self) -> None:
+        pass
+
+
+def test_a_timer_of_an_older_idle_that_fires_after_an_open_releases_nothing(monkeypatch: pytest.MonkeyPatch):
+    timers = _Timers()
+    monkeypatch.setattr(leader_module.threading, 'Timer', timers)
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.open()
+    link.idle()
+    link.open()
+    # The timer of the idle fires though the open cancelled it, as a timer that already runs does
+    timers.started[0]()
+    time.sleep(0.1)
+    assert link.state is LinkState.HELD
+    assert arms['left'].rests == 0
+    link.close()
+
+
+def _take_and_free(lock: threading.Condition) -> bool:
+    taken = lock.acquire(blocking=False)
+    if taken:
+        lock.release()
+    return taken
+
+
+def test_a_link_logs_each_transition_with_its_lock_free(caplog: pytest.LogCaptureFixture):
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=60.0)
+    free: list[bool] = []
+
+    class LockProbe(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if 'The leader arms:' in record.getMessage():
+                # Another thread, since the thread that holds the lock takes it again
+                probe = threading.Thread(target=lambda: free.append(_take_and_free(link._changed)))
+                probe.start()
+                probe.join()
+
+    caplog.set_level(logging.INFO, logger=leader_module.logger.name)
+    probe = LockProbe()
+    leader_module.logger.addHandler(probe)
+    try:
+        link.open()
+        link.close()
+    finally:
+        leader_module.logger.removeHandler(probe)
+    assert free and all(free)
