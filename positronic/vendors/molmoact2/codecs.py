@@ -1,4 +1,4 @@
-"""MolmoAct2 codecs: the DROID action space, and the bimanual YAM one."""
+"""MolmoAct2 codecs: the DROID action space, the bimanual YAM one, and the model input that both share."""
 
 from typing import Any
 
@@ -8,48 +8,51 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
-from positronic.policy.codecs import Codec, FlipGrip
+from positronic.policy.codecs import Codec, FlipGrip, Metadata, SelectObservationFields, StateObservationCodec
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import molmoact2
 
 
-def _image(key: str, inputs: dict[str, Any]) -> np.ndarray:
-    frame = np.asarray(inputs[key])
-    check_rgb_frame(frame, f"image '{key}'")
-    return frame
+@cfn.config(
+    camera_keys=(keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE),
+    state_features={keys.JOINTS: 7, keys.GRIP: 1},
+)
+def molmoact2_obs(camera_keys: tuple[str, str, str], state_features: dict[str, int]):
+    """The camera image of each view, the concatenated state fields and the task. A view with the camera of the view
+    before it is not sent. ``meta`` states the cameras as needs."""
+    views = {
+        view: camera
+        for view, camera, before in zip(molmoact2.VIEWS, camera_keys, (None, *camera_keys[:-1]), strict=True)
+        if camera != before
+    }
+    images = Metadata(observations_entry(camera_keys)) | SelectObservationFields(views)
+    return images & StateObservationCodec({molmoact2.STATE: state_features}, molmoact2.TASK)
 
 
-class MolmoAct2ObservationCodec(Codec):
-    """Encodes positronic observations into MolmoAct2 ``predict_action`` inputs.
+class MolmoAct2ModelInput(Codec):
+    """The inputs of MolmoAct2's ``predict_action``: three ordered RGB images, the state and the language task.
 
-    Emits three ordered RGB images, the concatenated state fields and the language task.
-    MolmoAct2 normalizes the state and resizes the images itself. ``meta`` states the cameras as needs.
+    MolmoAct2 normalizes the state and resizes the images itself.
     """
 
-    def __init__(
-        self,
-        camera_keys: tuple[str, str, str] = (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE),
-        state_keys: tuple[str, ...] = (keys.JOINTS, keys.GRIP),
-    ):
-        self._camera_keys = camera_keys
-        self._state_keys = state_keys
-
-    @property
-    def meta(self) -> dict[str, Any]:
-        return observations_entry(self._camera_keys)
-
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        images: list[np.ndarray] = []
+        for view in molmoact2.VIEWS:
+            if images and view not in data:
+                images.append(images[-1])
+                continue
+            frame = np.asarray(data[view])
+            check_rgb_frame(frame, f"image '{view}'")
+            images.append(frame)
         return {
-            molmoact2.IMAGES: [_image(k, inputs) for k in self._camera_keys],
-            molmoact2.STATE: np.concatenate([
-                np.asarray(inputs[key], dtype=np.float32).reshape(-1) for key in self._state_keys
-            ]),
-            molmoact2.TASK: inputs.get(keys.TASK, ''),
+            molmoact2.IMAGES: images,
+            molmoact2.STATE: data[molmoact2.STATE],
+            molmoact2.TASK: data.get(molmoact2.TASK, ''),
         }
 
-
-molmoact2_obs = cfn.Config(MolmoAct2ObservationCodec)
+    def decode(self, data: Any) -> Any:
+        return data
 
 
 # MolmoAct2 returns absolute joint positions (7) + gripper (1) already in raw robot units, so the
@@ -71,14 +74,10 @@ droid_3cam = droid.override(**{'obs.camera_keys': (keys.EXTERIOR_IMAGE, keys.EXT
 def yam_bimanual(training_fps: float):
     """The bimanual YAM codec, with each arm's grip in the i2rt gripper width (1 = open) the checkpoint speaks."""
     pair = codecs.compose(
-        obs=MolmoAct2ObservationCodec(
+        obs=molmoact2_obs.override(
             camera_keys=(keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE),
-            state_keys=tuple(
-                field
-                for arm in keys.BIMANUAL_ARMS
-                for field in (keys.arm_signal(keys.JOINTS, arm), keys.arm_channel(keys.GRIP, arm))
-            ),
-        ),
+            state_features=codecs.joints_state_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS),
+        ).instantiate(),
         action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS),
         training_fps=training_fps,
     )
