@@ -21,6 +21,8 @@ from positronic import keys
 from positronic.offboard import roboarena
 from positronic.offboard.client import InferenceClient
 from positronic.offboard.server import PolicyServer
+from positronic.offboard.tests.deployment_snapshot import check_snapshots, snapshot, textured_frame
+from positronic.policy.codecs import ACTION
 from positronic.vendors import abc_dit
 from positronic.vendors.abc_dit import codecs, server
 from positronic.vendors.abc_dit.tests import abc_stand_in
@@ -381,3 +383,37 @@ def test_an_ended_session_starts_its_next_prefix_from_the_state(tmp_path):
     played = pytest.approx(float(abc_stand_in.CHUNK[16:20].sum()), rel=1e-5)
     # The warm state is zero, so a prefix from the state sums to zero.
     assert sums == [0.0, 0.0, 0.0, played]
+
+
+def test_each_command_and_session_query_keeps_the_model_input_the_commands_and_the_metadata():
+    sessions = {
+        **{name: (name, {}) for name in server.COMMANDS},
+        'yambox_rtc': ('multitask_200k', {'crop': 'yambox', 'schedule': 'rtc'}),
+        'wide_top_no_sim_prefix': ('multitask_200k', {'crop': 'yambox_wide_top', 'sim_prefix': False}),
+        'real_prompts': ('multitask_200k', {'prompts': 'real'}),
+    }
+    rng = np.random.default_rng(0)
+    width, height = server.CROPPED_UPLOAD_SIZE
+    obs = {
+        **{keys.arm_signal(keys.JOINTS, arm): rng.uniform(-1, 1, 6) for arm in keys.BIMANUAL_ARMS},
+        **{keys.arm_channel(keys.GRIP, arm): rng.uniform() for arm in keys.BIMANUAL_ARMS},
+        keys.EXTERIOR_IMAGE: textured_frame(height, width, 0),
+        keys.WRIST_LEFT_IMAGE: textured_frame(height, width, 1),
+        keys.WRIST_RIGHT_IMAGE: textured_frame(height, width, 2),
+        keys.TASK: 'turn mug right side up',
+        keys.JOINTS: np.zeros(7),
+    }
+    output = [
+        {keys.arm_channel(ACTION, arm): rng.uniform(0, 1, 7).astype(np.float32) for arm in keys.BIMANUAL_ARMS}
+        for _ in range(2)
+    ]
+
+    check_snapshots(
+        Path(__file__).with_name('deployments.json'),
+        {
+            name: snapshot(
+                server.COMMANDS[command].kwargs['pipeline'].override_data(**query).instantiate(), obs, output
+            )
+            for name, (command, query) in sessions.items()
+        },
+    )

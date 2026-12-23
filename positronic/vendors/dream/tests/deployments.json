@@ -1,0 +1,514 @@
+{
+ "upload": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "periodic",
+     "version": 1,
+     "args": {
+      "fps": 5,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "dream_stream",
+     "version": 1,
+     "args": {
+      "video_bitrate": 1000000,
+      "max_lead_s": 1.6
+     }
+    }
+   ]
+  },
+  "compress_images": false,
+  "meta": {
+   "action_fps": 20.0,
+   "dream.crop_to_aspect": true,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   }
+  },
+  "model_input": {
+   "observation": {
+    "prompt": "",
+    "robot.arm": "yam",
+    "robot.exec_head": "joint",
+    "robot.max_joint_vel_rad_s": 0.0,
+    "robot.gripper_open": 1.0,
+    "state.arm_l.joint_pos": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648
+    ],
+    "state.arm_l.gripper_pos": [
+     0.14259572327136993
+    ],
+    "state.arm_r.joint_pos": [
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341
+    ],
+    "state.arm_r.gripper_pos": [
+     0.9664144515991211
+    ]
+   },
+   "frames": {
+    "image_window.top": {
+     "bytes": "746f70"
+    },
+    "image_window.left": {
+     "bytes": "6c656674"
+    },
+    "image_window.right": {
+     "bytes": "7269676874"
+    }
+   },
+   "dream.crop_to_aspect": true,
+   "dream.start_prediction": false,
+   "sample_index": 3,
+   "replan_now": false,
+   "rows_ahead": 0
+  },
+  "commands": null
+ },
+ "start": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "periodic",
+     "version": 1,
+     "args": {
+      "fps": 5,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "dream_stream",
+     "version": 1,
+     "args": {
+      "video_bitrate": 1000000,
+      "max_lead_s": 1.6
+     }
+    }
+   ]
+  },
+  "compress_images": false,
+  "meta": {
+   "action_fps": 20.0,
+   "dream.crop_to_aspect": true,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   }
+  },
+  "model_input": {
+   "observation": {
+    "prompt": "fold the towel",
+    "robot.arm": "yam",
+    "robot.exec_head": "joint",
+    "robot.max_joint_vel_rad_s": 0.0,
+    "robot.gripper_open": 1.0,
+    "state.arm_l.joint_pos": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648
+    ],
+    "state.arm_l.gripper_pos": [
+     0.14259572327136993
+    ],
+    "state.arm_r.joint_pos": [
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341
+    ],
+    "state.arm_r.gripper_pos": [
+     0.9664144515991211
+    ]
+   },
+   "frames": {
+    "image_window.top": {
+     "bytes": "746f70"
+    },
+    "image_window.left": {
+     "bytes": "6c656674"
+    },
+    "image_window.right": {
+     "bytes": "7269676874"
+    }
+   },
+   "dream.crop_to_aspect": true,
+   "dream.start_prediction": true,
+   "sample_index": 3,
+   "replan_now": true,
+   "rows_ahead": 12
+  },
+  "commands": null
+ },
+ "pending": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "periodic",
+     "version": 1,
+     "args": {
+      "fps": 5,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "dream_stream",
+     "version": 1,
+     "args": {
+      "video_bitrate": 1000000,
+      "max_lead_s": 1.6
+     }
+    }
+   ]
+  },
+  "compress_images": false,
+  "meta": {
+   "action_fps": 20.0,
+   "dream.crop_to_aspect": true,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   }
+  },
+  "model_input": {
+   "dream.read_prediction": true
+  },
+  "commands": null
+ },
+ "chunk": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "periodic",
+     "version": 1,
+     "args": {
+      "fps": 5,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "dream_stream",
+     "version": 1,
+     "args": {
+      "video_bitrate": 1000000,
+      "max_lead_s": 1.6
+     }
+    }
+   ]
+  },
+  "compress_images": false,
+  "meta": {
+   "action_fps": 20.0,
+   "dream.crop_to_aspect": true,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   }
+  },
+  "model_input": {
+   "dream.read_prediction": true
+  },
+  "commands": [
+   {
+    "dream.prediction_seconds": 1.25,
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float64",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554464299441,
+        0.17565562060255901,
+        0.8631789223498866,
+        0.5414612202490917,
+        0.2997118905373848,
+        0.42268722119765845
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.971680328854537,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float64",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649956394,
+        0.6706244146936303,
+        0.6471895115742501,
+        0.6153851114812539,
+        0.38367755426188344,
+        0.997209935789211
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.01916466122376992
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float64",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419844806947,
+        0.6504592762678163,
+        0.6884467305709401,
+        0.3889214239791038,
+        0.13509650502241122,
+        0.7214883401940817
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456775242741,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float64",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.31024187555895566,
+        0.4858353588317891,
+        0.8894878343490003,
+        0.9340435159562497,
+        0.35779519670907023,
+        0.5715298307297609
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781306089240579
+   }
+  ]
+ },
+ "empty_chunk": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "periodic",
+     "version": 1,
+     "args": {
+      "fps": 5,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "dream_stream",
+     "version": 1,
+     "args": {
+      "video_bitrate": 1000000,
+      "max_lead_s": 1.6
+     }
+    }
+   ]
+  },
+  "compress_images": false,
+  "meta": {
+   "action_fps": 20.0,
+   "dream.crop_to_aspect": true,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   }
+  },
+  "model_input": {
+   "dream.read_prediction": true
+  },
+  "commands": []
+ },
+ "stretched": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "periodic",
+     "version": 1,
+     "args": {
+      "fps": 5,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "dream_stream",
+     "version": 1,
+     "args": {
+      "video_bitrate": 1000000,
+      "max_lead_s": 0.4
+     }
+    }
+   ]
+  },
+  "compress_images": false,
+  "meta": {
+   "action_fps": 20.0,
+   "dream.crop_to_aspect": false,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   }
+  },
+  "model_input": {
+   "observation": {
+    "prompt": "fold the towel",
+    "robot.arm": "yam",
+    "robot.exec_head": "joint",
+    "robot.max_joint_vel_rad_s": 0.0,
+    "robot.gripper_open": 1.0,
+    "state.arm_l.joint_pos": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648
+    ],
+    "state.arm_l.gripper_pos": [
+     0.14259572327136993
+    ],
+    "state.arm_r.joint_pos": [
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341
+    ],
+    "state.arm_r.gripper_pos": [
+     0.9664144515991211
+    ]
+   },
+   "frames": {
+    "image_window.top": {
+     "bytes": "746f70"
+    },
+    "image_window.left": {
+     "bytes": "6c656674"
+    },
+    "image_window.right": {
+     "bytes": "7269676874"
+    }
+   },
+   "dream.crop_to_aspect": false,
+   "dream.start_prediction": true,
+   "sample_index": 3,
+   "replan_now": true,
+   "rows_ahead": 12
+  },
+  "commands": null
+ }
+}

@@ -1,6 +1,7 @@
 import threading
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,6 +12,7 @@ from positronic_model_server.serialization import deserialize
 from websockets.sync.server import serve
 
 from positronic import keys
+from positronic.offboard.tests.deployment_snapshot import check_snapshots, snapshot, textured_frame
 from positronic.policy import keys as policy_keys
 from positronic.vendors.galaxea import codecs, protocol, server
 
@@ -220,3 +222,45 @@ def test_subprocess_preserves_venv_and_checkpoint_symlinks(tmp_path, monkeypatch
     backend.stop()
     popen.return_value.terminate.assert_called_once()
     popen.return_value.wait.assert_called_once_with(timeout=10)
+
+
+def test_each_command_and_session_query_keeps_the_model_input_the_commands_and_the_metadata():
+    sessions = {
+        **{name: (name, {}) for name in server.COMMANDS},
+        'every_setting': (
+            'droid',
+            {
+                'codec.fps': 10,
+                'codec.exterior_camera': keys.EXTERIOR_IMAGE_2,
+                'codec.wrist_camera': keys.WRIST_LEFT_IMAGE,
+                'codec.joint_key': 'other_joints',
+                'codec.task_key': 'other_task',
+                'execution_steps': 8,
+            },
+        ),
+    }
+    rng = np.random.default_rng(0)
+    cameras = (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2, keys.WRIST_IMAGE, keys.WRIST_LEFT_IMAGE)
+    obs = {
+        keys.JOINTS: rng.uniform(-1, 1, 7),
+        'other_joints': rng.uniform(-1, 1, 7),
+        keys.GRIP: rng.uniform(),
+        **{name: textured_frame(6, 9, seed) for seed, name in enumerate(cameras)},
+        keys.TASK: 'pick up the towel',
+        'other_task': 'fold the towel',
+    }
+    # The gripper is out of range, closed past the threshold, and partly open.
+    output = [
+        {protocol.RIGHT_ARM: rng.uniform(-1, 1, 7).tolist(), protocol.RIGHT_GRIPPER: [aperture]}
+        for aperture in (-0.2, 1.3, 0.1, 0.437)
+    ]
+
+    check_snapshots(
+        Path(__file__).with_name('deployments.json'),
+        {
+            name: snapshot(
+                server.COMMANDS[command].kwargs['pipeline'].override_data(**query).instantiate(), obs, output
+            )
+            for name, (command, query) in sessions.items()
+        },
+    )
