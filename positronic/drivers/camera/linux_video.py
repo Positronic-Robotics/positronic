@@ -10,7 +10,7 @@ from typing import Any
 import av
 import cv2
 import numpy as np
-from av.error import InvalidDataError
+from av.error import FFmpegError
 from pydantic import TypeAdapter
 
 import pimm
@@ -173,9 +173,13 @@ class V4l2Camera(pimm.ControlSystem):
         }
         codec_name = codec_names.get(frame.pixel_format)
         if codec_name is not None:
+            if data.size == 0:
+                # An empty packet tells the decoder that the stream ended, and it then takes no more frames.
+                logger.error('Camera %s sent an empty %s frame; dropping it', self.label, codec_name)
+                return []
             try:
                 return stream.decoded(codec_name, data)
-            except InvalidDataError as e:
+            except FFmpegError as e:
                 logger.error(
                     'Camera %s sent a %s frame that does not decode; dropping it: %s', self.label, codec_name, e
                 )

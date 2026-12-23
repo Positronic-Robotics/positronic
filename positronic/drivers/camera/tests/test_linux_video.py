@@ -4,6 +4,7 @@ import enum
 import errno
 import inspect
 import types
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 
@@ -304,6 +305,32 @@ def test_each_image_of_a_compressed_camera_carries_the_number_of_its_own_frame(
 
     np.testing.assert_allclose(sent, levels, atol=8)
     assert [stamp[FRAME_NUMBER] for stamp in _image_times(frames)] == [0, 1, 2, 3, 4]
+
+
+def _with_a_corrupt_header(jpeg: bytes) -> bytes:
+    """``jpeg`` with a component count in its start-of-frame segment that no decoder takes."""
+    count = jpeg.index(b'\xff\xc0') + 9
+    return jpeg[:count] + b'\xff' + jpeg[count + 1 :]
+
+
+@pytest.mark.parametrize(
+    'break_packet',
+    [lambda packet: b'', _with_a_corrupt_header, lambda packet: b'no image'],
+    ids=['empty', 'header', 'junk'],
+)
+def test_a_compressed_frame_that_does_not_decode_is_a_gap_and_the_next_images_go_on(
+    monkeypatch: pytest.MonkeyPatch, break_packet: Callable[[bytes], bytes]
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    packets = _packets('mjpeg', [40, 80, 120, 160, 200])
+    packets[2] = break_packet(packets[2])
+    fake = FakeCamera(clock, pixel_format=PixelFormat.MJPEG, streams=(packets,))
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+
+    sent = [int(_drive_to_next_image(loop, clock, frames).array[0, 0, 0]) for _ in range(4)]
+
+    np.testing.assert_allclose(sent, [40, 80, 160, 200], atol=8)
+    assert [stamp[FRAME_NUMBER] for stamp in _image_times(frames)] == [0, 1, 3, 4]
 
 
 @pytest.mark.parametrize('flags', [BufferFlag.TIMESTAMP_UNKNOWN, BufferFlag.TIMESTAMP_COPY])
