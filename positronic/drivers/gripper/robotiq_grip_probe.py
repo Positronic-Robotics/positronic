@@ -254,14 +254,16 @@ class RobotiqGripProbe(pimm.ControlSystem):
             logger.error('Could not ask the fingers of the gripper on %s to open: %s', self._port, exc)
 
     def _move(self, gripper: _Gripper, grip: float, clock: pimm.Clock) -> Generator[pimm.Command, None, list[Sample]]:
-        """Put the fingers at ``grip`` and read the gripper for ``record_s`` seconds."""
+        """Put the fingers at ``grip`` and read the gripper for ``record_s`` seconds, and at least once."""
         r = self.record
         gripper.go_to(grip, r.speed, r.force)
         start = clock.now()
         samples: list[Sample] = []
-        while clock.now() - start < r.record_s and not gripper.should_stop.value:
+        while not gripper.should_stop.value:
             yield gripper.limiter.wait()
             samples.append(Sample.of(clock.now() - start, gripper.observe()))
+            if clock.now() - start >= r.record_s:
+                break
         return samples
 
 

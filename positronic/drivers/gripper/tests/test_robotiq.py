@@ -760,6 +760,31 @@ def test_the_grip_probe_refuses_a_port_that_does_not_open(monkeypatch: pytest.Mo
     assert bus.writes == []
 
 
+def test_the_grip_probe_reads_each_close_when_the_recording_time_ends_before_the_first_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    class RunningClock(MockClock):
+        """A clock that also moves between two reads of it, as a real one does."""
+
+        def now(self) -> float:
+            self.advance(1e-6)
+            return super().now()
+
+    monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: FakeBus()))
+    record = GripRecord(label='pen', speed=255, force=128, record_s=1e-9)
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b'\n')
+    os.close(write_fd)
+    clock = RunningClock()
+    try:
+        for command in RobotiqGripProbe('/dev/null', record, 1, tmp_path, read_fd).run(StopFlag(), clock):
+            clock.advance(command.seconds if isinstance(command, pimm.Sleep) else 0.0)
+    finally:
+        os.close(read_fd)
+
+    assert [len(close.samples) for close in record.closes] == [1]
+
+
 def test_the_grip_probe_ends_when_the_input_ends(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     record = _probed(monkeypatch, FakeBus(object_at=OBJECT), tmp_path, enters=1)
 
