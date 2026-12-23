@@ -35,10 +35,10 @@ def main(input_path: str, config_name: str, output_path: str):
         if src_assets_dir.exists():  # Clean up the assets directory before run.
             shutil.rmtree(src_assets_dir, ignore_errors=True)
 
-        env = os.environ.copy()
-        env['HF_LEROBOT_HOME'] = local_input_dir.parent.as_posix()
+        # Print only this variable: the inherited environment can hold secrets.
+        env = {'HF_LEROBOT_HOME': local_input_dir.parent.as_posix()}
         print(f'Running command: `{" ".join(command)}`\n with env: {env}')
-        utils.run_and_pass_sigterm(command, env=env, cwd=openpi_root)
+        utils.run_and_pass_sigterm(command, env=os.environ | env, cwd=openpi_root)
 
         # Move the 'assets' directory and its contents from openpi_root to output_dir
         dst_assets_dir = output_dir / 'assets'
