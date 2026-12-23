@@ -19,6 +19,7 @@ from platform_client.enums import (
     RequestType,
     RigShape,
     StartPose,
+    StationName,
     TeleopOperator,
     Wire,
 )
@@ -743,12 +744,15 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         'dagger',
         'dagger_operator',
         'resumes',
+        'station',
     )
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
     # The rig shape a plan that states its tasks runs on.
     rig_shape: RigShape = RigShape.franka
+    # The one station of `rig_shape` that runs the plan. None lets each station of that shape run it.
+    station: StationName | None = None
     tasks: list[TaskNode[EndpointForm]] = Field(default_factory=list)
     # The eval whose tasks this plan runs. The catalogue expands it, so a plan states `tasks` or
     # names an eval, and both arrive at the same set.
@@ -807,6 +811,15 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
             raise ValueError(
                 f'the plan names the eval {str(self.eval)!r} and the {self.rig_shape} rig shape: an eval runs '
                 'on the embodiment it pins, and `rig_shape` names the embodiment of a plan that states its tasks'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_plan_that_states_its_tasks_names_a_station(self) -> Self:
+        if self.station is not None and self.names_an_eval:
+            raise ValueError(
+                f'the plan names the eval {str(self.eval)!r} and the station {str(self.station)!r}: only a plan that '
+                'states its tasks names a station'
             )
         return self
 

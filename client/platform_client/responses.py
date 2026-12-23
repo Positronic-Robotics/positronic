@@ -24,6 +24,7 @@ from platform_client.enums import (
     ReasonCode,
     RigShape,
     StartPose,
+    StationName,
     SubmissionStatus,
     TeleopOperator,
     Wire,
@@ -593,6 +594,8 @@ class _TaggedView(BaseModel):
     resolved: ResolvedPlan | None = None
     # The failed run whose remaining trials this run takes (`EvalPlan.resumes`).
     resumes: SubmissionId | None = None
+    # The one station that runs the plan. None where the platform names no one station for this run.
+    station: StationName | None = None
     summary: SubmissionListRow | None = None
 
     @model_validator(mode='before')
@@ -781,6 +784,13 @@ class CancelResponse(BaseModel):
 
     status: Slugged[SubmissionStatus]
     refunded: bool
+
+
+class StationResponse(BaseModel):
+    """`submissions.station` — the station that the plan is set to after the call."""
+
+    id: SubmissionId
+    station: StationName
 
 
 class DataBackedReplayLink(BaseModel):
