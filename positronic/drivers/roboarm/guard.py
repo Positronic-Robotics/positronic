@@ -245,20 +245,22 @@ class GuardTally:
     box was set. A side that is not a ``BoxSide`` raises ValueError."""
 
     def __init__(self) -> None:
-        self._bindings = dict.fromkeys(BoxSide, 0)
-        self._self_bindings = 0
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        self._holds = sk.HoldCount([side.value for side in BoxSide])
         self._deepest = dict.fromkeys(BoxSide, 0.0)
         self._committed_target: np.ndarray | None = None
 
-    def commit(self, target: np.ndarray, clip: 'sk.ClipResult', *, count: bool = True) -> np.ndarray:
-        """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. With ``count``, where it
-        cuts ``target``, count each side and the self pairs that stopped the move."""
+    def commit(self, target: np.ndarray, clip: 'sk.ClipResult', *, new_command: bool) -> np.ndarray:
+        """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. Where it cuts ``target``,
+        each side and the self pairs that stopped the move hold the command. ``new_command`` says that ``target`` is
+        the first of its command: a command counts once at a side."""
         committed = np.asarray(clip.q, dtype=np.float64)
         self._committed_target = committed
-        if count and not np.array_equal(committed, target):
-            for side in clip.bound_sides:
-                self._bindings[BoxSide(side)] += 1
-            self._self_bindings += int(clip.self_bound)
+        if new_command:
+            self._holds.start_command()
+        if not np.array_equal(committed, target):
+            self._holds.hold(clip)
         return committed
 
     def record_depth(self, distances: 'sk.Distances') -> None:
@@ -269,7 +271,8 @@ class GuardTally:
 
     @property
     def report(self) -> GuardReport:
-        return GuardReport(dict(self._bindings), self._self_bindings, dict(self._deepest), self._committed_target)
+        bindings = {BoxSide(side): count for side, count in self._holds.sides.items()}
+        return GuardReport(bindings, self._holds.self_pairs, dict(self._deepest), self._committed_target)
 
 
 class ArmGuard:
@@ -366,15 +369,15 @@ class ArmGuard:
         q_to: np.ndarray,
         others: Sequence[np.ndarray] = (),
         *,
-        count: bool = True,
+        new_command: bool = True,
         opening: 'sk.Opening | float | None' = None,
     ) -> np.ndarray:
-        """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
-        counts the cut."""
+        """``clip`` for the target of a move that the arm takes: the report keeps the target, and counts its command
+        once at each side that cuts it. ``new_command`` is False for a later target of the same command."""
         clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
         if self._tally is None:
             return np.asarray(clip.q, dtype=np.float64)
-        return self._tally.commit(q_to, clip, count=count)
+        return self._tally.commit(q_to, clip, new_command=new_command)
 
     def step(
         self,

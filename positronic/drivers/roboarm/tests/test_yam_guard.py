@@ -103,6 +103,32 @@ def test_the_state_reports_a_streamed_pose_that_the_guard_cut_at_its_side():
     assert trace.guard.committed_target is not None
 
 
+@pytest.mark.parametrize(
+    ('cmd', 'kind', 'side'),
+    [(ACROSS, harness.Kind.JOINTS, BoxSide.LEFT), (TILTED_BELOW_DESK, harness.Kind.POSE, BoxSide.DESK)],
+    ids=['joints', 'pose'],
+)
+def test_each_streamed_command_that_the_box_holds_counts_once_at_its_side(
+    cmd: command.CommandType, kind: harness.Kind, side: BoxSide
+):
+    steps = tuple(harness.Step(at, kind, cmd, grip=1.0) for at in (0.0, 2.0, 2.5))
+    trace = harness.run_case(harness.Case(0, steps, harness.Faults(), 4.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), side: len(steps)}
+    assert trace.guard.self_bindings == 0
+
+
+def test_a_command_that_meets_two_sides_counts_once_at_each():
+    """The arm comes to the desk first, then along it to the mid plane."""
+    past_both = geom.Transform3D(
+        np.array([0.7, 0.0, harness.DESK_Z - 0.2]), geom.Rotation.from_euler([np.pi, 0.0, 0.0])
+    )
+    step = harness.Step(0.0, harness.Kind.POSE, command.CartesianPosition(past_both), grip=1.0)
+    trace = harness.run_case(harness.Case(0, (step,), harness.Faults(), 5.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.DESK: 1, BoxSide.LEFT: 1}
+
+
 def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_its_side():
     trace = harness.run_case(_one_step(ACROSS, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.guard is not None

@@ -239,9 +239,10 @@ have the list answers 404, which raises `PlatformError` with `http_status` 404.
 The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, and `abc`, the ABC
 simulator.
 
-A plan that names no `rig_shape` runs on a `franka`, a single-arm Franka. The platform picks the rig of that shape and
-runs every task of the plan on it. A plan that names an eval runs on the embodiment the eval pins, and it is refused
-when it names a `rig_shape` other than `franka`. A plan that states its tasks is refused when the `arms` of its robot
+A plan that names no `rig_shape` runs on a `franka`, a single-arm Franka. A station is one rig. Each station of that
+shape can take episodes of the plan, so one plan can run on more than one station. To name one station, see
+[Choose the station](#choose-the-station). A plan that names an eval runs on the embodiment the eval pins, and it is
+refused when it names a `rig_shape` other than `franka`. A plan that states its tasks is refused when the `arms` of its robot
 is not one of a task's `embodiments`, and the error names the task and the names it accepts. For example, the `arms`
 of `yam_d405`, a bimanual YAM with Intel RealSense D405 cameras, is `yam`, so it runs the tasks that list `yam`.
 
@@ -394,6 +395,53 @@ with no grant. Its credits pay for the run ([Credit accounts](#credit-accounts))
 `image` and `remote` endpoints, and the tasks that `positronic eval catalog` lists for every
 registered user. A `served` endpoint, or a task that a grant adds, needs a grant: write to
 hi@phail.ai.
+
+### Choose the station
+
+Two stations of one `rig_shape` can differ, for example in the images that their cameras send. A plan that states its
+own tasks can name one station. Then only that station runs the plan:
+
+```yaml
+rig_shape: franka
+station: bench-b                         # an `id` in the `stations` of the robot in `catalog.embodiments`
+```
+
+Each entry of `catalog.embodiments` lists the `stations` of that robot that a plan of the key can name:
+
+- `id`: the `station` that the plan states
+- `title` and `description`: text for a person
+- `paused`: whether the station takes no episode now
+- `images` and `images_at`: the camera images in the newest recording of the station, and the time of that recording.
+  The next episode can have other images
+
+`stations` is empty where the key can choose no station. `stations` is null or absent where the platform does not list
+them. `paused`, `images` and `images_at` are null or absent where the platform does not give them. A new station needs
+no new client: `StationName` is a `str` that takes each name.
+
+The platform decides which organizations can choose a station, and refuses the others with `forbidden`. It refuses a
+station that the plan cannot name with `bad_request`, and `PlatformError.stations` holds the names that the plan can
+state. A platform that does not know the field `station` refuses the plan.
+
+`submissions.get` answers `station`, the station that the plan is set to. It is null where the plan is set to no one
+station. The account that filed a plan can change its station until the plan ends:
+
+```python
+client.set_station(created.submission_id, StationName('bench-a'))
+```
+
+`positronic eval station --id=<hex id> --station=<name>` does the same. It prints
+`station: not available` on a platform that cannot change the station. Before you name a station, know that:
+
+- A named station gives the plan no priority. The plan can wait longer, because the other stations do not take it.
+- While the station is paused, the plan waits.
+- The place in the queue counts the plans for each station of the `rig_shape`.
+- After a change, the recorded episodes stay, and an episode that started ends on its station. So one plan can have
+  episodes from two stations.
+- A station sends an additional camera image, for example a right stereo view, only to a policy server that names the
+  key of that image in its [needs](../positronic/policy/docs/needs.md#the-check-in-a-run).
+- A retry under the same transaction key states the same `station` as the first request, also after a change.
+- A DAgger plan that names a station stays on that station.
+- A plan that `resumes` another one does not take its station. State `station` again.
 
 ### Ask for a human correction
 
@@ -627,11 +675,13 @@ uv run positronic eval run --from-file=positronic/cli/examples/yam_plan.yaml --o
 uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
+uv run positronic eval station --id=<hex id> --station=<name>
 uv run positronic eval catalog
 uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval station` changes the station that runs the rest of a rig plan ([Choose the station](#choose-the-station)).
 `eval list` takes filters and an order ([usage](../positronic/cli/eval/list.md)).
 `eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 `eval report`, `eval episodes` and `eval open` read the reports and the episodes of a run and open its pages ([usage](../positronic/cli/eval/pages.md)).
@@ -652,8 +702,8 @@ again without a key files a second run. The same key with a different request is
 
 The read commands take `--json`: `eval status`, `eval list`, `eval catalog`, `eval report`, `eval episodes`, each
 `eval share` command, and `account credits account`, `get-purchase`, `list-purchases`, `ledger`, `expiry` and `pricing`.
-`account settings` takes it too. They print the data as JSON on stdout. `eval list --json` prints every page as one
-page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one object. `tasks` and
+`account settings` and `eval station` take it too. They print the data as JSON on stdout. `eval list --json` prints
+every page as one page, with `next` null. `eval catalog --json` prints the evals, the tasks and the embodiments as one object. `tasks` and
 `embodiments` are null where the key may compose no plan, and `embodiments` is also null where
 the platform does not list them. A refusal by the platform prints its error envelope as JSON on
 stdout. Any other failure prints its message on stderr. The exit status is the same with and without `--json`.
