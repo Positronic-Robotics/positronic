@@ -8,12 +8,13 @@ import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic import keys
 
-# Two instants of a frame on the camera's own clock: when the sensor took it, and when the driver sent it.
+# Two instants of a frame on one clock: when the camera took it, and when the driver sent it. A V4L2 camera gives the
+# time that the kernel stamps on the frame, which can be later than its exposure.
 CAPTURE_TIME = 'camera.capture'
 HANDOFF_TIME = 'camera.handoff'
-# The number of a frame in the count of its V4L2 driver. A gap of n is n frames that the driver counted and the camera
-# system did not send. The count goes on after a reopen, which does not count the frames lost while the camera was
-# away.
+# The number of a frame in the count of its V4L2 driver. A gap of n in an episode is n frames that the driver counted
+# and the episode does not hold: the camera system did not send them, or the recorder did not read them. The count goes
+# on after a reopen. It does not include the frames lost while the camera was away.
 FRAME_NUMBER = 'camera.frame_number'
 # The meta of each camera of a rig, keyed by its image signal, in the statics of each episode.
 CAMERAS = 'cameras'

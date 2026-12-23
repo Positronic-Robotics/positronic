@@ -213,14 +213,15 @@ def _drive_to_next_image(loop: pimm.Run[None], clock: MockClock, frames: Recordi
     raise AssertionError('the loop ended before it sent an image')
 
 
-def _h264(level: int, count: int) -> list[bytes]:
-    """``count`` H.264 packets of a uniform ``level`` image: a key frame, then predicted frames."""
-    encoder = av.CodecContext.create('libx264', 'w')
-    encoder.width, encoder.height, encoder.pix_fmt = 16, 16, 'yuv420p'  # pyright: ignore[reportAttributeAccessIssue]
+def _packets(encoder_name: str, levels: list[int]) -> list[bytes]:
+    """The packet of a uniform image of each of ``levels``. In H.264, a key frame and then predicted frames."""
+    encoder = av.CodecContext.create(encoder_name, 'w')
+    pixel_format = 'yuvj420p' if encoder_name == 'mjpeg' else 'yuv420p'
+    encoder.width, encoder.height, encoder.pix_fmt = 16, 16, pixel_format  # pyright: ignore[reportAttributeAccessIssue]
     encoder.time_base = Fraction(1, FPS)
-    encoder.options = {'tune': 'zerolatency'}
+    encoder.options = {'tune': 'zerolatency'} if encoder_name == 'libx264' else {}
     packets = []
-    for index in range(count):
+    for index, level in enumerate(levels):
         image = av.VideoFrame.from_ndarray(np.full((16, 16, 3), level, np.uint8), format='rgb24')
         image.pts = index
         packets.append(b''.join(bytes(p) for p in encoder.encode(image)))  # pyright: ignore[reportAttributeAccessIssue]
@@ -263,10 +264,10 @@ def test_a_frame_number_that_the_device_skips_is_a_gap_in_the_frame_index_of_the
     with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
         for _ in range(5):
             image = Serializers.camera_images(_drive_to_next_image(loop, clock, frames))
-            episode.append('image.wrist', image, _image_times(frames)[-1])
+            episode.append('image.d405', image, _image_times(frames)[-1])
 
     [saved] = LocalDataset(tmp_path)
-    signal = saved.signals['image.wrist']
+    signal = saved.signals['image.d405']
     assert list(signal.timestamps(FRAME_NUMBER)) == [0, 1, 2, 4, 5]
     captures = np.array(signal.timestamps(CAPTURE_TIME))
     # The driver polls, so each fake frame is up to one poll late.
@@ -286,6 +287,23 @@ def test_the_frame_numbers_go_on_after_a_reopen(monkeypatch: pytest.MonkeyPatch,
     assert 0 < sent < len(times)
     assert [stamp[FRAME_NUMBER] for stamp in times] == list(range(len(times)))
     assert times[sent][CAPTURE_TIME] - times[sent - 1][CAPTURE_TIME] > (BACK_AT - LOST_AT) * 1e9
+
+
+@pytest.mark.parametrize(
+    'encoder_name,pixel_format', [('mjpeg', PixelFormat.MJPEG), ('libx264', PixelFormat.H264)], ids=['mjpeg', 'h264']
+)
+def test_each_image_of_a_compressed_camera_carries_the_number_of_its_own_frame(
+    monkeypatch: pytest.MonkeyPatch, encoder_name: str, pixel_format: PixelFormat
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    levels = [40, 80, 120, 160, 200]
+    fake = FakeCamera(clock, pixel_format=pixel_format, streams=(_packets(encoder_name, [*levels, 240]),))
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+
+    sent = [int(_drive_to_next_image(loop, clock, frames).array[0, 0, 0]) for _ in levels]
+
+    np.testing.assert_allclose(sent, levels, atol=8)
+    assert [stamp[FRAME_NUMBER] for stamp in _image_times(frames)] == [0, 1, 2, 3, 4]
 
 
 @pytest.mark.parametrize('flags', [BufferFlag.TIMESTAMP_UNKNOWN, BufferFlag.TIMESTAMP_COPY])
@@ -451,7 +469,7 @@ def test_a_slow_open_leaves_the_whole_first_frame_time_after_the_open(monkeypatc
 def test_a_reopened_compressed_camera_sends_the_images_of_its_new_stream_only(monkeypatch, world):
     clock, frames = MockClock(), RecordingEmitter()
     old, new = 40, 200
-    streams = (_h264(old, 3 * FPS), _h264(new, 3 * FPS))
+    streams = (_packets('libx264', [old] * 3 * FPS), _packets('libx264', [new] * 3 * FPS))
     fake = FakeCamera(clock, lost_at=LOST_AT, back_at=BACK_AT, pixel_format=PixelFormat.H264, streams=streams)
     camera = _camera(monkeypatch, fake, frames)
     loop = camera.run(StopFlag(), clock)

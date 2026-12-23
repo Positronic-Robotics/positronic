@@ -10,6 +10,7 @@ from typing import Any
 import av
 import cv2
 import numpy as np
+from av.error import InvalidDataError
 from pydantic import TypeAdapter
 
 import pimm
@@ -49,12 +50,12 @@ class _Stream:
         decoder = self.decoders.get(codec_name)
         if decoder is None:
             decoder = self.decoders[codec_name] = av.CodecContext.create(codec_name, 'r')
-        return [
-            decoded.to_ndarray(format='rgb24')
-            for packet in decoder.parse(data.tobytes())
-            # The `av` stubs type `CodecContext.create` as the base class, which declares no `decode`.
-            for decoded in decoder.decode(packet)  # pyright: ignore[reportAttributeAccessIssue]
-        ]
+        # A V4L2 buffer holds one whole frame. `decoder.parse` keeps each frame until the next one starts, so its image
+        # would carry the times of the next frame.
+        packet = av.Packet(data.tobytes())
+        # The `av` stubs type `CodecContext.create` as the base class, which declares no `decode`.
+        images = decoder.decode(packet)  # pyright: ignore[reportAttributeAccessIssue]
+        return [image.to_ndarray(format='rgb24') for image in images]
 
 
 class V4l2Camera(pimm.ControlSystem):
@@ -159,7 +160,8 @@ class V4l2Camera(pimm.ControlSystem):
             raise OSError(errno.EINVAL, f'Control {name} does not take {value}: {e}') from e
 
     def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
-        """The RGB images in ``frame``. No image for a raw frame whose size is not one image."""
+        """The RGB images in ``frame``. No image for a raw frame whose size is not one image, or for a compressed frame
+        that does not decode."""
         data = np.frombuffer(frame.data, dtype=np.uint8)
         codec_names = {
             PixelFormat.H264: 'h264',
@@ -171,7 +173,13 @@ class V4l2Camera(pimm.ControlSystem):
         }
         codec_name = codec_names.get(frame.pixel_format)
         if codec_name is not None:
-            return stream.decoded(codec_name, data)
+            try:
+                return stream.decoded(codec_name, data)
+            except InvalidDataError as e:
+                logger.error(
+                    'Camera %s sent a %s frame that does not decode; dropping it: %s', self.label, codec_name, e
+                )
+                return []
         bytes_per_pixel = 2 if frame.pixel_format in (PixelFormat.YUYV, PixelFormat.UYVY) else 3
         if data.size != frame.height * frame.width * bytes_per_pixel:
             # A torn frame. A camera that sends no whole frame goes stale, and a ready call reopens it.
@@ -190,7 +198,9 @@ class V4l2Camera(pimm.ControlSystem):
         return stream.first_frame_number + frame.buff.sequence
 
     def _frame_time(self, frame: Frame) -> pimm.Time:
-        """The number of ``frame``, and its capture time and the hand-off now, both on the host's monotonic clock.
+        """The number of ``frame``, its capture time as the kernel gives it, and the hand-off now.
+
+        Both times are on the host's monotonic clock. The V4L2 driver sets which instant of the frame the kernel marks.
 
         A frame that the kernel stamps on no known clock has its number only.
         """
