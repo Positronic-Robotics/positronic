@@ -660,3 +660,35 @@ def test_an_error_that_is_not_the_bus_ends_the_run(monkeypatch):
 
     with pytest.raises(ValueError, match='a bug in the driver'):
         _pump(loop, clock, 1)
+
+
+def test_the_gripper_emits_the_apertures_of_its_fingers_and_of_its_request(monkeypatch: pytest.MonkeyPatch):
+    clock, moves = MockClock(), RecordingEmitter()
+    driver, requests, loop = _driven(monkeypatch, FakeBus(), clock)
+    driver.move._bind(moves, clock=clock)
+    requests.push(1.0)
+    _pump(loop, clock, 20)
+    emitted = [move for _, move in moves.emitted]
+    first, last = next(move for move in emitted if move.commanded == 0.0), emitted[-1]
+    assert first.measured > 0.5
+    assert last.commanded == 0.0
+    assert last.measured == pytest.approx(1.0 - SHUT / 255)
+
+
+def test_an_activation_and_a_lost_gripper_emit_no_move(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
+    clock, moves, bus = MockClock(), RecordingEmitter(), FakeBus()
+    driver, _, loop = _driven(monkeypatch, bus, clock)
+    driver.move._bind(moves, clock=clock)
+    recover = pimm.calls.ControlSystemCaller[None, RecoveryOutcome](driver)
+    wire_call(world, recover, driver.recover)
+    _pump(loop, clock, 2)
+    emitted = len(moves.emitted)
+    assert emitted > 0
+    bus.completes = False
+    recover(None)
+    _pump(loop, clock, 20)
+    assert len(moves.emitted) <= emitted + 1
+    emitted = len(moves.emitted)
+    bus.raises = OSError('the port went away')
+    _pump(loop, clock, 20)
+    assert len(moves.emitted) == emitted

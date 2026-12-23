@@ -1,4 +1,4 @@
-"""`positronic eval status|list|cancel|catalog|download` — what the runs you sent to the platform are doing."""
+"""`positronic eval status|list|cancel|station|catalog|download` — what the runs you sent to the platform are doing."""
 
 import sys
 from collections.abc import Callable
@@ -10,7 +10,7 @@ import configuronic as cfn
 import httpx
 from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, EvalListResponse, TaskSummary
 from platform_client.client import DEFAULT_TIMEOUT_S, PlatformClient
-from platform_client.enums import ErrorCode, ListOrder
+from platform_client.enums import ErrorCode, ListOrder, StationName
 from platform_client.errors import PlatformError
 from platform_client.ids import SubmissionId
 from platform_client.requests import CancelRequest, SubmissionListQuery
@@ -43,6 +43,7 @@ from positronic.cli.account.gateway import (
     Fault,
     gateway,
     is_newest_first,
+    needs_route,
     not_available,
     one_line,
     parse_id,
@@ -210,6 +211,24 @@ def cancel(id: str, platform_url: str | None = None):
     print(f'{result.status.name}, quota {"refunded" if result.refunded else "charged"}')
 
 
+@cfn.config()
+def set_station(id: str, station: object, platform_url: str | None = None, json: bool = False):
+    """Set the station, one robot, that runs the rest of a rig plan. `positronic eval catalog` lists the stations.
+
+    The recorded episodes stay, so a plan can have episodes from two stations. While the station is paused, the plan
+    waits. A station that you name gives the plan no priority. `--json` prints the answer as JSON.
+    """
+    run = parse_id(id, SubmissionId)
+    if not isinstance(station, str):
+        raise CommandFailed(f'{station!r} is no station name: pass --station=<station>', Fault.USAGE)
+    with refusing_bad_input():
+        named = StationName(station)
+    with gateway(platform_url, refusal_as_json=json) as client:
+        with needs_route('station', 'change the station of a run', read_subject=lambda: client.get_submission(run)):
+            answer = client.set_station(run, named)
+    print(answer.model_dump_json(indent=2) if json else f'submission {answer.id} station {answer.station}')
+
+
 class CatalogView(EvalListResponse):
     """What `catalog --json` prints: the evals, the tasks and the embodiments.
 
@@ -250,14 +269,17 @@ def _embodiments_or_none(client: PlatformClient) -> EmbodimentListResponse | Non
 def catalog(platform_url: str | None = None, json: bool = False):
     """Print what this key may name: the evals a plan names, the tasks it composes, and the real robots it runs on.
 
-    A key in no organization composes no plan, so the platform refuses it the tasks and the embodiments. The evals
-    print, and each refusal goes to stderr. Where the platform does not list the embodiments, one line on stderr says
-    so. Each list prints as JSON. `--json` prints them as one `CatalogView`, and a refusal of the evals as JSON too.
+    Each real robot lists the stations that a plan of this key can name. A key in no organization composes no plan, so
+    the platform refuses it the tasks and the embodiments. The evals print, and each refusal goes to stderr. Where the
+    platform does not list the embodiments or their stations, one line on stderr says so. Each list prints as JSON.
+    `--json` prints them as one `CatalogView`, and a refusal of the evals as JSON too.
     """
     with gateway(platform_url, refusal_as_json=json) as client:
         evals = client.catalog_evals()
         tasks = _unless_forbidden('tasks', client.catalog_tasks)
         embodiments = _embodiments_or_none(client)
+    if embodiments is not None and any(robot.stations is None for robot in embodiments.embodiments):
+        print('stations: not available: this platform does not list them', file=sys.stderr)
     if json:
         view = CatalogView(
             evals=evals.evals,

@@ -272,17 +272,29 @@ def rectified(
 
 
 def rectification_maps(
-    calibration: StereoCalibration, rectification: Rectification, eye: Eye = Eye.LEFT
+    calibration: StereoCalibration,
+    rectification: Rectification,
+    eye: Eye = Eye.LEFT,
+    size: tuple[int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The `cv2.remap` maps, in fixed point, from the raw image of ``eye`` to its rectified image."""
+    """The `cv2.remap` maps, in fixed point, from the raw image of ``eye`` to its rectified image.
+
+    With a ``size``, a width and a height, both images have that size, and the raw image is an `INTER_AREA` resize of
+    the full-size one. Pixel (u, v) of the rectified image is then pixel (u / s, v / t) of the full-size one, where s
+    and t are the scales of the width and of the height. A view that the ZED SDK resizes has this grid.
+    """
     rotation, camera = rectified(calibration, rectification, eye)
     lens = calibration.left if eye is Eye.LEFT else calibration.right
-    size = calibration.resolution.size
-    if lens.model is DistortionModel.FISHEYE:
-        return cv2.fisheye.initUndistortRectifyMap(
-            lens.camera_matrix, lens.distortion, rotation, camera, size, cv2.CV_16SC2
-        )
-    return cv2.initUndistortRectifyMap(lens.camera_matrix, lens.distortion, rotation, camera, size, cv2.CV_16SC2)
+    full_size = calibration.resolution.size
+    if size is None:
+        size = full_size
+    scale = np.diag([size[0] / full_size[0], size[1] / full_size[1], 1.0])
+    # The area shrink keeps the corner of the image: x goes to s * (x + 0.5) - 0.5
+    shrink = scale.copy()
+    shrink[:2, 2] = (np.diag(scale)[:2] - 1) / 2
+    fisheye = lens.model is DistortionModel.FISHEYE
+    init_maps = cv2.fisheye.initUndistortRectifyMap if fisheye else cv2.initUndistortRectifyMap
+    return init_maps(shrink @ lens.camera_matrix, lens.distortion, rotation, scale @ camera, size, cv2.CV_16SC2)
 
 
 @dataclass(frozen=True)
