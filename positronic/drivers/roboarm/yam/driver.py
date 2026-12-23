@@ -1495,6 +1495,9 @@ class Robot(ParkingArm):
     ``grip``/``target_grip``/``sync_grip`` ports (SO-101 precedent).
     """
 
+    def _guard_with(self, box: 'sk.Box') -> YamGuard:
+        return YamGuard(box, self._base_pose, self._attachments, self._clip_self_collision)
+
     def __init__(
         self,
         channel: str = 'can0',
@@ -1898,9 +1901,6 @@ class Robot(ParkingArm):
                 tick=diagnosed,
             )
         )
-
-    def _guard_with(self, box: 'sk.Box') -> YamGuard:
-        return YamGuard(box, self._base_pose, self._attachments, self._clip_self_collision)
 
     def _take_box(self, box: 'sk.Box | None') -> None:
         """Guard the run with ``box``. None runs no guard, or a guard with no side where the arm shares its space."""
