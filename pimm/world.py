@@ -161,6 +161,7 @@ class _PipeLock:
 
     def release_for_dead_child(self) -> None:
         """Release what a dead child holds. Only the parent calls it."""
+        # Two releases at once would release the lock of one dead child twice. Each takes two bounded waits at most.
         with self._release_for_dead_child_lock:
             if not self._children.acquire(timeout=_LONGEST_HOLD_S):
                 logger.warning('A background process died inside a read or an emit; releasing the lock of its pipe')
