@@ -10,6 +10,7 @@ import numpy as np
 from positronic.drivers import vendor_import
 
 from ..guard import ArmGuard
+from ..motion import travel_s
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -128,11 +129,18 @@ class Pace:
         self._stream_at = now
 
     def stream_step(
-        self, read: np.ndarray, wanted: np.ndarray, guard: ArmGuard | None, now: float, top: float | None = None
+        self,
+        read: np.ndarray,
+        wanted: np.ndarray,
+        guard: ArmGuard | None,
+        now: float,
+        top: float | None = None,
+        opening: 'sk.Opening | None' = None,
     ) -> np.ndarray:
         """The joints a streamed setpoint sends at ``now``, in s, toward ``wanted``, from the joints the stream sent
         last and read at ``read``: a step of the shared joint stream on the line to ``wanted``, also to the speed
-        ``top`` in rad/s where it is given, which ``guard`` stops or slows and keeps the direction of."""
+        ``top`` in rad/s where it is given, which ``guard`` stops or slows at the gripper
+        ``opening`` of ``ArmGuard.clip`` and keeps the direction of."""
         if top != self._top:
             self._stream.set_limits(self._stream_limits(top))
             self._top = top
@@ -142,7 +150,7 @@ class Pace:
         target = np.asarray(self._stream.step(wanted, at).q)
         self._stream_at = at
         if np.any(target - sent) and guard is not None:
-            target = guard.step(sent, read, target, 1.0 / self._hz)
+            target = guard.step(sent, read, target, 1.0 / self._hz, opening)
             self._stream.commit(target)
         return target
 
@@ -153,7 +161,7 @@ class Pace:
 
     def move_time(self, read: np.ndarray, target: np.ndarray) -> float:
         """The goal time of a planned move from the joints ``read`` to ``target``, in s."""
-        return max(MIN_MOVE_TIME_S, float(np.max(np.abs(target - read))) / self._limits.move_speed)
+        return travel_s(read, target, self._limits.move_speed, MIN_MOVE_TIME_S)
 
     @property
     def move_timeout_s(self) -> float:

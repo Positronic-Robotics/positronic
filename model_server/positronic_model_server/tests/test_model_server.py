@@ -3,16 +3,18 @@
 import asyncio
 import logging
 import os
+import signal
 import socket
 import threading
 import time
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.client import HTTPConnection
 from importlib.util import find_spec
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -340,6 +342,85 @@ def test_shutdown_before_the_event_loop_starts_is_not_lost(start, monkeypatch):
     assert not running.thread.is_alive()
     assert not running.ready.is_set()
     assert [name for name, *_ in running.probe.calls] == ['load', 'close_model']
+
+
+@pytest.fixture
+def terminable() -> Generator[Probe, None, None]:
+    """A model whose record also shows when SIGTERM reaches the handler of this process, which raises ``SystemExit``."""
+    probe = Probe()
+
+    def terminate(signum: int, _frame: FrameType | None) -> None:
+        probe.record('terminated')
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield probe
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_closes_the_session_and_the_model_before_it_reaches_the_process(
+    transport_types: tuple[Callable[[server_wire.ServedAddress], server_wire.Wire], Callable[[], wire.ClientWire]],
+    terminable: Probe,
+):
+    transport_type, client_type = transport_types
+    transport = transport_type(server_wire.ServedHostPort('127.0.0.1', 0))
+    server = ModelServer(terminable.load)
+    ready = threading.Event()
+    running = Running(terminable, server, transport, client_type(), ready, threading.current_thread(), [])
+
+    def terminate_with_a_session_open() -> None:
+        running.session().infer({})
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    with pytest.raises(SystemExit):
+        server.serve([transport], on_ready=threading.Thread(target=terminate_with_a_session_open, daemon=True).start)
+
+    assert [name for name, *_ in terminable.calls][-3:] == ['close_session', 'close_model', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_during_the_load_closes_the_loaded_model(
+    transport_types: tuple[Callable[[server_wire.ServedAddress], server_wire.Wire], Callable[[], wire.ClientWire]],
+    terminable: Probe,
+):
+    transport_type, _ = transport_types
+
+    def load() -> Model:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return terminable.load()
+
+    with pytest.raises(SystemExit):
+        ModelServer(load).serve([transport_type(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert [name for name, *_ in terminable.calls] == ['load', 'close_model', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_reaches_the_process_when_the_model_fails_to_close(
+    transport_types: tuple[Callable[[server_wire.ServedAddress], server_wire.Wire], Callable[[], wire.ClientWire]],
+    terminable: Probe,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    transport_type, _ = transport_types
+
+    def load() -> Model:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return terminable.load()
+
+    def close() -> None:
+        raise RuntimeError('the model did not close')
+
+    monkeypatch.setattr(terminable, 'close', close)
+    with pytest.raises(SystemExit):
+        ModelServer(load).serve([transport_type(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert [name for name, *_ in terminable.calls] == ['load', 'terminated']
+    # The default handler ends the process before Python prints the error.
+    assert 'the model did not close' in caplog.text
 
 
 def test_a_server_can_serve_again_after_shutdown(transport_types):

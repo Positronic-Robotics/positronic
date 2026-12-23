@@ -2,7 +2,7 @@
 ``shared_kinematics`` 0.1.2 or later, which carries the WidowX AI tables."""
 
 import pickle
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,14 +26,24 @@ from positronic.drivers.roboarm.guard import (
     shared_box,
 )
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _answered, _drain, _held, _homed, _settle
+from positronic.drivers.roboarm.tests.test_trossen import (
+    ARM,
+    GRIP_OPEN_M,
+    HOME,
+    FakeArm,
+    _answered,
+    _drain,
+    _held,
+    _homed,
+    _settle,
+)
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen.guard import TrossenGuard
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
-pytest.importorskip('shared_kinematics')
+sk = pytest.importorskip('shared_kinematics')
 
 DESK = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)})  # the desk top at the arm base
 # Joint 1 leans the arm forward from home: with no guard the gripper goes 7 cm below the desk top
@@ -88,6 +98,12 @@ def test_with_a_desk_no_setpoint_of_a_streamed_target_below_it_takes_the_gripper
     arm, setpoints = _streamed(Guard(DESK), BELOW)
     assert min(_gripper_height(q) for q in setpoints) > 0.0
     assert _gripper_height(_held(arm)) < _gripper_height(HOME)  # the arm moved toward the desk
+
+
+def test_a_desk_stops_the_gripper_at_its_capsules_unless_the_guard_turns_the_hulls_on():
+    at_hulls, _ = _streamed(Guard(DESK, gripper_hulls=True), BELOW)
+    at_capsules, _ = _streamed(Guard(DESK), BELOW)
+    assert _gripper_height(_held(at_hulls)) < _gripper_height(_held(at_capsules)) - 0.003
 
 
 def test_with_a_desk_a_streamed_target_above_it_reaches_the_arm():
@@ -183,8 +199,8 @@ def test_a_ready_call_fails_while_the_guard_holds_the_arm_short_of_home(world):
     assert _gripper_height(arm.get_robot_output().joint.arm.positions) >= -1e-3
 
 
-def _moved(world, guard: Guard | None, target: np.ndarray) -> tuple[MoveStatus, np.ndarray]:
-    arm = FakeArm()
+def _moved(world, guard: Guard | None, target: np.ndarray, arm: FakeArm | None = None) -> tuple[MoveStatus, np.ndarray]:
+    arm = arm or FakeArm()
     driver, loop = _driven(arm, guard)
     caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
@@ -242,7 +258,16 @@ def test_with_a_desk_a_run_still_ends_with_the_arm_idle_at_rest():
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle
 
 
-def test_a_run_whose_travel_to_rest_the_guard_cuts_goes_by_home_and_ends_idle_at_rest(world):
+def _holds_at_the_guard(arm: FakeArm, loop: Iterator[pimm.Command]) -> None:
+    """Assert that the run holds ``arm`` short of rest, inside the box, and that it never travels home on its way."""
+    _settle(loop, 600)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position, 'the run holds the arm, and does not let it go'
+    assert not TrossenGuard(Guard(DESK)).blocks(_held(arm))
+    assert np.abs(_held(arm)).max() > 0.1, 'the arm holds short of rest'
+    assert not any(np.allclose(goal[:ARM], HOME, atol=1e-6) for goal in arm.goals), 'no travel goes by home'
+
+
+def test_a_run_whose_travel_to_rest_the_guard_cuts_holds_the_arm_where_the_guard_stops_it(world: pimm.World):
     arm = FakeArm()
     stop = StopFlag()
     driver, loop = _driven(arm, Guard(DESK), stop=stop)
@@ -258,28 +283,20 @@ def test_a_run_whose_travel_to_rest_the_guard_cuts_goes_by_home_and_ends_idle_at
     arm.goals.clear()
 
     stop.stopped = True
-    _drain(loop)
-
-    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
-    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
-    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
-    np.testing.assert_allclose(arm.goals[0][:ARM], HOME, atol=1e-6)
+    _holds_at_the_guard(arm, loop)
 
 
-def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_goes_on_to_rest_past_the_guard():
+def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_holds_the_arm_where_the_guard_stops_it():
     arm = FakeArm(np.append(CUT_PARK, 0.0))
     stop = StopFlag()
     driver = trossen_driver.Robot('192.168.1.4', CUT_PARK.tolist(), guard=Guard(DESK), connect=lambda ip: arm)
     loop = driver.run(stop, MockClock())
     _homed(loop)
     np.testing.assert_allclose(_held(arm), CUT_PARK, atol=1e-6)
+    arm.goals.clear()
 
     stop.stopped = True
-    _drain(loop)
-
-    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
-    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
-    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    _holds_at_the_guard(arm, loop)
 
 
 def test_a_driver_with_a_guard_pickles_for_a_background_run():
@@ -555,3 +572,98 @@ def test_the_guard_blocks_joints_past_a_side_or_with_a_self_pair_too_near():
     assert not guard.blocks(ABOVE)
     gripper_on_upper_arm = np.array([0.0, 0.75, 0.6, -1.28, -0.73, 1.58])
     assert TrossenGuard(Guard(None)).blocks(gripper_on_upper_arm)
+
+
+# How far the fingertip of `fingertip_table` rises along the hand while the gripper opens, in m
+TIP_RISE = 0.03
+
+
+@pytest.fixture
+def fingertip_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gripper with one fingertip, whose hull moves with the opening, in place of its fingers."""
+    table = sk.gripper_table('wxai_v0_follower')
+    hull = {
+        'hull': [(0.16, 0.024, 0.0)],
+        'hull_offsets': [{'opening': 0, 'offset': (0, 0, 0)}, {'opening': 1, 'offset': (-TIP_RISE, 0, 0)}],
+    }
+    changes = {'left_finger': hull, 'right_finger': {'in_planes': False}}
+    capsules = [{**capsule.model_dump(), **changes.get(capsule.name, {})} for capsule in table.capsules]
+    changed = type(table).model_validate({**table.model_dump(), 'capsules': capsules})
+    monkeypatch.setattr(sk, 'gripper_table', lambda gripper, *, hulls: changed)
+
+
+def _tip_height(joints: np.ndarray, opening: float) -> float:
+    distances = TrossenGuard(Guard(DESK))._guard.distances(joints, opening=opening)
+    return next(row.distance for row in distances.planes if row.body == 'left_finger')
+
+
+def _streamed_down(gripper: float, grip: float | None = None) -> np.ndarray:
+    """The setpoints of a streamed target below the desk, with the finger joint at ``gripper`` of its travel and the
+    command ``grip`` in the same tick."""
+    arm = FakeArm([0.0] * ARM + [gripper * GRIP_OPEN_M])
+    driver, loop = _driven(arm, Guard(DESK))
+    commands, grips = ManualCommandReceiver(), ManualCommandReceiver()
+    driver.commands._bind(commands)
+    driver.target_grip._bind(grips)
+    _homed(loop)
+    arm.goals.clear()
+    commands.push(command.JointPosition(BELOW))
+    if grip is not None:
+        grips.push(grip)
+    _settle(loop, 600)
+    return np.array([goal[:ARM] for goal in arm.goals])
+
+
+@pytest.mark.usefixtures('fingertip_table')
+@pytest.mark.parametrize('opening', [0.0, 0.5, 1.0])
+def test_a_streamed_target_below_the_desk_stops_the_fingertip_at_its_measured_opening_at_the_desk_top(opening: float):
+    heights = [_tip_height(q, opening) for q in _streamed_down(opening)]
+    assert min(heights) == pytest.approx(0.0, abs=0.001)
+
+
+@pytest.mark.usefixtures('fingertip_table')
+def test_a_gripper_that_closes_on_the_way_down_stops_the_arm_at_the_closed_fingertip():
+    heights = [_tip_height(q, 0.0) for q in _streamed_down(1.0, grip=1.0)]
+    assert min(heights) == pytest.approx(0.0, abs=0.001)
+
+
+@pytest.mark.usefixtures('fingertip_table')
+def test_a_blocking_move_stops_at_the_lowest_fingertip_of_all_openings(world: pimm.World):
+    _, held = _moved(world, Guard(DESK), BELOW, FakeArm([0.0] * ARM + [GRIP_OPEN_M]))
+    assert _tip_height(held, 0.0) == pytest.approx(0.0, abs=0.001)
+
+
+@pytest.mark.usefixtures('fingertip_table')
+@pytest.mark.parametrize('opening', [0.0, 1.0])
+def test_the_state_reports_the_deepest_pass_of_the_fingertip_at_its_measured_opening(opening: float):
+    states = RecordingEmitter()
+    arm = FakeArm([*BELOW, opening * GRIP_OPEN_M])
+    _, loop = _driven(arm, Guard(DESK), states=states)
+    next(loop)
+    report = states.emitted[0][1].guard
+    assert report is not None
+    assert report.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, opening), abs=1e-4)
+
+
+@pytest.mark.usefixtures('fingertip_table')
+def test_with_the_telemetry_stopped_the_deepest_pass_is_that_of_the_lowest_fingertip_of_all_openings():
+    states, clock = RecordingEmitter(), MockClock()
+    arm = FakeArm([*BELOW, GRIP_OPEN_M])
+    _, loop = _driven(arm, Guard(DESK), clock, states=states)
+    next(loop)
+    arm.frozen = True
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    next(loop)
+    assert states.emitted[-1][1].guard.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, 0.0), abs=1e-4)
+
+
+@pytest.mark.usefixtures('fingertip_table')
+def test_a_read_that_fails_once_leaves_the_deepest_pass_at_the_opening_read_just_before():
+    states, clock = RecordingEmitter(), MockClock()
+    arm = FakeArm([*BELOW, GRIP_OPEN_M])
+    _, loop = _driven(arm, Guard(DESK), clock, states=states)
+    next(loop)
+    arm.raises = trossen_driver.trossen_arm.RuntimeError('the link dropped one read')
+    clock.advance(0.01)
+    next(loop)
+    assert states.emitted[-1][1].guard.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, 1.0), abs=1e-4)

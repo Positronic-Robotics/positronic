@@ -6,8 +6,10 @@ Needs a working GL context::
 """
 
 import argparse
+import sys
 
 import numpy as np
+from positronic_model_server import termination
 
 import pimm
 from positronic import geom, keys
@@ -81,6 +83,7 @@ def _reset_to_start_pose(conn: EnvConnection, adapter: AbcAdapter, token: dict, 
         assert offset < _START_POSE_TOL, f'{arm} starts the next episode {offset * 1000:.1f} mm from its start pose'
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', default='put_plastic_bottles_in_bin')

@@ -22,8 +22,10 @@ LIBERO box (the env server bootstraps its 3.10 deps via ``uv run --no-project``)
 """
 
 import argparse
+import sys
 
 import numpy as np
+from positronic_model_server import termination
 
 from positronic import geom
 from positronic.simulator.env_server import protocol
@@ -114,6 +116,7 @@ def run_replay(
     return successes / len(episodes)
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description='Replay LIBERO demo episodes through the env server over the socket.')
     parser.add_argument('--fixture', required=True, help='the .npz fixture from make_fixture.py')

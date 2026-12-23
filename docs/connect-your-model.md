@@ -362,8 +362,20 @@ carries one `(H, W, 3)` frame or a `(T, H, W, 3)` stack:
 }
 ```
 
-`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle both
-envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array. A
+A depth image that a client stack sends with `encode_depth` travels as one 16-bit PNG, which keeps
+each value:
+
+```python
+# uint16 depth image (H, W) in millimetres -> msgpack
+{
+    b"__png16__": True,
+    b"data": png_bytes,  # one 16-bit PNG
+}
+```
+
+`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle these
+envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array, and
+each PNG back to a uint16 array. A
 server that does not use it decodes the frames itself, or sets `compress_images=False`.
 
 The session handshake and inference envelopes are defined in the
@@ -473,7 +485,7 @@ endpoint in `--policy.wire`.
 
 ## See Also
 
-- [Offboard Protocol](../positronic/offboard/README.md) – full Protocol v1 specification
+- [Offboard Protocol](../positronic/offboard/README.md) – full protocol specification
 - [Codecs Guide](../positronic/policy/codecs/README.md) – reusable codecs and vendor recipes
 - [Inference Guide](inference.md) – local and remote inference patterns
 - [Training Workflow](training-workflow.md) – training with public datasets
