@@ -7,7 +7,7 @@ import pytest
 import positronic.cfg.embodiment
 from positronic import keys
 from positronic.cfg.hardware import camera
-from positronic.drivers.camera import StereoSource
+from positronic.drivers.camera import StereoSource, ZedDriver
 from positronic.drivers.camera.zed_calibration import DEFAULT_RECTIFICATION, CameraMatrix, Rectification, Resolution
 
 
@@ -215,13 +215,13 @@ def test_the_uvc_driver_refuses_a_depth_mode_and_names_the_setting(monkeypatch: 
         camera.droid_3cam[keys.EXTERIOR_IMAGE].instantiate()
 
 
-@pytest.mark.parametrize('driver', ['sdk', 'uvc'])
+@pytest.mark.parametrize('driver', ZedDriver)
 @pytest.mark.parametrize('cameras', [camera.droid_left, camera.droid_right], ids=['left', 'right'])
 def test_a_right_view_setting_gives_each_exterior_camera_a_right_view_at_640x360(
-    monkeypatch: pytest.MonkeyPatch, cameras: dict[str, cfn.Config], driver: str
+    monkeypatch: pytest.MonkeyPatch, cameras: dict[str, cfn.Config], driver: ZedDriver
 ):
     _sdk_driver(monkeypatch)
-    if driver == 'uvc':
+    if driver is ZedDriver.UVC:
         _uvc_driver(monkeypatch)
     monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, '1')
 

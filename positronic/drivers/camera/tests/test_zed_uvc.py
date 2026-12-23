@@ -7,6 +7,7 @@ import os
 import shutil
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import cv2
@@ -859,6 +860,23 @@ def test_a_camera_fault_goes_to_the_stereo_channel_too(
 RIGHT_SIZE = (640, 360)
 
 
+def _views(
+    camera: zed_uvc.ZedUvcCamera, count: int, before_each_read: Callable[[], None] = lambda: None
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The left view and the right view of each of the first ``count`` frames."""
+    clock, frames = MockClock(), StereoCopies()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        if len(frames.views) >= count:
+            return frames.views
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        assert clock.now() < 1.0, f'fewer than {count} frames in 1 s'
+        before_each_read()
+    raise AssertionError(f'the loop ended before it sent {count} frames')
+
+
 def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_right_view_of_one_grab(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -868,21 +886,16 @@ def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_ri
     for grab, (_, right) in zip(grabs, levels, strict=True):
         grab[:, WIDTH:, 0] = right
     camera, opened = _camera(monkeypatch, grabs[0], right_size=RIGHT_SIZE)
-    clock, frames = MockClock(), StereoCopies()
-    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
-    camera.frame._bind(frames, clock=clock)
 
-    for command in camera.run(StopFlag(), clock):
-        if len(frames.views) == 4:
-            break
-        assert isinstance(command, pimm.Sleep)
-        clock.advance(command.seconds)
+    def next_grab() -> None:
         opened[0].frame = grabs[opened[0].reads % 2]
 
-    assert {(left.shape, right.shape, right.dtype.name) for left, right in frames.views} == {
+    views = _views(camera, 4, next_grab)
+
+    assert {(left.shape, right.shape, right.dtype.name) for left, right in views} == {
         ((HEIGHT, WIDTH, 3), (360, 640, 3), 'uint8')
     }
-    assert [(np.median(left), np.median(right)) for left, right in frames.views] == levels * 2
+    assert [(np.median(left), np.median(right)) for left, right in views] == levels * 2
 
 
 def _spot_frame(raw_point: tuple[int, int]) -> np.ndarray:
@@ -925,12 +938,8 @@ def test_the_right_view_and_the_left_view_are_the_same_with_the_stereo_pairs_on_
     monkeypatch: pytest.MonkeyPatch,
 ):
     noise = np.random.default_rng(0).integers(1, 256, size=(HEIGHT, 2 * WIDTH, 2), dtype=np.uint8)
-    camera, _ = _camera(monkeypatch, noise, right_size=RIGHT_SIZE)
-    clock, frames = MockClock(), StereoCopies()
-    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
-    camera.frame._bind(frames, clock=clock)
-    next(camera.run(StopFlag(), clock))
-    [(left, right)] = frames.views
+    without_pairs, _ = _camera(monkeypatch, noise, right_size=RIGHT_SIZE)
+    left, right = _views(without_pairs, 1)[0]
     with_pairs, _ = _camera(monkeypatch, noise, right_size=RIGHT_SIZE)
     alone, _ = _camera(monkeypatch, noise)
 
