@@ -4462,7 +4462,9 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
 
 
 @needs_arm_model
-def test_a_slide_of_the_guard_keeps_each_joint_in_the_range_that_the_driver_clamps_targets_to(monkeypatch):
+def test_a_slide_of_the_guard_keeps_each_joint_in_the_range_that_the_driver_clamps_targets_to(
+    monkeypatch: pytest.MonkeyPatch,
+):
     built = _built_arm(monkeypatch, guard=Guard())
     margin = built.kwargs['joint_limit_margin']
     joints = [link for link in built.kwargs['arm_model'].chain.links if link.joint >= 0]
