@@ -8,17 +8,130 @@ on:
     branches:
       - main
 
+# A new push to a pull request cancels the run of the push before it. A group on the ref would also cancel a queued run
+# on main, so each run on main has a group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # A pull request runs only the jobs that its changed files can affect. A push to main runs every job.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
+      dependencies: ${{ github.event_name != 'pull_request' || steps.filter.outputs.dependencies == 'true' }}
+      evals: ${{ github.event_name != 'pull_request' || steps.filter.outputs.evals == 'true' }}
+      model-server: ${{ github.event_name != 'pull_request' || steps.filter.outputs.model-server == 'true' }}
+      yam: ${{ github.event_name != 'pull_request' || steps.filter.outputs.yam == 'true' }}
+    steps:
+      - id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            code:
+              # In the default `some` mode, this pattern matches each file that is not Markdown.
+              - '!**/*.md'
+              # The Markdown that a package build or a test reads.
+              - README.md
+              - '*/README.md'
+              - CODE_RULES.md
+              - client/**
+              - docs/submit-a-policy-image.md
+              - positronic/cli/examples/**
+            dependencies: &dependencies
+              - '**/pyproject.toml'
+              - uv.lock
+              - .github/workflows/unit-test.yaml
+            evals:
+              - *dependencies
+              - evals/**
+              - vocabulary/**
+            model-server:
+              - *dependencies
+              - wire/**
+              - model_server/**
+              - positronic/vendors/gr00t/**
+              - utilities/check_model_server_package.py
+            yam:
+              - *dependencies
+              - positronic/drivers/roboarm/**
+              - positronic/drivers/faults.py
+              - positronic/drivers/utils.py
+              - positronic/assets/i2rt_yam/**
+              - positronic/cfg/hardware/roboarm.py
+              - positronic/cfg/embodiment.py
+              - positronic/cfg/eval/real/yam.py
+
+  # Pull requests run Python 3.13 on Ubuntu split across two balanced shards, skipping the five YAM test files
+  # (which `yam` and `yam-harness` run when roboarm files change). Pushes to main run the full matrix below.
+  core-pr:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run tests (shard ${{ matrix.shard }}/2)
+        env:
+          PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
+        run: >-
+          uv run --locked python -m utilities.shard_tests --shards 2 --shard ${{ matrix.shard }}
+          --ignore positronic/drivers/roboarm/tests/test_yam.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_guard.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_harness.py
+          --ignore positronic/drivers/roboarm/tests/test_yam_clearance.py
+          -- --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
+          --enforce-time-budget --time-budget-runner=github-ubuntu
+          --time-budget-report=test-evidence/timings.json --junitxml=test-evidence/tests.xml
+
+      # The name carries the attempt, so a rerun keeps the files of each earlier attempt.
+      - name: Keep the test timings and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-pr-tests-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard }}
+          path: test-evidence/
+          if-no-files-found: warn
+
+      - name: Run Dream adapter tests with the SDK
+        if: matrix.shard == 0
+        run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests/test_server.py
+
   core:
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
+        runner: [github-ubuntu]
         python: ['3.11', '3.12', '3.13']
         include:
-          - {os: macos-latest, python: '3.13'}
+          - {os: macos-latest, runner: github-macos, python: '3.13'}
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -35,9 +148,58 @@ jobs:
       - name: Run tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest
+        # A hung test fails at 300 s; at 240 s faulthandler dumps each stack, also when a hang blocks that signal.
+        # The report lists the 30 slowest test phases of 30 s or more.
+        run: >-
+          uv run pytest --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
+          --enforce-time-budget --time-budget-runner=${{ matrix.runner }}
+          --time-budget-report=test-evidence/timings.json --junitxml=test-evidence/tests.xml
 
+      # The name carries the attempt, so a rerun keeps the files of each earlier attempt.
+      - name: Keep the test timings and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-tests-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-py${{ matrix.python }}
+          path: test-evidence/
+          if-no-files-found: warn
+
+      - name: Run Dream adapter tests with the SDK
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests/test_server.py
+
+
+  # Random commands and chain faults through the YAM driver, judged by the independent Menagerie YAM model.
+  yam-harness:
+    needs: changes
+    if: needs.changes.outputs.yam == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run the YAM harness
+        env:
+          YAM_HARNESS_CASES: 100
+          YAM_PAIR_CASES: 20
+        run: >-
+          uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
+          positronic/drivers/roboarm/tests/test_yam_guard.py
+          positronic/drivers/roboarm/tests/test_yam_clearance.py
+          positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
   gstreamer:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -99,6 +261,8 @@ jobs:
         run: uv run pytest positronic/dataset/tests/test_gst_video.py
 
   packaging:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -117,6 +281,8 @@ jobs:
 
   # The evals install with no positronic and no client, and their tests pass in that environment.
   evals-packaging:
+    needs: changes
+    if: needs.changes.outputs.evals == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -135,9 +301,11 @@ jobs:
           uv venv --python ${{ matrix.python }} /tmp/evals-package
           uv pip install --python /tmp/evals-package --find-links /tmp/evals-wheels positronic-evals pytest
       - name: Run the package tests
-        run: /tmp/evals-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib evals/positronic_evals/tests
+        run: /tmp/evals-package/bin/python -I -m pytest --noconftest -p no:cacheprovider -c /dev/null --import-mode=importlib evals/positronic_evals/tests
 
   model-server-packaging:
+    needs: changes
+    if: needs.changes.outputs.model-server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -165,9 +333,11 @@ jobs:
       - name: Install test tools and run package tests
         run: |
           uv pip install --python /tmp/model-package pytest
-          /tmp/model-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib model_server/positronic_model_server/tests
+          /tmp/model-package/bin/python -I -m pytest --noconftest -p no:cacheprovider -c /dev/null --import-mode=importlib model_server/positronic_model_server/tests
 
   lerobot:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -189,6 +359,8 @@ jobs:
         run: uv run pytest positronic/vendors/lerobot_0_3_3/tests
 
   lerobot-latest:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -209,22 +381,56 @@ jobs:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         run: uv run pytest positronic/vendors/lerobot/tests
 
+  lerobot-0-7:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked --extra lerobot_0_7
+
+      - name: Run lerobot vendor tests
+        env:
+          PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
+        run: uv run pytest positronic/vendors/lerobot_0_7/tests
+
   llm:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       matrix:
-        extra: [llm, llm-openai]
+        include:
+          # The `llm` extra alone keeps the default deselection of the tests that need the SDK of a provider.
+          - {name: llm, extras: --extra llm, select: not extra}
+          - {name: llm-openai-anthropic, extras: --extra llm-openai --extra llm-anthropic, select: ''}
+    name: llm (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
       - run: uv venv --python 3.11
-      - run: uv sync --locked --extra ${{ matrix.extra }}
-      - run: uv run --no-sync pytest positronic/vendors/llm/tests
+      - run: uv sync --locked ${{ matrix.extras }}
+      - run: >-
+          uv run --no-sync pytest -m '${{ matrix.select }}'
+          positronic/vendors/llm/tests/test_client.py positronic/vendors/llm/tests/test_policy.py
+          positronic/vendors/llm/tests/test_rollout.py positronic/vendors/llm/tests/test_server.py
 
   openpi:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -243,9 +449,11 @@ jobs:
       - name: Run openpi vendor tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest positronic/vendors/openpi/tests
+        run: uv run pytest positronic/vendors/openpi/tests/test_server.py
 
   molmoact2:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -264,10 +472,12 @@ jobs:
       - name: Run molmoact2 vendor tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest positronic/vendors/molmoact2/tests
+        run: uv run pytest positronic/vendors/molmoact2/tests/test_policy.py positronic/vendors/molmoact2/tests/test_server.py
 
   yam:
     # The YAM driver reads private members of i2rt's chain; this job runs its tests against the pinned i2rt
+    needs: changes
+    if: needs.changes.outputs.yam == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -283,12 +493,17 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra yam
 
+      # `-m ''` also selects the tests marked `extra`, which the default run deselects.
       - name: Run YAM driver tests against i2rt
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest positronic/drivers/roboarm/tests/test_yam.py
+        run: >-
+          uv run pytest -m '' positronic/drivers/roboarm/tests/test_yam.py
+          positronic/drivers/roboarm/tests/test_yam_motor_registers.py
 
   lockfile-portability:
+    needs: changes
+    if: needs.changes.outputs.dependencies == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -304,10 +519,22 @@ jobs:
       - name: Set up Python
         run: uv venv --python ${{ matrix.python }}
       - name: uv sync --locked succeeds on ${{ matrix.os }} (py${{ matrix.python }})
-        run: uv sync --locked
+        # The macOS runner can lose DNS for longer than the retries of uv last.
+        # Only a network error gets a new attempt, so a lock that does not resolve fails at once.
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if uv sync --locked 2>&1 | tee uv-sync.log; then exit 0; fi
+            grep -qE 'dns error|error sending request for url' uv-sync.log || exit 1
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "::warning::uv sync --locked got a network error on attempt $attempt. It tries again in 60 s."
+            sleep 60
+          done
 
   install-without-compiler:
     # The guides install with `uv tool install` on a machine that may have no C compiler and no X libraries.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     container: debian:bookworm-slim
     timeout-minutes: 20

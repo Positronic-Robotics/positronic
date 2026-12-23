@@ -472,3 +472,72 @@ with self._write_lock:  # one keyed UPDATE; it keeps a board built from newer ro
         (board, seen, board_id, seen),
     )
 ```
+
+### second-source
+
+Don't give a value or a decision a second source, and choose between the sources with a precedence rule or a
+fallback. Give it one owner: the party that has the information. Route every reader to that owner, and delete the
+old source.
+
+Two sources go out of step the first time only one of them is set. The precedence rule is a branch that every
+reader must know. The old path stays alive after nothing needs it. The same holds for a decision across a
+boundary: the side that has the information decides, and the other side passes the data through.
+
+```python
+# Bad: the harness chooses between two sources of one instruction
+def _instruction(self, task):
+    return self._goal if self._goal is not None else task.instruction
+
+# Good: the run connects one source, and the harness reads one receiver
+world.connect(instruction_source, harness.instruction)
+```
+
+### widened-contract
+
+Don't widen a shared contract for one feature. A shared contract is a base class, a protocol or a core dataclass.
+Build the feature from what the contract already offers: a parameter of an existing implementation, a composition
+of existing implementations, or a transport that exists. Widen the contract only when each implementer has a real
+answer, and state the new member in the contract's docs.
+
+A method on a base class is a question that each subclass must answer and each reader must keep in mind. A class
+for one variant copies its sibling and drifts from it.
+
+```python
+# Bad: a class for one arm count, which copies the one-arm codec
+class BimanualCartesianAction(CommandsPathCodec): ...
+
+# Good: the one-arm codec takes the arm as a parameter, and two of them compose
+AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_suffix='right')
+```
+
+### embodiment-bound-logic
+
+Don't put driver or kinematics logic in the code of one embodiment — an arm, a gripper, a rig or a
+simulator — unless a hardware difference that no config value can express needs it there. Joint limits,
+speed and acceleration caps, IK, guards, collision checks and motion planning go in the shared
+cross-embodiment code. Look in the shared kinematics library (`shared-kinematics`) first, then in the shared
+driver modules, and add what is missing there. Every other difference between two embodiments is a config
+value.
+
+Logic that stays in the code of one embodiment names the hardware difference it serves. A jog that stops
+when the arm cannot follow its line goes in shared code: every arm whose IK returns the closest reachable
+pose needs it. A joint speed cap goes in shared code too, and each embodiment sets only its own numbers.
+
+The code of one embodiment holds only its hardware interface, its kinematic tables, the values of its real
+limits and the constants calibrated on that hardware. A threshold or a constant in that code says why it is
+specific to that embodiment. If it cannot, it belongs in shared code or in config. `installation-constant`
+decides whether the value is a constant at all.
+
+When a change or a review finds logic that two embodiments could share, propose to move it into shared
+code. Move it in the change when the move is small, else open a ticket.
+
+```python
+# Bad: one arm's driver ramps its own joints with its own caps
+class YamArm:
+    _MAX_JOINT_SPEED_RAD_S = np.pi
+
+    def step_toward(self, target): ...  # a ramp and a brake that only this arm uses
+
+# Good: the shared limiter steps every arm, and the arm config holds only the numbers
+limiter = sk.RateLimiter(sk.RateLimits(max_speed=motion.speed, max_accel=motion.accel, ...))
+```

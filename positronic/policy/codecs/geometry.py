@@ -13,8 +13,6 @@ from positronic.policy import training
 
 from .base import Codec, CommandsPathCodec
 
-_QUAT = geom.Rotation.Representation.QUAT
-
 
 class ChangeEEFrame(CommandsPathCodec):
     """Convert poses between a site of the embodiment's model and the frame the policy speaks.
@@ -46,9 +44,9 @@ class ChangeEEFrame(CommandsPathCodec):
 
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
-        # A wire spec carries the frame as ``site`` and a ``[tx,ty,tz,qw,qx,qy,qz]`` ``transform`` vector.
-        offset = geom.Transform3D.from_vector(np.asarray(args.pop('transform'), dtype=np.float64), _QUAT)
-        return super().from_spec_args(frame=EEFrame(site=args.pop('site'), offset=offset), **args)
+        # A wire spec carries the frame as ``site`` and, as ``transform``, the ``offset`` vector of ``EEFrame``.
+        frame = EEFrame.model_validate({'site': args.pop('site'), 'offset': args.pop('transform')})
+        return super().from_spec_args(frame=frame, **args)
 
     def _moved(self, data: Mapping[str, Any], transform: geom.Transform3D) -> dict[str, Any]:
         return {key: change_frame(data[key], transform) for key in self._keys if key in data}
@@ -74,14 +72,11 @@ class ChangeEEFrame(CommandsPathCodec):
 
     def to_spec(self):
         # Lists, not tuples, so the spec is identical before and after a wire round-trip.
+        frame = self._frame.model_dump(mode='json')
         return {
             NAME: self.WIRE_NAME,
             VERSION: self.WIRE_VERSION,
-            ARGS: {
-                'site': self._frame.site,
-                'transform': self._frame.offset.as_vector(_QUAT).tolist(),
-                'keys': list(self._keys),
-            }
+            ARGS: {'site': frame['site'], 'transform': frame['offset'], 'keys': list(self._keys)}
             | self._commands_path_args(),
         }
 

@@ -1,21 +1,31 @@
 """What a roboarena policy sends a server, and what it makes of the answer."""
 
+import hashlib
 import threading
 import time
+from collections.abc import Generator
 from socket import create_server
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from positronic_model_server.serialization import serialize
+from positronic_model_server.serialization import deserialize, serialize
 from positronic_wire.roboarena import RoboarenaAddress
 from positronic_wire.wire import ConnectRefused
+from websockets.sync.server import ServerConnection, serve
 
+from pimm.time import Time
 from positronic import keys as rig
 from positronic.drivers.roboarm import RobotStatus
+from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
+from positronic.eval import InferenceCharge
+from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import RoboarenaClient
 from positronic.policy.codecs import ACTION
-from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.episode_log import EpisodeLog
+from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
+from positronic.policy.keys import CallLog
 from positronic.vendors.dreamzero import roboarena as wire
 from positronic.vendors.dreamzero import roboarena_policy
 
@@ -43,6 +53,7 @@ ADDRESS = RoboarenaAddress('a-server-host', 8000)
 
 # A connect deadline far inside the client's own handshake wait, and what a wall-clock test grants past it.
 CONNECT_DEADLINE_S = 0.5
+INFER_TIMEOUT_S = 0.5
 DEADLINE_SLACK_S = 2.0
 
 # The episode clock's reading when a test starts: a machine up for about fourteen days, in `time.monotonic()`
@@ -92,9 +103,10 @@ class FakeClient(RoboarenaClient):
         self.chunk = chunk
         self.sent = []
 
-    def infer(self, observation):
+    def infer_reply(self, observation):
         self.sent.append(observation)
-        return {roboarena_policy.ACTIONS_FIELDS[0]: self.chunk}
+        answer = {roboarena_policy.ACTIONS_FIELDS[0]: self.chunk}
+        return Reply(answer, serialize(answer))
 
 
 class Clock:
@@ -114,14 +126,18 @@ class HeldClient(FakeClient):
         super().__init__(chunk)
         self.released = threading.Event()
 
-    def infer(self, observation):
+    def infer_reply(self, observation):
         self.released.wait()
-        return super().infer(observation)
+        return super().infer_reply(observation)
 
 
-def endpoint_over(client, config=None):
-    """The inference one episode submits, built the way the policy builds it."""
-    return roboarena_policy.RoboarenaEndpoint(client, announced() if config is None else config)
+def endpoint_over(client, config=None, runtime=None, connection_lock=None):
+    """The inference one episode submits, built the way the policy builds it, on `runtime` or on one with no log."""
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE) if runtime is None else runtime
+    connection_lock = threading.Lock() if connection_lock is None else connection_lock
+    return roboarena_policy.RoboarenaEndpoint(
+        runtime, client, announced() if config is None else config, connection_lock
+    )
 
 
 def start_stack(client, clock: Clock):
@@ -129,8 +145,10 @@ def start_stack(client, clock: Clock):
 
     Built through `local_stack` rather than here, so the test runs the stack a run executes.
     """
-    runtime = Executor(clock, simulated=True, charge_inference_time=False)
-    run = runtime.start(roboarena_policy.local_stack(ANNOUNCED), endpoint_over(client, ANNOUNCED))
+    runtime = Executor(clock, simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(
+        roboarena_policy.local_stack(ANNOUNCED, binarize_grip=True), endpoint_over(client, ANNOUNCED, runtime)
+    )
     return runtime, run
 
 
@@ -180,7 +198,7 @@ def play(chunk_rows: int) -> list[tuple[int, dict]]:
 
 def websocket_answering(*replies):
     """A websocket that gives each of `replies` in turn."""
-    return MagicMock(**{'recv.side_effect': list(replies)})
+    return MagicMock(close_timeout=10.0, **{'recv.side_effect': list(replies)})
 
 
 class TestWhatTheServerAsksFor:
@@ -298,6 +316,24 @@ class TestOneInference:
         assert [entry[ACTION].tolist() for entry in answered] == [one.tolist()]
 
 
+@pytest.fixture
+def silent_after_announcing() -> Generator[int]:
+    """A port whose roboarena server announces `ANNOUNCED` on each connection and then sends nothing."""
+    stop = threading.Event()
+
+    def announce_and_go_silent(connection: ServerConnection) -> None:
+        connection.send(serialize(ANNOUNCED))
+        stop.wait()
+
+    with serve(announce_and_go_silent, 'localhost', 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield server.socket.getsockname()[1]
+        stop.set()
+        server.shutdown()
+    thread.join(timeout=10.0)
+
+
 class TestTheWire:
     # rules-allow: hardcoded-keys — the wire's own spelling, held independent of the code under test
     @pytest.mark.parametrize('field', ['actions', 'action'])
@@ -308,6 +344,24 @@ class TestTheWire:
         with patch('positronic_wire.roboarena.connect', return_value=websocket):
             client.connect()
             assert len(endpoint_over(client)(encoded())) == 32
+
+    # rules-allow: hardcoded-keys — the wire's own spelling, held independent of the code under test
+    def test_a_server_charge_costs_the_infer_time_that_the_reply_states(self):
+        reply = {'actions': np.zeros((32, 8), dtype=np.float32), 'server_timing': {'infer_ms': 125.0}}
+        websocket = websocket_answering(serialize(ANNOUNCED), serialize(reply))
+        client = RoboarenaClient(ADDRESS.host, ADDRESS.port)
+        now = [0]
+        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.SERVER)
+        try:
+            with patch('positronic_wire.roboarena.connect', return_value=websocket):
+                client.connect()
+                answer = cast(_UnchargedAnswer, runtime.submit(endpoint_over(client), encoded()))
+                assert len(answer.call.result(timeout=5)) == 32
+            now[0] = 125_000_000
+            assert answer.done()
+            assert answer.elapsed_sec == pytest.approx(0.125)
+        finally:
+            runtime.close()
 
     def test_a_reply_with_no_chunk_names_the_keys_it_carried(self):
         websocket = websocket_answering(serialize(ANNOUNCED), serialize({'status': 'ok'}))
@@ -335,7 +389,7 @@ class TestTheWire:
 
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
-                runtime = Executor(Clock(), simulated=True, charge_inference_time=False)
+                runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
                 run = runtime.start(policy)
                 runtime.close()
                 run.close()
@@ -348,7 +402,7 @@ class TestTheWire:
         policy = roboarena_policy.RoboarenaPolicy(ADDRESS, headers)
 
         with patch('positronic_wire.roboarena.connect', return_value=websocket_answering(serialize(ANNOUNCED))) as dial:
-            runtime = Executor(Clock(), simulated=True, charge_inference_time=False)
+            runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
             run = runtime.start(policy)
             runtime.close()
             run.close()
@@ -362,9 +416,27 @@ class TestTheWire:
             policy = roboarena_policy.RoboarenaPolicy(address, connect_deadline=CONNECT_DEADLINE_S)
             started = time.monotonic()
             with pytest.raises(ConnectRefused):
-                Executor(Clock(), simulated=True, charge_inference_time=False).start(policy)
+                Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
 
         assert time.monotonic() - started < CONNECT_DEADLINE_S + DEADLINE_SLACK_S
+
+    def test_a_server_that_stops_answering_fails_the_call_by_the_policy_s_infer_timeout(self, silent_after_announcing):
+        """The server announces its config and then answers nothing, as a server whose machine went away does."""
+        address = RoboarenaAddress('localhost', silent_after_announcing)
+        policy = roboarena_policy.RoboarenaPolicy(address, infer_timeout=INFER_TIMEOUT_S)
+        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+        run = runtime.start(policy)
+        started = time.monotonic()
+        try:
+            run.send(rig_observation())
+            runtime.wait(timeout_sec=INFER_TIMEOUT_S + DEADLINE_SLACK_S)
+            with pytest.raises(TimeoutError):
+                run.send(rig_observation())
+        finally:
+            runtime.close()
+            run.close()
+
+        assert time.monotonic() - started < INFER_TIMEOUT_S + DEADLINE_SLACK_S
 
     def test_each_episode_builds_its_stack_from_the_config_its_own_connection_announced(self, monkeypatch):
         """A server restarted between two episodes may announce another resolution."""
@@ -372,7 +444,7 @@ class TestTheWire:
         sockets = [websocket_answering(serialize(config)) for config in (ANNOUNCED, second)]
         built = []
 
-        def record(config):
+        def record(config, *_):
             built.append(config)
             raise StopRun
 
@@ -382,9 +454,36 @@ class TestTheWire:
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
                 with pytest.raises(StopRun):
-                    Executor(Clock(), simulated=True, charge_inference_time=False).start(policy)
+                    Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
 
         assert [config[wire.RESOLUTION] for config in built] == [[180, 320], [144, 256]]
+
+
+def played_grip(policy, grip: float) -> float:
+    """The grip target of the first command that `policy` plays from a chunk whose every row grips at `grip`."""
+    chunk = np.zeros((32, FRANKA_JOINTS_GRIP_WIDTH), dtype=np.float32)
+    chunk[:, -1] = grip
+    websocket = websocket_answering(serialize(ANNOUNCED), serialize({roboarena_policy.ACTIONS_FIELDS[0]: chunk}))
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+    with patch('positronic_wire.roboarena.connect', return_value=websocket):
+        run = runtime.start(policy)
+        try:
+            run.send(rig_observation())
+            wait_for_answer(runtime)
+            return run.send(rig_observation()).commands[rig.TARGET_GRIP]
+        finally:
+            runtime.close()
+            run.close()
+
+
+class TestTheGrip:
+    @pytest.mark.parametrize(('grip', 'target'), [(0.7, 1.0), (0.51, 1.0), (0.5, 0.0), (0.2, 0.0)])
+    def test_the_gripper_closes_above_half_and_opens_at_or_below_it(self, grip, target):
+        assert played_grip(roboarena_policy.RoboarenaPolicy(ADDRESS), grip) == target
+
+    def test_a_policy_that_does_not_binarize_plays_the_grip_that_the_server_answered(self):
+        policy = roboarena_policy.RoboarenaPolicy(ADDRESS, binarize_grip=False)
+        assert played_grip(policy, 0.7) == pytest.approx(0.7)
 
 
 class StopRun(Exception):
@@ -445,3 +544,93 @@ class TestTheStack:
 
         assert len(client.sent) == 1
         assert rig.ROBOT_COMMAND in step.commands
+
+
+def logged_episode(websocket, drive) -> dict[str, list]:
+    """Run `drive(runtime, run)` in one episode of a policy whose server talks over `websocket`.
+
+    Returns the values of each series that the episode logged.
+    """
+    log = EpisodeLog(lambda: Time(world=0))
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE, log=log)
+    with patch('positronic_wire.roboarena.connect', return_value=websocket):
+        run = runtime.start(roboarena_policy.RoboarenaPolicy(ADDRESS))
+        try:
+            drive(runtime, run)
+        finally:
+            runtime.close()
+            run.close()
+    series: dict[str, list] = {}
+    log.close()
+    log.drain(lambda name, value, _time: series.setdefault(name, []).append(value))
+    assert log.dropped == log.rejected == {}
+    return series
+
+
+def call(series: dict[str, list], key: str) -> list:
+    return series[f'{CallLog.NAME}.{key}']
+
+
+class TestTheCallLog:
+    # rules-allow: hardcoded-keys — the wire's own spelling, held independent of the code under test
+    def test_a_call_records_its_times_the_answer_as_carried_and_a_digest_of_the_request(self):
+        answer = serialize({'actions': np.zeros((32, 8), dtype=np.float32), 'server_timing': {'infer_ms': 125.0}})
+        websocket = websocket_answering(serialize(ANNOUNCED), answer)
+
+        def one_call(runtime, run):
+            run.send(rig_observation())
+            wait_for_answer(runtime)
+
+        series = logged_episode(websocket, one_call)
+
+        assert call(series, CallLog.SENT_NS) == call(series, CallLog.ANSWERED_NS) == [UPTIME_NS]
+        assert call(series, CallLog.SERVED_MS) == [125.0]
+        assert call(series, CallLog.ELAPSED_MS)[0] >= 0
+        assert call(series, CallLog.ANSWER) == [answer]
+        sent = deserialize(websocket.send.call_args.args[0])
+        request = deserialize(call(series, CallLog.REQUEST)[0])
+        assert set(request) == REQUIRED
+        for camera in REQUIRED - {wire.JOINT_POSITION, wire.GRIPPER_POSITION, wire.PROMPT}:
+            sha256 = hashlib.sha256(serialize(sent[camera])).hexdigest()
+            assert request[camera] == {CallLog.SHAPE: [180, 320, 3], CallLog.SHA256: sha256}
+        np.testing.assert_array_equal(request[wire.JOINT_POSITION], sent[wire.JOINT_POSITION])
+        assert request[wire.PROMPT] == sent[wire.PROMPT]
+        assert f'{CallLog.NAME}.{CallLog.ERROR}' not in series
+        assert f'{CallLog.NAME}.{CallLog.ID}' not in series
+
+    def test_a_call_that_fails_records_its_error_and_no_answer(self):
+        websocket = websocket_answering(serialize(ANNOUNCED), 'CUDA out of memory')
+
+        def failed_call(runtime, run):
+            run.send(rig_observation())
+            runtime.wait(timeout_sec=5)
+            with pytest.raises(RuntimeError, match='CUDA out of memory'):
+                run.send(rig_observation())
+
+        series = logged_episode(websocket, failed_call)
+
+        assert call(series, CallLog.SENT_NS) == [UPTIME_NS]
+        assert 'CUDA out of memory' in call(series, CallLog.ERROR)[0]
+        assert f'{CallLog.NAME}.{CallLog.ANSWER}' not in series
+
+    def test_a_call_holds_the_connection_only_for_its_round_trip(self):
+        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+        connection_lock = threading.Lock()
+        client = FakeClient(np.zeros((32, 8), dtype=np.float32))
+        held = {'round_trip': [], 'record': []}
+        answer = client.infer_reply
+
+        def round_trip(message):
+            held['round_trip'].append(connection_lock.locked())
+            return answer(message)
+
+        def record(*_):
+            held['record'].append(connection_lock.locked())
+
+        with (
+            patch.object(client, 'infer_reply', side_effect=round_trip),
+            patch.object(runtime, 'record', side_effect=record),
+        ):
+            endpoint_over(client, ANNOUNCED, runtime, connection_lock)(encoded())
+
+        assert held == {'round_trip': [True], 'record': [False]}

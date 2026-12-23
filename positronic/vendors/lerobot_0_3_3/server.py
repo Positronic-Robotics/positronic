@@ -143,10 +143,11 @@ COMMANDS = {
     'joints_ik_sim': serve.override(model=act_model, pipeline=joints_ik_sim),
     'ee_flip': serve.override(model=act_model, pipeline=ee_flip),
     'phail': serve.override(
-        model=act_model.override(checkpoints_dir='s3://checkpoints/phail_unified/lerobot/270226-ee/'), pipeline=phail
+        model=act_model.override(checkpoints_dir='s3://store@checkpoints/phail_unified/lerobot/270226-ee/'),
+        pipeline=phail,
     ),
     'sim_stack': serve.override(
-        model=act_model.override(checkpoints_dir='s3://checkpoints/sim_stack/lerobot/230226-ee/'),
+        model=act_model.override(checkpoints_dir='s3://store@checkpoints/sim_stack/lerobot/230226-ee/'),
         pipeline=ee_flip.override(ee_frame=codecs.panda_hand_frame),
     ),
     'demo': serve.override(

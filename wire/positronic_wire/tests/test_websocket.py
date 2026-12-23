@@ -1,23 +1,42 @@
 """The client side of the websocket wire."""
 
 import dataclasses
+import datetime
 import errno
+import ipaddress
 import json
 import socket
 import ssl
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from positronic_wire import websocket, wire
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from positronic_wire import roboarena, websocket, wire
 from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidMessage, InvalidStatus
+from websockets.exceptions import (
+    ConnectionClosedError,
+    InvalidHandshake,
+    InvalidMessage,
+    InvalidProxyMessage,
+    InvalidProxyStatus,
+    InvalidStatus,
+)
 from websockets.http11 import Response
-from websockets.sync.client import connect
+from websockets.sync.client import connect, unix_connect
+from websockets.sync.connection import Connection
 from websockets.sync.server import serve
 from websockets.utils import accept_key
 
@@ -67,6 +86,8 @@ def test_a_non_101_answer_to_the_upgrade_says_what_the_server_is(status, refusal
         (ssl.SSLCertVerificationError('unknown issuer'), wire.Refusal.FINAL),
         (socket.gaierror(socket.EAI_NONAME, 'Name or service not known'), wire.Refusal.FINAL),
         (socket.gaierror(socket.EAI_NODATA, 'No address associated with hostname'), wire.Refusal.FINAL),
+        (InvalidProxyStatus(Response(502, 'Bad Gateway', Headers())), wire.Refusal.SILENT),
+        (InvalidProxyMessage('did not receive a valid HTTP response from proxy'), wire.Refusal.SILENT),
     ],
 )
 def test_a_handshake_that_does_not_open_is_a_refusal_naming_the_url(raised, refusal):
@@ -106,6 +127,110 @@ def test_a_dial_negotiates_no_deflate_with_a_server_that_offers_it():
             connection.close()
         server.shutdown()
     assert negotiated == [[]]
+
+
+# A short ping interval, and a short stand-in for the library's default pong timeout.
+_FAST_PING_S = 0.02
+_LIBRARY_PONG_TIMEOUT_S = 0.05
+# The ping interval of the websockets library where a dial gives none.
+_LIBRARY_PING_INTERVAL_S = 20.0
+# How many pings the server reads, and answers none of, before it answers the call: more than the library's timeout.
+_UNANSWERED_PINGS = 6
+# How long the server counts pings after a late pong: ten ping intervals.
+_COUNT_WINDOW_S = 10 * _FAST_PING_S
+_PONG_OPCODE = 0xA
+_PING_OPCODE = 0x9
+_CLOSE_OPCODE = 0x8
+_BINARY_OPCODE = 0x2
+_FINAL_FRAME = 0x80
+_ANSWER = b'answer'
+
+
+def _read_frame(conn: socket.socket) -> tuple[int, bytes] | None:
+    """Read one masked client frame and return its opcode and payload, or None when the client closed the connection."""
+    head = conn.recv(2, socket.MSG_WAITALL)
+    if len(head) < 2:
+        return None
+    length = head[1] & 0x7F
+    if length >= 126:
+        length = int.from_bytes(conn.recv(2 if length == 126 else 8, socket.MSG_WAITALL), 'big')
+    mask = conn.recv(4, socket.MSG_WAITALL)
+    masked = conn.recv(length, socket.MSG_WAITALL) if length else b''
+    return head[0] & 0x0F, bytes(byte ^ mask[i % 4] for i, byte in enumerate(masked))
+
+
+def _next_ping(conn: socket.socket) -> bytes | None:
+    """The payload of the next ping, or None when the client closed the session."""
+    while (frame := _read_frame(conn)) is not None and frame[0] != _CLOSE_OPCODE:
+        if frame[0] == _PING_OPCODE:
+            return frame[1]
+    return None
+
+
+def _send_answer(conn: socket.socket) -> None:
+    conn.sendall(bytes([_FINAL_FRAME | _BINARY_OPCODE, len(_ANSWER)]) + _ANSWER)
+
+
+def _answer_after_unanswered_pings(conn: socket.socket) -> None:
+    """Open the session, read pings and answer none of them, then send one message."""
+    _answer_the_upgrade(conn)
+    for _ in range(_UNANSWERED_PINGS):
+        if _next_ping(conn) is None:
+            return
+    _send_answer(conn)
+
+
+def _pong_late_then_count_pings(counted: list[int]) -> Callable[[socket.socket], None]:
+    """A server that answers the first ping only after two more, then counts the pings of the next window."""
+
+    def handler(conn: socket.socket) -> None:
+        _answer_the_upgrade(conn)
+        late = _next_ping(conn)
+        if late is None or _next_ping(conn) is None or _next_ping(conn) is None:
+            return
+        conn.sendall(bytes([_FINAL_FRAME | _PONG_OPCODE, len(late)]) + late)
+        pings, window_ends = 0, time.monotonic() + _COUNT_WINDOW_S
+        while time.monotonic() < window_ends and _next_ping(conn) is not None:
+            pings += 1
+        counted.append(pings)
+        _send_answer(conn)
+
+    return handler
+
+
+@pytest.fixture
+def pinging_fast(monkeypatch) -> None:
+    """Sessions that the wire dials ping every ``_FAST_PING_S``, and the library's pong timeout is short."""
+
+    def connect_pinging_fast(url: str, **settings: Any) -> Connection:
+        settings.setdefault('ping_timeout', _LIBRARY_PONG_TIMEOUT_S)
+        if settings.get('ping_interval', _LIBRARY_PING_INTERVAL_S) is not None:
+            settings['ping_interval'] = _FAST_PING_S
+        return connect(url, **settings)
+
+    monkeypatch.setattr(websocket, 'connect', connect_pinging_fast)
+    monkeypatch.setattr(websocket.WebsocketClientWire, 'PING_INTERVAL_S', _FAST_PING_S)
+
+
+def _dial_and_receive(handler: Callable[[socket.socket], None]) -> bytes:
+    host, port = _served(handler)
+    connection = _WEBSOCKET.dial(_at(host, port), None, 5.0)
+    try:
+        return connection.recv(timeout=5.0)
+    finally:
+        connection.close(timeout=0.1)
+
+
+@pytest.mark.usefixtures('pinging_fast')
+def test_a_session_whose_server_answers_no_ping_stays_open():
+    assert _dial_and_receive(_answer_after_unanswered_pings) == _ANSWER
+
+
+@pytest.mark.usefixtures('pinging_fast')
+def test_a_pong_later_than_the_ping_interval_keeps_the_pings_at_their_interval():
+    counted: list[int] = []
+    assert _dial_and_receive(_pong_late_then_count_pings(counted)) == _ANSWER
+    assert counted and counted[0] <= 2 * _COUNT_WINDOW_S / _FAST_PING_S
 
 
 @pytest.fixture
@@ -458,7 +583,7 @@ def test_a_name_lookup_that_fails_reads_as_a_dial_reads_it(errno_, refusal, monk
     def failed_lookup(*_args, **_kwargs):
         raise socket.gaierror(errno_, 'lookup failed')
 
-    monkeypatch.setattr(socket, 'getaddrinfo', failed_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': failed_lookup})))
     assert _refusal_of_keepalive(_at('a-host.example', 8000), 2.0) is refusal
     assert _WEBSOCKET.probe(_at('a-host.example', 8000), None, 2.0) is refusal
 
@@ -468,7 +593,7 @@ def test_a_name_lookup_that_outlasts_the_timeout_is_no_answer_in_time(monkeypatc
         time.sleep(3.0)
         raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
 
-    monkeypatch.setattr(socket, 'getaddrinfo', slow_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': slow_lookup})))
     started = time.monotonic()
     assert _refusal_of_keepalive(_at('slow.example', 8000), 0.3) is wire.Refusal.SILENT
     assert _WEBSOCKET.probe(_at('slow.example', 8000), None, 0.3) is wire.Refusal.SILENT
@@ -477,8 +602,11 @@ def test_a_name_lookup_that_outlasts_the_timeout_is_no_answer_in_time(monkeypatc
 
 def test_one_timeout_covers_every_address_a_name_resolves_to(dropping, monkeypatch):
     """``socket.create_connection`` gives each address the whole timeout; four would take four times as long."""
-    resolved = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', dropping)] * 4
-    monkeypatch.setattr(socket, 'getaddrinfo', lambda *_args, **_kwargs: resolved)
+
+    def four_records(*_args, **_kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', dropping)] * 4
+
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': four_records})))
     started = time.monotonic()
     assert _refusal_of_keepalive(_at('four-records.example', 8000), 0.4) is wire.Refusal.SILENT
     assert time.monotonic() - started < 1.0, 'the timeout did not cover every address'
@@ -574,17 +702,70 @@ def test_a_probe_asks_the_root_for_an_upgrade_with_the_callers_headers():
     assert f'{_HEADER[0]}: {_HEADER[1]}\r\n'.encode() in asked[0]
 
 
-def test_a_probe_ignores_a_proxy_the_environment_names(monkeypatch):
-    via_proxy: list[bytes] = []
-    proxy_host, proxy_port = _served(_answering(b'HTTP/1.1 502 Bad Gateway', via_proxy))
+# ─── through a proxy the environment names ───────────────────────────────────
+
+# A name that no resolver of the test process answers, so only the proxy can reach its server.
+_BEHIND_THE_PROXY = 'policy-box.invalid'
+
+
+def test_a_keepalive_reaches_a_server_whose_name_only_the_proxy_resolves(proxy_named_in):
+    asked: list[bytes] = []
+    host, port = _served(_answering(b'HTTP/1.1 200 OK', asked, _ALIVE))
+    tunnels = proxy_named_in('http_proxy', {_BEHIND_THE_PROXY: host})
+    assert _WEBSOCKET.keepalive(_at(_BEHIND_THE_PROXY, port), None, 5.0) == 60
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:{port}']
+    assert f'Host: {_BEHIND_THE_PROXY}:{port}\r\n'.encode() in asked[0]
+
+
+def test_a_probe_reaches_a_server_whose_name_only_the_proxy_resolves(proxy_named_in):
     host, port = _served(_answering(b'HTTP/1.1 403 Forbidden', []))
-    monkeypatch.setenv('ws_proxy', f'http://{proxy_host}:{proxy_port}')
+    tunnels = proxy_named_in('http_proxy', {_BEHIND_THE_PROXY: host})
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, port), None, 5.0) is None
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:{port}']
+
+
+def test_a_tunnel_that_the_proxy_refuses_is_no_answer(proxy_named_in):
+    tunnels = proxy_named_in('http_proxy', {})
+    assert _refusal_of_keepalive(_at(_BEHIND_THE_PROXY, 8000), 5.0) is wire.Refusal.SILENT
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, 8000), None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:8000'] * 2
+
+
+def test_one_timeout_covers_every_address_the_proxys_name_resolves_to(dropping, monkeypatch):
+    """``connect_http_proxy`` gives each address of the proxy the whole timeout; four would take four times as long."""
+
+    def four_records(*_args, **_kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', dropping)] * 4
+
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': four_records})))
+    monkeypatch.setenv('http_proxy', f'http://four-records.example:{dropping[1]}')
+    started = time.monotonic()
+    assert _refusal_of_keepalive(_at(_BEHIND_THE_PROXY, 8000), 0.4) is wire.Refusal.SILENT
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, 8000), None, 0.4) is wire.Refusal.SILENT
+    assert time.monotonic() - started < 2.0, 'the timeout did not cover every address of the proxy'
+
+
+def test_the_tls_member_asks_the_proxy_for_its_edge(proxy_named_in):
+    tls = websocket.WebsocketTlsClientWire()
+    tunnels = proxy_named_in('https_proxy', {})
+    with pytest.raises(wire.ConnectRefused) as refused:
+        tls.keepalive(_at(_BEHIND_THE_PROXY, 443), None, 5.0)
+    assert refused.value.refusal is wire.Refusal.SILENT
+    assert tls.probe(_at(_BEHIND_THE_PROXY, 443), None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:443'] * 2
+
+
+def test_a_host_that_the_environment_exempts_from_the_proxy_is_dialed_straight(proxy_named_in, monkeypatch):
+    host, port = _served(_answering(b'HTTP/1.1 200 OK', [], _ALIVE), _answering(b'HTTP/1.1 403 Forbidden', []))
+    tunnels = proxy_named_in('http_proxy', {})
+    monkeypatch.setenv('no_proxy', host)
+    assert _WEBSOCKET.keepalive(_at(host, port), None, 5.0) == 60
     assert _WEBSOCKET.probe(_at(host, port), None, 5.0) is None
-    assert via_proxy == []
+    assert tunnels == []
 
 
-def _upgrade_then_ignore_the_close(conn: socket.socket) -> None:
-    """Answer the upgrade with 101, then read every frame and answer none, not even a close."""
+def _answer_the_upgrade(conn: socket.socket) -> None:
+    """Read the upgrade request and answer it with 101."""
     request = b''
     while b'\r\n\r\n' not in request and (chunk := conn.recv(4096)):
         request += chunk
@@ -597,6 +778,11 @@ def _upgrade_then_ignore_the_close(conn: socket.socket) -> None:
         b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
         b'Sec-WebSocket-Accept: ' + accept_key(key).encode() + b'\r\n\r\n'
     )
+
+
+def _upgrade_then_ignore_the_close(conn: socket.socket) -> None:
+    """Answer the upgrade with 101, then read every frame and answer none, not even a close."""
+    _answer_the_upgrade(conn)
     while conn.recv(4096):
         pass
 
@@ -634,3 +820,162 @@ def test_a_close_with_no_timeout_keeps_the_wires_bound():
 
 def test_a_close_timeout_bounds_a_close_the_wire_left_unbounded():
     assert _seconds_to_close(None, timeout=_SHORT_CLOSE_S) < _SHORT_CLOSE_S + _CLOSE_SLACK_S
+
+
+# More than the send and receive buffers of a loopback connection hold, so the write waits for the peer to read.
+_BUFFER_FILLING_BYTES = 64 * 1024 * 1024
+_SEND_LIMIT_S = 1.0
+
+
+def _upgrade_then_read_nothing(released: threading.Event) -> Callable[[socket.socket], None]:
+    def handler(conn: socket.socket) -> None:
+        _answer_the_upgrade(conn)
+        released.wait(_LONG_CLOSE_S)
+
+    return handler
+
+
+def _upgrade_then_read_slowly(released: threading.Event) -> Callable[[socket.socket], None]:
+    """Read 64 KiB each 50 ms: the peer takes the data, but too slowly for the message to fit the timeout."""
+
+    def handler(conn: socket.socket) -> None:
+        _answer_the_upgrade(conn)
+        while not released.is_set() and conn.recv(64 * 1024):
+            time.sleep(0.05)
+
+    return handler
+
+
+def _over_tls(handler: Callable[[socket.socket], None], context: ssl.SSLContext) -> Callable[[socket.socket], None]:
+    def over_tls(conn: socket.socket) -> None:
+        with context.wrap_socket(conn, server_side=True) as tls:
+            handler(tls)
+
+    return over_tls
+
+
+def _tls_contexts(directory: Path) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    """A server context with a certificate for 127.0.0.1, and a client context that trusts only it."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, '127.0.0.1')])
+    now = datetime.datetime.now(datetime.UTC)
+    certificate = (
+        x509
+        .CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file, key_file = directory / 'cert.pem', directory / 'key.pem'
+    cert_file.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert_file, key_file)
+    # The server sends no TLS traffic after the handshake, so a test sees only application data on the connection.
+    server.num_tickets = 0
+    return server, ssl.create_default_context(cafile=str(cert_file))
+
+
+def _served_on_unix(handler: Callable[[socket.socket], None], path: Path) -> None:
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    listener.listen(1)
+
+    def serve() -> None:
+        with listener, listener.accept()[0] as conn:
+            handler(conn)
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+@contextmanager
+def _tcp_session(
+    handler: Callable[[socket.socket], None],
+    session: Callable[[Connection], websocket.WebsocketClientConnection] = websocket.WebsocketClientConnection,
+) -> Iterator[websocket.WebsocketClientConnection]:
+    host, port = _served(handler)
+    yield session(connect(f'ws://{host}:{port}/', max_size=None, open_timeout=_LONG_CLOSE_S))
+
+
+@contextmanager
+def _tls_session(handler: Callable[[socket.socket], None]) -> Iterator[websocket.WebsocketClientConnection]:
+    with tempfile.TemporaryDirectory() as directory:
+        server, client = _tls_contexts(Path(directory))
+        host, port = _served(_over_tls(handler, server))
+        yield websocket.WebsocketClientConnection(
+            connect(f'wss://{host}:{port}/', ssl=client, max_size=None, open_timeout=_LONG_CLOSE_S)
+        )
+
+
+@contextmanager
+def _unix_session(handler: Callable[[socket.socket], None]) -> Iterator[websocket.WebsocketClientConnection]:
+    # A short directory: a Unix socket path has a length limit.
+    with tempfile.TemporaryDirectory(prefix='ws') as directory:
+        path = Path(directory) / 's'
+        _served_on_unix(handler, path)
+        yield websocket.WebsocketClientConnection(
+            unix_connect(str(path), 'ws://localhost/', max_size=None, open_timeout=_LONG_CLOSE_S)
+        )
+
+
+# The roboarena connection keeps the websocket send, on its own class.
+_roboarena_session = partial(_tcp_session, session=roboarena.RoboarenaClientConnection)
+
+
+@pytest.mark.parametrize(
+    'session', [_tcp_session, _tls_session, _unix_session, _roboarena_session], ids=['tcp', 'tls', 'unix', 'roboarena']
+)
+def test_a_send_to_a_peer_that_reads_nothing_raises_a_timeout_at_its_timeout(session):
+    released = threading.Event()
+    try:
+        with session(_upgrade_then_read_nothing(released)) as connection:
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                connection.send(bytes(_BUFFER_FILLING_BYTES), timeout=_SEND_LIMIT_S)
+            assert time.monotonic() - started < _SEND_LIMIT_S + _CLOSE_SLACK_S
+    finally:
+        released.set()
+
+
+def test_a_send_to_a_peer_that_reads_slowly_raises_a_timeout_at_its_timeout():
+    released = threading.Event()
+    try:
+        with _tcp_session(_upgrade_then_read_slowly(released)) as connection:
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                connection.send(bytes(_BUFFER_FILLING_BYTES), timeout=_SEND_LIMIT_S)
+            assert time.monotonic() - started < _SEND_LIMIT_S + _CLOSE_SLACK_S
+    finally:
+        released.set()
+
+
+# Longer than the bound of the first send, so a bound left on the socket would end the second send.
+_STALL_S = 3.0
+
+
+def _read_a_chunk_then_stall(conn: socket.socket) -> None:
+    """Answer the upgrade, read one chunk, read nothing for ``_STALL_S``, then read until the end."""
+    _answer_the_upgrade(conn)
+    conn.recv(4096)
+    time.sleep(_STALL_S)
+    while conn.recv(1 << 20):
+        pass
+
+
+def test_a_send_with_no_timeout_outlasts_the_timeout_of_an_earlier_send():
+    host, port = _served(_read_a_chunk_then_stall)
+    connection = websocket.WebsocketClientConnection(
+        connect(f'ws://{host}:{port}/', max_size=None, close_timeout=_SHORT_CLOSE_S)
+    )
+    try:
+        connection.send(b'observation', timeout=_SHORT_CLOSE_S)
+        connection.send(bytes(_BUFFER_FILLING_BYTES))
+    finally:
+        connection.close()

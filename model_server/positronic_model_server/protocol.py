@@ -23,10 +23,11 @@ OBSERVATION = 'observation'
 END_SESSION = 'end_session'
 PROTOCOL_VERSION = 'protocol_version'
 MAX_IN_FLIGHT = 'max_in_flight'
+ARGS = 'args'
+KWARGS = 'kwargs'
 
 
 class ProtocolVersion(IntEnum):
-    V1 = 1
     V2 = 2
     V3 = 3
 

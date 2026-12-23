@@ -4,20 +4,20 @@ import numpy as np
 import torch
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
+from positronic import keys
+from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard.spec import Model
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
-from positronic.policy.codecs import ACTION
+from positronic.policy.codecs import ACTION, SplitActionChunk
 from positronic.vendors import molmoact2
 
 # Both checkpoints take three views, at the 378x378 the model tiles every image to.
 _NUM_VIEWS = 3
 _IMAGE_SIZE = (378, 378)
-DROID_STATE_DIM = 8  # [joint_positions(7), grip(1)]
-BIMANUAL_YAM_STATE_DIM = 14  # per arm, left first: [joint_positions(6), gripper_width(1)]
 
 
-def warm_observation(state_dim: int = DROID_STATE_DIM) -> dict[str, Any]:
+def warm_observation(state_dim: int = FRANKA_JOINTS_GRIP_WIDTH) -> dict[str, Any]:
     """Zero-filled inputs one inference can run on, so the model's first-call cost is paid before it serves."""
     return {
         molmoact2.IMAGES: [np.zeros((*_IMAGE_SIZE, 3), dtype=np.uint8) for _ in range(_NUM_VIEWS)],
@@ -27,7 +27,15 @@ def warm_observation(state_dim: int = DROID_STATE_DIM) -> dict[str, Any]:
 
 
 class MolmoAct2Model(Model):
-    def __init__(self, model_id: str, *, device_map: str = 'auto', norm_tag: str = 'franka_droid', num_steps: int = 10):
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        device_map: str = 'auto',
+        norm_tag: str = 'franka_droid',
+        num_steps: int = 10,
+        arms: tuple[str | None, ...] = keys.ONE_ARM,
+    ):
         # `auto` places the whole model on the CPU when CUDA is missing, and the policy then serves too slowly to act.
         if device_map != 'cpu' and not torch.cuda.is_available():
             raise RuntimeError('MolmoAct2 found no CUDA GPU. Pass --model.device_map=cpu to run it on the CPU.')
@@ -37,6 +45,7 @@ class MolmoAct2Model(Model):
         ).eval()
         self._norm_tag = norm_tag
         self._num_steps = num_steps
+        self._arms = arms
         self._meta = {
             policy_keys.TYPE: 'molmoact2',
             'norm_tag': norm_tag,
@@ -62,7 +71,11 @@ class MolmoAct2Model(Model):
             enable_cuda_graph=False,
         )
         actions = out.actions[0].float().cpu().numpy()
-        return [{ACTION: action} for action in actions]
+        if actions.ndim != 2 or not self._arms:
+            raise ValueError('Expected a time-by-action matrix and at least one arm')
+        fields = [keys.arm_channel(ACTION, arm) for arm in self._arms]
+        arm_chunks = np.split(actions, len(fields), axis=1)
+        return SplitActionChunk().decode(dict(zip(fields, arm_chunks, strict=True)))
 
     def meta(self) -> dict[str, Any]:
         return self._meta

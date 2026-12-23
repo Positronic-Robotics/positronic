@@ -33,7 +33,7 @@ against robosuite's *own* control path:
   inverse of robosuite's ``scale_action`` + ``set_goal`` — byte-identical to what a LIBERO policy drives.
 - forward kinematics: ``_fk`` of the live joints reproduces the controller's eef-site read to the bit.
 - the eef site against the panda model's ``EE_LINK``: LIBERO's own scene puts the site where
-  ``LiberoAdapter``, passing ``PANDA_HAND_FRAME`` as its ``env_control_frame``, claims it is.
+  ``LiberoAdapter``, passing ``PANDA_HAND_FRAME`` as the control frame of its one arm, claims it is.
 - inverse kinematics: ``_fk(_ik(pose))`` recovers the target pose (round-trip; LIBERO has no IK to match).
 
 Run on a LIBERO-capable box with the positronic-free ``server`` module and a LIBERO source checkout on the
@@ -125,17 +125,22 @@ def _check_serve(env: LiberoEnv, token: dict) -> None:
 
 def _check_grip(env: LiberoEnv, token: dict) -> None:
     """Drive the gripper to both stops and assert the observed ``grip`` reaches the [0, 1] closure extremes —
-    the open command (0) settles near 0, the closed command (1) near 1."""
+    the open command (0) settles near 0, the closed command (1) near 1. A grip that is not finite between them keeps
+    the gripper open."""
     out = _reset(env, token)
     for _ in range(40):
         out = _step(env, protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.0))
     opened = out[protocol.FRAME_OBS][protocol.OBS_GRIP]
     assert opened < 0.05, f'open grip {opened}'
+    for _ in range(10):
+        out = _step(env, protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, float('nan')))
+    kept = out[protocol.FRAME_OBS][protocol.OBS_GRIP]
+    assert kept < 0.05, f'grip {kept} after 10 grips that are not finite'
     for _ in range(40):
         out = _step(env, protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 1.0))
     closed = out[protocol.FRAME_OBS][protocol.OBS_GRIP]
     assert closed > 0.95, f'closed grip {closed}'
-    print('  grip normalization: OK (open < 0.05, closed > 0.95)')
+    print('  grip normalization: OK (open < 0.05, kept open on a grip that is not finite, closed > 0.95)')
 
 
 def _check_action_inverse(env: LiberoEnv, token: dict, ctype: str, key: str, goal_payload, atol: float = _ATOL) -> None:
@@ -244,11 +249,11 @@ def _check_obs_encoding(env: LiberoEnv, token: dict) -> None:
 
 
 def _check_osc_delta_scale(env: LiberoEnv, token: dict) -> None:
-    """Pin the OSC scaling and control rate: ``openpi.LIBERO_OSC_SCALE`` must equal the controller's per-step
+    """Pin the OSC scaling and control rate: ``keys.OSC_SCALE`` must equal the controller's per-step
     output range, and the codec stamps the chunk at the env's control rate."""
     _reset(env, token)
     c = env._controller
-    output_max = np.array([0.05, 0.05, 0.05, 0.5, 0.5, 0.5])  # mirrors openpi.LIBERO_OSC_SCALE
+    output_max = np.array(keys.OSC_SCALE)
     assert np.allclose(c.output_max, output_max) and np.allclose(c.output_min, -output_max), (
         f'OSC output range [{c.output_min}, {c.output_max}] != +/-{output_max.tolist()}'
     )

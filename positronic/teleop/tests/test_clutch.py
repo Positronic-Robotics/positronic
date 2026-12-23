@@ -1,9 +1,10 @@
 import pickle
 
 import numpy as np
+import pytest
 
 from positronic import geom
-from positronic.teleop.clutch import CONTROLLER_AXES, OperatorPosition, Tracker
+from positronic.teleop.clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
 
 
 def test_an_operator_position_pickles_by_its_name():
@@ -91,3 +92,66 @@ def test_a_station_sets_its_own_axes_of_the_controller():
     hand = geom.Transform3D(np.array([0.2, 1.0, -0.3]))
     moved = _moved(tracker, hand, geom.Transform3D(np.array([0.1, 0.05, -0.2])))
     np.testing.assert_allclose(moved.translation, OperatorPosition.FRONT.value.rotation([0.1, 0.05, -0.2]), atol=1e-9)
+
+
+MS = 1_000_000  # nanoseconds
+
+
+def test_a_hand_filter_follows_a_step_of_the_hand_as_a_first_order_lag():
+    hand_filter = HandFilter(cutoff_hz=5.0)
+    time_constant_ns = round(1e9 / (2 * np.pi * 5.0))
+    steady = hand_filter.step(geom.Transform3D(), 0)
+    moved = geom.Transform3D(np.array([0.1, 0.0, 0.0]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, 0.4])))
+
+    for at_ns in range(MS // 10, time_constant_ns + 1, MS // 10):
+        steady = hand_filter.step(moved, at_ns)
+
+    assert steady is not None
+    np.testing.assert_allclose(steady.translation, [0.1 * (1 - np.exp(-1)), 0.0, 0.0], atol=1e-3)
+    np.testing.assert_allclose(steady.rotation.as_rotvec, [0.0, 0.0, 0.4 * (1 - np.exp(-1))], atol=1e-3)
+
+
+def test_a_hand_filter_turns_the_short_way_for_a_quaternion_of_either_sign():
+    hand_filter = HandFilter(cutoff_hz=5.0)
+    hand_filter.step(geom.Transform3D(), 0)
+    half = np.radians(5.0)
+    negated = geom.Rotation.from_quat([-np.cos(half), 0.0, 0.0, -np.sin(half)])  # 10 deg about z
+
+    steady = hand_filter.step(geom.Transform3D(rotation=negated), 10 * MS)
+
+    assert steady is not None
+    turn = steady.rotation.as_rotvec
+    assert 0.0 < turn[2] < np.radians(10.0)
+    np.testing.assert_allclose(turn[:2], 0.0, atol=1e-12)
+
+
+def test_a_hand_filter_skips_a_pose_that_is_not_finite():
+    hand_filter = HandFilter(cutoff_hz=5.0)
+    start = geom.Transform3D(np.array([0.1, 0.2, 0.3]))
+    assert hand_filter.step(geom.Transform3D(np.array([np.nan, 0.0, 0.0])), 0) is None
+    hand_filter.step(start, 10 * MS)
+
+    held = hand_filter.step(geom.Transform3D(np.array([np.nan, 0.0, 0.0])), 20 * MS)
+    after = hand_filter.step(start, 30 * MS)
+
+    assert held is not None and after is not None
+    np.testing.assert_allclose(held.translation, start.translation)
+    np.testing.assert_allclose(after.translation, start.translation)
+
+
+def test_a_hand_filter_starts_again_at_the_first_pose_after_a_reset():
+    hand_filter = HandFilter(cutoff_hz=5.0)
+    hand_filter.step(geom.Transform3D(), 0)
+    hand_filter.reset()
+    far = geom.Transform3D(np.array([1.0, 2.0, 3.0]))
+
+    steady = hand_filter.step(far, 10 * MS)
+
+    assert steady is not None
+    np.testing.assert_allclose(steady.translation, far.translation)
+
+
+@pytest.mark.parametrize('cutoff_hz', [0.0, -5.0, float('inf'), float('nan')])
+def test_a_hand_filter_refuses_a_cutoff_that_is_not_finite_and_positive(cutoff_hz):
+    with pytest.raises(ValueError, match='cutoff_hz must be finite and positive'):
+        HandFilter(cutoff_hz)

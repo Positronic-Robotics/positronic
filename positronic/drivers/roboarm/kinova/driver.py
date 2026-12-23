@@ -76,7 +76,7 @@ class _Arm(DriverRun[command.CommandType]):
     def __init__(
         self,
         api: KinovaAPI,
-        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, None],
+        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         out: pimm.SignalEmitter[KinovaState],
         dynamics_factor: float,
@@ -116,16 +116,13 @@ class _Arm(DriverRun[command.CommandType]):
         # at the fixed `K_p`/`K_d` in `base.py` off Ruckig-shaped references; accepting one means feeding
         # `kq`/`kqd` through and stepping the references.
         command.require_native_mode(cmd, 'Kinova')
-        match cmd:
-            case command.CartesianPosition(pose):
-                return self.solver.inverse(pose, self.q)
-            case command.CartesianDelta() as delta_cmd:
-                target = delta_cmd.apply(self.solver.forward(self.controller.q_s))
-                return self.solver.inverse(target, self.q)
-            case command.JointPosition(positions):
-                return np.array(positions, dtype=np.float32)
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
+        return command.joint_target(
+            cmd,
+            len(self.q),
+            start_q=None,
+            start_pose=lambda: self.solver.forward(self.controller.q_s),
+            ik=lambda pose: self.solver.inverse(pose, self.q),
+        )
 
     def track(self, cmd: command.CommandType) -> None:
         """Put the controller on the setpoint ``cmd`` asks for, with nobody waiting on the arrival."""
@@ -135,7 +132,7 @@ class _Arm(DriverRun[command.CommandType]):
         """How long the arm may take to reach ``target``, from the speed its controller is capped at."""
         return self._MOVE_GRACE_S + float(np.max(np.abs(target - self.q)) / np.min(self.controller.max_velocity))
 
-    def sync_move(self, call: pimm.calls.Call[command.CommandType, None]) -> bool:
+    def sync_move(self, call: pimm.calls.Call[command.CommandType, MoveStatus]) -> bool:
         """Put the controller where ``call`` asks; ``settle`` answers it once the arm reads back there.
 
         Return whether the controller took the target: a malformed command answers ``call`` with its error.
@@ -186,7 +183,7 @@ class Robot(pimm.ControlSystem):
         self.ip = ip
         self.relative_dynamics_factor = relative_dynamics_factor
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.state = pimm.ControlSystemEmitter[KinovaState](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
 

@@ -3,20 +3,24 @@
 import asyncio
 import logging
 import os
+import signal
 import socket
 import threading
 import time
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.client import HTTPConnection
 from importlib.util import find_spec
+from types import FrameType, SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 from positronic_model_server import keys, protocol, serialization, server_wire, spec
+from positronic_model_server import server as server_module
 from positronic_model_server.server import Model, ModelServer, PreparationCancelled, Session
 from positronic_wire import wire
 
@@ -209,6 +213,31 @@ def test_capacity_is_a_separate_handshake_field(start, limit):
     peer.close()
 
 
+def test_arguments_are_confirmed_in_the_opening_headers_before_model_preparation(start):
+    conn = start(Probe()).connect(headers={wire.SESSION_ARGUMENTS_HEADER: '1'})
+    assert conn.response_headers(timeout=5)[wire.SESSION_ARGUMENTS_HEADER] == '1'
+    conn.send(serialization.serialise({protocol.ARGS: [], protocol.KWARGS: {}}))
+    while True:
+        message = serialization.deserialise(conn.recv(timeout=5))
+        if message[protocol.STATUS] == protocol.ServerStatus.READY:
+            break
+        assert message[protocol.STATUS] == protocol.ServerStatus.WAITING
+
+
+def test_invalid_query_is_reported_after_the_confirmed_argument_frame(start):
+    conn = start().connect(query='unknown=1', headers={wire.SESSION_ARGUMENTS_HEADER: '1'})
+    assert conn.response_headers(timeout=5)[wire.SESSION_ARGUMENTS_HEADER] == '1'
+    # gRPC can report the frame as unsent when the server ends the call just after it reads that frame.
+    with suppress(wire.PeerDisconnected):
+        conn.send(serialization.serialise({protocol.ARGS: ['target'], protocol.KWARGS: {}}))
+    assert 'Unknown session parameters' in serialization.deserialise(conn.recv(timeout=5))[protocol.ERROR]
+
+
+def test_server_bounds_the_wait_for_an_argument_frame(start):
+    conn = start(argument_timeout_sec=0.1).connect(headers={wire.SESSION_ARGUMENTS_HEADER: '1'})
+    assert 'Timed out waiting for session arguments' in serialization.deserialise(conn.recv(timeout=5))[protocol.ERROR]
+
+
 def test_sessions_keep_parameters_history_and_native_results(start):
     running = start()
     first = running.session('scale=3')
@@ -301,7 +330,7 @@ def test_shutdown_before_the_event_loop_starts_is_not_lost(start, monkeypatch):
         assert release.wait(5)
         return run(coro)
 
-    monkeypatch.setattr(asyncio, 'run', delayed_run)
+    monkeypatch.setattr(server_module, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'run': delayed_run})))
     running = start(wait=False)
     try:
         assert entered.wait(5)
@@ -313,6 +342,85 @@ def test_shutdown_before_the_event_loop_starts_is_not_lost(start, monkeypatch):
     assert not running.thread.is_alive()
     assert not running.ready.is_set()
     assert [name for name, *_ in running.probe.calls] == ['load', 'close_model']
+
+
+@pytest.fixture
+def terminable() -> Generator[Probe, None, None]:
+    """A model whose record also shows when SIGTERM reaches the handler of this process, which raises ``SystemExit``."""
+    probe = Probe()
+
+    def terminate(signum: int, _frame: FrameType | None) -> None:
+        probe.record('terminated')
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield probe
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_closes_the_session_and_the_model_before_it_reaches_the_process(
+    transport_types: tuple[Callable[[server_wire.ServedAddress], server_wire.Wire], Callable[[], wire.ClientWire]],
+    terminable: Probe,
+):
+    transport_type, client_type = transport_types
+    transport = transport_type(server_wire.ServedHostPort('127.0.0.1', 0))
+    server = ModelServer(terminable.load)
+    ready = threading.Event()
+    running = Running(terminable, server, transport, client_type(), ready, threading.current_thread(), [])
+
+    def terminate_with_a_session_open() -> None:
+        running.session().infer({})
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    with pytest.raises(SystemExit):
+        server.serve([transport], on_ready=threading.Thread(target=terminate_with_a_session_open, daemon=True).start)
+
+    assert [name for name, *_ in terminable.calls][-3:] == ['close_session', 'close_model', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_during_the_load_closes_the_loaded_model(
+    transport_types: tuple[Callable[[server_wire.ServedAddress], server_wire.Wire], Callable[[], wire.ClientWire]],
+    terminable: Probe,
+):
+    transport_type, _ = transport_types
+
+    def load() -> Model:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return terminable.load()
+
+    with pytest.raises(SystemExit):
+        ModelServer(load).serve([transport_type(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert [name for name, *_ in terminable.calls] == ['load', 'close_model', 'terminated']
+
+
+@pytest.mark.timeout(30.0)
+def test_sigterm_reaches_the_process_when_the_model_fails_to_close(
+    transport_types: tuple[Callable[[server_wire.ServedAddress], server_wire.Wire], Callable[[], wire.ClientWire]],
+    terminable: Probe,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    transport_type, _ = transport_types
+
+    def load() -> Model:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return terminable.load()
+
+    def close() -> None:
+        raise RuntimeError('the model did not close')
+
+    monkeypatch.setattr(terminable, 'close', close)
+    with pytest.raises(SystemExit):
+        ModelServer(load).serve([transport_type(server_wire.ServedHostPort('127.0.0.1', 0))])
+
+    assert [name for name, *_ in terminable.calls] == ['load', 'terminated']
+    # The default handler ends the process before Python prints the error.
+    assert 'the model did not close' in caplog.text
 
 
 def test_a_server_can_serve_again_after_shutdown(transport_types):
@@ -617,6 +725,34 @@ def test_authentication_gates_sessions(start):
         is None
     )
     peer = running.session(headers={protocol.AUTH_HEADER: protocol.bearer('secret')})
+    assert peer.infer({})[protocol.RESULT]['count'] == 1
+    peer.close()
+
+
+WARM_UP = {wire.SESSION_PURPOSE_HEADER: wire.WARM_UP_PURPOSE}
+
+
+def test_the_session_purpose_reaches_only_the_preparation_of_its_own_session(start):
+    class PurposeProbe(Probe):
+        def __init__(self):
+            super().__init__()
+            self.purposes: list[str | None] = []
+
+        def prepare_session(self, params):
+            self.purposes.append(self.session_purpose)
+            return super().prepare_session(params)
+
+    probe = PurposeProbe()
+    running = start(probe)
+    for headers in (WARM_UP, None, {wire.SESSION_PURPOSE_HEADER: 'other'}):
+        running.session(headers=headers).close()
+    assert probe.purposes == [wire.WARM_UP_PURPOSE, None, 'other']
+    assert probe.session_purpose is None
+
+
+def test_a_model_that_ignores_the_session_purpose_opens_a_normal_session_for_a_warm_up(start):
+    peer = start().session(headers=WARM_UP)
+    assert peer.metadata[keys.SESSION_PARAMS] == {}
     assert peer.infer({})[protocol.RESULT]['count'] == 1
     peer.close()
 

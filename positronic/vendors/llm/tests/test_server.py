@@ -3,11 +3,13 @@ import json
 import secrets
 import time
 from contextlib import contextmanager
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.usage import RequestUsage
 
 from positronic import keys
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -206,6 +208,27 @@ def test_a_decided_end_writes_the_session_record_as_a_local_episode_records_it(m
     assert [path.name for path in tmp_path.iterdir()] == ['a.json']
 
 
+def test_each_answer_states_the_usage_of_the_session_so_far_and_the_record_keeps_the_total(model, make_model, tmp_path):
+    _, replies = model
+    first = RequestUsage(input_tokens=100, cache_read_tokens=60, output_tokens=20, details={'reasoning_tokens': 5})
+    second = RequestUsage(input_tokens=150, cache_read_tokens=90, output_tokens=30, details={'reasoning_tokens': 7})
+    replies.extend([replace(move(0.01), usage=first), replace(finish(), usage=second)])
+    llm_model = make_model()
+    llm_model(observation(), session_id='a')
+    assert llm_model.usage('a') == asdict(first)
+    assert llm_model(observation(), session_id='a') == [{policy_keys.END: PolicyEnd.COMPLETE.value}]
+    total = RequestUsage(input_tokens=250, cache_read_tokens=150, output_tokens=50, details={'reasoning_tokens': 12})
+    assert llm_model.usage('a') == asdict(total)
+    assert session_record(tmp_path, 'a')[policy_keys.USAGE] == asdict(total)
+
+
+def test_a_session_with_no_call_yet_states_no_usage(make_model):
+    llm_model = make_model()
+    assert llm_model.usage('a') is None
+    llm_model.end_session('a')
+    assert llm_model.usage('a') is None
+
+
 def test_a_failed_record_write_still_latches_the_end(model, make_model, tmp_path, monkeypatch):
     requests, replies = model
     replies.append(finish())
@@ -278,10 +301,10 @@ def test_each_session_opens_its_own_client_and_closes_it_when_the_session_ends_f
     assert all(client['closed'] for client in clients)
 
 
+@pytest.mark.extra('llm-anthropic')
 def test_each_session_draws_a_key_from_the_pool_and_records_only_its_fingerprint(
     model, make_model, monkeypatch, tmp_path
 ):
-    pytest.importorskip('anthropic')
     pool = ['test-secret-first-org', 'test-secret-second-org']
     draws = iter([1, 0])
     monkeypatch.setattr(secrets, 'choice', lambda keys: keys[next(draws)])

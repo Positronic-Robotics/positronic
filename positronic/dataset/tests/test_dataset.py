@@ -1,6 +1,7 @@
 import pickle
 from pathlib import Path
 
+import configuronic as cfn
 import numpy as np
 import pytest
 
@@ -37,6 +38,27 @@ def test_writer_checks_its_encoder_once_and_not_at_each_entry(tmp_path):
         with writer, writer.new_episode() as episode:
             episode.append('value', 1, Time(tick=0))
     assert len(checks) == 1
+
+
+@pytest.mark.parametrize(
+    ('qsv_runs', 'recorded_encoder'),
+    [(True, video_encoder.qsv_h264), (False, video_encoder.libx264_veryfast)],
+    ids=['qsv', 'no-qsv'],
+)
+def test_the_qsv_preset_records_the_encoder_that_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qsv_runs: bool, recorded_encoder: cfn.Config
+):
+    qsv = video_encoder.qsv_h264.instantiate()
+
+    def ensure_available(self: LibavEncoder) -> None:
+        if self == qsv and not qsv_runs:
+            raise RuntimeError('no Quick Sync session on this host')
+
+    monkeypatch.setattr(LibavEncoder, 'ensure_available', ensure_available)
+    with dataset_writer.qsv.instantiate()(tmp_path) as dataset, dataset.new_episode() as episode:
+        episode.append('value', 1, Time(tick=0))
+    recorded = LocalDataset(tmp_path)[0]
+    assert recorded.meta['writer'][META_WRITER_VIDEO_ENCODER] == repr(recorded_encoder.instantiate())
 
 
 def episode_ids(episodes):
@@ -138,6 +160,7 @@ def test_filter_dataset_lazy(tmp_path):
         (dataset_writer.local, DEFAULT_VIDEO_ENCODER),
         (dataset_writer.jetson, video_encoder.jetson_h264.instantiate()),
         (dataset_writer.nvenc, video_encoder.nvenc_h264.instantiate()),
+        (dataset_writer.libx264_veryfast, video_encoder.libx264_veryfast.instantiate()),
     ],
 )
 def test_writer_presets_survive_process_transfer_and_reach_the_episode(tmp_path, monkeypatch, config, encoder):
@@ -149,3 +172,14 @@ def test_writer_presets_survive_process_transfer_and_reach_the_episode(tmp_path,
     recorded = LocalDataset(tmp_path)[0]
     assert recorded.meta['writer'][META_WRITER_VIDEO_ENCODER] == repr(encoder)
     assert checked == [encoder]
+
+
+def test_the_nvenc_preset_writes_at_the_cq_that_the_caller_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    checked = []
+    monkeypatch.setattr(LibavEncoder, 'ensure_available', lambda self: checked.append(self))
+    factory = pickle.loads(pickle.dumps(dataset_writer.nvenc.override(**{'video_encoder.cq': 30.25}).instantiate()))
+    with factory(tmp_path) as dataset, dataset.new_episode() as episode:
+        episode.append('value', 1, Time(tick=0))
+    (encoder,) = checked
+    assert (encoder.codec, dict(encoder.options)['cq']) == ('h264_nvenc', '30.25')
+    assert LocalDataset(tmp_path)[0].meta['writer'][META_WRITER_VIDEO_ENCODER] == repr(encoder)

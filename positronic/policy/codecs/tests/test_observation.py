@@ -3,7 +3,8 @@ from typing import cast
 
 import numpy as np
 import pytest
-from positronic_model_server.spec import ARGS, component
+from positronic_model_server.changes_only import RetainedFields
+from positronic_model_server.spec import ARGS, VERSION, component
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
 from positronic import keys as obs_keys
@@ -12,15 +13,98 @@ from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
-from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, BimanualJointsAction
+from positronic.drivers.roboarm.command import CartesianPosition
+from positronic.geom import Rotation
+from positronic.policy import keys as policy_keys
+from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsolutePositionAction, Codec
 from positronic.policy.codecs.observation import (
+    ChangesOnly,
     PackFields,
     RenameObservationFields,
+    SelectObservationFields,
     StateObservationCodec,
     bimanual_joints_state,
 )
 from positronic.policy.compatibility import ObservationCodecV1
 from positronic.policy.spec import from_spec
+
+
+def test_changes_only_uses_python_equality_by_default():
+    codec = from_spec(component(ChangesOnly.WIRE_NAME, fields=['options']))
+    assert isinstance(codec, ChangesOnly)
+    assert codec.encode({'options': {'enabled': True}}) == {'options': {'enabled': True}}
+    assert codec.encode({'options': {'enabled': 1}, 'frame': 2}) == {'frame': 2}
+    assert codec.decode({'action': 1}) == {'action': 1}
+
+
+def test_changes_only_uses_the_image_comparator_alongside_text_and_clip_equality():
+    retained = RetainedFields(['text', 'image', 'clip'])
+    description = retained.client_spec(comparators={'image': 'array_equal'})
+    assert description[ARGS]['comparators'] == {'image': 'array_equal'}
+    codec = from_spec(json.loads(json.dumps(description)))
+    assert isinstance(codec, ChangesOnly)
+    assert codec.to_spec() == description
+    image = np.zeros((2, 3), dtype=np.uint8)
+    first = {'text': 'pick', 'image': image, 'clip': b'demo'}
+    restored = retained.restore(codec.encode(first))
+    assert restored['text'] == 'pick'
+    assert restored['clip'] == b'demo'
+    np.testing.assert_array_equal(restored['image'], image)
+    assert codec.encode({**first, 'text': 'place', 'image': image.copy()}) == {'text': 'place'}
+    changed = image + 1
+    update = codec.encode({'text': 'place', 'image': changed, 'clip': b'demo'})
+    assert set(update) == {'image'}
+    np.testing.assert_array_equal(update['image'], changed)
+    assert codec.encode({'text': 'place', 'image': None, 'clip': b'demo'}) == {'image': None}
+    assert codec.encode({'text': 'place', 'image': None, 'clip': None}) == {'clip': None}
+
+
+def test_changes_only_compares_with_the_last_included_value():
+    codec = ChangesOnly(
+        ['reading', 'count'], comparators={'reading': lambda previous, current: abs(current - previous) < 2}
+    )
+    assert codec.encode({'reading': 10, 'count': 10}) == {'reading': 10, 'count': 10}
+    assert codec.encode({'reading': 11, 'count': 11}) == {'count': 11}
+    assert codec.encode({'reading': 12, 'count': 11}) == {'reading': 12}
+    with pytest.raises(ValueError, match='wire spec'):
+        codec.to_spec()
+
+
+def test_changes_only_keeps_previous_values_on_an_incomplete_observation():
+    codec = ChangesOnly(['text', 'clip'])
+    codec.encode({'text': 'A', 'clip': None})
+    with pytest.raises(KeyError, match='clip'):
+        codec.encode({'text': 'B'})
+    assert codec.encode({'text': 'B', 'clip': None}) == {'text': 'B'}
+
+
+def test_changes_only_rejects_an_unknown_wire_comparator():
+    with pytest.raises(ValueError, match='Unknown ChangesOnly comparator'):
+        from_spec(component(ChangesOnly.WIRE_NAME, fields=['image'], comparators={'image': 'unknown'}))
+
+
+def test_changes_only_rejects_a_comparator_for_an_unselected_field():
+    with pytest.raises(ValueError, match='unselected.*typo'):
+        ChangesOnly(['image'], comparators={'typo': np.array_equal})
+    with pytest.raises(ValueError, match='unselected.*typo'):
+        RetainedFields(['image']).client_spec(comparators={'typo': 'array_equal'})
+
+
+@pytest.mark.parametrize('fields', ['text', [], {'text': 'other'}, [None], ['text', 'text']])
+def test_changes_only_rejects_invalid_field_declarations(fields):
+    with pytest.raises(ValueError, match='Retained fields'):
+        from_spec(component(ChangesOnly.WIRE_NAME, fields=fields))
+
+
+def test_retained_fields_initialize_together_and_keep_their_values_when_a_model_mutates_its_input():
+    retained = RetainedFields(['goal', 'text'])
+    with pytest.raises(KeyError, match='text'):
+        retained.restore({'goal': [1]})
+    with pytest.raises(KeyError, match='goal'):
+        retained.restore({'text': 'pick'})
+    retained.restore({'goal': [1], 'text': None})['goal'].append(2)
+    retained.restore({})['goal'].clear()
+    assert retained.restore({'frame': 1}) == {'frame': 1, 'goal': [1], 'text': None}
 
 
 def test_state_observation_spec_round_trip():
@@ -333,6 +417,80 @@ def test_observation_renaming_preserves_training_and_native_results():
     assert codec.decode(result) is result
 
 
+@pytest.mark.parametrize('replan', [{}, {policy_keys.REPLAN_NOW: True}], ids=['absent', 'present'])
+def test_selected_fields_beside_an_action_decode_send_an_optional_field_only_when_present_and_decode_only_the_action(
+    replan: dict[str, bool],
+):
+    matrix = Rotation.Representation.ROTATION_MATRIX
+    action = AbsolutePositionAction(rotation_rep=matrix)
+    select = SelectObservationFields(
+        {'image': 'camera', obs_keys.TASK: obs_keys.TASK, policy_keys.REPLAN_NOW: policy_keys.REPLAN_NOW},
+        optional=[policy_keys.REPLAN_NOW],
+    )
+    codec = from_spec(json.loads(json.dumps((select & action).to_spec())))
+    assert isinstance(codec, Codec)
+    inputs = {'camera': np.zeros((2, 3, 3), dtype=np.uint8), obs_keys.TASK: 'pick', 'state': np.zeros(2), **replan}
+
+    encoded = codec.encode(inputs)
+
+    assert encoded == {'image': inputs['camera'], obs_keys.TASK: 'pick', **replan}
+    assert encoded['image'] is inputs['camera']
+    rotation = Rotation.from_euler([0.1, -0.2, 0.3]).as_rotation_matrix.reshape(-1)
+    rows = [{ACTION: np.array([0.4, 0.0, 0.3, *rotation, grip], dtype=np.float32)} for grip in (0.0, 1.0)]
+    decoded, alone = codec.decode(rows), action.decode(rows)
+    assert [row.keys() for row in decoded] == [row.keys() for row in alone]
+    for row, expected in zip(decoded, alone, strict=True):
+        command = row[obs_keys.ROBOT_COMMAND]
+        assert isinstance(command, CartesianPosition)
+        np.testing.assert_array_equal(
+            command.pose.as_vector(matrix), expected[obs_keys.ROBOT_COMMAND].pose.as_vector(matrix), strict=True
+        )
+        assert row[obs_keys.TARGET_GRIP] == expected[obs_keys.TARGET_GRIP]
+
+
+def test_a_selected_field_outside_optional_is_required():
+    codec = SelectObservationFields({'image': 'camera', 'prompt': obs_keys.TASK}, optional=['prompt'])
+
+    with pytest.raises(KeyError, match='camera'):
+        codec.encode({obs_keys.TASK: 'pick'})
+
+
+def test_optional_must_name_fields_of_the_mapping():
+    with pytest.raises(ValueError, match='camera'):
+        SelectObservationFields({'image': 'camera'}, optional=['camera'])
+
+
+def test_optional_selected_fields_publish_version_2_and_survive_a_wire_round_trip():
+    codec = SelectObservationFields({'image': 'camera', 'prompt': obs_keys.TASK}, optional=['prompt'])
+    description = json.loads(json.dumps(codec.to_spec()))
+    assert description[VERSION] == 2
+    assert description[ARGS] == {'mapping': {'image': 'camera', 'prompt': obs_keys.TASK}, 'optional': ['prompt']}
+
+    restored = from_spec(description)
+
+    assert isinstance(restored, SelectObservationFields)
+    assert restored.to_spec() == description
+    assert restored.encode({'camera': 1}) == {'image': 1}
+
+
+def test_selected_fields_without_optional_publish_version_1():
+    codec = SelectObservationFields({'image': 'camera'})
+
+    assert codec.to_spec() == component(SelectObservationFields.WIRE_NAME, version=1, mapping={'image': 'camera'})
+    restored = from_spec(codec.to_spec())
+    assert isinstance(restored, SelectObservationFields)
+    with pytest.raises(KeyError, match='camera'):
+        restored.encode({})
+
+
+def test_optional_in_a_spec_of_version_1_is_refused():
+    description = component(
+        SelectObservationFields.WIRE_NAME, version=1, mapping={'image': 'camera'}, optional=['image']
+    )
+    with pytest.raises(TypeError, match='optional'):
+        from_spec(description)
+
+
 def test_observation_encode_images_and_state_shapes():
     # Image matches target size; ensures no resampling artifacts in assertions
     h, w = 6, 8
@@ -435,9 +593,3 @@ def test_bimanual_joints_state_packs_the_left_arm_first_with_grips():
 
     assert state.dtype == np.float32
     np.testing.assert_array_equal(state, np.concatenate([np.arange(6), [0.0], np.arange(6, 12), [0.75]]))
-    # The action codec reads the same layout, so a state fed back as an action commands the observed pose.
-    decoded = BimanualJointsAction().decode({ACTION: state})
-    np.testing.assert_array_equal(
-        decoded[obs_keys.arm_channel(obs_keys.ROBOT_COMMAND, obs_keys.RIGHT_ARM)].positions, np.arange(6, 12)
-    )
-    assert decoded[obs_keys.arm_channel(obs_keys.TARGET_GRIP, obs_keys.RIGHT_ARM)] == pytest.approx(0.75)

@@ -8,6 +8,8 @@ from typing import Any
 
 import numpy as np
 
+from positronic.simulator.libero.keys import OSC_SCALE
+
 logger = logging.getLogger(__name__)
 
 # One name per field the input transforms pull out. Which subset a checkpoint reads follows the config it is
@@ -56,23 +58,20 @@ def warm_observation() -> dict[str, Any]:
     }
 
 
-LIBERO_OSC_SCALE = (0.05, 0.05, 0.05, 0.5, 0.5, 0.5)
-
-
 def libero_actions_to_physical(actions: np.ndarray) -> np.ndarray:
     """Convert LIBERO OSC actions to translation in metres, rotation vectors in radians and grip closure."""
     if actions.ndim != 2 or actions.shape[1] != 7:
         raise ValueError('LIBERO actions must have shape (T, 7)')
     # robosuite OSC_POSE clips each channel before applying its controller scale.
     physical = actions.astype(float).clip(-1, 1)
-    physical[:, :6] *= LIBERO_OSC_SCALE
+    physical[:, :6] *= OSC_SCALE
     physical[:, 6] = (physical[:, 6] + 1) / 2
     return physical
 
 
 # Google revoked anonymous access to gs://big_vision, breaking OpenPI's tokenizer download.
 # Track: https://github.com/Physical-Intelligence/openpi/issues/881
-_TOKENIZER_URL = 'https://storage.eu-north1.nebius.cloud/positronic-public/assets/paligemma_tokenizer.model'
+_TOKENIZER_URL = 'https://data.phail.ai/assets/paligemma_tokenizer.model'
 # Mirror upstream openpi's OPENPI_DATA_HOME convention so the tokenizer co-locates
 # with the gs://openpi-assets cache (default ~/.cache/openpi when unset).
 _OPENPI_DATA_HOME = Path(os.getenv('OPENPI_DATA_HOME', Path.home() / '.cache' / 'openpi')).expanduser()

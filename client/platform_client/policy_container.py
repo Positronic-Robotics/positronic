@@ -6,14 +6,23 @@ Each value is a published contract value. The platform runs every image under it
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, NonNegativeInt
 
 # The port the image serves its inference server on.
 POLICY_PORT = 8000
-# The one variable the platform sets in the container: the run's bearer token.
+# The variable that holds the run's bearer token.
 AUTH_TOKEN_ENV = 'AUTH_TOKEN'
+# The directory whose files the platform returns to the team, the variable that names it, and its room for the life
+# of the container.
+FILES_DIR = PurePosixPath('/policy_files')
+FILES_DIR_ENV = 'POLICY_FILES_DIR'
+FILES_ROOM_BYTES = 2**30
+FILES_ROOM_ENTRIES = 16_384
+# What one run gets of that directory: the newest files, up to both bounds.
+FILES_DELIVERED_BYTES = 64 * 2**20
+FILES_DELIVERED_COUNT = 1_000
 # The deadline for VM boot and the image pull, from the start of the VM. A miss is the platform's fault.
 IMAGE_FETCH_DEADLINE_S = 1800.0
 # The deadline for the server's start, from the end of the image pull to the first readiness answer.

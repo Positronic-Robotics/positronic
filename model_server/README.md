@@ -5,10 +5,13 @@ The wrapper owns transport, sessions, serialization and cleanup. Vendor scripts 
 model directly in the same process and describe the client pipeline as plain data.
 
 ```bash
-uv pip install "positronic-model-server==0.3.5"
-uv pip install "positronic-model-server[websocket]==0.3.5"
-uv pip install "positronic-model-server[grpc]==0.3.5"
+uv pip install positronic-model-server
+uv pip install "positronic-model-server[websocket]"
+uv pip install "positronic-model-server[grpc]"
 ```
+
+To match a `positronic` release, pin the version that its `pyproject.toml` names:
+`positronic-model-server==<version>`.
 
 The core depends on NumPy, Pillow, msgpack and `positronic-wire`'s dependency-free transport
 definitions. The extras select transport libraries independently; combine them as
@@ -70,13 +73,30 @@ meaning and completes configuration-specific warm-up. It returns a `Session` onl
 real inference needs no deferred loading or compilation. Warm-up must preserve the intended initial
 session state. A preparation that raises owns cleanup of anything it acquired.
 
+A policy can supply arguments for one run. For example, `runtime.start(remote, target, speed=0.2)`
+calls `prepare_session(params, target, speed=0.2)` on the model. Declare `params` positional-only
+if the model also accepts a keyword named `params`. On WebSocket and gRPC, the client sets
+`positronic-session-arguments: 1` when it has arguments. The server confirms with the same header
+in the WebSocket upgrade response or gRPC initial metadata. The client then sends one MessagePack
+message containing an `args` array and a `kwargs` map. The server reads it
+before starting preparation. Its size limit is 16 MiB including MessagePack framing. Set `argument_timeout_sec`
+on `ModelServer` to change the 30-second upload deadline. A replacement session receives the same arguments.
+
 `Model.preparation_cancelled` is a `threading.Event`. The server gives each preparation its own event, and
 sets it when the session can no longer open: its opener left, or the server stops. A preparation that waits
 for an event outside the server, such as a person, watches it and raises `PreparationCancelled`. A model
 that does not wait for such an event ignores it. The server logs any other failure of a preparation with no
 opener as an error. A preparation whose opener left before it began does not run. A session whose
-preparation ends after its opener left is closed. The client sends nothing before `ready`, so the server
+preparation ends after its opener left is closed. The client sends observations after `ready`, so the server
 reads the connection during preparation, and sees at once that the opener closed it.
+
+A client names why it opens a session in the session header `positronic-session-purpose`
+(`positronic_wire.wire.SESSION_PURPOSE_HEADER`). A warm-up session has the value `warm-up`
+(`WARM_UP_PURPOSE`). Each wire reads the header, and `ServerConnection.session_purpose` gives its value, or
+`None` when the session has none. The server gives the value to the model as `Model.session_purpose`, as it
+gives `preparation_cancelled`: for one preparation only, and `None` outside a preparation. A model that has no
+use for it ignores it, and a server that does not read the header opens a normal session. The header is not a
+session parameter, so the parameter rule does not apply to it.
 
 The server sends `waiting` messages during preparation, including while another session holds the
 model. It then sends `ready` with a session ID, protocol v3, the pipeline description and metadata:
@@ -88,8 +108,9 @@ model. It then sends `ready` with a session ID, protocol v3, the pipeline descri
 
 The client may report any additional metadata and owns how it records or combines that information.
 The server checks description structure without importing client components.
-`Session(max_in_flight=...)` sets the client’s outstanding-call limit and worker count (default one),
-sent as a separate field in the ready handshake. Completed answers occupy capacity until the client reads them.
+`Session(max_in_flight=...)` sets the client’s outstanding-call limit and worker count (default one), sent as a
+separate field in the ready handshake. The limit holds for a client stack that keeps no state between encodes. The
+client runs a stack that keeps such state one call at a time. Completed answers occupy capacity until the client reads them.
 
 All model operations run on one worker thread in the server process: load, preparation, inference,
 session cleanup and model cleanup. Each session retains its own settings and history.
@@ -113,6 +134,10 @@ listeners stop, including when startup fails after loading. Call `server.shutdow
 an idle timeout ends the server only when no sessions remain. A model operation must return for
 graceful shutdown to complete.
 
+When `serve` runs on the main thread, SIGTERM calls `shutdown`. The signal reaches the handler of the
+process after `Model.close`, so a model can stop a child process there. SIGTERM during the load ends the
+server when the load ends. Off the main thread, `serve` sets no handler: the program calls `shutdown`.
+
 Model-specific implementations own cleanup and its failure policy. Cleanup methods are expected
 to release their resources and complete without raising. If `Session.close` raises, the wrapper logs
 the failure, attempts to report it to the client and ends the connection; it continues serving other
@@ -126,8 +151,8 @@ own `ServedHostPort`. Both listeners can be passed to one server and share its l
 ## Protocol compatibility
 
 The shared server sends v3 results without interpreting robot-command fields or reshaping chunks.
-Updated Positronic clients select this behavior while preserving v1/v2 command decoding for legacy
-servers. A client that only supports v1/v2 rejects v3 during opening. Upgrade clients before migrating
+Updated Positronic clients select this behavior while preserving v2 command decoding for legacy
+servers. A client that does not support v3 rejects it during opening. Upgrade clients before migrating
 their endpoint. Legacy servers and their server-side codecs remain supported in `positronic.offboard`.
 
 ## Client pipeline descriptions
@@ -149,6 +174,10 @@ description = sequence(
     ),
 )
 ```
+
+Each entry of `sequence` wraps the entries after it. Declare an image codec such as `restrict_image_size` after
+`inference_schedule`, as here, so that it runs once for each call
+([Images](../positronic/policy/codecs/README.md#images)).
 
 `component` accepts a name and JSON-compatible keyword arguments. By default it writes `version="latest"`,
 which selects the client's latest supported version. This can change after a client upgrade;
@@ -178,8 +207,12 @@ Plain values, nested mappings/sequences, NumPy arrays and NumPy scalars use the 
 representation. Ordinary arrays are lossless, including arrays whose dimensions resemble images.
 JPEG compression is explicit: call `encode_jpeg` on the values to compress. It accepts RGB arrays
 shaped `(..., H, W, 3)`, casts pixels to uint8 and preserves every leading dimension. It is lossy.
+`encode_frame` is the function that writes the JPEG bytes of each frame; the default is `pillow_jpeg`.
 The receiver recognizes each encoded value without a field schema. The same functions encode
 observations or model results, including returned images.
+
+`encode_png16` sends a uint16 depth image shaped `(H, W)` as a 16-bit PNG. It is lossless, and the receiver
+gets the same uint16 array. `encode_frame` writes the PNG bytes; the default is `pillow_png16`.
 
 `serialization.JpegEncoding(path, quality)` selects a nested mapping/list value, with an empty path
 selecting the whole result. Supply these selectors through `Session.output_images` for returned

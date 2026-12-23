@@ -1,23 +1,32 @@
 import io
+import json
 import re
+import shutil
 import socket
+import subprocess
 import time
+from unittest.mock import ANY
+from urllib.parse import urlencode
 
 import httpx
 import numpy as np
 import PIL.Image
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from positronic_model_server.serialization import encode_jpeg
 from positronic_model_server.websocket_wire import ServedUnixSocket
+from starlette.status import WS_1008_POLICY_VIOLATION
 
 from positronic import geom, keys
-from positronic.drivers.webxr import RIGHT
+from positronic.drivers.webxr import RIGHT, ControllerButtons
 from positronic.policy.base import PolicyEnd
 from positronic.policy.keys import END
 from positronic.teleop import protocol
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import Button, Phase, TeleopService
+from positronic.teleop.stereo import STEREO_PATH, StereoSwitch
+from positronic.teleop.tests.conftest import TeleopConnection
 from positronic.teleop.window import STATIC_DIR, Window, WindowStatus, window_app
 from positronic.tests.testing_inference import free_port
 
@@ -54,21 +63,47 @@ def waiting(service, socket_path, connect):
 
 
 def test_the_window_says_when_no_trial_waits(window):
-    assert window.get('/status').json() == {'phase': 'idle', 'task': '', 'control': False, 'cameras': []}
+    assert window.get('/status').json() == {
+        'phase': 'idle',
+        'task': '',
+        'control': False,
+        'cameras': [],
+        'tracked': False,
+        'clutch_key': False,
+        'clutch_in': None,
+        'keys': False,
+        'lines': ['Waiting for a trial'],
+    }
+
+
+def _b(down: bool, presses: int) -> ControllerButtons:
+    """The buttons of the right controller with B ``down`` or up, and ``presses`` presses of B."""
+    values, counts = [0.0] * (max(Button) + 1), [0] * (max(Button) + 1)
+    values[Button.B], counts[Button.B] = float(down), presses
+    return ControllerButtons(tuple(values), tuple(counts))
+
+
+def test_the_status_says_whether_the_service_gets_controller_data(socket_path):
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=60.0, hold_sec=0.2)
+    window = TestClient(window_app(service), base_url='http://127.0.0.1:5006')
+    assert window.get('/status').json()['tracked'] is False
+    service.take_sample({RIGHT: geom.Transform3D()}, {RIGHT: _b(False, 0)})
+    assert window.get('/status').json()['tracked'] is True
 
 
 def _ready_from_the_headset(service, waiting) -> None:
     """Press B on the headset, as only the headset or the phone gives Ready."""
-    buttons = [0.0] * (max(Button) + 1)
-    buttons[Button.B] = 1.0
-    service.take_sample({}, {RIGHT: buttons})
+    service.take_sample({}, {RIGHT: _b(False, 0)})
+    service.take_sample({}, {RIGHT: _b(True, 1)})
     waiting.wait_open()
 
 
 def test_the_window_offers_no_ready(window, waiting):
     assert window.post('/ready').status_code in (404, 405)
     assert 'id="ready"' not in window.get('/').text
-    assert window.get('/status').json()['phase'] == 'ready_wait'
+    status = window.get('/status').json()
+    assert status['phase'] == 'ready_wait'
+    assert status['lines'] == ['Human trial', 'Press B: Ready', 'Press the stick: Cancel']
 
 
 def test_cancel_from_the_window_cancels_the_trial(window, waiting):
@@ -82,6 +117,119 @@ def test_cancel_with_no_trial_that_waits_is_refused(window):
     answer = window.post('/cancel')
     assert answer.status_code == 409
     assert answer.json()['detail'] == 'no trial waits for Ready'
+
+
+def test_the_clutch_key_with_no_trial_that_leader_arms_drive_is_refused(window: TestClient):
+    answer = window.post('/clutch')
+    assert answer.status_code == 409
+    assert answer.json()['detail'] == 'no trial that leader arms drive runs'
+
+
+@pytest.fixture
+def key_window(service: TeleopService) -> TestClient:
+    """The window of a run whose controls come from the keys of the window."""
+    return TestClient(window_app(service, keys=True), base_url='http://127.0.0.1:5006')
+
+
+def _keys(window: TestClient, *down: str, confirm: int = 0, cancel: int = 0) -> None:
+    """Send the window keys that are ``down`` and the press count of each control."""
+    answer = window.post('/keys', json={'down': list(down), 'presses': {'confirm': confirm, 'cancel': cancel}})
+    assert answer.status_code == 200, answer.text
+
+
+def test_a_press_of_enter_is_ready_and_a_hold_of_enter_completes_the_trial(
+    key_window: TestClient, waiting: TeleopConnection
+):
+    _keys(key_window)
+    _keys(key_window, 'confirm', confirm=1)
+    waiting.wait_open()
+    _keys(key_window, confirm=1)
+    _keys(key_window, 'confirm', confirm=2)
+    time.sleep(0.3)
+    _keys(key_window, 'confirm', confirm=2)
+    assert waiting.frame(FRAME_REQUEST)[END] == PolicyEnd.COMPLETE.value
+
+
+def test_a_hold_of_escape_gives_up_the_trial(key_window: TestClient, waiting: TeleopConnection):
+    _keys(key_window)
+    _keys(key_window, 'confirm', confirm=1)
+    waiting.wait_open()
+    _keys(key_window, confirm=1)
+    _keys(key_window, 'cancel', confirm=1, cancel=1)
+    time.sleep(0.3)
+    _keys(key_window, 'cancel', confirm=1, cancel=1)
+    assert waiting.frame(FRAME_REQUEST)[END] == PolicyEnd.GIVE_UP.value
+
+
+def test_a_press_of_escape_cancels_a_trial_that_waits_for_ready(key_window: TestClient, waiting: TeleopConnection):
+    _keys(key_window)
+    _keys(key_window, 'cancel', cancel=1)
+    with pytest.raises(RuntimeError, match='cancelled the trial'):
+        waiting.wait_open()
+
+
+def test_a_page_that_loads_again_counts_from_zero(key_window: TestClient, waiting: TeleopConnection):
+    _keys(key_window, confirm=3)
+    _keys(key_window)
+    assert key_window.get('/status').json()['phase'] == 'ready_wait'
+    _keys(key_window, 'confirm', confirm=1)
+    waiting.wait_open()
+
+
+def test_the_window_takes_no_keys_when_another_device_gives_the_controls(window: TestClient):
+    assert window.get('/status').json()['keys'] is False
+    assert window.post('/keys', json={'down': [], 'presses': {}}).status_code == 404
+
+
+def _window_key_samples(events: list[list]) -> list[dict]:
+    """The `/keys` body of the window page after each of ``events``: a key down as ``['down', key, repeat]``, a key up
+    as ``['up', key]``, or a loss of the focus as ``['blur']``."""
+    script = """
+    const { WindowKeys } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const keys = new WindowKeys();
+    const take = {
+      down: (key, repeat) => keys.press(key, repeat),
+      up: (key) => keys.release(key),
+      blur: () => keys.releaseAll(),
+    };
+    console.log(JSON.stringify(JSON.parse(input).map(([kind, ...args]) => (take[kind](...args), keys.sample()))));
+    """
+    node = subprocess.run(
+        ['node', '--input-type=module', '-e', script, (STATIC_DIR / 'window-keys.js').as_uri()],
+        input=json.dumps(events),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(node.stdout)
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+def test_the_page_sends_enter_as_confirm_and_escape_as_cancel_and_counts_no_repeat_as_a_press():
+    samples = _window_key_samples([
+        ['down', 'Enter', False],
+        ['down', 'Enter', True],
+        ['down', 'a', False],
+        ['up', 'Enter'],
+        ['down', 'Escape', False],
+        ['blur'],
+    ])
+    assert samples == [
+        {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': [], 'presses': {'confirm': 1, 'cancel': 0}},
+        {'down': ['cancel'], 'presses': {'confirm': 1, 'cancel': 1}},
+        {'down': [], 'presses': {'confirm': 1, 'cancel': 1}},
+    ]
+
+
+def test_the_window_serves_the_keys_module_of_its_page(window: TestClient):
+    answer = window.get('/window-keys.js')
+    assert answer.status_code == 200
+    assert answer.headers['content-type'].startswith('text/javascript')
 
 
 def test_a_page_on_another_site_cannot_cancel_a_trial(window, waiting):
@@ -155,19 +303,26 @@ def test_a_policy_that_leaves_mid_trial_leaves_no_old_task_in_the_window(window,
     while service.phase is not Phase.IDLE:
         assert time.monotonic() < deadline, 'the session never ended'
         time.sleep(0.005)
-    assert window.get('/status').json() == {'phase': 'idle', 'task': '', 'control': False, 'cameras': []}
+    # The samples of the trial can be younger than the silence limit.
+    assert window.get('/status').json() == {
+        'phase': 'idle',
+        'task': '',
+        'control': False,
+        'cameras': [],
+        'tracked': ANY,
+        'clutch_key': False,
+        'clutch_in': None,
+        'keys': False,
+        'lines': ['Waiting for a trial'],
+    }
 
 
 def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(window, service, waiting):
     _ready_from_the_headset(service, waiting)
-    pressed, released = [0.0] * (max(Button) + 1), [0.0] * (max(Button) + 1)
-    pressed[Button.B] = 1.0
-    service.take_sample({}, {RIGHT: released})
-    service.take_sample({}, {RIGHT: pressed})
-    service.take_sample({}, {RIGHT: released})
-    service.take_sample({}, {RIGHT: pressed})
+    service.take_sample({}, {RIGHT: _b(False, 1)})
+    service.take_sample({}, {RIGHT: _b(True, 2)})
     time.sleep(0.3)
-    service.take_sample({}, {RIGHT: pressed})
+    service.take_sample({}, {RIGHT: _b(True, 2)})
     assert waiting.frame(FRAME_REQUEST)[END] == PolicyEnd.COMPLETE.value
     assert window.get('/status').json()['phase'] == 'ended'
     waiting.close()
@@ -175,10 +330,64 @@ def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(win
     while service.phase is not Phase.IDLE:
         assert time.monotonic() < deadline, 'the session never ended'
         time.sleep(0.005)
-    assert window.get('/status').json() == {'phase': 'idle', 'task': '', 'control': False, 'cameras': []}
+    # The samples of the trial can be younger than the silence limit.
+    assert window.get('/status').json() == {
+        'phase': 'idle',
+        'task': '',
+        'control': False,
+        'cameras': [],
+        'tracked': ANY,
+        'clutch_key': False,
+        'clutch_in': None,
+        'keys': False,
+        'lines': ['Waiting for a trial'],
+    }
 
 
 def test_the_window_page_reads_the_fields_of_the_status():
     page = (STATIC_DIR / 'window.html').read_text()
     [fields] = re.findall(r'const STATUS_FIELD = \{([^}]*)\};', page)
     assert set(re.findall(r"'(\w+)'", fields)) == set(WindowStatus.model_fields)
+
+
+def _stereo_route(camera: str, hfov_deg: float) -> str:
+    """The stereo route of the window under its trusted host, with a camera and a field of view in its query."""
+    return f'ws://127.0.0.1:5006{STEREO_PATH}?{urlencode({"camera": camera, "hfov_deg": hfov_deg})}'
+
+
+def test_the_window_refuses_a_stereo_feed_from_a_page_and_a_field_of_view_out_of_range(window: TestClient):
+    page = {'origin': 'http://127.0.0.1:5006'}
+    with (
+        pytest.raises(WebSocketDisconnect) as refused,
+        window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 90.0), headers=page),
+    ):
+        pass
+    assert refused.value.reason == 'a page cannot feed stereo pairs'
+    with (
+        pytest.raises(WebSocketDisconnect) as refused,
+        window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 180.0)),
+    ):
+        pass
+    assert refused.value.code == WS_1008_POLICY_VIOLATION
+
+
+def test_the_window_drops_a_stereo_feed_that_sends_no_jpeg(window: TestClient):
+    with (
+        pytest.raises(ValueError, match='no JPEG image'),
+        window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 90.0)) as feed,
+    ):
+        StereoSwitch.model_validate_json(feed.receive_text())
+        feed.send_bytes(b'no image')
+        feed.receive()
+
+
+def test_the_window_tells_a_stereo_feed_at_its_connect_and_at_each_change_whether_the_service_asks_for_its_pairs(
+    window: TestClient, service: TeleopService
+):
+    service.ask_for_stereo(keys.WRIST_IMAGE)
+    with window.websocket_connect(_stereo_route(keys.EXTERIOR_IMAGE, 90.0)) as feed:
+        switches = [StereoSwitch.model_validate_json(feed.receive_text())]
+        for camera in (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, None):
+            service.ask_for_stereo(camera)
+            switches.append(StereoSwitch.model_validate_json(feed.receive_text()))
+    assert [switch.on for switch in switches] == [False, True, False, True, False]

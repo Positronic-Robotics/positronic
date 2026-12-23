@@ -10,15 +10,24 @@ const EDIT_DELAY_MS = 300;
 const ROUTES = {
   status: '/status',
   instruction: '/instruction',
+  episodeInstruction: '/episode/instruction',
   start: '/episode/start',
   end: '/episode/end',
   endRun: '/run/end',
   video: '/video',
 };
 const PHASE = { ready: 'ready', running: 'running', ending: 'ending', runEnded: 'run_ended' };
-const OUTCOME = { pass: 'pass', fail: 'fail', timeout: 'timeout', policyEnded: 'policy_ended', error: 'error' };
+const OUTCOME = {
+  pass: 'pass',
+  fail: 'fail',
+  timeout: 'timeout',
+  policyEnded: 'policy_ended',
+  noVerdict: 'no_verdict',
+  error: 'error',
+};
 const REQUEST = {
   instruction: (text) => ({ override: text }),
+  episodeInstruction: (generation, text) => ({ generation: generation, text: text }),
   end: (verdict) => ({ verdict: verdict }),
 };
 const errorDetail = (answer) => answer.detail;
@@ -30,7 +39,6 @@ function readStatus(answer) {
     phase: run.phase,
     configured: run.configured,
     override: run.override,
-    overrideSince: run.override_since,
     generation: run.generation,
     now: run.now,
     episodes: run.episodes.map((e) => ({
@@ -76,6 +84,7 @@ const OUTCOME_VIEW = {
   [OUTCOME.fail]: { label: `${ICON.cross}Fail`, text: 'fail', css: 'fail' },
   [OUTCOME.timeout]: { label: 'Timed out', text: 'timed out', css: 'timeout' },
   [OUTCOME.policyEnded]: { label: 'Ended by policy', text: 'ended by policy', css: 'policy-ended' },
+  [OUTCOME.noVerdict]: { label: 'No verdict', text: 'no verdict', css: 'no-verdict' },
   [OUTCOME.error]: { label: 'Error', text: 'error', css: 'error' },
 };
 // An open episode's row shows the phase in place of an outcome.
@@ -188,6 +197,10 @@ async function poll() {
 function render(status) {
   $('offline').hidden = !offline;
   if (current !== null && status.generation < current.generation) return;
+  if (current && (status.phase !== current.phase || status.episodes.length !== current.episodes.length)) {
+    editing = false;
+    clearTimeout(editTimer);
+  }
   current = status;
   $('policy').textContent = status.policy;
   $('host').textContent = status.host;
@@ -225,43 +238,20 @@ function renderStatusRow(status) {
 
 function renderInstruction(status) {
   const episode = openEpisode(status);
-  const locked = episode !== null;
-  textarea.readOnly = locked || status.phase === PHASE.runEnded;
-  if (locked) textarea.value = episode.instruction;
-  else if (!editing) textarea.value = status.override ?? status.configured;
-  const overridden = locked ? episode.overridden : textarea.value !== status.configured;
-  const source = overridden ? 'override' : 'configured';
-
-  $('instr-badge').className = `badge badge--${source}`;
-  $('instr-badge').textContent = overridden ? 'Overridden' : 'Configured';
-  $('cfg-bar').hidden = !overridden;
-  $('cfg-text').textContent = status.configured;
-  $('field').className = `field${overridden ? ' is-override' : ''}${locked ? ' is-locked' : ''}`;
-  $('field-k').hidden = !overridden;
-  $('lock').hidden = !locked;
-  $('reset').disabled = locked || !overridden || status.phase === PHASE.runEnded;
-  $('reset').classList.toggle('is-live', !locked && overridden);
-
-  let hint = '';
-  let aside = 'An override stays until you reset it';
-  if (locked) aside = `Unlocks when episode ${episode.number} ends`;
-  else if (!overridden) hint = 'From the run configuration. Type here to override it.';
-  else if (status.override === textarea.value && status.overrideSince !== null)
-    aside = `Override in use since episode ${status.overrideSince}`;
-  else aside = 'No episode has used this override yet';
-  $('instr-hint').textContent = hint;
-  $('instr-aside').textContent = aside;
-
-  const named = `<span class="src-${source}">${source}</span>`;
-  $('sends').classList.toggle('is-running', locked);
-  $('sends-text').innerHTML = locked
-    ? `Episode <b>${episode.number}</b> received the ${named} text at Start.`
-    : `Start sends the ${named} text to the policy as episode <b>${nextNumber(status)}</b>.`;
+  const displayed = $('current-instruction');
+  displayed.hidden = episode === null;
+  const instruction = episode?.instruction ?? '';
+  if (displayed.textContent !== instruction) displayed.textContent = instruction;
+  if (episode && textarea.value === instruction) editing = false;
+  if (!editing) textarea.value = episode?.instruction ?? status.override ?? status.configured;
+  $('reset').hidden = status.phase !== PHASE.ready || status.override === null;
 }
 
 function renderButtons() {
   const phase = current ? current.phase : null;
   const idle = !offline && !busy;
+  textarea.readOnly = !(phase === PHASE.ready || (phase === PHASE.running && !busy));
+  $('update-instruction').disabled = !(idle && phase === PHASE.running);
   $('start').disabled = !(idle && phase === PHASE.ready);
   for (const [button] of verdictButtons) button.disabled = !(idle && isOpen(phase));
   $('end-run').disabled = !idle || phase === null || phase === PHASE.runEnded;
@@ -289,6 +279,7 @@ function renderEpisodes(status) {
     sum += `<span class="n-fail">${count(OUTCOME.fail)} fail</span>`;
     if (count(OUTCOME.timeout)) sum += `<span>${count(OUTCOME.timeout)} timed out</span>`;
     if (count(OUTCOME.policyEnded)) sum += `<span>${count(OUTCOME.policyEnded)} ended by policy</span>`;
+    if (count(OUTCOME.noVerdict)) sum += `<span>${count(OUTCOME.noVerdict)} no verdict</span>`;
     if (count(OUTCOME.error)) sum += `<span>${count(OUTCOME.error)} error</span>`;
   }
   $('ep-sum').innerHTML = sum;
@@ -460,9 +451,14 @@ function startStream(video, path, wait) {
 textarea.addEventListener('input', () => {
   editing = true;
   clearTimeout(editTimer);
-  editTimer = setTimeout(() => sendEdit().catch(showRefusal), EDIT_DELAY_MS);
+  if (current?.phase === PHASE.ready) editTimer = setTimeout(() => sendEdit().catch(showRefusal), EDIT_DELAY_MS);
   if (current) renderInstruction(current);
+  renderButtons();
 });
+
+$('update-instruction').addEventListener('click', () =>
+  act(() => post(ROUTES.episodeInstruction, REQUEST.episodeInstruction(current.generation, textarea.value))),
+);
 
 $('reset').addEventListener('click', () => {
   clearTimeout(editTimer);

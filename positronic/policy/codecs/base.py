@@ -8,8 +8,10 @@ from positronic_model_server.spec import PAR, SEQ
 from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, ProcessorRun, Step
-from positronic.utils import merge_dicts
+from positronic.policy.needs import joined_needs_entry
+from positronic.utils import merge_compatible, merge_dicts
 
 
 class PolicyCommandError(ValueError):
@@ -48,24 +50,32 @@ class Codec:
         return {}
 
     @property
-    def ordered(self) -> bool:
-        """Each encode depends on the encode before it, so the calls through this codec run one at a time."""
+    def _encode_depends_on_previous(self) -> bool:
+        """Each encode reads the state that the previous encode left, so calls through this codec run one at a time."""
         return False
 
     @overload
-    def wrap(self, function: cabc.Callable[[dict], Any]) -> cabc.Callable[[Obs], Any]: ...
+    def wrap(
+        self, function: cabc.Callable[[dict], Any], *, level: telemetry.Level = telemetry.Level.CALL
+    ) -> cabc.Callable[[Obs], Any]: ...
 
     @overload
-    def wrap(self, function: ProcessorRun[Obs, Any]) -> ProcessorRun[Obs, Any]: ...
+    def wrap(
+        self, function: ProcessorRun[Obs, Any], *, level: telemetry.Level = telemetry.Level.CALL
+    ) -> ProcessorRun[Obs, Any]: ...
 
     def wrap(
-        self, function: cabc.Callable[[dict], Any] | ProcessorRun[Obs, Any]
+        self,
+        function: cabc.Callable[[dict], Any] | ProcessorRun[Obs, Any],
+        *,
+        level: telemetry.Level = telemetry.Level.CALL,
     ) -> cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any]:
         """Encode inputs and decode outputs around a callable or a primed processor run.
 
         Steps retain their wake-up time and auxiliary outputs; commands are decoded even when empty.
         A decode error becomes a ``PolicyCommandError``. The caller owns the wrapped dependency,
-        including closing it when it is a generator.
+        including closing it when it is a generator. The spans of a wrapped callable have ``level``, and those of a
+        wrapped run, which the harness resumes at each step, have ``STEP``.
         """
         if isinstance(function, cabc.Generator):
             run = self._wrap_run(function)
@@ -73,10 +83,10 @@ class Codec:
             return run
 
         encode = telemetry.traced(
-            telemetry_keys.SPAN_POLICY_ENCODE, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
+            telemetry_keys.SPAN_POLICY_ENCODE, level, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
         )(self.encode)
 
-        @telemetry.traced(telemetry.component_name(self))
+        @telemetry.traced(telemetry.component_name(self), level)
         def call(obs: Obs) -> Any:
             encoded = encode(dict(obs))
             result = function(encoded)
@@ -94,7 +104,7 @@ class Codec:
         return call
 
     def _wrap_run(self, inner: ProcessorRun[Obs, Any]) -> ProcessorRun[Obs, Any]:
-        call = self.wrap(inner.send)
+        call = self.wrap(inner.send, level=telemetry.Level.STEP)
         obs = yield
         while True:
             try:
@@ -175,18 +185,20 @@ def _meta_conflicts(left: dict, right: dict, prefix: str = '') -> list[str]:
 
 
 def _merged_meta(left: dict, right: dict) -> dict:
-    """Two codecs' metadata as one dict.
+    """Two codecs' metadata as one dict, with the ``NEEDS`` of both joined as a ``Sequential`` joins them.
 
-    A leaf both declare differently has no merged answer, so it raises rather than keeping one: the survivor
-    would describe a pipeline neither codec implements. Declare the composition as a single value instead.
+    Another leaf that both declare differently has no merged answer, so it raises: the survivor would describe a
+    pipeline that neither codec implements. Declare the composition as a single value instead.
     """
+    needs = joined_needs_entry(left, right)
+    left, right = ({key: value for key, value in meta.items() if key != policy_keys.NEEDS} for meta in (left, right))
     conflicts = _meta_conflicts(left, right)
     if conflicts:
         raise ValueError(f'composed codecs disagree on metadata — {"; ".join(sorted(conflicts))}')
     result: dict[str, Any] = {}
     merge_dicts(result, left)
     merge_dicts(result, right)
-    return result
+    return result | needs
 
 
 class _ComposedCodec(Codec):
@@ -219,8 +231,8 @@ class _ComposedCodec(Codec):
         return _merged_meta(left, right)
 
     @property
-    def ordered(self):
-        return self._left.ordered or self._right.ordered
+    def _encode_depends_on_previous(self):
+        return self._left._encode_depends_on_previous or self._right._encode_depends_on_previous
 
     def to_spec(self):
         return {SEQ: [self._left.to_spec(), self._right.to_spec()]}
@@ -234,16 +246,10 @@ class _ParallelCodec(Codec):
         self._right = right
 
     def encode(self, data):
-        return {**self._left.encode(data), **self._right.encode(data)}
+        return merge_compatible(self._left.encode(data), self._right.encode(data))
 
     def decode(self, data):
-        left_out = self._left.decode(data)
-        right_out = self._right.decode(data)
-        if isinstance(left_out, list) and isinstance(right_out, list):
-            return [{**lf, **rt} for lf, rt in zip(left_out, right_out, strict=True)]
-        if isinstance(left_out, cabc.Mapping) and isinstance(right_out, cabc.Mapping):
-            return {**left_out, **right_out}
-        raise ValueError('Parallel codec outputs must be both mappings or both lists')
+        return merge_compatible(self._left.decode(data), self._right.decode(data))
 
     @property
     def training_encoder(self):
@@ -254,8 +260,8 @@ class _ParallelCodec(Codec):
         return _merged_meta(self._left.meta, self._right.meta)
 
     @property
-    def ordered(self):
-        return self._left.ordered or self._right.ordered
+    def _encode_depends_on_previous(self):
+        return self._left._encode_depends_on_previous or self._right._encode_depends_on_previous
 
     def to_spec(self):
         return {PAR: [self._left.to_spec(), self._right.to_spec()]}

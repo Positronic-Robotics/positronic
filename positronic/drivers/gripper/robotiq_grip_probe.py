@@ -35,7 +35,7 @@ from pydantic import BaseModel
 
 import pimm
 from positronic.drivers.gripper.robotiq import _BUS_FAULTS, TUNING_2F85, Fingers, Reading, _Gripper, _serial_client
-from positronic.drivers.utils import RecoveryOutcome
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -181,14 +181,22 @@ class RobotiqGripProbe(pimm.ControlSystem):
         self._out = out
         self._operator = operator
         # _Gripper serves the moves of a driver. The probe sends it no move.
-        self._moves = pimm.calls.ControlSystemHandler[float, None](self)
+        self._moves = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         client = _serial_client(self._port)
         if not client.connect():
             raise SystemExit(f'Cannot open {self._port}. A station or a console can hold the port: stop it first.')
         gripper = _Gripper(
-            client, self._port, self._moves, pimm.NoOpReceiver(), pimm.NoOpEmitter(), TUNING_2F85, should_stop, clock
+            client,
+            self._port,
+            sync_move=self._moves,
+            async_move=pimm.NoOpReceiver(),
+            out=pimm.NoOpEmitter(),
+            move_out=pimm.NoOpEmitter(),
+            tuning=TUNING_2F85,
+            should_stop=should_stop,
+            clock=clock,
         )
         try:
             yield from self._probe(gripper, clock)

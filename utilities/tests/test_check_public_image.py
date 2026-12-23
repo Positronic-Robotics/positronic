@@ -1,5 +1,6 @@
 import io
 import tarfile
+from types import SimpleNamespace
 
 from utilities import check_public_image
 from utilities.check_public_image import findings
@@ -65,7 +66,8 @@ def test_the_distro_config_may_name_an_internal_word_and_hold_ca_certificates():
 
 
 def test_a_private_key_or_host_name_in_the_distro_config_is_a_finding():
-    found = _findings({'etc/ssh/key': '-----BEGIN OPENSSH PRIVATE KEY-----', 'etc/hosts': '10.0.0.1 box.tail1.ts.net'})
+    key = '-----BEGIN OPENSSH PRIVATE KEY-----'  # gitleaks:allow
+    found = _findings({'etc/ssh/key': key, 'etc/hosts': '10.0.0.1 box.tail1.ts.net'})
     assert found == ["/etc/ssh/key: holds '-----BEGIN OPENSSH PRIVATE KEY-----'", "/etc/hosts: holds 'tail1.ts.net'"]
 
 
@@ -74,7 +76,7 @@ def test_a_key_file_outside_the_public_sources_is_a_finding():
 
 
 def test_a_private_key_in_a_file_outside_the_public_sources_is_a_finding():
-    found = _findings({'root/notes.txt': '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n'})
+    found = _findings({'root/notes.txt': '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n'})  # gitleaks:allow
     assert found == ["/root/notes.txt: holds '-----BEGIN OPENSSH PRIVATE KEY-----'"]
 
 
@@ -105,6 +107,6 @@ class _FailedExport:
 
 def test_a_failed_export_fails_the_check(monkeypatch):
     monkeypatch.setattr(check_public_image, '_exported', lambda image: (_FailedExport(), 'container'))
-    monkeypatch.setattr(check_public_image.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(check_public_image, 'subprocess', SimpleNamespace(run=lambda *args, **kwargs: None))
     monkeypatch.setattr(check_public_image, 'tracked_files', lambda: set())
     assert check_public_image.main(['positro/molmospaces:local']) == 2

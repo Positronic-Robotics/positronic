@@ -1,0 +1,803 @@
+"""The YAM guard through the YAM driver: random commands and chain faults with the guard on and off, judged by the
+independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
+"""
+
+import dataclasses
+import itertools
+from collections.abc import Generator
+from typing import TYPE_CHECKING, Any
+
+import mujoco
+import numpy as np
+import pytest
+
+import pimm
+from pimm.tests.testing import wire_call
+from positronic import geom, keys
+from positronic.cfg import embodiment as embodiment_cfg
+from positronic.cfg.hardware import roboarm as roboarm_cfg
+from positronic.drivers.faults import DeviceFault
+from positronic.drivers.roboarm import BoxSide, RobotStatus, command
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_state import SixJointState
+from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, Attachment, SetpointRest, Side, bounds_hash
+from positronic.drivers.roboarm.models import YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK
+from positronic.drivers.roboarm.tests import yam_harness as harness
+from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, MenagerieYam
+from positronic.drivers.roboarm.tests.test_yam_harness import CASES
+from positronic.drivers.roboarm.yam import driver as yam
+from positronic.drivers.roboarm.yam.compensation import Compensation
+from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
+from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
+from positronic.drivers.utils import MoveStatus
+from positronic.utils import package_assets_path
+
+if TYPE_CHECKING:
+    from shared_kinematics import Box, Opening
+
+sk = pytest.importorskip('shared_kinematics')
+
+BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
+ACROSS = command.JointPosition(np.array([1.2, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns toward the other arm
+
+
+@pytest.fixture(scope='module')
+def judge_model():
+    return MenagerieYam(harness.RIGHT_MOUNT)
+
+
+def _one_step(cmd: command.CommandType, kind: harness.Kind) -> harness.Case:
+    return harness.Case(0, (harness.Step(0.0, kind, cmd),), harness.Faults(), duration_s=3.0)
+
+
+def test_a_streamed_target_across_the_mid_plane_stops_the_arm_short_of_it(judge_model):
+    case = _one_step(ACROSS, harness.Kind.JOINTS)
+    off = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT), judge_model)
+    on = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), judge_model)
+    assert off.nearest[harness.MID_PLANE.name].distance < -0.1
+    assert on.nearest[harness.MID_PLANE.name].distance >= 0.0
+    assert not on.contacts
+
+
+def test_a_blocking_move_across_the_mid_plane_answers_bounded_where_the_guard_cut_it(judge_model):
+    case = _one_step(ACROSS, harness.Kind.BLOCKING)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.answers == [MoveStatus.BOUNDED]
+    assert not harness.judge_trace(trace, judge_model).contacts
+
+
+def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived():
+    inside = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
+    trace = harness.run_case(_one_step(inside, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.answers == [MoveStatus.ARRIVED]
+
+
+# The grip point 0.1 m under the desk top, the grip down and tilted 0.3 rad about x
+TILTED_BELOW_DESK = command.CartesianPosition(
+    geom.Transform3D(np.array([0.65, -0.30, harness.DESK_Z - 0.1]), geom.Rotation.from_euler([np.pi - 0.3, 0.0, 0.0]))
+)
+
+
+def test_a_tilted_closed_gripper_stops_with_its_fingertips_at_the_desk(judge_model: MenagerieYam):
+    case = harness.Case(0, (harness.Step(0.0, harness.Kind.POSE, TILTED_BELOW_DESK, grip=1.0),), harness.Faults(), 4.0)
+    nearest = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), judge_model).nearest
+    assert 'finger' in nearest[harness.DESK_TOP.name].part
+    assert 0.0 <= nearest[harness.DESK_TOP.name].distance < 0.002
+
+
+def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
+    assert trace.guard.self_bindings == 0
+    assert trace.guard.committed_target is not None
+    assert 0.0 < trace.guard.committed_target[0] < ACROSS.positions[0]
+
+
+def test_the_state_reports_a_streamed_pose_that_the_guard_cut_at_its_side():
+    pose = harness.RIGHT_MOUNT * yam.YamKinematics().fk(ACROSS.positions)
+    case = _one_step(command.CartesianPosition(pose), harness.Kind.POSE)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
+    assert trace.guard.committed_target is not None
+
+
+@pytest.mark.parametrize(
+    ('cmd', 'kind', 'side'),
+    [(ACROSS, harness.Kind.JOINTS, BoxSide.LEFT), (TILTED_BELOW_DESK, harness.Kind.POSE, BoxSide.DESK)],
+    ids=['joints', 'pose'],
+)
+def test_each_streamed_command_that_the_box_holds_counts_once_at_its_side(
+    cmd: command.CommandType, kind: harness.Kind, side: BoxSide
+):
+    steps = tuple(harness.Step(at, kind, cmd, grip=1.0) for at in (0.0, 2.0, 2.5))
+    trace = harness.run_case(harness.Case(0, steps, harness.Faults(), 4.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), side: len(steps)}
+    assert trace.guard.self_bindings == 0
+
+
+def test_a_command_that_meets_two_sides_counts_once_at_each():
+    """The arm comes to the desk first, then along it to the mid plane."""
+    past_both = geom.Transform3D(
+        np.array([0.7, 0.0, harness.DESK_Z - 0.2]), geom.Rotation.from_euler([np.pi, 0.0, 0.0])
+    )
+    step = harness.Step(0.0, harness.Kind.POSE, command.CartesianPosition(past_both), grip=1.0)
+    trace = harness.run_case(harness.Case(0, (step,), harness.Faults(), 5.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.DESK: 1, BoxSide.LEFT: 1}
+
+
+def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_its_side():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings[BoxSide.LEFT] == 1
+
+
+def test_the_state_reports_the_deepest_pass_of_the_arm_past_a_side_where_it_reads():
+    """The arm sits at zero and reads at the joints of ``ACROSS``, past the mid plane."""
+    faults = harness.Faults(encoder_offset_rad=tuple(ACROSS.positions.tolist()))
+    trace = harness.run_case(harness.Case(0, (), faults, duration_s=1.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.deepest[BoxSide.LEFT] > 0.05
+    assert trace.guard.deepest[BoxSide.DESK] == 0.0
+
+
+@pytest.mark.parametrize(('grip', 'grip_offset'), [(0.0, 0.01), (1.0, -0.01)])
+def test_a_gripper_that_reads_a_little_past_its_travel_keeps_the_arm_at_the_side(
+    judge_model: MenagerieYam, grip: float, grip_offset: float
+):
+    step = harness.Step(0.0, harness.Kind.POSE, TILTED_BELOW_DESK, grip=grip)
+    case = harness.Case(0, (step,), harness.Faults(grip_offset=grip_offset), duration_s=4.0)
+    nearest = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), judge_model).nearest
+    assert 0.0 <= nearest[harness.DESK_TOP.name].distance < 0.002
+
+
+def test_an_arm_with_no_box_reports_no_guard():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
+    assert trace.guard is None
+    assert trace.arm_meta is not None
+    assert roboarm_keys.WORKSPACE_BOUNDS not in trace.arm_meta
+
+
+def test_the_arm_meta_carries_the_box_of_the_guard_with_its_sides_in_the_order_of_their_names():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.arm_meta is not None
+    box = trace.arm_meta[roboarm_keys.WORKSPACE_BOUNDS]
+    base_pose = harness.RIGHT_MOUNT.as_matrix
+    assert box == {
+        roboarm_keys.BOUNDS_HASH: bounds_hash(BOX.planes(), base_pose, BOX.touch_speed, BOX.press_cap),
+        roboarm_keys.BOUNDS_BASE_POSE: base_pose.tolist(),
+        roboarm_keys.BOUNDS_TOUCH_SPEED: BOX.touch_speed,
+        roboarm_keys.BOUNDS_PRESS_CAP: BOX.press_cap,
+        roboarm_keys.BOUNDS_SIDES: [
+            {
+                roboarm_keys.SIDE_NAME: 'desk',
+                roboarm_keys.SIDE_KIND: 'surface',
+                roboarm_keys.SIDE_NORMAL: [0.0, 0.0, 1.0],
+                roboarm_keys.SIDE_OFFSET: -harness.DESK_Z,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: -PAD_MARGIN_M,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -RIGID_MARGIN_M,
+            },
+            {
+                roboarm_keys.SIDE_NAME: 'left',
+                roboarm_keys.SIDE_KIND: 'virtual',
+                roboarm_keys.SIDE_NORMAL: [0.0, -1.0, 0.0],
+                roboarm_keys.SIDE_OFFSET: 0.0,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: -PAD_MARGIN_M,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -RIGID_MARGIN_M,
+            },
+        ],
+    }
+
+
+WRIST_CAMERA = (roboarm_cfg.YAM_WRIST_CAMERA, roboarm_cfg.YAM_WRIST_CAMERA_BRACKET)
+D405_WRIST_CAMERA = (
+    roboarm_cfg.YAM_D405_WRIST_CAMERA,
+    roboarm_cfg.YAM_D405_WRIST_CAMERA_BRACKET,
+    roboarm_cfg.YAM_D405_WRIST_CAMERA_BRACKET_BASE,
+)
+# The wrist camera is the lowest part of the arm here, 27 mm over the desk top, and the other parts 60 mm or more.
+CAMERA_DOWN = np.array([0.0, 1.45, 0.48, -0.95, -1.47, 1.67])
+# A desk 20 mm over ``harness.DESK_Z``: at ``CAMERA_DOWN`` the wrist camera is past its floor, and no other part is
+RAISED_DESK = yam.yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 1.0), d=-(harness.DESK_Z + 0.02))])
+
+
+@pytest.mark.parametrize('attachments', [(), WRIST_CAMERA])
+def test_a_side_that_only_the_wrist_camera_reaches_binds_the_move_of_an_arm_that_carries_it(
+    attachments: tuple[Attachment, ...],
+):
+    case = _one_step(command.JointPosition(CAMERA_DOWN), harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=RAISED_DESK, attachments=attachments)
+    assert trace.guard is not None
+    assert (trace.guard.bindings[BoxSide.DESK] > 0) == bool(attachments)
+
+
+def test_the_arm_meta_names_the_attachments_of_the_arm():
+    case = _one_step(ACROSS, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, attachments=WRIST_CAMERA)
+    assert trace.arm_meta is not None
+    assert trace.arm_meta[roboarm_keys.ATTACHMENTS] == [dataclasses.asdict(part) for part in WRIST_CAMERA]
+
+
+# A recorded pose of the yambox station: the wrist bent 87 deg, where the capsule of link 4 overlaps the wrist camera
+WRIST_BENT = np.array([0.22, 1.65, 0.72, 0.47, 1.51, 0.18])
+
+
+@pytest.mark.parametrize('camera', [WRIST_CAMERA, D405_WRIST_CAMERA], ids=['zed_x_one', 'd405'])
+@pytest.mark.parametrize(
+    'q_from, q_to',
+    [
+        (np.zeros(6), np.array(roboarm_cfg.YAM_NOMINAL_JOINTS)),
+        (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), np.zeros(6)),
+        (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), WRIST_BENT),
+    ],
+)
+def test_the_wrist_camera_adds_no_bind_to_a_move_between_the_park_the_start_pose_and_a_bent_wrist(
+    q_from: np.ndarray, q_to: np.ndarray, camera: tuple[Attachment, ...]
+):
+    bare = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT)
+    with_camera = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, camera)
+    np.testing.assert_allclose(with_camera.commit(q_from, q_to), bare.commit(q_from, q_to), rtol=0.0, atol=1e-4)
+
+
+def _segment_distance(points: np.ndarray, a: tuple[float, ...], b: tuple[float, ...]) -> np.ndarray:
+    start, axis = np.asarray(a), np.subtract(b, a)
+    along = np.clip((points - start) @ axis / (axis @ axis), 0.0, 1.0)
+    return np.linalg.norm(points - (start + along[:, None] * axis), axis=1)
+
+
+def test_the_d405_wrist_camera_capsules_hold_the_d405_and_its_bracket_of_the_menagerie_model(judge_model: MenagerieYam):
+    """The Menagerie model carries the D405 on I2RT's bracket at I2RT's CAD pose, as collision boxes."""
+    model, data = judge_model.model, judge_model.data
+    bundled = mujoco.MjModel.from_xml_path(str(package_assets_path(YAM_MJCF_PATH)))
+    bundled_data = mujoco.MjData(bundled)
+    joints = [bundled.joint(name).qposadr.item() for name in YAM_JOINT_NAMES]
+    link6 = bundled.body(YAM_WRIST_LINK).id
+    camera = model.body('wrist_camera').id
+    boxes = [
+        g
+        for g in range(model.ngeom)
+        if model.geom_bodyid[g] == camera and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX
+    ]
+    signs = np.array(list(itertools.product((-1.0, 1.0), repeat=3)))
+    assert len(boxes) == 4
+    for q in np.random.default_rng(2).uniform(harness.JOINT_RANGES[:, 0], harness.JOINT_RANGES[:, 1], (5, 6)):
+        judge_model.pose(q, 1.0)
+        bundled_data.qpos[joints] = q
+        mujoco.mj_kinematics(bundled, bundled_data)
+        rotation, origin = bundled_data.xmat[link6].reshape(3, 3), bundled_data.xpos[link6]
+        for g in boxes:
+            corners = (signs * model.geom_size[g]) @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
+            in_link6 = (corners + MENAGERIE_BASE_IN_BASE.translation - origin) @ rotation
+            gaps = [_segment_distance(in_link6, part.a, part.b) - part.radius for part in D405_WRIST_CAMERA]
+            assert np.min(gaps, axis=0).max() <= 0.0, model.geom(g).name
+
+
+def test_a_guard_with_no_side_gives_no_box_for_the_arm_meta():
+    assert YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT).bounds_meta is None
+
+
+def test_the_box_hash_is_the_hash_of_the_franka_bounds_for_the_same_box():
+    """The sides and the hash of a known box in the tests of ``positronic-franka``."""
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    desk = sk.Plane('desk', sk.SideKind.SURFACE, np.array([0.0, 0.0, 1.0]), 0.02, 0.006, -0.005)
+    front = sk.Plane('front', sk.SideKind.SURFACE, np.array([-1.0, 0.0, 0.0]), 0.8, 0.0, -0.005)
+    assert bounds_hash([desk, front], np.eye(4), 0.05, 10.0) == '0db70f23eea547b4'
+    assert bounds_hash([front, desk], np.eye(4), 0.05, 10.0) == '0db70f23eea547b4'
+
+
+def test_the_touch_speed_and_the_press_cap_change_the_box_hash():
+    planes = BOX.planes()
+    known = bounds_hash(planes, np.eye(4), 0.05, 10.0)
+    assert bounds_hash(planes, np.eye(4), 0.02, 10.0) != known
+    assert bounds_hash(planes, np.eye(4), 0.05, 6.0) != known
+
+
+def test_the_joints_sent_rest_from_their_first_send_while_they_stay_within_the_rest_tolerance():
+    rest = SetpointRest()
+    assert rest.seconds(5.0) == 0.0
+    rest.sent(np.zeros(6), at=1.0)
+    rest.sent(np.full(6, SetpointRest.REST_RAD / 2), at=2.0)
+    assert rest.seconds(3.0) == 2.0
+    rest.sent(np.full(6, 2 * SetpointRest.REST_RAD), at=3.0)
+    assert rest.seconds(3.5) == 0.5
+
+
+def test_the_rest_of_joints_sent_with_a_later_arrival_begins_at_that_arrival():
+    rest = SetpointRest()
+    rest.sent(np.ones(6), at=4.0)
+    assert rest.seconds(3.0) == -1.0
+
+
+def test_the_check_of_the_random_cases_finds_the_moves_past_a_side_of_an_arm_with_no_guard(judge_model: MenagerieYam):
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
+    assert {p.side for p in harness.sent_passes(trace, judge_model)} == {harness.MID_PLANE.name}
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_with_the_guard_no_random_case_sends_the_arm_past_a_side(seed, judge_model):
+    """The judge checks each move of the joints that the driver sent, at the opening that it sent with them. A gripper
+    that opens while the arm holds can put a finger past a side: the guard does not limit the gripper itself."""
+    trace = harness.run_case(harness.random_case(seed), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    passes = harness.sent_passes(trace, judge_model)
+    assert not passes, passes[0]
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_with_a_box_from_a_set_bounds_call_no_random_case_sends_the_arm_past_a_side(seed, judge_model):
+    trace = harness.run_case(harness.random_case(seed), bounds=BOX, base_pose=harness.RIGHT_MOUNT)
+    passes = harness.sent_passes(trace, judge_model)
+    assert not passes, passes[0]
+
+
+def _at_rest(world: pimm.World, **robot_kwargs) -> harness._Run:
+    """The right arm at rest at its start pose for ``BOUNDS_AT_REST_S``."""
+    case = harness.Case(0, (), harness.Faults(), duration_s=0.0)
+    run = harness._Run(case, world, {'base_pose': harness.RIGHT_MOUNT, **robot_kwargs})
+    run.ready()
+    run.run_for(BOUNDS_AT_REST_S)
+    return run
+
+
+def _last_state(run: harness._Run) -> SixJointState:
+    return run.states.emitted[-1][1]
+
+
+def _last_arm_meta(run: harness._Run) -> dict:
+    return run.arm_metas.emitted[-1][1]
+
+
+def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of_its_arm_meta():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        answer = run.set_bounds(BOX).result()
+    assert answer == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix, BOX.touch_speed, BOX.press_cap)
+    assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == answer
+
+
+def test_the_command_after_a_set_bounds_call_stops_the_arm_short_of_the_side(judge_model):
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), bounds=BOX, base_pose=harness.RIGHT_MOUNT)
+    assert harness.judge_trace(trace, judge_model).nearest[harness.MID_PLANE.name].distance >= 0.0
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
+
+
+def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        run.commands.push(ACROSS)
+        run.run_for(0.1)
+        refused = run.set_bounds(BOX)
+        run.run_for(3.0)
+    with pytest.raises(RuntimeError, match='at rest'):
+        refused.result()
+    assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
+    assert _last_state(run).guard is None
+    np.testing.assert_allclose(_last_state(run).q, ACROSS.positions, atol=0.01)  # past the mid plane
+
+
+def test_a_set_bounds_call_during_a_blocking_move_is_refused_and_changes_nothing():
+    inside = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))
+    with pimm.World() as world:
+        run = _at_rest(world)
+        move = run.caller(inside)
+        run.run_for(0.5)
+        refused = run.bounds_caller(BOX)
+        run.run_for(10.0, until=lambda: move.done() and refused.done())
+    assert move.result() is MoveStatus.ARRIVED
+    with pytest.raises(RuntimeError, match='blocking move'):
+        refused.result()
+    assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
+
+
+def _desk_at(z: float) -> 'Box':
+    """``BOX`` with its desk top at the height ``z``."""
+    desk = sk.Side(name=harness.DESK_TOP.name, kind='surface', n=harness.DESK_TOP.normal, d=-z)
+    return yam.yam_box([side for side in BOX.sides if side.name != desk.name] + [desk])
+
+
+# The desk top 0.1 m higher than the parked arm reaches down
+DESK_ABOVE_PARK = _desk_at(harness.DESK_Z + 0.1)
+
+
+@pytest.mark.parametrize('mount', [harness.LEFT_MOUNT, harness.RIGHT_MOUNT])
+def test_each_arm_takes_a_desk_that_it_clears_at_park_by_50_mm(mount: geom.Transform3D):
+    """The desk of the bimanual station, as in a rig file of the YAM lab: each parked arm clears it by about 50 mm."""
+    desk = yam.yam_box([
+        sk.Side(name=harness.DESK_TOP.name, kind='surface', n=harness.DESK_TOP.normal, d=-harness.DESK_Z)
+    ])
+    assert YamGuard(desk, mount).bounds_meta is not None
+
+
+def test_a_set_bounds_call_with_a_desk_above_the_parked_arm_is_refused_and_keeps_the_earlier_box():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        taken = run.set_bounds(BOX).result()
+        refused = run.set_bounds(DESK_ABOVE_PARK)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    with pytest.raises(ValueError, match='at rest is past the desk side'):
+        refused.result()
+    assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == taken
+    report = _last_state(run).guard
+    assert report is not None and report.bindings[BoxSide.LEFT] == 1, 'the earlier box cuts the move'
+
+
+def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none():
+    with pimm.World() as world:
+        run = _at_rest(world, box=BOX)
+        answer = run.set_bounds(None).result()
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    assert answer is None
+    assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
+    assert _last_state(run).guard is None
+    np.testing.assert_allclose(_last_state(run).q, ACROSS.positions, atol=0.01)  # past the mid plane
+
+
+# From the start pose the gripper turns back into the base of the arm, above the desk top
+INTO_THE_BASE = command.JointPosition(np.array([0.0, 1.48, 0.62, -1.4, 0.0, 0.0]))
+
+
+def _at_the_end(trace: harness.Trace) -> np.ndarray:
+    """The joints that the driver sent last before the end of the case."""
+    return trace.sent[trace.times - trace.start_s <= trace.case.duration_s][-1, :6]
+
+
+@pytest.mark.parametrize('kind', [harness.Kind.JOINTS, harness.Kind.BLOCKING])
+@pytest.mark.parametrize('from_call', [False, True], ids=['box_at_start', 'box_of_a_call'])
+def test_the_self_collision_clip_stops_the_gripper_at_the_base_of_the_arm_unless_it_is_off(
+    kind: harness.Kind, from_call: bool
+):
+    at_start, called = (None, BOX) if from_call else (BOX, None)
+    case = dataclasses.replace(_one_step(INTO_THE_BASE, kind), duration_s=8.0)  # a blocking move takes over 3 s
+    on, off = (
+        harness.run_case(case, bounds=called, base_pose=harness.RIGHT_MOUNT, box=at_start, clip_self_collision=clip)
+        for clip in (True, False)
+    )
+    assert on.guard is not None and on.guard.self_bindings == 1
+    assert np.max(np.abs(_at_the_end(on) - INTO_THE_BASE.positions)) > 0.1
+    assert off.guard is not None and off.guard.self_bindings == 0
+    assert off.guard.bindings == dict.fromkeys(BoxSide, 0)
+    np.testing.assert_allclose(_at_the_end(off), INTO_THE_BASE.positions, atol=1e-6)
+
+
+def test_a_new_box_keeps_the_self_collision_clip_off():
+    with pimm.World() as world:
+        run = _at_rest(world, box=BOX, clip_self_collision=False)
+        run.set_bounds(_desk_at(harness.DESK_Z - 0.01)).result()
+        run.commands.push(INTO_THE_BASE)
+        run.run_for(3.0)
+    guard = _last_state(run).guard
+    assert guard is not None and guard.self_bindings == 0
+    np.testing.assert_allclose(_last_state(run).q, INTO_THE_BASE.positions, atol=0.01)
+
+
+@pytest.mark.parametrize('cmd', [ACROSS, TILTED_BELOW_DESK], ids=['mid_plane', 'desk'])
+def test_a_side_holds_the_arm_at_the_same_joints_with_the_self_collision_clip_off(cmd: command.CommandType):
+    kind = harness.Kind.JOINTS if isinstance(cmd, command.JointPosition) else harness.Kind.POSE
+    on, off = (
+        harness.run_case(_one_step(cmd, kind), base_pose=harness.RIGHT_MOUNT, box=BOX, clip_self_collision=clip)
+        for clip in (True, False)
+    )
+    assert on.guard is not None and sum(on.guard.bindings.values()) > 0
+    assert off.guard is not None and off.guard.bindings == on.guard.bindings
+    np.testing.assert_array_equal(off.guard.committed_target, on.guard.committed_target)
+    np.testing.assert_array_equal(off.sent, on.sent)
+
+
+def test_the_claims_of_an_arm_are_the_same_with_the_self_collision_clip_off():
+    into_the_base = (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), INTO_THE_BASE.positions)
+    on, off = (YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, WRIST_CAMERA, clip) for clip in (True, False))
+    np.testing.assert_array_equal(off.swept([into_the_base], 0.01), on.swept([into_the_base], 0.01))
+
+
+@pytest.mark.parametrize('clip', [True, False])
+def test_the_arm_meta_records_whether_the_guard_runs_the_self_collision_clip(clip: bool):
+    with pimm.World() as world:
+        run = _at_rest(world, clip_self_collision=clip)
+        no_guard = _last_arm_meta(run)[roboarm_keys.CLIP_SELF_COLLISION]
+        run.set_bounds(BOX).result()
+        guarded = _last_arm_meta(run)[roboarm_keys.CLIP_SELF_COLLISION]
+    assert (no_guard, guarded) == (False, clip)
+
+
+def _stream(run: harness._Run, cmd: command.CommandType, seconds: float, rate_hz: float = 30.0) -> None:
+    for _ in range(round(seconds * rate_hz)):
+        run.commands.push(cmd)
+        run.run_for(1 / rate_hz)
+
+
+def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box():
+    """The arm sags and reads with noise, and the stream follows the pose from the joints sent."""
+    hold = command.CartesianPosition(harness.RIGHT_MOUNT * harness.grip_down(harness.HOLD_XYZ))
+    faults = harness.Faults(sag_rad=0.01, noise_rad=0.001)
+    with pimm.World() as world:
+        run = harness._Run(harness.Case(0, (), faults, duration_s=0.0), world, {'base_pose': harness.RIGHT_MOUNT})
+        run.ready()
+        _stream(run, hold, 2.0)  # the arm reaches the pose
+        answer = run.bounds_caller(BOX)
+        _stream(run, hold, 1.0)
+    assert answer.result() == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix, BOX.touch_speed, BOX.press_cap)
+
+
+def test_a_set_bounds_call_while_the_chain_is_lost_answers_with_its_fault():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        run.chain.stop_at = run.clock.now()
+        run.run_for(1.0)
+        answer = run.set_bounds(BOX)
+    with pytest.raises(DeviceFault):
+        answer.result()
+
+
+def _reopen_after_a_fault(world: pimm.World, run: harness._Run) -> None:
+    """Stop the chain, then open it with a ready call and lift the arm to the start pose with a second one."""
+    ready = pimm.calls.ControlSystemCaller[None, None](run.driver)
+    wire_call(world, ready, run.driver.ready)
+    run.chain.stop_at = run.clock.now()
+    run.run_for(1.0)
+    run.chain.stop_at, run.chain.motor_chain.running = None, True
+    opened = ready(None)
+    run.run_for(30.0, until=opened.done)
+    with pytest.raises(DeviceFault, match='fell when its chain was lost'):
+        opened.result()
+    lifted = ready(None)
+    run.run_for(30.0, until=lifted.done)
+    lifted.result()
+
+
+def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds_call():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        applied = run.set_bounds(BOX).result()
+        _reopen_after_a_fault(world, run)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
+
+
+def test_an_open_of_the_chain_after_a_fault_guards_the_lift_with_the_box_that_a_set_bounds_call_turned_off():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        applied = run.set_bounds(BOX).result()
+        assert run.set_bounds(None).result() is None
+        before_fault = len(run.arm_metas.emitted)
+        _reopen_after_a_fault(world, run)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    opened_meta = run.arm_metas.emitted[before_fault][1]  # the open sends it before the lift moves the arm
+    assert opened_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
+
+
+def test_an_open_of_the_chain_after_a_power_off_guards_the_start_move_with_the_box_that_a_set_bounds_call_turned_off():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        applied = run.set_bounds(BOX).result()
+        assert run.set_bounds(None).result() is None
+        run.power_off.push(True)
+        run.run_for(30.0)
+        before_open = len(run.arm_metas.emitted)
+        run.power_off.push(False)
+        run.run_for(30.0)
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    opened_meta = run.arm_metas.emitted[before_open][1]  # the open sends it before the start move
+    assert opened_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
+
+
+# A real YAM park rests 22-27 mrad short of the parking pose on joints 2-4, so it corrects past the stops
+PARK_GAP_RAD = 0.027
+
+
+def test_with_the_guard_a_park_that_rests_above_the_stops_presses_onto_them():
+    case = harness.Case(0, (), harness.Faults(sag_rad=PARK_GAP_RAD), duration_s=1.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert np.min(trace.sent[:, harness.SAG_JOINT]) < -PARK_GAP_RAD + PARK_SETTLE.tolerance_rad
+    np.testing.assert_allclose(trace.where[-1][:6], np.zeros(6), atol=PARK_SETTLE.tolerance_rad)
+
+
+def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monkeypatch):
+    """A guard that holds joint 2 above its stop holds the press below the stop too."""
+    floor = 0.02  # where the guard holds joint 2, within a park correction of the stop
+    step = YamGuard.step
+
+    def held_above_the_stop(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
+        joints = step(guard, sent, read, target, dt, opening).copy()
+        joints[harness.SAG_JOINT] = max(joints[harness.SAG_JOINT], floor)
+        return joints
+
+    monkeypatch.setattr(YamGuard, 'step', held_above_the_stop)
+    case = harness.Case(0, (), harness.Faults(sag_rad=PARK_GAP_RAD), duration_s=1.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
+
+
+# The joint motion limits with an acceleration limit on each joint, and that limit
+CAPPED_MOTION = dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(6, 12.0))
+MAX_JOINT_ACCEL = float(np.max(CAPPED_MOTION.accel))
+
+
+def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
+    case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
+    assert np.max(motion.speed_rad_s) > 1.0
+    assert np.max(motion.accel_rad_s2) <= MAX_JOINT_ACCEL * (1 + 1e-6)
+
+
+def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_within_the_acceleration_cap(monkeypatch):
+    held_from, held_steps = -0.2, 10  # the guard holds the arm for 10 ticks once joint 1 passes held_from
+    step, held = YamGuard.step, []
+
+    def held_for_a_while(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
+        if sent[0] < held_from and len(held) < held_steps:
+            held.append(sent)
+            return sent.copy()
+        return step(guard, sent, read, target, dt, opening)
+
+    monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
+    away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
+    case = _one_step(away, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    motion = harness.commanded_motion(trace, 0.0)
+    assert len(held) == held_steps
+    stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
+    hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once
+    assert np.max(motion.accel_rad_s2[hold + 1 :]) <= MAX_JOINT_ACCEL * (1 + 1e-6)
+    assert np.max(motion.speed_rad_s[hold:]) > 1.0
+
+
+class _Operator(pimm.ControlSystem):
+    """Waits for the arm to come up, streams ``ACROSS``, and keeps the last joints and grip the arm reports."""
+
+    UP_TIMEOUT_S = 60.0  # a spawned process imports the whole driver before the arm moves
+    HOLD_S = 5.0
+
+    def __init__(self):
+        self.state = pimm.ControlSystemReceiver[SixJointState](self)
+        self.grip = pimm.ControlSystemReceiver[float](self)
+        self.commands = pimm.ControlSystemEmitter[command.CommandType](self)
+        self.came_up = False
+        self.q: np.ndarray | None = None
+        self.opening = 1.0
+
+    def _available(self) -> bool:
+        message = self.state.read()
+        return message is not None and message.data.status == RobotStatus.AVAILABLE
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
+        deadline = clock.now() + self.UP_TIMEOUT_S
+        while not self._available() and not should_stop.value and clock.now() < deadline:
+            yield pimm.Sleep(0.05)
+        if not self._available():
+            return
+        self.came_up = True
+        self.commands.emit(ACROSS)
+        until = clock.now() + self.HOLD_S
+        while not should_stop.value and clock.now() < until:
+            yield pimm.Sleep(0.05)
+        self.q = self.state.value.q.copy()
+        if (grip := self.grip.read()) is not None:
+            self.opening = 1.0 - grip.data
+
+
+def _fake_chain(channel: str, sim: bool, compensation: Compensation) -> yam._FakeYam:
+    """A chain factory that a background process can unpickle."""
+    return yam._FakeYam()
+
+
+def test_a_driver_with_a_box_runs_in_a_background_process_and_keeps_its_guard(judge_model):
+    """A real run spawns the arm in a background process, so the World pickles the driver with its box."""
+    robot = yam.Robot('can0', base_pose=harness.RIGHT_MOUNT, box=BOX, park_after_idle_s=None, connect=_fake_chain)
+    operator = _Operator()
+    with pimm.World() as world:
+        world.connect(robot.state, operator.state)
+        world.connect(robot.grip, operator.grip)
+        world.connect(operator.commands, robot.commands)
+        world.run([operator], [robot])
+    assert operator.came_up, 'the arm in the background process never reported AVAILABLE'
+    assert operator.q is not None
+    assert operator.q[0] > 0.1  # the arm turned toward the other arm
+    mid_plane = judge_model.side_distances(operator.q, operator.opening, (harness.MID_PLANE,))
+    assert np.min(mid_plane) >= 0.0
+
+
+def test_a_box_that_the_guard_refuses_raises_when_the_driver_is_built():
+    """The parent process raises, before the World spawns the arm."""
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    flat = yam.yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 0.0), d=0.0)])
+    with pytest.raises(ValueError, match='finite direction'):
+        yam.Robot('can0', box=flat, connect=_fake_chain)
+
+
+def test_a_box_with_a_side_that_is_no_box_side_raises_when_the_driver_is_built():
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    shelf = yam.yam_box([sk.Side(name='shelf', kind='surface', n=(0.0, 0.0, 1.0), d=0.0)])
+    with pytest.raises(ValueError, match='shelf'):
+        yam.Robot('can0', box=shelf, connect=_fake_chain)
+
+
+def test_a_box_with_a_desk_above_the_parked_arm_raises_when_the_driver_is_built():
+    with pytest.raises(ValueError, match='at rest is past the desk side'):
+        yam.Robot('can0', box=DESK_ABOVE_PARK, base_pose=harness.RIGHT_MOUNT, connect=_fake_chain)
+
+
+# The sides of ``BOX`` as a config names them
+CONFIG_SIDES = {
+    harness.MID_PLANE.name: Side('virtual', harness.MID_PLANE.normal, harness.MID_PLANE.offset),
+    harness.DESK_TOP.name: Side('surface', harness.DESK_TOP.normal, harness.DESK_TOP.offset),
+}
+
+
+def _boxes_given(monkeypatch) -> dict:
+    """The ``box`` of each ``yam.Robot`` that the test builds after this call, by the channel of the arm."""
+    boxes, build = {}, yam.Robot
+
+    def recording(channel, **kwargs):
+        boxes[channel] = kwargs['box']
+        return build(channel, **kwargs)
+
+    monkeypatch.setattr(yam, 'Robot', recording)
+    return boxes
+
+
+def _bimanual(rig, name: str, **overrides):
+    """``rig`` with no camera, its arms on the channels ``{name}-left`` and ``{name}-right``."""
+    return rig.override(cameras={}, left_channel=f'{name}-left', right_channel=f'{name}-right', **overrides)
+
+
+def test_the_yam_configs_give_each_arm_the_box_that_they_name(monkeypatch):
+    box = roboarm_cfg.yam_box.override(sides=CONFIG_SIDES)
+    boxes = _boxes_given(monkeypatch)
+    roboarm_cfg.yam.override(channel='single', base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual, 'pair', **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
+    assert boxes == {'single': BOX, 'pair-left': None, 'pair-right': BOX}
+    assert box.override(rigid_margin_m=0.02).instantiate().margin == 0.02
+
+
+def test_the_yam_configs_give_no_arm_a_box_by_default(monkeypatch):
+    boxes = _boxes_given(monkeypatch)
+    roboarm_cfg.yam.override(channel='single').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual, 'pair').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
+    assert boxes == dict.fromkeys(['single', 'pair-left', 'pair-right', 'yambox-left', 'yambox-right'])
+
+
+def test_the_bimanual_yam_configs_give_each_arm_the_parts_of_its_wrist_camera(monkeypatch: pytest.MonkeyPatch):
+    given, build = {}, yam.Robot
+
+    def recording(channel: str, **kwargs: Any):
+        given[channel] = kwargs['attachments']
+        return build(channel, **kwargs)
+
+    monkeypatch.setattr(yam, 'Robot', recording)
+    roboarm_cfg.yam.override(channel='single').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox_d405, 'd405').instantiate()
+    assert given == {
+        'single': (),
+        'yambox-left': WRIST_CAMERA,
+        'yambox-right': WRIST_CAMERA,
+        'd405-left': D405_WRIST_CAMERA,
+        'd405-right': D405_WRIST_CAMERA,
+    }
+
+
+def test_a_yam_box_config_with_a_side_that_is_no_box_side_raises():
+    with pytest.raises(ValueError, match='shelf'):
+        roboarm_cfg.yam_box.override(sides={'shelf': CONFIG_SIDES[harness.DESK_TOP.name]}).instantiate()

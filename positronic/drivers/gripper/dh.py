@@ -5,7 +5,7 @@ from ctypes import c_uint16
 import pimm
 from positronic.drivers import vendor_import
 from positronic.drivers.gripper import aperture
-from positronic.drivers.utils import Moves, grip_setpoint
+from positronic.drivers.utils import Moves, MoveStatus, grip_setpoint
 
 with vendor_import('pymodbus', 'Gripper support'):
     import pymodbus.client as ModbusClient
@@ -16,7 +16,7 @@ class DHGripper(pimm.ControlSystem):
         self.port = port
         self.grip = pimm.ControlSystemEmitter[float](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[float, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         self.force = pimm.DefaultingReceiver(self, default=100)
         self.speed = pimm.DefaultingReceiver(self, default=100)
 

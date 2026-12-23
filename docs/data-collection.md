@@ -11,8 +11,8 @@ The [Teleoperation Guide](../positronic/teleop/README.md) gives the commands, th
 
 ## Meta Quest
 
-Open Oculus Browser, and go to `https://<host-ip>:5005/`. The browser shows a "Dangerous connection" warning, because
-the certificate is self-signed. Click Advanced → Proceed. Click "Enter AR" and approve the permissions.
+Open Oculus Browser, and go to the page URL that the service prints, `https://<host-ip>:5005/#key=<key>`. The browser
+shows a "Dangerous connection" warning, because the certificate is self-signed. Click Advanced → Proceed. Click "Enter AR" and approve the permissions.
 
 ## Phones
 

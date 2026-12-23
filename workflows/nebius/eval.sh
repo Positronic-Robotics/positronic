@@ -53,10 +53,13 @@ Forwards all arguments to `positronic eval run`. Serve the policy first
     --eval.trial_count=10 \
     --policy=@positronic.cfg.policy.authed_remote \
     --policy.wire=websocket_tls --policy.address.host=<endpoint-managed-host> --policy.address.port=443 \
-    --output_dir=s3://<your-bucket>/evals/robolab_banana/
+    --output_dir=s3://store@<your-bucket>/evals/robolab_banana/
 EOF
   exit 1
 fi
+
+require_cache_fs
+require_store_endpoint
 
 JOB_NAME="robolab-eval-$(date +%Y%m%d-%H%M%S)"
 EVAL_ARGS="run --python 3.13 positronic eval run $*"

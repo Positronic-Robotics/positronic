@@ -120,14 +120,28 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 | `robot_state.ee_pose` | float32 | (7,) | End-effector pose: `x, y, z, qw, qx, qy, qz` (quaternion is **wxyz**, scalar first). A Franka rig reports its grip point `gripper`, on the flange axes ([frame contract](../positronic/drivers/roboarm/README.md)). The server gets this key only when it states its frame ([State the end-effector frame](#state-the-end-effector-frame)) |
 | `robot_state.q` | float32 | (7,) | Joint positions (radians) |
 | `robot_state.dq` | float32 | (7,) | Joint velocities (radians/s) |
-| `robot_state.ee_wrench` | float32 | (6,) | External force and torque on the end effector: `fx, fy, fz` (N), `tx, ty, tz` (N·m). A Franka rig sends the libfranka estimate `K_F_ext_hat_K`, in the libfranka end-effector frame. That frame can differ from the `robot_state.ee_pose` point. An arm that does not measure the wrench sends no such key |
+| `robot_state.ee_wrench` | float32 | (6,) | External force and torque on the end effector: `fx, fy, fz` (N), `tx, ty, tz` (N·m). A Franka rig sends the libfranka estimate `K_F_ext_hat_K`, in the libfranka end-effector frame. That frame can differ from the `robot_state.ee_pose` point. libfranka sets all six values to zero when the arm is near or in a singularity ([`robot_state.h`](https://github.com/frankarobotics/libfranka/blob/0.21.3/include/franka/robot_state.h#L341-L349)), and the driver sends them unchanged. An all-zero wrench from a Franka rig, live or recorded, means that libfranka has no estimate. An arm that does not measure the wrench sends no such key |
+| `robot_state.guard.bindings` | int64 | (5,) | Only while the arm holds a workspace box. Per side of the box, in the order `desk`, `front`, `left`, `right`, `back`: how many commands of the arm ended short at that side since the box was set. On a YAM and a Trossen arm, a command counts once at each side that holds it, on however many ticks. On a Franka arm, each move that the guard shortened or braked counts, and a pose that the pose solver holds short of the side does not. A target out of reach or past a joint limit does not count. An arm with no box sends no `robot_state.guard.*` key |
+| `robot_state.guard.self_bindings` | int | scalar | Only while the arm holds a workspace box. How many commands ended short to keep the arm links apart since the box was set, counted as `robot_state.guard.bindings` counts them |
+| `robot_state.guard.deepest` | float64 | (5,) | Only while the arm holds a workspace box. Per side, in the order of `robot_state.guard.bindings`: the deepest that a bounded part of the arm went past its floor at that side since the box was set (m). 0 when no part went past |
+| `robot_state.guard.committed_target` | float32 | (7,) | Only while the arm holds a workspace box. The joint target of the last move after the guard (radians). The arm moves to it in place of the commanded target. No key before the first move |
+| `robot_state.joint_brake.braked_ticks` | int64 | (7,) | Only from a Franka arm. Per joint: how many 1 ms control ticks the joint range brake slowed the reference toward a limit of the joint since the connection to the arm. A rise between two samples is a brake event of that joint, and the rise in ticks is its length in ms. Every other arm sends no `robot_state.joint_brake.*` key |
+| `robot_state.joint_brake.clamps` | int64 | (7,) | Only from a Franka arm. Per joint: how many targets the brake moved inside the range where it can stop the joint since the connection to the arm. Such a move ends short of its target |
+| `robot_state.joint_brake.margin` | float32 | (7,) | Only from a Franka arm. Per joint: the distance from the measured position to the nearer limit of the joint range of the brake (radians) |
+| `robot_state.fault_counts` | int64 | (10,) | Only from a Franka arm. Per fault, at the index of its `FrankaFault` value (`positronic.drivers.roboarm.franka`): how many readings raised that fault since the connection to the arm. A rise between two samples is a fault event. Index 0 counts a fault that names no flag of `FrankaFault` |
 | `robot_state.status` | int | scalar | The arm's status: `0` available, `1` busy, `3` error. `2` is also accepted and read as available — an arm travelling towards a setpoint still takes commands. The measurements above come on every sample whatever the status; this is what says whether a command you send will reach the arm |
 | `grip` | float32 | scalar | Gripper closure in `[0, 1]`: 0 = open, 1 = closed |
 | `image.<name>` | uint8 | (H, W, 3) | Camera RGB. Every eval target — PhAIL and each sim — sends `image.exterior` and `image.wrist`, whatever the underlying benchmark calls those cameras, so one codec reads them all; a target with more views adds its own names beside them (the MuJoCo sim adds `image.agent_view`) |
-| `task` | str | — | Language instruction for the episode |
+| `image.<name>.<output>` | — | — | Another output of the camera `image.<name>`, such as its depth image `image.exterior.depth` (uint16 millimetres, (H, W)) or its right stereo view `image.exterior.right` (uint8, (H, W, 3)). The server gets an output only when its `needs` entry names the key of the output ([Signals of a camera](../positronic/CAMERA_OUTPUTS.md)) |
+| `camera_meta.<name>` | dict | — | The meta of the camera `image.<name>` that the episode records in its static meta, such as `camera_matrix` (3x3, in pixels of the image) and, for a stereo camera, `baseline` (m). It is not a recorded signal. The server gets it only when its `needs` entry names its key |
+| `task` | str | — | Language instruction for the episode: the instruction of the catalogue task, or the `prompt` that a task of an eval plan sets ([Eval plans](../client/README.md#eval-plans)) |
 | `descriptor` | str | — | Embodiment the observation came from (e.g. `mujoco.franka`); empty string when unset. Lets a multi-embodiment policy adapt to the current robot |
+| `workspace_bounds` | dict | — | The workspace box of each arm that holds one, keyed by the joint signal of the arm (`robot_state.q` on a single-arm rig). A box has `hash` (16 hex digits), `base_pose` (4x4, the arm base in the rig frame) and `sides`. Each side has `name`, `kind` (`surface` or `virtual`), `normal`, `offset` (a point `x` is inside when `normal · x + offset >= 0`), `pad_allowance` and `rigid_allowance` (m). The value is the box that the episode records in its static meta. It is not a recorded signal. A rig with no box sends no such key |
 
-Your server receives every key each step, except a pose whose frame it does not state. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
+Your server receives every key each step. It gets no pose whose frame it does not state. It gets an output of a camera only when its `needs` entry names the key of the output. When that entry names a camera, it gets only the cameras that the entry names. An arm that is faulted or busy still reports where it is and says so in `robot_state.status`. The standard stack continues inference and command playback for those observations. Use what your model needs and ignore the rest. Image stream names are configuration-driven, so key off the names your deployment uses rather than assuming fixed ones. The table above is a single-arm rig; a multi-arm one names its state and grip channels per arm.
+
+On the Franka DROID rig of an eval plan, each call carries `image.wrist`, `image.exterior` and `image.exterior_2`.
+The plan sets which side camera is `image.exterior` ([Eval plans](../client/README.md#eval-plans)).
 
 ### Actions (server → client)
 
@@ -154,7 +168,7 @@ The `robot_command` field says what the arm is asked to do. Build one of the com
 | `CartesianPosition` | `pose`: `geom.Transform3D` | Target end-effector pose |
 | `JointPosition` | `positions`: float32 (7,) | Target joint angles (radians) |
 | `JointDelta` | `velocities`: float32 (7,) | Joint velocity command |
-| `CartesianDelta` | `delta`, `frame`: `geom.Transform3D` | Relative motion, composed onto the pose the arm is at when it lands; `frame` is the frame `delta` is expressed in |
+| `CartesianDelta` | `delta`, `frame`: `geom.Transform3D` | Relative motion, composed onto the pose the arm is at when it lands, or onto its last commanded pose on an arm that stands off its command; `frame` is the frame `delta` is expressed in |
 
 Every command also takes an optional `mode`, the control law it asks to execute under:
 `PositionControl(stiffness=...)` for a position servo, or `Impedance(kq, kqd, kx, kxd, frame)` for the hybrid
@@ -184,9 +198,10 @@ The prefix that `RTCSchedule` sends to the model holds `end` like any other comm
 `EndOnField` refuses a malformed value when its element plays. When using `PackFields` with
 `SplitActionChunk`, include a per-step field named `end` in the output layout.
 
-A rig with more than one arm names every channel after the arm that owns it: observations arrive as
-`robot_state.left.ee_pose` and `grip.left`, and an action carries `robot_command.left` alongside
-`target_grip.left`. An arm your action omits holds its last command.
+A rig with more than one arm puts the name of the arm after each channel, in its observations and in its actions.
+For example, the end-effector pose of the left arm arrives as `robot_state.left.ee_pose`. An arm your action omits
+holds its last command. [Signals of a robot with more than one arm](../positronic/MULTI_ARM.md) gives the rule for
+these names.
 
 ### State the end-effector frame
 
@@ -216,6 +231,12 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
 - `PolicyServer` copies the frames of its client stack into its metadata. A server of another kind puts the same
   frames in its metadata too.
 
+A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
+with `UnmetNeeds` before the first command when it lacks an observation that the entry names
+([What a policy needs](../positronic/policy/docs/needs.md)). An entry that names a camera also makes the client send
+only the cameras that it names. An entry that names no camera keeps every camera. The client sends an output of a
+camera, such as `image.exterior.depth`, only when the entry names its key.
+
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:
 
@@ -229,6 +250,7 @@ episode with a `PolicyCommandError` that names the channel.
 ## Debugging with recordings
 
 Pass `--output_dir` on the client to save the full episode as a Positronic dataset, browsable with `positronic-dataset-viewer`.
+To play a recorded episode to a server again, see [Replay an episode](../positronic/offboard/README.md#replay-an-episode).
 
 ## Implement your own server
 
@@ -304,7 +326,7 @@ the first-call cost of a backend is paid before the server serves. A client read
 any keepalive answer as ready, and a cold model makes its first inference slow.
 
 The server supplies `session_id` on every call. Several sessions can be open at the
-same time: a competition run opens up to 12. The server calls the model for one
+same time: a run on the platform opens up to 12. The server calls the model for one
 inference at a time. A stateless model may ignore `session_id`. A stateful model
 keeps one state for each session over one copy of the weights, as the LeRobot model
 in [`positronic/vendors/lerobot/policy.py`](../positronic/vendors/lerobot/policy.py) does.
@@ -312,12 +334,7 @@ Implement `end_session(session_id)` to release that episode's state. It runs aft
 outstanding inference finishes, both on explicit session end and on disconnect.
 The model remains loaded for subsequent episodes.
 
-Test the deployment with the normal client:
-
-```bash
-uv run positronic eval run --eval=.sim.positronic.stack_cubes \
-  --policy=.remote --policy.address.host=localhost --policy.address.port=8000
-```
+Test the deployment as [Test your server](#test-your-server) tells.
 
 ### Serialization
 
@@ -345,8 +362,20 @@ carries one `(H, W, 3)` frame or a `(T, H, W, 3)` stack:
 }
 ```
 
-`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle both
-envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array. A
+A depth image that a client stack sends with `encode_depth` travels as one 16-bit PNG, which keeps
+each value:
+
+```python
+# uint16 depth image (H, W) in millimetres -> msgpack
+{
+    b"__png16__": True,
+    b"data": png_bytes,  # one 16-bit PNG
+}
+```
+
+`positronic.offboard.protocol` provides `serialise()` / `deserialise()`, which handle these
+envelopes and the robot commands. `deserialise()` decodes each JPEG frame back to a uint8 array, and
+each PNG back to a uint16 array. A
 server that does not use it decodes the frames itself, or sets `compress_images=False`.
 
 The session handshake and inference envelopes are defined in the
@@ -359,7 +388,7 @@ mapping `positronic.drivers.roboarm.command.to_wire` produces — `{"type": "car
 
 The [lightweight model server](../model_server/README.md) speaks protocol v3, and the client does not type a
 mapping that it answers. The client stack that the session declares turns the model's output into commands.
-This session answers joint targets, and the stack passes the observation through to the model:
+This session reads joint positions and answers with joint targets.
 
 ```python
 from positronic_model_server.spec import component, parallel, sequence
@@ -369,21 +398,94 @@ description = sequence(
     component("inference_schedule", fps=15.0, request_timing={"reference": "before_end"},
               merge={"start": "after_previous", "horizon_sec": None}, latency_estimate=0.0),
     parallel(
-        component("rename_observation_fields", mapping={}),
+        component("select_observation_fields", mapping={"joints": "robot_state.q"}),
         component("joint_position_action", joints_key="robot_command", grip_key="target_grip"),
     ),
 )
 # Session.infer returns [{"robot_command": [7 joint positions], "target_grip": grip}, ...]
 ```
 
-The [Codecs Guide](../positronic/policy/codecs/README.md) lists the other action codecs, such as
-`bimanual_joints_action` for two arms.
 
 The client refuses a mapping at `robot_command` with a `PolicyCommandError`.
 
+## Test your server
+
+Test a server in a simulator first, then on a recorded robot episode. Both tests run the client that runs on a rig.
+
+### In a simulator
+
+Run an eval against the server:
+
+```bash
+uv run positronic eval run --eval=.sim.positronic.stack_cubes \
+  --policy=.remote --policy.address.host=localhost --policy.address.port=8000 \
+  --output_dir=~/evals/stack_cubes
+```
+
+The MuJoCo scene sends `image.exterior`, `image.wrist` and `image.agent_view`. A server that reads
+`image.exterior_2`, such as a `droid_3cam` pipeline, answers each of its observations with an error. MolmoSpaces sends
+both exterior views. For such a server, run `molmo.franka_pick_mini_smoke` as
+[Score a policy on MolmoSpaces on your machine](local-molmospaces-eval.md) tells. Browse the recorded episodes with
+`uv run positronic-dataset-viewer --dataset.path=~/evals/stack_cubes`.
+
+### On a recorded episode
+
+Then play a recorded episode to the server with `positronic.offboard.replay_episode`. Each command prints beside the
+command that the episode recorded. [Replay an episode](../positronic/offboard/README.md#replay-an-episode) tells how
+to run it on a public DROID episode with three cameras.
+
+## Expose your server
+
+Positronic can run an eval against a server on your machine ([Four ways to start](evaluation.md#four-ways-to-start)).
+The platform then dials the server over the internet. It needs only this:
+
+- A public host name or a public IP address.
+- A port that the platform can reach from the internet.
+
+An open server on the plain `websocket` or `grpc` wire is enough. Tailscale and other private networks are not
+offered: the platform dials only a public address.
+
+The endpoint entry of the eval plan names the wire and the address
+([Eval plans](../client/README.md#eval-plans)).
+
+Two options limit who can use the server:
+
+- **A bearer token.** Start the server with the token in `AUTH_TOKEN`
+  ([Authentication](../positronic/offboard/README.md#authentication)). The endpoint entry then names the file that
+  holds the token, in `auth_token_file`. The server refuses a request without the token.
+- **A TLS wire.** Put a TLS edge in front of the server, such as a reverse proxy with a certificate for the host name,
+  and name `websocket_tls` or `grpc_tls` ([Wires](../positronic/offboard/README.md#wires)).
+
+On a wire without TLS, the token travels in clear. Use the two options together.
+
+A server on Modal works in two forms:
+
+- **A Modal web endpoint** (`@modal.asgi_app` or `@modal.web_server`) at its `*.modal.run` URL takes `websocket_tls`
+  on port 443. It can run open. With Modal proxy auth on, the token file holds the proxy token as
+  `<token-id>.<token-secret>`, which Modal takes as a bearer token
+  ([Proxy auth](https://modal.com/docs/guide/webhook-proxy-auth)).
+- **A Modal Server with sticky sessions** (`modal_websocket_tls`, a `*.modal.direct` URL) works from a plan only when
+  it lets a session start with no authentication (`@app.server(unauthenticated=True)`,
+  [Servers](https://modal.com/docs/guide/servers)). A plan refuses a token on that wire
+  ([Eval plans](../client/README.md#eval-plans)).
+
+Check the endpoint from a machine outside your network. On the `websocket` wire, call the keepalive route:
+
+```bash
+curl -X POST http://policy.example.com:8000/api/v1/keepalive
+```
+
+On `websocket_tls`, use `https://` and the port of the TLS edge. An answer shows that the server is reachable. A
+server with a token answers `401` here. The gRPC wires serve no HTTP route, so on `grpc` and `grpc_tls` the replay
+below is the check.
+
+Then play the public episode to the endpoint, as
+[Replay to a remote server](../positronic/offboard/README.md#replay-to-a-remote-server) tells. Name the wire of the
+endpoint in `--policy.wire`.
+
 ## See Also
 
-- [Offboard Protocol](../positronic/offboard/README.md) – full Protocol v1 specification
+- [Offboard Protocol](../positronic/offboard/README.md) – full protocol specification
 - [Codecs Guide](../positronic/policy/codecs/README.md) – reusable codecs and vendor recipes
 - [Inference Guide](inference.md) – local and remote inference patterns
 - [Training Workflow](training-workflow.md) – training with public datasets

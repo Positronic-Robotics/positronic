@@ -1,5 +1,6 @@
 import copy
-from collections.abc import Mapping, Sequence
+from array import array
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import cached_property
 from pathlib import Path
@@ -22,10 +23,17 @@ SIGNAL_VERSION = b'2'
 DEFAULT_CHUNK_SIZE = 10_000
 
 
+def stamp_columns(timelines: Iterable[str]) -> dict[str, array]:
+    """An empty column of int64 times for each of ``timelines``, for a writer to append its pending rows to."""
+    # An array holds no object for each row, so a collector pass and the table build do not visit the rows.
+    return {name: array('q') for name in timelines}
+
+
 def timestamp_table(columns: Mapping[str, Sequence[int]]) -> pa.Table:
     fields = [pa.field(TIMESTAMP_COLUMN_PREFIX + name, pa.int64(), nullable=False) for name in columns]
     schema = pa.schema(fields, metadata={SIGNAL_VERSION_KEY: SIGNAL_VERSION})
-    return pa.table({TIMESTAMP_COLUMN_PREFIX + name: values for name, values in columns.items()}, schema=schema)
+    arrays = {TIMESTAMP_COLUMN_PREFIX + name: np.asarray(values, dtype=np.int64) for name, values in columns.items()}
+    return pa.table(arrays, schema=schema)
 
 
 def parquet_write_options(schema: pa.Schema) -> dict[str, Any]:
@@ -182,9 +190,12 @@ class SimpleSignalWriter(SignalWriter[T]):
     """Parquet-based writer for scalar and vector Signals.
 
     Writes data in chunks to parquet file for memory efficiency.
-    Enforces consistent shape/dtype and strictly increasing timestamps.
+    Enforces a consistent shape and strictly increasing timestamps. A later value takes the dtype of the first value
+    when both are numbers of one kind (``_cast_within_kind``); any other change of type raises.
     Supports scalars and fixed-size vectors/arrays.
     """
+
+    _FLOAT_AND_INTEGER_KINDS = 'fiu'
 
     def __init__(
         self, filepath: Path, chunk_size: int = DEFAULT_CHUNK_SIZE, chunk_writer: ThreadPoolExecutor | None = None
@@ -201,7 +212,7 @@ class SimpleSignalWriter(SignalWriter[T]):
         self.filepath = filepath
         self.chunk_size = chunk_size
         self._writer: pq.ParquetWriter | None = None
-        self._timestamps: dict[str, list[int]] = {}
+        self._timestamps: dict[str, array] = {}
         self._values: list[object] = []
         self._finished = False
         self._aborted = False
@@ -219,7 +230,7 @@ class SimpleSignalWriter(SignalWriter[T]):
             self._write_chunk(timestamps, values)
         else:
             self._chunk_in_flight = self._chunk_writer.submit(self._write_chunk, timestamps, values)
-        self._timestamps, self._values = {name: [] for name in timestamps}, []
+        self._timestamps, self._values = stamp_columns(timestamps), []
 
     def _write_chunk(self, timestamps: Mapping[str, Sequence[int]], values: Sequence[object]) -> None:
         table = timestamp_table(timestamps).append_column(VALUE_COLUMN, pa.array(values))
@@ -230,6 +241,32 @@ class SimpleSignalWriter(SignalWriter[T]):
     def _wait_for_chunk(self) -> None:
         if self._chunk_in_flight is not None:
             self._chunk_in_flight.result()
+
+    @classmethod
+    def _cast_within_kind(cls, value: Any, target: np.dtype) -> np.ndarray:
+        """``value`` as an array of ``target``, the dtype that the first value of a signal fixed.
+
+        A float casts to a float, and an integer to an integer of the same signedness. So a source that sends float32
+        and float64 in turn records one dtype. Any other pair raises ``ValueError``, as does an integer outside
+        ``target``.
+        """
+        given = np.asarray(value)
+        if target.kind not in cls._FLOAT_AND_INTEGER_KINDS or given.dtype.kind != target.kind:
+            found = value.dtype if isinstance(value, np.ndarray) else type(value)
+            raise ValueError(f"Data type {found} doesn't match expected type {target}")
+        cast_value = given.astype(target)
+        if target.kind != 'f' and not np.array_equal(cast_value, given):
+            raise ValueError(f'Data {value} is outside expected type {target}')
+        return cast_value
+
+    @classmethod
+    def _cast_scalar_within_kind(cls, value: Any, expected: type) -> Any:
+        """``value`` as an ``expected``, the type that the first scalar of a signal fixed.
+
+        The cast follows the rule of ``_cast_within_kind``."""
+        if not issubclass(expected, int | float | np.number):
+            raise ValueError(f"Data type {type(value)} doesn't match expected type {expected}")
+        return expected(cls._cast_within_kind(value, np.dtype(expected)).item())
 
     def _normalize_value(self, data: T) -> object:
         value: Any = data
@@ -244,19 +281,22 @@ class SimpleSignalWriter(SignalWriter[T]):
 
         if isinstance(value, np.ndarray):
             if self._expected_shape is None:
+                if self._expected_dtype is not None:
+                    raise ValueError(f"Data shape {value.shape} doesn't match expected scalar {self._expected_dtype}")
                 self._expected_shape = value.shape
                 self._expected_dtype = value.dtype
             else:
                 if value.shape != self._expected_shape:
                     raise ValueError(f"Data shape {value.shape} doesn't match expected shape {self._expected_shape}")
                 if value.dtype != self._expected_dtype:
-                    raise ValueError(f"Data dtype {value.dtype} doesn't match expected dtype {self._expected_dtype}")
+                    value = self._cast_within_kind(value, np.dtype(self._expected_dtype))
         else:
             if self._expected_dtype is None:
                 self._expected_dtype = type(value)
-            else:
-                if type(value) is not self._expected_dtype:
-                    raise ValueError(f"Data type {type(value)} doesn't match expected type {self._expected_dtype}")
+            elif self._expected_shape is not None:
+                raise ValueError(f"Data type {type(value)} doesn't match expected dtype {self._expected_dtype}")
+            elif type(value) is not self._expected_dtype:
+                value = self._cast_scalar_within_kind(value, self._expected_dtype)
         return value
 
     def append(self, data: T, timestamps: Time) -> None:
@@ -272,7 +312,7 @@ class SimpleSignalWriter(SignalWriter[T]):
 
         self._last_time = timestamps
         if not self._timestamps:
-            self._timestamps = {name: [] for name in timestamps}
+            self._timestamps = stamp_columns(timestamps)
 
         self._values.append(value)
         for name, coordinate in timestamps.items():

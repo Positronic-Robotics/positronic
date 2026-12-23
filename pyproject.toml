@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "positronic"
-version = "0.4.11"
+version = "0.4.21"
 description = "Positronic robotics project"
 requires-python = ">=3.11, <3.14"
 readme = { file = "README.md", content-type = "text/markdown" }
@@ -15,9 +15,11 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
+    # The WebRTC peer of the headset video (`positronic.drivers.webrtc`).
+    "aiortc",
     "av",
     "coloredlogs>=15.0.1",
-    "configuronic>=0.7.0",
+    "configuronic==0.7.2",
     "cvxopt",
     "dearpygui; platform_machine != 'aarch64'",
     "fastapi",
@@ -27,6 +29,8 @@ dependencies = [
     # The server side of the gRPC wire, one of the two transports `positronic.offboard` serves.
     "grpcio",
     "httpx",
+    # The differential IK of the servo of a streamed arm target (`positronic.drivers.roboarm.servo`).
+    "mink>=1.1.0",
     "msgpack",
     "msgpack-numpy==0.4.8",
     "mujoco",
@@ -42,17 +46,17 @@ dependencies = [
     # (.github/workflows/release.yaml). Pinned exactly, because that package guarantees no
     # backwards compatibility: a floating requirement would let a fresh install of THIS release
     # resolve a contract it was never built against.
-    "positronic-platform-client==0.47.35",
+    "positronic-platform-client==0.47.80",
     # The client side of every wire and the facts both ends share. A workspace member in a clone;
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
-    "positronic-wire[websocket,grpc]==0.12.4",
-    "positronic-model-server[websocket,grpc]==0.3.9",
+    "positronic-wire[websocket,grpc]==0.12.13",
+    "positronic-model-server[websocket,grpc]==0.4.0",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
-    "positronic-eval-vocabulary==0.7.7",
+    "positronic-eval-vocabulary==0.7.8",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
     # reads. A workspace member in a clone; pinned exactly for the same reason the client is.
-    "positronic-evals==0.2.18",
+    "positronic-evals==0.2.30",
     "psutil",  # `positronic-dataset-viewer` enumerates local interfaces to name a wildcard bind's addresses
     "pyarrow",
     "pydantic",
@@ -70,9 +74,11 @@ dependencies = [
 positronic="positronic.cli:_internal_main"
 positronic-dataset-viewer="positronic.dataset_viewer.web_app:_internal_main"
 positronic-inference="positronic.inference:_internal_main"
-# The one engagement command, kept in the engagement's own directory (positronic/cli/tests/test_vocabulary.py).
-competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 
+
+[project.entry-points."positronic.policy.components"]
+dream_stream = "positronic.vendors.dream.stream:DreamStream"
+teleop_help_fields = "positronic.teleop.protocol:HelpFields"
 
 [project.optional-dependencies]
 openpi = [
@@ -93,7 +99,9 @@ hardware = [
 # The Franka arm, apart from `hardware`, because `positronic-franka` ships no wheel: it builds against a
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
-    "positronic-franka>=0.12.3; sys_platform == 'linux'",
+    "positronic-franka>=0.12.23; sys_platform == 'linux'",
+    # The arm model that a guard of the arm needs, and the FR3 joint speed curve of the torque loop reference.
+    "shared-kinematics>=0.1.13",
 ]
 # The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
 # needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
@@ -108,6 +116,13 @@ lerobot_0_3_3 = [
 lerobot = [
     "lerobot[smolvla]==0.4.3",
     "torch",
+]
+# lerobot 0.7 needs Python 3.12 or later. Its `lerobot.policies` package does not import on torch 2.10 or earlier.
+lerobot_0_7 = [
+    "lerobot[fineart_vla]==0.7.1; python_version >= '3.12'",
+    "torch>=2.11",
+    # The message processors of FineART-VLA import `lerobot.datasets`, which needs `datasets`.
+    "datasets>=4.8,<6; python_version >= '3.12'",
 ]
 molmoact2 = [
     "transformers>=5.3,<6",
@@ -128,6 +143,14 @@ lance = [
 ]
 yam = [
     "i2rt",  # i2rt YAM arm: joint-space position-PD + gravity-comp over CAN; not on PyPI, see [tool.uv.sources]
+    # The arm model that the YAM guard needs, and the joint stream of the YAM driver.
+    "shared-kinematics>=0.1.13",
+]
+trossen = [
+    # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
+    "trossen-arm>=1.11,<1.12",
+    # The arm model that the Trossen guard needs, and the range brake of the gripper.
+    "shared-kinematics>=0.1.13",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
@@ -171,6 +194,7 @@ dev = [
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
     "positronic[scenes]",  # the type check reads the scene builder's imports
+    "shared-kinematics>=0.1.13",  # the guard tests build the arm models
 ]
 
 [tool.uv.workspace]
@@ -204,6 +228,7 @@ conflicts = [
     [
         {extra = "lerobot"},
         {extra = "lerobot-0-3-3"},
+        {extra = "lerobot-0-7"},
         {extra = "molmoact2"},
         {extra = "yam"},
     ],
@@ -216,8 +241,15 @@ positronic = false
 configuronic = false
 pos3 = false
 positronic-franka = false
+shared-kinematics = false
 # One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
 dreamlabs-client = "2026-10-27T00:00:00Z"
+# The pinned `lerobot` 0.7 needs versions of `transformers`, `huggingface-hub` and `filelock` that are newer than
+# `exclude-newer`.
+lerobot = "2026-12-14T00:00:00Z"
+transformers = "2026-12-14T00:00:00Z"
+huggingface-hub = "2026-12-14T00:00:00Z"
+filelock = "2026-12-14T00:00:00Z"
 
 [tool.uv.sources]
 positronic-platform-client = { workspace = true }
@@ -227,14 +259,14 @@ positronic-eval-vocabulary = { workspace = true }
 positronic-evals = { workspace = true }
 # ZED SDK ships one ABI-specific wheel per CPython version; pick by interpreter.
 # `pyzed` links against the ZED SDK installed on the machine, so the wheel version must equal that SDK version.
-# The Jetson stations run JetPack 7 (L4T 39), which SDK 5.0 has no build for, so aarch64 takes SDK 5.4.
+# The Jetson stations run JetPack 7 (L4T 39), which SDK 5.0 has no build for, so aarch64 takes SDK 5.6.
 pyzed = [
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp311-cp311-linux_x86_64.whl", marker = "python_full_version < '3.12' and platform_machine == 'x86_64'" },
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp312-cp312-linux_x86_64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'x86_64'" },
     { url = "https://download.stereolabs.com/zedsdk/5.0/whl/linux_x86_64/pyzed-5.0-cp313-cp313-linux_x86_64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'x86_64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp311-cp311-linux_aarch64.whl", marker = "python_full_version < '3.12' and platform_machine == 'aarch64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp312-cp312-linux_aarch64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'aarch64'" },
-    { url = "https://download.stereolabs.com/zedsdk/5.4/whl/linux_aarch64/pyzed-5.4-cp313-cp313-linux_aarch64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp311-cp311-linux_aarch64.whl", marker = "python_full_version < '3.12' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp312-cp312-linux_aarch64.whl", marker = "python_full_version >= '3.12' and python_full_version < '3.13' and platform_machine == 'aarch64'" },
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_aarch64/pyzed-5.6-cp313-cp313-linux_aarch64.whl", marker = "python_full_version >= '3.13' and platform_machine == 'aarch64'" },
 ]
 openpi-client = { git = "https://github.com/Positronic-Robotics/openpi.git", rev = "main-positronic", subdirectory = "packages/openpi-client" }
 i2rt = { git = "https://github.com/i2rt-robotics/i2rt.git", rev = "5d47b358bafb30c65e397f2ece506550a0db4594" }
@@ -250,7 +282,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 # Search roots, not a list of suites, so a new `tests/` directory is collected without being registered
-testpaths = ["client", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
+testpaths = ["client", "docker", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
 python_files = ["test_*.py", "*_test.py"]
 addopts = [
     # The suite waits on spawned processes and sockets about as much as it computes, so it scales with cores.
@@ -258,12 +290,31 @@ addopts = [
     "-n", "auto",
     # Needs the `libero` extra and OSMesa; `libero-e2e.yaml` runs it by path, which `--ignore` allows.
     "--ignore=positronic/simulator/libero/tests/test_e2e.py",
+    # Each path below imports a package of an extra. The job of that extra in `unit-test.yaml` runs it by this same
+    # path, which `--ignore` allows. That job fails if the package is missing.
+    "--ignore=positronic/vendors/dream/tests/test_server.py",
+    "--ignore=positronic/vendors/lerobot/tests",
+    "--ignore=positronic/vendors/lerobot_0_3_3/tests",
+    "--ignore=positronic/vendors/lerobot_0_7/tests",
+    "--ignore=positronic/vendors/llm/tests/test_client.py",
+    "--ignore=positronic/vendors/llm/tests/test_policy.py",
+    "--ignore=positronic/vendors/llm/tests/test_rollout.py",
+    "--ignore=positronic/vendors/llm/tests/test_server.py",
+    "--ignore=positronic/vendors/molmoact2/tests/test_policy.py",
+    "--ignore=positronic/vendors/molmoact2/tests/test_server.py",
+    "--ignore=positronic/vendors/openpi/tests/test_server.py",
+    # TODO: no CI job runs these two. Each needs the native environment of its serving image.
+    "--ignore=positronic/vendors/flux3_action/serving/tests/test_native.py",
+    "--ignore=positronic/vendors/gr00t/serving/tests/test_native.py",
+    # A test in a file that the default run keeps can need an extra too. The job of that extra selects it with `-m ''`.
+    "-m", "not extra",
 ]
 filterwarnings = [
     "ignore:.*DISPLAY environment variable is missing:glfw.GLFWError",
 ]
 markers = [
     "endpoint: what a served endpoint must do. Runs in-process, or against the endpoint POSITRONIC_ENDPOINT_WIRE, _HOST and _PORT name",
+    "extra(name): needs a package of the extra `name`. The default run deselects it, and the job of that extra runs it",
 ]
 
 [tool.coverage.run]
@@ -314,6 +365,8 @@ skip-magic-trailing-comma = true
 # Grandfathered ratchet: every error present when this landed is captured in
 # .basedpyright/baseline.json; only NEW errors fail. Modules are strictened incrementally.
 typeCheckingMode = "standard"
+# Off in "standard".
+reportMissingParameterType = "error"
 pythonVersion = "3.11"
 include = ["client", "evals", "model_server", "pimm", "positronic", "wire"]
 # mujoco ships no `.pyi` and re-exports from binary extension modules, so its whole API reads as
@@ -353,6 +406,10 @@ include = [
     "pimm*",
 ]
 
+[tool.setuptools.exclude-package-data]
+# The test judge's model needs its meshes, which the wheel does not carry, so the wheel carries none of it.
+positronic = ["drivers/roboarm/tests/menagerie_i2rt_yam/*"]
+
 [tool.setuptools.package-data]
 # Include static assets and XML files needed at runtime
 positronic = [
@@ -368,3 +425,31 @@ positronic = [
   "simulator/molmo_spaces/molmo_overrides.txt",
   "simulator/amazon_abc/abc_constraints.txt",
 ]
+
+[tool.time_budget]
+# utilities/time_budget.py enforces these processor-time caps when pytest runs with `--enforce-time-budget`.
+# A passing run re-measures each breaching file once alone; that solo reading decides the file cap.
+# Lower a number as a file gets faster; raising a cap requires review.
+max_file_cpu_seconds = 12
+max_total_cpu_seconds = 700
+
+# Scale every cap by the factor of the runner named with `--time-budget-runner`.
+# GitHub Ubuntu runners vary by ~1.65x across hosts (607s to 998s total CPU observed on PR #1872).
+[tool.time_budget.runner_factor]
+github-ubuntu = 2.25
+github-macos = 2.25
+
+# Legacy files above `max_file_cpu_seconds`, sized from GitHub Actions `ubuntu-latest` CPU readings
+# (607s total across 257 files; heaviest unpinned file `pimm/tests/test_world.py` at 9.4s).
+# Lower each pin as the file gets faster; remove it once it falls below the default cap.
+[tool.time_budget.file_allowance]
+"positronic/drivers/roboarm/tests/test_yam.py" = 130
+"positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py" = 40
+"positronic/dataset_viewer/tests/test_static_export.py" = 52
+"positronic/drivers/roboarm/tests/test_yam_guard.py" = 34
+"positronic/drivers/roboarm/tests/test_yam_harness.py" = 32
+"positronic/drivers/roboarm/tests/test_cron.py" = 17
+"positronic/cli/tests/test_fresh_install.py" = 28
+"positronic/tests/test_inference.py" = 20
+"positronic/cli/eval/tests/test_run_on_the_rig.py" = 20
+"positronic/teleop/tests/test_service.py" = 18

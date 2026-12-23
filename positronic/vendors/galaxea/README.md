@@ -174,7 +174,7 @@ Use a unique output directory for each run:
 IMAGE_TAG=latest docker compose -f docker/docker-compose.yml run --rm robolab-eval \
   --eval=.sim.robolab.banana_in_bowl --eval.trial_count=1 \
   --policy=.remote --policy.address.host=galaxea-server --policy.address.port=8000 \
-  --output_dir=s3://inference/tmp/galaxea-robolab/<run-id>/
+  --output_dir=s3://store@inference/tmp/galaxea-robolab/<run-id>/
 ```
 
 The private backend protocol is `galaxea-full-chunk-v1`; connecting this adapter to

@@ -16,7 +16,7 @@ from positronic.drivers.gripper import robotiq, robotiq_grip_probe
 from positronic.drivers.gripper.robotiq import Activation, Fingers
 from positronic.drivers.gripper.robotiq_grip_probe import GripRecord, RobotiqGripProbe
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import RecoveryOutcome
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 ACTIVATION_READS = 3
@@ -303,9 +303,9 @@ def _readier(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[
     return caller
 
 
-def _mover(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[float, None]:
+def _mover(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[float, MoveStatus]:
     """A caller on ``driver.sync_move``, wired for a test that pumps the driver's generator itself."""
-    caller = pimm.calls.ControlSystemCaller[float, None](driver)
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
 
@@ -352,7 +352,7 @@ def test_a_ready_or_recover_call_reactivates_a_gripper_held_for_fingers_bound_sh
 
     move = mover(0.0)
     _pump(loop, clock, 20)
-    assert move.result() is None
+    assert move.result() is MoveStatus.ARRIVED
     assert bus.position == 0
 
 
@@ -666,10 +666,42 @@ def test_an_error_that_is_not_the_bus_ends_the_run(monkeypatch):
         _pump(loop, clock, 1)
 
 
+def test_the_gripper_emits_the_apertures_of_its_fingers_and_of_its_request(monkeypatch: pytest.MonkeyPatch):
+    clock, moves = MockClock(), RecordingEmitter()
+    driver, requests, loop = _driven(monkeypatch, FakeBus(), clock)
+    driver.move._bind(moves, clock=clock)
+    requests.push(1.0)
+    _pump(loop, clock, 20)
+    emitted = [move for _, move in moves.emitted]
+    first, last = next(move for move in emitted if move.commanded == 0.0), emitted[-1]
+    assert first.measured > 0.5
+    assert last.commanded == 0.0
+    assert last.measured == pytest.approx(1.0 - SHUT / 255)
+
+
+def test_an_activation_and_a_lost_gripper_emit_no_move(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
+    clock, moves, bus = MockClock(), RecordingEmitter(), FakeBus()
+    driver, _, loop = _driven(monkeypatch, bus, clock)
+    driver.move._bind(moves, clock=clock)
+    recover = pimm.calls.ControlSystemCaller[None, RecoveryOutcome](driver)
+    wire_call(world, recover, driver.recover)
+    _pump(loop, clock, 2)
+    emitted = len(moves.emitted)
+    assert emitted > 0
+    bus.completes = False
+    recover(None)
+    _pump(loop, clock, 20)
+    assert len(moves.emitted) <= emitted + 1
+    emitted = len(moves.emitted)
+    bus.raises = OSError('the port went away')
+    _pump(loop, clock, 20)
+    assert len(moves.emitted) == emitted
+
+
 PROBE_RECORD_S = 0.5
 
 
-def _probed(monkeypatch, bus: FakeBus, out, enters: int) -> GripRecord:
+def _probed(monkeypatch: pytest.MonkeyPatch, bus: FakeBus, out: Path, enters: int) -> GripRecord:
     """Run the grip probe over ``bus`` to its end, with ``enters`` pushes of Enter and then the end of the input."""
     monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: bus))
     record = GripRecord(label='pen', speed=255, force=128, record_s=PROBE_RECORD_S)
@@ -685,7 +717,9 @@ def _probed(monkeypatch, bus: FakeBus, out, enters: int) -> GripRecord:
     return record
 
 
-def test_the_grip_probe_records_each_close_on_an_object_and_writes_its_files(monkeypatch, tmp_path):
+def test_the_grip_probe_records_each_close_on_an_object_and_writes_its_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     bus = FakeBus(object_at=OBJECT)
     bus.current = 40
     record = _probed(monkeypatch, bus, tmp_path, enters=3)
@@ -708,7 +742,7 @@ def test_the_grip_probe_records_each_close_on_an_object_and_writes_its_files(mon
     assert table[-1] == 'pen: gOBJ is CONTACT_CLOSING at the end of 3 of 3 closes'
 
 
-def test_the_grip_probe_reports_no_object_for_a_close_on_nothing(monkeypatch, tmp_path):
+def test_the_grip_probe_reports_no_object_for_a_close_on_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     record = _probed(monkeypatch, FakeBus(), tmp_path, enters=2)
 
     for close in record.closes:
@@ -717,7 +751,7 @@ def test_the_grip_probe_reports_no_object_for_a_close_on_nothing(monkeypatch, tm
     assert (tmp_path / 'pen.txt').read_text().splitlines()[-1].endswith('at the end of 0 of 2 closes')
 
 
-def test_the_grip_probe_refuses_a_port_that_does_not_open(monkeypatch, tmp_path):
+def test_the_grip_probe_refuses_a_port_that_does_not_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     bus = FakeBus()
     bus.answers = False
 
@@ -726,13 +760,15 @@ def test_the_grip_probe_refuses_a_port_that_does_not_open(monkeypatch, tmp_path)
     assert bus.writes == []
 
 
-def test_the_grip_probe_ends_when_the_input_ends(monkeypatch, tmp_path):
+def test_the_grip_probe_ends_when_the_input_ends(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     record = _probed(monkeypatch, FakeBus(object_at=OBJECT), tmp_path, enters=1)
 
     assert len(record.closes) == 1
 
 
-def test_the_grip_probe_opens_the_fingers_when_a_write_of_its_files_fails(monkeypatch, tmp_path):
+def test_the_grip_probe_opens_the_fingers_when_a_write_of_its_files_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     bus = FakeBus(object_at=OBJECT)
 
     with pytest.raises(FileNotFoundError):
@@ -740,12 +776,12 @@ def test_the_grip_probe_opens_the_fingers_when_a_write_of_its_files_fails(monkey
     assert bus.writes[-1][1] == 0, 'the probe left the fingers closed on the object'
 
 
-def test_the_grip_probe_opens_the_fingers_before_it_writes_its_files(monkeypatch, tmp_path):
+def test_the_grip_probe_opens_the_fingers_before_it_writes_its_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     bus = FakeBus(object_at=OBJECT)
     write = robotiq_grip_probe.write
     requested_at_write = []
 
-    def recording_write(record, out):
+    def recording_write(record: GripRecord, out: Path):
         requested_at_write.append(bus.writes[-1][1])
         write(record, out)
 
@@ -755,7 +791,9 @@ def test_the_grip_probe_opens_the_fingers_before_it_writes_its_files(monkeypatch
     assert requested_at_write == [0, 0], 'a slow write kept the fingers closed on the object'
 
 
-def test_a_stop_at_the_prompt_ends_the_grip_probe_with_the_fingers_open(monkeypatch, tmp_path):
+def test_a_stop_at_the_prompt_ends_the_grip_probe_with_the_fingers_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     """A Ctrl-C sets ``should_stop`` while the probe waits for Enter. The probe ends, and the fingers open."""
     bus = FakeBus(object_at=OBJECT)
     monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: bus))
@@ -774,7 +812,9 @@ def test_a_stop_at_the_prompt_ends_the_grip_probe_with_the_fingers_open(monkeypa
     assert bus.writes[-1][1] == 0
 
 
-def _stopped_during_the_activation(monkeypatch, bus: FakeBus, out, stop_after_s: float) -> GripRecord:
+def _stopped_during_the_activation(
+    monkeypatch: pytest.MonkeyPatch, bus: FakeBus, out: Path, stop_after_s: float
+) -> GripRecord:
     """Run the grip probe over ``bus``, and stop it once the clock passes ``stop_after_s``."""
     monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: bus))
     record = GripRecord(label='pen', speed=255, force=128, record_s=PROBE_RECORD_S)
@@ -791,7 +831,9 @@ def _stopped_during_the_activation(monkeypatch, bus: FakeBus, out, stop_after_s:
     return record
 
 
-def test_a_stop_during_the_activation_ends_the_grip_probe_without_an_activation_error(monkeypatch, tmp_path):
+def test_a_stop_during_the_activation_ends_the_grip_probe_without_an_activation_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     """A Ctrl-C while the gripper activates ends the probe as a stop, not as a gripper that did not activate."""
     bus = FakeBus()
     bus.completes = False
@@ -801,7 +843,9 @@ def test_a_stop_during_the_activation_ends_the_grip_probe_without_an_activation_
     assert bus.writes[-1] == [0x0100, 0, 0], 'the probe asked a move of a gripper that did not complete its activation'
 
 
-def test_a_stop_before_the_gripper_reports_its_reset_keeps_the_gripper_reset(monkeypatch, tmp_path):
+def test_a_stop_before_the_gripper_reports_its_reset_keeps_the_gripper_reset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     """A move command raises ``rACT``, so a move after a stop before the reset would start an activation stroke."""
     bus = FakeBus()
     record = _stopped_during_the_activation(monkeypatch, bus, tmp_path, stop_after_s=-1.0)
@@ -824,7 +868,14 @@ def test_a_stop_before_the_gripper_reports_its_reset_keeps_the_gripper_reset(mon
         ('--label', '', 'is not a file name'),
     ],
 )
-def test_the_grip_probe_refuses_an_argument_out_of_range(monkeypatch, capsys, tmp_path, flag, value, refusal):
+def test_the_grip_probe_refuses_an_argument_out_of_range(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    flag: str,
+    value: str,
+    refusal: str,
+):
     argv = ['probe', '--port', '/dev/null', '--label', 'pen', '--out', str(tmp_path / 'out'), flag, value]
     monkeypatch.setattr('sys.argv', argv)
 
@@ -834,7 +885,7 @@ def test_the_grip_probe_refuses_an_argument_out_of_range(monkeypatch, capsys, tm
     assert not (tmp_path / 'out').exists(), 'the probe started before it checked its arguments'
 
 
-def test_a_failed_write_keeps_the_files_of_the_closes_before_it(monkeypatch, tmp_path):
+def test_a_failed_write_keeps_the_files_of_the_closes_before_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     record = _probed(monkeypatch, FakeBus(object_at=OBJECT), tmp_path, enters=1)
     before = {name: (tmp_path / name).read_bytes() for name in ('pen.json', 'pen.csv', 'pen.txt')}
     write_text = Path.write_text
@@ -851,7 +902,9 @@ def test_a_failed_write_keeps_the_files_of_the_closes_before_it(monkeypatch, tmp
     assert {name: (tmp_path / name).read_bytes() for name in before} == before
 
 
-def test_the_grip_probe_prints_each_close_once(monkeypatch, capsys, tmp_path):
+def test_the_grip_probe_prints_each_close_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
     bus = FakeBus(object_at=OBJECT)
     monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: bus))
     read_fd, write_fd = os.pipe()
@@ -872,7 +925,9 @@ def test_the_grip_probe_prints_each_close_once(monkeypatch, capsys, tmp_path):
 
 
 @pytest.mark.parametrize('name', ['pen.json', 'pen.csv', 'pen.txt'])
-def test_the_grip_probe_refuses_to_overwrite_any_of_its_files(monkeypatch, tmp_path, name):
+def test_the_grip_probe_refuses_to_overwrite_any_of_its_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+):
     (tmp_path / name).write_text('earlier')
     bus = FakeBus()
     monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: bus))

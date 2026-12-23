@@ -1,12 +1,15 @@
 """The closed sets a caller sees: error codes, terminal reason codes, submission and key status.
 
 `INVALID = 0` is the unset/parse-failure sentinel. The wire form is the slug
-(`positronic_evals.slug`).
+(`positronic_evals.slug`). `RigShape` is the one open set: the platform adds to it with no client release.
 """
 
 from __future__ import annotations
 
-from enum import IntEnum, unique
+from enum import IntEnum, StrEnum, unique
+from typing import ClassVar, get_type_hints
+
+from positronic_evals.slug import Name
 
 
 @unique
@@ -74,12 +77,17 @@ class ReasonCode(IntEnum):
     policy_oom = 6
     latency_budget_exceeded = 7
     wall_clock_exceeded = 8
+    # The platform refused the submission, and no machine runs it as it is written. Change the submission.
+    not_runnable = 13
 
     # platform / provider faults (refunded)
     internal_error = 9
     quota_exceeded = 10
     provision_wedged = 11
     runner_unresponsive = 12
+    # The platform refused the submission, because none of its machines serves it now. The same submission can
+    # run when one does.
+    not_served = 14
 
     @property
     def is_platform_fault(self) -> bool:
@@ -92,6 +100,7 @@ _PLATFORM_FAULT_REASONS = frozenset({
     ReasonCode.quota_exceeded,
     ReasonCode.provision_wedged,
     ReasonCode.runner_unresponsive,
+    ReasonCode.not_served,
 })
 
 
@@ -175,6 +184,22 @@ class RequestType(IntEnum):
 
 
 @unique
+class Executor(IntEnum):
+    """What runs a submission: the simulator or a lab rig."""
+
+    INVALID = 0
+    sim = 1
+    rig = 2
+
+
+class ListOrder(StrEnum):
+    """The order of a list that the platform answers page by page."""
+
+    oldest_first = 'oldest_first'
+    newest_first = 'newest_first'
+
+
+@unique
 class EndpointKind(IntEnum):
     """Where a policy comes from: an address the caller provides (`remote`), a checkpoint the
     platform serves (`served`), or a container image the platform runs (`image`)."""
@@ -222,17 +247,44 @@ class CameraVantage(IntEnum):
     phail = 2
 
 
-@unique
-class RigShape(IntEnum):
-    """The embodiment a rig plan runs on: a single-arm Franka, a bimanual YAM, or one of three simulators."""
+class RigShape(Name, described_as='a rig shape'):
+    """The embodiment a rig plan runs on: a real robot or a simulator, as a validated `str`.
 
-    INVALID = 0
-    franka = 1
-    yam = 2
-    # 3 named every simulator as one shape. Do not reuse it: a stored 3 must not read as a new shape.
-    molmospaces = 4
-    robolab = 5
-    abc = 6
+    The platform owns the list of rig shapes, so a name unknown to this client still reaches the server. The class
+    names the shapes that this release knows, and each of these names always reads as its one constant.
+    """
+
+    __slots__ = ()
+
+    franka: ClassVar[RigShape]
+    yam: ClassVar[RigShape]
+    yam_d405: ClassVar[RigShape]
+    trossen: ClassVar[RigShape]
+    molmospaces: ClassVar[RigShape]
+    robolab: ClassVar[RigShape]
+    abc: ClassVar[RigShape]
+
+    _constants: ClassVar[dict[str, RigShape]] = {}
+
+    def __new__(cls, value: str) -> RigShape:
+        return cls._constants.get(value) or super().__new__(cls, value)
+
+    @property
+    def name(self) -> str:
+        """The name as plain text, for a caller that reads `name` of each enum of this module."""
+        return str(self)
+
+
+for _name, _hint in get_type_hints(RigShape).items():
+    if _hint == ClassVar[RigShape]:
+        RigShape._constants[_name] = RigShape(_name)
+        setattr(RigShape, _name, RigShape(_name))
+
+
+class StationName(Name, described_as='a station name'):
+    """One robot of a rig shape. The platform owns the list, so a name unknown to this client still reaches it."""
+
+    __slots__ = ()
 
 
 @unique
@@ -240,10 +292,53 @@ class StartPose(IntEnum):
     """Where the arm starts each episode.
 
     `nominal` is the rig's own pose. `droid_reset` is the reset pose of the DROID data collection, a
-    Franka pose. `abc_init` is the start pose of the ABC sim, a two-arm YAM pose.
+    Franka pose. `abc_init` is the start pose of the ABC sim, a two-arm YAM pose. Each `yam_<reach>_<height>`
+    is a two-arm YAM pose, named by how far forward and how high the grippers sit. `trossen_staged` is the staged
+    pose of the Trossen WidowX AI follower, a two-arm Trossen pose.
     """
 
     INVALID = 0
     nominal = 1
     droid_reset = 2
     abc_init = 3
+    yam_near_raised = 4
+    yam_far_low = 5
+    yam_near_high = 6
+    yam_mid_low = 7
+    yam_far_raised = 8
+    trossen_staged = 9
+
+
+@unique
+class TeleopOperator(IntEnum):
+    """Who wears the headset and drives the arm through a teleop server.
+
+    `rig_operator` is the operator at the rig, with the rig's headset. `remote` is a person away from the rig,
+    with a headset of their own.
+    """
+
+    INVALID = 0
+    rig_operator = 1
+    remote = 2
+
+
+@unique
+class ShareKind(IntEnum):
+    """What a share link opens: one report, a replay, or one episode of a replay."""
+
+    INVALID = 0
+    report = 1
+    replay = 2
+    episode = 3
+
+
+@unique
+class ShareState(IntEnum):
+    """Where a share link is. A `pending` link has no address yet. A `revoking` link can still open."""
+
+    INVALID = 0
+    pending = 1
+    live = 2
+    revoking = 3
+    revoked = 4
+    ended = 5

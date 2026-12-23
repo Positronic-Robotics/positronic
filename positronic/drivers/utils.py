@@ -22,11 +22,20 @@ T = TypeVar('T')
 
 
 class MoveStatus(Enum):
-    """Where a move stands."""
+    """Where a move stands. A blocking move answers ARRIVED or BOUNDED."""
 
     MOVING = auto()
     ARRIVED = auto()
     GAVE_UP = auto()
+    BOUNDED = auto()  # the arm settled where a workspace guard shortened the target
+
+
+class StallRefusal(Enum):
+    """What ``Moves.refuse_after_stall`` did."""
+
+    NO_STALL = auto()
+    WAITS_FOR_MOVE = auto()  # the loop stalled, and the refusal waits for the move in flight to end
+    REFUSED = auto()  # the loop stalled, and each request that waited got the refusal
 
 
 class RecoveryOutcome(Enum):
@@ -34,6 +43,23 @@ class RecoveryOutcome(Enum):
 
     CLEARED = auto()
     NOT_CLEARED = auto()
+
+
+class RecoveryAsReady(pimm.calls.Call[None, None]):
+    """A recover call that a driver answers as a ready call: an answer with no error is ``CLEARED``."""
+
+    def __init__(self, call: pimm.calls.Call[None, RecoveryOutcome]):
+        self._call = call
+
+    @property
+    def request(self) -> None:
+        return None
+
+    def set_result(self, value: None) -> None:
+        self._call.set_result(RecoveryOutcome.CLEARED)
+
+    def set_exception(self, exc: BaseException) -> None:
+        self._call.set_exception(exc)
 
 
 class RecoveryStep(Enum):
@@ -75,7 +101,8 @@ class CommandReceipt:
 
     read_ns: int  # epoch nanoseconds, the bound a span takes
     sync: bool
-    age_ms: float | None  # from the emit to the read; a call carries no emit time
+    emitted_wall_ns: int | None  # the command's monotonic emission time, absent on a call
+    _read_wall_ns: int = field(default_factory=time.monotonic_ns, init=False, repr=False)
     _recorded: bool = field(default=False, init=False, repr=False)
 
     def applied(self) -> None:
@@ -86,12 +113,12 @@ class CommandReceipt:
         if self._recorded:
             return
         self._recorded = True
-        if not telemetry.enabled():
+        if not telemetry.enabled(telemetry.Level.STEP):
             return
         attrs: dict[str, bool | float] = {ATTR_COMMAND_SYNC: self.sync}
-        if self.age_ms is not None:
-            attrs[ATTR_COMMAND_AGE_MS] = self.age_ms
-        telemetry.record_span(SPAN_DRIVER_COMMAND, self.read_ns, time.time_ns(), **attrs)
+        if self.emitted_wall_ns is not None:
+            attrs[ATTR_COMMAND_AGE_MS] = (self._read_wall_ns - self.emitted_wall_ns) / 1e6
+        telemetry.record_span(SPAN_DRIVER_COMMAND, self.read_ns, time.time_ns(), telemetry.Level.STEP, **attrs)
 
 
 class Moves(Generic[T]):
@@ -102,18 +129,24 @@ class Moves(Generic[T]):
     the whole travel answers a call within the tick it takes it, and so never has one in flight.
     """
 
-    def __init__(self, sync_move: pimm.calls.ControlSystemHandler[T, None], async_move: pimm.SignalReceiver[T]):
+    # A loop run with no yield longer than this refuses each move that waited: its asker may have given up on it.
+    STALL_S = 30.0
+
+    def __init__(self, sync_move: pimm.calls.ControlSystemHandler[T, MoveStatus], async_move: pimm.SignalReceiver[T]):
         self._sync_move = sync_move
         self._async_move = async_move
-        self._call: pimm.calls.Call[T, None] | None = None
+        self._call: pimm.calls.Call[T, MoveStatus] | None = None
         self._target: np.ndarray | float = 0.0
         self._tol = 0.0
         self._deadline = 0.0
-        # A move settled but not yet answered, with what to answer it with: None for an arrival
-        self._settled: tuple[pimm.calls.Call[T, None], TimeoutError | None] | None = None
+        self._arrived = MoveStatus.ARRIVED  # what the move in flight answers once the device reads back at its target
+        # A move settled but not yet answered, with what to answer it with
+        self._settled: tuple[pimm.calls.Call[T, MoveStatus], MoveStatus | TimeoutError] | None = None
         # Set by a move that does not arrive, cleared by the next that does: the device is not where it was put
         self.errored = False
         self._receipt: CommandReceipt | None = None  # the request read last, until the driver takes its receipt
+        self._resumed_at: float | None = None  # when the driver loop last ran again; None before it reports one
+        self._stalled = False  # a loop run since the last refusal went past `STALL_S` with no yield
 
     def __enter__(self) -> 'Moves[T]':
         return self
@@ -141,16 +174,16 @@ class Moves(Generic[T]):
         assert self._call is not None, 'no move is in flight'
         return self._target
 
-    def next_request(self) -> pimm.calls.Call[T, None] | T | None:
+    def next_request(self) -> pimm.calls.Call[T, MoveStatus] | T | None:
         """What the device is asked for now: a call whose asker waits to hear it arrive, a streamed setpoint
         nobody waits on, or nothing.
 
         A call comes first, because a signal holds only its latest value and a setpoint read in the same tick
         would be lost. A device a move already owns is asked for nothing.
         """
-        request, age_ms = (None, None) if self.busy else self._read_request()
+        request, emitted_wall_ns = (None, None) if self.busy else self._read_request()
         sync = isinstance(request, pimm.calls.Call)
-        self._receipt = None if request is None else CommandReceipt(time.time_ns(), sync, age_ms)
+        self._receipt = None if request is None else CommandReceipt(time.time_ns(), sync, emitted_wall_ns)
         return request
 
     def take(self) -> CommandReceipt | None:
@@ -159,24 +192,59 @@ class Moves(Generic[T]):
         receipt, self._receipt = self._receipt, None
         return receipt
 
-    def _read_request(self) -> tuple[pimm.calls.Call[T, None] | T | None, float | None]:
-        """The waiting call, else the new setpoint with its age in milliseconds since its emit."""
+    def _read_request(self) -> tuple[pimm.calls.Call[T, MoveStatus] | T | None, int | None]:
+        """The waiting call, else the new setpoint with its emission time."""
         if (call := next(self._sync_move.incoming(), None)) is not None:
             return call, None
         if (msg := pimm.read_updated(self._async_move)) is None:
             return None, None
-        emitted = msg.time.get(EMITTED_WALL)  # every clock stamps this timeline from the host monotonic clock
-        return pimm.message_value(msg), None if emitted is None else (time.monotonic_ns() - emitted) / 1e6
+        return pimm.message_value(msg), msg.time.get(EMITTED_WALL)
+
+    def resumed(self, now: float) -> None:
+        """The driver loop runs again at ``now``, after it gave control back to the world."""
+        self._resumed_at = now
+
+    def yielded(self, now: float) -> None:
+        """The driver loop gives control back to the world at ``now``."""
+        self._stalled |= self._resumed_at is not None and now - self._resumed_at > self.STALL_S
+
+    def refuse_after_stall(self, now: float, stalled: BaseException) -> StallRefusal:
+        """After a loop run longer than ``STALL_S`` with no yield, answer each call that waits with ``stalled`` and
+        drop the setpoint that waits. A move in flight goes on, and the calls behind it get the refusal when it
+        ends."""
+        if self._resumed_at is None or (not self._stalled and now - self._resumed_at <= self.STALL_S):
+            return StallRefusal.NO_STALL
+        if self.busy:
+            self._stalled = True
+            return StallRefusal.WAITS_FOR_MOVE
+        self._stalled, self._resumed_at = False, now
+        refused = 0
+        while (call := next(self._sync_move.incoming(), None)) is not None:
+            call.set_exception(stalled)
+            refused += 1
+        dropped = pimm.read_updated(self._async_move) is not None
+        if refused or dropped:
+            logger.warning(f'Refused {refused} calls and dropped {int(dropped)} setpoints: {stalled}')
+        return StallRefusal.REFUSED
 
     def drain_async(self) -> None:
         """Discard the streamed setpoint that waits, if there is one."""
         pimm.value_updated(self._async_move)
 
     def accept(
-        self, call: pimm.calls.Call[T, None], target: np.ndarray | float, tol: float, now: float, timeout_s: float
+        self,
+        call: pimm.calls.Call[T, MoveStatus],
+        target: np.ndarray | float,
+        tol: float,
+        now: float,
+        timeout_s: float,
+        arrived: MoveStatus = MoveStatus.ARRIVED,
     ) -> None:
-        """Take `call` as the move in flight, aiming at `target` within `tol`, with `timeout_s` to get there."""
-        self._call, self._target, self._tol = call, target, tol
+        """Take `call` as the move in flight, aiming at `target` within `tol`, with `timeout_s` to get there.
+
+        `arrived` is the answer once the device reads back at `target`: BOUNDED where a guard shortened the target.
+        """
+        self._call, self._target, self._tol, self._arrived = call, target, tol, arrived
         self._deadline = now + timeout_s
 
     def fail(self, exc: BaseException) -> None:
@@ -198,7 +266,7 @@ class Moves(Generic[T]):
         """
         assert self._call is not None, 'no move is in flight'
         if bool(np.all(np.abs(np.asarray(position) - np.asarray(self._target)) < self._tol)):
-            self._settled, self._call, self.errored = (self._call, None), None, False
+            self._settled, self._call, self.errored = (self._call, self._arrived), None, False
             return MoveStatus.ARRIVED
         if now >= self._deadline:
             short = TimeoutError(f'stopped at {np.round(position, 3)}, short of {np.round(self._target, 3)}')
@@ -210,12 +278,12 @@ class Moves(Generic[T]):
         """Hand a settled move its outcome, once the state that goes with it is published."""
         if self._settled is None:
             return
-        call, short = self._settled
+        call, outcome = self._settled
         self._settled = None
-        if short is None:
-            call.set_result(None)
+        if isinstance(outcome, MoveStatus):
+            call.set_result(outcome)
         else:
-            call.set_exception(short)
+            call.set_exception(outcome)
 
 
 class DriverRun(Generic[T]):
@@ -227,7 +295,7 @@ class DriverRun(Generic[T]):
 
     def __init__(
         self,
-        sync_move: pimm.calls.ControlSystemHandler[T, None],
+        sync_move: pimm.calls.ControlSystemHandler[T, MoveStatus],
         async_move: pimm.SignalReceiver[T],
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,

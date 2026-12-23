@@ -3,9 +3,11 @@ import pytest
 
 from positronic import keys
 from positronic.drivers.roboarm import command
-from positronic.policy.codecs import ACTION
+from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
+from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.vendors import abc_dit
 from positronic.vendors.abc_dit import codecs
+from positronic.vendors.abc_dit.server import CROPPED_UPLOAD_SIZE
 
 TASK = 'put the plastic bottles in the bin'
 
@@ -199,10 +201,26 @@ def test_a_crop_box_keeps_only_the_part_of_the_view_inside_it():
     assert images[abc_dit.LEFT_CAMERA][:, 84, 112].tolist() == [20, 100, 200]
 
 
-@pytest.mark.parametrize('box', [(0.5, 0.0, 0.5, 1.0), (-0.1, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.2), (0.6, 0, 0.4, 1)])
-def test_a_crop_box_outside_the_frame_or_without_area_is_refused(box):
-    with pytest.raises(ValueError, match='inside the frame'):
-        codecs.CropBox(*box)
+@pytest.mark.parametrize('crop', list(codecs.Crop))
+def test_a_generic_transform_with_the_same_crop_and_pad_gives_each_view_of_abcs_upload_size(crop: codecs.Crop):
+    width, height = CROPPED_UPLOAD_SIZE
+    rows, columns = np.mgrid[0:height, 0:width]
+    texture = np.stack([127 + 100 * np.sin(columns / 7.0) * np.cos(rows / 11.0), columns, rows], axis=-1)
+    frame = np.clip(texture, 0, 255).astype(np.uint8)
+    boxes = codecs.CROPS[crop]
+    obs = _obs(**dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), frame))
+
+    images = codecs.AbcObservationCodec({TASK: 'p'}, crops=boxes).encode(obs)[abc_dit.IMAGES]
+
+    for camera, key in (
+        (abc_dit.TOP_CAMERA, keys.EXTERIOR_IMAGE),
+        (abc_dit.LEFT_CAMERA, keys.WRIST_LEFT_IMAGE),
+        (abc_dit.RIGHT_CAMERA, keys.WRIST_RIGHT_IMAGE),
+    ):
+        generic = TransformImages(*codecs.VIEW_SIZE, mode=ResizeMode.PAD, crop=boxes.get(key), paths=[[key]]).encode(
+            obs
+        )[key]
+        np.testing.assert_array_equal(images[camera], generic.transpose(2, 0, 1), strict=True)
 
 
 def test_a_crop_box_for_a_camera_the_codec_does_not_read_is_refused():
@@ -218,7 +236,10 @@ def test_a_task_the_checkpoint_did_not_train_on_is_refused():
 def test_an_action_decodes_left_arm_first_into_joint_commands_and_positronic_grips():
     vector = np.concatenate([np.arange(6), [1.0], np.arange(6, 12), [0.25]]).astype(np.float32)
 
-    decoded = codecs.multitask_200k.instantiate().decode({ACTION: vector})
+    decoded = codecs.multitask_200k.instantiate().decode({
+        keys.arm_channel(ACTION, keys.LEFT_ARM): vector[:7],
+        keys.arm_channel(ACTION, keys.RIGHT_ARM): vector[7:],
+    })
 
     left, right = (
         decoded[keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM)],
@@ -229,3 +250,7 @@ def test_an_action_decodes_left_arm_first_into_joint_commands_and_positronic_gri
     np.testing.assert_array_equal(right.positions, np.arange(6, 12))
     assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(0.0)
     assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(0.75)
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs, task=next(iter(codecs.MULTITASK_200K_PROMPTS)))

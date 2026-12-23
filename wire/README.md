@@ -9,11 +9,13 @@ install `grpcio` and `websockets` independently.
 > covered by a backwards-compatibility guarantee. Pin the exact version you tested against.
 
 ```bash
-uv add "positronic-wire[websocket,grpc]==0.12.2"
+uv add "positronic-wire[websocket,grpc]==<version>"
 uv add "positronic-wire[websocket,grpc] @ git+https://github.com/Positronic-Robotics/positronic@<tag or commit>#subdirectory=wire"
 ```
 
-For an unpublished revision, use the Git installation pinned to a tag or commit.
+Replace `<version>` with the release you tested against. To match a `positronic` release, use the
+version that its `pyproject.toml` names. For an unpublished revision, use the Git installation pinned
+to a tag or commit.
 
 `positronic_wire` never imports `positronic` or `positronic_model_server`. Both packages depend on
 it: the server transports in `positronic_model_server` import the shared wire definitions, and
@@ -38,8 +40,8 @@ client end alone.
 
 | Module | Holds |
 |---|---|
-| `positronic_wire.wire` | The routes (`API_PATH`, `SESSION_PATH`, `KEEPALIVE_PATH`), `ALIVE_SECONDS`, the key the keepalive answer carries, `MAX_MESSAGE_BYTES`, the addresses `HostPortAddress(host, port, path, query)` and `UnixSocketAddress(uds, path, query)` under the abstract `SessionAddress`, the type variable `AddressT` over them, `netloc`, `bracket_ipv6(host)`, `Refusal`, `retry_pauses()`, the pauses before each retry of a refused call, `ConnectRefused`, `PeerDisconnected`, `KeepaliveUnsupported`, `ProbeUnsupported`, and the abstract `ClientWire` and `ClientConnection` |
-| `positronic_wire.websocket` | `WebsocketClientWire`, `WebsocketTlsClientWire`, `WebsocketUnixClientWire`, `WebsocketClientConnection`, `refusal_of(raised)`, which reads a failed handshake as a `Refusal`, `connected_socket(host, port, timeout)`, a TCP connect whose timeout covers the name lookup and every address, `tls_socket(host, port, timeout)`, the same connect with a verified TLS handshake, `https_connection(address, default_port, deadline)`, an HTTPS connection that opens on `tls_socket`, and `post_within(connection, path, headers, deadline, max_body_bytes)`, a `POST` whose deadline covers every read |
+| `positronic_wire.wire` | The routes (`API_PATH`, `SESSION_PATH`, `KEEPALIVE_PATH`), `ALIVE_SECONDS`, the key the keepalive answer carries, `SESSION_ARGUMENTS_HEADER` and its value `SESSION_ARGUMENTS_VALUE` for an opening argument message, `SESSION_PURPOSE_HEADER` and its value `WARM_UP_PURPOSE`, `MAX_MESSAGE_BYTES`, the addresses `HostPortAddress(host, port, path, query)` and `UnixSocketAddress(uds, path, query)` under the abstract `SessionAddress`, the type variable `AddressT` over them, `netloc`, `bracket_ipv6(host)`, `Refusal`, `retry_pauses()`, the pauses before each retry of a refused call, `ConnectRefused`, `PeerDisconnected`, `KeepaliveUnsupported`, `ProbeUnsupported`, and the abstract `ClientWire` and `ClientConnection` |
+| `positronic_wire.websocket` | `WebsocketClientWire`, `WebsocketTlsClientWire`, `WebsocketUnixClientWire`, `WebsocketClientConnection`, `refusal_of(raised)`, which reads a failed handshake as a `Refusal`, `connected_socket(host, port, timeout)`, a TCP connect whose timeout covers the name lookup and every address, `connected_socket_to(url, timeout)`, the connect to the server of a websocket URL that `connect` makes: through the proxy that the environment names for the URL, else `connected_socket`, `tls_socket(host, port, timeout)`, the same connect with a verified TLS handshake, `https_connection(address, default_port, deadline)`, an HTTPS connection that opens on `tls_socket`, and `post_within(connection, path, headers, deadline, max_body_bytes)`, a `POST` whose deadline covers every read |
 | `positronic_wire.grpc` | `GrpcClientWire`, `GrpcTlsClientWire`, `GrpcClientConnection`, `target(host, port)`, and the calls both ends agree on: `SERVICE`, `METHOD`, `METHOD_PATH`, `KEEPALIVE_METHOD`, `KEEPALIVE_METHOD_PATH`, `PROBE_PATH`, `SESSION_PATH_HEADER`, `SESSION_QUERY_HEADER`, `MESSAGE_SIZE_OPTIONS`, `PING_EVERY_MS` |
 | `positronic_wire.roboarena` | `RoboarenaClientWire`, `RoboarenaClientConnection`, `RoboarenaAddress`, and `TextAnswer`, which a text frame raises. The handshake carries the headers the caller gives, and none where it gives none |
 | `positronic_wire.modal` | `ModalClientWire` and `ModalClientConnection`, a websocket session over TLS on a Modal Server with sticky sessions, and the facts of the Modal session API it calls: `START_PATH`, `TERMINATE_PATH`, `SESSION_HEADER`, `IDLE_TIMEOUT_HEADER`, `IDEMPOTENCY_KEY_HEADER`, `TIMESTAMP_HEADER`, `SESSION_TOKEN_HEADER`, `START_ANSWER_TOKEN`, `IDLE_TIMEOUT`, `START_REQUEST_TIMEOUT`, `START_DEADLINE`, `TERMINATE_TIMEOUT`, `MAX_ANSWER_BYTES` |
@@ -51,7 +53,7 @@ client end alone.
 The WebSocket server uses Uvicorn directly; the gRPC server uses `grpcio`'s `grpc.aio` API.
 Each server transport has its own optional installation extra.
 
-`positronic.offboard` owns `InferenceClient`, the legacy `PolicyServer`, and v1/v2 robot-command
+`positronic.offboard` owns `InferenceClient`, the legacy `PolicyServer`, and v2 robot-command
 encoding. `positronic-wire` does not depend on either server package.
 
 ## The client interface
@@ -70,6 +72,11 @@ leaves out on the members that carry one.
   exception says what the caller does next: `COLD` (a backend still starting) and `SILENT`
   (nothing answered) retry, `UNRESOLVED` (no answer yet for the host name) retries for a limited time,
   `FORBIDDEN` retries a few times, `FINAL` surfaces at once.
+  `websocket`, `websocket_tls` and `websocket_unix` ping a session every 20 s, so a proxy keeps a quiet
+  connection open. A missed pong does not close the session. So the next call finds a server that went
+  silent while no call waited. A `recv` given a `timeout` ends that wait at its bound. `modal_websocket_tls`
+  dials `websocket_tls`, and it parks a session only after `PeerDisconnected`. So a silent drop ends its
+  Modal session at the timeout of the call.
 - `probe(address, headers, open_timeout)` — whether a server answers at the address, without opening
   a session. It carries the same `headers` as `dial`, so an edge that authenticates on them lets the
   probe through to the server behind it: the probe wakes what a session would reach. `None` when a
@@ -85,6 +92,14 @@ leaves out on the members that carry one.
   `KeepaliveUnsupported` where the server serves sessions but not the call, and `ConnectRefused`
   otherwise, in the terms `probe` uses: a 200 that does not carry the keepalive answer is `FINAL`.
   `roboarena` always raises `KeepaliveUnsupported`, and dials nothing.
+
+A connection's `response_headers(timeout)` exposes the WebSocket upgrade headers or the gRPC stream's
+initial metadata. A client opening a run with arguments waits for `positronic-session-arguments: 1`
+there before sending the arguments as its first message.
+
+A client marks a warm-up session with `{SESSION_PURPOSE_HEADER: WARM_UP_PURPOSE}`
+(`positronic-session-purpose: warm-up`) in the `headers` of `dial`. The websocket and gRPC members send it as
+they send every header. A server that does not read it opens a normal session.
 
 `registry.client_wire(name)` selects an installed transport. `CLIENT_WIRES` includes only families
 whose libraries are installed; requesting an unavailable transport raises with installation guidance.
@@ -135,6 +150,10 @@ parks and ends them.
 
 - The caller's headers carry the endpoint's proxy credentials. The wire sends them only on its own session calls,
   to `https://<host>[:port]` of the address.
+- The wire removes `SESSION_PURPOSE_HEADER` from the caller's headers. So a warm-up takes the Modal session of the
+  same credentials, and the server behind the edge does not get the purpose.
+- The wire forwards `SESSION_ARGUMENTS_HEADER` to the model on the inner connection. Calls with arguments can
+  use the same warm container as calls without them.
 - `dial` and `keepalive` raise `COLD` while a cold app starts a container, and the next call waits for the same
   start. A caller retries them as it retries any `COLD`.
 - `keepalive` starts a session when the wire holds none, and so a container. Only the process that manages the
@@ -146,8 +165,11 @@ parks and ends them.
 
 `keepalive` answers it, and `probe` answers it where a server serves no keepalive call. Each one's
 timeout is one wall-clock deadline over the name lookup, every address the name resolves to, and every
-read, so a server the caller did not write cannot hold the call past it. Both open their own socket, so
-they ignore a proxy the environment names, where `dial` goes through it.
+read, so a server the caller did not write cannot hold the call past it. Both go through a proxy that the
+environment names for the session URL, as `dial` does, and the proxy resolves the host name. The deadline
+covers every step through an HTTP proxy. An `https://` proxy carries a `ws://` session only: neither these
+calls nor `dial` put a second TLS session inside the proxy's. The `roboarena` probe does the same. The calls
+of `modal_websocket_tls` to the Modal edge open a direct socket.
 
 | What came back | Means |
 |---|---|
@@ -156,7 +178,7 @@ they ignore a proxy the environment names, where `dial` goes through it.
 | `FORBIDDEN` | an answer that refused the credential |
 | `COLD` | an answer that asks for a retry: a 5xx, a 429 |
 | `FINAL` | an answer no retry changes: any other status, a 200 without the keepalive answer, a host with no address |
-| `SILENT` | no answer: no connection, or none before the timeout or the close |
+| `SILENT` | no answer: no connection, a tunnel that a proxy refused, or none before the timeout or the close |
 | `UNRESOLVED` | no address yet: the resolver had no answer for the host name (`EAI_AGAIN`) |
 
 `COLD` and `SILENT` mean the server is not up yet. `roboarena` raises `KeepaliveUnsupported` without a

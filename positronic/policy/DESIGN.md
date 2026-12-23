@@ -229,6 +229,8 @@ real latency.
 - Submitted functions must not mutate the run's episode state. Their inputs
   must also remain unchanged until the call finishes. The framework does not
   enforce this restriction; callers must copy buffers they need to reuse.
+- A submitted function may call `runtime.record` and read `runtime.time_ns`.
+  It calls no other runtime method.
 - Submission returns an answer handle. The run can check it without waiting
   when it next has control. Reading a result before it is available on the
   episode clock raises an error.
@@ -248,6 +250,10 @@ real latency.
 
 Real execution exposes finished answers immediately. Charged simulation exposes
 them only when simulated time includes their queueing and execution duration.
+A simulation that charges server time instead charges the compute time that a
+remote call reports through `report_server_time`, and holds the world while the
+call runs, because that time is known only at the answer. A call that reports
+none costs its duration.
 Uncharged simulation waits for completion before advancing time. An unlimited chain of
 uncharged submissions can therefore keep the simulator at one instant.
 
@@ -292,6 +298,8 @@ its run directly.
 
 A processor reports metadata about its definition, and writes episode values with
 `runtime.set_metadata(name, value)`. Each write copies its input and replaces the named value.
+It appends values to series of the episode with `runtime.record(name, value)`, as
+[Recording and logging](#recording-and-logging) says.
 
 ### Remote policies
 
@@ -346,12 +354,33 @@ It records new inputs before each policy call and commands after emission. Betwe
 samples every millisecond; each sampling pass resets that deadline. Reused inputs keep their
 original timestamps and are not written twice. Privileged inputs stay outside policy observations.
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
-Harness adds `harness.world` and `harness.wall` to every record, marking when it reads an input
-or emits a command. These coordinates align training, replay, and viewing while preserving
-the original message timestamps. These two names are reserved for the harness.
+Harness adds `harness.world` and `harness.wall` to every sample, marking when it reads an input
+or emits a command. It also adds `harness.step`, the step number. A command has the number of its step. Each other
+sample, such as an input, has the count of the steps before it. So an input that a step reads has the number of that
+step. An input that the harness reads after the last step has a number that no step has. These coordinates align
+training, replay, and viewing while preserving the original message timestamps. These three names are reserved for
+the harness.
 Writing is synchronous and may slow execution. An episode's answer waits for recording to close.
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
-TODO: Add per-call records for the policy stack, remote inference payloads, and custom values.
+
+A run, or a function that it submitted, appends a value to a series of the episode with
+`runtime.record(name, value)`. The call returns at once on any thread. A value is a number, a bool, a str, bytes, a
+numeric array of one dimension and one length per series, or a flat mapping of those, which makes one series for
+each key. The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
+the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role,
+and records its own values. `RemotePolicy` and `RoboarenaPolicy` record each call under `call.`: its timing, the
+answer as the wire carried it, and a digest of the request ([call records](../offboard/README.md#call-records)).
+`InferenceSchedule` records each answer that it reads under `plan.`: the call id, whether the plan uses the chunk, the
+time of its first step, the chunk length, and each numeric command value of the chunk. A chunk value is the table of
+its steps, made flat, with the step count of the first chunk of the run. An output name is not `log` and does not
+start with `log.`.
+
+The log is best effort, and it adds no failure path. The runtime queues a bounded number of bytes, and a full queue
+drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded
+time in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such
+as an image, and a value that the recording refuses, such as an array of a new length. The static items
+`policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
+names and timelines of the log. A value that a call records after the recording closed is lost.
 
 Timing is part of logging: framework spans cover processor resumptions, codecs,
 and submitted jobs, with parent-child links. The outermost processor span times
@@ -400,8 +429,71 @@ a step for each observation, or return its `PolicyEnd`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
-processors. Codecs decode commands, including empty ones, while
+processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
+before commands are emitted. The `policy.` prefix is reserved for these outputs and the policy log in recordings.
+A value that only the episode reads goes to `runtime.record`.
+An output whose value is a mapping fails the step.
+Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
+
+### Selectors
+
+A selector runs named sources on each observation, and a pick rule names the source that drives.
+`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source(name, role, policy)` has a role:
+
+- The loop calls each `helper` before each `driver`. The end of a helper ends the run at once.
+- The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
+
+`pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
+and the rig gets the commands of that source. Or it returns a `Mix` of two sources and a weight,
+and the rig gets the mixed commands. A rule cannot change the order or the ends.
+To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
+
+`Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
+Its rule is "the manager drives when it sends commands".
+A manager that only holds the robot at its last target sends that target with the field `hold` (`dagger.HOLD`) set
+to true. `Dagger` moves the field to the outputs of the manager, so the record keeps it as `manager.hold`, and the
+DAgger reader counts that step as no correction.
+`--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
+The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
+to select a model host and `--policy.manager` to select a different manager.
+The selector asks for the earlier child deadline and advances both policies on each observation.
+Any manager command selects the manager for the whole robot. To keep control between replies,
+the manager must emit a command on each step, including early wakeups. The teleop client uses
+`HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
+When the manager yields no commands, the base supplies its current step, which can come from a trajectory
+predicted during intervention.
+A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
+or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
+
+The selector records these outputs on each step. `positronic.policy.control` holds their names.
+
+- `policy.control.source` names the source that the selector picked at this step, such as `base` or `manager`.
+  The command samples at this step are that source's commands. It is `none` when a layer, such as `SwitchHold`
+  ([`dagger/hold.py`](../dagger/hold.py)), gave the rig other commands or no command. A step with a source and no
+  command sample means that the source sent nothing.
+- `policy.control.event` holds a JSON list of `Event`, on a step with an event. A layer writes an event for a fact that
+  the source does not show. A `hold` event names the source whose commands `SwitchHold` keeps from the rig, and the
+  cause.
+- `policy.<source>.<name>` holds the outputs of each source, on each step where the source gives the output.
+- `policy.shadow.<source>.<channel><suffix>` holds the commands of a source that gave commands at this step
+  and did not drive. `Serializers.command` makes them plain values with the suffixes of the rig's command signals.
+
+The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the rollout.
+The session metadata of each source is recorded under `inference.policy.<source>`.
+To label a command, read the source of its step: `step_sources` gives the source of each step by its
+`harness.step`. It raises on a record with no step numbers, or with not one source sample at each step.
+[examples/step_sources.py](examples/step_sources.py) runs a `Dagger` for four steps and prints the source of each step.
+For an `episode` of a dataset and a command `channel`:
+
+```python
+from positronic.policy.control import step_sources
+
+sources = step_sources(episode)
+labels = [sources[k] for k in episode[channel].timestamps('harness.step')]
+base_shadow = list(episode[f'policy.shadow.base.{channel}'].values())
+ends = {name: end for name, end in episode.static.items() if name.startswith('inference.policy.control.end.')}
+```
 
 ### Answers
 
@@ -426,10 +518,18 @@ class Answer(ABC, Generic[T]):
 
 ### The runtime
 
+The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
+wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
+During startup, nested policies share that recording's signal. A startup wait can obtain it with
+`opening_cancellation()`. The signal expires when the policy first yields or startup raises.
+
 ```python
 # One runtime shared by the runs in an episode.
 class Runtime(ABC):
     def set_metadata(self, name: str, value: Any) -> None: ...
+
+    # Append a value to the episode's series `name`. Any thread may call it.
+    def record(self, name: str, value: Any) -> None: ...
 
     @property
     def time_ns(self) -> int: ...
@@ -510,8 +610,9 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
   and whether temporal history or server session state needs resetting;
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
 - TODO: Let a policy select which answers may wake it early with `wake_on`.
+- Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
+  [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.
-- Inference input/output recording and custom signal recording.
 - Source times for observations — whether the framework passes the
   timestamp of each sensor value to the run. The pimm signals
   already carry these timestamps.

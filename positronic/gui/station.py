@@ -23,6 +23,8 @@ class Outcome(StrEnum):
     # The policy ended the episode. The console gives no verdict for it.
     # TODO: Ask the operator for the verdict after a policy end, and write it into the episode's edit log.
     POLICY_ENDED = 'policy_ended'
+    # A person ended the episode with no verdict, as with a press of the e-stop.
+    NO_VERDICT = 'no_verdict'
     ERROR = 'error'
 
 
@@ -40,6 +42,8 @@ def outcome_of(result: dict[str, Any]) -> Outcome:
         return Outcome.TIMEOUT
     if result.get(eval_keys.ENDED_BY) == eval_keys.EndedBy.POLICY:
         return Outcome.POLICY_ENDED
+    if eval_keys.SUCCESS not in result:
+        return Outcome.NO_VERDICT
     return Outcome.PASS if result[eval_keys.SUCCESS] else Outcome.FAIL
 
 
@@ -110,7 +114,7 @@ class Station:
         instruction removes the override."""
         with self._lock:
             if self._is_open():
-                raise Refused('the instruction is locked while an episode runs')
+                raise Refused('the persistent override is locked while an episode runs')
             override = None if text == self._trial.instruction else text
             if override != self._override:
                 self._override, self._override_since = override, None
@@ -136,6 +140,18 @@ class Station:
             self._generation += 1
             meta = {**trial.meta, eval_keys.TRIAL_INDEX: number - 1, eval_keys.INSTRUCTION_OVERRIDDEN: overridden}
             return replace(trial, meta=meta)
+
+    def update_instruction(self, generation: int, text: str) -> None:
+        """Apply an operator's edit to the running episode shown on their page."""
+        with self._lock:  # Check the displayed revision and update just the open episode together.
+            if self._phase() is not Phase.RUNNING or generation != self._generation:
+                raise Refused('the episode has ended or changed; refresh its instruction before updating')
+            episode = self._episodes[-1]
+            if text == episode.instruction:
+                return
+            episode.instruction = text
+            episode.overridden = True
+            self._generation += 1
 
     def end(self, verdict: Verdict) -> dict[str, Any]:
         """Mark the open episode as ending, and return the ``done`` payload that ends it with ``verdict``."""

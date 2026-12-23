@@ -20,8 +20,21 @@ from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote
     seed=None,
     task=None,
     trial_count=1,
+    scene_hook=None,
+    scene_hook_kwargs=None,
 )
-def all_tasks(task, trial_count, timeout, camera_dict, camera_height, camera_width, camera_view, seed):
+def all_tasks(
+    task,
+    trial_count,
+    timeout,
+    camera_dict,
+    camera_height,
+    camera_width,
+    camera_view,
+    seed,
+    scene_hook,
+    scene_hook_kwargs,
+):
     """An ABC eval on the bimanual i2rt YAM.
 
     ``task`` is a name, an alias, a prompt, or a list of them; unbound, it sweeps every task ABC lists.
@@ -32,13 +45,20 @@ def all_tasks(task, trial_count, timeout, camera_dict, camera_height, camera_wid
 
     A task's instruction is the prompt ABC lists for it. A seeded reset draws the prompt of some tasks, and some
     tasks move the prompt during an episode: the env publishes each such prompt as a new goal.
+
+    ``scene_hook`` is ``<file>.py:<function>``: the env server calls it with each ABC env it builds, with the keyword
+    arguments ``scene_hook_kwargs``, before the seeded reset. A hook that gives the env its own layout makes the run
+    not comparable with ABC's own scores.
     """
     require_finite_positive('timeout', timeout)
     view = mapping.CameraView(camera_view)
     episode_steps = mapping.ABC_EVAL_STEPS if timeout is None else mapping.episode_steps(timeout)
-    proxy = RemoteEnvControlSystem(AbcAdapter(camera_dict), serve_abc(mapping.task_names(task)))
+    proxy = RemoteEnvControlSystem(
+        AbcAdapter(camera_dict),
+        serve_abc(mapping.task_names(task), scene_hook=scene_hook, scene_hook_kwargs=scene_hook_kwargs),
+    )
     embodiment = remote_embodiment(
-        proxy, camera_dict, descriptor='remote.abc.yam_bimanual', arms=mapping.ARMS, static_meta=bundled_yam_model()
+        proxy, camera_dict, descriptor='remote.abc.yam_bimanual', static_meta=bundled_yam_model()
     )
     privileged = {
         mapping.OBS_SIM_STATE: proxy.privileged[mapping.OBS_SIM_STATE],
@@ -61,7 +81,7 @@ def all_tasks(task, trial_count, timeout, camera_dict, camera_height, camera_wid
         ]
         return build_tasks(task_scenes, seed, trial_count)
 
-    return Eval(embodiment, tasks, privileged=privileged, done=proxy.done)
+    return Eval(embodiment, tasks, privileged=privileged, done=proxy.done, instruction=proxy.instruction)
 
 
 put_bottles = all_tasks.override(task='put_plastic_bottles_in_bin')

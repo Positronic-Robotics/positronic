@@ -1,6 +1,6 @@
 """End-to-end check that the RoboLab env server works: replay recorded demos over the socket.
 
-``validate.py`` checks the command transform's *algebra* in-process. This drives the **real boundary**:
+``droid_validate.py`` checks the command transform's *algebra* in-process. This drives the **real boundary**:
 positronic launches the env-server subprocess (RoboLab's own Isaac Lab interpreter) and replays a recorded
 demo's raw joint-position actions through the actual socket — the ``joint_pos`` path is a bit-identical
 passthrough to the 8-dim ``[q1..q7, gripper]`` action RoboLab's own replay feeds its jointpos env. The gate
@@ -21,8 +21,10 @@ box (the env server bootstraps the Isaac Lab stack via ``uv run --project`` on t
 """
 
 import argparse
+import sys
 
 import numpy as np
+from positronic_model_server import termination
 
 from positronic.cfg.eval import spec
 from positronic.eval import keys as eval_keys
@@ -44,12 +46,13 @@ _INSTRUCTION_TYPE = 'default'
 
 def _load_fixture(path: str) -> list[tuple[np.ndarray, dict]]:
     """The ``(actions, initial_state)`` episodes ``make_fixture.py`` packed into a fixture."""
-    data = np.load(path)
+    with np.load(path) as npz:
+        data = dict(npz)
     episodes = []
-    for i in range(sum(k.startswith('actions_') for k in data.files)):
+    for i in range(sum(k.startswith('actions_') for k in data)):
         prefix = f'initial_state_{i}/'
         state: dict = {}
-        for key in data.files:
+        for key in data:
             if key.startswith(prefix):
                 node = state
                 *parents, leaf = key[len(prefix) :].split('/')
@@ -79,6 +82,7 @@ def _replay_episode(
     out = conn.reset({
         robolab_keys.TOKEN_TASK: task,
         robolab_keys.TOKEN_INSTRUCTION_TYPE: _INSTRUCTION_TYPE,
+        robolab_keys.TOKEN_CAMERAS: robolab_keys.WRIST_LEFT,
         robolab_keys.TOKEN_STATE: initial_state,
     })
     resolved = out[protocol.FRAME_META][robolab_keys.META_INSTRUCTION]
@@ -86,7 +90,7 @@ def _replay_episode(
     stale = _gt_state_events(out[protocol.FRAME_OBS][robolab_keys.GT_STATE])
     assert not stale, f'the reset frame shows {sorted(stale)}, so it holds the prior demo'
     seen: set[str] = set()
-    drift = float(np.abs(out[protocol.FRAME_OBS][protocol.OBS_JOINT_POS] - actions[0][:7]).max())
+    drift = float(np.abs(protocol.ArmObs.decode(out[protocol.FRAME_OBS]).joint_pos - actions[0][:7]).max())
     print(f'  reset joints vs first action: {drift:.4f} rad')
     assert drift < _RESET_DRIFT_TOL, f'exact-state reset missed the demo start: {drift:.4f} rad'
     for action in [*actions, *([actions[-1]] * _HOLD_TAIL_STEPS)]:
@@ -118,7 +122,7 @@ def run_replay(fixture_path: str, *, task: str) -> float:
     episodes = _load_fixture(fixture_path)
     successes = 0
     seen: set[str] = set()
-    with serve_robolab(robolab_keys.WRIST_LEFT) as (host, port):
+    with serve_robolab() as (host, port):
         conn = EnvConnection(host, port)
         try:
             instruction = _check_task_list(conn, task)
@@ -134,6 +138,7 @@ def run_replay(fixture_path: str, *, task: str) -> float:
     return successes / len(episodes)
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description='Replay RoboLab demos through the env server over the socket.')
     parser.add_argument('--fixture', required=True, help='the .npz fixture from make_fixture.py')

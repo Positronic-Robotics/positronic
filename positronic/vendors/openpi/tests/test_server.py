@@ -4,10 +4,18 @@ import json
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import urlencode
 
 import numpy as np
+import pos3
 import pytest
+from openpi_client import msgpack_numpy
+from platform_client.policy_container import WARMUP_DEADLINE_S
+from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from positronic import geom, keys
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -19,27 +27,31 @@ from positronic.drivers.roboarm.models import (
     EEFrame,
     parse_ee_frames,
 )
+from positronic.offboard import server_utils
+from positronic.offboard.client import InferenceClient
+from positronic.offboard.tests.conftest import StartServer
+from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION
 from positronic.policy.spec import from_spec
 from positronic.vendors import openpi
 from positronic.vendors.openpi import codecs
-
-pytest.importorskip('openpi_client')
-
-from openpi_client import msgpack_numpy
-from websockets.asyncio.server import Server, ServerConnection, serve
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
-
 from positronic.vendors.openpi.server import COMMANDS, PREALLOCATE_ENV, DeadlineWebsocketClientPolicy, OpenpiSubprocess
+
+
+def _stub_popen(monkeypatch) -> mock.Mock:
+    """The ``subprocess.Popen`` of the openpi server module, which spawns nothing."""
+    popen = mock.Mock()
+    monkeypatch.setattr('positronic.vendors.openpi.server.subprocess', SimpleNamespace(Popen=popen))
+    return popen
 
 
 def _subprocess_env(monkeypatch) -> dict[str, str]:
     """The environment ``start`` gives the openpi subprocess."""
     monkeypatch.setattr(OpenpiSubprocess, '_wait_for_ready', lambda self: None)
-    with mock.patch('subprocess.Popen') as popen:
-        OpenpiSubprocess(
-            checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_positronic_lowmem', infer_timeout=120.0
-        ).start()
+    popen = _stub_popen(monkeypatch)
+    OpenpiSubprocess(
+        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_positronic_lowmem', infer_timeout=120.0
+    ).start()
     return popen.call_args.kwargs['env']
 
 
@@ -68,6 +80,40 @@ def test_a_bound_checkpoint_states_the_frame_it_was_trained_in(name, offset):
     deployment = COMMANDS[name].kwargs['pipeline'].instantiate()
     frame = parse_ee_frames(deployment.meta()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
     assert frame == EEFrame(site=GRIPPER_SITE, offset=offset)
+
+
+@pytest.mark.parametrize('terms', [None, '  test-only corrections v1  '])
+def test_only_the_server_can_declare_the_checkpoint_license(
+    start_server: StartServer, tmp_path: Path, terms: str | None
+):
+    (tmp_path / '0').mkdir()
+    command = COMMANDS['droid_jointpos'].override(**{'model.checkpoints_dir': str(tmp_path)})
+    if terms is not None:
+        command = command.override(**{'model.license': terms})
+    with pos3.mirror(), mock.patch('positronic.vendors.openpi.server.OpenpiSubprocess', autospec=True) as subprocess:
+        subprocess.return_value.client.infer.return_value = {openpi.ACTIONS: np.zeros((1, 8))}
+        model = command.kwargs['model'].instantiate()
+    served = start_server(model, command.kwargs['pipeline'])
+    for key in ('license', 'model.license'):
+        query = urlencode({key: json.dumps('client-terms')})
+        with pytest.raises(RuntimeError, match=key.split('.')[0]):
+            InferenceClient(*served.ws(query)).new_session()
+    with contextlib.closing(InferenceClient(*served.ws()).new_session()) as session:
+        assert session.metadata[policy_keys.CHECKPOINT_ID] == '0'
+        if terms is None:
+            assert policy_keys.LICENSE not in session.metadata
+        else:
+            assert session.metadata[policy_keys.LICENSE] == terms
+
+
+@pytest.mark.parametrize('terms', ['', ' \t', False, 7, ['test-only'], {'terms': 'test-only'}])
+def test_the_checkpoint_license_must_be_a_nonempty_string(terms: object):
+    command = COMMANDS['droid_jointpos'].override(**{'model.license': terms})
+    with (
+        mock.patch('positronic.vendors.openpi.server.OpenpiSubprocess', autospec=True),
+        pytest.raises(ValueError, match='license'),
+    ):
+        command.kwargs['model'].instantiate()
 
 
 @contextlib.contextmanager
@@ -228,3 +274,34 @@ def test_other_server_presets_preserve_native_predictions(preset):
         chunk = model({}, session_id='test')
 
     np.testing.assert_array_equal(np.stack([record[ACTION] for record in chunk]), predictions, strict=True)
+
+
+class _Clock:
+    """A monotonic clock that each sleep moves forward."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _start_ready_after(monkeypatch, seconds: float) -> None:
+    """Start the subprocess on a fake clock, with a server that accepts connections `seconds` after the start."""
+    clock = _Clock()
+    monkeypatch.setattr(server_utils, 'time', clock)
+    monkeypatch.setattr(OpenpiSubprocess, '_is_ready', lambda self: clock.now >= seconds)
+    _stub_popen(monkeypatch).return_value.poll.return_value = None
+    OpenpiSubprocess(checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=120.0).start()
+
+
+def test_a_subprocess_that_starts_slower_than_300_s_still_serves(monkeypatch):
+    _start_ready_after(monkeypatch, 301.0)
+
+
+def test_a_subprocess_that_does_not_start_within_the_published_deadline_fails(monkeypatch):
+    with pytest.raises(RuntimeError, match='did not become ready'):
+        _start_ready_after(monkeypatch, WARMUP_DEADLINE_S + 10.0)

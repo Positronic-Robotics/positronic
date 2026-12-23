@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +9,13 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from positronic_model_server.spec import ARGS, SEQ, resolve_params
+from positronic_model_server.store_profile import (
+    POS3_PROFILES_FILE_ENV,
+    STORE_ACCESS_KEY_ID_ENV,
+    STORE_ENDPOINT_ENV,
+    STORE_PROFILES_FILE_ENV,
+    STORE_SECRET_ACCESS_KEY_ENV,
+)
 
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
@@ -175,6 +183,45 @@ sys.argv = ['gr00t_serving.server', 'droid', '--help']
 server.main()
 """
     subprocess.run([sys.executable, '-I', '-c', script, str(Path(server.__file__).parents[1])], check=True)
+
+
+def test_standalone_server_writes_the_store_profile_from_the_environment(tmp_path):
+    # The GR00T runtime has no positronic, so its own entry point must write the profile `store`.
+    script = """
+import importlib.abc
+import sys
+
+class ForbiddenImports(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'positronic', 'pimm', 'gr00t', 'torch'}:
+            raise AssertionError(f'Standalone adapter imports {fullname}')
+
+sys.meta_path.insert(0, ForbiddenImports())
+sys.path.insert(0, sys.argv[1])
+from serving import server
+sys.argv = ['gr00t_serving.server', 'droid', '--help']
+try:
+    server.main()
+except SystemExit:
+    pass
+from pos3.profiles import _resolve_profile
+print(_resolve_profile('store').endpoint)
+"""
+    store_env = {
+        STORE_ENDPOINT_ENV: 'https://store.example.com',
+        STORE_ACCESS_KEY_ID_ENV: 'TESTKEYID0000000000A',
+        STORE_SECRET_ACCESS_KEY_ENV: 'test-secret',
+    }
+    outside = (POS3_PROFILES_FILE_ENV, STORE_PROFILES_FILE_ENV)
+    env = {k: v for k, v in os.environ.items() if k not in outside} | store_env | {'TMPDIR': str(tmp_path)}
+    result = subprocess.run(
+        [sys.executable, '-I', '-c', script, str(Path(server.__file__).parents[1])],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert result.stdout.splitlines()[-1] == store_env[STORE_ENDPOINT_ENV]
 
 
 @pytest.fixture

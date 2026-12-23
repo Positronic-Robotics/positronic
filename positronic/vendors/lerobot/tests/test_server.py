@@ -7,11 +7,6 @@ from unittest.mock import Mock
 import configuronic as cfn
 import numpy as np
 import pytest
-from positronic_model_server import server_wire, websocket_wire
-from positronic_wire import websocket, wire
-
-pytest.importorskip('lerobot', minversion='0.4')
-
 import torch
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.act.configuration_act import ACTConfig
@@ -19,6 +14,8 @@ from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.factory import make_pre_post_processors
 from lerobot.utils.constants import ACTION as LEROBOT_ACTION
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
+from positronic_model_server import server_wire, websocket_wire
+from positronic_wire import websocket, wire
 
 from positronic import keys
 from positronic.drivers.roboarm import keys as roboarm_keys

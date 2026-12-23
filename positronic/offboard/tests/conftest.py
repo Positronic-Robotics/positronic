@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from positronic_model_server import grpc_wire, server_wire, websocket_wire
+from positronic_model_server.serialization import serialize
 from positronic_wire import wire
 from positronic_wire.grpc import GrpcClientWire
 from positronic_wire.websocket import WebsocketClientWire, WebsocketUnixClientWire
@@ -61,7 +62,7 @@ def start_server() -> Generator[StartServer, None, None]:
     running: list[tuple[PolicyServer, threading.Thread]] = []
 
     def start(model: Model, pipeline, *, grpc: bool = False, uds: str | None = None, **server_kwargs) -> Served:
-        host = server_kwargs.pop('host', 'localhost')
+        host = server_kwargs.pop('host', '127.0.0.1')
         server = PolicyServer(lambda: model, pipeline, **server_kwargs)
         binds: server_wire.ServedAddress = (
             server_wire.ServedHostPort(host, 0) if uds is None else websocket_wire.ServedUnixSocket(Path(uds))
@@ -104,8 +105,10 @@ def socket_path() -> Generator[str, None, None]:
 def make_mock_model():
     def make(action, meta):
         model = MagicMock(spec=Model)
+        model.independent_sessions = Model.independent_sessions
         model.return_value = action
         model.meta.return_value = meta
+        model.usage.return_value = None
         return model
 
     return make
@@ -162,8 +165,20 @@ _WEBSOCKET_ACCEPT_GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 _ACCEPT_POLL_S = 0.1
 
 
-def _accept_and_go_quiet(listener: socket.socket, held: list[socket.socket], stop: threading.Event) -> None:
-    """Answer each upgrade with 101, then read nothing and send nothing, as a peer cut off after the upgrade."""
+def _binary_frame(payload: bytes) -> bytes:
+    """``payload`` as one unmasked binary websocket frame, as a server sends it (RFC 6455, section 5.2)."""
+    if len(payload) < 126:
+        return bytes([0x82, len(payload)]) + payload
+    if len(payload) < 1 << 16:
+        return bytes([0x82, 126]) + len(payload).to_bytes(2, 'big') + payload
+    return bytes([0x82, 127]) + len(payload).to_bytes(8, 'big') + payload
+
+
+def _accept_and_go_quiet(
+    listener: socket.socket, held: list[socket.socket], stop: threading.Event, first: bytes | None = None
+) -> None:
+    """Answer each upgrade with 101 and the message ``first``, if any. Then read nothing and send nothing, as a peer
+    cut off after the upgrade."""
     while not stop.is_set():
         try:
             peer, _ = listener.accept()
@@ -186,17 +201,21 @@ def _accept_and_go_quiet(listener: socket.socket, held: list[socket.socket], sto
             b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
             b'Sec-WebSocket-Accept: ' + accept + b'\r\n\r\n'
         )
+        if first is not None:
+            peer.sendall(_binary_frame(first))
 
 
-@pytest.fixture
-def unanswering_websocket_port() -> Generator[int, None, None]:
-    """A port that completes each websocket upgrade and then answers nothing, not even a close."""
+# The config that the quiet roboarena peer announces.
+ROBOARENA_ANNOUNCEMENT = {'resolution': [180, 320]}
+
+
+def _quiet_peer(first: bytes | None = None) -> Generator[int, None, None]:
     held: list[socket.socket] = []
     stop = threading.Event()
     with socket.create_server(('localhost', 0)) as listener:
         # macOS refuses a shutdown of a listening socket, so the loop wakes on a timeout to read `stop`.
         listener.settimeout(_ACCEPT_POLL_S)
-        thread = threading.Thread(target=_accept_and_go_quiet, args=(listener, held, stop), daemon=True)
+        thread = threading.Thread(target=_accept_and_go_quiet, args=(listener, held, stop, first), daemon=True)
         thread.start()
         yield listener.getsockname()[1]
         stop.set()
@@ -204,6 +223,19 @@ def unanswering_websocket_port() -> Generator[int, None, None]:
     assert not thread.is_alive(), 'the quiet peer did not stop when asked'
     for peer in held:
         peer.close()
+
+
+@pytest.fixture
+def unanswering_websocket_port() -> Generator[int, None, None]:
+    """A port that completes each websocket upgrade and then answers nothing, not even a close."""
+    yield from _quiet_peer()
+
+
+@pytest.fixture
+def unanswering_after_announcing_port() -> Generator[int, None, None]:
+    """A port that completes each websocket upgrade, sends ``ROBOARENA_ANNOUNCEMENT``, and then answers nothing, not
+    even a close, as a roboarena server whose machine went away."""
+    yield from _quiet_peer(serialize(ROBOARENA_ANNOUNCEMENT))
 
 
 class FakeClock:
@@ -228,18 +260,21 @@ class FakeClock:
         self.now += after
         return True
 
-    def connection(self, *answers: tuple[float, bytes | Exception]) -> wire.ClientConnection:
-        """A connection whose peer sends each of ``answers`` after its delay, counted from the previous one."""
-        return _ConnectionOnAFakeClock(self, list(answers))
+    def connection(self, *answers: tuple[float, bytes | Exception], send_s: float = 0.0) -> wire.ClientConnection:
+        """A connection whose peer sends each of ``answers`` after its delay, counted from the previous one, and
+        takes ``send_s`` seconds to read each message sent to it."""
+        return _ConnectionOnAFakeClock(self, list(answers), send_s)
 
 
 class _ConnectionOnAFakeClock(wire.ClientConnection):
-    def __init__(self, clock: FakeClock, answers: list[tuple[float, bytes | Exception]]):
+    def __init__(self, clock: FakeClock, answers: list[tuple[float, bytes | Exception]], send_s: float):
         self._clock = clock
         self._answers = answers
+        self._send_s = send_s
 
-    def send(self, message: bytes) -> None:
-        pass
+    def send(self, message: bytes, timeout: float | None = None) -> None:
+        if not self._clock.answer(self._send_s, timeout):
+            raise TimeoutError('the peer read nothing within the timeout')
 
     def recv(self, timeout: float | None = None) -> bytes:
         after, answer = self._answers[0]

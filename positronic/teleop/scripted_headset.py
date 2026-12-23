@@ -1,10 +1,12 @@
 """A scripted headset: it does the trials of ``positronic teleop`` with no person, for a timing run.
 
-It connects to the page of the service as the headset does. It sends a sample of the right controller at the rate of a
-headset, and reads the phase of the trial from the page state. In each trial it presses Ready, turns control on, moves
-the hand on a circle, and holds B for Complete. Start it beside the service and a run with ``--timing=True``:
+It sends a sample of the right controller at the rate of a headset on ``/ws``, as the phone page does, and reads the
+phase of the trial from the page state. In each trial it presses Ready, turns control on, moves the hand on a circle,
+and holds B for Complete. Start it beside the service and a run with ``--timing=True``:
 
-    uv run --locked python -m positronic.teleop.scripted_headset --page=https://127.0.0.1:5005 --trials=3
+    uv run --locked python -m positronic.teleop.scripted_headset --page='https://127.0.0.1:5005/#key=<key>' --trials=3
+
+``--page`` is the page URL that the banner of the service prints, with the pairing key in its fragment.
 """
 
 import json
@@ -15,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import configuronic as cfn
 import httpx
@@ -25,17 +27,22 @@ from websockets.sync.connection import Connection
 
 from pimm.logging import init_logging
 from positronic import geom
-from positronic.drivers.webxr import CONTROLLER_PATH, RIGHT, STATE_PATH, controller_message
+from positronic.drivers.webxr import (
+    CONTROLLER_PATH,
+    PAIRING_FIELD,
+    RIGHT,
+    STATE_PATH,
+    ControllerButtons,
+    controller_message,
+)
 from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 from .command import PageState
-from .service import Button, Phase
+from .service import Button, Phase, TeleopService
 
 logger = logging.getLogger(__name__)
 
 _STATE_POLL_SEC = 0.05
-# A press of Ready that the page does not show within this time is released and pressed again.
-_READY_PRESS_AGAIN_AFTER_SEC = 1.0
 
 
 def _buttons(*down: Button) -> tuple[float, ...]:
@@ -64,14 +71,30 @@ class _Hand:
         self._hold_sec = max(min_hold_sec, 2 * self._period_sec, 2 / view_fps)
         self._radius = radius
         self._circle_sec = circle_sec
-        self.buttons = _buttons()
-        # The `time.monotonic()` instant at which the hand started its circle, or `None` while it rests.
-        self.moving_since: float | None = None
-        # The instant at which the hand stopped on its circle, or `None` while it moves or rests.
-        self.stopped_at: float | None = None
+        self._buttons = ControllerButtons(_buttons(), (0,) * len(_buttons()))
+        # Start and duration of the current circle. A delayed poll must not prolong the movement.
+        self.motion: tuple[float, float] | None = None
         self._stop = threading.Event()
         self._error: Exception | None = None
         self._thread = threading.Thread(target=self._send, name='scripted-headset', daemon=True)
+
+    @property
+    def buttons(self) -> tuple[float, ...]:
+        return self._buttons.values
+
+    @buttons.setter
+    def buttons(self, values: tuple[float, ...]) -> None:
+        """Set the button values, and count a press of each button that goes down, as the page does."""
+        previous = self._buttons
+        presses = tuple(
+            count + (value > 0.5 and was <= 0.5)
+            for count, value, was in zip(previous.presses, values, previous.values, strict=True)
+        )
+        self._buttons = ControllerButtons(values, presses)
+
+    def hold_complete(self) -> None:
+        """Hold B without a press. Only a press can answer Yes or ready a later assignment."""
+        self._buttons = ControllerButtons(_buttons(Button.B), self._buttons.presses)
 
     def __enter__(self) -> '_Hand':
         self._thread.start()
@@ -82,9 +105,11 @@ class _Hand:
         self._thread.join()
 
     def _pose(self, now: float) -> geom.Transform3D:
-        if self.moving_since is None:
+        motion = self.motion
+        if motion is None:
             return self._REST
-        angle = 2 * math.pi * ((self.stopped_at or now) - self.moving_since) / self._circle_sec
+        start, duration = motion
+        angle = 2 * math.pi * min(duration, max(0.0, now - start)) / self._circle_sec
         offset = self._radius * np.array([math.cos(angle) - 1, 0.0, math.sin(angle)])
         return geom.Transform3D(self._REST.translation + offset, self._REST.rotation)
 
@@ -92,7 +117,7 @@ class _Hand:
         next_send = time.monotonic()
         try:
             while not self._stop.is_set():
-                message = controller_message({RIGHT: self._pose(time.monotonic())}, {RIGHT: self.buttons})
+                message = controller_message({RIGHT: self._pose(time.monotonic())}, {RIGHT: self._buttons})
                 self._websocket.send(json.dumps(message))
                 next_send += self._period_sec
                 now = time.monotonic()
@@ -117,30 +142,46 @@ class _Hand:
 class _Page:
     """The page state of the service, which the scripted headset polls."""
 
-    def __init__(self, client: httpx.Client, hand: _Hand):
+    def __init__(self, client: httpx.Client, hand: _Hand, *, strict: bool):
         self._client = client
         self._hand = hand
+        self._strict = strict
 
-    def state(self) -> PageState:
+    def state(self, within: float = math.inf) -> PageState:
         self._hand.check()
-        fields = self._client.get(STATE_PATH).raise_for_status().json()
+        deadline = time.monotonic() + within
+        timeout = min(within, 5.0)
+        fields = self._client.get(STATE_PATH, timeout=timeout).raise_for_status().json()
+        self._hand.check()
+        if time.monotonic() > deadline:
+            raise TimeoutError('Late headset page state')
         # The page state is empty until the service sends its first one.
         if not fields:
             return PageState(Phase.IDLE, control=False)
         state = PageState(**fields)
+        if self._strict and state.takeover is not None and state.tracked:
+            # The WebXR process can keep returning its last published state after the service stalls.
+            if state.valid_until is None or not time.monotonic() < state.valid_until:
+                raise TimeoutError('Expired headset tracking or camera state')
         return replace(state, phase=Phase(state.phase))
-
-    def phase(self) -> Phase:
-        return self.state().phase
 
     def until(self, condition: Callable[[PageState], bool], within: float = math.inf) -> PageState | None:
         """The first page state that passes ``condition``, or ``None`` when none does within ``within`` seconds."""
         deadline = time.monotonic() + within
-        while not condition(state := self.state()):
-            if time.monotonic() >= deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if self._strict and remaining <= 0:
                 return None
-            time.sleep(_STATE_POLL_SEC)
-        return state
+            state = self.state()
+            remaining = deadline - time.monotonic()
+            if condition(state):
+                # A state that passes after the deadline does not count in a strict wait.
+                if self._strict and remaining < 0:
+                    raise TimeoutError('Late headset page state')
+                return state
+            if remaining <= 0:
+                return None
+            time.sleep(min(_STATE_POLL_SEC, remaining))
 
 
 def _press_until(
@@ -150,7 +191,8 @@ def _press_until(
     not pass ``seen`` within ``again_after``, release the button and press it again.
 
     The press lasts until the page shows its effect: a loaded service can read no sample in a hold of fixed length. The
-    release makes the next press of the button a new press, and a press again recovers a release the service missed.
+    release makes the next press of the button a new press. A press again recovers a release that the service missed,
+    and a press that the WebXR driver dropped because it came late.
     """
     while True:
         logger.info('The scripted headset presses %s', button.name)
@@ -165,72 +207,195 @@ def _press_until(
             return state
 
 
-def _trial(page: _Page, hand: _Hand, trial_sec: float) -> None:
+def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> None:
     page.until(lambda state: state.phase is Phase.READY_WAIT)
     # A trial that ends at once after Ready, for example by a short timeout, can end before this poll sees it run.
-    ready = _press_until(
-        page, hand, Button.B, lambda state: state.phase is not Phase.READY_WAIT, _READY_PRESS_AGAIN_AFTER_SEC
-    )
+    ready = _press_until(page, hand, Button.B, lambda state: state.phase is not Phase.READY_WAIT, response_sec)
     if ready.phase is not Phase.RUNNING:
         logger.warning('The trial ended before the scripted headset saw it run')
         return
-    if not _press_until(page, hand, Button.A, lambda state: state.control or state.phase is not Phase.RUNNING).control:
+    clutch = _press_until(
+        page, hand, Button.A, lambda state: state.control or state.phase is not Phase.RUNNING, response_sec
+    )
+    if clutch.phase is not Phase.RUNNING or not clutch.control:
         logger.warning('The trial ended before the scripted headset turned control on')
-    hand.moving_since = time.monotonic()
-    while page.phase() is Phase.RUNNING and time.monotonic() - hand.moving_since < trial_sec:
-        time.sleep(_STATE_POLL_SEC)
-    # A trial that ended already, for example at its timeout, must not take this hold as the Ready of the next trial.
-    if page.phase() is Phase.RUNNING:
-        hand.stopped_at = time.monotonic()
-        _press_until(page, hand, Button.B, lambda state: state.phase is not Phase.RUNNING)
-    hand.moving_since = hand.stopped_at = None
+        return
+    hand.motion = (time.monotonic(), trial_sec)
+    if page.until(lambda state: state.phase is not Phase.RUNNING, within=trial_sec) is None:
+        hand.hold_complete()
+        try:
+            page.until(lambda state: state.phase is not Phase.RUNNING)
+        finally:
+            hand.buttons = _buttons()
+        time.sleep(hand.hold_sec)
+    hand.motion = None
+
+
+class _Takeover:
+    """One assigned trial. Send each press once. A late second press would undo the first."""
+
+    def __init__(self, page: _Page, hand: _Hand, response_sec: float):
+        self._page = page
+        self._hand = hand
+        self._response_sec = max(response_sec, 2 * hand.hold_sec)
+
+    def _press(self, button: Button, seen: Callable[[PageState], bool]) -> None:
+        self._hand.buttons = _buttons(button)
+        try:
+            state = self._page.until(seen, within=self._response_sec)
+        finally:
+            self._hand.buttons = _buttons()
+        if state is None:
+            raise TimeoutError(f'The headset page did not acknowledge {button.name}')
+        time.sleep(self._hand.hold_sec)
+
+    def _finish(self, hold_sec: float, model_selected: Callable[[PageState], bool]) -> None:
+        def ended(state: PageState) -> bool:
+            if state.phase is not Phase.RUNNING:
+                return True
+            if not model_selected(state):
+                raise RuntimeError('Control changed during the completion hold')
+            return False
+
+        self._hand.hold_complete()
+        try:
+            if self._page.until(ended, within=hold_sec + self._response_sec) is None:
+                raise TimeoutError('The trial did not end during the completion hold')
+        finally:
+            self._hand.buttons = _buttons()
+        logger.warning('Trial stopped. Completion unconfirmed. Check the recorded policy end, sources and verdict.')
+
+    def run(self, count: int, model_sec: float, trial_sec: float) -> None:
+        ready = self._page.until(
+            lambda state: state.phase is Phase.READY_WAIT and state.tracked, within=self._response_sec
+        )
+        if ready is None:
+            raise TimeoutError('Start the scripted handoffs while the station waits for Ready')
+        if ready.takeover is None or ready.hold_sec is None:
+            raise RuntimeError('The service must show a single-arm takeover before Ready')
+        if not ready.cameras:
+            raise RuntimeError('The trial must declare its cameras before Ready')
+
+        def has_views(state: PageState) -> bool:
+            if state.phase is not Phase.RUNNING or state.takeover != ready.takeover or not state.tracked:
+                raise RuntimeError('The trial stopped, changed or lost tracking')
+            return state.cameras == ready.cameras and state.live == ready.cameras
+
+        def selected(state: PageState, operator: bool) -> bool:
+            if not has_views(state):
+                raise RuntimeError('The trial lost a camera feed')
+            return state.control == operator
+
+        def hold(operator: bool, seconds: float) -> None:
+            # Monitor for the full interval. The last read still gets the full response time.
+            until = time.monotonic() + seconds
+            while True:
+                if not selected(self._page.state(self._response_sec), operator):
+                    raise RuntimeError('Control changed during a scripted interval')
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(_STATE_POLL_SEC, remaining))
+
+        self._press(Button.B, lambda state: state.phase is not Phase.READY_WAIT)
+        # A takeover feed counts as live for FEED_SEC after an image, so the first image gets as long. The page then
+        # shows it within the response time.
+        if self._page.until(has_views, within=TeleopService.FEED_SEC + self._response_sec) is None:
+            raise TimeoutError('The trial did not show all camera feeds')
+        for _ in range(count):
+            hold(False, model_sec)
+            self._press(Button.A, lambda state: selected(state, True))
+            if not selected(self._page.state(self._response_sec), True):
+                raise RuntimeError('Control returned to the model before the hand moved')
+            self._hand.motion = (time.monotonic(), trial_sec)
+            hold(True, trial_sec)
+            self._press(Button.A, lambda state: selected(state, False))
+            self._hand.motion = None
+        hold(False, model_sec)
+        self._finish(ready.hold_sec, lambda state: selected(state, False))
 
 
 _WEBSOCKET_SCHEMES = {'http': 'ws', 'https': 'wss'}
 
 
-@cfn.config(rate_hz=72.0, view_fps=30.0, min_hold_sec=0.2, trial_sec=20.0, radius=0.05, circle_sec=4.0)
+@cfn.config(
+    rate_hz=72.0,
+    view_fps=30.0,
+    response_sec=1.0,
+    min_hold_sec=0.2,
+    trial_sec=20.0,
+    radius=0.05,
+    circle_sec=4.0,
+    handoffs=0,
+    model_sec=5.0,
+)
 def drive(
     page: str,
     trials: int,
     rate_hz: float,
     view_fps: float,
+    response_sec: float,
     min_hold_sec: float,
     trial_sec: float,
     radius: float,
     circle_sec: float,
+    handoffs: int,
+    model_sec: float,
 ) -> None:
-    """Do ``trials`` trials on the page of ``positronic teleop`` at the URL ``page``. Each trial moves the hand for
-    ``trial_sec`` on a circle of ``radius``, once each ``circle_sec``. ``view_fps`` is the ``--webxr.video_fps`` of
-    the service. ``min_hold_sec`` is the shortest release of a button after a press; a loaded machine needs a longer
-    one.
+    """Do ``trials`` trials on the page of ``positronic teleop`` at the URL ``page``, which has the pairing key in its
+    fragment. Each trial moves the hand for ``trial_sec`` on a circle of ``radius``, once each ``circle_sec``.
+    ``view_fps`` is the ``--webxr.video_fps`` of the service. ``response_sec`` is the longest time that the page takes
+    to show the effect of a press. Keep it above twice the ``--webxr.stale_limit`` of the service, so a press that the
+    service counts shows before the next press. A loaded machine needs a longer one.
+    ``min_hold_sec`` is the shortest release of a button after a press; a loaded machine needs a longer one.
+    With ``handoffs`` above zero, start at Ready. Allow ``model_sec`` for the model before each takeover and
+    after the last handback, and the operator drives for ``trial_sec`` in each takeover. The first model interval starts
+    when the page shows all camera feeds.
 
     The page of the service has a self-signed certificate, so the scripted headset does not check it.
     """
     check_positive_int(trials, 'trials')
+    if type(handoffs) is not int or handoffs != 0:
+        check_positive_int(handoffs, 'handoffs')
+    if handoffs and trials != 1:
+        raise ValueError('Run scripted handoffs for one assigned trial at a time')
     for name, value in (
         ('rate_hz', rate_hz),
         ('view_fps', view_fps),
+        ('response_sec', response_sec),
         ('min_hold_sec', min_hold_sec),
         ('trial_sec', trial_sec),
         ('circle_sec', circle_sec),
+        ('model_sec', model_sec),
     ):
         check_finite_positive(value, name)
     check_finite_nonnegative(radius, 'radius')
     url = urlsplit(page)
+    if handoffs and url.hostname not in ('localhost', '127.0.0.1', '::1'):
+        raise ValueError('Scripted handoffs require the local service and its monotonic clock')
+    key = parse_qs(url.fragment).get(PAIRING_FIELD, [''])[-1]
+    if not key:
+        raise ValueError(f'page must have the pairing key in its fragment, #{PAIRING_FIELD}=<key>, got {page!r}')
+    url = url._replace(fragment='')
     tls = ssl.create_default_context()
     tls.check_hostname = False
     tls.verify_mode = ssl.CERT_NONE
-    controller_url = url._replace(scheme=_WEBSOCKET_SCHEMES[url.scheme], path=CONTROLLER_PATH).geturl()
+    controller_url = url._replace(
+        scheme=_WEBSOCKET_SCHEMES[url.scheme], path=CONTROLLER_PATH, query=urlencode({PAIRING_FIELD: key})
+    ).geturl()
     with (
         # `connect` refuses a TLS context for a ws URL.
         connect(controller_url, ssl=tls if url.scheme == 'https' else None) as websocket,
-        httpx.Client(base_url=page, verify=tls) as client,
+        httpx.Client(base_url=url.geturl(), verify=tls) as client,
         _Hand(websocket, rate_hz, view_fps, min_hold_sec, radius, circle_sec) as hand,
     ):
         for trial in range(trials):
-            _trial(_Page(client, hand), hand, trial_sec)
-            logger.info('The scripted headset did trial %d of %d', trial + 1, trials)
+            view = _Page(client, hand, strict=bool(handoffs))
+            if handoffs:
+                _Takeover(view, hand, response_sec).run(handoffs, model_sec, trial_sec)
+            else:
+                _trial(view, hand, trial_sec, response_sec)
+                logger.info('The scripted headset did trial %d of %d', trial + 1, trials)
 
 
 if __name__ == '__main__':

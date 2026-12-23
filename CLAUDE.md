@@ -4,6 +4,8 @@
   what this repository builds on top of it
 - Read `CODE_RULES.md` before writing code here — the named rules it carries govern authoring, not only
   review, and `check-rules` is how you check a change against them
+- Read `utilities/API_OWNER_REVIEW.md` before you change an API that the API owner guards. Agree on the problem
+  and the planned change with the API owner before you write the change
 - Don't restore code that you wrote and I deleted
 - Fix a defect when you find it, whether or not a current path reaches it. An unexercised wrong path
   produces no signal until something depends on it, so the failure surfaces later and further from its

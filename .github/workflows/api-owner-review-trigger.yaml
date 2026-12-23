@@ -1,0 +1,20 @@
+name: API owner review trigger
+
+# A pull request event and a review event run this file as the pull request has it, so this job decides nothing.
+# When it ends, GitHub starts `api-owner-review.yaml` as the default branch has it, and that workflow decides.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  trigger:
+    name: Start the API owner review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "The API owner review workflow reads pull request ${{ github.event.pull_request.number }}"

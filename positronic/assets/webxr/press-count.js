@@ -1,0 +1,54 @@
+// The presses of each button of one controller since the page loaded.
+export class PressCounter {
+  #counts = [];
+  #down = [];
+
+  // Count each button that is down in `pressed` and was not down in the previous call, and return all the counts
+  count(pressed) {
+    this.#counts = pressed.map((down, index) => (this.#counts[index] ?? 0) + (down && !this.#down[index] ? 1 : 0));
+    this.#down = [...pressed];
+    return [...this.#counts];
+  }
+
+  get counts() {
+    return [...this.#counts];
+  }
+}
+
+// Count the presses of each controller of `session` with its counter in `counters`, by hand, and return the counts by
+// hand. A page calls it in each XR frame, also in a frame with no pose, so that no press between two poses is lost
+export function countPresses(session, counters) {
+  for (const inputSource of session.inputSources) {
+    const counter = counters[inputSource.handedness];
+    if (counter && inputSource.gamepad) counter.count(inputSource.gamepad.buttons.map(b => b.pressed));
+  }
+  return Object.fromEntries(Object.entries(counters).map(([hand, counter]) => [hand, counter.counts]));
+}
+
+// Y on the left gamepad controls the camera even when WebXR cannot track the grip.
+const CAMERA_BUTTON = 5;
+export function cameraButtonDown(session) {
+  for (const source of session.inputSources) {
+    if (source.handedness === 'left' && source.gamepad?.buttons[CAMERA_BUTTON]?.value > 0.5) return true;
+  }
+  return false;
+}
+
+// Return null when WebXR has no tracked grip position for this controller.
+export function controllerInFrame(inputSource, frame, refSpace) {
+  const gripPose = frame.getPose(inputSource.gripSpace, refSpace);
+  if (!gripPose || gripPose.emulatedPosition) return null;
+  const { position, orientation } = gripPose.transform;
+  const values = inputSource.gamepad ? inputSource.gamepad.buttons.map(b => b.value) : [];
+  return { position, orientation, values };
+}
+
+// The left stick of the gamepad, up and down: -1 at the top, 1 at the bottom, 0 with no left gamepad. The page reads it
+// even when WebXR cannot track the grip
+const STICK_Y_AXIS = 3;
+export function leftStickY(session) {
+  for (const source of session.inputSources) {
+    if (source.handedness === 'left' && source.gamepad) return source.gamepad.axes[STICK_Y_AXIS] ?? 0;
+  }
+  return 0;
+}

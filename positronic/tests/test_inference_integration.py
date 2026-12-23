@@ -153,7 +153,6 @@ def test_sim_emits_commands_and_records_dataset(tmp_path, monkeypatch):  # noqa:
     last_obs = policy.observations[-1]
     assert isinstance(last_obs[keys.WRIST_IMAGE], np.ndarray)
     assert keys.EE_POSE in last_obs
-    # The task's instruction is injected by the harness.
     assert last_obs[keys.TASK] == 'integration-test'
     assert last_obs[keys.DESCRIPTOR] == 'mujoco.franka'
 
@@ -175,6 +174,7 @@ class _CountdownProducer(pimm.ControlSystem):
         self.observations = pimm.EmitterDict(self)
         self.commands = pimm.ReceiverDict(self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
+        self.instruction = pimm.ControlSystemEmitter[str](self)
         self.done = pimm.ControlSystemEmitter(self)
         self.env_reset = pimm.calls.ControlSystemHandler[Any, None](self)
 
@@ -187,6 +187,7 @@ class _CountdownProducer(pimm.ControlSystem):
             if (call := next(self.env_reset.incoming(), None)) is not None:
                 self._steps, self._active = 0, True
                 self.robot_meta.emit({})
+                self.instruction.emit('count from reset')
                 self._emit_obs()  # step 0, published with the answer the trial opens on
                 self.done.emit({})
                 call.set_result(None)
@@ -222,13 +223,14 @@ def test_every_trial_records_from_its_own_reset(tmp_path):
     post-reset scene (all-zeros), trials after the first included. The small ``control_dt`` wakes the
     producer quickly between trials, so a stray step from the previous trial would show up as a non-zero
     first sample."""
-    ev = _countdown_eval(_CountdownProducer(control_dt=0.01), timeout=0.35)
+    producer = _CountdownProducer(control_dt=0.01)
+    ev = _countdown_eval(producer, timeout=0.35)
     task = next(iter(ev.tasks()))
     trials = number_trials([(task, {eval_keys.SEED: i}) for i in range(2)])
     with pos3.mirror():
         main(
             policy=StubPolicy(command=roboarm_command.JointPosition(np.zeros(7)), target_grip=0.0),
-            evals=[replace(ev, tasks=partial(iter, trials))],
+            evals=[replace(ev, tasks=partial(iter, trials), instruction=producer.instruction)],
             # the degenerate obs is not Franka-shaped, so run the policy unwrapped
             output_dir=str(tmp_path),
         )
@@ -238,6 +240,7 @@ def test_every_trial_records_from_its_own_reset(tmp_path):
     for i in range(2):
         first_value, _ts = ds[i].signals['value'][0]
         np.testing.assert_array_equal(first_value, np.zeros(7))
+        assert [text for text, _ in ds[i].signals[eval_keys.INSTRUCTION]] == ['count from reset']
 
 
 @pytest.mark.timeout(30.0)

@@ -7,6 +7,8 @@
 TYPE = 'type'
 CHECKPOINT_ID = 'checkpoint_id'
 CHECKPOINT_PATH = 'checkpoint_path'
+# The license of the weights or the code that a policy runs. A remote policy states it in its server metadata.
+LICENSE = 'license'
 EXPERIMENT_NAME = 'experiment_name'
 CONFIG_NAME = 'config_name'
 # The `provider:model` id that an API policy calls.
@@ -29,12 +31,38 @@ STOP_REASON = 'stop_reason'
 HINDSIGHT = 'hindsight'
 # The SHA-256 prefix of the API key that an episode drew from a key pool.
 API_KEY_FINGERPRINT = 'api_key_fingerprint'
+# The token counts of an API policy's model calls, summed over the episode.
+USAGE = 'usage'
+# What the policy needs from a run, as a dumped ``needs.Needs``.
+NEEDS = 'needs'
 
 # The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.
 END = 'end'
+# The reserved fields of a command element that hold a ``help.Help`` of a base and a ``help.AnswerPress`` of a manager.
+HELP = 'help'
+ANSWER = 'answer'
+# An element that holds only reserved fields has no action.
+RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
 
 POLICY_META = 'inference.policy'
+OUTPUT_PREFIX = 'policy.'
 SERVER_META = f'{POLICY_META}.{SERVER}'
+# The episode records the series ``name`` of ``Runtime.record`` as f'{LOG_PREFIX}{name}', so no output is named ``LOG``
+# or under it. The static items under ``LOG_META`` hold the version of the log and, by series, the counts of the
+# values that the log dropped from a full queue and of the values that it or the recording rejected.
+LOG = 'log'
+LOG_PREFIX = f'{OUTPUT_PREFIX}{LOG}.'
+LOG_META = 'policy_log'
+LOG_VERSION = 'version'
+LOG_DROPPED = 'dropped'
+LOG_REJECTED = 'rejected'
+# The static item f'{PRIVILEGED_FAULTS}.{name}' counts the ``pimm.SignalError`` messages that the Harness read from the
+# privileged input ``name`` in the episode in place of data. Each message counts once, and an error held from before
+# the episode counts at its first read. A camera driver holds one error until it is ready again, so one dropout of
+# any length counts 1; f'{PRIVILEGED_FAULT_NS}.{name}' gives how long the input held an error, from the first sample
+# that read it to the next sample that read data, or to the episode's end.
+PRIVILEGED_FAULTS = 'privileged_faults'
+PRIVILEGED_FAULT_NS = 'privileged_fault_ns'
 
 OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'
@@ -45,6 +73,42 @@ ELAPSED_SEC = 'elapsed_sec'
 
 PLAN = 'plan'
 REPLAN_NOW = 'replan_now'
+
+
+class CallLog:
+    """The series that a remote policy records with ``Runtime.record`` for each call, under ``NAME``.
+
+    ``ID`` is the ``CALL_ID`` of the observation, when it carries one. ``REQUEST`` holds the observation as
+    ``remote.request_digest`` gives it, with ``SHAPE`` and ``SHA256`` in place of each large value.
+    """
+
+    NAME = 'call'
+    ID = 'id'
+    SENT_NS = 'sent_ns'
+    ANSWERED_NS = 'answered_ns'
+    ELAPSED_MS = 'elapsed_ms'
+    SERVED_MS = 'served_ms'
+    UPLINK_MS = 'uplink_ms'
+    DOWNLINK_MS = 'downlink_ms'
+    ANSWER = 'answer'
+    REQUEST = 'request'
+    ERROR = 'error'
+    SHAPE = 'shape'
+    SHA256 = 'sha256'
+
+
+class PlanLog:
+    """The series that an inference schedule records with ``Runtime.record`` for each answer it reads, under ``NAME``.
+
+    ``CHUNK`` holds each numeric command value of the chunk as f'{CHUNK}.<channel><suffix>'.
+    """
+
+    NAME = 'plan'
+    ID = 'id'
+    USED = 'used'
+    START_NS = 'start_ns'
+    LEN = 'len'
+    CHUNK = 'chunk'
 
 
 class RTC:

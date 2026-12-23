@@ -57,18 +57,23 @@ class BinarizeGripTraining(Codec):
 
 
 class BinarizeGripInference(Codec):
-    """Threshold grip in decoded actions at inference time.
+    """Threshold grip in decoded actions at inference time: a grip above ``threshold`` becomes 1.0, and one at or
+    below it becomes 0.0. With ``close_only``, a grip at or below ``threshold`` stays as it is.
 
-    Compose to the left of action codecs so it runs after action decoding::
+    ``close_only`` publishes version 2; without it the codec publishes version 1. Compose to the left of action
+    codecs so it runs after action decoding::
 
         BinarizeGripInference() | obs & action
     """
 
     WIRE_NAME = 'binarize_grip_inference'
+    WIRE_VERSION = 2
+    BINARY_VERSION = 1
 
-    def __init__(self, threshold: float = 0.5, key: str = obs_keys.TARGET_GRIP):
+    def __init__(self, threshold: float = 0.5, key: str = obs_keys.TARGET_GRIP, close_only: bool = False):
         self._threshold = threshold
         self._key = key
+        self._close_only = close_only
 
     def encode(self, data):
         return data
@@ -78,16 +83,17 @@ class BinarizeGripInference(Codec):
         return Identity()
 
     def _decode_single(self, data: dict) -> dict:
-        if self._key in data:
-            data[self._key] = 1.0 if data[self._key] > self._threshold else 0.0
-        return data
+        if self._key not in data:
+            return data
+        if data[self._key] > self._threshold:
+            return {**data, self._key: 1.0}
+        return data if self._close_only else {**data, self._key: 0.0}
 
     def to_spec(self):
-        return {
-            NAME: self.WIRE_NAME,
-            VERSION: self.WIRE_VERSION,
-            ARGS: {'threshold': self._threshold, 'key': self._key},
-        }
+        args = {'threshold': self._threshold, 'key': self._key}
+        if not self._close_only:
+            return {NAME: self.WIRE_NAME, VERSION: self.BINARY_VERSION, ARGS: args}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | {'close_only': True}}
 
 
 class FlipGrip(CommandsPathCodec):

@@ -33,7 +33,7 @@ from positronic.offboard.client import ConnectRetries, InferenceClient
 from positronic.offboard.server import AUTH_HEADER, bearer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.offboard.tests.conftest import Served, StartServer
-from positronic.policy.processors import ChunkedSchedule, TemporalStack, TrajectoryPlayer
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 
 _TOKEN = 'test-secret-token'
@@ -51,6 +51,15 @@ def both_wires(start_server: StartServer, make_mock_model) -> tuple[Served, Magi
         policy, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))), grpc=True
     )
     return served, policy
+
+
+@pytest.mark.parametrize('transport', ['websocket', 'grpc'])
+def test_legacy_policy_server_never_receives_opening_arguments(both_wires, transport):
+    served, policy = both_wires
+    address = served.ws() if transport == 'websocket' else served.grpc()
+    with pytest.raises(RuntimeError, match='does not support session arguments'):
+        InferenceClient(*address).new_session(args=('pick',))
+    policy.assert_not_called()
 
 
 def test_a_grpc_session_handshakes_and_infers(both_wires):
@@ -192,23 +201,17 @@ def test_a_session_path_that_names_a_checkpoint_is_refused(both_wires):
     assert refused.value.refusal is wire.Refusal.FINAL
 
 
-def _tunable_pipe(offsets: tuple[float, ...] = (-0.1, 0.0)):
-    return PolicyDeployment(
-        Sequential(
-            TemporalStack(keys=('x',), offsets_sec=offsets),
-            TrajectoryPlayer(replan_on_error=True),
-            ChunkedSchedule(fps=10),
-        )
-    )
+def _tunable_pipe(fps: float = 10):
+    return PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=fps)))
 
 
 def test_the_query_carries_the_session_params(start_server, make_mock_model):
     policy = make_mock_model([{'action': ['alpha']}], {'model_name': 'alpha'})
     served = start_server(policy, cfn.Config(_tunable_pipe), grpc=True)
-    session = InferenceClient(*served.grpc(query='offsets=[-0.5, 0.0]')).new_session()
+    session = InferenceClient(*served.grpc(query='fps=5')).new_session()
     try:
         stack = session.metadata[offboard_keys.LOCAL_STACK][SEQ]
-        assert stack[0]['args']['offsets_sec'] == [-0.5, 0.0]
+        assert stack[1]['args']['fps'] == 5
     finally:
         session.close()
 
@@ -234,13 +237,14 @@ def test_the_grpc_wire_gates_on_the_bearer_token(authed_server):
 
 
 @pytest.mark.parametrize('header', [None, bearer('wrong'), _TOKEN])
-def test_the_grpc_wire_refuses_a_session_without_the_token(authed_server, header, monkeypatch):
+@pytest.mark.parametrize('args', [(), ('pick',)])
+def test_the_grpc_wire_refuses_a_session_without_the_token(authed_server, header, args, monkeypatch):
     # A refused credential answers like a cold backend, and the client retries it; one attempt shows the
     # refusal.
     monkeypatch.setattr(ConnectRetries, 'MAX_FORBIDDEN_ATTEMPTS', 1)
     headers = None if header is None else {AUTH_HEADER: header}
     with pytest.raises(wire.ConnectRefused) as refused:
-        InferenceClient(*authed_server.grpc(), headers=headers).new_session()
+        InferenceClient(*authed_server.grpc(), headers=headers).new_session(args=args)
     assert refused.value.refusal is wire.Refusal.FORBIDDEN
 
 

@@ -8,6 +8,7 @@ rows it is stored in.
 
 from __future__ import annotations
 
+import copy
 from enum import IntEnum
 
 import pytest
@@ -20,6 +21,7 @@ from platform_client.enums import (
     CameraVantage,
     EndpointKind,
     ErrorCode,
+    Executor,
     KeyStatus,
     OnExhausted,
     Placement,
@@ -28,7 +30,9 @@ from platform_client.enums import (
     RequestType,
     RigShape,
     StartPose,
+    StationName,
     SubmissionStatus,
+    TeleopOperator,
     Wire,
 )
 from positronic_evals.slug import members_by_slug
@@ -63,6 +67,8 @@ REASON_CODE_VALUES = {
     'quota_exceeded': 10,
     'provision_wedged': 11,
     'runner_unresponsive': 12,
+    'not_runnable': 13,
+    'not_served': 14,
 }
 
 SUBMISSION_STATUS_VALUES = {
@@ -102,9 +108,22 @@ CAMERA_VANTAGE_VALUES = {'INVALID': 0, 'droid': 1, 'phail': 2}
 
 REQUEST_TYPE_VALUES = {'INVALID': 0, 'nebius_competition': 1, 'private_eval': 2}
 
-RIG_SHAPE_VALUES = {'INVALID': 0, 'franka': 1, 'yam': 2, 'molmospaces': 4, 'robolab': 5, 'abc': 6}
+EXECUTOR_VALUES = {'INVALID': 0, 'sim': 1, 'rig': 2}
 
-START_POSE_VALUES = {'INVALID': 0, 'nominal': 1, 'droid_reset': 2, 'abc_init': 3}
+START_POSE_VALUES = {
+    'INVALID': 0,
+    'nominal': 1,
+    'droid_reset': 2,
+    'abc_init': 3,
+    'yam_near_raised': 4,
+    'yam_far_low': 5,
+    'yam_near_high': 6,
+    'yam_mid_low': 7,
+    'yam_far_raised': 8,
+    'trossen_staged': 9,
+}
+
+TELEOP_OPERATOR_VALUES = {'INVALID': 0, 'rig_operator': 1, 'remote': 2}
 
 PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (BillingMode, {'INVALID': 0, 'packaged': 1, 'pay_as_you_go': 2}),
@@ -122,8 +141,9 @@ PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (Placement, PLACEMENT_VALUES),
     (CameraVantage, CAMERA_VANTAGE_VALUES),
     (RequestType, REQUEST_TYPE_VALUES),
-    (RigShape, RIG_SHAPE_VALUES),
+    (Executor, EXECUTOR_VALUES),
     (StartPose, START_POSE_VALUES),
+    (TeleopOperator, TELEOP_OPERATOR_VALUES),
 ]
 
 
@@ -170,9 +190,42 @@ def test_billing_modes_keep_the_stored_numbers_and_publish_unambiguous_names():
     }
 
 
-def test_rig_shapes_keep_their_stored_numbers_and_leave_the_retired_number_unread():
-    assert RigShape(1) is RigShape.franka
-    assert RigShape(2) is RigShape.yam
-    with pytest.raises(ValueError, match='3 is not a valid RigShape'):
-        RigShape(3)
-    assert set(members_by_slug(RigShape)) == {'franka', 'yam', 'molmospaces', 'robolab', 'abc'}
+def test_each_rig_shape_this_release_knows_is_one_constant():
+    known = [
+        RigShape.franka,
+        RigShape.yam,
+        RigShape.yam_d405,
+        RigShape.trossen,
+        RigShape.molmospaces,
+        RigShape.robolab,
+        RigShape.abc,
+    ]
+    assert known == ['franka', 'yam', 'yam_d405', 'trossen', 'molmospaces', 'robolab', 'abc']
+    assert all(RigShape(shape.name) is shape for shape in known)
+
+
+def test_a_rig_shape_equals_its_name_and_survives_a_copy():
+    assert copy.deepcopy(RigShape.yam_d405) is RigShape.yam_d405
+    assert RigShape.yam_d405 == 'yam_d405'
+    assert RigShape.yam_d405.name == 'yam_d405'
+
+
+def test_a_rig_shape_takes_a_name_this_client_has_never_seen():
+    assert RigShape('hexapod') == RigShape('hexapod')
+    assert f'{RigShape("hexapod")}' == 'hexapod'
+
+
+def test_a_station_takes_a_name_this_client_has_never_seen():
+    assert StationName('bench-b') == 'bench-b'
+
+
+@pytest.mark.parametrize('value', ['', 'two words'])
+def test_a_value_that_is_no_name_is_no_station(value: str):
+    with pytest.raises(ValueError, match='not a station name'):
+        StationName(value)
+
+
+@pytest.mark.parametrize('value', ['', 'two words'])
+def test_a_value_that_is_no_name_is_no_rig_shape(value: str):
+    with pytest.raises(ValueError, match='not a rig shape'):
+        RigShape(value)

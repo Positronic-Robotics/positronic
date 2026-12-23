@@ -49,6 +49,7 @@ from positronic.telemetry_keys import (
     ATTR_EPISODE_VIRTUAL_S,
     ATTR_PASS_FAILED,
     ATTR_SERVED_PREFIX,
+    ATTR_STEP_RECORD_WAIT_MS,
     ATTR_WAYPOINTS_DROPPED,
     ATTR_WAYPOINTS_EMITTED,
     ATTR_WAYPOINTS_LATE_MAX_MS,
@@ -457,13 +458,13 @@ def _parse_dmon(log_path: Path) -> GpuSummary:
 @dataclass
 class _EpisodeWaypoints:
     """One episode's waypoint totals over its command channels, as its span carries them. ``dropped`` is a
-    waypoint that came due and went out on no round."""
+    waypoint that came due and went out on no round. ``late_max_ms`` is ``None`` where no waypoint went out."""
 
     scheduled: int
     emitted: int
     dropped: int
     late_sum_ms: float
-    late_max_ms: float
+    late_max_ms: float | None
 
 
 @dataclass
@@ -488,12 +489,13 @@ def _episode_waypoints(episode: SpanRec) -> _EpisodeWaypoints | None:
     """One episode's waypoint account, or ``None`` for a span that carries none."""
     if ATTR_WAYPOINTS_SCHEDULED not in episode.attrs:
         return None
+    late_max_ms = episode.attrs.get(ATTR_WAYPOINTS_LATE_MAX_MS)
     return _EpisodeWaypoints(
         scheduled=int(episode.attrs[ATTR_WAYPOINTS_SCHEDULED]),
         emitted=int(episode.attrs[ATTR_WAYPOINTS_EMITTED]),
         dropped=int(episode.attrs[ATTR_WAYPOINTS_DROPPED]),
         late_sum_ms=float(episode.attrs[ATTR_WAYPOINTS_LATE_SUM_MS]),
-        late_max_ms=float(episode.attrs[ATTR_WAYPOINTS_LATE_MAX_MS]),
+        late_max_ms=None if late_max_ms is None else float(late_max_ms),
     )
 
 
@@ -509,7 +511,10 @@ def _episode_timing(episode: SpanRec, children: dict[str, list[SpanRec]]) -> _Ep
     kids = children.get(episode.span_id, [])
     reset_s = sum(_dur_s(k) for k in kids if k.name == SPAN_RESET)
     env_step_s = sum(_dur_s(k) for k in kids if k.name == SPAN_ENV_STEP)
-    record_io_s = sum(_dur_s(k) for k in kids if k.name == SPAN_RECORD_IO)
+    # A sample between two steps records no span. The next step span carries its time.
+    record_io_s = sum(_dur_s(k) for k in kids if k.name == SPAN_RECORD_IO) + sum(
+        float(k.attrs.get(ATTR_STEP_RECORD_WAIT_MS, 0.0)) / 1000.0 for k in kids if k.name == SPAN_HARNESS_STEP
+    )
     infer_ms = [_dur_s(s) * 1000.0 for s in _descendants(episode, children) if s.name == SPAN_POLICY_INFER]
     materialize_s = sum(
         _dur_s(child)
@@ -612,7 +617,7 @@ def _waypoint_report(timings: list[_EpisodeTiming]) -> WaypointReport | None:
         dropped=dropped,
         dropped_share=(dropped / due) if due else None,
         mean_late_ms=(sum(a.late_sum_ms for a in accounts) / emitted) if emitted else None,
-        max_late_ms=max(a.late_max_ms for a in accounts) if emitted else None,
+        max_late_ms=max(a.late_max_ms for a in accounts if a.late_max_ms is not None) if emitted else None,
     )
 
 

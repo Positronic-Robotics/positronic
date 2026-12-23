@@ -1,6 +1,6 @@
-import queue
+import logging
 import struct
-import threading
+from array import array
 from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -21,9 +21,18 @@ from eval_vocabulary.episode import LEGACY_FRAMES_TIME_COLUMN
 
 from positronic.utils import check_rgb_frame
 
-from .signal import IndicesLike, Kind, Signal, SignalMeta, SignalWriter
+from .signal import EncodeThread, IndicesLike, Kind, Signal, SignalMeta, SignalWriter
 from .time import Time, TimeBounds
-from .vector import SIGNAL_VERSION, SIGNAL_VERSION_KEY, ParquetTimeIndex, parquet_write_options, timestamp_table
+from .vector import (
+    SIGNAL_VERSION,
+    SIGNAL_VERSION_KEY,
+    ParquetTimeIndex,
+    parquet_write_options,
+    stamp_columns,
+    timestamp_table,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class VideoEncoderSession(Protocol):
@@ -88,6 +97,8 @@ class LibavEncoder:
     codec: str = 'h264'
     # Encoder options as (name, value) pairs, e.g. x264 ``preset``/``tune``; empty keeps the codec defaults.
     options: tuple[tuple[str, str], ...] = ()
+    # The pixel format that the codec takes. ``h264_qsv`` takes ``nv12``.
+    pix_fmt: str = 'yuv420p'
 
     def ensure_available(self) -> None:
         if av.Codec(self.codec, 'w').type != 'video':
@@ -96,7 +107,7 @@ class LibavEncoder:
         context = av.CodecContext.create(self.codec, 'w')
         assert isinstance(context, VideoCodecContext)
         context.width = context.height = _PROBE_FRAME_SIDE
-        context.pix_fmt = 'yuv420p'
+        context.pix_fmt = self.pix_fmt
         context.time_base = Fraction(1, 30)
         context.options = dict(self.options)
         try:
@@ -115,7 +126,7 @@ class LibavEncoder:
             raise ValueError(f"'{self.codec}' is not a video codec")
         stream.width = width
         stream.height = height
-        stream.pix_fmt = 'yuv420p'
+        stream.pix_fmt = self.pix_fmt
         stream.gop_size = gop
         try:
             stream.codec_context.open()
@@ -127,6 +138,17 @@ class LibavEncoder:
 
 # libx264 at its default preset
 DEFAULT_VIDEO_ENCODER = LibavEncoder()
+
+
+def preferred_or_fallback(preferred: VideoEncoder, fallback: VideoEncoder) -> VideoEncoder:
+    """``preferred`` when this host can run it, else ``fallback``."""
+    try:
+        preferred.ensure_available()
+    except (RuntimeError, ValueError) as e:
+        # Both encoders write the same video signal. Only the cost of the encode changes.
+        logger.error('%r cannot run on this host, so %r writes the video: %s', preferred, fallback, e)
+        return fallback
+    return preferred
 
 
 class FrameSize(NamedTuple):
@@ -173,12 +195,9 @@ class VideoSignalWriter(SignalWriter[np.ndarray]):
 
         self._session: VideoEncoderSession | None = None
         self._frame_size: FrameSize | None = None
-        self._frame_timestamps: dict[str, list[int]] = {}
+        self._frame_timestamps: dict[str, array] = {}
 
-        # One encoder thread per writer; the bound makes ``append`` wait when the encoder falls behind.
-        self._frames: queue.Queue[tuple[np.ndarray, int] | None] = queue.Queue(maxsize=8)
-        self._encoder_thread: threading.Thread | None = None
-        self._encoder_error: Exception | None = None
+        self._encoder_thread: EncodeThread[tuple[np.ndarray, int]] | None = None
 
     @property
     def frame_size(self) -> FrameSize | None:
@@ -219,47 +238,31 @@ class VideoSignalWriter(SignalWriter[np.ndarray]):
         elif data.shape[:2] != self._frame_size:
             raise ValueError(f"Frame shape {data.shape[:2]} doesn't match expected {self._frame_size}")
 
-        if self._encoder_error is not None:
-            raise RuntimeError('Video encoding failed') from self._encoder_error
+        if self._encoder_thread is not None and self._encoder_thread.error is not None:
+            raise RuntimeError('Video encoding failed') from self._encoder_thread.error
 
         if not self._frame_timestamps:
-            self._frame_timestamps = {name: [] for name in timestamps}
+            self._frame_timestamps = stamp_columns(timestamps)
         for name, coordinate in timestamps.items():
             self._frame_timestamps[name].append(coordinate)
 
         if self._encoder_thread is None:
-            self._encoder_thread = threading.Thread(
-                target=self._encode_loop, name=f'encode:{self.video_path.name}', daemon=True
-            )
-            self._encoder_thread.start()
+            session = self._session
+            assert session is not None  # the encoder opened above
+            self._encoder_thread = EncodeThread(f'encode:{self.video_path.name}', lambda item: session.write(*item))
         # Copy before enqueueing: callers routinely pass views into shared memory that the producer
         # overwrites with the next frame.
-        self._frames.put((data.copy(), self._frame_count))
+        self._encoder_thread.put((data.copy(), self._frame_count))
 
         self._frame_count += 1
         self._last_time = timestamps
 
-    def _encode_loop(self) -> None:
-        session = self._session
-        assert session is not None  # the thread starts only after the encoder opens
-        try:
-            while True:
-                item = self._frames.get()
-                if item is None:
-                    return
-                data, index = item
-                session.write(data, index)
-        except Exception as e:
-            self._encoder_error = e
-            # Keep draining so a blocked ``append`` unblocks; the error surfaces on the caller thread.
-            while self._frames.get() is not None:
-                pass
-
-    def _stop_encoder(self) -> None:
-        if self._encoder_thread is not None:
-            self._frames.put(None)
-            self._encoder_thread.join()
-            self._encoder_thread = None
+    def _stop_encoder(self) -> Exception | None:
+        if self._encoder_thread is None:
+            return None
+        thread, self._encoder_thread = self._encoder_thread, None
+        thread.stop()
+        return thread.error
 
     def __exit__(self, exc_type, exc, tb) -> None:
         """Finalize the writing on context exit (even on exceptions)."""
@@ -267,13 +270,13 @@ class VideoSignalWriter(SignalWriter[np.ndarray]):
             return
         self._finished = True
 
-        self._stop_encoder()
+        error = self._stop_encoder()
         # A closed writer keeps no session, so a hardware encoder is free for the next file.
         session, self._session = self._session, None
         if session is not None:
-            if self._encoder_error is not None:
+            if error is not None:
                 session.abort()
-                raise RuntimeError('Video encoding failed') from self._encoder_error
+                raise RuntimeError('Video encoding failed') from error
             try:
                 session.finish()
             except Exception as e:

@@ -14,7 +14,7 @@ invocations. `World.connect` binds a caller to a handler wherever the two run.
 - Each `Call` is answered once, with `set_result` or `set_exception`; answering again raises in the handler.
 - A handler whose control system ends answers what it never reached with `HandlerStopped`. A call made
   after it has ended is not answered at all, so a caller waiting on an answer must also watch
-  `should_stop`.
+  `should_stop`. A control system that ends on `KeyboardInterrupt` answers nothing.
 - `__call__` returns an `Answer` completed by the handler's answer and by nothing else.
 - An `Answer` never waits: `done()` and `result()` return at once; `result()` on an unanswered call raises
   `NoValueException`.

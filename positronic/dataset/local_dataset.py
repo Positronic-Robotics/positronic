@@ -22,6 +22,7 @@ import numpy as np
 import pos3
 from eval_vocabulary.episode import META_FILE, SIGNAL_FILE_SUFFIX, STATIC_FILE
 
+from positronic.keys import FRAMES_INDEX_SUFFIX
 from positronic.utils.git import get_package_git_state
 from positronic.utils.lazy import LazyDict
 
@@ -40,6 +41,7 @@ from .episode import (
     _static_decode_hook,
     _StaticEncoder,
 )
+from .image16 import Image16Signal, Image16SignalWriter, is_image16, is_image16_file
 from .signal import Signal
 from .time import Time
 from .vector import SimpleSignal, SimpleSignalWriter
@@ -89,7 +91,7 @@ def _cached_env_writer_info() -> dict:
         info['version'] = importlib_metadata.version('positronic')
     except Exception:
         info['version'] = ''
-    git_state = get_package_git_state()
+    git_state = get_package_git_state('positronic')
     if git_state is not None:
         info['git'] = git_state
     return info
@@ -127,7 +129,7 @@ class DiskEpisodeWriter(EpisodeWriter):
         self._path.mkdir(parents=True, exist_ok=False)
         _mark_unfinished(self._path)
 
-        self._writers: dict[str, SimpleSignalWriter | VideoSignalWriter] = {}
+        self._writers: dict[str, SimpleSignalWriter | VideoSignalWriter | Image16SignalWriter] = {}
         self._chunk_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f'chunks:{directory.name}')
         # Video writers with an open encoder, until the first frame of their signal
         self._waiting: dict[str, VideoSignalWriter] = {}
@@ -179,7 +181,7 @@ class DiskEpisodeWriter(EpisodeWriter):
 
     def _video_writer(self, signal_name: str) -> VideoSignalWriter:
         video_path = self._path / f'{signal_name}.mp4'
-        frames_index = self._path / f'{signal_name}.frames{SIGNAL_FILE_SUFFIX}'
+        frames_index = self._path / f'{signal_name}{FRAMES_INDEX_SUFFIX}{SIGNAL_FILE_SUFFIX}'
         return VideoSignalWriter(video_path, frames_index, self._video_encoder)
 
     def append(self, signal_name: str, data: Any, timestamps: Time) -> None:
@@ -200,6 +202,9 @@ class DiskEpisodeWriter(EpisodeWriter):
         if signal_name in self._writers:
             self._writers[signal_name].append(data, timestamps)
             return
+        # Each signal is a file of the episode directory.
+        if Path(signal_name).name != signal_name:
+            raise ValueError(f"Signal name '{signal_name}' is not a file name")
 
         writer = self._waiting.pop(signal_name, None)
         if writer is not None and not (self._is_video_frame(data) and data.shape[:2] == writer.frame_size):
@@ -208,6 +213,8 @@ class DiskEpisodeWriter(EpisodeWriter):
         if writer is None:
             if self._is_video_frame(data):
                 writer = self._video_writer(signal_name)
+            elif is_image16(data):
+                writer = Image16SignalWriter(self._path / f'{signal_name}{SIGNAL_FILE_SUFFIX}')
             else:
                 writer = SimpleSignalWriter(
                     self._path / f'{signal_name}{SIGNAL_FILE_SUFFIX}', chunk_writer=self._chunk_writer
@@ -311,6 +318,10 @@ class DiskEpisodeWriter(EpisodeWriter):
         return self._meta.copy()
 
 
+def _parquet_signal(path: Path) -> Signal[Any]:
+    return Image16Signal(path) if is_image16_file(path) else SimpleSignal(path)
+
+
 class DiskEpisode(Episode):
     """Reader for episode data containing multiple signals.
 
@@ -340,7 +351,7 @@ class DiskEpisode(Episode):
         used_names: set[str] = set()
         for video_file in self._dir.glob('*.mp4'):
             name = video_file.stem
-            frames_idx = self._dir / f'{name}.frames{SIGNAL_FILE_SUFFIX}'
+            frames_idx = self._dir / f'{name}{FRAMES_INDEX_SUFFIX}{SIGNAL_FILE_SUFFIX}'
             if not frames_idx.exists():
                 raise ValueError(f'Video file {video_file} has no frames index {frames_idx}')
             self._signal_factories[name] = partial(VideoSignal, video_file, frames_idx)
@@ -348,12 +359,12 @@ class DiskEpisode(Episode):
 
         for file in self._dir.glob(f'*{SIGNAL_FILE_SUFFIX}'):
             fname = file.name
-            if fname.endswith(f'.frames{SIGNAL_FILE_SUFFIX}'):
+            if fname.endswith(f'{FRAMES_INDEX_SUFFIX}{SIGNAL_FILE_SUFFIX}'):
                 continue
             key = fname[: -len(SIGNAL_FILE_SUFFIX)]
             if key in used_names:
                 continue
-            self._signal_factories[key] = partial(SimpleSignal, file)
+            self._signal_factories[key] = partial(_parquet_signal, file)
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}(path={str(self._dir)!r})'

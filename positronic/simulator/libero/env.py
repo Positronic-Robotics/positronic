@@ -42,17 +42,21 @@ object positions; a ``None`` seed draws one at random.
 
 import argparse
 import builtins
+import fcntl
+import logging
+import os
 import pathlib
 import random
 from typing import Any
 
 import arm_action  # pyright: ignore[reportMissingImports] -- a flat module on the env server's PYTHONPATH
+import dls_ik  # pyright: ignore[reportMissingImports] -- a flat module on the env server's PYTHONPATH
 import keys
 import mujoco
 import mujoco_ik  # pyright: ignore[reportMissingImports] -- a flat module on the env server's PYTHONPATH
 import numpy as np
 import protocol  # pyright: ignore[reportMissingImports] -- a flat module on the env server's PYTHONPATH
-from robosuite.utils.transform_utils import get_pose_error, make_pose, mat2quat, quat2axisangle
+from robosuite.utils.transform_utils import mat2quat, quat2axisangle
 from server import EnvProtocol, EnvServer
 
 # LIBERO's package __init__ prompts on stdin for a dataset path when ``~/.libero/config.yaml`` is absent, which
@@ -60,10 +64,22 @@ from server import EnvProtocol, EnvServer
 # writes the config from LIBERO's own package-relative paths, non-interactively.
 builtins.input = lambda *_args, **_kwargs: 'n'
 
-from libero.libero import benchmark, get_libero_path  # noqa: E402 -- must follow the stdin shim above
-from libero.libero.envs import OffScreenRenderEnv  # noqa: E402
+# LIBERO's package __init__ checks for, then creates, the config dir and file without a lock, so two servers starting
+# on a fresh config path at once fail with FileExistsError or read a half-written file. Serialize that import only.
+_config_dir = pathlib.Path(os.environ.get(keys.CONFIG_PATH_ENV, '~/.libero')).expanduser()
+_config_dir.parent.mkdir(parents=True, exist_ok=True)
+with _config_dir.with_name(_config_dir.name + '.lock').open('w') as _config_lock:
+    fcntl.flock(_config_lock, fcntl.LOCK_EX)
+    import libero.libero  # noqa: F401  # pyright: ignore[reportMissingImports] -- on PYTHONPATH
 
-_IK_TOL = 1e-4
+from libero.libero import benchmark, get_libero_path  # noqa: E402  # pyright: ignore[reportMissingImports]
+from libero.libero.envs import OffScreenRenderEnv  # noqa: E402  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
+
+# An IK solve stops within these errors, so a Cartesian delta of a joint mode that is smaller moves no joint.
+_IK_POSITION_TOLERANCE = 1e-4  # m
+_IK_ROTATION_TOLERANCE = 1e-4  # rad
 
 
 class LiberoEnv(EnvProtocol):
@@ -93,6 +109,7 @@ class LiberoEnv(EnvProtocol):
         self._jnt_low = None
         self._jnt_high = None
         self._grip_open_aperture = None
+        self._grip = 0.0  # The last grip, which the arm keeps on a wire grip that is not finite.
 
     # LIBERO runs with ``hard_reset=True``, so each reset destroys and recreates the sim, model, and controller
     # objects; these read the live ones from the env rather than caching a copy that would go stale after a reset.
@@ -187,10 +204,12 @@ class LiberoEnv(EnvProtocol):
             # zero-pose-delta/open-gripper action openpi waits out as ``LIBERO_DUMMY_ACTION``.
             for _ in range(token.get('settle_steps', 10)):
                 raw, _reward, _done, _info = self._env.step(np.zeros(len(self._controller.input_max)).tolist() + [-1.0])
+        obs = self._observe(raw)
+        self._grip = obs[protocol.OBS_GRIP]
         # ``robot_meta`` is empty: the 3.10 server can't import positronic to emit the Panda model, so the eval
         # supplies it via ``static_meta`` (``bundled_panda_model``). ``meta`` carries the scene/task identity.
         return {
-            protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(raw)}],
+            protocol.SLOTS: [{protocol.FRAME_OBS: obs}],
             protocol.FRAME_META: self._meta,
             protocol.FRAME_ROBOT_META: {},
             protocol.FRAME_CONTROL_DT: self._control_dt,
@@ -199,10 +218,15 @@ class LiberoEnv(EnvProtocol):
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         (action,) = actions.values()  # LIBERO runs one scene per process, so this server serves one slot
         wire = protocol.single_arm(action)
-        arm = self._arm_action(wire[protocol.ROBOT_COMMAND])
+        command = wire[protocol.ROBOT_COMMAND]
+        if (reason := arm_action.refusal(command, self._cur_q().size)) is not None:
+            logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {reason}')
+            command = {protocol.COMMAND_TYPE: protocol.HOLD}
+        arm = self._arm_action(command)
+        self._grip = arm_action.applied_grip(wire[protocol.TARGET_GRIP], self._grip)
         # positronic grip in [0, 1] maps to robosuite's [-1, 1]; robosuite's PandaGripper opens at -1 and closes
         # at +1, so grip=1 closes.
-        grip = wire[protocol.TARGET_GRIP] * 2.0 - 1.0
+        grip = self._grip * 2.0 - 1.0
         # LIBERO's ``BDDLBaseDomain.step`` overrides robosuite's horizon-based ``done`` with ``_check_success()``,
         # so ``done`` is the task-success flag (the adapter's ``eval.success``), not a step-limit timeout.
         raw, _reward, done, _info = self._env.step(np.concatenate([arm, [grip]]).tolist())
@@ -303,20 +327,23 @@ class LiberoEnv(EnvProtocol):
 
     def _ik(self, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray:
         # The joints at the target on the same MuJoCo site Jacobian OSC uses (no pybullet); the last joints where
-        # it does not converge. ``get_pose_error`` returns the world-frame error that matches the world-frame site
-        # Jacobian; ``validate.py`` checks the ``_fk(_ik(pose))`` round-trip.
-        target_pose = make_pose(target_pos, target_rot)
-        return mujoco_ik.damped_least_squares_ik(
+        # it does not converge. ``validate.py`` checks the ``_fk(_ik(pose))`` round-trip.
+        kinematics = mujoco_ik.kinematics(
             self._model,
             live_qpos=self._sim.data.qpos,
             site_id=self._eef_site_id,
             qpos_ids=self._qpos_idx,
             dof_ids=self._qvel_idx,
+        )
+        return dls_ik.damped_least_squares_ik(
+            kinematics,
             start_q=self._cur_q(),
             lower=self._jnt_low,
             upper=self._jnt_high,
-            pose_error=lambda site_pos, site_rot: get_pose_error(target_pose, make_pose(site_pos, site_rot)),
-            converged=lambda error: bool(np.linalg.norm(error) < _IK_TOL),
+            target_pos=target_pos,
+            target_rot=target_rot,
+            position_tolerance=_IK_POSITION_TOLERANCE,
+            rotation_tolerance=_IK_ROTATION_TOLERANCE,
         ).q
 
     def _observe(self, raw: dict[str, Any]) -> dict[str, Any]:

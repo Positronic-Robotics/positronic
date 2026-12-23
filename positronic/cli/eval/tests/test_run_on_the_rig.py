@@ -1,14 +1,17 @@
 """`positronic eval run` with a plan file: the plan is filed with the platform, over a stub transport."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from platform_client import routes
+from platform_client.enums import TeleopOperator
 from platform_client.ids import SubmissionId
+from positronic_evals.slug import members_by_slug
 
 from positronic.cli.account.gateway import CommandFailed, Fault
-from positronic.cli.conftest import KEY, runs_of_four
+from positronic.cli.conftest import KEY, StubPlatform, runs_of_four
 from positronic.cli.eval.plan import given, read_plan
 from positronic.cli.eval.run import run
 
@@ -55,11 +58,38 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert platform.request.url.path == routes.SUBMISSIONS_CREATE
     assert platform.request.headers['authorization'] == f'Bearer {KEY}'
     assert platform.body['episodes_per_endpoint'] == 4
+    assert 'dagger' not in platform.body
     assert [task['task_id'] for task in platform.body['tasks']] == [SPOONS]
     assert [(entry['wire'], entry['address']) for entry in platform.body['endpoints']] == [
         ('websocket_tls', {**BASELINE, 'query': ''})
     ]
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
+
+
+SHAPES = ['franka', 'hexapod']
+OPERATORS = [None, *members_by_slug(TeleopOperator)]
+# Each shape and each operator are in one case at least. The full product checks no other path.
+SHAPE_OPERATOR_PAIRS = [
+    (SHAPES[i % len(SHAPES)], OPERATORS[i % len(OPERATORS)]) for i in range(max(len(SHAPES), len(OPERATORS)))
+]
+
+
+@pytest.mark.parametrize(('shape', 'operator'), SHAPE_OPERATOR_PAIRS)
+def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(
+    platform: StubPlatform, run_command: Callable[..., object], tmp_path: Path, shape: str, operator: str | None
+):
+    platform.answer(FILED)
+    plan = PLAN_YAML + f'rig_shape: {shape}\ndagger: true\n'
+    if operator is not None:
+        plan += f'dagger_operator: {operator}\n'
+    run_command(run, from_file=a_plan_file(tmp_path, 'plan.yaml', plan))
+    assert platform.body.get('dagger_operator') == operator
+    assert 'teleop' not in platform.body['endpoints'][0]
+    assert platform.body['rig_shape'] == shape
+
+    assert platform.body['dagger'] is True
+    assert platform.body['episodes_per_endpoint'] == 4
+    assert [entry['name'] for entry in platform.body['endpoints']] == ['baseline']
 
 
 def test_a_plan_file_s_scene_seed_is_filed_with_the_plan(platform, run_command, tmp_path: Path):
@@ -149,8 +179,8 @@ def test_a_file_that_reads_as_neither_yaml_nor_json_says_so(platform, run_comman
 
 
 # No run of this appears in a temp path or in the words a refusal is built from, so a match is the
-# password and nothing else.
-REGISTRY_PASSWORD = 'Zx9QvT7Lm2Rk'
+# password and nothing else. It repeats its own start so a secret scanner reads it as a fixture.
+REGISTRY_PASSWORD = 'Zx9QvT7Zx9Qv'
 
 
 # Each puts the password somewhere PyYAML quotes what it read: on the error's mark, or inside the
@@ -304,8 +334,9 @@ def test_a_password_file_that_is_not_there_is_refused_at_its_credential(platform
     assert platform.seen is None
 
 
-# No run of this appears in a temp path or in the words a refusal is built from.
-ENDPOINT_TOKEN = 'Qw8NpZ3Jv6Hc'
+# No run of this appears in a temp path or in the words a refusal is built from. It repeats its own start so a
+# secret scanner reads it as a fixture.
+ENDPOINT_TOKEN = 'Qw8NpZ3Qw8Np'
 
 
 def a_plan_file_stating(directory: Path, token_line: str) -> Path:
@@ -356,11 +387,9 @@ def test_a_plan_file_stating_a_token_is_refused_at_it(tmp_path: Path):
     assert not [run_of_the_token for run_of_the_token in runs_of_four(ENDPOINT_TOKEN) if run_of_the_token in message]
 
 
-def test_a_plan_file_naming_the_sim_rig_shape_is_refused_with_the_shapes_it_takes(tmp_path: Path):
-    with pytest.raises(
-        CommandFailed, match=r"rig_shape: .*'franka', 'yam', 'molmospaces', 'robolab' or 'abc'"
-    ) as refusal:
-        read_plan(Path(a_plan_file(tmp_path, 'plan.yaml', f'rig_shape: sim\n{PLAN_YAML}')))
+def test_a_plan_file_whose_rig_shape_is_no_name_is_refused(tmp_path: Path):
+    with pytest.raises(CommandFailed, match="rig_shape: .*not a rig shape: 'two words'") as refusal:
+        read_plan(Path(a_plan_file(tmp_path, 'plan.yaml', f'rig_shape: two words\n{PLAN_YAML}')))
     assert refusal.value.fault is Fault.USAGE
 
 
@@ -375,7 +404,7 @@ def test_a_plan_file_that_is_not_there_names_it(platform, run_command, tmp_path:
     [
         {'timing': True},
         {'output_dir': '/tmp/x'},
-        {'charge_inference_time': False},
+        {'inference_charge': 'server'},
         {'sample_count': 5},
         {'policy_query': 'horizon_sec=0.5'},
         {'min_vram_gb': 48},
@@ -387,7 +416,7 @@ def test_a_rig_run_refuses_what_only_another_place_can_mean(platform, run_comman
     assert platform.seen is None
 
 
-@pytest.mark.parametrize('switch', [{'timing': False}, {'charge_inference_time': True}])
+@pytest.mark.parametrize('switch', [{'timing': False}, {'inference_charge': 'wall'}])
 def test_a_rig_run_takes_a_switch_stated_at_what_it_already_does(platform, run_command, tmp_path: Path, switch: dict):
     # A switch stated at what a rig run already does reads as one left at its default, so the rig
     # takes it.

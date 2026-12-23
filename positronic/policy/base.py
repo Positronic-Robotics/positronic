@@ -91,6 +91,16 @@ class Runtime(ABC):
     def set_metadata(self, name: str, value: Any) -> None:
         """Write a deep copy of an episode value on the control thread, replacing any value at this name."""
 
+    @abstractmethod
+    def record(self, name: str, value: Any) -> None:
+        """Append ``value`` to the episode's series ``name``, stamped now. The call returns at once and raises nothing
+        for the value: the episode drops and counts a value that it cannot keep.
+
+        Any thread may call it, also a submitted function. A value is a number that fits 64 bits, a bool, a str,
+        bytes, a numeric array of one dimension and one length per series, or a flat mapping of at most 64 of those,
+        which appends to the series ``<name>.<key>`` of each key.
+        """
+
     @property
     @abstractmethod
     def time_ns(self) -> int:
@@ -129,7 +139,7 @@ class Runtime(ABC):
                     resume = partial(run.throw, exc)
                 else:
                     resume = partial(run.send, value)
-                with telemetry.span(name):
+                with telemetry.span(name, telemetry.Level.STEP):
                     try:
                         result = resume()
                     except StopIteration as end:
@@ -149,7 +159,7 @@ class Runtime(ABC):
         if initial is not None:
             run.close()
             raise AssertionError('a processor must yield None before receiving its first input')
-        if not telemetry.enabled():
+        if not telemetry.enabled(telemetry.Level.STEP):
             return run
         timed = self._timed_run(run, telemetry.component_name(processor))
         next(timed)
@@ -190,17 +200,14 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     def meta(self) -> dict[str, Any]:
         """Model and configuration metadata shared across episodes.
 
-        The harness reads one entry: ``ee_frames``, nested and keyed by pose signal, states the frame of each pose
-        signal the policy reads. A run that learns its frames only as it starts, such as a remote run, writes the
-        same entry with ``runtime.set_metadata`` before its first yield. ``positronic/drivers/roboarm/README.md`` says
-        what the harness does with the entry, and with a policy that states none.
+        The harness reads two entries. ``needs`` states what the policy needs from a run, as
+        ``positronic/policy/docs/needs.md`` says. ``ee_frames``, nested and keyed by pose signal, states the frame of
+        each pose signal the policy reads. A run that learns its frames or its needs only as it starts, such as a remote
+        run, writes that entry with ``runtime.set_metadata`` once, before its first yield. Only one run on a runtime
+        may write ``needs``: a second write replaces the first. ``positronic/drivers/roboarm/README.md`` says what the
+        harness does with the frames, and with a policy that states none.
         """
         return {}
-
-    @property
-    def ordered(self) -> bool:
-        """Each call of a run depends on the call before it, so the calls run one at a time."""
-        return False
 
     def to_spec(self) -> dict[str, Any]:
         """A versioned component declaration with plain-data arguments."""
