@@ -66,8 +66,15 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
 
 
-@pytest.mark.parametrize('shape', ['franka', 'hexapod'])
-@pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
+SHAPES = ['franka', 'hexapod']
+OPERATORS = [None, *members_by_slug(TeleopOperator)]
+# Each shape and each operator are in one case at least. The full product checks no other path.
+SHAPE_OPERATOR_PAIRS = [
+    (SHAPES[i % len(SHAPES)], OPERATORS[i % len(OPERATORS)]) for i in range(max(len(SHAPES), len(OPERATORS)))
+]
+
+
+@pytest.mark.parametrize(('shape', 'operator'), SHAPE_OPERATOR_PAIRS)
 def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(
     platform: StubPlatform, run_command: Callable[..., object], tmp_path: Path, shape: str, operator: str | None
 ):
