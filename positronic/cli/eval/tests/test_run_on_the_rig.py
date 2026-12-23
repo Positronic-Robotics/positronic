@@ -1,16 +1,17 @@
 """`positronic eval run` with a plan file: the plan is filed with the platform, over a stub transport."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from platform_client import routes
-from platform_client.enums import RigShape, TeleopOperator
+from platform_client.enums import TeleopOperator
 from platform_client.ids import SubmissionId
 from positronic_evals.slug import members_by_slug
 
 from positronic.cli.account.gateway import CommandFailed, Fault
-from positronic.cli.conftest import KEY, runs_of_four
+from positronic.cli.conftest import KEY, StubPlatform, runs_of_four
 from positronic.cli.eval.plan import given, read_plan
 from positronic.cli.eval.run import run
 
@@ -65,17 +66,18 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
 
 
-REAL_SHAPES = [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot]
+SHAPES = ['franka', 'hexapod']
 OPERATORS = [None, *members_by_slug(TeleopOperator)]
 # Each shape and each operator are in one case at least. The full product checks no other path.
 SHAPE_OPERATOR_PAIRS = [
-    (REAL_SHAPES[i % len(REAL_SHAPES)], OPERATORS[i % len(OPERATORS)])
-    for i in range(max(len(REAL_SHAPES), len(OPERATORS)))
+    (SHAPES[i % len(SHAPES)], OPERATORS[i % len(OPERATORS)]) for i in range(max(len(SHAPES), len(OPERATORS)))
 ]
 
 
 @pytest.mark.parametrize(('shape', 'operator'), SHAPE_OPERATOR_PAIRS)
-def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape, operator):
+def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(
+    platform: StubPlatform, run_command: Callable[..., object], tmp_path: Path, shape: str, operator: str | None
+):
     platform.answer(FILED)
     plan = PLAN_YAML + f'rig_shape: {shape}\ndagger: true\n'
     if operator is not None:
@@ -385,11 +387,9 @@ def test_a_plan_file_stating_a_token_is_refused_at_it(tmp_path: Path):
     assert not [run_of_the_token for run_of_the_token in runs_of_four(ENDPOINT_TOKEN) if run_of_the_token in message]
 
 
-def test_a_plan_file_naming_the_sim_rig_shape_is_refused_with_the_shapes_it_takes(tmp_path: Path):
-    with pytest.raises(
-        CommandFailed, match=r"rig_shape: .*'franka', 'yam', 'molmospaces', 'robolab', 'abc', 'trossen' or 'yam_d405'"
-    ) as refusal:
-        read_plan(Path(a_plan_file(tmp_path, 'plan.yaml', f'rig_shape: sim\n{PLAN_YAML}')))
+def test_a_plan_file_whose_rig_shape_is_no_name_is_refused(tmp_path: Path):
+    with pytest.raises(CommandFailed, match="rig_shape: .*not a rig shape: 'two words'") as refusal:
+        read_plan(Path(a_plan_file(tmp_path, 'plan.yaml', f'rig_shape: two words\n{PLAN_YAML}')))
     assert refusal.value.fault is Fault.USAGE
 
 

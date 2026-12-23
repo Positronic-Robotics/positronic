@@ -1,12 +1,15 @@
 """The closed sets a caller sees: error codes, terminal reason codes, submission and key status.
 
 `INVALID = 0` is the unset/parse-failure sentinel. The wire form is the slug
-(`positronic_evals.slug`).
+(`positronic_evals.slug`). `RigShape` is the one open set: the platform adds to it with no client release.
 """
 
 from __future__ import annotations
 
-from enum import IntEnum, unique
+from enum import IntEnum, StrEnum, unique
+from typing import ClassVar, get_type_hints
+
+from positronic_evals.slug import Name
 
 
 @unique
@@ -189,6 +192,13 @@ class Executor(IntEnum):
     rig = 2
 
 
+class ListOrder(StrEnum):
+    """The order of a list that the platform answers page by page."""
+
+    oldest_first = 'oldest_first'
+    newest_first = 'newest_first'
+
+
 @unique
 class EndpointKind(IntEnum):
     """Where a policy comes from: an address the caller provides (`remote`), a checkpoint the
@@ -237,37 +247,38 @@ class CameraVantage(IntEnum):
     phail = 2
 
 
-@unique
-class RigShape(IntEnum):
-    """The embodiment a rig plan runs on.
+class RigShape(Name, described_as='a rig shape'):
+    """The embodiment a rig plan runs on: a real robot or a simulator, as a validated `str`.
 
-    It is a single-arm Franka, a bimanual YAM, a bimanual YAM with Intel RealSense D405 cameras, a bimanual Trossen
-    WidowX AI, or one of three simulators.
+    The platform owns the list of rig shapes, so a name unknown to this client still reaches the server. The class
+    names the shapes that this release knows, and each of these names always reads as its one constant.
     """
 
-    INVALID = 0
-    franka = 1
-    yam = 2
-    # 3 named every simulator as one shape. Do not reuse it: a stored 3 must not read as a new shape.
-    molmospaces = 4
-    robolab = 5
-    abc = 6
-    trossen = 7
-    yam_d405 = 8
+    __slots__ = ()
+
+    franka: ClassVar[RigShape]
+    yam: ClassVar[RigShape]
+    yam_d405: ClassVar[RigShape]
+    trossen: ClassVar[RigShape]
+    molmospaces: ClassVar[RigShape]
+    robolab: ClassVar[RigShape]
+    abc: ClassVar[RigShape]
+
+    _constants: ClassVar[dict[str, RigShape]] = {}
+
+    def __new__(cls, value: str) -> RigShape:
+        return cls._constants.get(value) or super().__new__(cls, value)
 
     @property
-    def is_real_robot(self) -> bool:
-        """Whether the shape is a robot on a rig. A simulator is not, and `INVALID`, an unread shape, is not."""
-        return self is not RigShape.INVALID and self not in _SIMULATOR_RIG_SHAPES
-
-    @property
-    def arms(self) -> RigShape:
-        """The shape whose arms a rig of this shape has: `yam` for `yam_d405`, and the shape itself for each other."""
-        return _ARMS_OF_A_CAMERA_SETUP.get(self, self)
+    def name(self) -> str:
+        """The name as plain text, for a caller that reads `name` of each enum of this module."""
+        return str(self)
 
 
-_SIMULATOR_RIG_SHAPES = frozenset({RigShape.molmospaces, RigShape.robolab, RigShape.abc})
-_ARMS_OF_A_CAMERA_SETUP = {RigShape.yam_d405: RigShape.yam}
+for _name, _hint in get_type_hints(RigShape).items():
+    if _hint == ClassVar[RigShape]:
+        RigShape._constants[_name] = RigShape(_name)
+        setattr(RigShape, _name, RigShape(_name))
 
 
 @unique
@@ -303,3 +314,25 @@ class TeleopOperator(IntEnum):
     INVALID = 0
     rig_operator = 1
     remote = 2
+
+
+@unique
+class ShareKind(IntEnum):
+    """What a share link opens: one report, a replay, or one episode of a replay."""
+
+    INVALID = 0
+    report = 1
+    replay = 2
+    episode = 3
+
+
+@unique
+class ShareState(IntEnum):
+    """Where a share link is. A `pending` link has no address yet. A `revoking` link can still open."""
+
+    INVALID = 0
+    pending = 1
+    live = 2
+    revoking = 3
+    revoked = 4
+    ended = 5
