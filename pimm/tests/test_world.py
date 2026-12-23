@@ -1,3 +1,4 @@
+import copy
 import gc
 import logging
 import multiprocessing as mp
@@ -11,7 +12,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
@@ -46,6 +47,7 @@ from pimm.shared_memory import SMCompliant
 from pimm.tests.sigterm_probe import (
     CHILD_PID_FILE,
     KILLED_IN_A_READ,
+    KILLED_IN_A_TIME_WRITE,
     KILLED_IN_AN_EMIT,
     POLL_WITHOUT_SLEEP,
     SHUT_DOWN_FILE,
@@ -2638,7 +2640,7 @@ def test_a_parent_killed_while_it_reads_the_stop_flag_leaves_no_child_running(tm
 
 
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
-@pytest.mark.parametrize('killed_in', [KILLED_IN_A_READ, KILLED_IN_AN_EMIT])
+@pytest.mark.parametrize('killed_in', [KILLED_IN_A_READ, KILLED_IN_AN_EMIT, KILLED_IN_A_TIME_WRITE])
 def test_a_parent_killed_while_it_copies_a_frame_leaves_no_child_running(tmp_path: Path, killed_in: str):
     parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path), killed_in])
     child = _wait_for_probe_child(parent, tmp_path)
@@ -2679,35 +2681,67 @@ def test_a_child_whose_parent_is_alive_keeps_running():
         stop.set()
 
 
-@pytest.mark.parametrize('live_parent', [os.getpid, os.getppid])
-def test_a_long_hold_of_a_pipe_lock_is_respected_while_the_parent_is_alive(live_parent: Callable[[], int]):
-    lock, entered = _PipeLock(mp.get_context('spawn'), live_parent()), threading.Event()
+_DEAD_PID = -1
 
-    def enter() -> None:
-        with lock:
-            entered.set()
 
-    waiter = threading.Thread(target=enter)
+def _set_under(lock: _PipeLock, flag: _StopFlag) -> None:
+    with lock:
+        flag.set()
+
+
+def test_a_child_waits_for_a_long_hold_of_its_live_parent():
+    ctx = mp.get_context('spawn')
+    lock, entered = _PipeLock(ctx, os.getpid()), _StopFlag(ctx)
+    child = ctx.Process(target=_set_under, args=(lock, entered))
+    with lock:
+        child.start()
+        assert not _becomes_set_within(entered, 3)
+    assert _becomes_set_within(entered, 30)
+    child.join()
+
+
+@pytest.mark.parametrize('parent_pid', [lambda: _DEAD_PID, os.getpid], ids=['after_the_parent_died', 'in_the_parent'])
+def test_a_long_hold_of_this_process_is_not_taken_over(parent_pid: Callable[[], int]):
+    lock, entered = _PipeLock(mp.get_context('spawn'), parent_pid()), _new_stop_flag()
+    waiter = threading.Thread(target=_set_under, args=(lock, entered), daemon=True)
     with lock:
         waiter.start()
-        assert not entered.wait(1.2)
-    assert entered.wait(5)
+        assert not _becomes_set_within(entered, 1.2)
+    assert _becomes_set_within(entered, 5)
     waiter.join()
 
 
-def test_one_waiter_at_a_time_holds_the_pipe_lock_of_a_dead_parent():
-    lock, held = _PipeLock(mp.get_context('spawn'), parent_pid=-1), threading.Lock()
-    lock.__enter__()  # the hold that the dead parent never releases
+@pytest.mark.parametrize('recorded_pid', [_DEAD_PID, 0], ids=['in_its_hold', 'before_it_recorded_its_hold'])
+def test_one_waiter_at_a_time_holds_the_pipe_lock_of_a_dead_parent(monkeypatch: pytest.MonkeyPatch, recorded_pid: int):
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'getpid', lambda: recorded_pid)
+        lock_of_parent = _PipeLock(mp.get_context('spawn'), _DEAD_PID)
+    lock = copy.copy(lock_of_parent)
+    lock_of_parent.__enter__()  # nothing releases it
 
-    def hold_alone() -> None:
+    both_saw_it = threading.Barrier(2)
+    parent_died_with_it = lock._parent_died_with_it
+
+    def see_it_together() -> bool:
+        died = parent_died_with_it()
+        both_saw_it.wait(timeout=10)
+        return died
+
+    monkeypatch.setattr(lock, '_parent_died_with_it', see_it_together)
+    held, holds = threading.Lock(), []
+
+    def hold() -> None:
         with lock:
-            assert held.acquire(blocking=False), 'both waiters hold the lock'
+            holds.append('alone' if held.acquire(blocking=False) else 'with the other')
             time.sleep(0.2)
             held.release()
 
-    with ThreadPoolExecutor(2) as pool:
-        for waiter in [pool.submit(hold_alone) for _ in range(2)]:
-            waiter.result(timeout=10)
+    waiters = [threading.Thread(target=hold, daemon=True) for _ in range(2)]
+    for waiter in waiters:
+        waiter.start()
+    for waiter in waiters:
+        waiter.join(timeout=5)
+    assert holds == ['alone', 'alone']
 
 
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:

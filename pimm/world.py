@@ -90,38 +90,54 @@ class _SharedTime:
     def get(self) -> Time:
         return pickle.loads(memoryview(self._buffer).cast('B')[: self._size.value])
 
-    def set(self, time: Time | None) -> None:
-        if time is None:
-            self._size.value = 0
-            return
+    @staticmethod
+    def pickled(time: Time) -> bytes:
         payload = pickle.dumps(time, protocol=pickle.HIGHEST_PROTOCOL)
         if len(payload) > MAX_PICKLED_TIME_BYTES:
             raise ValueError(f'{time!r} pickles to {len(payload)} bytes; a pipe holds {MAX_PICKLED_TIME_BYTES}')
+        return payload
+
+    def set(self, payload: bytes) -> None:
         memoryview(self._buffer).cast('B')[: len(payload)] = payload
         self._size.value = len(payload)
 
+    def clear(self) -> None:
+        self._size.value = 0
+
 
 class _PipeLock:
-    """The lock of a pipe. A child takes it over once the parent is gone.
+    """The lock of a pipe. A child takes it over from a parent that died with it.
 
     A process killed while it holds a lock never releases it, so a child of a killed parent could wait forever.
     """
 
     def __init__(self, ctx: BaseContext, parent_pid: int):
         self._lock = ctx.Lock()
+        self._holder_pid = ctx.RawValue(ctypes.c_int, 0)
         # Nothing releases it, so that only one child takes over the lock.
         self._takeover = ctx.Lock()
         self._parent_pid = parent_pid
+        self._pid = os.getpid()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._pid = os.getpid()
 
     def __enter__(self) -> None:
         while not self._lock.acquire(timeout=_ORPHAN_POLL_S):
-            is_child = os.getpid() != self._parent_pid
-            # One emit or one read of a live process takes far less than the timeout, so the holder is dead too.
-            if is_child and _parent_is_gone(self._parent_pid) and self._takeover.acquire(block=False):
-                return
+            if self._parent_died_with_it() and self._takeover.acquire(block=False):
+                break
+        self._holder_pid.value = self._pid
 
     def __exit__(self, *_: object) -> None:
+        self._holder_pid.value = 0
         self._lock.release()
+
+    def _parent_died_with_it(self) -> bool:
+        if self._pid == self._parent_pid or not _parent_is_gone(self._parent_pid):
+            return False
+        # A process killed between the lock and its record leaves 0.
+        return self._holder_pid.value in (0, self._parent_pid)
 
 
 class MultiprocessEmitter(SignalEmitter[T]):
@@ -221,12 +237,13 @@ class MultiprocessEmitter(SignalEmitter[T]):
                 'All data instances must have the same buffer size for a given channel.'
             )
 
+        # A time too large for the pipe raises here, before the last frame is touched.
+        pickled_time = _SharedTime.pickled(time)
         with self._lock:
-            # The time goes first: a time too large for the pipe raises before the frame is touched.
-            self._time_value.set(time)
-            # A kill in the copy leaves part of a frame, which no receiver may take for a new one.
+            # A kill in the copy leaves part of a time or of a frame, which no receiver may take for a new one.
             for up_value in self._up_values:
                 up_value.value = False
+            self._time_value.set(pickled_time)
             data.set_to_buffer(self._sm.buf)
             for up_value in self._up_values:
                 up_value.value = True
@@ -236,7 +253,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
     def _emit(self, data: T, time: Time):
         if isinstance(data, SignalError):
             with self._lock:
-                self._time_value.set(None)
+                self._time_value.clear()
                 self._emit_queue(data, time)
                 for error_flag in self._error_flags:
                     error_flag.value = True
