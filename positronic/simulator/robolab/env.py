@@ -17,8 +17,11 @@ The wire contract:
   success stays.
 - A clone that terminates freezes, with a zero action, on its verdict until the slowest clone of the batch ends, or
   until its slot resets alone into the batch (``reset_slot``), with the batch's task.
-- A subtask condition or final success condition that holds at the first surviving step of an episode counts only
-  after it fails once (``reset_credit``).
+- A chain of subtask conditions earns them in order, at most one new condition per step; a ``logical='all'`` list of
+  conditions is one chain. A subtask condition that holds at the first step of an episode counts toward the subtask
+  score only after it fails once (``subtask_credit``).
+- A final success condition that holds at the first surviving step of an episode counts only after it fails once
+  (``reset_credit``).
 - ``gt_state`` (``keys.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
   frame of ``_ENV_IN_WORLD``; rotation in the world frame) and whether the contact sensor of the robot's gripper label
   (``_gripper``) touches it; and RoboLab's progress through each condition chain of the current subtask.
@@ -42,6 +45,7 @@ import link_pose
 import numpy as np
 import protocol  # pyright: ignore[reportMissingImports]
 import reset_credit
+import subtask_credit
 import success_tail
 import telemetry
 import torch
@@ -264,14 +268,14 @@ class RobolabEnv(EnvProtocol):
         # None for a task without subtasks: RoboLab adds no term for it.
         self._subtask_recorder = self._env.recorder_manager.get_term(SubtaskCompletionRecorderTerm)
         if self._subtask_recorder is not None:
-            self._gate_reset_credit(self._subtask_recorder)
+            self._gate_subtask_credit(self._subtask_recorder)
 
-    def _gate_reset_credit(self, recorder: Any) -> None:
-        """Put ``reset_credit.ResetCredit`` on the subtask conditions of the task. The recorder steps the chain machines
-        in ``record_post_step``, so the credit observes each step there first. Each reset of the recorder's chain
-        machines, RoboLab's resets in place among them, starts the credit of those clones again."""
+    def _gate_subtask_credit(self, recorder: Any) -> None:
+        """Put ``subtask_credit.SubtaskCredit`` on the subtask conditions of the task. The recorder steps the chain
+        machines in ``record_post_step``, so the credit observes each step there first. Each reset of the recorder's
+        chain machines, RoboLab's resets in place among them, starts the credit of those clones again."""
         subtasks = {id(subtask): subtask for machine in recorder.subtask_state_machines for subtask in machine.subtasks}
-        credit = reset_credit.ResetCredit(self._num_envs, subtasks.values())
+        credit = subtask_credit.SubtaskCredit(self._num_envs, subtasks.values())
         record_post_step, reset = recorder.record_post_step, recorder.reset
 
         def observed_post_step() -> Any:
