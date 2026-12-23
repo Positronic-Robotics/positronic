@@ -70,9 +70,9 @@ function showNotPaired(shown) {
 }
 
 // One controller in a controller message: its position, its wxyz orientation, the value of each button and the number
-// of presses of each button since the page loaded
-export function controllerSample(position, orientation, buttons, presses) {
-  return { position, orientation, buttons, presses };
+// of presses of each button since the page loaded, with the prompt visible at its last press.
+export function controllerSample(position, orientation, buttons, presses, pressViews) {
+  return { position, orientation, buttons, presses, press_views: pressViews };
 }
 
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it

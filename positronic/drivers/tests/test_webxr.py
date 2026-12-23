@@ -266,6 +266,19 @@ def test_a_touch_answer_needs_a_source_image_number(image: Any):
         webxr.Touch('trial', 41, confirm_image=image)
 
 
+@pytest.mark.parametrize('views', [(1,) * 5, (True,) * 6, (-1,) * 6, (0.5,) * 6, ('1',) * 6])
+def test_a_page_needs_a_view_number_or_null_for_each_button(views: tuple[Any, ...]):
+    with pytest.raises(ValueError, match='view number'):
+        webxr.ControllerButtons((0.0,) * 6, (0,) * 6, press_views=views)
+
+
+def test_a_controller_message_keeps_the_view_shown_at_each_last_press():
+    sent = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 2, 0, 1), press_views=(None, None, None, 9, None, 7))
+    message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: sent})
+    _, buttons = webxr.parse_controller_message(json.loads(json.dumps(message)))
+    assert buttons[webxr.RIGHT] == sent
+
+
 @pytest.mark.parametrize('touch', [None, webxr.Touch('trial', 41, 20, 30), webxr.Touch('trial', None)])
 def test_a_controller_message_parses_back_to_its_poses_and_buttons(touch: webxr.Touch | None):
     pose = Transform3D(np.array([0.1, 1.0, -0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
@@ -1260,7 +1273,7 @@ async def _peer_of_page(
 async def _emit_frames(emitter: pimm.SignalEmitter, images: Iterator[np.ndarray]) -> None:
     """Emit each of ``images``, one each 20 ms."""
     for image in images:
-        emitter.emit(image)
+        emitter.emit(image, time=pimm.Time(**{webrtc.VIEW_IMAGE: 81, webrtc.VIEW_BUTTONS: 4}))
         await asyncio.sleep(0.02)
 
 
@@ -1358,7 +1371,9 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
     parsed = [service_message.validate_json(messages.get_nowait()) for _ in range(messages.qsize())]
     pongs = [message for message in parsed if isinstance(message, webrtc.Pong)]
     assert [pong.pong for pong in pongs] == [12.5] and pongs[0].service_ms > 0
-    sent = [message.frame for message in parsed if isinstance(message, webrtc.FrameSent)]
+    frames = [message for message in parsed if isinstance(message, webrtc.FrameSent)]
+    assert {(message.image, message.button_view) for message in frames} == {(81, 4)}
+    sent = [message.frame for message in frames]
     # The page finds the offset of the RTP timestamps: the one difference that each shown frame has with a sent time
     # One offset joins each received frame to a sent time. The decoder of aiortc rounds the RTP time by up to 1 tick.
     first, *others = rtp_times

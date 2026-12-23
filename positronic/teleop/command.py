@@ -21,7 +21,7 @@ import pimm
 import positronic.cfg.webxr
 from positronic import geom
 from positronic.drivers.roboarm.command import ControlModeType
-from positronic.drivers.webrtc import VIEW_IMAGE
+from positronic.drivers.webrtc import VIEW_BUTTONS, VIEW_IMAGE
 from positronic.drivers.webxr import Frontend, SessionMode, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
@@ -65,6 +65,9 @@ class PageState:
     paused: bool | None = None
     # The action of the next tap of B, including handback on a leader takeover.
     confirm_tap: Event | None = None
+    leader_takeover: bool = False
+    button_view: int = 0
+    approval_number: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -73,6 +76,12 @@ class PageState:
             del state['paused']
         if self.confirm_tap is None:
             del state['confirm_tap']
+        if not self.leader_takeover:
+            del state['leader_takeover']
+        if self.approval_number is None:
+            del state['approval_number']
+        if self.phase not in (Phase.READY_WAIT, Phase.RUNNING):
+            del state['button_view']
         return state
 
 
@@ -177,7 +186,8 @@ class _Bridge(pimm.ControlSystem):
             self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count}))
         else:
             view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
-            self.view.emit(view.image)
+            # A later state poll may show different controls. Stamp the prompt that this frame shows.
+            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count, VIEW_BUTTONS: view.button_view}))
         state, cameras = self._service.page_snapshot()
         page_state = PageState(
             state.phase,
@@ -196,6 +206,9 @@ class _Bridge(pimm.ControlSystem):
             image_count,
             state.paused,
             state.confirm_tap,
+            state.leader_takeover,
+            state.button_view,
+            state.approval_number,
         )
         self.page_state.emit(page_state.to_json())
 

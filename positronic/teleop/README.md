@@ -139,7 +139,11 @@ A real rig uses wall time.
 
 The service must see the press and release within 300 ms, or half the configured hold time if shorter.
 A release between that limit and a full hold does nothing. A full hold ends the trial without a handback.
-While an approval request waits, **B** means Yes and the stick means No. Neither ends the trial or hands back.
+While an approval request waits, **B** means Yes and the stick means No. Neither tap ends the trial or hands back.
+Wait for the new controls before pressing again. The headset uses the prompt on the displayed video frame.
+The phone in pose mode uses the prompt above the buttons. A press on the previous prompt cannot approve
+a new request, start the next trial or hand back. If the headset panel is hidden or the video timing is unavailable,
+show the panel and wait for live video before trying again. You can still hold the stick to give up.
 
 The headset shows who controls the arm. The rig can hold a command at a switch.
 During a pause, the manager keeps sending the fixed target and marks the steps with `policy.manager.hold`.
@@ -224,8 +228,9 @@ A or X. The service logs each change of the phase and of control, with its cause
 
 The phone is one controller, so a phone drives only a one-arm session. In a takeover, use pose tracking.
 The screen shows **Take over**, **Pause** or **Resume**. Use **Tap for model** to hand back,
-or hold it for the time shown to complete the task. A cancelled handback gesture stops the attempt. Touch mode cannot take over. In a one-arm session, the left controller
-drives no arm.
+or hold it for the time shown to complete the task. A cancelled handback gesture stops the attempt.
+For a leader takeover, the phone acts as the pedal. Hold the clutch to drive and keep hands off during alignment.
+Touch mode cannot take over. In a one-arm session, the left controller drives no arm.
 
 In an ordinary trial, the phone shows the phase above its buttons. It colours Control green while control is on and grey while it is
 off. The B button is labelled with what it does: Ready, or Complete while the trial runs. It pulses orange while the
@@ -343,10 +348,11 @@ the client stack. It carries two fields:
 | `control.waiting_help` | frame request | The JSON of the `WaitingHelp`: the `Help` that waits and its number `n`. It is absent while no request waits. |
 | `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`), `time` and the `n` of the request. The commands keep it as the reserved field `answer`. |
 
-The headset and touch video show the request. The buttons in the controls table answer it.
+The headset and touch video show the request. On the headset, use the buttons in the controls table.
 On touch, wait for a new camera image with the request. Tap **Complete** for Yes or **Give up** for No.
+In phone pose mode, check the request number before you tap **Yes** or **No**. The phone does not show the reason.
 An earlier press cannot answer the request, even if you hold the button.
-Phone pose tracking uses the same buttons. Its page does not show the reason for the request.
+
 The example below uses `--policy=.dagger` in MuJoCo with an ordinary helper session.
 With `takeover=True`, use **A** to pause and tap **B** to hand back in step 6.
 

@@ -285,6 +285,20 @@ class TestControlMap:
         assert controls.events(second, 1_000_000_000, hand_back=True) == []
         assert controls.events(second, 1_800_000_000, hand_back=True) == [Event.COMPLETE]
 
+    @pytest.mark.parametrize(
+        ('button', 'answer', 'end'), [(CONFIRM, Event.YES, Event.COMPLETE), (CANCEL, Event.NO, Event.GIVE_UP)]
+    )
+    def test_a_fresh_hold_after_an_answer_works_even_when_the_release_was_lost(
+        self, button: Control, answer: Event, end: Event
+    ):
+        controls = _map(hold_sec=1)
+        assert controls.events(_controls(button), 0, answers=True) == [answer]
+        second = _controls(button, presses={button: 2})
+        assert controls.events(second, 100_000_000, hand_back=True) == []
+        assert controls.events(second, 1_000_000_000, hand_back=True) == []
+        assert controls.events(second, 1_100_000_000, hand_back=True) == [end]
+        assert controls.events(second, 2_200_000_000, hand_back=True) == []
+
     def test_holding_complete_never_hands_back_first(self):
         controls = _map(hold_sec=1)
         assert controls.events(_controls(CONFIRM), 0, hand_back=True) == []
@@ -1963,6 +1977,9 @@ def test_a_leader_takeover_holds_the_arms_while_the_leaders_travel_to_them_and_a
         held = _drive_until(run, _held, obs=LEADER_OBS)
         for arm in (left, right):
             np.testing.assert_allclose(_joints(held, arm), FOLLOWER_JOINTS[arm])
+        hints = [line.text for line in leader_service.view_text().lines if isinstance(line, Badge)]
+        assert any('hands off' in text for text in hints)
+        assert all('move the leader' not in text for text in hints)
         # Each leader travels by its motors to its arm, and its arm follows it from there
         taken = _drive_until(run, lambda step: not _held(step), obs=LEADER_OBS)
         assert taken.outputs[CONTROL_SOURCE] == MANAGER
@@ -3334,6 +3351,113 @@ def test_a_pause_keeps_the_arm_through_an_approval_and_a_complete_hold(
     assert connection.frame(FRAME_REQUEST) == {END: PolicyEnd.COMPLETE.value}
 
 
+def test_the_headset_video_keeps_its_own_prompt_when_the_phone_poll_already_sees_the_next_request(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    view = service.view()
+    approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    connection.frame(approve)
+    monkeypatch.setattr(service, 'view', lambda camera, task: view)
+    bridge = command._Bridge(service)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    [(stamp, _)] = views.emitted
+    [(_, state)] = sent.emitted
+    assert stamp.get(command.VIEW_IMAGE) == service.shown_image_count()
+    assert stamp.get(command.VIEW_BUTTONS) == view.button_view
+    assert state['button_view'] != view.button_view
+    assert state['approval_number'] == 1 and state['confirm_tap'] == 'yes'
+    assert APPROVE.reason not in json.dumps(state)
+
+
+def test_only_a_fresh_ready_press_on_the_current_prompt_can_start_the_model(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    ready = service.view().button_view
+    _take(service, _buttons())
+    for count, view in enumerate((None, ready - 1, ready), start=1):
+        for b in (1, 0):
+            press = _buttons(b=b, presses={Button.B: count})
+            _take(service, replace(press, press_views=(view,) * len(press.values)))
+        if view != ready:
+            assert service.phase is Phase.READY_WAIT
+    connection.wait_open()
+    assert service.phase is Phase.RUNNING
+
+
+@pytest.mark.parametrize('button', [Button.B, Button.STICK])
+def test_only_a_press_on_the_current_request_can_answer_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], button: Button
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    hand_back = service.view().button_view
+    approve, again = (
+        {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=n).model_dump_json()} for n in (1, 2)
+    )
+    assert ANSWER not in connection.frame(approve)
+    first = service.view().button_view
+    assert first != hand_back
+    assert service.state().approval_number == 1
+
+    def tap(view: int | None, count: int) -> None:
+        counts = {Button.A: 1, button: count}
+        pressed = _buttons(b=float(button == Button.B), stick=float(button == Button.STICK), presses=counts)
+        for sample in (pressed, _buttons(presses=counts)):
+            _take(service, replace(sample, press_views=(view,) * len(sample.values)))
+
+    tap(hand_back, 1)
+    assert ANSWER not in connection.frame(approve)
+    assert ANSWER not in connection.frame(again)
+    second = service.view().button_view
+    assert second != first
+    tap(first, 2)
+    assert ANSWER not in connection.frame(again)
+    tap(None, 3)
+    assert ANSWER not in connection.frame(again)
+    tap(second, 4)
+    answer = AnswerPress.model_validate(connection.frame(again)[ANSWER])
+    assert answer.n == 2 and answer.answer is (HelpAnswer.YES if button is Button.B else HelpAnswer.NO)
+
+
+def test_a_second_quest_yes_on_the_old_overlay_cannot_hand_back_from_pause(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    _take(service, _buttons(presses={Button.A: 2}))
+    approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert connection.frame(approve)[HOLD] is True
+    yes = service.view().button_view
+
+    def tap(view: int | None, count: int) -> None:
+        for level in (1, 0):
+            sample = _buttons(b=level, presses={Button.A: 2, Button.B: count})
+            _take(service, replace(sample, press_views=(view,) * len(sample.values)))
+
+    tap(yes, 1)
+    assert AnswerPress.model_validate(connection.frame(approve)[ANSWER]).answer is HelpAnswer.YES
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    tap(yes, 2)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    tap(None, 3)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    tap(service.view().button_view, 4)
+    assert ACTION not in connection.frame(FRAME_REQUEST)
+    assert not service.state().paused
+
+
 def test_each_takeover_uses_the_grip_in_its_frame(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     assert connection.frame(FRAME_REQUEST) == {}
@@ -3633,6 +3757,8 @@ def test_the_phone_shows_only_the_selected_camera_and_counts_its_source_images(
         now[0] += 1
         next(loop)
     assert [state['shown_image_count'] for _, state in sent.emitted] == [1, 1, 1, 2]
+    assert [stamp.get(command.VIEW_IMAGE) for stamp, _ in views.emitted] == [1, 1, 1, 2]
+    assert all(stamp.get(command.VIEW_BUTTONS) is None for stamp, _ in views.emitted)
     for (_, view), image in zip(views.emitted, (exterior, exterior, wrist, wrist), strict=True):
         np.testing.assert_array_equal(view, image, 'the phone shows only the selected camera, with no headset prompts')
 
@@ -5230,6 +5356,36 @@ def test_a_script_too_slow_to_hand_back_refuses_the_takeover_before_ready(
 
 
 @pytest.mark.timeout(15)
+def test_ordinary_timing_cannot_start_the_model_on_a_leader_takeover(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., Any]
+):
+    connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    bridge = command._Bridge(leader_service)
+    sent = RecordingEmitter[dict]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+    bridge.controller_positions._bind(ManualCommandReceiver())
+    bridge.buttons._bind(ManualCommandReceiver())
+    stop = types.SimpleNamespace(value=False)
+    next(bridge.run(cast(pimm.SignalReceiver, stop), SystemClock()))
+    [(_, state)] = sent.emitted
+    assert state['leader_takeover'] is True
+    assert state['takeover'] is None and 'paused' not in state
+
+    class LeaderPage(_PagePassingASampleAtEachPoll):
+        def _answer_state(self, connection: ServerConnection, request: Request) -> Response | None:
+            if request.path == STATE_PATH:
+                return connection.respond(200, json.dumps(state))
+            return None
+
+    with LeaderPage(leader_service) as page, pytest.raises(RuntimeError, match='ordinary trial'):
+        SCRIPTED_HEADSET(page=page.url, trials=1)
+    assert leader_service.phase is Phase.READY_WAIT
+    leader_service.cancel_ready_wait()
+
+
+@pytest.mark.timeout(15)
 @pytest.mark.parametrize('handoffs', [0, 1])
 def test_the_script_refuses_a_takeover_without_pause_before_ready(service: TeleopService, handoffs: int):
     ready = command.PageState(
@@ -5326,7 +5482,8 @@ def test_the_pages_name_the_routes_the_page_state_fields_and_the_input_fields_of
     phone = Path(package_assets_path('assets/webxr_phone/index.html')).read_text()
     touch = Path(package_assets_path('assets/webxr_phone/touch.js')).read_text()
     routes_and_inputs = [STATE_PATH, INPUT_PATH, command.HEADSET_CAMERA, command.TEXT_ONLY, command.TASK_HIDDEN]
-    phone_only = {'touch_trial', 'touch_grip', 'shown_image_count'}
+    # Only the phone reads the button view from a poll. In VR it comes from the displayed video frame.
+    phone_only = {'touch_trial', 'touch_grip', 'shown_image_count', 'button_view'}
     contract = [*routes_and_inputs, *(command.PageState.__dataclass_fields__.keys() - phone_only), *Phase]
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
     assert all(f"'{name}'" in touch for name in (INPUT_PATH, command.HEADSET_CAMERA))
@@ -5540,10 +5697,87 @@ def test_phone_pose_controls_distinguish_a_pause_an_approval_and_a_handback():
     ends = ['Tap for model (hold 1.5 s to complete)', 'Give up (hold 1.5 s)']
     assert labels['driven'] == ['Operator selected', 'Pause', *ends]
     assert labels['paused'] == ['Correction paused', 'Resume', *ends]
+    assert labels['approval'][0] == 'Correction paused. Check the request before answering.'
     assert labels['approval'][2:] == ['Yes', 'No']
     assert labels['cancelled'] == [None]
     assert labels['locked'] == [True, False, True]
     assert labels['ordinary'][1:3] == ['Control (tap: on / off)', 'Complete (hold 1.5 s)']
+
+
+@needs_node
+def test_the_phone_names_the_start_and_the_held_clutch_of_a_leader_takeover():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {touch_trial: null, leader_takeover: true, phase: 'ready_wait'});
+        await poll();
+        const ready = get('phase').textContent;
+        Object.assign(state, {phase: 'running', control: false});
+        await poll();
+        const take = get('btnA').title;
+        Object.assign(state, {control: true, confirm_tap: 'hand_back'});
+        await poll();
+        console.log(JSON.stringify([ready, take, get('btnA').title, get('phase').textContent]));
+    """
+    )
+    ready, take, held, phase = _run_page_module('core.js', script, [])
+    assert ready == 'Ready starts the model'
+    assert take == 'Hold to take over' and held == 'Release to stop following'
+    assert 'hands off' in phase.lower()
+
+
+@needs_node
+def test_a_second_phone_tap_keeps_the_action_shown_at_press_even_if_the_next_poll_changes_it():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {
+          touch_trial: null, phase: 'running', paused: true, confirm_tap: 'hand_back', button_view: 8
+        });
+        await poll();
+        const view = {transform: {position: {x: 0, y: 1, z: 0}, orientation: {x: 0, y: 0, z: 0, w: 1}}};
+        const b = get('btnB');
+        const samples = [];
+        for (let pointerId = 1; pointerId <= 3; ++pointerId) {
+          b.onpointerdown({pointerId});
+          if (pointerId === 2) {
+            Object.assign(state, {confirm_tap: 'yes', button_view: 9, approval_number: 2});
+            await poll();
+          }
+          samples.push(poseFrame({view}).right);
+          b.onpointerup({pointerId, type: 'pointerup'});
+          samples.push(poseFrame({view}).right);
+        }
+        console.log(JSON.stringify([get('phase').textContent, samples]));
+    """
+    )
+    text, samples = _run_page_module('core.js', script, [])
+    assert text == 'Correction paused. Check request 2 before answering.'
+    views = []
+    for sample in samples:
+        _, buttons = webxr.parse_controller_message({'controllers': {RIGHT: sample, LEFT: None}})
+        frame = buttons[RIGHT]
+        assert frame is not None and frame.press_views is not None
+        views.append(frame.press_views[Button.B])
+    assert views == [8, 8, 8, 8, 9, 9]
+
+
+@needs_node
+def test_the_quest_keeps_the_view_of_each_press_even_when_it_cannot_send_a_pose_until_later():
+    script = """
+    const { PressCounter, countPresses } = await import(process.argv[1]);
+    const counters = { right: new PressCounter() };
+    const frame = (pressed, view) => {
+      const gamepad = {buttons: pressed.map(pressed => ({pressed}))};
+      const session = {inputSources: [{handedness: 'right', gamepad}]};
+      countPresses(session, counters, view);
+      return counters.right.pressViews;
+    };
+    console.log(JSON.stringify([
+      frame([false, true], 4), frame([true, true], 5), frame([false, false], 6), frame([true, false], null)
+    ]));
+    """
+    assert _run_page_module('press-count.js', script, []) == [[None, 4], [5, 4], [5, 4], [None, 4]]
 
 
 @needs_node
@@ -5629,6 +5863,23 @@ _PHONE = (
     };
 """
 )
+
+
+@needs_node
+def test_touch_keeps_the_stop_hold_visible_during_an_approval_even_when_the_video_stops():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({hold_sec: 1.5, confirm_tap: 'yes'});
+        const titles = () => [get('btnB').title, get('btnCancel').title];
+        const live = titles();
+        now += 2000;
+        await step({}, false);
+        console.log(JSON.stringify([live, titles()]));
+    """
+    )
+    assert _run_page_module('core.js', script, []) == [['Complete (hold 1.5 s)', 'Give up (hold 1.5 s)']] * 2
 
 
 @needs_node
@@ -6878,6 +7129,58 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     # The ended track of a closed connection gives the video one black frame, and the plane shows it until the next
     # connection sends a frame. With no stream, the plane keeps the last frame.
     assert _video_streams_at_each_close() == [None, None]
+
+
+@needs_node
+def test_the_video_keeps_the_prompt_on_the_displayed_frame_separate_from_the_camera_image():
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let show;
+    let channel;
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() { return channel = {}; }
+      createOffer() { return new Promise(() => {}); }
+      close() {}
+    };
+    const video = { requestVideoFrameCallback(callback) { show = callback; } };
+    const rtc = new WebRTCVideo({ isReady: true, iceServers: [], send() {} }, video, { open() {} });
+    const timing = rtc.timing;
+    const receive = data => channel.onmessage({data: JSON.stringify(data)});
+    const samples = [];
+    const sample = () => samples.push([timing.shownImage, timing.shownButtonView]);
+    const display = ticks => show(0, {presentationTime: performance.now(), rtpTimestamp: (ticks + 175) >>> 0});
+    receive({pong: performance.now(), service_ms: 10});
+    for (const frame of [650, 3400, 6345, 9100]) {
+      receive({frame, image: 81, button_view: 4});
+      display(frame);
+    }
+    sample();
+    receive({frame: 12200, image: 81, button_view: 5});
+    sample();
+    display(12200);
+    sample();
+    display(15501);
+    sample();
+    receive({frame: 15501, image: 82, button_view: 0});
+    sample();
+    receive({frame: 18111, image: 83});
+    display(18111);
+    sample();
+    rtc.close();
+    sample();
+    console.log(JSON.stringify(samples));
+    """
+    assert _run_page_module('webrtc-video.js', script, []) == [
+        [81, 4],
+        [81, 4],
+        [81, 5],
+        [None, None],
+        [82, 0],
+        [83, None],
+        [None, None],
+    ]
 
 
 def _video_report(selected: str | None) -> VideoReport:

@@ -116,6 +116,8 @@
       const buttons = new Array(8).fill(0.0);
       // The presses of each button since the page loaded
       const presses = new Array(8).fill(0);
+      const pressViews = new Array(buttons.length).fill(null);
+      let buttonView = null;
 
       // Gripper slider state
       let gripValue = 0.0;
@@ -162,6 +164,7 @@
       // The fields of the state object, as the server names them.
       const STATE_FIELD = {
         phase: 'phase', control: 'control', cameras: 'cameras', shown: 'shown', tracked: 'tracked',
+        leader: 'leader_takeover', buttonView: 'button_view', approval: 'approval_number',
         trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec', paused: 'paused', confirmTap: 'confirm_tap',
       };
       const CONFIRM_TAP = { yes: 'yes', handBack: 'hand_back' };
@@ -169,8 +172,10 @@
 
       function phaseText(state) {
         switch (state[STATE_FIELD.phase]) {
-          case PHASE.readyWait: return state[STATE_FIELD.paused] == null ? 'Human trial: tap Ready' : 'Ready starts the model';
-          case PHASE.running: return 'Task running: hold Complete for 1 s';
+          case PHASE.readyWait:
+            return state[STATE_FIELD.leader] || state[STATE_FIELD.paused] != null
+              ? 'Ready starts the model' : 'Human trial: tap Ready';
+          case PHASE.running: return 'Task running';
           case PHASE.ended: return 'Trial ended';
           default: return 'Waiting for a trial';
         }
@@ -193,6 +198,7 @@
         let shownPhase = null;
         function render(state) {
           const phase = state[STATE_FIELD.phase];
+          buttonView = state[STATE_FIELD.buttonView] ?? null;
           if (phase !== shownPhase && PHASES_THAT_OPEN_THE_GRIP.includes(phase)) setGrip(0.0);
           shownPhase = phase;
           phaseEl.textContent = phaseText(state);
@@ -208,7 +214,11 @@
             if (slider.inert) releaseSlider();
             hint.textContent = slider.inert ? (paused ? 'Resume to use the gripper.' : 'Take over to use the gripper.') : drag;
           }
-          if (correction) {
+          if (!touch && state[STATE_FIELD.leader]) {
+            if (running) phaseEl.textContent = 'Keep hands off while the leaders align.';
+            configs.control.label = control ? 'Release to stop following' : 'Hold to take over';
+            configs.control.status = '';
+          } else if (correction) {
             phaseEl.textContent = paused ? 'Correction paused' : control ? 'Operator selected' : 'Model selected';
             configs.control.label = paused ? 'Resume' : control ? 'Pause' : 'Take over';
             configs.control.status = '';
@@ -218,12 +228,17 @@
           }
           applyVisual('control');
           const tap = state[STATE_FIELD.confirmTap];
-          const approval = tap === CONFIRM_TAP.yes;
+          // The touch video shows the answer hint. Keep the stop hold visible if the video stalls.
+          const approval = !touch && tap === CONFIRM_TAP.yes;
           // Ready, Cancel, Yes and No send only a count. A delayed release after the
           // service advances the trial must not look like a tap for the model.
           configs.trial.countOnly = configs.cancel.countOnly = approval || !running;
           const handBack = tap === CONFIRM_TAP.handBack;
-          if (approval) phaseEl.textContent += '. Check the request before answering.';
+          if (approval) {
+            const number = state[STATE_FIELD.approval];
+            const request = number == null ? 'the request' : `request ${number}`;
+            phaseEl.textContent = `${phaseEl.textContent.replace(/\.$/, '')}. Check ${request} before answering.`;
+          }
           configs.cancel.label = approval ? 'No' : running ? 'Give up' : 'Cancel';
           configs.cancel.status = approval ? '' : holdTime;
           applyVisual('cancel');
@@ -286,7 +301,10 @@
           pressed[name] = value;
           const config = configs[name];
           buttons[config.idx] = value && (touch || !config.countOnly) ? 1.0 : 0.0;
-          if (value) presses[config.idx] += 1;
+          if (value) {
+            presses[config.idx] += 1;
+            pressViews[config.idx] = buttonView;
+          }
           applyVisual(name);
         };
 
@@ -322,7 +340,9 @@
         const q = view.transform.orientation;
         const controllers = {
           left: null,
-          right: controllerSample([p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice()),
+          right: controllerSample(
+            [p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice(), pressViews.slice(),
+          ),
         };
         return controllers;
       }

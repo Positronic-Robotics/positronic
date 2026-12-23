@@ -229,7 +229,7 @@ def _press_until(
 
 def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> None:
     def awaits_ready(state: PageState) -> bool:
-        if state.takeover is not None or state.paused is not None:
+        if state.leader_takeover or state.takeover is not None or state.paused is not None:
             raise RuntimeError('Expected an ordinary trial. Use --handoffs for a takeover')
         return state.phase is Phase.READY_WAIT
 

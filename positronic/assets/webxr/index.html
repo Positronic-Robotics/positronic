@@ -94,6 +94,7 @@
           phase: 'phase', control: 'control', cameras: 'cameras', live: 'live', shown: 'shown', chosen: 'chosen',
           tracked: 'tracked', takeover: 'takeover', paused: 'paused', confirmTap: 'confirm_tap',
           holdSec: 'hold_sec', validUntil: 'valid_until', stereo: 'stereo',
+          leader: 'leader_takeover', approval: 'approval_number',
         };
         // The fields of an input: the camera of the headset, a name or null for the camera of the session; whether
         // the view comes with no camera image, so that the clear panel shows only the text; and whether it comes with
@@ -228,6 +229,7 @@
               const buttons = bendQuestTrigger(values, inputSource.profiles);
               controllers[inputSource.handedness] = controllerSample(
                 [pos.x, pos.y, pos.z], [orient.w, orient.x, orient.y, orient.z], buttons, presses[inputSource.handedness],
+                pressCounters[inputSource.handedness].pressViews,
               );
               const axesGroup = controllerAxes[inputSource.handedness];
               if (axesGroup) {
@@ -288,6 +290,13 @@
           if (!Array.isArray(names)) return;
           const phase = document.getElementById('phase');
           phase.textContent = state[STATE_FIELD.paused] ? 'Correction paused' : PHASE_TEXT[state[STATE_FIELD.phase]] || '';
+          if (state[STATE_FIELD.phase] === PHASE.readyWait &&
+              (state[STATE_FIELD.leader] || state[STATE_FIELD.paused] != null)) {
+            phase.textContent = 'Ready starts the model';
+          }
+          if (state[STATE_FIELD.approval] != null) {
+            phase.textContent += ` · Check request ${state[STATE_FIELD.approval]} in the headset`;
+          }
           phase.dataset.phase = state[STATE_FIELD.phase] || '';
           const live = state[STATE_FIELD.live] || [];
           const shown = state[STATE_FIELD.shown];
@@ -400,7 +409,11 @@
         xrApp = startXRApp({
           onInit,
           onFrame,
-          onEveryFrame: ({ session }) => countPresses(session, pressCounters),
+          onEveryFrame: ({ session }) => {
+            // The poll can be newer than the overlay. Bind the press to the frame actually displayed.
+            const view = videoPlayer?.mode === PANEL_MODE.HIDDEN ? null : videoPlayer?.rtc?.timing?.shownButtonView;
+            return countPresses(session, pressCounters, view);
+          },
           onMessage: (session, message) => buzzes.take(session, message),
           controllerChannel,
         });
