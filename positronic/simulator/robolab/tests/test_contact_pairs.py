@@ -72,7 +72,7 @@ def _env_cfg(success: _Term, subtasks: list[_Subtask] | None = None) -> Any:
     )
 
 
-def _pairs_left(env_cfg: Any) -> set[str]:
+def _remove_unread_and_list_pairs(env_cfg: Any) -> set[str]:
     contact_pairs.remove_unread(env_cfg)
     return {name for name in vars(env_cfg.scene) if '__' in name and not name.startswith('gripper__')}
 
@@ -94,7 +94,7 @@ def _pairs_left(env_cfg: Any) -> set[str]:
     ],
 )
 def test_the_pairs_that_one_check_names_stay(success: _Term, left: set[str]):
-    assert _pairs_left(_env_cfg(success)) == left
+    assert _remove_unread_and_list_pairs(_env_cfg(success)) == left
 
 
 def test_the_pairs_of_a_subtask_condition_stay_beside_those_of_the_success_check():
@@ -103,14 +103,14 @@ def test_the_pairs_of_a_subtask_condition_stay_beside_those_of_the_success_check
         _Term(object_in_container, {'object': 'cube', 'container': 'bin'}), [_Subtask({'lizard': [(condition, 1.0)]})]
     )
 
-    assert _pairs_left(env_cfg) == {'bin__cube', 'table__lizard'}
+    assert _remove_unread_and_list_pairs(env_cfg) == {'bin__cube', 'table__lizard'}
 
 
 def test_the_gripper_sensors_and_the_other_scene_fields_stay():
     env_cfg = _env_cfg(_Term(object_in_container, {'object': 'cube', 'container': 'bin'}))
     before = dict(vars(env_cfg.scene))
 
-    pairs = _pairs_left(env_cfg)
+    pairs = _remove_unread_and_list_pairs(env_cfg)
 
     kept = {name for name in before if name.startswith('gripper__')} | {'num_envs'} | pairs
     assert vars(env_cfg.scene) == {name: before[name] for name in before if name in kept}
@@ -125,4 +125,4 @@ def test_the_gripper_sensors_and_the_other_scene_fields_stay():
     ],
 )
 def test_every_pair_stays_when_a_check_does_not_name_the_objects_it_reads(success: _Term):
-    assert len(_pairs_left(_env_cfg(success))) == 6
+    assert len(_remove_unread_and_list_pairs(_env_cfg(success))) == 6

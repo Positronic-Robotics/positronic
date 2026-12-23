@@ -16,7 +16,7 @@ from typing import Any
 
 # The modules whose checks read only pairs of the objects in their arguments, or no contact. A module below one of
 # them counts too.
-_KNOWN_CHECKS = ('robolab.core.task.conditionals', 'isaaclab.envs.mdp')
+_KNOWN_CHECK_MODULES = ('robolab.core.task.conditionals', 'isaaclab.envs.mdp')
 
 
 def _checks(env_cfg: Any) -> Iterator[tuple[Callable[..., Any], Mapping[str, Any]]]:
@@ -46,7 +46,7 @@ def _names(value: Any) -> Iterator[str]:
 
 def _states_its_reads(check: Callable[..., Any], arguments: Mapping[str, Any]) -> bool:
     """Whether the ``arguments`` of ``check`` name every object whose contact it reads."""
-    if not any(check.__module__ == known or check.__module__.startswith(f'{known}.') for known in _KNOWN_CHECKS):
+    if not any(check.__module__ == known or check.__module__.startswith(f'{known}.') for known in _KNOWN_CHECK_MODULES):
         return False
     # A counting check of ``conditionals`` with ``object=None``, its default, counts every contact object.
     counted = signature(check).parameters.get('object')
