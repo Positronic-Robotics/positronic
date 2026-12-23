@@ -17,6 +17,9 @@
 - A teleop session can name its input with the session parameter `teleop_input`: `HEADSET` or `LEADERS`. A session that names none uses the input of the service, as before. The service refuses a session that names an input that it does not take
 - `positronic teleop --input_per_session=True` takes the headset and the leader arms in one service. Each session picks its input with `teleop_input`, and a session that names none uses the headset. The leaders take the controls from the pedal or the keys of the window ([teleop](../positronic/teleop/README.md#the-headset-and-leader-arms-in-one-service))
 
+### Drivers
+- A Trossen leader arm (`TrossenLeader`) travels by its motors to rest at the end of its context, before it goes idle. Before, it went idle where it was, and an arm that did not rest fell. A leader that is not at rest after the time of the travel and 2 s goes idle, and the log says that it can fall
+
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
 - An episode can record a camera that the policy does not observe, wired through `Eval.privileged`. A `CameraFrame` gives each of its outputs as a signal, such as the color image and its 16-bit depth. Before, such a camera ended the episode with an error. A camera that is only recorded and does not get ready no longer fails the ask: the harness logs the error, runs the episode without the camera and asks it to repair between episodes. The policy gets the meta of the cameras that it observes only, and `positronic.offboard.replay_episode` leaves recording-only inputs out of what it sends

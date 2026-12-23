@@ -8,7 +8,10 @@ import numpy as np
 import pytest
 import trossen_arm  # pyright: ignore[reportMissingImports]
 
+from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS
+from positronic.drivers.roboarm.trossen import leader as leader_module
 from positronic.drivers.roboarm.trossen.leader import TRAVEL_PEAK_ACCEL, TRAVEL_PEAK_SPEED, TrossenLeader
+from positronic.drivers.roboarm.trossen.pace import MIN_MOVE_TIME_S
 from positronic.teleop.leader import LeaderReading
 
 HZ = 500
@@ -38,6 +41,8 @@ class FakeLeader:
         self.friction_writes: list[float] = []
         # Each `set_all_positions`: the goal of the seven joints and the goal time
         self.travels: list[tuple[list[float], float]] = []
+        # Whether an arm that travels is at once at the goal of the travel
+        self.arrives = True
 
     def configure(self, model: Any, end_effector: Any, ip: str, clear_error: bool, timeout: float) -> None:
         assert end_effector is trossen_arm.StandardEndEffector.wxai_v0_leader
@@ -54,6 +59,8 @@ class FakeLeader:
     def set_all_positions(self, goal_positions: list[float], goal_time: float, blocking: bool) -> None:
         assert self.modes[-1] is trossen_arm.Mode.position and not blocking
         self.travels.append((list(goal_positions), goal_time))
+        if self.arrives:
+            self.positions = np.array(goal_positions, dtype=float)
 
     def get_joint_characteristics(self) -> list[Any]:
         return self.friction
@@ -249,3 +256,40 @@ def test_a_leader_that_cannot_be_freed_closes_the_controller():
         _leader(arm).__enter__()
     assert arm.modes[-1] is trossen_arm.Mode.idle
     assert arm.cleaned_up
+
+
+def test_the_exit_drives_the_leader_to_rest_before_it_sets_the_arm_idle(caplog: pytest.LogCaptureFixture):
+    arm = FakeLeader()
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+    goal, _ = arm.travels[-1]
+    np.testing.assert_allclose(goal, [*TROSSEN_REST_JOINTS, OPEN_M])
+    rest_at = arm.modes.index(trossen_arm.Mode.position)
+    assert arm.modes[rest_at + 1 :] == [trossen_arm.Mode.idle]
+    assert 'is at rest' in caplog.text
+    assert arm.cleaned_up
+
+
+def test_a_leader_that_does_not_come_to_rest_goes_idle_after_the_travel_time_and_says_that_it_can_fall(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setattr(leader_module, 'REST_MARGIN_S', 0.1)
+    arm = FakeLeader()
+    arm.positions, arm.arrives = np.append(np.full(6, 0.2), OPEN_M), False
+    with _leader(arm) as leader:
+        _until(lambda: leader.reading() is not None)
+        started = time.monotonic()
+    waited = time.monotonic() - started
+    assert MIN_MOVE_TIME_S <= waited < MIN_MOVE_TIME_S + 3.0
+    assert arm.modes[-1] is trossen_arm.Mode.idle
+    assert '0.20 rad from rest, and it can fall when it goes idle' in caplog.text
+
+
+def test_a_leader_with_no_reading_goes_idle_with_no_travel(caplog: pytest.LogCaptureFixture):
+    arm = FakeLeader()
+    arm.raises = trossen_arm.RuntimeError('down')
+    with _leader(arm):
+        pass
+    assert arm.travels == []
+    assert arm.modes[-1] is trossen_arm.Mode.idle
+    assert 'gave no reading, so it does not travel to rest' in caplog.text

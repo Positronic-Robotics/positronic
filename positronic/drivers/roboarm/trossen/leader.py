@@ -29,6 +29,7 @@ from positronic.drivers import vendor_import
 from positronic.teleop.leader import LeaderReading
 
 from ..guard import clip_to_range
+from ..models import TROSSEN_REST_JOINTS
 from ..motion import quintic_time
 from .pace import MIN_MOVE_TIME_S
 
@@ -55,6 +56,10 @@ _COMPLAIN_EVERY_S = 5.0
 # travels toward the hands of the operator, so it travels slower than a move of a follower.
 TRAVEL_PEAK_SPEED = 0.5
 TRAVEL_PEAK_ACCEL = 1.0
+# A leader is at rest when each joint is this near to rest
+REST_TOLERANCE_RAD = 0.05
+# The time that the exit waits for the travel to rest, past the time of the travel
+REST_MARGIN_S = 2.0
 
 
 def _configure(driver: trossen_arm.TrossenArmDriver, ip: IPv4Address, timeout_s: float) -> None:
@@ -80,8 +85,8 @@ def _connect(ip: IPv4Address) -> trossen_arm.TrossenArmDriver:
 class TrossenLeader:
     """One WidowX AI arm that a person moves by hand, as a ``LeaderArm``.
 
-    The context opens the controller and frees the arm. Its exit sets the arm idle, where the arm falls unless it
-    rests, and closes the controller.
+    The context opens the controller and frees the arm. Its exit drives the arm to rest, then sets it idle and closes
+    the controller. The controller holds the arm only at rest, so an idle arm anywhere else falls.
     """
 
     joint_count = _ARM_JOINTS
@@ -147,11 +152,33 @@ class TrossenLeader:
             )
             self._thread.start()
             exits.callback(self._join)
+            exits.callback(self._go_to_rest)
             self._exits = exits.pop_all()
         return self
 
     def __exit__(self, *exc: object) -> None:
         self._exits.close()
+
+    def _go_to_rest(self) -> None:
+        """Drive the arm to rest, and wait until it is there, or for the time of the travel and ``REST_MARGIN_S``."""
+        if self._reading is None:
+            logger.error(f'The leader at {self._ip} gave no reading, so it does not travel to rest')
+            return
+        self.travel_to(TROSSEN_REST_JOINTS)
+        travel_s = max(MIN_MOVE_TIME_S, quintic_time(self._rest_gap(), TRAVEL_PEAK_SPEED, TRAVEL_PEAK_ACCEL))
+        deadline = max(time.monotonic(), self._travel_ends) + travel_s + REST_MARGIN_S
+        while (gap := self._rest_gap()) > REST_TOLERANCE_RAD and time.monotonic() < deadline:
+            time.sleep(self._period_s)
+        if gap > REST_TOLERANCE_RAD:
+            logger.error(f'The leader at {self._ip} is {gap:.2f} rad from rest, and it can fall when it goes idle')
+        else:
+            logger.info(f'The leader at {self._ip} is at rest')
+
+    def _rest_gap(self) -> float:
+        """The largest joint distance in radians of the last reading from rest."""
+        reading = self._reading
+        assert reading is not None
+        return float(np.max(np.abs(reading.joints - TROSSEN_REST_JOINTS)))
 
     def _join(self) -> None:
         self._stop.set()
