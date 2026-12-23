@@ -26,7 +26,7 @@ from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import COMMAND_EMITTED_WALL, HARNESS_STEP, REQUESTED_JOINTS
 from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka, models
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox, shared_box
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
@@ -4536,7 +4536,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
         collision_coeff=3.0,
         max_reference_speed=0.5,
         max_gripper_point_speed=None,
-        guard=Guard(attachments=(CAMERA,)),
+        guard=Guard(attachments=(CAMERA,), gripper_hulls=True),
     )
     [meta] = [data for _, data in _start_run(world, driver).arm_meta.emitted]
 
@@ -4558,6 +4558,7 @@ def test_an_episode_keeps_the_settings_that_the_arm_runs_with_from_the_arm_meta(
     assert static[roboarm_keys.COLLISION_THRESHOLDS]['lower_force_threshold_acceleration'] == [30.0] * 6
     assert (static[roboarm_keys.MAX_REFERENCE_SPEED], static[roboarm_keys.MAX_GRIPPER_POINT_SPEED]) == (0.5, None)
     assert static[roboarm_keys.CLIP_SELF_COLLISION] is True
+    assert static[roboarm_keys.GRIPPER_HULLS] is True
     assert static[roboarm_keys.ATTACHMENTS] == [
         {
             'name': 'camera',
@@ -4580,6 +4581,15 @@ def test_an_arm_with_no_load_and_no_guard_sends_the_zero_load_that_it_runs_with_
     assert franka.Load(**meta[roboarm_keys.LOAD]) == arm.load
     assert meta[roboarm_keys.COLLISION_THRESHOLDS]['upper_torque_threshold_nominal'] == [40.0] * 7
     assert (meta[roboarm_keys.CLIP_SELF_COLLISION], meta[roboarm_keys.ATTACHMENTS]) == (False, [])
+    assert meta[roboarm_keys.GRIPPER_HULLS] is False
+
+
+def test_the_meta_of_a_guard_that_does_not_name_the_gripper_shape_states_the_capsules(
+    desk: FakeDesk, world: pimm.World
+):
+    [meta] = [data for _, data in _start_run(world, _driver(FakeArm(PARK), guard=Guard())).arm_meta.emitted]
+
+    assert meta[roboarm_keys.GRIPPER_HULLS] is False
 
 
 class _BuiltArm:
@@ -4675,6 +4685,20 @@ def test_a_guard_with_no_box_gives_the_arm_no_box(monkeypatch):
     assert built.kwargs['workspace_bounds'] is None
     assert built.kwargs['clip_joint_targets_self_collision'] is False
     assert built.kwargs['arm_model'] is not None
+
+
+@needs_arm_model
+def test_a_side_meets_the_gripper_at_its_capsules_unless_the_guard_turns_the_hulls_on(monkeypatch: pytest.MonkeyPatch):
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    desk = shared_box(WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)}))
+    hand_down = np.array([0.0, 0.4, 0.0, -2.2, 0.0, 2.6, 0.0])  # the gripper is the lowest part
+
+    def lowest(guard: Guard) -> float:
+        model = _built_arm(monkeypatch, guard=guard).kwargs['arm_model']
+        return min(row.distance for row in sk.guard(model, desk).distances(hand_down, opening=1.0).planes)
+
+    assert lowest(Guard(gripper_hulls=True)) - lowest(Guard()) == pytest.approx(0.019, abs=0.001)
 
 
 @needs_arm_model

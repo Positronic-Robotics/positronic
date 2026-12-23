@@ -6,6 +6,7 @@ from typing import Annotated, Self
 from platform_client.enums import BillingMode, BillingRole, BillingState
 from platform_client.ids import INT64_MAX as INT64_MAX
 from platform_client.ids import OrgSlug, PackageId, PurchaseId, SubmissionId, UserId
+from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field, model_validator
 
@@ -102,6 +103,14 @@ class RequestBilling(BaseModel):
         if self.mode is BillingMode.packaged and self.state is not BillingState.settled:
             raise ValueError('a packaged request holds no credits')
         return self
+
+
+class Charge(BaseModel):
+    """The credit units of one run: `held_units` on hold now, and `charged_units` charged. A correction can make each
+    one negative."""
+
+    held_units: int
+    charged_units: int
 
 
 class CreditBalance(BaseModel):
@@ -201,3 +210,62 @@ class CreditExpiry(BaseModel):
     """`billing.credits.expiry`. `expiring` is None for an organization with no available credits."""
 
     expiring: ExpiringCredits | None
+
+
+class CreditPrice(BaseModel):
+    """The price of one credit in minor units of `currency`, and the limits of one purchase in whole credits."""
+
+    unit_amount_minor: int
+    currency: str
+    min_credits: int
+    max_credits: int
+    default_credits: int
+
+
+class RigRates(BaseModel):
+    """A rig episode costs `episode_units`, plus its duration at the hourly rate. The duration rounds up to
+    `duration_rounding_sec`."""
+
+    episode_units: CreditUnits
+    units_per_hour: CreditUnits
+    duration_rounding_sec: int
+
+
+class SimPrice(BaseModel):  # NOLINT(dup_struct): a published price; a Tariff has a version that binds its rates
+    """A simulator episode costs `episode_units`, plus its simulated time at the rate of a minute. The time rounds up to
+    `duration_rounding_sec`."""
+
+    episode_units: CreditUnits
+    minute_units: CreditUnits
+    duration_rounding_sec: int
+
+
+class SimPriceLine(BaseModel):
+    """The price on one simulator. `hosting` is `hosted` for a policy that the platform serves, and `own_server` for a
+    policy on the server of the caller."""
+
+    simulator: str
+    hosting: str
+    price: SimPrice
+
+
+class SimExample(BaseModel):
+    """The most that one full run of `eval` costs: each episode at its limit of simulated time."""
+
+    eval: EvalRef
+    simulator: str
+    hosting: str
+    episodes: int
+    sim_seconds: float
+    credit_units: CreditUnits
+
+
+class Pricing(BaseModel):
+    """`pricing.get` — each rate in credit units, of which one credit has `units_per_credit`. `credit_price` is None
+    while a personal organization can buy no credits. `rig` is None, and `sim` empty, while no price is published."""
+
+    units_per_credit: int
+    credit_price: CreditPrice | None
+    rig: RigRates | None
+    sim: list[SimPriceLine]
+    sim_examples: list[SimExample]

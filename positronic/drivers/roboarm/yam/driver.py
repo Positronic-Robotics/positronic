@@ -57,7 +57,7 @@ from ..heat import (
     open_between_holds,
     overheat_fault,
 )
-from ..idle_park import IdleTimer, ParkingArm, serve_then_park
+from ..idle_park import IdleTimer, ParkingArm, serve_then_park, stops_idle_park
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
@@ -2027,9 +2027,9 @@ class Robot(ParkingArm):
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
-            idle_park_off = not self.idle_park_on.value
+            park_on = self.idle_park_on.value
             arm.servo_on = self.servo_on.value
-            if serving.parking is not None and (grip is not None or asked is not None or idle_park_off):
+            if serving.parking is not None and stops_idle_park(park_on, grip, asked):
                 serving.parking.close()
                 serving.parking = None
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
@@ -2037,7 +2037,7 @@ class Robot(ParkingArm):
             if grip is not None:
                 serving.grip_target = grip
                 serving.idle.commanded(clock.now())
-            if idle_park_off:
+            if not park_on:
                 serving.idle.switched_off(clock.now())
             return asked, receipt, arm.observations()[_JOINT_POS]
 
