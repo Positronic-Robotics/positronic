@@ -18,6 +18,7 @@
 - `PlatformClient.list_submissions()` takes `search`, `status`, `kind` and `order`, and `list_purchases()` takes `order`. `positronic eval list` takes `--search`, `--status`, `--kind` and `--newest-first`, and `positronic account credits list-purchases` takes `--newest-first`. A row of `submissions.list` carries `phase`, what the run does now, `filed_by` and `charge`, and `positronic eval status` prints them. `PlatformClient.pricing()` and `positronic account credits pricing` read the public price list. `positronic-platform-client` goes to 0.47.79
 
 ### Datasets
+- A Franka inference recording can now include the joint angles the driver requested for a streamed command. [Match the request](../positronic/drivers/recording/README.md#joint-requests-from-the-franka-driver) to the original command by its exact emission time. The guard can still change the target. The policy receives no new observation
 - `GstH264Encoder` converts each RGB frame to the raw format of its `gst-launch-1.0` process with `cv2.cvtColor`, not with a numpy copy of each channel. The process reads the same bytes, and the conversion takes less CPU time
 - A signal writer keeps the times of its unwritten rows in int64 arrays, not in lists of Python integers. A full pass of the garbage collector stops each thread of the process. It visited each of these times, so it took longer as an episode went on. Now it does not visit them, and the write of a chunk does not convert each time from a Python integer. The files that the writers write do not change
 

@@ -101,7 +101,8 @@ class CommandReceipt:
 
     read_ns: int  # epoch nanoseconds, the bound a span takes
     sync: bool
-    age_ms: float | None  # from the emit to the read; a call carries no emit time
+    emitted_wall_ns: int | None  # the command's monotonic emission time, absent on a call
+    _read_wall_ns: int = field(default_factory=time.monotonic_ns, init=False, repr=False)
     _recorded: bool = field(default=False, init=False, repr=False)
 
     def applied(self) -> None:
@@ -115,8 +116,8 @@ class CommandReceipt:
         if not telemetry.enabled(telemetry.Level.STEP):
             return
         attrs: dict[str, bool | float] = {ATTR_COMMAND_SYNC: self.sync}
-        if self.age_ms is not None:
-            attrs[ATTR_COMMAND_AGE_MS] = self.age_ms
+        if self.emitted_wall_ns is not None:
+            attrs[ATTR_COMMAND_AGE_MS] = (self._read_wall_ns - self.emitted_wall_ns) / 1e6
         telemetry.record_span(SPAN_DRIVER_COMMAND, self.read_ns, time.time_ns(), telemetry.Level.STEP, **attrs)
 
 
@@ -180,9 +181,9 @@ class Moves(Generic[T]):
         A call comes first, because a signal holds only its latest value and a setpoint read in the same tick
         would be lost. A device a move already owns is asked for nothing.
         """
-        request, age_ms = (None, None) if self.busy else self._read_request()
+        request, emitted_wall_ns = (None, None) if self.busy else self._read_request()
         sync = isinstance(request, pimm.calls.Call)
-        self._receipt = None if request is None else CommandReceipt(time.time_ns(), sync, age_ms)
+        self._receipt = None if request is None else CommandReceipt(time.time_ns(), sync, emitted_wall_ns)
         return request
 
     def take(self) -> CommandReceipt | None:
@@ -191,14 +192,13 @@ class Moves(Generic[T]):
         receipt, self._receipt = self._receipt, None
         return receipt
 
-    def _read_request(self) -> tuple[pimm.calls.Call[T, MoveStatus] | T | None, float | None]:
-        """The waiting call, else the new setpoint with its age in milliseconds since its emit."""
+    def _read_request(self) -> tuple[pimm.calls.Call[T, MoveStatus] | T | None, int | None]:
+        """The waiting call, else the new setpoint with its emission time."""
         if (call := next(self._sync_move.incoming(), None)) is not None:
             return call, None
         if (msg := pimm.read_updated(self._async_move)) is None:
             return None, None
-        emitted = msg.time.get(EMITTED_WALL)  # every clock stamps this timeline from the host monotonic clock
-        return pimm.message_value(msg), None if emitted is None else (time.monotonic_ns() - emitted) / 1e6
+        return pimm.message_value(msg), msg.time.get(EMITTED_WALL)
 
     def resumed(self, now: float) -> None:
         """The driver loop runs again at ``now``, after it gave control back to the world."""
