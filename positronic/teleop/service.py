@@ -671,7 +671,6 @@ class TeleopService:
         both = leader_control_names is not None
         # With no headset, the leaders stay open from the start to the stop of the service
         self._leaders_per_session = both
-        self.leader_link = LeaderLink(self.leaders, leader_hold_sec if both else None) if self.leaders else None
         if self.leaders and not both and self._new_contact_sense is not None:
             raise ValueError('the contact buzz needs a controller in the hand, and leader arms drive this service')
         check_finite_positive(meet_rad, 'meet_rad')
@@ -825,6 +824,8 @@ class TeleopService:
         self._wire: WebsocketWire | None = None
         self._server: ModelServer | None = None
         self._thread: threading.Thread | None = None
+        # Last, since its owner thread runs from here on
+        self.leader_link = LeaderLink(self.leaders, leader_hold_sec if both else None) if self.leaders else None
 
     @staticmethod
     def _prepare_private_directory(directory: Path) -> None:

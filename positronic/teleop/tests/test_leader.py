@@ -443,6 +443,22 @@ def test_a_free_that_fails_keeps_the_link_held_and_in_the_log(caplog: pytest.Log
     assert arms['left'].closes == 1
 
 
+def test_a_free_that_fails_for_one_leader_still_frees_the_others():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    arms['right'].at_rest = False
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.open()
+
+    def no_answer(joints: np.ndarray | None) -> None:
+        raise ConnectionError('no answer')
+
+    arms['left'].travel_to = no_answer
+    link.release()
+    _until(lambda: arms['right'].travels == [None])
+    _until(lambda: link.state is LinkState.HELD)
+    link.close()
+
+
 def test_a_slow_log_handler_does_not_hold_up_a_caller_that_does_not_wait():
     arms: dict[str | None, _Arm] = {'left': _Arm()}
     link = LeaderLink(arms, hold_sec=60.0)

@@ -131,6 +131,10 @@ def travel_to_rest(
         time.sleep(poll_s)
 
 
+# The name of the owner thread of a `LeaderLink`
+LINK_THREAD_NAME = 'teleop-leader-link'
+
+
 class LinkState(StrEnum):
     """The state of the connection of the leader arms (`LeaderLink`)."""
 
@@ -191,7 +195,7 @@ class LeaderLink:
         # that has stopped
         self._sending = threading.Lock()
         self._stopped = False
-        self._owner = threading.Thread(target=self._own, name='teleop-leader-link', daemon=True)
+        self._owner = threading.Thread(target=self._own, name=LINK_THREAD_NAME, daemon=True)
         self._owner.start()
 
     def open(self) -> None:
@@ -324,11 +328,15 @@ class LeaderLink:
                 self._set(LinkState.CLOSED)
             return
         logger.error('A leader arm is not at rest, so the leader arms stay held. The next release tries again')
-        try:
-            for leader in self._leaders.values():
+        failures: list[Exception] = []
+        for leader in self._leaders.values():
+            try:
                 leader.travel_to(None)
-        finally:
-            self._set(LinkState.HELD)
+            except Exception as error:
+                failures.append(error)
+        self._set(LinkState.HELD)
+        if failures:
+            raise ExceptionGroup('A leader arm is not free', failures)
 
 
 class LeaderFollow:

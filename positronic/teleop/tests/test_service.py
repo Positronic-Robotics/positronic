@@ -95,7 +95,7 @@ from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import CONTROLLER_AXES, OperatorPosition, Tracker
 from positronic.teleop.controls import Control, ControlSample
-from positronic.teleop.leader import LeaderReading, LinkState, RestOutcome
+from positronic.teleop.leader import LINK_THREAD_NAME, LeaderReading, LinkState, RestOutcome
 from positronic.teleop.protocol import VIEW_SIZE, TeleopInput, session_query
 from positronic.teleop.service import (
     HEADSET_LAYOUT,
@@ -2411,6 +2411,18 @@ def test_leader_control_names_need_leader_arms_and_a_confirm(socket_path: Path, 
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leader_control_names=LEADER_PEDALS)
     with pytest.raises(ValueError, match='leader_control_names must name confirm'):
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, leader_control_names={})
+
+
+def test_a_service_that_refuses_its_settings_leaves_no_leader_thread(
+    socket_path: Path, leaders: dict[str | None, _Leader]
+):
+    def link_threads() -> int:
+        return sum(thread.name == LINK_THREAD_NAME for thread in threading.enumerate())
+
+    before = link_threads()
+    with pytest.raises(ValueError, match='meet_rad'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, meet_rad=0.0)
+    assert link_threads() == before
 
 
 def test_a_service_with_both_inputs_takes_the_contact_buzz_for_the_headset(
