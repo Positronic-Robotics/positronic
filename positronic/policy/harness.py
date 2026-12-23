@@ -757,6 +757,17 @@ class Harness(pimm.ControlSystem):
         if driver_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = driver_ms
 
+    def _number_camera_outputs(self, values: dict[str, Any]) -> None:
+        """Give each image from one grab the same number. An independent port advances on its own."""
+        self._camera_delivery += 1
+        for image in tuple(values):
+            if keys.camera_of(image) is None:
+                continue
+            delivery = keys.camera_delivery(image)
+            if delivery in values:
+                raise ValueError(f'The camera output {delivery!r} is reserved for the delivery number')
+            values[delivery] = self._camera_delivery
+
     def _sample(
         self,
         step_ms: dict[str, float] | None = None,
@@ -783,15 +794,10 @@ class Harness(pimm.ControlSystem):
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
                     values = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
-                    if is_frame:
-                        # The camera can deliver identical images at the same simulation time.
-                        delivery = keys.camera_output(name, keys.DELIVERY)
-                        if delivery in values:
-                            raise ValueError(f'The camera output {delivery!r} is reserved for the delivery number')
-                        self._camera_delivery += 1
-                        values[delivery] = self._camera_delivery
-                        if emitted_ns is not None:
-                            self._frame_ns_by_signal[name] = emitted_ns
+                    if keys.camera_of(name) is not None:
+                        self._number_camera_outputs(values)
+                    if is_frame and emitted_ns is not None:
+                        self._frame_ns_by_signal[name] = emitted_ns
                     self._obs_by_signal[name] = values
         if self._writer is not None:
             for name, receiver in self.privileged.items():

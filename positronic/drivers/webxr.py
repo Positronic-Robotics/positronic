@@ -852,13 +852,15 @@ class WebXR(pimm.ControlSystem):
             except Exception as e:
                 logger.error(f'WebSocket error: {e}')
             finally:
-                await peer.close()
-                if phone_connected:
-                    # A receiver may see the new phone before it reads the release. Count that loss too.
-                    self.tracking_losses[RIGHT] += 1
-                    self.controller_positions.emit({LEFT: None, RIGHT: None})
-                    self.buttons.emit({LEFT: None, RIGHT: None})
-                    phone_connected = False
+                try:
+                    await peer.close()
+                finally:
+                    if phone_connected:
+                        # A receiver may see the new phone before it reads the release. Count that loss too.
+                        self.tracking_losses[RIGHT] += 1
+                        self.controller_positions.emit({LEFT: None, RIGHT: None})
+                        self.buttons.emit({LEFT: None, RIGHT: None})
+                        phone_connected = False
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
         files = None

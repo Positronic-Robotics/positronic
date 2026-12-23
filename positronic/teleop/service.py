@@ -63,7 +63,7 @@ from positronic.policy.control import CONTROL_GRIP, CONTROL_WAITING_HELP
 from positronic.policy.dagger import HOLD
 from positronic.policy.help import AnswerPress, HelpAnswer, HelpKind, WaitingHelp
 from positronic.policy.keys import END
-from positronic.policy.needs import observations_entry
+from positronic.policy.needs import Needs, needs_entry
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_nonnegative, check_finite_positive
@@ -652,7 +652,6 @@ class TeleopService:
         # The images of the shown camera that the service took. A new one changes the view.
         self._shown_image_count = 0
         self._touch_trial: str | None = None
-        self._touch_ready_settings: SessionParams | None = None
         self._touch_grip: float | None = None
         self._touch_after = self._shown_image_count
         # The cameras that the session of this trial sends, from the wait for Ready on
@@ -1067,7 +1066,6 @@ class TeleopService:
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._deliveries.clear()
         self._touch_trial = None
-        self._touch_ready_settings = None
         self._touch_grip = None
         self._touch_after = self._shown_image_count
         self._hand_filters, self._follows = {}, {}
@@ -1605,8 +1603,6 @@ class TeleopService:
             self._forget_what_expired()
             if self._resumable_until is None or settings.takeover:
                 return ResumeOutcome.NO_DROPPED_TRIAL
-            if self._touch_ready_settings is not None and settings != self._touch_ready_settings:
-                return ResumeOutcome.NO_DROPPED_TRIAL
             self._resumable_until, self._trial_cameras = None, settings.cameras
             self._headset_camera, self._stereo_camera = settings.headset_camera, settings.stereo_camera
             self._remote = settings.remote
@@ -1655,8 +1651,6 @@ class TeleopService:
                 self._follows = {arm: LeaderFollow(self._meet_rad) for arm in settings.arms.value}
             elif ready is ReadyAnswer.READY:
                 self._set_phase(Phase.RUNNING, 'B: Ready')
-                if self._touch_trial is not None:
-                    self._touch_ready_settings = settings
                 self._trackers = {
                     arm: Tracker(settings.operator(), self.controller_axes) for arm in settings.arms.value
                 }
@@ -2063,19 +2057,15 @@ class TeleopService:
         with self._locked():
             if self._phase is Phase.HEADS_UP:
                 return
-            if self._phase is Phase.RUNNING and self._frames == 1 and not (self._takeover or self._leader_takeover):
+            if (
+                self._phase is Phase.RUNNING
+                and self._frames == 1
+                and not (self._takeover or self._leader_takeover or self._touch_trial)
+            ):
                 self._resumable_until = time.monotonic() + self.RESUME_LIMIT_SEC
                 self._log(f'The session ended. A new session can resume the trial for {self.RESUME_LIMIT_SEC} s')
                 return
             self._clear_trial('the session ended')
-
-
-def _delivery_key(name: str) -> str:
-    """The delivery of the camera that supplies an image or one of its outputs."""
-    camera = keys.camera_of(name)
-    if camera is None:
-        raise ValueError(f'Touch needs a camera or a camera output, got {name!r}')
-    return keys.camera_output(camera, keys.DELIVERY)
 
 
 class TeleopSession(Session):
@@ -2091,16 +2081,15 @@ class TeleopSession(Session):
         # Each H.264 frame must reach the decoder in the order the client encoded it.
         license = service.intervention_license
         metadata: dict[str, Any] = {}
-        if settings.takeover:
+        touch = service.state().touch_trial is not None
+        if settings.takeover or touch:
             metadata[LIVE_FRAME_TIMEOUT_S] = service.silence_limit
-            if license is not None:
-                metadata[policy_keys.LICENSE] = license
+        if settings.takeover and license is not None:
+            metadata[policy_keys.LICENSE] = license
         super().__init__(client_stack, max_in_flight=1, metadata=metadata)
         self._service = service
         self._cameras = settings.cameras
-        self._deliveries = (
-            {name: _delivery_key(name) for name in self._cameras} if service.state().touch_trial is not None else {}
-        )
+        self._deliveries = {name: keys.camera_delivery(name) for name in self._cameras} if touch else {}
         self._on_close = on_close
         # The decoder of each camera stream, for a client that sends H.264
         self._decoders = {} if settings.video_bitrate is None else {name: AnnexBDecoder() for name in settings.cameras}
@@ -2218,15 +2207,19 @@ class TeleopModel(Model):
             image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.LINEAR)
         )
         if touch:
-            deliveries = [_delivery_key(name) for name in settings.cameras]
+            deliveries = tuple(keys.camera_delivery(name) for name in settings.cameras)
             fields = SelectObservationFields({name: name for name in deliveries})
-            observation &= Metadata(observations_entry(deliveries)) | fields
+            # The phone integrates motion while its clutch is down. It cannot run in the background as a manager.
+            needs = Needs(observations=deliveries, pause_while_not_driving=True)
+            observation &= Metadata(needs_entry(needs)) | fields
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand() & HelpFields()) | images
         if control_mode is not None:
             codec = SetControlMode(control_mode) | codec
-        return Sequential(EndOnField(), HoldLatestCommands(fps, synchronous=settings.takeover), codec).to_spec()
+        return Sequential(
+            EndOnField(), HoldLatestCommands(fps, synchronous=settings.takeover or touch), codec
+        ).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
         if self._open:

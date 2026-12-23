@@ -208,6 +208,15 @@ def camera_of(name: str) -> str | None:
     return camera if is_camera(camera) and _is_output_name(output) else None
 
 
+def camera_delivery(image: str) -> str:
+    """The delivery number of the message that supplied this image, including an independently read output."""
+    camera = camera_of(image)
+    if camera is None:
+        raise ValueError(f'Touch needs a camera or a camera output, got {image!r}')
+    output = DELIVERY if camera == image else f'{DELIVERY}_{image.rpartition(".")[2]}'
+    return camera_output(camera, output)
+
+
 def travels_on_ask(name: str) -> bool:
     """Whether a remote server gets the observation ``name`` only where its needs name it: an output or the meta of a
     camera."""

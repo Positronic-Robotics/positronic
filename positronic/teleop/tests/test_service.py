@@ -3422,6 +3422,55 @@ def _touch_ready(service: TeleopService) -> str:
     return trial
 
 
+def test_the_default_dagger_manager_cannot_use_phone_touch(
+    service: TeleopService, socket_path: Path, runtime: Executor
+):
+    service.station_cameras = (keys.EXTERIOR_IMAGE,)
+    policy = Dagger(_AsksForHelp(TAKEOVER), _policy(socket_path))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ready = pool.submit(_touch_ready, service)
+        with pytest.raises(ValueError, match='manager.*pause_while_not_driving'):
+            runtime.start(policy).close()
+        ready.result()
+    _until_cleared(service)
+
+
+def test_a_delayed_touch_reply_cannot_reach_the_arm(
+    service: TeleopService, socket_path: Path, runtime: Executor, monkeypatch: pytest.MonkeyPatch
+):
+    # Delay the reply after the service computes an actual pose and grip. No previous step may play while waiting.
+    camera = keys.EXTERIOR_IMAGE
+    service.silence_limit = 0.3
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ready = pool.submit(_touch_ready, service)
+        run = runtime.start(_policy(socket_path, cameras=[camera]))
+        trial = ready.result()
+    obs = {**OBS, keys.camera_output(camera, keys.DELIVERY): 1}
+    try:
+        _drive_until(run, lambda _: service.shown_image_count() > 0, obs=obs)
+        touch = webxr.Touch(trial, service.shown_image_count())
+        _take(service, replace(_buttons(a=1), touch=touch))
+        _drive_until(run, _is_move, obs=obs)
+        send = service.next_frame
+        held = threading.Event()
+
+        def delayed(observation: dict[str, Any]) -> dict[str, Any]:
+            commands = send(observation)
+            if ACTION in commands:
+                held.set()
+                time.sleep(0.6)
+            return commands
+
+        monkeypatch.setattr(service, 'next_frame', delayed)
+        _take(service, replace(_buttons(trigger=1.0), touch=touch))
+        time.sleep(0.05)
+        with pytest.raises(TimeoutError, match='No inference response'):
+            run.send(obs)
+        assert held.is_set()
+    finally:
+        run.close()
+
+
 @pytest.mark.parametrize('bitrate', [None, 1_000_000], ids=['jpeg', 'h264'])
 @pytest.mark.parametrize('secondary', [False, True], ids=['primary', 'right-eye'])
 def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
@@ -3442,7 +3491,8 @@ def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
             yield {
                 **OBS,
                 **{name: image.copy() for name in cameras if name != exterior},
-                keys.camera_output(wrist, keys.DELIVERY): delivery,
+                keys.camera_delivery(wrist): n,
+                keys.camera_delivery(shown): delivery,
                 keys.camera_output(exterior, keys.DELIVERY): n,
             }
 
@@ -3540,25 +3590,10 @@ def test_a_stale_touch_sample_stops_the_arm_and_grip_until_a_fresh_control_press
     assert connection.frame(frame)[ACTION][-1] == pytest.approx(0.0)
 
 
-def test_a_dropped_touch_trial_resumes_with_the_same_settings(
-    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
-):
-    query = session_query(operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
-    first = connect(socket_path, query)
-    trial = _touch_ready(service)
-    camera = keys.EXTERIOR_IMAGE
-    frame = {**FRAME_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
-    assert first.frame(frame) == {}
-    first.close()
-    resumed = connect(socket_path, query)
-    resumed.wait_open()
-    assert service.state().touch_trial == trial
-    assert resumed.frame(frame) == {}
-
-
 @pytest.mark.parametrize(
     'params',
     [
+        {},
         {'operator_position': None},
         {'operator_position': 'BACK'},
         {'arms': 'BIMANUAL'},
@@ -3566,12 +3601,13 @@ def test_a_dropped_touch_trial_resumes_with_the_same_settings(
         {'cameras': [keys.WRIST_IMAGE]},
     ],
 )
-def test_a_dropped_touch_trial_requires_ready_again_for_different_settings(
+def test_a_dropped_touch_trial_always_requires_ready_again(
     service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], params: dict[str, Any]
 ):
     old = connect(socket_path)
     trial = _touch_ready(service)
     assert old.frame(FRAME_REQUEST) == {}
+    assert old.session.metadata[LIVE_FRAME_TIMEOUT_S] <= service.silence_limit
     old.close()
     new = connect(socket_path, session_query(**params))
     _until(lambda: new.opening.done() or service.phase is Phase.READY_WAIT, 'the next session')
@@ -3674,7 +3710,7 @@ def _stereo_pair(left: int, right: int) -> np.ndarray:
     return np.hstack([np.full((240, 320, 3), (120, 120, level), np.uint8) for level in (left, right)])
 
 
-@pytest.mark.parametrize('failure', ['stack', 'decoder', 'resume'])
+@pytest.mark.parametrize('failure', ['stack', 'decoder', 'reconnect'])
 def test_failed_touch_setup_releases_the_stereo_feed_and_accepts_the_next_trial(
     service: TeleopService,
     socket_path: Path,
@@ -3686,18 +3722,20 @@ def test_failed_touch_setup_releases_the_stereo_feed_and_accepts_the_next_trial(
     service.take_stereo(camera, _stereo_pair(200, 100), 90.0)
     bitrate = 1_000_000 if failure == 'decoder' else None
     query = session_query(cameras=[camera], stereo_camera=camera, video_bitrate=bitrate)
-    trial = None
-    if failure == 'resume':
+    previous = None
+    if failure == 'reconnect':
         first = connect(socket_path, query)
-        trial = _touch_ready(service)
+        previous = _touch_ready(service)
         frame = {**FRAME_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
         assert first.frame(frame) == {}
         first.close()
+        _until_cleared(service)
+        service.take_stereo(camera, _stereo_pair(200, 100), 90.0)
     target, name = (service_module, 'AnnexBDecoder') if failure == 'decoder' else (TeleopModel, 'client_stack')
     with patch.object(target, name, side_effect=ValueError('cannot prepare the trial')):
         failed = connect(socket_path, query)
-        if trial is None:
-            trial = _touch_ready(service)
+        trial = _touch_ready(service)
+        assert trial != previous
         with pytest.raises(RuntimeError, match='cannot prepare the trial'):
             failed.wait_open()
     assert service.phase is Phase.IDLE
@@ -5199,6 +5237,28 @@ def test_touch_sends_the_image_at_each_button_press_even_when_the_video_advances
 
 
 @needs_node
+def test_control_ignores_a_tap_on_an_unmatched_frame_even_if_timing_arrives_before_the_next_tick():
+    result = _run_page_module(
+        'core.js',
+        _PHONE
+        + """
+        await start();
+        const frame = now * 90 + 5;
+        paint(now, {presentationTime: now, rtpTimestamp: frame + 12345});
+        get('btnA').onpointerdown(point(2, 0));
+        get('btnA').onpointerup(point(2, 0));
+        timing({frame, image: 2});
+        const recovered = await step({shown_image_count: 2});
+        get('btnA').onpointerdown(point(3, 0));
+        const pressed = await step({shown_image_count: 3});
+        console.log(JSON.stringify([recovered, pressed]));
+        """,
+        [],
+    )
+    assert [s['presses'][Button.A] for s in result] == [0, 1]
+
+
+@needs_node
 def test_a_give_up_press_during_a_video_stall_cannot_answer_when_video_recovers_before_the_next_sample():
     result = _run_page_module(
         'core.js',
@@ -5335,6 +5395,26 @@ def test_a_second_finger_changes_the_grip_while_the_first_steers():
 
 
 @needs_node
+def test_tilt_without_an_orientation_at_the_press_waits_for_another_hold():
+    result = _run_page_module(
+        'core.js',
+        _PHONE
+        + """
+        await start();
+        await step({control: true});
+        get('tilt').onpointerdown(point(1, 0));
+        for (const gamma of [25, 0]) {
+          window.dispatchEvent(Object.assign(new Event('deviceorientation'), {beta: 20, gamma}));
+        }
+        const sample = await step();
+        console.log(JSON.stringify(sample.position));
+        """,
+        [],
+    )
+    assert result == [0, 0, 0]
+
+
+@needs_node
 def test_tilt_uses_the_angle_of_each_hold_as_neutral_and_stops_on_release():
     script = (
         _PHONE
@@ -5342,23 +5422,25 @@ def test_tilt_uses_the_angle_of_each_hold_as_neutral_and_stops_on_release():
         await start();
         await step({control: true});
         const tilt = gamma => window.dispatchEvent(Object.assign(new Event('deviceorientation'), {beta: 20, gamma}));
-        get('tilt').onpointerdown(point(1, 0));
         tilt(10);
+        get('tilt').onpointerdown(point(1, 0));
         const neutral = await step();
         tilt(30);
-        const moved = await step();
+        const moved = await step({shown_image_count: 2});
+        tilt(10);
+        const back = await step({shown_image_count: 3});
         get('tilt').onpointerup(point(1, 0));
         tilt(40);
         const stopped = await step();
         get('tilt').onpointerdown(point(2, 0));
         tilt(40);
-        const next = await step({shown_image_count: 2});
-        console.log(JSON.stringify([neutral, moved, stopped, next].map(s => s.position)));
+        const next = await step({shown_image_count: 4});
+        console.log(JSON.stringify([neutral, moved, back, stopped, next].map(s => s.position)));
     """
     )
-    neutral, moved, stopped, next_hold = _run_page_module('core.js', script, [])
+    neutral, moved, back, stopped, next_hold = _run_page_module('core.js', script, [])
     assert neutral == [0, 0, 0]
-    assert moved[0] > 0 and moved == stopped == next_hold
+    assert moved[0] > 0 and moved == back == stopped == next_hold
 
 
 @needs_node

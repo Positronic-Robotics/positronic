@@ -240,7 +240,7 @@ only the user at the screen has the sound output.
 ### Touch controls on a phone
 
 Use touch for ordinary single-arm teleoperation with a clutch and a camera.
-Touch cannot drive a takeover, leader arms or a session in UMI mode. The browser needs WebRTC and video frame callbacks.
+Touch cannot drive DAgger, leader arms or a session in UMI mode. The browser needs WebRTC and video frame callbacks.
 Open the phone URL with its pairing key. Tap **Use touch controls**, then **Ready** when the trial starts.
 
 1. Wait for video. Tap **Control**.
@@ -250,12 +250,15 @@ Open the phone URL with its pairing key. Tap **Use touch controls**, then **Read
 
 For tilt steering, tap **Enable tilt** if shown. Allow motion access. Your browser can require trusted HTTPS.
 At a comfortable angle, press and hold **Hold to tilt**. Tilt from that angle to move. Release to stop.
+If the phone has no recent angle, release the button, move the phone slightly and hold again.
 Both steering methods keep the gripper orientation fixed.
 
 Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
 Delayed touch samples also release the arm and grip, even if samples continue to arrive.
 If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
 Wait for live video and tap **Control** to resume. Reload the page to switch back to pose tracking.
+The robot waits for each touch reply up to the service silence limit. If that connection drops, start a new trial.
+The phone integrates motion while Control is on. It cannot wait in the background as a DAgger manager.
 
 ### Control mode
 

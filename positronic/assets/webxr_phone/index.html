@@ -241,13 +241,10 @@
         };
 
         const setPressed = (name, value) => {
-          if (pressed[name] === value) return;
+          if (pressed[name] === value || (value && touch && !touch.press(name))) return;
           pressed[name] = value;
           buttons[configs[name].idx] = value ? 1.0 : 0.0;
-          if (value) {
-            presses[configs[name].idx] += 1;
-            touch?.press(name);
-          }
+          if (value) presses[configs[name].idx] += 1;
           applyVisual(name);
         };
 

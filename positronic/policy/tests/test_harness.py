@@ -2347,6 +2347,24 @@ def _camera_frame(grab: int) -> CameraFrame:
     return CameraFrame.lazy_init_outputs(np.full((2, 4, 3), grab, np.uint8), outputs, None)
 
 
+def test_an_independent_camera_output_keeps_its_delivery_when_only_the_primary_updates():
+    primary = keys.EXTERIOR_IMAGE
+    right = keys.camera_output(primary, keys.RIGHT_VIEW)
+    image = np.zeros((2, 4, 3), dtype=np.uint8)
+    with _episode_ports(observed=(primary, right)) as h:
+        h.observation.emit(1)
+        h.device_observations[primary].emit(image)
+        h.device_observations[right].emit(image)
+        first = h.harness.read_obs(frozenset(), {})
+        h.device_observations[primary].emit(image)
+        second = h.harness.read_obs(frozenset(), {})
+        h.device_observations[right].emit(image)
+        third = h.harness.read_obs(frozenset(), {})
+    main_id, right_id = keys.camera_delivery(primary), keys.camera_delivery(right)
+    assert first[main_id] < second[main_id] == third[main_id]
+    assert first[right_id] == second[right_id] < third[right_id]
+
+
 def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamps_them_with_one_time():
     class EveryTenMs(Policy):
         def __init__(self) -> None:
@@ -2373,6 +2391,8 @@ def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamp
 
     outputs = (keys.RIGHT_VIEW, OTHER_OUTPUT)
     names = (keys.EXTERIOR_IMAGE, *(keys.camera_output(keys.EXTERIOR_IMAGE, output) for output in outputs))
+    for obs in policy.observations:
+        assert len({obs[keys.camera_delivery(name)] for name in names}) == 1
     grabs = [[obs[name] for name in names] for obs in policy.observations]
     layout = [((2, 4, 3), np.uint8), ((1, 2, 3), np.uint8), ((3,), np.uint16)]
     assert [[(array.shape, array.dtype) for array in grab] for grab in grabs] == [layout] * 4

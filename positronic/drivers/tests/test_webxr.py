@@ -334,7 +334,17 @@ def _sample(x: float, sent_ms: float | None = None) -> str:
     return json.dumps(webxr.controller_message(pose, {webxr.RIGHT: RELEASED}, sent_ms))
 
 
-def test_one_phone_controls_until_it_disconnects_and_sends_a_release(world: pimm.World):
+@pytest.mark.parametrize('failed_signal', [False, True])
+def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch, failed_signal: bool
+):
+    if failed_signal:
+
+        async def failed_send(*args: object, **kwargs: object) -> None:
+            raise OSError('phone left while sending the ICE servers')
+
+        monkeypatch.setattr(webxr.WebSocket, 'send_json', failed_send)
+
     served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY)
     positions, buttons = RecordingEmitter(), RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)

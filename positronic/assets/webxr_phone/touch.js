@@ -67,8 +67,13 @@ export function startTouch({ signaling, sendControllers }, controls) {
   // A press count can first arrive in a later sample, after the picture changed.
   function press(name) {
     const image = sending === 'controls' ? liveImage(performance.now()) : null;
+    if (name === 'control' && image === null) {
+      if (driving) interrupt();
+      return false;
+    }
     if (name === 'trial') answerImages.confirm_image = image;
     if (name === 'cancel') answerImages.cancel_image = image;
+    return true;
   }
 
   const position = [0, 0, 0], speed = [0, 0, 0];
@@ -86,24 +91,31 @@ export function startTouch({ signaling, sendControllers }, controls) {
   const heights = ['up', 'down'].map((id, index) => hold(get(id), () => {
     speed[1] = index === 0 ? 1 : -1;
   }, null, () => { speed[1] = 0; }));
-  let neutral = null, tiltedAt = -Infinity;
+  let angle = null, neutral = null, tiltedAt = -Infinity;
   const releaseTilt = hold(tilt, () => {
     releasePad();
+    if (!angle || performance.now() - tiltedAt > 500) {
+      tilt.textContent = 'Move phone, then hold again';
+      return;
+    }
+    neutral = angle;
     tilt.setAttribute('aria-pressed', 'true');
-    tiltedAt = performance.now();
   }, null, () => {
     neutral = null;
     tilt.setAttribute('aria-pressed', 'false');
     steer(0, 0);
   });
   window.addEventListener('deviceorientation', event => {
-    if (tilt.getAttribute('aria-pressed') !== 'true') return;
-    const vector = gravity(event);
-    if (!vector) return;
+    angle = gravity(event);
+    if (!angle) {
+      if (neutral) releaseTilt();
+      return;
+    }
     tiltedAt = performance.now();
-    neutral ??= vector;
+    if (tilt.textContent === 'Move phone, then hold again') tilt.textContent = 'Hold to tilt';
+    if (!neutral) return;
     const curve = x => Math.sign(x) * Math.max(0, Math.abs(x) - 0.025) / 0.24;
-    steer(curve(vector[0] - neutral[0]), curve(vector[2] * neutral[1] - vector[1] * neutral[2]));
+    steer(curve(angle[0] - neutral[0]), curve(angle[2] * neutral[1] - angle[1] * neutral[2]));
   });
   const pressTilt = tilt.onpointerdown;
   const orientation = window.DeviceOrientationEvent;
@@ -164,6 +176,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
     }
   }
   function interrupt() {
+    angle = null;
     enableMotion(false);
     releaseAll();
     // A sent sample can be lost. Its count must not press Control after the release.
