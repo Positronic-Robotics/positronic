@@ -21,7 +21,7 @@ import time
 import types
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import aioice
 import aioice.ice
@@ -188,9 +188,10 @@ def test_the_headset_server_logs_through_the_process_handlers():
         assert root.handlers == handlers
 
 
-def test_the_phone_page_is_served_at_the_root():
+def test_the_phone_serves_the_page_and_touch_controls():
     with _served_webxr(Frontend.PHONE) as base:
-        assert httpx.get(base + '/', timeout=1.0).status_code == 200
+        for route in ('/', '/touch.js', '/touch.css', '/webrtc-video.js'):
+            assert httpx.get(base + route, timeout=1.0).status_code == 200
 
 
 @pytest.mark.parametrize(('preset', 'session'), [(cfg_webxr.oculus, 'immersive-ar'), (cfg_webxr.psvr2, 'immersive-vr')])
@@ -259,9 +260,16 @@ def test_the_page_input_emits_each_object_that_a_paired_page_posts_and_refuses_a
     assert [data for _, data in inputs.emitted] == [{'headset_camera': keys.WRIST_IMAGE}, {'x': 1}]
 
 
-def test_a_controller_message_parses_back_to_its_poses_and_buttons():
+@pytest.mark.parametrize('image', ['1', 1.5, -1, True])
+def test_a_touch_answer_needs_a_source_image_number(image: Any):
+    with pytest.raises(ValueError, match='A touch image must be'):
+        webxr.Touch('trial', 41, confirm_image=image)
+
+
+@pytest.mark.parametrize('touch', [None, webxr.Touch('trial', 41, 20, 30), webxr.Touch('trial', None)])
+def test_a_controller_message_parses_back_to_its_poses_and_buttons(touch: webxr.Touch | None):
     pose = Transform3D(np.array([0.1, 1.0, -0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
-    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2)
+    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2, touch=touch)
     message = webxr.controller_message({webxr.RIGHT: pose}, {webxr.RIGHT: sent})
     positions, buttons = webxr.parse_controller_message(json.loads(json.dumps(message)))
     assert positions[webxr.LEFT] is None and buttons[webxr.LEFT] is None
@@ -324,6 +332,46 @@ def _sample(x: float, sent_ms: float | None = None) -> str:
     """A page message of a right controller at ``x`` along x of the headset, sent at ``sent_ms``, or now."""
     pose = {webxr.RIGHT: Transform3D([x, 0, 0])}
     return json.dumps(webxr.controller_message(pose, {webxr.RIGHT: RELEASED}, sent_ms))
+
+
+@pytest.mark.parametrize('failed_signal', [False, True])
+def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch, failed_signal: bool
+):
+    if failed_signal:
+
+        async def failed_send(*args: object, **kwargs: object) -> None:
+            raise OSError('phone left while sending the ICE servers')
+
+        monkeypatch.setattr(webxr.WebSocket, 'send_json', failed_send)
+
+    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        url = base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED
+        with ws_client.connect(url) as first:
+            first.send(_sample(1.0))
+            with ws_client.connect(url) as second, pytest.raises(ws_exceptions.ConnectionClosed) as closed:
+                second.recv(timeout=5)
+            assert closed.value.rcvd is not None and closed.value.rcvd.code == webxr.PHONE_BUSY_CODE
+            first.send(_sample(2.0))
+        deadline = time.monotonic() + 5
+        while len(buttons.emitted) < 3:
+            assert time.monotonic() < deadline, 'the disconnected phone did not release control'
+            time.sleep(0.01)
+        with ws_client.connect(url) as replacement:
+            replacement.send(_sample(3.0))
+    assert [None if (pose := v[webxr.RIGHT]) is None else pose.translation[0] for _, v in positions.emitted] == [
+        1.0,
+        2.0,
+        None,
+        3.0,
+        None,
+    ]
+    assert buttons.emitted[2][1][webxr.RIGHT] is None
+    assert buttons.emitted[3][1][webxr.RIGHT].losses == 1
 
 
 def _assert_closed_as_not_paired(url: str) -> None:
@@ -984,7 +1032,8 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
     seen = []
     for count, sent_ms, received_ms in zip(counts, sent, received, strict=True):
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, count, 0))
-        right = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)[webxr.RIGHT]
+        counted, _ = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)
+        right = counted[webxr.RIGHT]
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
@@ -1038,6 +1087,32 @@ class _ManualClock:
 
     def __call__(self) -> float:
         return self.now
+
+
+@pytest.mark.parametrize('socket_path', [True, False], ids=['socket', 'channel'])
+def test_a_stale_touch_stream_loses_tracking_once_and_discards_the_press_during_the_delay(
+    world: pimm.World, socket_path: bool
+):
+    served = WebXR(port=0, frontend=Frontend.PHONE, stale_limit=0.05)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    clock = _ManualClock()
+    stream = webxr._ControllerStream(served, clock)
+    messages = [(0, 0, 0), (33, 1, 0), (66, 2, 0), (99, 3, 1), (240, 3, 1), (300, 4, 1)]
+    for i, (sent_ms, count, losses) in enumerate(messages):
+        clock.now = i * 0.06
+        state = webxr.ControllerButtons((1.0,) * 6, (0, 0, 0, 0, count, 0), losses, webxr.Touch('trial', 1))
+        message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: state}, sent_ms)
+        if socket_path:
+            stream.take_from_socket(message)
+        else:
+            stream.take_from_channel(json.dumps(message))
+    assert [sample[webxr.RIGHT] is None for _, sample in positions.emitted] == [False, False, True, True, False, False]
+    assert [
+        None if (right := sample[webxr.RIGHT]) is None else (right.presses[4], right.losses)
+        for _, sample in buttons.emitted
+    ] == [(0, 0), (1, 0), None, None, (0, 2), (1, 2)]
 
 
 def _arrival_lines(caplog: pytest.LogCaptureFixture) -> list[str]:

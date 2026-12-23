@@ -1,3 +1,4 @@
+import copy
 import gc
 import logging
 import multiprocessing as mp
@@ -18,6 +19,7 @@ from multiprocessing.context import SpawnProcess
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest import mock
 from unittest.mock import Mock
 
 import psutil
@@ -43,7 +45,14 @@ from pimm.core import (
 )
 from pimm.logging import LOG_LEVEL_ENV
 from pimm.shared_memory import SMCompliant
-from pimm.tests.sigterm_probe import CHILD_PID_FILE, POLL_WITHOUT_SLEEP, SHUT_DOWN_FILE
+from pimm.tests.sigterm_probe import (
+    CHILD_PID_FILE,
+    KILLED_IN_A_READ,
+    KILLED_IN_A_TIME_WRITE,
+    KILLED_IN_AN_EMIT,
+    POLL_WITHOUT_SLEEP,
+    SHUT_DOWN_FILE,
+)
 from pimm.tests.testing import MockClock
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD, Time
 from pimm.utils import map as pimm_map
@@ -58,6 +67,7 @@ from pimm.world import (
     VirtualClock,
     World,
     _bg_wrapper,
+    _PipeLock,
     _stop_when_orphaned,
     _StopFlag,
 )
@@ -2631,6 +2641,16 @@ def test_a_parent_killed_while_it_reads_the_stop_flag_leaves_no_child_running(tm
 
 
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
+@pytest.mark.parametrize('killed_in', [KILLED_IN_A_READ, KILLED_IN_AN_EMIT, KILLED_IN_A_TIME_WRITE])
+def test_a_parent_killed_while_it_copies_a_frame_leaves_no_child_running(tmp_path: Path, killed_in: str):
+    parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path), killed_in])
+    child = _wait_for_probe_child(parent, tmp_path)
+    assert parent.wait(timeout=30) == -signal.SIGKILL
+    _wait_until_gone(child)
+    assert (tmp_path / SHUT_DOWN_FILE).exists()
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
 def test_a_sigterm_to_the_process_group_still_runs_the_protected_child_shutdown(tmp_path):
     parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path)], start_new_session=True)
     child = _wait_for_probe_child(parent, tmp_path)
@@ -2660,6 +2680,142 @@ def test_a_child_whose_parent_is_alive_keeps_running():
         assert not _becomes_set_within(stop, 1.0)
     finally:
         stop.set()
+
+
+_DEAD_PID = -1
+
+
+def _lock_of_dead_parent() -> tuple[_PipeLock, _PipeLock]:
+    """The lock as the dead parent had it, and as each child has it."""
+    of_parent = _PipeLock(mp.get_context('spawn'), _DEAD_PID)
+    return of_parent, copy.copy(of_parent)
+
+
+def _two_children_hold_in_turn(lock: _PipeLock, *, second_comes_in_the_first_hold: bool = False) -> bool:
+    held, inside, alone = threading.Lock(), threading.Event(), []
+
+    def hold() -> None:
+        with lock:
+            got_it = held.acquire(blocking=False)
+            inside.set()
+            time.sleep(0.2)
+            if got_it:
+                held.release()
+        alone.append(got_it)
+
+    children = [threading.Thread(target=hold, daemon=True) for _ in range(2)]
+    children[0].start()
+    if second_comes_in_the_first_hold:
+        assert inside.wait(5)
+    children[1].start()
+    for child in children:
+        child.join(timeout=5)
+    return alone == [True, True]
+
+
+def _set_under(lock: _PipeLock, flag: _StopFlag) -> None:
+    with lock:
+        flag.set()
+
+
+def test_a_child_waits_for_a_long_hold_of_its_live_parent():
+    ctx = mp.get_context('spawn')
+    lock, entered = _PipeLock(ctx, os.getpid()), _StopFlag(ctx)
+    child = ctx.Process(target=_set_under, args=(lock, entered))
+    with lock:
+        child.start()
+        assert not _becomes_set_within(entered, 3)
+    assert _becomes_set_within(entered, 30)
+    child.join()
+
+
+def _get_killed_in_the_wait(lock: _PipeLock, started: _StopFlag) -> None:
+    with mock.patch('time.sleep', lambda _: os.kill(os.getpid(), signal.SIGKILL)):
+        started.set()
+        with lock:
+            pass
+
+
+def test_a_child_killed_while_it_waits_for_the_parent_does_not_block_its_sibling():
+    ctx = mp.get_context('spawn')
+    lock, started, entered = _PipeLock(ctx, os.getpid()), _StopFlag(ctx), _StopFlag(ctx)
+    killed = ctx.Process(target=_get_killed_in_the_wait, args=(lock, started))
+    sibling = ctx.Process(target=_set_under, args=(lock, entered), daemon=True)
+    with lock:
+        killed.start()
+        assert _becomes_set_within(started, 30)
+        killed.join(timeout=2)
+        killed.kill()  # for a wait that does not sleep
+        killed.join()
+        assert killed.exitcode == -signal.SIGKILL
+    sibling.start()
+    try:
+        assert _becomes_set_within(entered, 30)
+    finally:
+        sibling.kill()
+        sibling.join()
+
+
+def test_a_child_waits_for_a_long_hold_of_a_live_sibling_after_the_parent_died():
+    _, lock = _lock_of_dead_parent()
+    entered = _new_stop_flag()
+    sibling = threading.Thread(target=_set_under, args=(lock, entered), daemon=True)
+    with lock:
+        sibling.start()
+        assert not _becomes_set_within(entered, 1.2)
+    assert _becomes_set_within(entered, 5)
+
+
+def test_children_take_the_lock_of_a_dead_parent_in_turn():
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()  # nothing releases it
+    assert _two_children_hold_in_turn(lock)
+
+
+def test_children_hold_the_lock_in_turn_where_the_parent_released_it_after_their_wait(monkeypatch: pytest.MonkeyPatch):
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()
+    releases = iter([lock_of_parent])
+
+    def release_and_die(parent_pid: int) -> bool:
+        for held in releases:
+            held.__exit__()
+        return True
+
+    monkeypatch.setattr('pimm.world._parent_is_gone', release_and_die)
+    assert _two_children_hold_in_turn(lock, second_comes_in_the_first_hold=True)
+
+
+def test_children_hold_the_lock_in_turn_where_a_sibling_released_it_after_their_wait(monkeypatch: pytest.MonkeyPatch):
+    _, lock = _lock_of_dead_parent()
+    waited, released = threading.Event(), threading.Event()
+
+    def sibling() -> None:
+        with lock:
+            waited.wait(1)
+        released.set()
+
+    def is_gone_once_the_sibling_released(parent_pid: int) -> bool:
+        waited.set()
+        return released.wait(5)
+
+    monkeypatch.setattr('pimm.world._parent_is_gone', is_gone_once_the_sibling_released)
+    threading.Thread(target=sibling, daemon=True).start()
+    time.sleep(0.1)
+    assert _two_children_hold_in_turn(lock, second_comes_in_the_first_hold=True)
+
+
+def test_an_interrupted_wait_for_the_lock_leaves_it_to_the_siblings(monkeypatch: pytest.MonkeyPatch):
+    lock_of_parent, lock = _lock_of_dead_parent()
+    lock_of_parent.__enter__()
+
+    def interrupt(parent_pid: int) -> bool:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr('pimm.world._parent_is_gone', interrupt)
+        lock.__enter__()
+    assert _two_children_hold_in_turn(lock)
 
 
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:

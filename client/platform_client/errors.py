@@ -1,15 +1,15 @@
 """The envelope every endpoint fails with, and the exception a client raises for it.
 
-Agents parse `code`, humans read `message`. `details` is open-ended per error, with five fixed
+Agents parse `code`, humans read `message`. `details` is open-ended per error, with six fixed
 keys: `reason_code` behind a caller-fault rejection, `quota` behind `quota_exceeded`, and `evals`,
-`tasks` or `embodiments` carrying the names on offer when the one asked for is not among them.
+`tasks`, `embodiments` or `stations` carrying the names on offer when the one asked for is not among them.
 """
 
 from __future__ import annotations
 
 from typing import Any, ClassVar
 
-from platform_client.enums import ErrorCode, ReasonCode, RigShape
+from platform_client.enums import ErrorCode, ReasonCode, RigShape, StationName
 from platform_client.responses import QuotaLimit
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
@@ -22,6 +22,7 @@ QUOTA_DETAIL = 'quota'
 EVALS_DETAIL = 'evals'
 TASKS_DETAIL = 'tasks'
 EMBODIMENTS_DETAIL = 'embodiments'
+STATIONS_DETAIL = 'stations'
 # Sent with the refusal of a scene the task cannot provide: the mounts and the tote sides it offers.
 MOUNTS_DETAIL = 'mounts'
 TOTE_SIDES_DETAIL = 'tote_sides'
@@ -128,6 +129,19 @@ class PlatformError(Exception):
         if EMBODIMENTS_DETAIL not in self.details:
             return None
         return self._SHAPE_LIST.validate_python(self.details[EMBODIMENTS_DETAIL])
+
+    _STATION_LIST: ClassVar[TypeAdapter[list[StationName]]] = TypeAdapter(list[StationName])
+
+    @property
+    def stations(self) -> list[StationName] | None:
+        """The stations of the robot that the caller can name, when the failure is that the request names another one.
+
+        A missing key means the failure is not that one. A present value that is not a list of names
+        raises: a short list is worse than none.
+        """
+        if STATIONS_DETAIL not in self.details:
+            return None
+        return self._STATION_LIST.validate_python(self.details[STATIONS_DETAIL])
 
     @classmethod
     def from_payload(cls, http_status: int, payload: object) -> PlatformError:

@@ -155,6 +155,8 @@ HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
 # keys of the outputs of a camera.
 DEPTH = 'depth'
 RIGHT_VIEW = 'right'
+# The harness numbers camera deliveries before any image transform or encoding.
+DELIVERY = 'delivery'
 # The dataset stores the frame index of a video signal ``<name>`` as ``<name>.frames``, so no output takes this name.
 FRAMES_INDEX_SUFFIX = '.frames'
 # The prefix of the meta of a camera, which the episode statics hold under the key of the camera.
@@ -204,6 +206,15 @@ def camera_of(name: str) -> str | None:
         return name
     camera, _, output = name.rpartition('.')
     return camera if is_camera(camera) and _is_output_name(output) else None
+
+
+def camera_delivery(image: str) -> str:
+    """The delivery number of the message that supplied this image, including an independently read output."""
+    camera = camera_of(image)
+    if camera is None:
+        raise ValueError(f'Touch needs a camera or a camera output, got {image!r}')
+    output = DELIVERY if camera == image else f'{DELIVERY}_{image.rpartition(".")[2]}'
+    return camera_output(camera, output)
 
 
 def travels_on_ask(name: str) -> bool:
