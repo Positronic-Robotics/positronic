@@ -7,6 +7,7 @@
 
 ### Hardware
 - When a pad of a Franka reaches the press cap of a side of its workspace box in the torque loop, the arm now slides along the side with the press at the cap. Before, the arm stopped there. The cap does not change. Also, a target that the box moves along a side keeps each joint 0.05 rad inside its soft limits, the same margin that the driver keeps for each target. Before, such a target could take a joint up to its soft limit. The `franka` extra needs `positronic-franka` 0.12.23
+- The YAM arm config, `yam_bimanual` and the YAM driver take `clip_self_collision`, as the `Guard` of a Franka or a Trossen arm does. False turns off the checks that keep two links of the arm, its gripper or its attachments clear of each other. The guard then holds the arm at the sides of its workspace box only. The default, True, changes nothing. The arm meta of a YAM arm states `clip_self_collision`, so each episode records it. It is False for an arm that runs no guard
 
 ## [0.4.21] - 2026-12-23
 

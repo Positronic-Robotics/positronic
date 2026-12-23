@@ -550,8 +550,9 @@ class _Arm(DriverRun[command.CommandType]):
         """Emit the settings that the chain reports it runs this arm with, and the ``ee_mass`` it was opened with, which
         it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
         tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
-        and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear and
-        the heat limits that the arm stops at, and a guard with a box adds the box."""
+        and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear,
+        the heat limits that the arm stops at, and whether its guard runs the self-collision clip. A guard with a box
+        adds the box."""
         self._reported_force_cap_n = self._force_cap_n
         info = self._robot_info
         meta = {
@@ -559,6 +560,7 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.EE_MASS: self._ee_mass,
             roboarm_keys.ATTACHMENTS: [asdict(part) for part in self._attachments],
             roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
+            roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
         }
         if _LIMIT_GRIPPER_EFFORT in info:
             meta[roboarm_keys.GRIPPER_FORCE_CAP] = self._reported_force_cap_n
@@ -1493,6 +1495,9 @@ class Robot(ParkingArm):
     ``grip``/``target_grip``/``sync_grip`` ports (SO-101 precedent).
     """
 
+    def _guard_with(self, box: 'sk.Box') -> YamGuard:
+        return YamGuard(box, self._base_pose, self._attachments, self._clip_self_collision)
+
     def __init__(
         self,
         channel: str = 'can0',
@@ -1511,6 +1516,7 @@ class Robot(ParkingArm):
         obstacles: Obstacles = NO_OBSTACLES,
         attachments: Sequence[Attachment] = (),
         box: 'sk.Box | None' = None,
+        clip_self_collision: bool = True,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         connect: Callable = _connect,
@@ -1548,10 +1554,14 @@ class Robot(ParkingArm):
             obstacles, the box, the self-collision clip and the claims of a shared space keep them clear, as they keep
             the arm.
         :param box: The sides of the work space in the world frame at the start; a ``set_bounds`` call gives another.
-            The guard keeps each command inside them, and the links clear of each other. The arm meta carries the box.
+            The guard keeps each command inside them. The arm meta carries the box.
             None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances. A
             ``set_bounds`` call with no box turns the box off until the next box, or until a fault or ``power_off``
             closes the chain: the open after it guards the arm with the last box again.
+        :param clip_self_collision: The guard stops each joint move before two arm links, the gripper and an arm link,
+            or an attachment and an arm link, come too close. False turns these checks off, also after a ``set_bounds``
+            call; the sides of the box and the claims of a shared space stay. It has no effect with no guard. The arm
+            meta carries it, False with no guard.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1592,8 +1602,9 @@ class Robot(ParkingArm):
         # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
         # pickles a background control system, and a guard does not pickle
         self._guard_box = (box or yam_box([])) if guarded else None
+        self._clip_self_collision = clip_self_collision
         if self._guard_box is not None:  # refuses a bad box or attachment here, not in the background process
-            YamGuard(self._guard_box, self._base_pose, self._attachments)
+            self._guard_with(self._guard_box)
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
         self._bounds_off = False  # a set_bounds call with no box turned `_guard_box` off, until a box or a `_hold`
 
@@ -1670,7 +1681,7 @@ class Robot(ParkingArm):
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
         # Built before the chain opens, so nothing can raise between enabling the motors and the protected region.
         kinematics, state = YamKinematics(), SixJointState()
-        self._guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose, self._attachments)
+        self._guard = None if self._guard_box is None else self._guard_with(self._guard_box)
         meta = bundled_yam_model()
         yield from open_between_holds(
             lambda asked: self._drive_chain(kinematics, state, self._guard, meta, asked, should_stop, clock),
@@ -1898,7 +1909,7 @@ class Robot(ParkingArm):
             return
         box = yam_box([]) if box is None else box
         if self._guard is None:
-            self._guard = YamGuard(box, self._base_pose, self._attachments)
+            self._guard = self._guard_with(box)
         else:
             self._guard.set_box(box)
 
