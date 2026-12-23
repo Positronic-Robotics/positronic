@@ -31,18 +31,33 @@ def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
 
 
 class SelectObservationFields(Codec):
-    """Select and rename literal input fields; contribute no decoded commands."""
+    """Select and rename literal input fields; contribute no decoded commands.
+
+    A field named in ``optional`` is left out when its source is absent. Every other field is required. ``optional``
+    publishes version 2; without it the codec publishes version 1.
+    """
 
     WIRE_NAME = 'select_observation_fields'
+    WIRE_VERSION = 2
+    REQUIRED_VERSION = 1
 
-    def __init__(self, mapping: dict[str, str]):
+    def __init__(self, mapping: dict[str, str], *, optional: Sequence[str] = ()):
         self._mapping = dict(mapping)
+        self._optional = tuple(optional)
+        unknown = set(self._optional) - self._mapping.keys()
+        if unknown:
+            raise ValueError(f'optional names fields that are not in mapping: {sorted(unknown)}')
 
     def encode(self, data: dict[str, Any]) -> dict[str, Any]:
-        return {name: data[source] for name, source in self._mapping.items()}
+        return {
+            name: data[source] for name, source in self._mapping.items() if source in data or name not in self._optional
+        }
 
     def to_spec(self):
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
+        args = {'mapping': dict(self._mapping)}
+        if not self._optional:
+            return {NAME: self.WIRE_NAME, VERSION: self.REQUIRED_VERSION, ARGS: args}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | {'optional': list(self._optional)}}
 
 
 FieldComparator = Callable[[Any, Any], bool]
