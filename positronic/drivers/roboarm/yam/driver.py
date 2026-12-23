@@ -46,7 +46,7 @@ from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..guard import Attachment, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
-from ..idle_park import IdleTimer, ParkingArm, serve_then_park, stops_idle_park
+from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
@@ -1480,7 +1480,7 @@ class _Serving:
     failed_move: Exception | None
     # Counts nothing for an arm held where it lies, until a command
     idle: IdleTimer = field(default_factory=lambda: IdleTimer(None))
-    parking: Generator[pimm.Command, None, tuple[np.ndarray, float, Exception | None]] | None = None
+    parking: IdlePark[tuple[np.ndarray, float, Exception | None]] = field(default_factory=IdlePark)
 
 
 class _Lost(NamedTuple):
@@ -1917,7 +1917,7 @@ class Robot(ParkingArm):
         before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
         error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
         with pimm.calls.raise_to(call):
-            refuse_box_while_moving(arm.rest_s(), moving=serving.parking is not None)
+            refuse_box_while_moving(arm.rest_s(), moving=serving.parking.running)
             self._take_box(call.request)
             if call.request is not None:
                 self._guard_box = call.request
@@ -1947,7 +1947,7 @@ class Robot(ParkingArm):
                         self._set_bounds(arm, serving, call)
                     asked, receipt, q = self._take_request(arm, fingers, serving, clock)
                     taken = yield from self._dispatch(arm, serving, asked, receipt, q, clock)
-                    if (step := self._advance_parking(serving)) is None:
+                    if (step := serving.parking.step()) is None:
                         arm.step_toward(serving.goal, serving.grip_target, taken)
                         # Synchronous moves can take seconds; publish a fresh observation.
                         arm.publish(arm.observations())
@@ -1955,16 +1955,13 @@ class Robot(ParkingArm):
                     fingers.answer()  # the width a settled finger move is answered with is published
                     yield step
         finally:
-            if serving.parking is not None:
-                serving.parking.close()
+            serving.parking.close()
 
     @staticmethod
     def _park_for_power_off(arm: _Arm, serving: _Serving) -> Generator[pimm.Command, None, None]:
         """Stop an idle park and park the arm. A park that does not arrive sets ``failed_move``, and the arm holds where
         it stopped and reads ERROR."""
-        if serving.parking is not None:
-            serving.parking.close()
-            serving.parking = None
+        serving.parking.close()
         serving.goal, serving.grip_target, serving.failed_move = yield from arm.park(arm.read_grip(arm.observations()))
         serving.idle.parked()
 
@@ -1991,9 +1988,7 @@ class Robot(ParkingArm):
                 answers.enter_context(self._answer_failed_setup(call))
             arm.refuse_while_hot()
             if move:
-                if serving.parking is not None:
-                    serving.parking.close()
-                    serving.parking = None
+                serving.parking.close()
                 serving.goal, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
                 self._refuse_bounds_calls()
                 serving.idle.commanded(clock.now())
@@ -2011,9 +2006,7 @@ class Robot(ParkingArm):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             park_on = self.idle_park_on.value
             arm.servo_on = self.servo_on.value
-            if serving.parking is not None and stops_idle_park(park_on, grip, asked):
-                serving.parking.close()
-                serving.parking = None
+            if serving.parking.stop_on_request(park_on, grip, asked) is ParkTick.STOPPED:
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
                 serving.idle.commanded(clock.now())
             if grip is not None:
@@ -2022,6 +2015,13 @@ class Robot(ParkingArm):
             if not park_on:
                 serving.idle.switched_off(clock.now())
             return asked, receipt, arm.observations()[_JOINT_POS]
+
+    @staticmethod
+    def _end_park(serving: _Serving, parked: tuple[np.ndarray, float, Exception | None]) -> None:
+        """Hold where an idle park ended, and keep its failure."""
+        serving.goal, serving.grip_target, failure = parked
+        if failure is not None:
+            serving.failed_move = failure
 
     def _dispatch(
         self,
@@ -2051,23 +2051,9 @@ class Robot(ParkingArm):
                 taken = receipt
             serving.idle.commanded(clock.now())
         elif serving.failed_move is None and serving.idle.due(clock.now(), self._park_after_idle_s):
-            serving.parking = arm.park(arm.read_grip(arm.observations()))
-            serving.idle.parked()
+            park = arm.park(arm.read_grip(arm.observations()))
+            serving.parking.start(park, lambda parked: self._end_park(serving, parked), serving.idle)
         return taken
-
-    @staticmethod
-    def _advance_parking(serving: _Serving) -> pimm.Command | None:
-        """Step an idle park and return its command; None when no park runs."""
-        if serving.parking is None:
-            return None
-        try:
-            return next(serving.parking)
-        except StopIteration as done:
-            serving.goal, serving.grip_target, failure = done.value
-            if failure is not None:
-                serving.failed_move = failure
-            serving.parking = None
-            return None
 
 
 class _FakeYam:
