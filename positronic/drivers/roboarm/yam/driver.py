@@ -2016,6 +2016,13 @@ class Robot(ParkingArm):
                 serving.idle.switched_off(clock.now())
             return asked, receipt, arm.observations()[_JOINT_POS]
 
+    @staticmethod
+    def _end_park(serving: _Serving, parked: tuple[np.ndarray, float, Exception | None]) -> None:
+        """Hold where an idle park ended, and keep its failure."""
+        serving.goal, serving.grip_target, failure = parked
+        if failure is not None:
+            serving.failed_move = failure
+
     def _dispatch(
         self,
         arm: _Arm,
@@ -2047,13 +2054,6 @@ class Robot(ParkingArm):
             park = arm.park(arm.read_grip(arm.observations()))
             serving.parking.start(park, lambda parked: self._end_park(serving, parked), serving.idle)
         return taken
-
-    @staticmethod
-    def _end_park(serving: _Serving, parked: tuple[np.ndarray, float, Exception | None]) -> None:
-        """Hold where an idle park ended, and keep its failure."""
-        serving.goal, serving.grip_target, failure = parked
-        if failure is not None:
-            serving.failed_move = failure
 
 
 class _FakeYam:
