@@ -11,6 +11,7 @@ const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
 // The close code of `/ws` for a client with no pairing key or a wrong one (`NOT_PAIRED_CODE` of
 // `positronic/drivers/webxr.py`)
 const NOT_PAIRED_CODE = 1008;
+const PHONE_BUSY_CODE = 4001;
 
 // Move the pairing key in the fragment of the page URL to the local storage, and return it, or ''. A reload of a URL
 // that keeps an old key would store the old key over a newer one. A key that the page cannot store stays in the URL.
@@ -326,6 +327,11 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     websocket.addEventListener('open', () => showNotPaired(false));
     websocket.addEventListener('message', (event) => takeMessage(JSON.parse(event.data)));
     websocket.onclose = (event) => {
+      if (event.code === PHONE_BUSY_CODE) {
+        const notice = document.querySelector('header');
+        if (notice) notice.textContent = 'Another phone is connected. Close that page, then reload this one.';
+        return;
+      }
       if (event.code !== NOT_PAIRED_CODE) {
         console.log('Controller WebSocket closed, attempting to reconnect...');
         setTimeout(connectWebSocket, 1000);
@@ -362,6 +368,8 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
 
   // return handles for optional external use
   return {
+    signaling,
+    sendControllers,
     get scene() { return scene; },
     get camera() { return camera; },
     get renderer() { return renderer; },

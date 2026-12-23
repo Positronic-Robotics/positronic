@@ -560,6 +560,7 @@ class Harness(pimm.ControlSystem):
         self._ending_fault: DeviceFault | None = None
         # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
         self._frame_ns_by_signal: dict[str, int] = {}
+        self._camera_delivery = 0
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
         # The count of the steps that the policy gave in this episode, which each sample has on ``HARNESS_STEP``. It
@@ -740,6 +741,17 @@ class Harness(pimm.ControlSystem):
             self._append(values, timestamps, timing)
         return values
 
+    def _number_camera_outputs(self, values: dict[str, Any]) -> None:
+        """Give each image from one grab the same number. An independent port advances on its own."""
+        self._camera_delivery += 1
+        for image in tuple(values):
+            if keys.camera_of(image) is None:
+                continue
+            delivery = keys.camera_delivery(image)
+            if delivery in values:
+                raise ValueError(f'The camera output {delivery!r} is reserved for the delivery number')
+            values[delivery] = self._camera_delivery
+
     def _time_frame(
         self, name: str, stamps: pimm.Time, emitted_ns: int | None, step_ms: dict[str, float] | None
     ) -> None:
@@ -795,9 +807,12 @@ class Harness(pimm.ControlSystem):
                 if is_frame:
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
-                    self._obs_by_signal[name] = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    values = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    if keys.camera_of(name) is not None:
+                        self._number_camera_outputs(values)
                     if is_frame and emitted_ns is not None:
                         self._frame_ns_by_signal[name] = emitted_ns
+                    self._obs_by_signal[name] = values
         if self._writer is not None:
             for name, receiver in self.privileged.items():
                 message = receiver.read()
