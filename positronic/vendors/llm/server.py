@@ -14,14 +14,17 @@ from pathlib import Path
 from typing import Any
 
 import configuronic as cfn
+import numpy as np
 from positronic_model_server import server_wire
 
 from pimm.logging import init_logging
+from positronic import geom, keys
 from positronic.offboard import server as offboard_server
 from positronic.offboard.server import serve_model
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd
+from positronic.policy.codecs import ACTION, AbsolutePositionAction, EndCommand, SelectObservationFields
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
@@ -29,6 +32,10 @@ from positronic.utils import check_finite_positive
 from .policy import Conversation, LLMPolicy, llm
 
 logger = logging.getLogger(__name__)
+
+# The rotation in each action. The wire form of a Cartesian command also holds a rotation matrix, so this one keeps each
+# bit of it.
+ROTATION = geom.Rotation.Representation.ROTATION_MATRIX
 
 
 class _Session:
@@ -53,7 +60,8 @@ class _Session:
 class LLMModel(Model):
     """The conversations of one LLM policy, one per session, each over its own model client.
 
-    A call answers the next part of the session's path: a segment or a gripper hold. A call with no part left makes
+    A call answers the next part of the session's path: a segment or a gripper hold. Each element holds one action per
+    arm: the position, the rotation as ``ROTATION``, and the grip. A call with no part left makes
     one decision about its observation. An end answers with an element that carries ``END``, and so does every later
     call of that session. A decision that raises, or that
     passes ``decision_timeout`` seconds before its next model call, fails the session, and every later call of the
@@ -91,6 +99,15 @@ class LLMModel(Model):
                 return conversation.accept(*decision, obs, time.monotonic_ns())
             follow_up = True
 
+    def _actions(self, commands: dict[str, Any]) -> dict[str, np.ndarray]:
+        return {
+            keys.arm_channel(ACTION, arm): np.append(
+                commands[keys.arm_channel(keys.ROBOT_COMMAND, arm)].pose.as_vector(ROTATION),
+                commands[keys.arm_channel(keys.TARGET_GRIP, arm)],
+            )
+            for arm in self._policy.arms
+        }
+
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]]:
         session = self._sessions.get(session_id)
         if session is None:
@@ -111,7 +128,7 @@ class LLMModel(Model):
                 # A late round of `ChunkedSchedule` combines its overdue commands. With no inference lead, it asks for
                 # the next chunk only in the round that plays the last command of this one. So one part per answer
                 # keeps each waypoint and each gripper hold.
-                first, *rest = decided
+                first, *rest = ([self._actions(commands) for commands in part] for part in decided)
                 session.pending.extend(rest)
                 # `ChunkedSchedule` plays the first element when it reads the answer. The path's `duration_s`
                 # counts one period before the first command, so an empty element holds that period.
@@ -152,10 +169,21 @@ class LLMModel(Model):
 
 
 def deployment(policy: LLMPolicy) -> PolicyDeployment:
-    """The client stack that plays the trajectories of ``policy`` and ends the run on its ``END``."""
-    # The local policy plays its trajectory through an arm error, and so does this stack.
+    """The client stack that plays the trajectories of ``policy`` and ends the run on its ``END``, and the codec that
+    selects what ``policy`` reads and decodes its actions."""
+    fields = [
+        *(keys.arm_signal(keys.EE_POSE, arm) for arm in policy.arms),
+        *(keys.arm_channel(keys.GRIP, arm) for arm in policy.arms),
+        keys.TASK,
+        *policy.camera_keys,
+    ]
+    codec = SelectObservationFields({field: field for field in fields}) & EndCommand()
+    for arm in policy.arms:
+        codec &= AbsolutePositionAction(rotation_rep=ROTATION, channel_suffix=arm)
     return PolicyDeployment(
-        Sequential(EndOnField(), TrajectoryPlayer(replan_on_error=False), ChunkedSchedule(policy.motion.fps))
+        # The local policy plays its trajectory through an arm error, and so does this stack.
+        Sequential(EndOnField(), TrajectoryPlayer(replan_on_error=False), ChunkedSchedule(policy.motion.fps)),
+        codec,
     )
 
 

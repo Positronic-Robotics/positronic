@@ -7,18 +7,21 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.usage import RequestUsage
 
 from positronic import keys
+from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, parse_ee_frames
 from positronic.offboard import server as offboard_server
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd
+from positronic.policy.codecs import ACTION
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
+from positronic.policy.spec import from_spec
 from positronic.vendors.llm import server
 from positronic.vendors.llm.client import ANTHROPIC_API_KEYS_ENV, Endpoint
 from positronic.vendors.llm.motion import Motion
@@ -104,9 +107,8 @@ def test_a_move_answers_with_its_trajectory_after_one_held_period(model, make_mo
     assert len(requests) == 1
     assert chunk[0] == {}
     waypoints = chunk[1:]
-    assert all(isinstance(waypoint[keys.ROBOT_COMMAND], CartesianPosition) for waypoint in waypoints)
-    assert all(waypoint[keys.TARGET_GRIP] == 0 for waypoint in waypoints)
-    assert waypoints[-1][keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0.01)
+    assert all(waypoint[ACTION][-1] == 0 for waypoint in waypoints)
+    assert waypoints[-1][ACTION][0] == pytest.approx(0.01)
     assert policy_keys.END not in str(chunk)
 
 
@@ -118,8 +120,8 @@ def test_a_path_answers_one_part_per_call_and_asks_the_model_only_after_the_last
     second = llm_model(observation(), session_id='a')
     assert len(requests) == 1
     assert first[0] == {}
-    assert first[-1][keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0.04)
-    assert second[-1][keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0)
+    assert first[-1][ACTION][0] == pytest.approx(0.04)
+    assert second[-1][ACTION][0] == pytest.approx(0)
     assert len(first) - 1 == len(second) == round(0.04 / 0.05 * Motion().fps)
     assert llm_model(observation(), session_id='a') == [{policy_keys.END: PolicyEnd.COMPLETE.value}]
     assert len(requests) == 2
@@ -164,7 +166,7 @@ def test_corrections_and_pictures_of_one_decision_stay_in_one_call_about_its_obs
     assert len(requests) == 3
     assert [len(observed_states(messages)) for messages in requests] == [1, 1, 1]
     assert 'Rejected' in str(requests[-1])
-    assert chunk[-1][keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0.03)
+    assert chunk[-1][ACTION][0] == pytest.approx(0.03)
 
 
 def test_two_sessions_keep_separate_conversations(model, make_model):
@@ -443,6 +445,61 @@ def test_the_model_states_the_policy_meta_and_the_frames_of_its_poses(model, mak
     assert meta['arms'] == list(arms)
     assert (meta['min_hand_distance'], meta['max_tracking_error']) == (0.1, 0.005)
     assert parse_ee_frames(meta[roboarm_keys.EE_FRAMES]) == dict.fromkeys(poses, EEFrame(site=GRIPPER_SITE))
+
+
+def _turn_and_reach(x: float) -> dict[str, float]:
+    return {'x': x, 'y': 0.31, 'z': 0.12, 'roll': 0.4, 'pitch': -0.3, 'yaw': 0.8, 'gripper': 0.3}
+
+
+@pytest.mark.parametrize(
+    ('arms', 'obs', 'waypoint'),
+    [
+        (keys.ONE_ARM, observation(), _turn_and_reach(0.02)),
+        (keys.BIMANUAL_ARMS, bimanual_observation(), {keys.LEFT_ARM: _turn_and_reach(0.02)}),
+    ],
+    ids=['one_arm', 'two_arms'],
+)
+def test_the_declared_codec_decodes_each_action_to_the_command_that_the_motion_planned(
+    model, make_model, monkeypatch, arms, obs, waypoint
+):
+    planned = []
+    trajectory = Motion.trajectory
+
+    def recorded(*args):
+        result = trajectory(*args)
+        planned.extend(result.parts[0])
+        return result
+
+    monkeypatch.setattr(Motion, 'trajectory', recorded)
+    model[1].append(ModelResponse([ToolCallPart(Tool.MOVE_PATH.value, {'waypoints': [waypoint], 'note': 'Reach.'})]))
+    cameras = (keys.EXTERIOR_IMAGE,)
+    codec = deployment(LLMPolicy(Endpoint('test'), Motion(), arms=arms, camera_keys=cameras)).codec
+    assert codec is not None
+    declared = from_spec(json.loads(json.dumps(codec.to_spec())))
+
+    held, *decoded = declared.decode(make_model(arms=arms, camera_keys=cameras)(obs, session_id='a'))
+
+    assert held == {}
+    assert len(decoded) == len(planned) > 1
+    for commands, expected in zip(decoded, planned, strict=True):
+        assert commands.keys() == expected.keys()
+        for arm in arms:
+            channel = keys.arm_channel(keys.ROBOT_COMMAND, arm)
+            # A client reads a command from its wire form.
+            pose = command.from_wire(command.to_wire(expected[channel])).pose
+            assert isinstance(commands[channel], command.CartesianPosition)
+            np.testing.assert_array_equal(commands[channel].pose.translation, pose.translation)
+            np.testing.assert_array_equal(commands[channel].pose.rotation.as_quat, pose.rotation.as_quat)
+            grip = keys.arm_channel(keys.TARGET_GRIP, arm)
+            assert commands[grip] == expected[grip]
+
+
+def test_the_codec_decodes_an_end_with_no_action_and_sends_only_what_the_policy_reads():
+    codec = deployment(LLMPolicy(Endpoint('test'), Motion(), camera_keys=(keys.WRIST_IMAGE,))).codec
+    assert codec is not None
+
+    assert codec.decode([{policy_keys.END: PolicyEnd.COMPLETE.value}]) == [{policy_keys.END: PolicyEnd.COMPLETE.value}]
+    assert codec.encode(observation()).keys() == {keys.EE_POSE, keys.GRIP, keys.TASK, keys.WRIST_IMAGE}
 
 
 def test_the_client_stack_ends_on_the_end_field_and_plays_at_the_motion_rate():
