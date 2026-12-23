@@ -4,6 +4,7 @@
 
 ### Runtime
 - A background process of a `pimm.World` runs its shutdown also where a SIGKILL ends the main process inside a read or an emit of a shared-memory payload. Before, the lock of that pipe stayed held, so the next emit or read of the background process waited for ever, and an arm driver did not park its arm. The background process now takes the lock over. A payload that an emit copied only in part is not delivered
+- The policy gets the camera meta that the episode records, also where the meta of the `Task` states the `cameras` static. Before, `camera_meta.<camera>` came from the statics of the rig alone. An episode whose task alone stated the camera meta recorded it, but failed with `UnmetNeeds` where the policy needs it ([meta of a camera](../positronic/CAMERA_OUTPUTS.md#who-gets-an-output))
 
 ### Hardware
 - The YAM arm config, `yam_bimanual` and the YAM driver take `clip_self_collision`, as the `Guard` of a Franka or a Trossen arm does. False turns off the checks that keep two links of the arm, its gripper or its attachments clear of each other. The guard then holds the arm at the sides of its workspace box only. The default, True, changes nothing. The arm meta of a YAM arm states `clip_self_collision`, so each episode records it. It is False for an arm that runs no guard

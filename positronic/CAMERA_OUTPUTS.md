@@ -44,7 +44,8 @@ key as needs. `image_observation` does this for an output with three colour chan
 
 The meta of a camera, for example its camera matrix, travels on ask too. A policy gets it under
 `keys.camera_meta_of(camera)`, for example `camera_meta.exterior`. The episode statics hold the same meta under the key
-of the camera. It is not a recorded signal.
+of the camera. It is not a recorded signal. A `cameras` entry in the meta of a `Task` replaces the whole entry of the
+rig for its episode.
 
 The recording stores each driver output as a signal of its own, at the time of its frame.
 

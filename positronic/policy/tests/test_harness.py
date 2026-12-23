@@ -204,7 +204,15 @@ def observed_harness():
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         policy_run = runtime.start(Observe())
         step = partial(
-            harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
+            harness._step,
+            Task('move', None),
+            frozenset(),
+            frozenset(),
+            Needs(),
+            runtime,
+            policy_run,
+            None,
+            _GcSteps(harness._gc),
         )
         try:
             yield world, harness, emitters, serializers, calls, step
@@ -2363,11 +2371,12 @@ def test_an_independent_camera_output_keeps_its_delivery_when_only_the_primary_u
         h.observation.emit(1)
         h.device_observations[primary].emit(image)
         h.device_observations[right].emit(image)
-        first = h.harness.read_obs(frozenset(), {})
+        task = Task('move', None)
+        first = h.harness.read_obs(task, frozenset(), {})
         h.device_observations[primary].emit(image)
-        second = h.harness.read_obs(frozenset(), {})
+        second = h.harness.read_obs(task, frozenset(), {})
         h.device_observations[right].emit(image)
-        third = h.harness.read_obs(frozenset(), {})
+        third = h.harness.read_obs(task, frozenset(), {})
     main_id, right_id = keys.camera_delivery(primary), keys.camera_delivery(right)
     assert first[main_id] < second[main_id] == third[main_id]
     assert first[right_id] == second[right_id] < third[right_id]
@@ -4084,7 +4093,9 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     run = runtime.start(Slow())
     try:
         assert (
-            h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
+            h.harness._step(
+                Task('move', None), frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc)
+            )
             == expected_ns
         )
     finally:
@@ -4119,7 +4130,16 @@ def test_robot_observation_serialization_and_typed_command_emission():
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(policy)
         try:
-            harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
+            harness._step(
+                Task('move', None),
+                frozenset(),
+                frozenset(RIG_FRAMES),
+                Needs(),
+                runtime,
+                run,
+                None,
+                _GcSteps(harness._gc),
+            )
         finally:
             runtime.close()
             run.close()
@@ -4295,6 +4315,46 @@ def test_the_policy_gets_the_meta_of_each_camera_under_its_camera_meta_key_and_t
         keys.camera_meta_of(keys.WRIST_IMAGE): {'driver': 'sdk'},
     }
     assert not any(name.startswith(keys.CAMERA_META_PREFIX) for name, _, _ in dataset.episodes[-1].records)
+
+
+class ExteriorMetaPolicy(Policy):
+    """Needs the meta of the exterior camera, and keeps each one that it gets."""
+
+    meta_key = keys.camera_meta_of(keys.EXTERIOR_IMAGE)
+
+    def __init__(self):
+        self.metas: list[dict[str, Any]] = []
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        obs = yield
+        while True:
+            self.metas.append(obs[self.meta_key])
+            obs = yield Step({}, runtime.time_ns + 100_000_000)
+
+    def meta(self):
+        return needs_entry(Needs(observations=(self.meta_key,)))
+
+
+@pytest.mark.parametrize(
+    'rig_meta', [{}, {CAMERAS: {keys.EXTERIOR_IMAGE: {'serial': 3}}}], ids=['rig-states-none', 'rig-states-another']
+)
+def test_each_episode_gives_the_policy_the_camera_meta_of_its_own_task_and_records_the_same(
+    episode_harness: SimpleNamespace, rig_meta: dict[str, Any]
+):
+    h = episode_harness
+    h.embodiment.static_meta.update(rig_meta)
+    h.observation.emit(1)
+    for serial in (1, 2):
+        policy = ExteriorMetaPolicy()
+        cameras = {keys.EXTERIOR_IMAGE: {'serial': serial}}
+        answer = h.caller(Rollout(Task('move', None, meta={CAMERAS: cameras}), policy, h.dataset))
+        next(h.loop)
+        h.done.emit({eval_keys.SUCCESS: True})
+        while not answer.done():
+            next(h.loop)
+        assert answer.result()[eval_keys.TERMINATED] is True
+        assert policy.metas == [{'serial': serial}]
+        assert h.dataset.episodes[-1].static[CAMERAS] == cameras
 
 
 def test_real_sleep_stops_at_episode_deadline(episode_harness):

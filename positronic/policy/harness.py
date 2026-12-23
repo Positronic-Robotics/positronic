@@ -668,10 +668,13 @@ class Harness(pimm.ControlSystem):
         merged = deepcopy(flatten_dict(own_meta)) | flatten_dict(runtime_meta)
         return {f'{policy_keys.POLICY_META}.{k}': v for k, v in merged.items()}
 
+    def _episode_statics(self, task: Task) -> dict[str, Any]:
+        """The statics of the rig with the meta of ``task`` over them, as the episode of ``task`` records them."""
+        return self._statics() | task.meta
+
     def _build_episode_meta(self, rollout: Rollout, runtime: Executor) -> dict[str, Any]:
         task = rollout.task
-        meta = self._statics()
-        meta[eval_keys.UNIVERSE] = 'sim' if self._embodiment.simulated else 'real'
+        meta: dict[str, Any] = {eval_keys.UNIVERSE: 'sim' if self._embodiment.simulated else 'real'}
         meta[eval_keys.EMBODIMENT] = self._embodiment.descriptor
         charge = task.inference_charge if self._embodiment.simulated else InferenceCharge.WALL
         meta[eval_keys.INFERENCE_CHARGE] = charge.value
@@ -680,7 +683,7 @@ class Harness(pimm.ControlSystem):
         if task.timeout_sec is not None:  # the recorder takes no nulls, and an unbounded episode has none
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
-        meta.update(task.meta)
+        meta.update(self._episode_statics(task))
         assert self._clock is not None, 'an episode records only inside run'
         now_ns = self._clock.now_ns()
         for name in self.privileged:
@@ -853,7 +856,7 @@ class Harness(pimm.ControlSystem):
                 if (message := receiver.read()) is not None:
                     self._sample_privileged(name, message, timing)
 
-    def read_obs(self, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
+    def read_obs(self, task: Task, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
         """Read sensors, reusing each signal's serialized fields until a new message arrives. Leave out every pose
         in ``withheld_poses``.
 
@@ -864,8 +867,8 @@ class Harness(pimm.ControlSystem):
         Put each signal's read and conversion durations into ``step_ms``.
         Record the latest instruction for this episode when a returned observation uses it for the first time.
         Add the workspace box of each arm that holds one, keyed by its joint signal. It is not a recorded signal.
-        Add the meta of each camera of the statics under its camera meta key (``keys.camera_meta_of``). It is not a
-        recorded signal either.
+        Add the meta of each camera in the statics of the episode of ``task`` under its camera meta key
+        (``keys.camera_meta_of``). It is not a recorded signal either.
         """
         if (instruction := pimm.value_updated(self.instruction)) is not None:
             self._instruction = instruction
@@ -894,12 +897,13 @@ class Harness(pimm.ControlSystem):
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         if (bounds := self._arm_statics().get(WORKSPACE_BOUNDS)) is not None:
             inputs[WORKSPACE_BOUNDS] = bounds
-        for image, meta in self._statics().get(CAMERAS, {}).items():
+        for image, meta in self._episode_statics(task).get(CAMERAS, {}).items():
             inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
 
     def _step(
         self,
+        task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
         needs: Needs,
@@ -924,7 +928,7 @@ class Harness(pimm.ControlSystem):
                     step_ms[telemetry_keys.ATTR_STEP_LATE_MS] = late_ms = (runtime.time_ns - due_ns) / 1e6
                     self._telemetry.late_step(late_ms)
                 observe_started_ns = time.perf_counter_ns()
-                obs = self.read_obs(withheld_poses, step_ms)
+                obs = self.read_obs(task, withheld_poses, step_ms)
                 policy_started_ns = time.perf_counter_ns()
                 step_ms[telemetry_keys.ATTR_STEP_OBSERVE_MS] = (policy_started_ns - observe_started_ns) / 1e6
                 if obs is None:
@@ -1074,6 +1078,7 @@ class Harness(pimm.ControlSystem):
     def _rollout(
         self,
         should_stop: pimm.SignalReceiver,
+        task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
         needs: Needs,
@@ -1091,7 +1096,9 @@ class Harness(pimm.ControlSystem):
         while not should_stop.value and payload is None:
             sampled_ns = runtime.time_ns
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
-                stepped = self._step(withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps)
+                stepped = self._step(
+                    task, withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps
+                )
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -1178,6 +1185,7 @@ class Harness(pimm.ControlSystem):
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
                             should_stop,
+                            task,
                             withheld_poses,
                             stated_poses,
                             needs,
