@@ -1,5 +1,5 @@
-import subprocess
-from types import SimpleNamespace
+import sys
+from pathlib import Path
 
 import pytest
 from positronic_evals.evals import MOLMO_EPISODE_INDEX_KEY, EvalRef, public_eval
@@ -13,6 +13,7 @@ from positronic import keys
 from positronic.cli.eval.run import score_line
 from positronic.dataset.local_dataset import LocalDatasetWriter
 from positronic.eval import keys as eval_keys
+from positronic.tests.testing_sigterm import check_sigterm_ends_the_child, install_sleep
 
 DEFINITION = public_eval(EvalRef(SMOKE))
 TRIALS = [trial[MOLMO_EPISODE_INDEX_KEY] for task in DEFINITION.tasks for trial in task.trials]
@@ -86,9 +87,7 @@ def test_a_log_without_the_recorded_score_fails(tmp_path, lines: tuple[str, ...]
 def test_a_relative_output_dir_reaches_the_eval_as_the_same_absolute_directory(tmp_path, monkeypatch):
     commands: list[list[str]] = []
     monkeypatch.setattr(
-        molmo_local_eval,
-        'subprocess',
-        SimpleNamespace(run=lambda command, **kwargs: commands.append(command), STDOUT=subprocess.STDOUT),
+        molmo_local_eval, 'run_and_pass_sigterm', lambda command, timeout, **kwargs: commands.append(command)
     )
     monkeypatch.setattr(molmo_local_eval, 'check_run', lambda output, eval_name: None)
     monkeypatch.chdir(tmp_path)
@@ -96,3 +95,13 @@ def test_a_relative_output_dir_reaches_the_eval_as_the_same_absolute_directory(t
     molmo_local_eval.run.override(output_dir='out').instantiate()
 
     assert f'--output_dir={tmp_path / "out" / RECORDING_DIR}' in commands[0]
+
+
+def _run_an_eval(root: Path) -> None:
+    install_sleep(root / 'bin' / 'positronic')
+    sys.executable = str(root / 'bin' / 'python')
+    molmo_local_eval.run.override(output_dir=str(root / 'output')).instantiate()
+
+
+def test_sigterm_ends_the_eval_with_the_script(tmp_path):
+    check_sigterm_ends_the_child(_run_an_eval, tmp_path)

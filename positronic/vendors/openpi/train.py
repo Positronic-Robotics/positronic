@@ -1,6 +1,5 @@
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -56,7 +55,7 @@ def main(
         env = os.environ.copy()
         env.update({'HF_LEROBOT_HOME': local_input_dir.parent.as_posix(), 'XLA_PYTHON_CLIENT_MEM_FRACTION': '0.995'})
         print(f'Running command: `{" ".join(command)}`\n with env: {env}')
-        subprocess.run(command, env=env, check=True, cwd=openpi_root)
+        utils.run_and_pass_sigterm(command, env=env, cwd=openpi_root)
 
 
 if __name__ == '__main__':
