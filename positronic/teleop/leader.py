@@ -227,6 +227,13 @@ class LeaderLink:
         if self._owner.ident is not None:
             self._owner.join()
 
+    @staticmethod
+    def _answer_not_running(command: _Command) -> None:
+        if command.ask is _Ask.CLOSE:
+            command.reply.set_result(None)
+        else:
+            command.reply.set_exception(RuntimeError('The leader link does not run, so it takes no command'))
+
     def _send(self, ask: _Ask) -> Future[None]:
         command = _Command(ask, time.monotonic(), Future())
         # Bounded: one flag read and one put on a queue with no size limit
@@ -237,13 +244,6 @@ class LeaderLink:
         if not running:
             self._answer_not_running(command)
         return command.reply
-
-    @staticmethod
-    def _answer_not_running(command: _Command) -> None:
-        if command.ask is _Ask.CLOSE:
-            command.reply.set_result(None)
-        else:
-            command.reply.set_exception(RuntimeError('The leader link does not run, so it takes no command'))
 
     def _own(self) -> None:
         try:
