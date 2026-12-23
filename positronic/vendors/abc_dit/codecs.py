@@ -40,9 +40,6 @@ CHUNK_LENGTH = 30
 MAX_PREFIX_LENGTH = 7
 
 
-FULL_FRAME = CropBox(0.0, 0.0, 1.0, 1.0)
-
-
 @dataclass(frozen=True)
 class ActionPrefix:
     """ABC's real-time chunking for a client that plays `executed` actions of each chunk.
@@ -167,6 +164,7 @@ YAMBOX_CROPS = {
     keys.WRIST_RIGHT_IMAGE: CropBox(1 / 12, 0.0, 11 / 12, 1.0),
 }
 
+FULL_FRAME = CropBox(0.0, 0.0, 1.0, 1.0)
 # The whole exterior frame, where the arm bases lie 0.48 of the width apart (ABC's top view: 0.47).
 YAMBOX_WIDE_TOP_CROPS = {**YAMBOX_CROPS, keys.EXTERIOR_IMAGE: FULL_FRAME}
 

@@ -192,6 +192,7 @@ def galaxea_model(
 
 
 @cfn.config(codec=cfn.Config(codecs.DroidSettings))
+# rules-allow: misleading-name — the name is the public path of the session parameters `codec.*`
 def pipeline(codec: codecs.DroidSettings, execution_steps: int = 16):
     return PolicyDeployment(
         Sequential(

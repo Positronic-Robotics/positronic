@@ -39,6 +39,8 @@ class MolmoAct2ModelInput(Codec):
     def encode(self, data: dict[str, Any]) -> dict[str, Any]:
         images: list[np.ndarray] = []
         for view in molmoact2.VIEWS:
+            # rules-allow: second-source — the codec leaves out a view that repeats the one before it, so that a client
+            # that runs the codec uploads the image once
             if images and view not in data:
                 images.append(images[-1])
                 continue
