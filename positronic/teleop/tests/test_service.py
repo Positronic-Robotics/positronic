@@ -371,7 +371,7 @@ def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons) -> C
         count + int(value >= 0.5 > before)
         for count, value, before in zip(previous.presses, buttons.values, previous.values, strict=True)
     )
-    return ControllerButtons(buttons.values, counts)
+    return replace(buttons, presses=counts)
 
 
 @contextmanager
