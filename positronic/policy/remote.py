@@ -38,7 +38,6 @@ from positronic.utils.lazy import OverlayMapping
 from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
-from .compatibility import from_v1_spec
 from .executor import ExecutionRuntime, report_server_time
 from .needs import Needs, joined_needs_entry, stated_needs
 from .sequential import Sequential
@@ -133,8 +132,8 @@ def request_digest(
     return encode(_digest(obs, sent, encode))
 
 
-def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersion) -> Processor:
-    """The client stack a server's handshake declares, in the form ``protocol_version`` runs.
+def declared_stack(meta: cabc.Mapping[str, Any]) -> Processor:
+    """The client stack a server's handshake declares.
 
     Raise ``PolicyCommandError`` when this client cannot build that stack.
     """
@@ -142,10 +141,7 @@ def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersi
     if declared is None:
         raise PolicyCommandError('Server declares no client processor stack')
     try:
-        if protocol_version is ProtocolVersion.V1:
-            stack = from_v1_spec(declared, meta, from_spec)
-        else:
-            stack = from_spec(declared)
+        stack = from_spec(declared)
     except Exception as e:
         raise PolicyCommandError(f'This client cannot build the client stack that the server declares: {e!r}') from e
     if not isinstance(stack, Processor):
@@ -306,8 +302,8 @@ class RemotePolicy(Policy):
                 raise PolicyCommandError(
                     f'{name} carries a {type(value).__name__}, not a command. A protocol v3 server answers the output '
                     'of its model, and the client stack that it declares decodes that output into commands, for '
-                    f'example with {JointPositionAction.WIRE_NAME}. Only a v1 or v2 server can answer a command as a '
-                    'plain mapping.'
+                    f'example with {JointPositionAction.WIRE_NAME}. Only a v2 server can answer a command as a plain '
+                    'mapping.'
                 )
 
     @staticmethod
@@ -343,7 +339,7 @@ class RemotePolicy(Policy):
         try:
             try:
                 server_meta = dict(session.metadata)
-                stack = declared_stack(server_meta, session.protocol_version)
+                stack = declared_stack(server_meta)
                 execution = ExecutionRuntime(
                     runtime, max_in_flight=1 if _encodes_in_order(stack) else session.max_in_flight
                 )
@@ -369,8 +365,7 @@ class RemotePolicy(Policy):
             if server_compresses_images:
                 episode_meta[policy_keys.JPEG_QUALITY] = self._jpeg_quality
             recorded_session_id = session.session_id
-            if recorded_session_id is not None:
-                episode_meta[policy_keys.SESSION_ID] = recorded_session_id
+            episode_meta[policy_keys.SESSION_ID] = recorded_session_id
             for name, value in episode_meta.items():
                 runtime.set_metadata(name, value)
             compress_images = session.protocol_version is not ProtocolVersion.V3 and server_compresses_images
