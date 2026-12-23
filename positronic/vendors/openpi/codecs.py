@@ -22,7 +22,7 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
-from positronic.policy.codecs import CartesianDeltaAction, Codec
+from positronic.policy.codecs import CartesianDeltaAction, Codec, Metadata, SelectObservationFields
 from positronic.policy.codecs.observation import TASK_FIELD, RenameObservationFields
 from positronic.policy.needs import observations_entry
 from positronic.vendors import openpi
@@ -88,6 +88,26 @@ droid = codecs.compose.override(obs=droid_obs, action=codecs.droid_execution.ove
 droid_jointpos = codecs.compose.override(obs=droid_obs, action=codecs.droid_jointpos_action, binarize_grip=(keys.GRIP,))
 
 
+@cfn.config(exterior_camera=keys.EXTERIOR_IMAGE, wrist_camera=keys.WRIST_IMAGE)
+def libero_obs(exterior_camera: str, wrist_camera: str):
+    """The fields that ``LiberoModelInput`` reads, under positronic's names. ``meta`` states the cameras as needs."""
+    fields = {
+        keys.EE_POSE: keys.EE_POSE,
+        keys.GRIP: keys.GRIP,
+        keys.WRIST_IMAGE: wrist_camera,
+        keys.EXTERIOR_IMAGE: exterior_camera,
+        keys.TASK: keys.TASK,
+    }
+    cameras = Metadata(observations_entry((wrist_camera, exterior_camera)))
+    return cameras | SelectObservationFields(fields, optional=[keys.TASK])
+
+
+libero_action = cfn.Config(CartesianDeltaAction)
+
+# LIBERO training observations are sampled at 20 Hz.
+libero = codecs.compose.override(obs=libero_obs, action=libero_action, training_fps=20.0)
+
+
 # Constants pi05_libero's training distribution requires that the env's wire observation does not carry
 # directly, measured once on a LIBERO box (`validate.py` drives the arm/gripper and prints these to bake):
 #   - the env reports the eef orientation in the grip-site frame; openpi trained on robosuite's hand-body
@@ -99,60 +119,46 @@ _GRIPPER_QPOS_OPEN = np.array([0.039683, -0.039682])
 _GRIPPER_QPOS_CLOSED = np.array([0.0005, -0.0005])
 
 
-class LiberoObservationCodec(Codec):
-    """pi05_libero observation: 8-dim ``[eef_pos(3), eef_axisangle(3), gripper_qpos(2)]`` + 180°-rotated images.
+class LiberoModelInput(Codec):
+    """pi05_libero input: 8-dim ``[eef_pos(3), eef_axisangle(3), gripper_qpos(2)]`` + 180°-rotated images.
 
     Reproduces openpi's LIBERO training preprocessing (openpi ``examples/libero/main.py``): the state packs the
     end-effector position, its orientation as an axis-angle vector in robosuite's hand-body frame, and the two
     Panda finger positions; both cameras are rotated 180°. The env reports the orientation in the grip-site frame
-    and the gripper as a single closure scalar, so the codec rotates into the hand frame (``_GRIP_SITE_TO_HAND``)
-    and reconstructs the finger positions. The adapter already flips images vertically, so the codec adds the
-    horizontal flip to complete the 180° rotation. Inference only. ``meta`` states the cameras as needs.
+    and the gripper as a single closure scalar, so this rotates into the hand frame (``_GRIP_SITE_TO_HAND``)
+    and reconstructs the finger positions. The adapter already flips images vertically, so this adds the
+    horizontal flip to complete the 180° rotation.
     """
 
-    def __init__(
-        self,
-        exterior_camera: str = keys.EXTERIOR_IMAGE,
-        wrist_camera: str = keys.WRIST_IMAGE,
-        image_size: tuple[int, int] = (224, 224),
-    ):
-        self._exterior_camera = exterior_camera
-        self._wrist_camera = wrist_camera
+    def __init__(self, image_size: tuple[int, int] = (224, 224)):
         self._image_size = image_size
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        obs = {
-            openpi.STATE: self._libero_state(inputs),
-            openpi.WRIST_IMAGE: self._encode_image(self._wrist_camera, inputs),
-            openpi.IMAGE: self._encode_image(self._exterior_camera, inputs),
+    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        model_input = {
+            openpi.STATE: self._libero_state(data),
+            openpi.WRIST_IMAGE: self._encode_image(data[keys.WRIST_IMAGE]),
+            openpi.IMAGE: self._encode_image(data[keys.EXTERIOR_IMAGE]),
         }
-        if keys.TASK in inputs:
-            obs[openpi.PROMPT] = inputs[keys.TASK]
-        return obs
+        if keys.TASK in data:
+            model_input[openpi.PROMPT] = data[keys.TASK]
+        return model_input
 
-    @property
-    def meta(self) -> dict[str, Any]:
-        return observations_entry((self._wrist_camera, self._exterior_camera))
+    def decode(self, data: Any) -> Any:
+        return data
 
-    def _libero_state(self, inputs: dict[str, Any]) -> np.ndarray:
-        ee_pose = np.asarray(inputs[keys.EE_POSE], dtype=float)
+    @staticmethod
+    def _libero_state(data: dict[str, Any]) -> np.ndarray:
+        ee_pose = np.asarray(data[keys.EE_POSE], dtype=float)
         hand_rot = geom.Rotation.from_quat(ee_pose[3:7]) * _GRIP_SITE_TO_HAND
         # TODO: Verify the quaternion hemisphere against LIBERO's axis-angle convention; as_rotvec is principal.
         quat = np.asarray(hand_rot.to(geom.Rotation.Representation.QUAT))
         canonical = geom.Rotation.from_quat(quat if quat[0] <= 0 else -quat)
         axisangle = np.asarray(canonical.to(geom.Rotation.Representation.ROTVEC)).reshape(3)
-        openness = 1.0 - float(inputs[keys.GRIP])
+        openness = 1.0 - float(data[keys.GRIP])
         gripper_qpos = _GRIPPER_QPOS_CLOSED + openness * (_GRIPPER_QPOS_OPEN - _GRIPPER_QPOS_CLOSED)
         return np.concatenate([ee_pose[:3], axisangle, gripper_qpos]).astype(np.float32)
 
-    def _encode_image(self, input_key: str, inputs: dict[str, Any]) -> np.ndarray:
-        frame = np.ascontiguousarray(np.asarray(inputs[input_key])[:, ::-1])
+    def _encode_image(self, frame: Any) -> np.ndarray:
+        frame = np.ascontiguousarray(np.asarray(frame)[:, ::-1])
         w, h = self._image_size
         return image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, frame)
-
-
-libero_obs = cfn.Config(LiberoObservationCodec)
-libero_action = cfn.Config(CartesianDeltaAction)
-
-# LIBERO training observations are sampled at 20 Hz.
-libero = codecs.compose.override(obs=libero_obs, action=libero_action, training_fps=20.0)
