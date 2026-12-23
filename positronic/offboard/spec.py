@@ -38,17 +38,21 @@ class Model(ABC):
 
 @dataclass
 class PolicyDeployment:
-    """A client stack of processors and codecs, and an optional server codec, which a session may retune."""
+    """The parts between a robot and a model, which a session may retune.
+
+    ``local`` is a client stack of processors and codecs. ``codec`` converts between the observations and commands of a
+    robot and generic data. ``model_input`` holds the format of one model: it encodes the output of ``codec`` for the
+    model, and decodes the model's output to plain data for ``codec``. Both codecs run on the server.
+    """
 
     local: Policy
     codec: Codec | None = None
     compress_images: bool = True
+    model_input: Codec | None = None
 
     def __post_init__(self) -> None:
-        if self.codec is None:
-            return
         both = (
-            self.codec.meta.get(roboarm_keys.EE_FRAMES, {}).keys()
+            self._server_meta.get(roboarm_keys.EE_FRAMES, {}).keys()
             & self.local.meta().get(roboarm_keys.EE_FRAMES, {}).keys()
         )
         if both:
@@ -56,10 +60,22 @@ class PolicyDeployment:
                 f'Only one side of a deployment may declare the {roboarm_keys.EE_FRAMES} of {sorted(both)}'
             )
 
+    @property
+    def server_codec(self) -> Codec | None:
+        """What wraps the model: ``codec`` around ``model_input``."""
+        if self.codec is None or self.model_input is None:
+            return self.codec or self.model_input
+        return self.codec | self.model_input
+
+    @property
+    def _server_meta(self) -> dict[str, Any]:
+        codec = self.server_codec
+        return {} if codec is None else codec.meta
+
     def meta(self) -> dict[str, Any]:
         """The server codec's meta and the client stack's, with the frames each side states merged per signal and their
         needs joined."""
-        codec_meta = self.codec.meta if self.codec is not None else {}
+        codec_meta = self._server_meta
         local_meta = self.local.meta()
         frames = {**codec_meta.get(roboarm_keys.EE_FRAMES, {}), **local_meta.get(roboarm_keys.EE_FRAMES, {})}
         meta = {**codec_meta, **local_meta, **joined_needs_entry(codec_meta, local_meta)}

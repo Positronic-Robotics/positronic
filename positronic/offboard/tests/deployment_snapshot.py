@@ -44,7 +44,7 @@ def snapshot(deployment: PolicyDeployment, obs: dict[str, Any], output: Any) -> 
         inputs.append(model_input)
         return output
 
-    codec = deployment.codec
+    codec = deployment.server_codec
     assert codec is not None
     commands = codec.wrap(model)(obs)
     return _saved({
