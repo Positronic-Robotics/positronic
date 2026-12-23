@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import numpy as np
 
 import pimm
+from pimm.time import EMITTED_WORLD
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault, raise_as_device_fault
@@ -632,12 +633,17 @@ class _Arm(DriverRun[command.CommandType]):
         self.emit_state()
 
     def _report_gripper_move(self) -> None:
-        """Give each new gripper reading to pf, whose guard holds the fingers at every opening once they stop."""
+        """Give each new gripper reading to pf, whose guard holds the fingers at every opening once they stop. A
+        reading that waited while this loop stood still is no news of the fingers."""
         if self.clock.now() < self._gripper_read_due_at:
             return
         self._gripper_read_due_at = self.clock.now() + self._GRIPPER_READ_PERIOD_S
         message = self._gripper_move.read()
-        if message is not None and message.updated:
+        if message is None or not message.updated:
+            return
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        if self.clock.now() - message.time[EMITTED_WORLD] / 1e9 < sk.GripperReport.FRESH_S:
             self.robot.set_gripper_opening(*message.data)
 
     @property
@@ -1324,8 +1330,9 @@ class Robot(pimm.ControlSystem):
         self._ip = ip
         self._relative_dynamics_factor = relative_dynamics_factor
         self.commands = JointTargetCommands(self)
-        # Where the fingers of the gripper on the arm are and go; the box guard holds them at those openings. With no
-        # message, or none for 0.25 s, the guard holds them at every opening.
+        # Where the fingers of the gripper on the arm are and go, as `move` of `Robotiq2F` sends it: the box guard holds
+        # them at those openings. Whoever builds the world connects the two. With no link, or no reading for 0.25 s, the
+        # guard holds them at every opening. It matters only with `Guard.gripper_hulls`, which is off by default.
         self.gripper_move = pimm.ControlSystemReceiver[GripperMove](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         # Answers once the arm takes moves. A failed libfranka call holds an ARM fault on ``state``; a ready call

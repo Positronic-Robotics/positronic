@@ -238,6 +238,7 @@ class Robotiq2F(pimm.ControlSystem):
         self._port = port
         self._tuning = tuning
         self.grip = pimm.ControlSystemEmitter(self)
+        # Where the fingers are and go, for `gripper_move` of a Franka: whoever builds the world connects the two.
         # Silent while the fingers stroke on their own in an activation, and while the gripper holds an error.
         self.move = pimm.ControlSystemEmitter[GripperMove](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)

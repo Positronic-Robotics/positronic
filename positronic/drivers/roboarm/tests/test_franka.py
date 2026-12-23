@@ -5592,6 +5592,7 @@ def test_a_move_held_through_an_arm_error_is_timed_from_its_first_read_and_a_jog
     assert spans[0].start_ns < cleared_ns <= spans[0].end_ns
 
 
+@needs_arm_model
 def test_the_driver_reports_each_gripper_reading_to_the_guard_once():
     arm = FakeArm(PARK)
     driver, clock, readings = _driver(arm, manage_desk=False), MockClock(), ManualCommandReceiver()
@@ -5599,13 +5600,14 @@ def test_the_driver_reports_each_gripper_reading_to_the_guard_once():
     loop = driver.run(StopFlag(), clock)
     _run_for(loop, clock, 0.1)
     assert arm.gripper_openings == []
-    readings.push(GripperMove(1.0, 0.0))
+    readings.push(GripperMove(1.0, 0.0), clock.now_ns())
     _run_for(loop, clock, 0.2)
-    readings.push(GripperMove(0.4, 0.0))
+    readings.push(GripperMove(0.4, 0.0), clock.now_ns())
     _run_for(loop, clock, 0.3)
     assert arm.gripper_openings == [(1.0, 0.0), (0.4, 0.0)]
 
 
+@needs_arm_model
 def test_the_driver_reports_the_gripper_during_a_blocking_move(world: pimm.World):
     arm = FakeArm(PARK)
     driver, clock, readings = _driver(arm, manage_desk=False), MockClock(), ManualCommandReceiver()
@@ -5616,7 +5618,25 @@ def test_the_driver_reports_the_gripper_during_a_blocking_move(world: pimm.World
     arm.goal_status = franka.pf.GoalStatus.IN_FLIGHT
     answer = move(command.JointPosition(PARK + 0.1))
     _run_for(loop, clock, 0.2)
-    readings.push(GripperMove(1.0, 0.0))
+    readings.push(GripperMove(1.0, 0.0), clock.now_ns())
     _run_for(loop, clock, 0.3)
     assert not answer.done()
     assert arm.gripper_openings == [(1.0, 0.0)]
+
+
+@needs_arm_model
+def test_a_gripper_reading_that_waited_while_the_loop_stood_still_does_not_reach_the_guard():
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    arm = FakeArm(PARK)
+    driver, clock, readings = _driver(arm, manage_desk=False), MockClock(), ManualCommandReceiver()
+    driver.gripper_move._bind(readings)
+    loop = driver.run(StopFlag(), clock)
+    _run_for(loop, clock, 0.1)
+    readings.push(GripperMove(1.0, 1.0), clock.now_ns())
+    clock.advance(sk.GripperReport.FRESH_S)
+    _run_for(loop, clock, clock.now() + 0.1)
+    assert arm.gripper_openings == []
+    readings.push(GripperMove(0.4, 0.0), clock.now_ns())
+    _run_for(loop, clock, clock.now() + 0.1)
+    assert arm.gripper_openings == [(0.4, 0.0)]

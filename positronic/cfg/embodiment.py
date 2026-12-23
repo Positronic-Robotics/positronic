@@ -79,7 +79,6 @@ def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = ()):
         },
         control_systems=(*cameras.values(), robot_arm, gripper),
         simulated=False,
-        device_links=((gripper.move, robot_arm.gripper_move),),
     )
 
 
