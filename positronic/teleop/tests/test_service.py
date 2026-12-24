@@ -338,28 +338,6 @@ def service(socket_path):
         yield served
 
 
-class _FakeTime:
-    """The ``time`` module as one module sees it, on a clock that moves only when that module sleeps or waits, or when
-    the test sets ``now``.
-
-    It replaces the module's ``time`` name, not the attributes of ``time``: a thread that an earlier test left
-    running and that sleeps would otherwise move this clock too."""
-
-    time_ns = staticmethod(time.time_ns)
-
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def monotonic_ns(self) -> int:
-        return round(self.now * 1e9)
-
-    def sleep(self, seconds: float) -> None:
-        self.now += seconds
-
-
 class _SkippingTime:
     """The ``time`` module as one module sees it: the real clock, ahead by the time that the test skipped.
 
@@ -2314,6 +2292,28 @@ def test_a_ready_wait_longer_than_the_infer_timeout_still_ends_with_ready(socket
 
 # A teleoperator on a real rig can take about this long to get ready, and the opening of the session waits for it.
 TELEOPERATOR_GETS_READY_SEC = 300.0
+
+
+class _FakeTime:
+    """The ``time`` module as one module sees it, on a clock that moves only when that module sleeps or waits, or when
+    the test sets ``now``.
+
+    It replaces the module's ``time`` name, not the attributes of ``time``: a thread that an earlier test left
+    running and that sleeps would otherwise move this clock too."""
+
+    time_ns = staticmethod(time.time_ns)
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def monotonic_ns(self) -> int:
+        return round(self.now * 1e9)
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
 
 # A client stack the fake teleop server declares on Ready.
