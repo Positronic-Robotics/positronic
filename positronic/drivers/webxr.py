@@ -50,8 +50,6 @@ PHONE_BUSY_CODE = 4001
 # milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
 _PRESSES, _TIMESTAMP, _TOUCH = 'presses', 'timestamp', 'touch'
-# The view shown at the last down edge of each button of a pose controller.
-_PRESS_VIEWS = 'press_views'
 # The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
 # do not track a hand that the message before tracked. A page that counts no losses sends no field.
 LOSSES_FIELD = 'losses'
@@ -97,8 +95,6 @@ class ControllerButtons:
     presses: tuple[int, ...]
     losses: int = 0
     touch: Touch | None = None
-    # None for a device with no display. A page sends one entry per button, null for an unknown view.
-    press_views: tuple[int | None, ...] | None = None
 
     def __post_init__(self) -> None:
         if len(self.presses) != len(self.values):
@@ -108,11 +104,6 @@ class ControllerButtons:
             )
         if not all(isinstance(count, int) and count >= 0 for count in self.presses):
             raise ValueError(f'a press count is an integer of at least 0, got {list(self.presses)}')
-        if self.press_views is not None and (
-            len(self.press_views) != len(self.values)
-            or any(view is not None and (type(view) is not int or view < 0) for view in self.press_views)
-        ):
-            raise ValueError('a controller needs a nonnegative view number or null for each button')
         if not isinstance(self.losses, int) or self.losses < 0:
             raise ValueError(f'a loss count is an integer of at least 0, got {self.losses!r}')
 
@@ -136,10 +127,7 @@ def parse_controller_message(
             controller_positions[side] = geom.Transform3D(translation, geom.Rotation.from_quat(rotation))
             values = tuple(float(value) for value in controller[_BUTTONS])
             touch = Touch(**controller[_TOUCH]) if _TOUCH in controller else None
-            views = tuple(controller[_PRESS_VIEWS]) if _PRESS_VIEWS in controller else None
-            buttons_dict[side] = ControllerButtons(
-                values, tuple(controller[_PRESSES]), losses.get(side, 0), touch, press_views=views
-            )
+            buttons_dict[side] = ControllerButtons(values, tuple(controller[_PRESSES]), losses.get(side, 0), touch)
 
     return controller_positions, buttons_dict
 
@@ -167,8 +155,6 @@ def controller_message(
     for side, state in buttons.items():
         if state.touch is not None:
             tracked[side][_TOUCH] = asdict(state.touch)
-        if state.press_views is not None:
-            tracked[side][_PRESS_VIEWS] = list(state.press_views)
     sent = time.monotonic() * 1000 if sent_ms is None else sent_ms
     losses = {side: state.losses for side, state in buttons.items()}
     return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, LOSSES_FIELD: losses, _TIMESTAMP: sent}
@@ -803,8 +789,7 @@ class WebXR(pimm.ControlSystem):
         @app.get('/session-mode.js')
         async def session_mode():
             return Response(
-                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n'
-                f'export const CONTROLLER_BUTTONS = {_CONTROLLER_BUTTONS};\n',
+                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n',
                 media_type='text/javascript',
                 headers=self._NO_CACHE,
             )

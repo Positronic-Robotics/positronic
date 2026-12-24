@@ -111,7 +111,7 @@ class SessionParams:
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
-    With ``takeover``, A takes, pauses or resumes all arms. A tap of B hands back. Tracking loss stops the trial.
+    With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
     ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
     session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
     ``remote`` says that the teleoperator is away from the computer of the service, so no notice shows there.

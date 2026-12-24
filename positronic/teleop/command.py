@@ -21,8 +21,8 @@ import pimm
 import positronic.cfg.webxr
 from positronic import geom
 from positronic.drivers.roboarm.command import ControlModeType
-from positronic.drivers.webrtc import VIEW_BUTTONS, VIEW_IMAGE
-from positronic.drivers.webxr import Frontend, SessionMode, WebXR
+from positronic.drivers.webrtc import VIEW_IMAGE
+from positronic.drivers.webxr import Frontend, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
@@ -30,7 +30,7 @@ from .clutch import CONTROLLER_AXES
 from .controls import Control
 from .leader import LeaderArm
 from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
-from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Event, Phase, StereoLayout, TeleopService, TrialState
+from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
 
 if TYPE_CHECKING:
@@ -61,28 +61,10 @@ class PageState:
     touch_trial: str | None = None
     touch_grip: float | None = None
     shown_image_count: int = 0
-    # In a headset takeover, control off can mean either a pause or a return to the model.
-    paused: bool | None = None
-    # The action of the next tap of B, including handback on a leader takeover.
-    confirm_tap: Event | None = None
-    leader_takeover: bool = False
-    button_view: int = 0
-    approval_number: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
-        state = {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
-        if self.paused is None:
-            del state['paused']
-        if self.confirm_tap is None:
-            del state['confirm_tap']
-        if not self.leader_takeover:
-            del state['leader_takeover']
-        if self.approval_number is None:
-            del state['approval_number']
-        if self.phase not in (Phase.READY_WAIT, Phase.RUNNING):
-            del state['button_view']
-        return state
+        return {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
 
 
 # The field of a page input that chooses the camera of the headset: a camera name, or null for the camera of the
@@ -186,8 +168,7 @@ class _Bridge(pimm.ControlSystem):
             self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count}))
         else:
             view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
-            # A later state poll may show different controls. Stamp the prompt that this frame shows.
-            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count, VIEW_BUTTONS: view.button_view}))
+            self.view.emit(view.image)
         state, cameras = self._service.page_snapshot()
         page_state = PageState(
             state.phase,
@@ -204,11 +185,6 @@ class _Bridge(pimm.ControlSystem):
             state.touch_trial,
             state.touch_grip,
             image_count,
-            state.paused,
-            state.confirm_tap,
-            state.leader_takeover,
-            state.button_view,
-            state.approval_number,
         )
         self.page_state.emit(page_state.to_json())
 
@@ -329,9 +305,6 @@ def operator_controls(
     if webxr is not None:
         if pedal is not None:
             raise ValueError('the teleop service takes its controls from one of a headset and a pedal')
-        if webxr.session_mode is SessionMode.VR:
-            # Both a PlayStation VR2 and a Quest can request immersive VR.
-            return OperatorControls({**HEADSET_CONTROL_NAMES, Control.CLUTCH: 'A/Cross', Control.CONFIRM: 'B/Circle'})
         return OperatorControls(HEADSET_CONTROL_NAMES)
     if not leaders:
         raise ValueError('with no headset, the teleop service needs leader arms, as a pedal or the window has no pose')

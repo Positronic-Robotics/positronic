@@ -2,7 +2,7 @@
 
 It tells the station that a trial is human, shows the lines of the view, takes Cancel, and shows the cameras of the run.
 It also tells each stereo feed of the run (`StereoFeed`) whether the service asks for its pairs, and takes the pairs, on
-a websocket. Ready comes from the headset, the phone, the pedal, or the keys of the window (`ControlSample`,
+a websocket. Ready comes from the headset, the phone, the pedal, or the keys of the window (`KeySample`,
 `TeleopService.press_clutch_key`).
 """
 
@@ -36,7 +36,6 @@ STEREO_SWITCH_POLL_SEC = 0.05
 
 class WindowStatus(BaseModel):
     phase: Phase
-    button_view: NonNegativeInt
     task: str
     control: bool
     cameras: list[str]
@@ -45,9 +44,8 @@ class WindowStatus(BaseModel):
     clutch_key: bool
     # The time until the key clutch holds, 0 while it holds, or None while it is off
     clutch_in: float | None
-    # Whether the keys of the window give the controls (`ControlSample`)
+    # Whether the keys of the window give the controls (`KeySample`)
     keys: bool
-    needs_pedal_prompt: bool
     # The lines of the headset view with no task: what to press, and the state of each arm
     lines: list[str]
 
@@ -74,24 +72,22 @@ async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, came
         await asyncio.sleep(STEREO_SWITCH_POLL_SEC)
 
 
-def _add_control_route(app: FastAPI, service: TeleopService, keys: bool) -> None:
-    """The window reports the prompt when a pedal needs it or sends it with each key press."""
+class KeySample(BaseModel):
+    """The controls that keys of the window give: the ones that are down, and the press count of each since the page
+    loaded."""
+
+    down: list[Control]
+    presses: dict[Control, NonNegativeInt]
+
+
+def _take_keys(app: FastAPI, service: TeleopService, keys: bool) -> None:
+    """With ``keys``, give ``app`` the route that takes each `KeySample` of the page as the controls of the service."""
     if not keys:
-
-        @app.post('/status')
-        async def shown(button_view: NonNegativeInt) -> None:
-            service.window_shown(button_view)
-
         return
 
     @app.post('/keys')
-    async def take_keys(
-        down: frozenset[Control],
-        presses: dict[Control, NonNegativeInt],
-        press_views: dict[Control, NonNegativeInt | None],
-    ) -> None:
-        views = {control: press_views.get(control) for control in Control}
-        service.take_controls(ControlSample(down, presses, press_views=views))
+    async def take_keys(sample: KeySample) -> None:
+        service.take_controls(ControlSample(frozenset(sample.down), sample.presses))
 
 
 def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
@@ -116,10 +112,9 @@ def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
         return await http_exception_handler(request, HTTPException(409, str(exc)))
 
     def status() -> WindowStatus:
-        state, text = service.text_snapshot(task=False)
+        state = service.state()
         return WindowStatus(
             phase=state.phase,
-            button_view=state.button_view,
             task=state.task,
             control=state.control,
             cameras=list(state.cameras),
@@ -127,8 +122,7 @@ def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
             clutch_key=bool(service.leaders),
             clutch_in=state.key_clutch_in,
             keys=keys,
-            needs_pedal_prompt=state.needs_pedal_prompt,
-            lines=[line.text if isinstance(line, Badge) else line for line in text.lines],
+            lines=[line.text if isinstance(line, Badge) else line for line in service.view_text(task=False).lines],
         )
 
     @app.get('/')
@@ -144,16 +138,16 @@ def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
         return status()
 
     @app.post('/cancel')
-    async def cancel(button_view: NonNegativeInt) -> WindowStatus:
-        service.cancel_ready_wait(button_view)
+    async def cancel() -> WindowStatus:
+        service.cancel_ready_wait()
         return status()
 
     @app.post('/clutch')
-    async def clutch(button_view: NonNegativeInt, release: bool) -> WindowStatus:
-        service.press_clutch_key(button_view, release=release)
+    async def clutch() -> WindowStatus:
+        service.press_clutch_key()
         return status()
 
-    _add_control_route(app, service, keys)
+    _take_keys(app, service, keys)
 
     @app.get('/camera/{name}.jpg')
     async def camera(name: str) -> Response:

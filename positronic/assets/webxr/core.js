@@ -70,9 +70,9 @@ function showNotPaired(shown) {
 }
 
 // One controller in a controller message: its position, its wxyz orientation, the value of each button and the number
-// of presses of each button since the page loaded, with the prompt visible at its last press.
-export function controllerSample(position, orientation, buttons, presses, pressViews) {
-  return { position, orientation, buttons, presses, press_views: pressViews };
+// of presses of each button since the page loaded
+export function controllerSample(position, orientation, buttons, presses) {
+  return { position, orientation, buttons, presses };
 }
 
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
@@ -207,7 +207,7 @@ export class FrameCounts {
 // `onMessage(session, message)` gets each message of the service while the immersive session runs. The page sends its
 // controller messages on `controllerChannel` (a `ControllerChannel`) while it is open, else on `/ws`, so the control
 // works with no video
-export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   let xrSession = null;
   const signaling = new SocketSignaling();
@@ -285,13 +285,11 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMess
     }
   }
 
-  // An input sampled before the draw belongs to the last frame rendered in this XR session.
-  const rendered = new WeakMap();
   function onXRFrame(t, frame) {
     const session = frame.session;
     // Each frame, also one with no viewer pose, so that the page sees each change of its input. `onFrame` gets what it
     // returns
-    const everyFrame = onEveryFrame?.({ frame, session, refSpace: xrRefSpace, rendered: rendered.get(session) });
+    const everyFrame = typeof onEveryFrame === 'function' ? onEveryFrame({ frame, session, refSpace: xrRefSpace }) : undefined;
     const pose = frame.getViewerPose(xrRefSpace);
     frames.count(t, session.frameRate, Boolean(pose));
     if (pose) {
@@ -311,7 +309,6 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMess
       }
 
       renderer.render(scene, camera);
-      if (readRendered) rendered.set(session, readRendered(renderer.xr, session));
       if (controllers) {
         sendControllers(controllers);
       }

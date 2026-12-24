@@ -183,23 +183,15 @@ class FrameTiming {
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
     } else if ('frame' in message) {
-      this.sent.set(message.frame >>> 0, message);
+      this.sent.set(message.frame >>> 0, message.image);
       if (this.sent.size > SENT_KEPT) this.sent.delete(this.sent.keys().next().value);
     }
   }
 
-  // The timing message can arrive before or after the corresponding video callback.
-  get shownFrame() {
+  // The data channel can deliver the source number before or after the corresponding video callback.
+  get shownImage() {
     if (this.rtpOffset === null || this.lastRtp === null || this.closed) return null;
     return this.sent.get((this.lastRtp - this.rtpOffset) >>> 0) ?? null;
-  }
-
-  get shownImage() {
-    return this.shownFrame?.image ?? null;
-  }
-
-  get shownButtonView() {
-    return this.shownFrame?.button_view ?? null;
   }
 
   shown(metadata) {
