@@ -50,6 +50,7 @@ from positronic.drivers.roboarm.models import (
 )
 from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.servo import Servo, ServoOutput
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
@@ -1647,15 +1648,17 @@ def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.
 
 # A tick longer than this counts as a hold: the chain kept the joints, so a stream starts again from rest
 CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
-# A streamed step and a step of the servo count this long at most: a late tick does not catch up
+# A streamed step counts this long at most: a late tick does not catch up
 STEP_S = yam._Arm._MAX_STEP_S
 
 
-def _capped_speed_changes(times: np.ndarray, joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _capped_speed_changes(
+    times: np.ndarray, joints: np.ndarray, longest: np.ndarray | float = STEP_S
+) -> tuple[np.ndarray, np.ndarray]:
     """The change of each joint speed from each tick to the next, and the time of the later tick that the cap allows
-    it in. A tick counts its time up to ``STEP_S``; after one longer than ``CATCH_UP_S`` the joints start from rest."""
+    it in. A tick counts its time up to ``longest``; after one longer than ``CATCH_UP_S`` the joints start from rest."""
     intervals = np.diff(times)
-    counted = np.minimum(intervals, STEP_S)
+    counted = np.minimum(intervals, longest)
     speeds = np.diff(joints, axis=0) / counted[:, None]
     before = np.where((intervals[1:] > CATCH_UP_S)[:, None], 0.0, speeds[:-1])
     return np.abs(speeds[1:] - before), counted[1:]
@@ -1668,22 +1671,38 @@ def _uneven_ticks(count: int) -> np.ndarray:
     return np.where(rng.random(count) < 0.1, rng.uniform(0.01, 0.04, count), even)
 
 
+def _record_servo_steps(monkeypatch: pytest.MonkeyPatch) -> dict[float, float]:
+    """The time that the servo steps sent at each time cover, filled as the servo steps."""
+    covered, record_sent = {}, Servo.record_sent
+
+    def record(servo: Servo, q: np.ndarray, out: ServoOutput, now: float) -> None:
+        covered[now] = covered.get(now, 0.0) + out.elapsed
+        record_sent(servo, q, out, now)
+
+    monkeypatch.setattr(Servo, 'record_sent', record)
+    return covered
+
+
 # From 0.3 s on, at speed, each third tick is 16 ms
 _THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 0.016, 0.01)
 
 
 @pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
 @STREAMS
-def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo_on):
+def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(
+    ticks: np.ndarray, servo_on: bool, monkeypatch: pytest.MonkeyPatch
+):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.servo_on.push(servo_on)
+    servo_steps = _record_servo_steps(monkeypatch)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
         times, joints = _stream_on_ticks(rig, there, ticks)  # the move speeds up, slows down and stops
-        changes, counted = _capped_speed_changes(times, joints)
+        longest = np.array([servo_steps[t] for t in times[1:]]) if servo_on else STEP_S
+        changes, counted = _capped_speed_changes(times, joints, longest)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
     finally:
@@ -1709,6 +1728,27 @@ def test_a_servo_step_after_a_late_tick_moves_each_joint_one_tick_at_most_within
         assert np.all(change <= motion.accel * STEP_S**2 * (1 + 1e-6)), 'the step passed the acceleration cap'
     finally:
         rig.loop.close()
+
+
+def _servo_settle_s(tick_s: float) -> float:
+    """The time of a servo move of 32 cm to within 1 cm of its target, in a loop that runs on ticks of ``tick_s``."""
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(30.0))
+    rig.servo_on.push(True)
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        _stream_on_ticks(rig, start, np.full(30, tick_s))
+        times, joints = _stream_on_ticks(rig, there, np.full(round(2.0 / tick_s), tick_s))
+        gaps = np.array([np.linalg.norm(YamKinematics().fk(q).translation - there.translation) for q in joints])
+        assert gaps[0] > 0.01 > gaps[-1], 'the arm did not move to the target'
+        return times[int(np.argmax(gaps < 0.01))] - times[0]
+    finally:
+        rig.loop.close()
+
+
+def test_a_servo_move_takes_as_long_in_a_loop_of_slow_ticks_as_in_a_loop_on_time():
+    assert _servo_settle_s(0.016) == pytest.approx(_servo_settle_s(0.01), rel=0.1)
 
 
 @pytest.mark.parametrize('stall_s', [0.05, 0.1])
