@@ -23,6 +23,7 @@
 - The guard of a YAM arm keeps the press of each finger pad under the press cap of the workspace box, where the box lets a pad past a side. The pad still slides along the side. The limit uses the joint gains that the chain reports and the sag of the joints under gravity. For the sag, `Compensation` takes `balance_factor`: per joint, the gravity factor at which the joint rests at its target. An arm with no `balance_factor` stops its pads at each side, and the log says so. No YAM box lets a pad past a side today, so nothing changes with those boxes
 
 ### Evals
+- `.real.yam.bimanual_yambox_d405_4cam` runs the yambox station with its three D405 cameras and records a fourth D405 as `image.exterior_2`. The policy does not see the fourth camera. Set `YAM_FOURTH_D405_SERIAL` to the USB serial of the camera. `.real.yam.bimanual` takes `recorded_cameras`, the cameras that an episode records and the policy does not see
 - `serve_molmo_spaces` takes `hook_env`, and the launcher command takes `--hook-env DIR NAME=VALUE`: environment variables for the env server of each hook file under a directory of the hook root. The env server of a hook file gets the variables of each such directory that holds the file, and the variables of the innermost directory win. A directory outside the hook root is refused, and so is `PYTHONPATH`, which holds the env server modules
 
 ### Teleop
