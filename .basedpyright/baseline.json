@@ -45798,16 +45798,6 @@
                 }
             }
         ],
-        "./positronic/policy/codecs/geometry.py": [
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 21,
-                    "endColumn": 25,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./positronic/policy/codecs/gripper.py": [
             {
                 "code": "reportMissingParameterType",
@@ -45830,14 +45820,6 @@
                 "range": {
                     "startColumn": 24,
                     "endColumn": 31,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 21,
-                    "endColumn": 25,
                     "lineCount": 1
                 }
             },

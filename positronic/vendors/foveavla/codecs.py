@@ -9,6 +9,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers.camera import BASELINE, CAMERA_MATRIX
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec
 from positronic.policy.needs import Needs, needs_entry
 from positronic.utils import check_rgb_frame
@@ -42,7 +43,7 @@ class FoveaVLAObservation(Codec):
             Needs(observations=(self._image, self._right, self._camera, keys.JOINTS, keys.GRIP, keys.TASK))
         )
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> dict:
         left, right = np.asarray(data[self._image]), np.asarray(data[self._right])
         check_rgb_frame(left, self._image)
         check_rgb_frame(right, self._right)
