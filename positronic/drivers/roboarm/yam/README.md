@@ -80,7 +80,8 @@ A streamed step keeps clear with the `GuardedStream` of `shared-kinematics`, and
 that an obstacle cuts slides along the obstacle, with each joint within its own speed and acceleration limit over the
 time that the step counts. A streamed step counts one control tick of 10 ms at most. A step of the servo counts one
 usual tick at most: the median of the last 15 ticks, 10 ms or longer. So the servo moves in real time also in a loop that
-runs slower than 100 Hz, and one slow tick does not make a step longer.
+runs slower than 100 Hz, and one slow tick does not make a step longer. When the loop slows down while the arm moves,
+the step grows to the new usual tick no faster than the joint acceleration limits allow.
 The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
 of their step.
 

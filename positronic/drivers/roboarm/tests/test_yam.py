@@ -50,6 +50,7 @@ from positronic.drivers.roboarm.models import (
 )
 from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.servo import Servo, ServoOutput
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
@@ -1670,11 +1671,16 @@ def _uneven_ticks(count: int) -> np.ndarray:
     return np.where(rng.random(count) < 0.1, rng.uniform(0.01, 0.04, count), even)
 
 
-def _usual_ticks(intervals: np.ndarray) -> np.ndarray:
-    """The longest time that a servo step covers in each tick: the median of the 15 ticks before it, ``STEP_S`` at
-    least."""
-    history = np.concatenate([np.full(15, STEP_S), intervals])
-    return np.maximum([np.median(history[i : i + 15]) for i in range(len(intervals))], STEP_S)
+def _record_servo_steps(monkeypatch: pytest.MonkeyPatch) -> dict[float, float]:
+    """The time that the servo steps sent at each time cover, filled as the servo steps."""
+    covered, record_sent = {}, Servo.record_sent
+
+    def record(servo: Servo, q: np.ndarray, out: ServoOutput, now: float) -> None:
+        covered[now] = covered.get(now, 0.0) + out.elapsed
+        record_sent(servo, q, out, now)
+
+    monkeypatch.setattr(Servo, 'record_sent', record)
+    return covered
 
 
 # From 0.3 s on, at speed, each third tick is 16 ms
@@ -1683,16 +1689,19 @@ _THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 
 
 @pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
 @STREAMS
-def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo_on):
+def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(
+    ticks: np.ndarray, servo_on: bool, monkeypatch: pytest.MonkeyPatch
+):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.servo_on.push(servo_on)
+    servo_steps = _record_servo_steps(monkeypatch)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
         times, joints = _stream_on_ticks(rig, there, ticks)  # the move speeds up, slows down and stops
-        longest = _usual_ticks(np.diff(times)) if servo_on else STEP_S
+        longest = np.array([servo_steps[t] for t in times[1:]]) if servo_on else STEP_S
         changes, counted = _capped_speed_changes(times, joints, longest)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002

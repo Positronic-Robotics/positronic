@@ -378,6 +378,19 @@ def test_a_step_after_slow_ticks_covers_one_usual_tick_within_the_motion_limits(
     assert np.max(np.abs(np.diff(speed, axis=0))) <= ACCEL * usual_s + 1e-6
 
 
+@pytest.mark.parametrize('slow_s', [0.016, 0.025, 0.035])
+def test_a_loop_that_slows_down_while_the_arm_moves_keeps_the_acceleration_limit(slow_s: float):
+    servo = _servo()
+    fast = 15  # ticks: the arm moves at speed when the loop slows down
+    ticks = np.concatenate([np.full(fast, TICK_S), np.full(60, slow_s)])
+    outputs = _on_ticks(servo, _moved(servo, (0.10, 0.08, -0.05)), ticks)
+    q = np.array([START] + [o.q for o in outputs])
+    speed = np.diff(q, axis=0)[fast:] / slow_s
+    assert np.max(np.abs(speed[0])) > 0.1, 'the arm did not move when the loop slowed down'
+    assert np.max(np.abs(np.diff(speed, axis=0))) <= ACCEL * slow_s + 1e-6
+    assert outputs[-1].elapsed == pytest.approx(slow_s, rel=0.01), 'the servo does not move in real time again'
+
+
 def test_a_tick_later_than_the_stall_time_plans_one_tick_again_from_rest_at_the_joints_sent():
     servo = _servo()
     target = _moved(servo, (0.0, 0.3, 0.0))

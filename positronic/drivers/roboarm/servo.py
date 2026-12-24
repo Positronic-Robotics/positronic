@@ -12,6 +12,7 @@ guards of the driver let through.
 
 import enum
 import logging
+import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -164,6 +165,7 @@ class Servo:
         self._trajectory = ruckig.Trajectory(self._dofs)
         self._sent: _Sent | None = None  # None until the servo starts
         self._ticks = deque([arm.tick_s] * self._USUAL_TICK_OF, maxlen=self._USUAL_TICK_OF)  # the last ticks, in s
+        self._longest_step_s = arm.tick_s
         self._ik = np.zeros(self._dofs)
         self._target: geom.Transform3D | None = None  # None until the stream sends a target
         self._aimed_at = -np.inf  # when the stream last sent a target, new or repeated
@@ -309,16 +311,11 @@ class Servo:
         q, dq, ddq = (np.asarray(v, dtype=np.float64) for v in self._trajectory.at_time(dt))
         return self._range_brake(sent, q, dq, ddq, dt)
 
-    @property
-    def _usual_tick_s(self) -> float:
-        """The tick that the loop of the driver runs at, also where it is slower than ``ServoModel.tick_s``."""
-        return max(self.arm.tick_s, float(np.median(self._ticks)))
-
     def step(self, now: float, guard: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> ServoOutput:
         """One tick: the joints to send now. ``guard`` takes the joints sent last and the joint goal, and gives the
         goal that the guards of the driver let through. The step covers the time since the joints sent, up to the usual
-        tick. The driver sends at the end of a tick, so the step after a slow tick goes out about one usual tick after
-        the last send, and a step that caught up would pass the motion limits."""
+        tick, the median of the last ticks. The driver sends at the end of a tick, so the step after a slow tick goes
+        out about one usual tick after the last send, and a step that caught up would pass the motion limits."""
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
@@ -326,7 +323,7 @@ class Servo:
         if stalled:
             rest = np.zeros(self._dofs)
             sent = self._sent = _Sent(sent.q, rest, rest, sent.at)
-        dt = min(now - sent.at, self._usual_tick_s)
+        dt = min(now - sent.at, self._longest_step_s)
         if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
             limits = Limit.HELD
         else:
@@ -353,6 +350,21 @@ class Servo:
             speed, rest = dq, cut
         return np.where(rest, 0.0, speed), np.where(rest, 0.0, ddq)
 
+    def _next_longest_step_s(self, dq: np.ndarray) -> float:
+        """The longest step that keeps the acceleration limit after a step at the joint speeds ``dq``, up to the usual
+        tick.
+
+        In ticks of ``usual`` s, a step of ``u`` s of the plan at the speed v moves the arm at the speed v * u / usual.
+        When ``u`` grows to ``u2``, that speed changes by v * (u2 - u) / usual, and by the acceleration of the plan
+        times u2**2 / usual at most. The sum stays within the limit times ``usual`` for u2**2 + k * u2 <= usual**2 +
+        k * u, where k is v over the acceleration limit."""
+        usual = max(self.arm.tick_s, float(np.median(self._ticks)))
+        longest = self._longest_step_s
+        if usual <= longest:
+            return usual
+        k = float(np.max(np.abs(dq) / self.arm.motion.accel))
+        return min(usual, (math.sqrt(k**2 + 4 * (usual**2 + k * longest)) - k) / 2)
+
     def record_sent(self, q: np.ndarray, out: ServoOutput, now: float) -> None:
         """Keep the joints ``q`` that the arm was sent for ``out``; a joint that a guard of the driver changed goes on
         at the state that ``_state_at`` gives."""
@@ -363,4 +375,5 @@ class Servo:
         dq, ddq = self._state_at(sent, out.q, out.dq, out.ddq, q, out.elapsed)
         if now > sent.at and not out.stalled:
             self._ticks.append(now - sent.at)
+            self._longest_step_s = self._next_longest_step_s(dq)
         self._sent = _Sent(q.copy(), dq, ddq, now)
