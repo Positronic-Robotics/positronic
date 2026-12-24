@@ -214,16 +214,16 @@ def _drive_to_next_image(loop: pimm.Run[None], clock: MockClock, frames: Recordi
     raise AssertionError('the loop ended before it sent an image')
 
 
-def _packets(encoder_name: str, levels: list[int]) -> list[bytes]:
+def _packets(encoder_name: str, levels: list[int], width: int = 16, height: int = 16) -> list[bytes]:
     """The packet of a uniform image of each of ``levels``. In H.264, a key frame and then predicted frames."""
     encoder = av.CodecContext.create(encoder_name, 'w')
     pixel_format = 'yuvj420p' if encoder_name == 'mjpeg' else 'yuv420p'
-    encoder.width, encoder.height, encoder.pix_fmt = 16, 16, pixel_format  # pyright: ignore[reportAttributeAccessIssue]
+    encoder.width, encoder.height, encoder.pix_fmt = width, height, pixel_format  # pyright: ignore[reportAttributeAccessIssue]
     encoder.time_base = Fraction(1, FPS)
     encoder.options = {'tune': 'zerolatency'} if encoder_name == 'libx264' else {}
     packets = []
     for index, level in enumerate(levels):
-        image = av.VideoFrame.from_ndarray(np.full((16, 16, 3), level, np.uint8), format='rgb24')
+        image = av.VideoFrame.from_ndarray(np.full((height, width, 3), level, np.uint8), format='rgb24')
         image.pts = index
         packets.append(b''.join(bytes(p) for p in encoder.encode(image)))  # pyright: ignore[reportAttributeAccessIssue]
     return packets
@@ -331,6 +331,44 @@ def test_a_compressed_frame_that_does_not_decode_is_a_gap_and_the_next_images_go
 
     np.testing.assert_allclose(sent, [40, 80, 160, 200], atol=8)
     assert [stamp[FRAME_NUMBER] for stamp in _image_times(frames)] == [0, 1, 3, 4]
+
+
+@pytest.mark.parametrize(('width', 'height'), [(8, 8), (1, 16)], ids=['smaller', 'one_column'])
+def test_an_image_of_another_size_is_a_gap_and_the_next_images_go_on(
+    monkeypatch: pytest.MonkeyPatch, width: int, height: int
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    packets = _packets('mjpeg', [40, 80, 160, 200])
+    packets[2:2] = _packets('mjpeg', [120], width, height)
+    fake = FakeCamera(clock, pixel_format=PixelFormat.MJPEG, streams=(packets,))
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+
+    sent = [_drive_to_next_image(loop, clock, frames).array.copy() for _ in range(4)]
+
+    for image, level in zip(sent, [40, 80, 160, 200], strict=True):
+        np.testing.assert_allclose(image, np.full((16, 16, 3), level), atol=8)
+    assert [stamp[FRAME_NUMBER] for stamp in _image_times(frames)] == [0, 1, 3, 4]
+
+
+def test_a_camera_whose_images_all_change_size_is_reopened_by_a_ready_call(
+    monkeypatch: pytest.MonkeyPatch, world: pimm.World
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    first = _packets('mjpeg', [40]) + _packets('mjpeg', [120], 8, 8) * 60
+    fake = FakeCamera(clock, pixel_format=PixelFormat.MJPEG, streams=(first, _packets('mjpeg', [200] * 5)))
+    camera = _camera(monkeypatch, fake, frames)
+    ready = _readier(world, camera)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=1.5)
+    assert len(_images(frames)) == 1
+
+    answer = ready(None)
+    image = _drive_to_next_image(loop, clock, frames)
+
+    assert len(fake.devices) == 2
+    np.testing.assert_allclose(image.array, np.full((16, 16, 3), 200), atol=8)
+    next(loop)
+    assert answer.result() is None
 
 
 @pytest.mark.parametrize('flags', [BufferFlag.TIMESTAMP_UNKNOWN, BufferFlag.TIMESTAMP_COPY])

@@ -244,6 +244,20 @@ class V4l2Camera(pimm.ControlSystem):
         if frame is not None:
             self._next_frame_number = self._frame_number(stream, frame) + 1
         for image in [] if frame is None else self._images(stream, frame):
+            if self._frame_adapter is not None and image.shape != self._frame_adapter.array.shape:
+                # The transport takes one size. A camera that sends no other image goes stale, and a ready call reopens
+                # it.
+                height, width, _ = image.shape
+                sent_height, sent_width, _ = self._frame_adapter.array.shape
+                logger.error(
+                    'Camera %s sent a %dx%d image after %dx%d images; dropping it',
+                    self.label,
+                    width,
+                    height,
+                    sent_width,
+                    sent_height,
+                )
+                continue
             self._send(image, frame)
             stream.image_at = clock.now()
             self.fps_counter.tick()
