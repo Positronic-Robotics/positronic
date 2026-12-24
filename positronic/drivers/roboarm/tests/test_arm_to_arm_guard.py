@@ -55,6 +55,7 @@ class _Arm:
         parts, shared = yam_parts(MOUNTS[side], [CAMERA]), SharedSpace(goes_back=side == 1, arm_gap_m=gap_m)
         self.checks = GapChecks(parts, gap_m)
         self.guard = ArmToArmGuard(parts, shared, out, other, clock)
+        self.step_rad = STEP_RAD
         self.sent, self.target = joints.copy(), joints.copy()
         self.came: list[np.ndarray] = []  # the joints sent in each tick
         self.shutting_down = False
@@ -64,7 +65,7 @@ class _Arm:
     def tick(self) -> None:
         away = self.guard.way_out(self.sent)
         move = (self.target if away is None else away) - self.sent
-        joints = self.checked(self.sent + move * min(1.0, STEP_RAD / max(np.max(np.abs(move)), 1e-12)))
+        joints = self.checked(self.sent + move * min(1.0, self.step_rad / max(np.max(np.abs(move)), 1e-12)))
         self.sent = self.guard.step(
             self.sent, self.sent + self.sag, joints, self.checked, shutting_down=self.shutting_down
         )
@@ -358,6 +359,22 @@ def test_where_each_arm_holds_the_other_the_right_arm_goes_back_waits_and_the_le
     assert min(least) >= GAP_M - ROUNDING_M
     assert np.max(np.abs(left.sent - met[0])) > 0.05
     assert left.guard.way_out(left.sent) is None
+
+
+def test_an_arm_that_went_back_waits_while_the_other_arm_moves_on_slowly():
+    """A part of the left arm moves about 0.1 mm in a tick, so two poses in a row are almost the same."""
+    arms = _into_each_other()
+    left, right = arms.arms
+    left.step_rad = 2e-4
+    waits = []
+
+    def watch() -> None:
+        aim = right.guard.way_out(right.sent)
+        waits.append(aim is not None and np.max(np.abs(aim - right.sent)) <= 1e-9)
+
+    arms.run(1.5, each=watch)
+    longest = max(len(list(run)) for wait, run in itertools.groupby(waits) if wait)
+    assert longest * TICK_S > 0.5 * SharedSpace(goes_back=True).wait_s
 
 
 def test_two_arms_that_ask_for_the_same_space_hold_each_other_for_a_short_time_only():

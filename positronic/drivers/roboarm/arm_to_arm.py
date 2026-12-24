@@ -137,7 +137,7 @@ class ArmToArmGuard:
     _SETTLE_S = 0.1
     # An arm that goes back and does not move for this long is blocked
     _STUCK_S = 0.2
-    # The other arm rests when no capsule end moves this far between two poses for this long
+    # The other arm rests when no capsule end gets this far from where it was, for this long
     _REST_M, _REST_S = 2e-4, 0.05
     # How often a cut step goes through the other checks of the arm and back before the arm holds
     _ROUNDS = 3
@@ -158,6 +158,7 @@ class ArmToArmGuard:
         self._log = LogEvery(logger, clock, self._LOG_EVERY_S)
         self._pose: ArmPose | None = None  # the newest pose of the other arm
         self._other_moved_at = -np.inf
+        self._other_rest: np.ndarray | None = None  # the rigid parts of the other arm when it moved last
         self._last: ArmPose | None = None  # the pose that this arm sent last
         self.holding = False  # the last step was held
         self.held_commands = 0  # the commands that the other arm kept this arm short of
@@ -179,8 +180,8 @@ class ArmToArmGuard:
         pose, last = message.data, self._pose
         if last is not None and pose.at <= last.at:
             return
-        if last is None or np.max(np.abs(pose.sent.rigid - last.sent.rigid)) > self._REST_M:
-            self._other_moved_at = pose.at
+        if self._other_rest is None or np.max(np.abs(pose.sent.rigid - self._other_rest)) > self._REST_M:
+            self._other_moved_at, self._other_rest = pose.at, pose.sent.rigid
         self._pose = pose
 
     @property
