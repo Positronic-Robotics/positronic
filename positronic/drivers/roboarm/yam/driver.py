@@ -453,8 +453,8 @@ class _Arm(DriverRun[command.CommandType]):
     # A step of a blocking move covers the real time since the last joints sent, up to this, so that a late tick keeps
     # the speed of the move. A streamed step and a servo step after a longer gap start from rest
     _MAX_CATCH_UP_S = 0.04
-    # A streamed step and a servo step cover the time since the last joints sent up to this: a late tick does not catch
-    # up. A tick sends at the end of its work, so a step that caught up would land just after the send of a slow tick
+    # A streamed step covers the time since the last joints sent up to this: a late tick does not catch up. A tick sends
+    # at the end of its work, so a step that caught up would land just after the send of a slow tick
     _MAX_STEP_S = 1 / _CONTROL_HZ
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
@@ -809,17 +809,17 @@ class _Arm(DriverRun[command.CommandType]):
 
     @functools.cached_property
     def _servo(self) -> Servo:
-        model = yam_servo_model(*self._joint_range, self._motion, self._MAX_STEP_S, self._MAX_CATCH_UP_S)
+        model = yam_servo_model(*self._joint_range, self._motion, 1 / _CONTROL_HZ, self._MAX_CATCH_UP_S)
         return Servo(model, self._stream.servo)
 
     def _servo_kept(self, sent: np.ndarray, step: np.ndarray, speeds: np.ndarray, elapsed: float) -> np.ndarray:
         """The servo ``step`` from ``sent`` at the joint ``speeds``, of ``elapsed`` s, within the speed and the
-        acceleration limit of each joint for ``_MAX_STEP_S`` at most, kept clear of the obstacles as a stream step
-        is. The plan keeps the acceleration cap at each instant, but a mean speed over a short tick after a long one can
-        change by more than the cap allows."""
+        acceleration limit of each joint, kept clear of the obstacles as a stream step is. The plan keeps the
+        acceleration cap at each instant, but a mean speed over a short tick after a long one can change by more than
+        the cap allows."""
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_STEP_S))
+        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_CATCH_UP_S))
         bounds = limiter.step_bounds(sent, speeds, elapsed)
         step = np.clip(step, bounds.least, bounds.most)
         if self._obstacle_check is None:

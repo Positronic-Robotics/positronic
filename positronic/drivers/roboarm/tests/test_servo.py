@@ -43,7 +43,7 @@ ARM = """
 """
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
-STALL_AFTER_S = 0.04  # a tick later than this is a stall; a step covers one tick at most
+STALL_AFTER_S = 0.04  # a tick later than this is a stall; a step covers one usual tick at most
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
@@ -338,6 +338,44 @@ def test_a_late_tick_steps_one_tick_of_the_plan_on_at_its_speed():
     assert abs(out.elapsed - TICK_S) < 1e-12 and not out.stalled
     assert np.max(np.abs(out.q - moving.q)) <= SPEED * TICK_S + 1e-12
     assert np.max(np.abs(out.dq - moving.dq)) <= ACCEL * TICK_S + 1e-9, 'the plan did not go on at its speed'
+
+
+def _on_ticks(servo: Servo, target: geom.Transform3D, ticks: np.ndarray) -> list[ServoOutput]:
+    """Step ``servo`` from ``START`` toward ``target`` on ticks of the lengths ``ticks``, and return the outputs."""
+    servo.start(START, 0.0)
+    outputs = []
+    for now in np.cumsum(ticks):
+        servo.aim(target, now)
+        outputs.append(servo.step(now))
+        servo.record_sent(outputs[-1].q, outputs[-1], now)
+    return outputs
+
+
+@pytest.mark.parametrize('tick_s', [0.016, 0.025])
+def test_a_loop_that_is_slower_than_its_nominal_tick_moves_the_arm_in_real_time(tick_s: float):
+    slow, nominal = _servo(), _servo()
+    target = _moved(slow, (0.10, 0.08, -0.05))
+    _on_ticks(slow, _moved(slow, (0.0, 0.0, 0.0)), np.full(30, tick_s))  # the loop runs at its usual rate
+    seconds = 0.4  # the arm still moves
+    slow_q = _on_ticks(slow, target, np.full(round(seconds / tick_s), tick_s))[-1].q
+    nominal_q = _on_ticks(nominal, target, np.full(round(seconds / TICK_S), TICK_S))[-1].q
+    way = np.linalg.norm(nominal.fk(nominal_q).translation - nominal.fk(START).translation)
+    behind = np.linalg.norm(slow.fk(slow_q).translation - nominal.fk(nominal_q).translation)
+    assert behind < 0.05 * way
+
+
+@pytest.mark.parametrize('usual_s', [TICK_S, 0.016])
+@pytest.mark.parametrize('slow_ticks', [1, 2, 3])
+def test_a_step_after_slow_ticks_covers_one_usual_tick_within_the_motion_limits(usual_s: float, slow_ticks: int):
+    servo = _servo()
+    ticks = np.full(40, usual_s)
+    ticks[16 : 16 + slow_ticks] = 0.035
+    outputs = _on_ticks(servo, _moved(servo, (0.10, 0.08, -0.05)), ticks)
+    q = np.array([START] + [o.q for o in outputs])
+    speed = np.diff(q, axis=0)[15:] / usual_s
+    assert np.max(np.abs(speed[1])) > 0.5, 'the arm did not move at the slow ticks'
+    assert np.max(np.abs(speed)) <= SPEED + 1e-6
+    assert np.max(np.abs(np.diff(speed, axis=0))) <= ACCEL * usual_s + 1e-6
 
 
 def test_a_tick_later_than_the_stall_time_plans_one_tick_again_from_rest_at_the_joints_sent():
