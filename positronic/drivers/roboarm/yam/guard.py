@@ -51,13 +51,17 @@ class YamGuard(ArmGuard):
     ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
     ``attachments`` join the box, the self pairs and the claims. Each pad stops at each side until ``let_pads_press``.
     With ``slide_along_sides``, a side of each box takes only the part of a move toward it, so the arm goes on along it.
-    It replaces the ``side_rule`` of each box.
-    A side whose name is not a ``BoxSide``, or a box that the arm at ``YAM_PARK_JOINTS`` is past, raises ValueError.
+    A side whose name is not a ``BoxSide``, a box that the arm at ``YAM_PARK_JOINTS`` is past, or without
+    ``slide_along_sides`` a box whose ``side_rule`` is ``toward_part``, raises ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
     _CLAIM_SPACING_M = 0.02
     _CLAIM_SAMPLES = 16
+    # A part of an arm that slides nears a side at most at this rate times its distance. At the 2.0 of the package, the
+    # fingers reach the desk about 1 s later, after a gripper that a policy closes. From 6.0 on, an arm that follows its
+    # setpoint 0.09 s late passes the desk after a move at full speed.
+    _SLIDE_APPROACH_PER_S = 4.0
 
     def __init__(
         self,
@@ -97,9 +101,13 @@ class YamGuard(ArmGuard):
 
         if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
             raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
-        # The setting of the arm decides, not the box: the driver and the arm meta read the setting
-        box = box.model_copy(update={'side_rule': 'toward_part' if self.slide_along_sides else 'whole_step'})
-        guard = sk.guard(self._model, box)
+        if box.side_rule == 'toward_part' and not self.slide_along_sides:
+            raise ValueError('the box slides along its sides (side_rule toward_part); set slide_along_sides on the arm')
+        params = None
+        if self.slide_along_sides:
+            box = box.model_copy(update={'side_rule': 'toward_part'})
+            params = sk.GuardParams(approach_gain=self._SLIDE_APPROACH_PER_S)
+        guard = sk.guard(self._model, box, params)
         refuse_box_past_rest(guard, YAM_PARK_JOINTS)
         self.take(guard, box, self._pose)
 

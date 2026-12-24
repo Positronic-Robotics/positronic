@@ -693,9 +693,8 @@ class _Arm(DriverRun[command.CommandType]):
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
                 gripper, now = self._gripper(obs, grip), self.clock.now()
-                start = np.clip(sent, *self._joint_range)
                 guarded = self._guard.step(
-                    start,
+                    np.clip(sent, *self._joint_range),
                     read,
                     inside,
                     1 / _CONTROL_HZ,
@@ -703,10 +702,9 @@ class _Arm(DriverRun[command.CommandType]):
                     spring=None if self._spring_at is None else self._spring_at(read),
                     measured=gripper.measured(now),
                     bounds=bounds,
+                    keep_clear=self._clear_of_obstacles,
                 )
-                if not np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD):
-                    # A slide leaves the step that the obstacle check of the stream saw
-                    joints = self._clear_of_obstacles(start, guarded) if self._guard.slide_along_sides else guarded
+                joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
                 joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
         # The time of the send is read before the chain takes the command, as each step reads the time it covers

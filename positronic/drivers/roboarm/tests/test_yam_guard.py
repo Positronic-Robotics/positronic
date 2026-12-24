@@ -599,6 +599,16 @@ def test_an_arm_that_slides_along_sides_follows_a_target_under_the_desk_along_it
     assert trace.guard is not None and trace.guard.bindings[BoxSide.DESK] > 0
 
 
+def test_an_arm_that_slides_along_sides_reaches_the_desk_soon():
+    case = _along_the_desk(harness.Kind.JOINTS, depth_m=0.08)
+    at, joints = _streamed_joints(
+        harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True)
+    )
+    kinematics = yam.YamKinematics()
+    heights = np.array([kinematics.fk(q).translation[2] for q in joints])
+    assert at[np.argmax(heights < heights.min() + 0.005)] < 1.5
+
+
 def _random_stream(seed: int) -> harness.Case:
     case = harness.random_case(seed)
     streamed = tuple(step for step in case.steps if step.kind is not harness.Kind.BLOCKING)
@@ -642,12 +652,11 @@ def test_with_the_slide_no_random_case_sends_the_arm_past_a_side(seed: int, judg
     assert not passes, passes[0]
 
 
-def test_a_box_with_the_side_rule_of_a_slide_does_not_make_an_arm_slide():
-    assert 'side_rule' in sk.Box.model_fields
+def test_a_box_that_slides_needs_the_setting_of_the_arm():
     slides = BOX.model_copy(update={'side_rule': 'toward_part'})
-    case = _along_the_desk(harness.Kind.JOINTS, depth_m=0.08)
-    plain, ruled = (harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box).sent for box in (BOX, slides))
-    np.testing.assert_array_equal(ruled, plain)
+    with pytest.raises(ValueError, match='slide_along_sides'):
+        YamGuard(slides, harness.RIGHT_MOUNT)
+    assert YamGuard(slides, harness.RIGHT_MOUNT, slide_along_sides=True).slide_along_sides
 
 
 @pytest.mark.parametrize('slide', [True, False])
