@@ -1721,7 +1721,7 @@ def test_while_the_key_clutch_holds_the_wait_line_names_the_key_press_that_turns
         _pedal(service) as pedal,
     ):
         run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
-        _press_space(service)
+        service.press_clutch_key()
         _assert_no_commands(run, LEADER_OBS)
         wait = Badge(
             'Left waits: move the leader to the arm, 0.50 rad apart (press Space: off)', TeleopService.WAIT_COLOUR
@@ -1752,7 +1752,7 @@ def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_sto
         pedal.sending = False
 
         pressed_at = time.monotonic()
-        _press_space(service)
+        service.press_clutch_key()
         clutch_in = service.state().key_clutch_in
         assert clutch_in is not None and 0 < clutch_in <= delay_sec
         _assert_no_commands(run, LEADER_OBS)
@@ -1945,7 +1945,7 @@ def test_a_silence_of_the_window_keys_releases_the_clutch_key_and_stops_the_arm_
         monkeypatch.setattr(service, 'silence_limit', 60.0)
         window_keys.send()
         _assert_no_commands(run, LEADER_OBS)
-        _press_space(service)
+        service.press_clutch_key()
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
         run.close()
 
@@ -2433,7 +2433,7 @@ def test_a_leader_trial_names_the_controls_by_the_names_it_is_given(
         connect(socket_path, session_query(arms='BIMANUAL'))
         _until_phase(served, Phase.READY_WAIT)
         assert served.view_text().lines == ('Human trial', 'Press the right pedal: Ready')
-        served.cancel_ready_wait(served.state().button_view)
+        served.cancel_ready_wait()
 
 
 def test_a_leader_service_refuses_control_names_with_no_confirm(socket_path: Path, leaders: dict[str | None, _Leader]):
@@ -2485,8 +2485,8 @@ def test_a_leader_takeover_with_only_the_clutch_key_names_the_key(
     ) as served:
         connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
         _until_phase(served, Phase.READY_WAIT)
-        assert 'Press Space: take over. Tap Enter: hand back' in served.view_text().lines
-        served.cancel_ready_wait(served.state().button_view)
+        assert 'Press Space: take over. Press Enter: hand back' in served.view_text().lines
+        served.cancel_ready_wait()
 
 
 def test_a_service_with_leader_arms_refuses_the_contact_buzz(socket_path: Path, leaders: dict[str | None, _Leader]):
