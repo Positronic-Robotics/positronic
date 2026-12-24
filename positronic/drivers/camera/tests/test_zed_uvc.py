@@ -9,6 +9,7 @@ import time
 import types
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -31,7 +32,7 @@ from positronic.drivers.camera import (
     zed_isp,
     zed_uvc,
 )
-from positronic.drivers.camera.tests.fakes import FakeExtensionUnit, StereoCopies
+from positronic.drivers.camera.tests.fakes import FakeExtensionUnit, StereoCopies, with_lost_blocks
 from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
     BT601_LIMITED,
@@ -387,7 +388,8 @@ class FakeDevice:
 
     The n-th read carries the n-th of ``flags``, and none after them. Its time is on the monotonic clock, and its
     exposure starts n frames after the first.
-    The reads in ``torn_reads``, counted from 0, send ``frame`` as `_torn_frame` gives it.
+    The reads in ``torn_reads``, counted from 0, send ``frame`` as `_torn_frame` gives it. The reads in
+    ``shifted_reads`` send it with one lost block in mid-frame.
     """
 
     def __init__(
@@ -397,10 +399,12 @@ class FakeDevice:
         size: tuple[int, int],
         flags: tuple[int, ...],
         torn_reads: frozenset[int] = frozenset(),
+        shifted_reads: frozenset[int] = frozenset(),
     ):
         self.path, self.frame, self.size = path, frame, size
         self.flags = list(flags)
         self.torn_reads = torn_reads
+        self.shifted_reads = shifted_reads
         self.reads = 0
         self.buffers: int | None = None
         self.info = types.SimpleNamespace(buffers=['capture'])
@@ -435,6 +439,8 @@ class FakeDevice:
         width, height = self.size
         exposed_us = EXPOSED_AT_US + self.reads * FRAME_US
         frame = self._torn_frame() if self.reads in self.torn_reads else self.frame
+        if self.reads in self.shifted_reads:
+            frame = with_lost_blocks(frame, height // 2, blocks=1)
         sequence = self.reads
         self.reads += 1
         return types.SimpleNamespace(
@@ -480,19 +486,20 @@ def extension_unit(monkeypatch) -> FakeExtensionUnit:
 
 
 def _camera(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     frame: np.ndarray,
     rectification: Rectification = DEFAULT_RECTIFICATION,
-    size=(2 * WIDTH, HEIGHT),
+    size: tuple[int, int] = (2 * WIDTH, HEIGHT),
     flags: tuple[int, ...] = (),
     torn_reads: frozenset[int] = frozenset(),
-    **options,
+    shifted_reads: frozenset[int] = frozenset(),
+    **options: Any,
 ):
     """The driver for the ZED 2i fixture, whose capture node sends ``frame``, and the devices it opened."""
     opened: list[FakeDevice] = []
 
     def device(path: Path) -> FakeDevice:
-        opened.append(FakeDevice(path, frame, size, flags, torn_reads))
+        opened.append(FakeDevice(path, frame, size, flags, torn_reads, shifted_reads))
         return opened[-1]
 
     monkeypatch.setattr(linux_video, 'Device', device)
@@ -643,6 +650,22 @@ def test_a_full_size_frame_that_starts_with_zero_fill_is_dropped_and_the_frames_
 
     assert [stamp[CAPTURE_TIME] for stamp in stamps] == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 3)]
     assert [stamp[FRAME_NUMBER] for stamp in stamps] == [0, 3]
+
+
+def _textured_yuyv() -> np.ndarray:
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 0, 128, 128)
+    frame[..., 0] = np.random.default_rng(0).integers(60, 160, size=frame.shape[:2], dtype=np.uint8)
+    return frame
+
+
+def test_a_frame_whose_rows_are_shifted_from_mid_frame_on_is_dropped_and_the_frames_around_it_are_sent(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(monkeypatch, _textured_yuyv(), shifted_reads=frozenset({2, 4}))
+
+    capture_times = [stamp[CAPTURE_TIME] for stamp, _ in _messages(camera, 4)]
+
+    assert capture_times == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 1, 3, 5)]
 
 
 def test_a_ready_call_on_a_camera_that_opens_with_a_torn_frame_is_answered_after_the_next_frame(
