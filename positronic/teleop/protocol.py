@@ -76,6 +76,15 @@ class Arms(Enum):
         )
 
 
+class TeleopInput(Enum):
+    """What the teleoperator drives the arms with."""
+
+    # The controllers of the headset
+    HEADSET = 'headset'
+    # Leader arms (`positronic.teleop.leader`)
+    LEADERS = 'leaders'
+
+
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.
 VIEW_SIZE = (640, 480)
 
@@ -117,6 +126,10 @@ class SessionParams:
     ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
     session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
     ``remote`` says that the teleoperator is away from the computer of the service, so no notice shows there.
+    With ``tool_rotation``, while the headset shows the wrist camera of an arm, a turn of the hand turns that arm's
+    gripper about its own axes (`Tracker`). ``None`` takes the ``tool_rotation`` of the service.
+    ``teleop_input`` names the input that drives the arms, by its ``TeleopInput`` name. ``None`` is the input of the
+    service.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -132,6 +145,8 @@ class SessionParams:
     takeover: bool = False
     stereo_camera: str | None = None
     remote: bool = False
+    tool_rotation: bool | None = None
+    teleop_input: TeleopInput | None = None
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -145,6 +160,11 @@ class SessionParams:
             raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
         if not isinstance(self.remote, bool):
             raise ValueError(f'remote must be a boolean, got {self.remote!r}')
+        if self.tool_rotation is not None and not isinstance(self.tool_rotation, bool):
+            raise ValueError(f'tool_rotation must be a boolean or null, got {self.tool_rotation!r}')
+        if self.teleop_input is not None and not isinstance(self.teleop_input, TeleopInput):
+            names = ', '.join(TeleopInput.__members__)
+            raise ValueError(f'teleop_input must be one of {names}, or null, got {self.teleop_input!r}')
         if self.takeover and self.operator_position is None:
             raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
@@ -164,12 +184,14 @@ class SessionParams:
 
     @classmethod
     def from_json(cls, operator_position: Any, arms: Any, cameras: Any, **params: Any) -> SessionParams:
-        """The parameters that the JSON values of a session name. Raise for a name that is no ``OperatorPosition`` or
-        no ``Arms``."""
+        """The parameters that the JSON values of a session name. Raise for a name that is no ``OperatorPosition``, no
+        ``Arms`` or no ``TeleopInput``."""
         if isinstance(operator_position, str):
             operator_position = OperatorPosition.__members__.get(operator_position, operator_position)
         if isinstance(arms, str):
             arms = Arms.__members__.get(arms, arms)
+        if isinstance(teleop_input := params.get('teleop_input'), str):
+            params['teleop_input'] = TeleopInput.__members__.get(teleop_input, teleop_input)
         return cls(operator_position, arms, camera_names(cameras), **params)
 
     def to_json(self) -> dict[str, Any]:

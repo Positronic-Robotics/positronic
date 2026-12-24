@@ -23,6 +23,7 @@ from positronic.drivers.camera import (
 )
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
+from positronic.drivers.camera.zed_shifted_rows import unshifted_rows
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.utils import RecoveryOutcome
 
@@ -45,7 +46,7 @@ class GrabOutcome(Enum):
 
     SENT = auto()
     NO_IMAGE = auto()  # the grab succeeded, and the SDK gave no image
-    TORN = auto()  # the grab succeeded, and the image starts with zero fill
+    TORN = auto()  # the grab succeeded, and the image starts with zero fill or its last rows are shifted
     LOST = auto()  # the grab failed, and the camera holds the error
     NEAR_BLACK = auto()  # the images stayed near-black too long, and the camera holds the error
 
@@ -200,6 +201,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._near_black_since: float | None = None
         # The hand-off time of the last frame sent. A recorder refuses a time that decreases.
         self._last_handoff_ns: int | None = None
+        # The `unshifted_rows` of the last frame with no zero fill
+        self._last_rows: np.ndarray | None = None
         # The side-by-side retrieves in a row that failed
         self._stereo_failures = 0
 
@@ -613,6 +616,11 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
                 return GrabOutcome.NO_IMAGE
             if starts_with_zero_fill(image.get_data()):
                 logger.warning('Camera %s sent a torn frame; dropping it', self._serial_number)
+                return GrabOutcome.TORN
+            green = image.get_data()[:, :, 1]
+            self._last_rows = unshifted_rows(green, self._last_rows)
+            if self._last_rows is None:
+                logger.warning('Camera %s sent a frame with shifted rows; dropping it', self._serial_number)
                 return GrabOutcome.TORN
         capture_ns = camera.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds()
         if camera.retrieve_image(image, self._view) != sl.ERROR_CODE.SUCCESS:

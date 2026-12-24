@@ -1,8 +1,15 @@
-"""A fake vendor extension unit of a ZED, which `fcntl.ioctl` reaches in the place of the camera."""
+"""A fake vendor extension unit of a ZED, which `fcntl.ioctl` reaches in the place of the camera, and a recorder of
+stereo frames."""
 
 import ctypes
+import typing
 
-from positronic.drivers.camera import zed_isp
+import numpy as np
+
+import pimm
+from positronic import keys
+from positronic.drivers.camera import CameraFrame, zed_isp
+from positronic.tests.testing_coutils import RecordingEmitter
 
 
 class FakeExtensionUnit:
@@ -51,3 +58,25 @@ class FakeExtensionUnit:
             data[17 : 17 + len(self._answer)] = self._answer
             ctypes.memmove(query.data, bytes(data), len(data))
         return 0
+
+
+class StereoCopies(RecordingEmitter):
+    """A `RecordingEmitter` that keeps a copy of the two views of each stereo frame, as a shared memory reader does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.views: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def _emit(self, data: typing.Any, time: pimm.Time) -> None:
+        super()._emit(data, time)
+        if isinstance(data, CameraFrame):
+            self.views.append((data.array.copy(), data.outputs[keys.RIGHT_VIEW].copy()))
+
+
+def with_lost_blocks(side_by_side: np.ndarray, row: int, blocks: int) -> np.ndarray:
+    """``side_by_side``, a raw frame of both eyes, as a ZED sends it when ``blocks`` blocks of 512 pixels before ``row``
+    get lost: the rest of the frame comes early, and pixels of an earlier frame fill its end."""
+    lost = 512 * blocks
+    pixels = side_by_side.reshape(-1, side_by_side.shape[-1])
+    start = row * side_by_side.shape[1] - lost
+    return np.concatenate([pixels[:start], pixels[start + lost :], pixels[-lost:]]).reshape(side_by_side.shape)

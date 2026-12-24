@@ -281,6 +281,12 @@ for _name, _hint in get_type_hints(RigShape).items():
         setattr(RigShape, _name, RigShape(_name))
 
 
+class StationName(Name, described_as='a station name'):
+    """One robot of a rig shape. The platform owns the list, so a name unknown to this client still reaches it."""
+
+    __slots__ = ()
+
+
 @unique
 class StartPose(IntEnum):
     """Where the arm starts each episode.

@@ -16,8 +16,8 @@ import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
-from positronic import keys
 from positronic.drivers.camera import BASELINE, CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME, CameraFrame
+from positronic.drivers.camera.tests.fakes import StereoCopies, with_lost_blocks
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import RecoveryOutcome
@@ -248,6 +248,8 @@ class DroppingSdk:
     """Stands in for `sl.Camera` over one ZED of ``model`` that leaves the device list at ``lost_at`` and returns at
     ``listed_at``.
 
+    The grabs in ``shifted_grabs``, counted from 0, give an image with one lost block in mid-frame.
+
     A camera opened before the drop grabs again only from ``sdk_recovers_at``. ``None`` is a model whose loss the SDK
     never recovers, such as the ZED Mini. The first ``failed_reopens`` opens after the drop fail. A camera opened
     before ``images_stop_at`` grabs with no error from then on, and gives no image. Every image shows ``scene``, a lit
@@ -266,6 +268,7 @@ class DroppingSdk:
         images_stop_at: float = float('inf'),
         scene: np.ndarray | None = None,
         torn_grabs: frozenset[int] = frozenset(),
+        shifted_grabs: frozenset[int] = frozenset(),
         image_age_ns: int = 0,
         clock_back_at: float = float('inf'),
         clock_back_ns: int = 0,
@@ -285,6 +288,7 @@ class DroppingSdk:
         self.images_stop_at = images_stop_at
         self.scene = _noisy_scene(60, 160) if scene is None else scene
         self.torn_grabs = torn_grabs
+        self.shifted_grabs = shifted_grabs
         self.grab_times: list[float] = []
         # Whether the SDK computed depth at each grab
         self.depth_grabs: list[bool] = []
@@ -448,8 +452,11 @@ class FakeCamera:
             right = _right_scene(self._sdk.scene)
             image.data = right if size is None else _nearest(right, size)
             return ErrorCode.SUCCESS
-        torn = len(self._sdk.grab_times) - 1 in self._sdk.torn_grabs
-        image.data = _torn(self._sdk.scene) if torn else self._sdk.scene
+        grab, scene = len(self._sdk.grab_times) - 1, self._sdk.scene
+        if grab in self._sdk.shifted_grabs:
+            height, width = scene.shape[:2]
+            scene = with_lost_blocks(np.hstack([scene, _right_scene(scene)]), height // 2, blocks=1)[:, :width]
+        image.data = _torn(scene) if grab in self._sdk.torn_grabs else scene
         if view == 'side_by_side':
             image.data = np.hstack([image.data, _right_view(image.data)])
         return ErrorCode.SUCCESS
@@ -995,6 +1002,19 @@ def test_a_recover_call_does_not_reboot_a_mono_camera(zed_module, world):
     assert held.closed_at is None
 
 
+def test_a_frame_whose_rows_are_shifted_from_mid_frame_on_is_dropped_and_the_next_frame_is_sent(
+    zed_module: types.ModuleType,
+):
+    clock, stop, frames = MockClock(), StopFlag(), RecordingEmitter()
+    scene, shifted_grabs = _noisy_scene(60, 160, (720, 1280)), frozenset({3, 7})
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=scene, shifted_grabs=shifted_grabs)
+
+    _drive(_camera(zed_module, sdk, frames).run(stop, clock), clock, until=0.2)
+
+    assert not _errors(frames)
+    assert _frame_times(frames) == pytest.approx([t for i, t in enumerate(sdk.grab_times) if i not in shifted_grabs])
+
+
 def test_a_torn_frame_is_dropped_with_no_error_and_the_next_frame_is_sent(zed_module):
     clock, stop, frames = MockClock(), StopFlag(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, torn_grabs=frozenset({3, 7, 8}))
@@ -1232,23 +1252,10 @@ def test_a_depth_step_past_max_depth_raises_when_the_camera_is_made(zed_module: 
         zed_module.SLCamera(depth_mode='neural', max_depth=0.5, depth_step_mm=600)
 
 
-class _StereoCopies(RecordingEmitter):
-    """A `RecordingEmitter` that keeps a copy of the two views of each stereo frame, as a shared memory reader does."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.views: list[tuple[np.ndarray, np.ndarray]] = []
-
-    def _emit(self, data: typing.Any, time: pimm.Time) -> None:
-        super()._emit(data, time)
-        if isinstance(data, CameraFrame):
-            self.views.append((data.array.copy(), data.outputs[keys.RIGHT_VIEW].copy()))
-
-
 def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_rectified_right_view_of_one_grab(
     zed_module: types.ModuleType,
 ):
-    clock, frames, size = MockClock(), _StereoCopies(), types.SimpleNamespace(width=64, height=36)
+    clock, frames, size = MockClock(), StereoCopies(), types.SimpleNamespace(width=64, height=36)
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=LIT)
     loop = _camera(zed_module, sdk, frames, right_size=(size.width, size.height)).run(StopFlag(), clock)
     _drive(loop, clock, until=0.2)
@@ -1305,7 +1312,7 @@ def test_a_bound_stereo_channel_leaves_the_retrieve_and_the_pixels_of_the_right_
 
     def right_views(stereo_bound: bool) -> tuple[list[tuple[str, tuple[int, int] | None]], list[np.ndarray], int]:
         retrieves.clear()
-        clock, frames, pairs = MockClock(), _StereoCopies(), RecordingEmitter()
+        clock, frames, pairs = MockClock(), StereoCopies(), RecordingEmitter()
         camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=(64, 36))
         if stereo_bound:
             camera.stereo._bind(pairs, clock=clock)
@@ -1326,7 +1333,7 @@ def test_a_bound_stereo_channel_leaves_the_retrieve_and_the_pixels_of_the_right_
 def test_a_grab_whose_stereo_pair_the_sdk_does_not_give_still_sends_its_frame_with_the_right_view(
     zed_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch
 ):
-    clock, frames, pairs = MockClock(), _StereoCopies(), RecordingEmitter()
+    clock, frames, pairs = MockClock(), StereoCopies(), RecordingEmitter()
     camera = _camera(zed_module, DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER), frames, right_size=(64, 36))
     camera.stereo._bind(pairs, clock=clock)
     _stereo_switch(camera).push(True)

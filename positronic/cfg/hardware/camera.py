@@ -109,8 +109,8 @@ def zed_from_env(
     """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
     that `FRANKA_ZED_DRIVER_ENV` names. With the USB video driver, the variable `camera_matrix_env` can set the
     camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`.
-    The depth settings and `right_size` are those of `SLCamera`. The USB video driver computes no depth and sends no
-    right view, so it takes only `none` and no right size."""
+    The depth settings and `right_size` are those of `SLCamera`. The USB video driver takes `right_size` too. It
+    computes no depth, so it takes only `none`."""
 
     def uvc_camera(
         serial: int,
@@ -120,6 +120,7 @@ def zed_from_env(
         fps: int = 30,
         image_enhancement: bool = False,
         model: str | None = None,
+        right_size: tuple[int, int] | None = None,
     ):
         """The plain USB video driver of a ZED, for the stream arguments of the SDK driver that it can serve."""
         if view != 'left' or image_enhancement:
@@ -135,7 +136,9 @@ def zed_from_env(
         if camera_matrix is not None:
             camera = _camera_matrix(camera_matrix_env, camera_matrix, stream)
             rectification = dataclasses.replace(DEFAULT_RECTIFICATION, camera=camera)
-        return ZedUvcCamera(serial, fps=fps, resolution=stream, rectification=rectification, model=model)
+        return ZedUvcCamera(
+            serial, fps=fps, resolution=stream, rectification=rectification, model=model, right_size=right_size
+        )
 
     serial = int(_serial_from_env(serial_env, 'serial number of the ZED camera'))
     camera_matrix = os.environ.get(camera_matrix_env)
@@ -153,12 +156,7 @@ def zed_from_env(
                 f'The depth mode is {depth_mode!r}, and the plain USB video driver of a ZED computes no depth. '
                 f'Unset {FRANKA_ZED_DEPTH_MODE_ENV}, or unset {FRANKA_ZED_DRIVER_ENV} for the ZED SDK.'
             )
-        if right_size is not None:
-            raise RuntimeError(
-                f'The right view size is {right_size}, and the plain USB video driver of a ZED sends no right view. '
-                f'Unset {FRANKA_ZED_RIGHT_VIEW_ENV}, or unset {FRANKA_ZED_DRIVER_ENV} for the ZED SDK.'
-            )
-        return uvc_camera(serial, camera_matrix, **kwargs)
+        return uvc_camera(serial, camera_matrix, right_size=right_size, **kwargs)
     if camera_matrix is not None:
         raise RuntimeError(
             f'{camera_matrix_env} is set, but the ZED SDK sets the camera matrix itself. '
@@ -291,9 +289,11 @@ def d405_from_env(serial_env: str, device_path_template: str, width: int, height
 YAM_TOP_D405_SERIAL_ENV = 'YAM_TOP_D405_SERIAL'
 YAM_WRIST_LEFT_D405_SERIAL_ENV = 'YAM_WRIST_LEFT_D405_SERIAL'
 YAM_WRIST_RIGHT_D405_SERIAL_ENV = 'YAM_WRIST_RIGHT_D405_SERIAL'
+YAM_FOURTH_D405_SERIAL_ENV = 'YAM_FOURTH_D405_SERIAL'
 yam_d405_top = d405_from_env.override(serial_env=YAM_TOP_D405_SERIAL_ENV)
 yam_d405_wrist_left = d405_from_env.override(serial_env=YAM_WRIST_LEFT_D405_SERIAL_ENV)
 yam_d405_wrist_right = d405_from_env.override(serial_env=YAM_WRIST_RIGHT_D405_SERIAL_ENV)
+yam_d405_fourth = d405_from_env.override(serial_env=YAM_FOURTH_D405_SERIAL_ENV)
 
 # The four RealSense D405 cameras of the bimanual Trossen station: two over the table and one on each wrist.
 TROSSEN_TOP_D405_SERIAL_ENV = 'TROSSEN_TOP_D405_SERIAL'

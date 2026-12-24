@@ -11,6 +11,9 @@ from positronic.utils import check_finite_positive
 # the teleoperator, z down. A quarter turn about the x axis; checked by an operator on the CRON stand. The default of
 # `Tracker`; a station with another controller or grip sets its own.
 CONTROLLER_AXES = geom.Rotation.from_rotvec(np.array([np.pi / 2, 0.0, 0.0]))
+# The axes of the controller in the frame of the gripper (`models.GRIPPER_SITE`) for tool rotation: forward along the
+# approach axis z, right along -y, the image right of the wrist camera in the Trossen MJCF, and up along -x.
+TOOL_AXES = geom.Rotation.from_rotation_matrix(np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]))
 
 
 class Tracker:
@@ -23,6 +26,9 @@ class Tracker:
     and a tilt of the controller does not count either: up stays up. ``controller_axes`` puts the axes of the
     controller in the frame of the headset, as the operator holds it. With None, a shift right in the room is a shift
     right of the robot, whichever way the controller points.
+
+    With ``tool_rotation`` at `turn_on`, a turn of the hand turns the gripper about its own axes, through
+    `TOOL_AXES`. A shift stays in the axes above.
     """
 
     def __init__(
@@ -30,6 +36,7 @@ class Tracker:
     ):
         self._operator_position = operator_position
         self._controller_axes = controller_axes
+        self.tool_rotation = False
         # The axes of the moves of the hand in the robot frame
         self._axes = geom.Rotation.identity
         self._robot_start = geom.Transform3D()
@@ -47,12 +54,12 @@ class Tracker:
         # A half turn about an axis in the xy plane has no turn about z
         return 0.0 if np.hypot(w, z) < 1e-9 else float(2.0 * np.arctan2(z, w))
 
-    def turn_on(self, robot_pos: geom.Transform3D, hand_pos: geom.Transform3D):
+    def turn_on(self, robot_pos: geom.Transform3D, hand_pos: geom.Transform3D, tool_rotation: bool = False):
         operator = self._operator_position
         if operator is None:
             return
 
-        self.on = True
+        self.on, self.tool_rotation = True, tool_rotation
         self._axes = operator.rotation
         if self._controller_axes is not None:
             # How far the controller is turned from the way the operator holds it facing ahead, in the robot frame
@@ -60,6 +67,11 @@ class Tracker:
             heading = geom.Rotation.from_rotvec(np.array([0.0, 0.0, self._angle_about_z(turned)]))
             self._axes = heading * operator.rotation
         # Copies: a driver can hand out views of the state that it writes again at each tick
+        self._robot_start, self._hand_start = robot_pos.copy(), hand_pos.copy()
+
+    def change_turn_mapping(self, robot_pos: geom.Transform3D, hand_pos: geom.Transform3D, tool_rotation: bool):
+        """Go on from ``robot_pos`` at ``hand_pos`` with the turn mapping ``tool_rotation``. The shift axes stay."""
+        self.tool_rotation = tool_rotation
         self._robot_start, self._hand_start = robot_pos.copy(), hand_pos.copy()
 
     def turn_off(self):
@@ -72,10 +84,13 @@ class Tracker:
         if operator is None:
             return tracker_pos
 
-        axes, start = self._axes, self._hand_start
+        axes, start, robot = self._axes, self._hand_start, self._robot_start
         shift = axes(tracker_pos.translation - start.translation)
+        if self.tool_rotation:
+            turn = TOOL_AXES * start.rotation.inv * tracker_pos.rotation * TOOL_AXES.inv
+            return geom.Transform3D(robot.translation + shift, robot.rotation * turn)
         turn = axes * tracker_pos.rotation * start.rotation.inv * axes.inv
-        return geom.Transform3D(self._robot_start.translation + shift, turn * self._robot_start.rotation)
+        return geom.Transform3D(robot.translation + shift, turn * robot.rotation)
 
 
 @dataclass(frozen=True)

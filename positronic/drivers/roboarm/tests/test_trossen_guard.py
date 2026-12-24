@@ -446,6 +446,32 @@ def test_the_command_after_a_set_bounds_call_stops_the_arm_short_of_the_desk(wor
     assert bench.report.bindings[BoxSide.DESK] == 1
 
 
+@pytest.mark.parametrize(
+    'cmd',
+    [
+        command.JointPosition(BELOW),
+        command.CartesianPosition(TrossenKinematics().fk(BELOW)),
+        command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, -0.35]))),
+    ],
+    ids=['joints', 'pose', 'delta'],
+)
+def test_each_streamed_command_that_the_desk_holds_counts_once(world: pimm.World, cmd: command.CommandType):
+    bench = _Bench(world, Guard(DESK)).at_rest()
+
+    def held_after(commands: int) -> int:
+        for _ in range(commands):
+            bench.commands.push(cmd)
+            bench.run_for(0.2)
+        assert bench.report is not None
+        assert bench.report.self_bindings == 0
+        assert sum(bench.report.bindings.values()) == bench.report.bindings[BoxSide.DESK]
+        return bench.report.bindings[BoxSide.DESK]
+
+    at_the_desk = held_after(40)
+    assert 0 < at_the_desk <= 40
+    assert held_after(3) == at_the_desk + 3
+
+
 def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing(world):
     bench = _Bench(world, Guard(box=None)).at_rest()
     bench.commands.push(command.JointPosition(BELOW))
