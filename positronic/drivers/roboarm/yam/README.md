@@ -91,9 +91,10 @@ With a `SharedSpace`, an arm keeps each of its parts 25 mm from each part of the
 the fingers and the `attachments`. A finger and a finger keep no gap, so the arms can hand over an object. The guard
 checks each step to the chain at the joints sent and at the joints read. A step that takes a pair apart is always free.
 
-The two drivers send each other their parts in each tick: connect `pose` of each arm to `other_pose` of the other arm.
-Give `goes_back=True` to exactly one arm. The guard is off without a `SharedSpace`. `cfg.embodiment.yam_bimanual` does
-all of this with `keep_arms_apart=True`: the right arm goes back.
+The two drivers send each other their parts in each tick, from `pose` of each arm to `other_pose` of the other arm.
+`wire_embodiment` connects the two arms of an embodiment that have a `SharedSpace`. Exactly one of them has
+`goes_back=True`. The guard is off without a `SharedSpace`. `cfg.embodiment.yam_bimanual` gives one to each arm with
+`keep_arms_apart=True`: the right arm goes back.
 
 - **Each arm holds the other for 0.3 s.** The arm that goes back returns along its own path, 0.5 rad at most. It then
   waits 1 s at most for the other arm to move on, and takes its command again. The path back goes through each check of

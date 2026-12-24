@@ -3,7 +3,7 @@ message does, and how two arms that hold each other get apart."""
 
 import itertools
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -19,6 +19,7 @@ from positronic.drivers.roboarm.arm_to_arm import (
     HeldByOtherArm,
     PartCapsules,
     SharedSpace,
+    connect_shared_space,
 )
 from positronic.drivers.roboarm.guard import Attachment
 
@@ -321,6 +322,40 @@ def test_an_arm_holds_still_while_no_new_message_comes_and_goes_on_with_the_next
     arms.ports[0].cut = False
     arms.run(1.5)
     np.testing.assert_allclose(right.sent, right.target)
+
+
+class _Device(pimm.ControlSystem):
+    """An arm with the ports of a pair. It keeps the last pose that it hears."""
+
+    def __init__(self, goes_back: bool | None):
+        self.shared_space = None if goes_back is None else SharedSpace(goes_back)
+        self.pose = pimm.ControlSystemEmitter[ArmPose](self)
+        self.other_pose = pimm.ControlSystemReceiver[ArmPose](self)
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
+        yield pimm.Sleep(0.01)
+
+
+def test_two_arms_that_share_a_space_hear_each_other():
+    """A device with no shared space hears nothing."""
+    left, right, alone = _Device(False), _Device(True), _Device(None)
+    parts = PartCapsules(np.empty((0, 7)), np.empty((0, 7)))
+    with pimm.World() as world:
+        connect_shared_space(world, [None, left, alone, right])
+        world.start([left, right, alone])
+        for at, arm in enumerate((left, right, alone)):
+            arm.pose.emit(ArmPose(float(at), parts, parts, 0.0))
+        heard = [arm.other_pose.read() for arm in (left, right, alone)]
+    assert [None if message is None else message.data.at for message in heard] == [1.0, 0.0, None]
+
+
+@pytest.mark.parametrize(
+    ('goes_back', 'problem'),
+    [((True,), 'not 1'), ((True, False, False), 'not 3'), ((True, True), 'exactly one'), ((False, False), 'exactly')],
+)
+def test_arms_that_are_not_one_pair_are_refused(goes_back: tuple[bool, ...], problem: str):
+    with pimm.World() as world, pytest.raises(ValueError, match=problem):
+        connect_shared_space(world, [_Device(side) for side in goes_back])
 
 
 def test_a_blocking_move_waits_for_the_first_pose_of_the_other_arm_until_the_timeout():

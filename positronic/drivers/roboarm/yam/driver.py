@@ -1701,8 +1701,8 @@ class Robot(ParkingArm):
             its command late touches the desk harder. None is ``guard.SLIDE_APPROACH_PER_S``. The meta of
             an arm that slides carries it.
         :param shared_space: How the arm shares its work space with one other arm: each arm needs one, and its ``pose``
-            connects to the ``other_pose`` of the other arm. None runs no arm-to-arm guard. It needs
-            ``shared_kinematics``, as a box does.
+            connects to the ``other_pose`` of the other arm (``connect_shared_space``). None runs no arm-to-arm
+            guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
             again. The state gives the temperatures of each motor. A chain that reads no temperatures, such as i2rt's
             sim chain, runs no heat guard and gives none.
@@ -1736,7 +1736,7 @@ class Robot(ParkingArm):
         self._motion = motion
         self._obstacles = obstacles
         self._attachments = tuple(attachments)
-        self._shared_space = shared_space
+        self.shared_space = shared_space
         if shared_space is not None:  # refuses a bad attachment here, not in the background process
             yam_parts(self._base_pose, self._attachments)
         # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
@@ -1829,10 +1829,10 @@ class Robot(ParkingArm):
 
     def _arm_to_arm(self, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain."""
-        if self._shared_space is None:
+        if self.shared_space is None:
             return None
         parts = yam_parts(self._base_pose, self._attachments)
-        return ArmToArmGuard(parts, self._shared_space, self.pose, self.other_pose, clock)
+        return ArmToArmGuard(parts, self.shared_space, self.pose, self.other_pose, clock)
 
     def _refuse_bounds_calls(self) -> None:
         """Answer each waiting set_bounds call with an error: it came while a blocking move ran."""

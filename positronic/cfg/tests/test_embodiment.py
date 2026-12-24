@@ -10,7 +10,7 @@ import configuronic as cfn
 import numpy as np
 import pytest
 
-from positronic import geom, keys
+from positronic import geom, keys, wire
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.eval.real import yam as yam_eval
@@ -40,6 +40,7 @@ from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.tests import vendor_stubs
 from positronic.eval import Embodiment, mount_vector, rig_config_meta
 from positronic.eval import keys as eval_keys
+from positronic.policy.harness import Harness
 
 
 def test_each_fake_droid_is_built_by_the_droid_factory_over_the_same_cameras():
@@ -380,22 +381,21 @@ def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_the_sides_of_its_box(
     assert slides == dict.fromkeys(('can0', 'can1', 'can2'), (True, 3.0))
 
 
-def test_the_config_of_a_yam_rig_keeps_its_arms_apart_only_where_it_says_so(monkeypatch: pytest.MonkeyPatch):
-    arms: dict[str, tuple[SharedSpace | None, MagicMock]] = {}
-
-    def robot(channel: str, *, shared_space: SharedSpace | None, **_: object) -> MagicMock:
-        arms[channel] = shared_space, MagicMock()
-        return arms[channel][1]
-
-    monkeypatch.setattr(yam_driver, 'Robot', robot)
+def test_the_config_of_a_yam_rig_keeps_its_arms_apart_only_where_it_says_so():
     config = embodiment.yam_bimanual.override(cameras={})
-    assert config.instantiate().device_links == ()
-    assert [shared for shared, _ in arms.values()] == [None, None]
+    assert [arm.shared_space for arm in config.instantiate().control_systems] == [None, None]
+    left, right = config.override(keep_arms_apart=True).instantiate().control_systems
+    assert (left.shared_space, right.shared_space) == (SharedSpace(goes_back=False), SharedSpace(goes_back=True))
 
-    built = config.override(keep_arms_apart=True).instantiate()
-    (left_shared, left), (right_shared, right) = arms['can0'], arms['can1']
-    assert (left_shared, right_shared) == (SharedSpace(goes_back=False), SharedSpace(goes_back=True))
-    assert built.device_links == ((left.pose, right.other_pose), (right.pose, left.other_pose))
+
+@pytest.mark.parametrize('keep_arms_apart', [False, True])
+def test_the_wiring_gives_each_yam_arm_the_pose_of_the_other_arm_where_they_share_a_space(keep_arms_apart: bool):
+    built = embodiment.yam_bimanual.override(cameras={}, keep_arms_apart=keep_arms_apart).instantiate()
+    left, right = built.control_systems
+    world = MagicMock()
+    wire.wire_embodiment(world, Harness(built), built)
+    links = [call.args for call in world.connect.call_args_list if call.args[1] in (left.other_pose, right.other_pose)]
+    assert links == ([(left.pose, right.other_pose), (right.pose, left.other_pose)] if keep_arms_apart else [])
 
 
 def test_bimanual_parks_each_arm_when_idle_only_between_episodes():

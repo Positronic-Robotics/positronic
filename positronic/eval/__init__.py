@@ -143,8 +143,6 @@ class Embodiment:
     # The input of each device that moves to a park pose after a time with no command while the input is True.
     # Each input is False from the ready call of an episode until the harness answers the call, and True after.
     idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = ()
-    # The signals that one device sends straight to another device, such as the pose of each arm of a pair to the other.
-    device_links: tuple[tuple[pimm.ControlSystemEmitter, pimm.ControlSystemReceiver], ...] = ()
 
 
 class InferenceCharge(StrEnum):

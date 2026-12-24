@@ -375,11 +375,7 @@ def yam_bimanual(
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
-    built = bimanual('yam_bimanual', arms, cameras)
-    if keep_arms_apart:
-        left, right = (arms[side] for side in keys.BIMANUAL_ARMS)
-        built.device_links = ((left.pose, right.other_pose), (right.pose, left.other_pose))
-    return built
+    return bimanual('yam_bimanual', arms, cameras)
 
 
 # The yambox station. Its CAN chains carry the names udev gives the two adapters, because `can0` and `can1`
