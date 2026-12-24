@@ -54,7 +54,7 @@ and fixes which answers are visible. All branches see the same completion snapsh
 this resumption can first become visible on a subsequent resumption, even if it costs zero episode time. Two
 resumptions can share a time and tick. A tick alone therefore cannot identify a decision for replay.
 
-Use `obs[TIME_NS]` and `obs[TICK]` from [policy observation keys](../obs_keys.py) in the observation mapping.
+Use `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` from [policy keys](../keys.py) in the observation mapping.
 The mapping lets a processor select its inputs without copying every field. A boundary that knows its schema
 can pass just those fields to typed code. Do not send control fields to a model merely because they exist.
 
@@ -108,7 +108,7 @@ A mapping can contain both `Sample` instances and plain values, including images
 or an unstamped image plain. If only one event is known, leave the other timestamp `None`. Freezing the
 wrapper does not freeze its pixels; the producer still owns the stability guarantee.
 
-Both stamps use the episode clock, so they can be compared directly with `TIME_NS` and `OBS_TIME_NS`.
+Both stamps use the episode clock, so they can be compared directly with `OBS.TIME_NS` and `OBS_TIME_NS`.
 Project [signal timestamps](../../../pimm/time.py) onto world time in simulation and host monotonic time
 on a rig. Keep the original timelines available to recording. A camera's hardware capture time may use a
 different clock; it is not the emission time.
@@ -118,7 +118,7 @@ different clock; it is not the emission time.
 | `frame.emitted_ns` | 15 ms | The producer emitted this signal value. |
 | `frame.received_ns` | 23 ms | The harness receiver first read this delivery. Repeated reads keep that stamp. |
 | `obs[OBS_TIME_NS]` | 25 ms | `Periodic` selected the observation for its sample. |
-| `obs[TIME_NS]` | 40 ms | A new decision reuses that sample. Only the decision clock advances. |
+| `obs[OBS.TIME_NS]` | 40 ms | A new decision reuses that sample. Only the decision clock advances. |
 
 > Transforming the representation of a measurement does not change when it was emitted or received.
 
@@ -313,7 +313,7 @@ required episode records remain open.
 Use small, independently reviewable PRs against one integration branch. Move each responsibility before
 removing the `Runtime` argument. Keep the public signature change separate from changes to measured latency.
 
-1. **Decision clock.** Supply `TIME_NS` and `TICK` at the outer boundary, including replay. Test same-time
+1. **Decision clock.** Supply `OBS.TIME_NS` and `OBS.TICK` at the outer boundary, including replay. Test same-time
    resumptions, sibling calls and the reuse of an older periodic sample.
 2. **Signal samples.** Introduce `Sample`, `Sample.map` and the unpacking codec. Move observation-age
    measurement off `Runtime.observed_ns`. Verify the metric with controlled frame and worker times.

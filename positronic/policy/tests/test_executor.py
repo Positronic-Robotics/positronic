@@ -17,7 +17,7 @@ from positronic.policy import executor as module
 from positronic.policy.base import NotAnswered, Policy, PolicyEnd, QueueFull, Step
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitResult, WaitStatus, _UnchargedAnswer
-from positronic.policy.obs_keys import TICK, TIME_NS
+from positronic.policy.keys import OBS
 
 
 @pytest.fixture
@@ -746,7 +746,7 @@ def test_execution_limits_are_independent_and_share_completions(executors):
                     with pytest.raises(QueueFull):
                         execution.submit(lambda: None)
                 now[0] = 123
-                assert runtime.start_tick(None) == {TIME_NS: 123, TICK: 0}
+                assert runtime.start_tick(None) == {OBS.TIME_NS: 123, OBS.TICK: 0}
                 second.set_metadata('value', 42)
                 assert runtime.metadata_snapshot()['value'] == 42
             finally:

@@ -16,8 +16,8 @@ from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
 from positronic.policy.control import step_sources
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
+from positronic.policy.keys import OBS
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
-from positronic.policy.obs_keys import TICK, TIME_NS
 from positronic.policy.processors import HoldLatestCommands
 from positronic.policy.selector import Mix, Role, Selector, Source
 from positronic.policy.sequential import Sequential
@@ -82,7 +82,7 @@ def test_helper_work_does_not_advance_the_decision_clock_of_the_driver():
         def run(self, runtime: Runtime) -> PolicyRun:
             obs = yield
             now[0] += 30_000_000
-            yield Step({}, obs[TIME_NS] + 1_000_000_000)
+            yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
             return PolicyEnd.COMPLETE
 
     class Driver(Policy):
@@ -386,7 +386,7 @@ def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(r
         f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
         '  model: helper coach: the run has no coach\n'
         '  person: helper person: the run has no person\n'
-        f'The run gives the observations: {TICK}, {TIME_NS}, {keys.EE_POSE}, {keys.TASK}\n'
+        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.EE_POSE}, {keys.TASK}\n'
         'The selector gives the helpers: person'
     )
     assert calls == []
@@ -418,7 +418,7 @@ def test_a_source_that_records_needs_as_it_starts_fails_on_a_first_observation_t
     assert str(error.value) == (
         'This run does not give what the sources of the selector need.\n'
         f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
-        f'The run gives the observations: {TICK}, {TIME_NS}, {keys.TASK}\n'
+        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.TASK}\n'
         'The selector gives the helpers: person'
     )
     assert calls == []
@@ -491,7 +491,7 @@ def test_a_request_holds_the_rig_until_an_answer_press_that_does_not_take_over(r
         assert run.send({}) == Step({}, 10, {SOURCE: 'model'})
     waits = {control.CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
     answered = {control.CONTROL_LAST_HELP_ANSWER: result.model_dump_json()}
-    decision = {TIME_NS: 0, TICK: 0}
+    decision = {OBS.TIME_NS: 0, OBS.TICK: 0}
     assert model.seen == person.seen == [decision | fields for fields in ({}, {}, waits, waits, answered)]
 
 

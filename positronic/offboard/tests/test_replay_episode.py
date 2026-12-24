@@ -22,7 +22,7 @@ from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Policy, PolicyCommandError, RemotePolicy
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Obs, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
-from positronic.policy.obs_keys import TICK, TIME_KEYS, TIME_NS
+from positronic.policy.keys import OBS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 
@@ -86,7 +86,7 @@ def test_one_call_gets_the_recorded_observation_at_its_start_and_plays_its_chunk
     assert play(_episode(timeline), _served(start_server, model), start_sec=1.0, calls=1, out=lines.append) == 1
 
     seen = model.seen[0]
-    assert not seen.keys() & set(TIME_KEYS)
+    assert not seen.keys() & set(OBS.TIME_KEYS)
     np.testing.assert_allclose(seen[keys.JOINTS], np.full(7, 1.0))
     assert seen[keys.TASK] == 'Put the cup in the bowl'
     assert seen[keys.DESCRIPTOR] == 'test.franka'
@@ -138,7 +138,7 @@ class _Local(Policy):
                     except QueueFull:
                         break
                     assert self._call_started.wait(5)
-                obs = yield Step(self._commands, obs[TIME_NS] + round(1e9 / FPS))
+                obs = yield Step(self._commands, obs[OBS.TIME_NS] + round(1e9 / FPS))
             return PolicyEnd.COMPLETE
         finally:
             self._open = False
@@ -154,8 +154,8 @@ def test_a_policy_that_states_the_frame_of_the_pose_gets_the_pose():
 
     play(_episode(), policy, out=lambda _: None)
 
-    assert [obs[TIME_NS] for obs in policy.seen] == TIMES_NS[:3]
-    assert [obs[TICK] for obs in policy.seen] == [0, 1, 2]
+    assert [obs[OBS.TIME_NS] for obs in policy.seen] == TIMES_NS[:3]
+    assert [obs[OBS.TICK] for obs in policy.seen] == [0, 1, 2]
     np.testing.assert_allclose(policy.seen[2][keys.EE_POSE], [0.2, 0, 0, 1, 0, 0, 0])
 
 
@@ -257,7 +257,7 @@ class _Prefetches(Policy):
                     if not self._skips_refused:
                         raise
                     answer = None
-            obs = yield Step({}, obs[TIME_NS] + round(1e9 / FPS))
+            obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
 
 
 def test_a_policy_that_prefetches_past_the_call_limit_submits_no_extra_call():
@@ -292,7 +292,7 @@ class _SubmitsAsItStarts(Policy):
             self.submitted += 1
         obs = yield
         while True:
-            obs = yield Step({}, obs[TIME_NS] + round(1e9 / FPS))
+            obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
 
 
 @pytest.mark.parametrize('calls', [0, 1])
@@ -362,7 +362,7 @@ class _AsksToResumeLate(Policy):
         obs = yield
         while True:
             self.seen_joints.append(float(obs[keys.JOINTS][0]))
-            obs = yield Step({}, obs[TIME_NS] + round(2e9))
+            obs = yield Step({}, obs[OBS.TIME_NS] + round(2e9))
 
 
 def test_a_late_resume_reads_the_episode_at_most_one_second_apart():
@@ -381,7 +381,7 @@ class _ReturnsNone(Policy):
 
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
-        obs = yield Step({}, obs[TIME_NS] + round(1e9 / FPS))
+        obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
         not_an_end: Any = None
         return not_an_end
 
@@ -409,7 +409,7 @@ class _KeepsEachStep(Policy):
             self.seen.append((float(obs[keys.JOINTS][0]), float(obs[keys.GRIP])))
             self.observed_ns.append(runtime.observed_ns)
             self.names.append(set(obs))
-            obs = yield Step({}, obs[TIME_NS] + round(1e9))
+            obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9))
 
 
 def test_a_stream_that_stops_early_keeps_its_last_value_until_the_episode_ends():

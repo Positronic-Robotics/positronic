@@ -81,9 +81,8 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus, _UnchargedAnswer
-from positronic.policy.keys import ACTION_FPS, CallLog
+from positronic.policy.keys import ACTION_FPS, OBS, CallLog
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry, stated_needs
-from positronic.policy.obs_keys import TIME_KEYS
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -1818,7 +1817,7 @@ def test_act_codec_can_run_on_either_side_of_the_connection(served):
         keys.TASK: 'stack',
     }
     encoded_fields = codec.encode(obs).keys()
-    clock = SelectObservationFields({name: name for name in TIME_KEYS})
+    clock = SelectObservationFields({name: name for name in OBS.TIME_KEYS})
     outputs = []
     inputs = []
     for placement in (
@@ -1836,7 +1835,7 @@ def test_act_codec_can_run_on_either_side_of_the_connection(served):
             completed = run.send(obs)
             assert isinstance(completed, Step)
             outputs.append(legacy_protocol.serialise(dict(first.commands) | dict(completed.commands)))
-            assert not model.observations[0].keys() & set(TIME_KEYS)
+            assert not model.observations[0].keys() & set(OBS.TIME_KEYS)
             inputs.append(legacy_protocol.serialise({name: model.observations[0][name] for name in encoded_fields}))
         finally:
             runtime.close()
@@ -2646,7 +2645,7 @@ def test_a_server_whose_needs_name_no_image_gets_every_image(
 def _policy_encoding_depth(version: protocol.ProtocolVersion = protocol.ProtocolVersion.V3):
     """A server whose declared stack sends the depth image ``DEPTH`` as the field ``depth``."""
     encode = EncodeDepth({'depth': (DEPTH, (3, 2))})
-    clock = SelectObservationFields({name: name for name in TIME_KEYS})
+    clock = SelectObservationFields({name: name for name in OBS.TIME_KEYS})
     stack = spec.sequence((encode & clock).to_spec(), spec.component('chunked_schedule', version=2, fps=10))
     policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack})
     session.protocol_version = version
@@ -2660,7 +2659,7 @@ def test_a_server_whose_stack_encodes_depth_gets_the_depth_image_as_a_lossless_p
     policy, session = _policy_encoding_depth(version)
     sent = _first_observation_sent(policy, session, runtime)
     assert keys.TASK not in sent and DEPTH not in sent
-    assert not sent.keys() & set(TIME_KEYS)
+    assert not sent.keys() & set(OBS.TIME_KEYS)
     depth = serialization.deserialise(serialization.serialise(sent['depth']))
     np.testing.assert_array_equal(depth, np.zeros((2, 3), dtype=np.uint16))
 

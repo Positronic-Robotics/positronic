@@ -86,7 +86,6 @@ from positronic.policy.executor import Executor
 from positronic.policy.harness import Harness, Rollout
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
-from positronic.policy.obs_keys import TIME_NS
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
@@ -628,7 +627,7 @@ class _Grasp(Policy):
     def run(self, runtime):
         obs = yield
         while True:
-            obs = yield Step({keys.TARGET_GRIP: self.grip}, obs[TIME_NS] + 10_000_000)
+            obs = yield Step({keys.TARGET_GRIP: self.grip}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
 
 
 @pytest.mark.parametrize('mode', [DROID_IMPEDANCE, None], ids=['impedance', 'native_law'])
@@ -701,7 +700,7 @@ class _AsksForHelp(Policy):
             if seen is not None and len(self.results) < HelpResult.model_validate_json(seen).n:
                 self.results.append(HelpResult.model_validate_json(seen))
             asked = self._requests[len(self.results) :]
-            obs = yield Step(asked[0].to_commands() if asked else {}, obs[TIME_NS] + 10_000_000)
+            obs = yield Step(asked[0].to_commands() if asked else {}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
 
 
 def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(socket_path, runtime):
@@ -1154,7 +1153,7 @@ class _TwoGrips(Policy):
     def run(self, runtime):
         obs = yield
         while True:
-            obs = yield Step(self.commands, obs[TIME_NS] + 10_000_000)
+            obs = yield Step(self.commands, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
 
 
 @pytest.mark.parametrize('lost', [webxr.LEFT, webxr.RIGHT])
@@ -4359,7 +4358,7 @@ class _Watching(Policy):
         obs = yield
         while True:
             self.observations += 1
-            obs = yield Step({}, obs[TIME_NS] + 20_000_000)
+            obs = yield Step({}, obs[policy_keys.OBS.TIME_NS] + 20_000_000)
 
 
 def _record_one_episode(output_dir: Path, socket_path: Path, feed: bool, asked: bool) -> tuple[Episode, int]:

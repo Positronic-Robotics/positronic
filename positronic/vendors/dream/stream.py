@@ -13,8 +13,8 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
+from positronic.policy.keys import OBS
 from positronic.policy.needs import observations_entry
-from positronic.policy.obs_keys import TIME_KEYS, TIME_NS
 from positronic.policy.processors import DelayEstimate, TrajectoryMerge
 from positronic.utils import check_finite_nonnegative, check_positive_int
 from positronic.utils.lazy import OverlayMapping
@@ -90,7 +90,7 @@ class DreamStream(Policy):
         lead_s = 0.0
         obs = yield
         while True:
-            now = obs[TIME_NS]
+            now = obs[OBS.TIME_NS]
             index = obs[policy_keys.SAMPLE_INDEX]
             update = {}
             if obs.get(policy_keys.REPLAN_NOW):
@@ -110,7 +110,7 @@ class DreamStream(Policy):
                     update = asdict(trajectory, recurse=False)
 
             if (index != last_sample or replan) and video is None and (prediction is None or sent.is_set()):
-                request = OverlayMapping(obs, remove=TIME_KEYS)
+                request = OverlayMapping(obs, remove=OBS.TIME_KEYS)
                 remaining_s = 0.0 if trajectory is None else max(0.0, (trajectory.end_ns - now) / 1e9)
                 if prediction is None and (replan or remaining_s <= lead_s):
                     sent.clear()

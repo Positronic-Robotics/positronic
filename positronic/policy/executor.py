@@ -19,7 +19,7 @@ from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime
 from positronic.policy.episode_log import EpisodeLog
-from positronic.policy.obs_keys import TICK, TIME_NS
+from positronic.policy.keys import OBS
 from positronic.utils import check_positive_int
 
 P = ParamSpec('P')
@@ -329,7 +329,7 @@ class Executor(Runtime):
         if now_ns != self._tick_time_ns:
             self._tick += 1
             self._tick_time_ns = now_ns
-        return {TIME_NS: now_ns, TICK: self._tick}
+        return {OBS.TIME_NS: now_ns, OBS.TICK: self._tick}
 
     @property
     def has_pending(self) -> bool:

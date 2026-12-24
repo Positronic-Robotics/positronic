@@ -196,7 +196,7 @@ the run processes an observation and returns control to the framework.
   run returned.
 - Observations contain the latest available sensor values, task, and rig descriptor.
   They form a read-only snapshot: later sensor updates must not change an earlier
-  input. `obs[TIME_NS]` and `obs[TICK]` give the decision's episode time and
+  input. `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and
   zero-based tick, even for an older `Periodic` sample. Neither goes to the model.
 - Returned commands are emitted towards the robot driver immediately.
 - Observations and commands are named channels. A channel value can be
@@ -206,7 +206,7 @@ the run processes an observation and returns control to the framework.
 - The requested next call time is how the policy paces itself: the instant
   at which it wants to be called next, absolute on the episode clock.
 - The framework calls best-effort at that time: it may be earlier or later,
-  and the run reads the actual moment from `obs[TIME_NS]`.
+  and the run reads the actual moment from `obs[OBS.TIME_NS]`.
 
 Every newly available submitted answer also schedules a call through the whole
 policy stack. Each completion prompts a call once, independently of whether
@@ -567,14 +567,14 @@ A minimal policy yields no commands and asks to be called in 100 ms:
 
 ```python
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
-from positronic.policy.obs_keys import TIME_NS
+from positronic.policy.keys import OBS
 
 
 class Hold(Policy):
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
         while True:
-            obs = yield Step({}, obs[TIME_NS] + 100_000_000)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 ```
 
 ### Composition and codecs

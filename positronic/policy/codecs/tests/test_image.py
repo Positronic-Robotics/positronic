@@ -37,9 +37,8 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs import image as image_codecs
 from positronic.policy.codecs.image import image_observation as image_inference
 from positronic.policy.executor import Executor
-from positronic.policy.keys import RTC
+from positronic.policy.keys import OBS, RTC
 from positronic.policy.needs import Needs, needs_entry, stated_needs
-from positronic.policy.obs_keys import TIME_NS
 from positronic.policy.sequential import Sequential
 from positronic.policy.tests.fakes import start_policy
 
@@ -656,7 +655,7 @@ class TestTransformImages:
                 obs = yield
                 while True:
                     held = [name for name in ('left', 'right', 'state') if name in obs]
-                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, obs[TIME_NS] + 1)
+                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, obs[OBS.TIME_NS] + 1)
 
         transformed = []
         transform_frames = TransformImages.transform_frames

@@ -65,8 +65,7 @@ from positronic.policy.codecs.observation import (
 from positronic.policy.compatibility import CHUNKED_SCHEDULE, ObservationCodecV1, RTCScheduleV1
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus
-from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC, PlanLog
-from positronic.policy.obs_keys import TICK, TIME_NS
+from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, OBS, RTC, PlanLog
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -96,7 +95,7 @@ class Echo(Policy):
     def run(self, runtime):
         obs = yield
         while True:
-            obs = yield Step(obs, obs[TIME_NS] + 100_000_000)
+            obs = yield Step(obs, obs[OBS.TIME_NS] + 100_000_000)
 
 
 @pytest.fixture
@@ -198,8 +197,8 @@ def test_answer_wakeup_keeps_sampled_plan_without_replaying_replan_signal(period
         assert step.commands[policy_keys.PLAN] == [Waypoint({MOTOR: 1}, 0)]
         assert step.commands[policy_keys.SAMPLE_INDEX] == 0
         assert step.commands[policy_keys.OBS_TIME_NS] == 0
-        assert step.commands[TIME_NS] == 50_000_000
-        assert step.commands[TICK] == 1
+        assert step.commands[OBS.TIME_NS] == 50_000_000
+        assert step.commands[OBS.TICK] == 1
         assert policy_keys.REPLAN_NOW not in step.commands
         answer.result()
     finally:
@@ -214,7 +213,7 @@ class _RecordObservedTime(Policy):
         obs = yield
         while True:
             self.observed_ns.append(runtime.observed_ns)
-            obs = yield Step(obs, obs[TIME_NS] + 100_000_000)
+            obs = yield Step(obs, obs[OBS.TIME_NS] + 100_000_000)
 
 
 def test_answer_wakeup_gives_the_inner_run_the_capture_time_of_the_reused_sample(periodic_execution):
@@ -1237,7 +1236,7 @@ def test_player_waypoint_wakeups_do_not_advance_the_inner_run(execution):
         ]:
             clock.advance_to_ns(now)
             assert run.send({}) == Step(commands, deadline)
-        inner_run.send.assert_called_once_with({TIME_NS: 0, TICK: 0})
+        inner_run.send.assert_called_once_with({OBS.TIME_NS: 0, OBS.TICK: 0})
         clock.advance_to_ns(500_000_000)
         inner_run.send.return_value = Step({}, 600_000_000)
         assert run.send({}) == Step({}, 600_000_000)

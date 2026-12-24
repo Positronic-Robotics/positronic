@@ -25,9 +25,8 @@ from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURC
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
-from positronic.policy.keys import TYPE
+from positronic.policy.keys import OBS, TYPE
 from positronic.policy.needs import Needs, needs_entry
-from positronic.policy.obs_keys import TIME_NS
 from positronic.policy.tests.fakes import start_policy
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
@@ -74,7 +73,7 @@ class Source(Policy):
             while call != self.returns_at:
                 self.observations.append(obs)
                 element = self.elements[min(call, len(self.elements) - 1)]
-                obs = yield Step(element, obs[TIME_NS] + self.period_ns)
+                obs = yield Step(element, obs[OBS.TIME_NS] + self.period_ns)
                 call += 1
             return self.end
         finally:

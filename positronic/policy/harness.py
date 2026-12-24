@@ -42,8 +42,8 @@ from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, Pol
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.keys import OBS
 from positronic.policy.needs import Needs, check, joined_needs, stated_needs
-from positronic.policy.obs_keys import TIME_NS
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 from positronic.utils.lazy import OverlayMapping
 from positronic.utils.opening import cancel_opening_if
@@ -963,7 +963,7 @@ class Harness(pimm.ControlSystem):
                 obs = OverlayMapping(obs, add=runtime.start_tick(observed_ns))
                 if due_ns is None:
                     check(needs, obs.keys(), helpers=())
-                started_at_ns = obs[TIME_NS]
+                started_at_ns = obs[OBS.TIME_NS]
                 try:
                     step = policy_run.send(obs)
                 except StopIteration as end:
