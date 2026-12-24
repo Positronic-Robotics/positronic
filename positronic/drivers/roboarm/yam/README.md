@@ -118,7 +118,7 @@ does with a move toward it:
 | `True` | The side takes only the part of the move toward it. The gripper stops at the desk and goes on along it. |
 
 With `True`, a part also nears a side at up to 4/s times its distance to it, against 2/s. So the fingers get to the desk
-sooner, and the arm still stops at the desk.
+sooner. The command still stops at the desk, but the arm follows it late and can touch the desk a little harder.
 
 A streamed step that slides keeps each joint within its own speed and acceleration limit, except where a side or an
 obstacle stops the step. The arm also stays clear of the `obstacles`. On the servo, the gripper can leave the line of a
