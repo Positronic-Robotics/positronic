@@ -2848,17 +2848,40 @@ def test_rollout_records_commands_and_the_state_they_produce(tmp_path, record_pr
     assert episode.static[f'{schedule}.{eval_keys.DROPPED}'] == 0
 
 
-@pytest.mark.parametrize('source', ['one message', 'two ports', 'plain arrays'])
+SIDE_DEPTH = keys.camera_output(keys.EXTERIOR_IMAGE_2, keys.DEPTH)
+SIDE_COLOR_PIXELS = np.full((16, 16, 3), 128, np.uint8)
+SIDE_DEPTH_PIXELS = np.arange(256, dtype=np.uint16).reshape(16, 16) * 257
+
+
+@pytest.mark.parametrize(
+    'messages',
+    [
+        pytest.param(
+            {
+                keys.EXTERIOR_IMAGE_2: CameraFrame.lazy_init_outputs(
+                    SIDE_COLOR_PIXELS, {keys.DEPTH: SIDE_DEPTH_PIXELS}, None
+                )
+            },
+            id='one message',
+        ),
+        pytest.param(
+            {
+                keys.EXTERIOR_IMAGE_2: NumpySMAdapter.lazy_init(SIDE_COLOR_PIXELS, None),
+                SIDE_DEPTH: NumpySMAdapter.lazy_init(SIDE_DEPTH_PIXELS, None),
+            },
+            id='two ports',
+        ),
+        pytest.param({keys.EXTERIOR_IMAGE_2: SIDE_COLOR_PIXELS, SIDE_DEPTH: SIDE_DEPTH_PIXELS}, id='plain arrays'),
+    ],
+)
 def test_a_recording_only_camera_records_its_color_and_exact_depth_and_the_policy_sees_neither(
-    tmp_path: Path, source: str
+    tmp_path: Path, messages: dict[str, Any]
 ):
-    depth_signal = keys.camera_output(keys.EXTERIOR_IMAGE_2, keys.DEPTH)
-    color = np.full((16, 16, 3), 128, np.uint8)
-    depth = np.arange(256, dtype=np.uint16).reshape(16, 16) * 257
     policy = Positions()
     with pimm.World(virtual_time=True) as world:
         device = Passive()
-        position, frames, depths = (pimm.ControlSystemEmitter(device) for _ in range(3))
+        position = pimm.ControlSystemEmitter(device)
+        privileged = {name: pimm.ControlSystemEmitter(device) for name in messages}
         embodiment = Embodiment(
             descriptor='recording-test',
             observations={POSITION: Observation(position, None)},
@@ -2869,21 +2892,14 @@ def test_a_recording_only_camera_records_its_color_and_exact_depth_and_the_polic
             simulated=True,
         )
         harness = Harness(embodiment)
-        privileged = {keys.EXTERIOR_IMAGE_2: frames} | ({} if source == 'one message' else {depth_signal: depths})
         wire.wire_embodiment(world, harness, embodiment, privileged=privileged)
         caller = world.pair(harness.perform_task)
         done = world.pair(harness.done)
         loop = world.start([harness, device])
         try:
             position.emit(0)
-            if source == 'one message':
-                frames.emit(CameraFrame.lazy_init_outputs(color, {keys.DEPTH: depth}, None))
-            elif source == 'plain arrays':
-                frames.emit(color)
-                depths.emit(depth)
-            else:
-                frames.emit(NumpySMAdapter.lazy_init(color, None))
-                depths.emit(NumpySMAdapter.lazy_init(depth, None))
+            for name, message in messages.items():
+                privileged[name].emit(message)
             answer = caller(Rollout(Task('record', None), policy, LocalDatasetWriter(tmp_path)))
             next(loop)
             done.emit({eval_keys.SUCCESS: True})
@@ -2894,11 +2910,11 @@ def test_a_recording_only_camera_records_its_color_and_exact_depth_and_the_polic
             world.request_stop()
             list(loop)
     [episode] = LocalDataset(tmp_path)
-    [recorded_depth] = episode[depth_signal].values()
+    [recorded_depth] = episode[SIDE_DEPTH].values()
     assert recorded_depth.dtype == np.uint16
-    np.testing.assert_array_equal(recorded_depth, depth)
+    np.testing.assert_array_equal(recorded_depth, SIDE_DEPTH_PIXELS)
     [recorded_color] = episode[keys.EXTERIOR_IMAGE_2].values()
-    assert recorded_color.shape == color.shape
+    assert recorded_color.shape == SIDE_COLOR_PIXELS.shape
     assert policy.observations
     assert all(not name.startswith(keys.IMAGE_PREFIX) for obs in policy.observations for name in obs)
 
