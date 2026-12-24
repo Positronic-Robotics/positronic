@@ -18,9 +18,14 @@
       .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
       .buttons { display: flex; gap: 10px; }
       .btn { appearance: none; border: none; border-radius: 10px; padding: 10px 14px; color: #111; font-weight: 700; background: #fff; font-size: 16px; min-width: 96px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+      body.xr-active .gripRange { display: inline; }
+      body.xr-active .buttons { width: 100%; }
+      body.xr-active .btn { min-width: 0; flex: 1; padding: 10px 3px; justify-content: center; touch-action: none; }
+      body.xr-active .btn__status { padding-inline: 4px; }
       .btn:active { transform: translateY(1px); }
       .btn__title { line-height: 1; }
       .btn__status { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; line-height: 1; transition: background-color 0.2s ease, color 0.2s ease; }
+      .btn__status:empty { display: none; }
       .btn--pill .btn__status { background: rgba(0,0,0,0.18); color: #111; }
       .btn--cancel-off { background: #6c757d; color: #fff; }
       .btn--cancel-on { background: #118ab2; color: #fff; }
@@ -80,7 +85,7 @@
           </div>
           <div class="slider__handle" id="sliderHandle" style="left: 0%;"></div>
         </div>
-        <div class="hint">Slider has extra padding near 0 and 1 for easier reach</div>
+        <div class="hint" id="gripHint">Drag left to open, right to close.</div>
         <div class="phase" id="phase"></div>
         <div class="row" style="margin-top: 12px;">
           <div class="buttons">
@@ -111,6 +116,8 @@
       const buttons = new Array(8).fill(0.0);
       // The presses of each button since the page loaded
       const presses = new Array(8).fill(0);
+      const pressViews = new Array(buttons.length).fill(null);
+      let buttonView = null;
 
       // Gripper slider state
       let gripValue = 0.0;
@@ -127,7 +134,7 @@
         function setGrip(val) {
           gripValue = clamp(val, 0.0, 1.0);
           buttons[BUTTON.trigger] = gripValue;
-          const fraction = touch ? PADDING_FRAC + gripValue * (1 - 2 * PADDING_FRAC) : gripValue;
+          const fraction = PADDING_FRAC + gripValue * (1 - 2 * PADDING_FRAC);
           const pct = fraction * 100;
           handle.style.left = `${pct}%`;
           fill.style.width = `${pct}%`;
@@ -157,14 +164,18 @@
       // The fields of the state object, as the server names them.
       const STATE_FIELD = {
         phase: 'phase', control: 'control', cameras: 'cameras', shown: 'shown', tracked: 'tracked',
-        trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec',
+        leader: 'leader_takeover', buttonView: 'button_view', approval: 'approval_number', handingBack: 'handing_back',
+        trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec', paused: 'paused', confirmTap: 'confirm_tap',
       };
+      const CONFIRM_TAP = { yes: 'yes', handBack: 'hand_back' };
       const PHASE = { idle: 'idle', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
 
       function phaseText(state) {
         switch (state[STATE_FIELD.phase]) {
-          case PHASE.readyWait: return 'Human trial: tap Ready';
-          case PHASE.running: return 'Task running: hold Complete for 1 s';
+          case PHASE.readyWait:
+            return state[STATE_FIELD.leader] || state[STATE_FIELD.paused] != null
+              ? 'Ready starts the model' : 'Human trial: tap Ready';
+          case PHASE.running: return 'Task running';
           case PHASE.ended: return 'Trial ended';
           default: return 'Waiting for a trial';
         }
@@ -179,9 +190,73 @@
       // A new trial and the end of a trial open the gripper, so a closed slider does not close it at the next Control.
       const PHASES_THAT_OPEN_THE_GRIP = [PHASE.readyWait, PHASE.ended];
 
-      function showTeleopState(configs, applyVisual, setGrip) {
+      function showTeleopState(configs, applyVisual, setGrip, releaseSlider) {
+        const slider = document.getElementById('gripSlider');
+        const hint = document.getElementById('gripHint');
+        const drag = hint.textContent;
         const phaseEl = document.getElementById('phase');
         let shownPhase = null;
+        let drawing = null;
+        function render(state) {
+          drawing = state;
+          const phase = state[STATE_FIELD.phase];
+          if (phase !== shownPhase && PHASES_THAT_OPEN_THE_GRIP.includes(phase)) setGrip(0.0);
+          shownPhase = phase;
+          phaseEl.textContent = phaseText(state);
+          const control = state[STATE_FIELD.control] === true;
+          configs.control.el.classList.toggle('btn--control-on', control);
+          configs.control.el.classList.toggle('btn--control-off', !control);
+          const running = phase === PHASE.running;
+          const holdTime = running ? `hold ${state[STATE_FIELD.hold] ?? 1} s` : '';
+          const paused = state[STATE_FIELD.paused];
+          const correction = !touch && paused != null && running;
+          if (!touch) {
+            slider.inert = correction && !control;
+            if (slider.inert) releaseSlider();
+            hint.textContent = slider.inert ? (paused ? 'Resume to use the gripper.' : 'Take over to use the gripper.') : drag;
+          }
+          if (!touch && state[STATE_FIELD.handingBack]) {
+            phaseEl.textContent = 'Returning control to the model.';
+            configs.control.label = 'Please wait';
+            configs.control.status = '';
+          } else if (!touch && state[STATE_FIELD.leader]) {
+            if (running) phaseEl.textContent = 'Keep hands off while the leaders align.';
+            configs.control.label = control ? 'Release to stop following' : 'Hold to take over';
+            configs.control.status = '';
+          } else if (correction) {
+            phaseEl.textContent = paused ? 'Correction paused' : control ? 'Operator selected' : 'Model selected';
+            configs.control.label = paused ? 'Resume' : control ? 'Pause' : 'Take over';
+            configs.control.status = '';
+          } else {
+            configs.control.label = touch ? (control ? 'Stop control' : 'Start control') : 'Control';
+            configs.control.status = touch ? '' : 'tap: on / off';
+          }
+          applyVisual('control');
+          const tap = state[STATE_FIELD.confirmTap];
+          // The touch video shows the answer hint. Keep the stop hold visible if the video stalls.
+          const approval = !touch && tap === CONFIRM_TAP.yes;
+          // Keep the previous action until the new text has had a paint. Touch uses the video frame.
+          if (!touch) requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (drawing !== state || document.hidden) return;
+            buttonView = state[STATE_FIELD.buttonView] ?? null;
+            configs.trial.countOnly = approval || !running;
+          }));
+          const handBack = tap === CONFIRM_TAP.handBack;
+          if (approval) {
+            const number = state[STATE_FIELD.approval];
+            const request = number == null ? 'the request' : `request ${number}`;
+            phaseEl.textContent = `${phaseEl.textContent.replace(/\.$/, '')}. Check ${request} before answering.`;
+          }
+          configs.cancel.label = approval ? 'No' : running ? 'Give up' : 'Cancel';
+          configs.cancel.status = approval ? '' : holdTime;
+          applyVisual('cancel');
+          configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
+          configs.trial.el.classList.toggle('btn--task-running', running);
+          configs.trial.label = approval ? 'Yes' : handBack ? 'Tap for model' : trialLabel(phase);
+          configs.trial.status = approval ? '' : handBack ? `${holdTime} to complete` : holdTime;
+          applyVisual('trial');
+        }
+
         const show = async () => {
           try {
             const requestAt = performance.now();
@@ -189,32 +264,18 @@
             if (!response.ok) throw new Error(response.statusText);
             const state = await response.json();
             touch?.update(state, requestAt);
-            const phase = state[STATE_FIELD.phase];
-            if (phase !== shownPhase && PHASES_THAT_OPEN_THE_GRIP.includes(phase)) setGrip(0.0);
-            shownPhase = phase;
-            phaseEl.textContent = phaseText(state);
-            const control = state[STATE_FIELD.control] === true;
-            configs.control.el.classList.toggle('btn--control-on', control);
-            configs.control.el.classList.toggle('btn--control-off', !control);
-            const running = phase === PHASE.running;
-            const holdTime = running ? `hold ${state[STATE_FIELD.hold] ?? 1} s` : '';
-            if (touch) {
-              configs.control.label = control ? 'Stop control' : 'Start control';
-              configs.control.status = '';
-              applyVisual('control');
-            }
-            configs.cancel.label = running ? 'Give up' : 'Cancel';
-            configs.cancel.status = holdTime;
-            applyVisual('cancel');
-            configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
-            configs.trial.el.classList.toggle('btn--task-running', running);
-            configs.trial.label = trialLabel(phase);
-            configs.trial.status = holdTime;
-            applyVisual('trial');
+            render(state);
           } catch (e) {
             console.error('Cannot read the trial state:', e);
             touch?.interrupt();
+            drawing = buttonView = null;
+            configs.trial.countOnly = true;
             phaseEl.textContent = 'The teleop service does not answer';
+            if (!touch) {
+              configs.cancel.label = 'Hold to give up';
+              configs.cancel.status = '';
+              applyVisual('cancel');
+            }
           }
           setTimeout(show, 250);
         };
@@ -226,6 +287,7 @@
       function setupButtons(setGrip, releaseSlider) {
         const configs = {
           cancel: {
+            // Keep the stop level even when the last poll still showed an approval.
             idx: BUTTON.stick,
             el: document.getElementById('btnCancel'),
             label: 'Cancel',
@@ -233,7 +295,7 @@
             classes: { off: 'btn--cancel-off', on: 'btn--cancel-on' }
           },
           control: { idx: BUTTON.a, el: document.getElementById('btnA'), label: 'Control', status: 'tap: on / off' },
-          trial: { idx: BUTTON.b, el: document.getElementById('btnB'), label: 'Ready', status: 'hold: Complete' }
+          trial: { idx: BUTTON.b, countOnly: true, el: document.getElementById('btnB'), label: 'Ready', status: 'hold: Complete' }
         };
         const pressed = { cancel: false, control: false, trial: false };
 
@@ -241,8 +303,9 @@
           const cfg = configs[name];
           cfg.el.querySelector('[data-title]').textContent = cfg.label;
           cfg.el.querySelector('[data-status]').textContent = cfg.status;
-          cfg.el.setAttribute('aria-label', cfg.label);
-          cfg.el.setAttribute('title', cfg.status ? `${cfg.label} (${cfg.status})` : cfg.label);
+          const label = cfg.status ? `${cfg.label} (${cfg.status})` : cfg.label;
+          cfg.el.setAttribute('aria-label', label);
+          cfg.el.setAttribute('title', label);
           if (cfg.classes) {
             cfg.el.classList.remove(...Object.values(cfg.classes));
             cfg.el.classList.add(cfg.classes[pressed[name] ? 'on' : 'off']);
@@ -252,21 +315,31 @@
         const setPressed = (name, value) => {
           if (pressed[name] === value || (value && touch && !touch.press(name))) return;
           pressed[name] = value;
-          buttons[configs[name].idx] = value ? 1.0 : 0.0;
-          if (value) presses[configs[name].idx] += 1;
+          const config = configs[name];
+          buttons[config.idx] = value && (touch || !config.countOnly) ? 1.0 : 0.0;
+          if (value) {
+            presses[config.idx] += 1;
+            pressViews[config.idx] = buttonView;
+          }
           applyVisual(name);
         };
 
         const releases = Object.keys(configs).map(name => {
           applyVisual(name);
-          return hold(configs[name].el, () => setPressed(name, true), null, () => setPressed(name, false));
+          return hold(configs[name].el, () => setPressed(name, true), null, lifted => {
+            // A cancelled gesture must never look like a short tap to start the model.
+            if (!lifted && !touch && name === 'trial' && pressed[name]) {
+              app.sendControllers({left: null, right: null});
+            }
+            setPressed(name, false);
+          });
         });
         const releaseAll = () => {
           releases.forEach(release => release());
           releaseSlider();
         };
 
-        showTeleopState(configs, applyVisual, setGrip);
+        showTeleopState(configs, applyVisual, setGrip, releaseSlider);
 
         window.addEventListener('blur', releaseAll);
         document.addEventListener('visibilitychange', releaseAll);
@@ -278,12 +351,14 @@
       }
 
       function onFrame({ view }) {
-        // Build right-controller from viewer pose
+        if (!view) return null;
         const p = view.transform.position;
         const q = view.transform.orientation;
         const controllers = {
           left: null,
-          right: controllerSample([p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice()),
+          right: controllerSample(
+            [p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice(), pressViews.slice(),
+          ),
         };
         return controllers;
       }

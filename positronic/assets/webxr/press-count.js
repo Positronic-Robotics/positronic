@@ -2,12 +2,18 @@
 export class PressCounter {
   #counts = [];
   #down = [];
+  #views = [];
 
   // Count each button that is down in `pressed` and was not down in the previous call, and return all the counts
-  count(pressed) {
+  count(pressed, view = null) {
+    this.#views = pressed.map((down, index) => down && !this.#down[index] ? view : this.#views[index] ?? null);
     this.#counts = pressed.map((down, index) => (this.#counts[index] ?? 0) + (down && !this.#down[index] ? 1 : 0));
     this.#down = [...pressed];
     return [...this.#counts];
+  }
+
+  get pressViews() {
+    return [...this.#views];
   }
 
   get counts() {
@@ -17,10 +23,11 @@ export class PressCounter {
 
 // Count the presses of each controller of `session` with its counter in `counters`, by hand, and return the counts by
 // hand. A page calls it in each XR frame, also in a frame with no pose, so that no press between two poses is lost
-export function countPresses(session, counters) {
+export function countPresses(session, counters, view = null) {
   for (const inputSource of session.inputSources) {
     const counter = counters[inputSource.handedness];
-    if (counter && inputSource.gamepad) counter.count(inputSource.gamepad.buttons.map(b => b.pressed));
+    const buttons = inputSource.gamepad?.buttons;
+    if (counter && buttons) counter.count(buttons.map(b => b.pressed), view);
   }
   return Object.fromEntries(Object.entries(counters).map(([hand, counter]) => [hand, counter.counts]));
 }
@@ -34,12 +41,14 @@ export function cameraButtonDown(session) {
   return false;
 }
 
-// Return null when WebXR has no tracked grip position for this controller.
-export function controllerInFrame(inputSource, frame, refSpace) {
+// Count a lost controller even when a hand pose is still available.
+export function controllerInFrame(inputSource, frame, refSpace, requiredButtons) {
+  const buttons = inputSource.gamepad?.buttons;
+  if (!buttons || buttons.length < requiredButtons) return null;
   const gripPose = frame.getPose(inputSource.gripSpace, refSpace);
   if (!gripPose || gripPose.emulatedPosition) return null;
   const { position, orientation } = gripPose.transform;
-  const values = inputSource.gamepad ? inputSource.gamepad.buttons.map(b => b.value) : [];
+  const values = buttons.map(b => b.value);
   return { position, orientation, values };
 }
 
