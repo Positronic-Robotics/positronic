@@ -32,7 +32,7 @@ def assets() -> None:
 def probe(assets: None) -> dict[str, Any]:
     rig = json.dumps(yambox.rig_fields(yambox.STAND_HEIGHT))
     result = subprocess.run(
-        [str(launcher.ensure_molmo_venv()), str(_PROBE), rig, *map(str, _LAYOUTS)],
+        [str(launcher.ensure_molmo_venv()), str(_PROBE), rig, str(yam_spec.FINGER_OPEN), *map(str, _LAYOUTS)],
         env=launcher.molmo_subprocess_env(),
         capture_output=True,
         text=True,
@@ -44,6 +44,12 @@ def probe(assets: None) -> dict[str, Any]:
 
 def test_the_three_bottle_layouts_are_in_the_assets() -> None:
     assert len(_LAYOUTS) == 3
+
+
+@pytest.mark.parametrize('layout', [p.stem for p in _LAYOUTS])
+def test_each_hand_opens_as_wide_as_on_the_rig(probe: dict[str, Any], layout: str) -> None:
+    for side in keys.BIMANUAL_ARMS:
+        assert probe[layout]['opened'][side] == pytest.approx(yam_spec.FINGER_OPEN, abs=5e-4)
 
 
 @pytest.mark.parametrize('layout', [p.stem for p in _LAYOUTS])

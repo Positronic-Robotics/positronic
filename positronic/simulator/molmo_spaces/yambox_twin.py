@@ -243,6 +243,17 @@ class YamboxTwin:
         )
 
     @staticmethod
+    def _open_fully(spec: mj.MjSpec, finger_open: float) -> None:
+        """Set the travel limit of each finger joint and its actuator to ``finger_open``."""
+        # The upstream arm model stops the finger joints at 37.5 mm and their actuator at 41 mm.
+        for side in SIDES:
+            left = spec.joint(f'{PREFIX}{side}_left_finger')
+            left.range = np.array([left.range[0], finger_open])
+            right = spec.joint(f'{PREFIX}{side}_right_finger')
+            right.range = np.array([-finger_open, right.range[1]])
+            spec.actuator(f'{PREFIX}{side}_gripper').ctrlrange = np.array([0.0, finger_open])
+
+    @staticmethod
     def _drive(model: mj.MjModel, actuator: str, kp: float, kd: float, effort: float | None) -> None:
         i = model.actuator(actuator).id
         model.actuator_gainprm[i, 0] = kp
@@ -274,8 +285,15 @@ class YamboxTwin:
                         solimp=list(SQUEEZE_SOLIMP),
                     )
 
-    def __init__(self, layout: dict[str, Any], robot_config: yam_rig.RigYamRobotConfig, drives: Drives | None = None):
-        """``drives`` None keeps the drives of the upstream arm model."""
+    def __init__(
+        self,
+        layout: dict[str, Any],
+        robot_config: yam_rig.RigYamRobotConfig,
+        finger_open: float,
+        drives: Drives | None = None,
+    ):
+        """``finger_open`` is the travel of one finger of the open hand, in metres. ``drives`` None keeps the drives of
+        the upstream arm model."""
         if layout['schema'] != LAYOUT_SCHEMA or layout['task'] != TASK:
             raise ValueError(f'not a {TASK} layout of {LAYOUT_SCHEMA}: {layout["schema"]}, {layout["task"]}')
         spec = mj.MjSpec()
@@ -289,6 +307,7 @@ class YamboxTwin:
         if robot_config.stand_height != -floor_z:
             raise ValueError(f'the stand height {robot_config.stand_height} must reach the floor at {floor_z}')
         yam_rig.RigYamRobot.add_robot_to_scene(robot_config, spec, PREFIX, pos=[0.0, 0.0, floor_z], quat=[1, 0, 0, 0])
+        self._open_fully(spec, finger_open)
         self._add_table(spec, layout['table'])
         for wall in layout['walls']:
             spec.worldbody.add_geom(

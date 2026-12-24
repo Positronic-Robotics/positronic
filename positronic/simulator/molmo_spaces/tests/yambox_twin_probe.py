@@ -1,7 +1,8 @@
-"""Print how the bottles of each ``yambox_twin`` layout settle, and where bottles dropped into the tote come to rest.
+"""Print how far each hand of ``yambox_twin`` opens, how the bottles settle, and where dropped bottles come to rest.
 
 Runs in the MolmoSpaces interpreter with the launcher's subprocess environment. The arguments are the JSON of the
-``RigYamRobotConfig`` rig fields and the layout paths. Prints one JSON object with a result for each layout.
+``RigYamRobotConfig`` rig fields, the finger travel of the open hand in metres, and the layout paths. Prints one JSON
+object with a result for each layout.
 """
 
 import json
@@ -16,7 +17,7 @@ import yam_rig
 import yambox_twin
 
 _HOME = (0.0, 1.047, 1.047, 0.0, 0.0, 0.0)
-_OPEN: dict[str, float] = dict.fromkeys(yambox_twin.SIDES, 0.03)
+_OPEN_S = 1.0
 _SETTLE_S = 2.0
 _DROP_S = 3.0
 # The drop heights of the bottle centres above the tote bottom; the bottles lie along the long side of the tote.
@@ -27,9 +28,13 @@ def _steps(seconds: float) -> int:
     return round(seconds / yambox_twin.TIMESTEP)
 
 
-def _probe(layout: dict, rig: yam_rig.RigYamRobotConfig) -> dict:
-    twin = yambox_twin.YamboxTwin(layout, rig)
-    twin.reset(_HOME, _OPEN)
+def _probe(layout: dict, rig: yam_rig.RigYamRobotConfig, finger_open: float) -> dict:
+    twin = yambox_twin.YamboxTwin(layout, rig, finger_open)
+    twin.reset(_HOME, dict.fromkeys(yambox_twin.SIDES, 0.0))
+    twin.act(dict.fromkeys(yambox_twin.SIDES, _HOME), dict.fromkeys(yambox_twin.SIDES, finger_open))
+    twin.step(_steps(_OPEN_S))
+    opened = {side: twin.finger_travel(side) for side in yambox_twin.SIDES}
+    twin.reset(_HOME, dict.fromkeys(yambox_twin.SIDES, 0.03))
     start = {bottle: twin.bottle_center(bottle) for bottle in twin.bottles}
     at_reset = {'items': twin.items_in_tote(), 'success': twin.success()}
     twin.step(_steps(_SETTLE_S))
@@ -64,12 +69,17 @@ def _probe(layout: dict, rig: yam_rig.RigYamRobotConfig) -> dict:
                     'finger': model.geom(int(finger)).name,
                     'solref': solref.tolist(),
                 })
-    return {'at_reset': at_reset, 'settle': settle, 'dropped': dropped, 'pairs': pairs}
+    return {'opened': opened, 'at_reset': at_reset, 'settle': settle, 'dropped': dropped, 'pairs': pairs}
 
 
 def main() -> None:
     rig = yam_rig.RigYamRobotConfig(**json.loads(sys.argv[1]))
-    print(json.dumps({Path(path).stem: _probe(json.loads(Path(path).read_text()), rig) for path in sys.argv[2:]}))
+    finger_open = float(sys.argv[2])
+    print(
+        json.dumps({
+            Path(path).stem: _probe(json.loads(Path(path).read_text()), rig, finger_open) for path in sys.argv[3:]
+        })
+    )
 
 
 if __name__ == '__main__':
