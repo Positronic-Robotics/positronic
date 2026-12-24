@@ -1,6 +1,6 @@
 """Which tasks a LIBERO eval runs: the adapter maps the env's records, the config sweeps them.
 
-``RemoteEnvControlSystem.tasks`` is stubbed, since a real task list needs LIBERO's 3.10 interpreter;
+``RemoteEnvControlSystem.tasks`` is stubbed, since a real task list needs LIBERO's interpreter;
 ``test_e2e.py`` runs the same command against the real benchmark.
 """
 

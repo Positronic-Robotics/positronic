@@ -1,6 +1,6 @@
 """Launches the LIBERO env server as a subprocess and owns its lifetime.
 
-positronic starts the server: the env runs in its own 3.10 interpreter via ``uv run --no-project env.py``,
+positronic starts the server: the env runs in its own interpreter via ``uv run --no-project env.py``,
 which reads the script's PEP 723 deps and builds an isolated environment. The positronic-free ``env_server``
 package and a LIBERO source checkout are placed on ``PYTHONPATH`` so ``env.py`` imports the dumb
 ``server``/``protocol`` and ``libero`` without dragging in positronic.
