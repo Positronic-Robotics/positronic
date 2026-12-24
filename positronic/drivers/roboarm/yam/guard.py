@@ -1,13 +1,9 @@
-"""The workspace guard of one YAM arm: the box of the rig and the self pairs, from ``shared_kinematics``, and the
-arm-to-arm guard of a pair of arms."""
+"""The workspace guard of one YAM arm: the box of the rig and the self pairs, from ``shared_kinematics``, and the parts
+of a YAM arm for the arm-to-arm guard of a pair of arms."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
-
-import pimm
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.roboarm import BoxSide
@@ -16,7 +12,6 @@ from positronic.drivers.roboarm import keys as roboarm_keys
 from ..arm_to_arm import ArmParts
 from ..guard import ArmGuard, Attachment, refuse_box_past_rest, shared_arm
 from ..models import YAM_PARK_JOINTS, bundled_yam_model
-from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
 
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
@@ -42,8 +37,6 @@ def yam_box(
     return sk.Box(sides=list(sides), pad_margin=pad_margin_m, margin=rigid_margin_m)
 
 
-Segment = tuple[np.ndarray, np.ndarray]
-
 # At the 2.0 of `shared_kinematics`, the fingers reach the desk about 1 s later, after a gripper that a policy closes.
 # From 6.0 on, an arm that follows its setpoint 0.09 s late passes the desk after a move at full speed.
 SLIDE_APPROACH_PER_S = 4.0
@@ -54,17 +47,13 @@ class YamGuard(ArmGuard):
     ``clip_self_collision`` is on. With a side in ``box``, it keeps the ``GuardReport`` since it took the box.
 
     ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
-    ``attachments`` join the box, the self pairs and the claims. Each pad stops at each side until ``let_pads_press``.
+    ``attachments`` join the box and the self pairs. Each pad stops at each side until ``let_pads_press``.
     With ``slide_along_sides``, a side of each box takes only the part of a move toward it, so the arm goes on along it,
     and a part nears a side at most at ``slide_approach_per_s`` times its distance to the side; None is
     ``SLIDE_APPROACH_PER_S``.
     A side whose name is not a ``BoxSide``, a box that the arm at ``YAM_PARK_JOINTS`` is past, or without
     ``slide_along_sides`` a box whose ``side_rule`` is ``toward_part``, raises ValueError.
     """
-
-    # The claims sweep with fewer capsules than the checks of one arm
-    _CLAIM_SPACING_M = 0.02
-    _CLAIM_SAMPLES = 16
 
     def __init__(
         self,
@@ -91,9 +80,6 @@ class YamGuard(ArmGuard):
         self.clip_self_collision, self.slide_along_sides = clip_self_collision, slide_along_sides
         self.slide_approach_per_s = SLIDE_APPROACH_PER_S if slide_approach_per_s is None else slide_approach_per_s
         self._model, self._pose = model, pose
-        self._sweeps = sk.guard(
-            model, None, sk.GuardParams(swept_spacing=self._CLAIM_SPACING_M, max_swept_samples=self._CLAIM_SAMPLES)
-        )
         self.set_box(box)
 
     def set_box(self, box: 'sk.Box') -> None:
@@ -113,125 +99,6 @@ class YamGuard(ArmGuard):
         guard = sk.guard(self._model, box, params)
         refuse_box_past_rest(guard, YAM_PARK_JOINTS)
         self.take(guard, box, self._pose)
-
-    def swept(self, segments: Sequence[Segment], grow_m: float) -> np.ndarray:
-        """Capsules that hold each part of the arm over each straight joint move of ``segments``, grown by ``grow_m``,
-        in the ``arm_to_arm`` rows."""
-        capsules = [c for q_from, q_to in segments for c in self._sweeps.swept_capsules(q_from, q_to)]
-        rows = np.empty((len(capsules), 7))
-        rows[:, :3] = np.reshape([c.a for c in capsules], (-1, 3))
-        rows[:, 3:6] = np.reshape([c.b for c in capsules], (-1, 3))
-        rows[:, 6] = [c.radius + grow_m for c in capsules]
-        return rows
-
-
-@dataclass(frozen=True)
-class SharedSpace:
-    """The arm shares its work space with one other arm: it moves only inside a claim that the other arm grants.
-
-    Where both arms propose the same space at once, the arm that ``wins_ties`` takes it. A blocking move waits at most
-    ``grant_timeout_s`` for the other arm to grant its claim.
-    """
-
-    wins_ties: bool
-    arm_gap_m: float = 0.03  # the least gap between the commanded parts of two arms
-    claim_slack_m: float = 0.01  # how far a commanded part may leave the moves of its claim
-    grant_timeout_s: float = 5.0
-
-
-class ArmToArmGuard:
-    """Keeps the commands of one arm inside its claim, and sends the claim to the other arm.
-
-    The claim holds the moves from the joints read to the joints sent and on to the goal, each part grown by half of
-    ``SharedSpace.arm_gap_m`` and by ``SharedSpace.claim_slack_m``. A command that leaves the claim waits at the joints
-    sent, while the arm proposes the claim of its next move to the other arm.
-    """
-
-    # The arm sends its claim at each change and at least this often, so a lost message comes again
-    RESEND_S = 0.1
-    # The arm shrinks its claim at most this often while it moves inside it
-    SHRINK_S = 0.1
-
-    def __init__(
-        self,
-        guard: YamGuard,
-        shared: SharedSpace,
-        run: int,
-        out: pimm.SignalEmitter[Claim],
-        other: pimm.SignalReceiver[Claim],
-        clock: pimm.Clock,
-    ):
-        self._guard, self.shared, self._run = guard, shared, run
-        self.space: ArmToArm | None = None  # None until the first command, which gives the joints of the arm
-        self._out, self._other, self._clock = out, other, clock
-        self._sent_at = self._shrunk_at = -np.inf
-
-    def take_other_claim(self) -> list[np.ndarray]:
-        """Take the newest message of the other arm, and return the space that the arm keeps clear."""
-        if self.space is None:
-            return []
-        message = self._other.read()
-        self.space.receive(None if message is None else message.data)
-        return self.space.others()
-
-    def _claim(self, read: np.ndarray, sent: np.ndarray, goal: np.ndarray) -> np.ndarray:
-        return self._guard.swept(
-            [(read, sent), (sent, goal), (read, goal)], self.shared.arm_gap_m / 2 + self.shared.claim_slack_m
-        )
-
-    def _space(self, sent: np.ndarray, read: np.ndarray) -> ArmToArm:
-        if self.space is None:
-            self.space = ArmToArm(self._claim(read, sent, sent), run=self._run, wins_ties=self.shared.wins_ties)
-            self.take_other_claim()
-        return self.space
-
-    def _send(self, space: ArmToArm, now: float) -> None:
-        if space.changed or now - self._sent_at >= self.RESEND_S:
-            self._out.emit(space.message())
-            self._sent_at = now
-
-    def admit(self, sent: np.ndarray, read: np.ndarray, joints: np.ndarray, goal: np.ndarray) -> np.ndarray:
-        """The joints to send: ``joints`` where the move to them from ``sent`` stays inside the claim, else ``sent``.
-
-        Where the move leaves the claim, propose the claim of the move to ``goal``, or to ``joints`` where the other arm
-        holds part of the way to ``goal``.
-        """
-        space, now = self._space(sent, read), self._clock.now()
-        self.take_other_claim()
-        moves = self.holds_move(sent, joints)
-        if not moves and space.proposal is None:
-            for target in (goal, joints):
-                if space.propose(self._claim(read, sent, target)) is not ProposalOutcome.REFUSED:
-                    break
-        elif moves and now - self._shrunk_at >= self.SHRINK_S:
-            space.shrink(self._guard.swept([(read, joints), (joints, goal)], self.shared.arm_gap_m / 2))
-            self._shrunk_at = now
-        self._send(space, now)
-        return joints if moves else sent
-
-    def holds_move(self, sent: np.ndarray, goal: np.ndarray) -> bool:
-        """Whether the claim holds the move from ``sent`` to ``goal``, with no proposal open."""
-        space = self.space
-        return (
-            space is not None
-            and space.proposal is None
-            and space.holds(self._guard.swept([(sent, goal)], self.shared.arm_gap_m / 2))
-        )
-
-    def claim_move(self, sent: np.ndarray, read: np.ndarray, goal: np.ndarray) -> None:
-        """Take the newest message of the other arm, propose the claim of the move from ``sent`` to ``goal`` where the
-        claim does not hold it, and send the claim."""
-        space = self._space(sent, read)
-        self.take_other_claim()
-        if not self.holds_move(sent, goal) and space.proposal is None:
-            space.propose(self._claim(read, sent, goal))
-        self._send(space, self._clock.now())
-
-    def finish(self) -> None:
-        """Send the final claim: the arm does not move again in this run."""
-        if self.space is not None:
-            self.space.finish()
-            self._send(self.space, self._clock.now())
 
 
 # The gripper for the arm-to-arm guard, in the axes of the flange: the ends of each capsule and its radius, in m. They

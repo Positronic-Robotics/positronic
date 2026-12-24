@@ -5061,7 +5061,7 @@ def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
         'power_off': lambda: rig.power_off.push(True),
         'gripper_force_cap_n': lambda: rig.gripper_force_cap.push(5.0),
         'set_bounds': lambda: bounds(None),
-        'other_claim': lambda: None,  # read only by the guard between two arms, which only holds an arm back
+        'other_pose': lambda: None,  # read only by the guard between two arms, which this arm has not
     }
 
 

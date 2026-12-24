@@ -1,6 +1,6 @@
 """A harness that drives both YAM arms of the bimanual station on one mock clock, with random commands and chain faults.
 
-With the arm-to-arm guard on, the claim port of each arm reaches the other arm through a link that loses, delays or
+With the arm-to-arm guard on, the pose port of each arm reaches the other arm through a link that loses, delays or
 stops messages, and keeps the newest message as a pimm port does. The Menagerie judge measures how near the arms come
 to each other and to the desk.
 
@@ -25,6 +25,7 @@ import numpy as np
 import pimm
 from pimm.tests.testing import MockClock
 from positronic.drivers.faults import DeviceFault
+from positronic.drivers.roboarm.arm_to_arm import ArmPose, SharedSpace
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import (
@@ -36,8 +37,7 @@ from positronic.drivers.roboarm.tests.menagerie_judge import (
     judge,
     judge_gap,
 )
-from positronic.drivers.roboarm.yam.arm_to_arm import Claim, overlap
-from positronic.drivers.roboarm.yam.guard import SharedSpace, yam_box
+from positronic.drivers.roboarm.yam.guard import yam_box
 from positronic.drivers.utils import MoveAbandoned, MoveStatus
 
 T = TypeVar('T')
@@ -49,7 +49,7 @@ SIDES = (harness.DESK_TOP,)
 
 @dataclass(frozen=True)
 class LinkFaults:
-    """How the link between the claim ports of the two arms fails."""
+    """How the link between the pose ports of the two arms fails."""
 
     drop_rate: float = 0.0  # the part of the messages that the link loses once a newer message is sent
     delay_s: float = 0.0  # each message comes up to this late, so messages can come out of order
@@ -69,21 +69,7 @@ class PairCase:
 class PairTrace:
     case: PairCase
     traces: tuple[harness.Trace, harness.Trace]
-    claims: tuple[list[tuple[float, Claim]], list[tuple[float, Claim]]]  # each claim that each arm sent, with its time
-
-
-def overlapping_claims(pair: PairTrace) -> list[float]:
-    """The times at which the claims of the two arms overlap: each arm sends its claim at each change."""
-    changes = sorted(
-        ((t, arm, claim) for arm, claims in enumerate(pair.claims) for t, claim in claims), key=lambda c: c[:2]
-    )
-    held: list[Claim | None] = [None, None]
-    found = []
-    for t, arm, claim in changes:
-        held[arm] = claim
-        if held[0] is not None and held[1] is not None and overlap(held[0].capsules, held[1].capsules):
-            found.append(t)
-    return found
+    poses: tuple[list[ArmPose], list[ArmPose]]  # each pose that each arm sent
 
 
 # Each arm reaches across the middle more often than in the cases of one arm
@@ -97,7 +83,7 @@ def random_pair_case(seed: int) -> PairCase:
     left, right = (harness.random_case(int(rng.integers(2**31)), mount, _PAIR_WEIGHTS, duration_s) for mount in MOUNTS)
     link = LinkFaults(
         drop_rate=float(rng.uniform(0.0, 0.5)) if rng.random() < 0.5 else 0.0,
-        delay_s=float(rng.uniform(0.0, 0.1)) if rng.random() < 0.5 else 0.0,
+        delay_s=float(rng.uniform(0.0, 0.03)) if rng.random() < 0.5 else 0.0,
         stop_at_s=float(rng.uniform(0.5, duration_s)) if rng.random() < 0.2 else None,
         stopped_arm=int(rng.integers(2)),
     )
@@ -241,22 +227,27 @@ def _box() -> Any:
 
 
 @harness.collect_after
-def run_pair(case: PairCase, guard: bool, clear_boxes: bool = False) -> PairTrace:
+def run_pair(
+    case: PairCase, guard: bool, clear_boxes: bool = False, shared: bool | None = None, servo_on: bool = False
+) -> PairTrace:
     """Run both arms of ``case`` on one mock clock, with the box and the arm-to-arm guard when ``guard``, then stop
     the drivers, which park the arms. With ``clear_boxes``, a ``set_bounds`` call with no box goes to each arm at rest
-    before the case."""
+    before the case. ``shared`` runs the arm-to-arm guard with no box, or the box with no arm-to-arm guard.
+    ``servo_on`` runs each stream of world poses on the servo."""
     clock = MockClock()
     with pimm.World() as world:
         runs = []
         for arm, (mount, arm_case) in enumerate(zip(MOUNTS, case.arms, strict=True)):
             kwargs: dict[str, Any] = {'base_pose': mount}
             if guard:
-                kwargs |= {'box': _box(), 'shared_space': SharedSpace(wins_ties=arm == 0)}
-            runs.append(harness._Run(arm_case, world, kwargs, clock=clock))
+                kwargs['box'] = _box()
+            if guard if shared is None else shared:
+                kwargs['shared_space'] = SharedSpace(goes_back=arm == 1)
+            runs.append(harness._Run(arm_case, world, kwargs, clock=clock, servo_on=servo_on))
         links = [_Link(clock, case.link, np.random.default_rng(case.seed + 10 + k)) for k in range(2)]
         for k, link in enumerate(links):
-            runs[k].driver.claim._bind(link, clock=clock)
-            runs[1 - k].driver.other_claim._bind(link)
+            runs[k].driver.pose._bind(link, clock=clock)
+            runs[1 - k].driver.other_pose._bind(link)
         pair = _Pair(runs, links, case, clock, clear_boxes)
         start = pair.run()
     left, right = (
@@ -271,7 +262,7 @@ def run_pair(case: PairCase, guard: bool, clear_boxes: bool = False) -> PairTrac
         )
         for c, r, answers in zip(case.arms, runs, pair.answers, strict=True)
     )
-    return PairTrace(case, (left, right), (links[0].sent, links[1].sent))
+    return PairTrace(case, (left, right), ([pose for _, pose in links[0].sent], [pose for _, pose in links[1].sent]))
 
 
 def _sampled(trace: harness.Trace, times: np.ndarray, values: np.ndarray) -> np.ndarray:
@@ -329,13 +320,22 @@ class PairSummary:
     samples: int
     touches_arm: int  # the samples where the arms touch, where the arms were
     touches_sent: int  # the samples where the arms touch, at the joints that the drivers sent
-    claims_overlap: int  # the changes of claim after which the claims of the two arms overlap
+    mutual_hold_s: float  # the longest time for which each arm held the other
     gap_arm: ArmGap
     gap_sent: ArmGap
     desk_m: float  # the least distance of either arm to the desk top, where the arms were
     travel_rad: tuple[float, float]  # how far the joints of each arm moved, summed over the joints
     answers: tuple[tuple[MoveEnd, ...], tuple[MoveEnd, ...]]  # how the blocking moves of each arm ended
     link: LinkFaults
+
+
+def mutual_hold_s(poses: tuple[list[ArmPose], list[ArmPose]]) -> float:
+    """The longest time for which each arm held the other, from the ``poses`` that the two arms sent."""
+    left, right = poses
+    if not left or not right:
+        return 0.0
+    before = np.searchsorted([pose.at for pose in left], [pose.at for pose in right], side='right') - 1
+    return max(min(left[i].held_s, pose.held_s) for i, pose in zip(before, right, strict=True) if i >= 0)
 
 
 def _travel(trace: harness.Trace) -> float:
@@ -360,7 +360,7 @@ def pair_summary(seed: int, guard: bool) -> PairSummary:
         samples=sum(len(t.times) for t in pair.traces),
         touches_arm=gaps[Source.ARM].touches,
         touches_sent=gaps[Source.SENT].touches,
-        claims_overlap=len(overlapping_claims(pair)),
+        mutual_hold_s=mutual_hold_s(pair.poses),
         gap_arm=gaps[Source.ARM].nearest,
         gap_sent=gaps[Source.SENT].nearest,
         desk_m=float(min(desk)),
@@ -387,7 +387,7 @@ def main() -> None:
             out.writelines(json.dumps(dataclasses.asdict(row)) + '\n' for row in rows)
     touched = [r for r in rows if r.touches_arm or r.touches_sent]
     print(f'{len(rows)} cases, {len(touched)} where the arms touch')
-    print(f'{sum(r.claims_overlap > 0 for r in rows)} cases where the claims of the arms overlap')
+    print(f'each arm held the other for {max(r.mutual_hold_s for r in rows):.2f}s at most')
     gap = min((r.gap_arm for r in rows), key=lambda g: g.distance)
     print(f'least gap where the arms were: {gap.distance * 1e3:.1f} mm, {gap.parts}')
     ended = collections.Counter(a for r in rows for arm in r.answers for a in arm)

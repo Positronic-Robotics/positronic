@@ -1,4 +1,4 @@
-# YAM: the joint motion limits, the stream and the obstacles
+# YAM: the joint motion limits, the stream, the obstacles and the other arm
 
 `Motion` (`roboarm/motion.py`) sets the speed, acceleration and jerk limit of each joint of a YAM arm, on each streamed
 target. `StreamTuning` (`stream.py`) sets how a streamed target moves the arm within those limits. `Obstacles`
@@ -84,6 +84,26 @@ runs slower than 100 Hz, and one slow tick does not make a step longer. When the
 the step grows to the new usual tick no faster than the joint acceleration limits allow.
 The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
 of their step.
+
+## Two arms in one work space
+
+With a `SharedSpace`, an arm keeps each of its parts 25 mm from each part of the other arm: the links, the gripper body,
+the fingers and the `attachments`. A finger and a finger keep no gap, so the arms can hand over an object. The guard
+checks each step to the chain at the joints sent and at the joints read. A step that takes a pair apart is always free.
+
+The two drivers send each other their parts in each tick: connect `pose` of each arm to `other_pose` of the other arm.
+Give `goes_back=True` to exactly one arm. The guard is off without a `SharedSpace`.
+
+- **Each arm holds the other for 0.3 s.** The arm that goes back returns along its own path, 0.5 rad at most. It then
+  waits 1 s at most for the other arm to move on, and takes its command again. The path back goes through each check of
+  the arm. An arm that a check stops on the path ends the way back and waits there.
+- **No new pose of the other arm for 60 ms.** The arm holds still, and goes on with the next pose. A blocking move waits
+  30 s for the first pose, then fails. An arm that parked and let go says so, and its last pose stands.
+- **The park of a shutdown.** It does not wait for a silent arm. It keeps clear of the last pose of that arm.
+- **A blocking move that the other arm holds.** It gets 10 s more than a free move, then answers `BOUNDED`.
+
+The gap can be smaller than 25 mm for a short time. The pose of the other arm is one tick old or more, so the gap loses
+the speed of approach times that age.
 
 ## Add or change a wall
 
