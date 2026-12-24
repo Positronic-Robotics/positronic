@@ -243,6 +243,31 @@ def test_the_joints_that_the_other_arm_reads_also_stop_an_approach():
     assert arms.nearest(sag=True).gap_m == pytest.approx(GAP_M, abs=1e-3)
 
 
+@pytest.mark.parametrize('tick_s', [0.01, 0.04])
+def test_the_gap_loses_one_step_at_most_where_each_arm_sees_the_other_one_tick_late(tick_s: float):
+    """Both arms go into the middle at 2 rad/s, so a longer tick has a longer step and can lose more of the gap."""
+    arms = _Pair(np.array([-0.1, 1.2, 1.0, 0.0, 0.0, 0.0]), np.array([0.1, 1.2, 1.0, 0.0, 0.0, 0.0]))
+    for arm, port, goal in zip(arms.arms, arms.ports, INTO_MIDDLE, strict=True):
+        arm.step_rad, arm.target, port.cut = 2.0 * tick_s, goal, True
+
+    def ends() -> list[np.ndarray]:
+        parts = [arm.checks.at(arm.sent) for arm in arms.arms]
+        return [np.concatenate([part.rigid, part.fingers])[:, :6].reshape(-1, 3) for part in parts]
+
+    gaps = [arms.nearest().gap_m]
+    for _ in range(round(2.0 / tick_s)):
+        before = ends()
+        for arm in arms.arms:
+            arm.tick()
+        for port in arms.ports:
+            port.last = pimm.Message(port.sent[-1])
+        arms.clock.advance(tick_s)
+        gaps.append(arms.nearest().gap_m)
+        steps = [np.max(np.linalg.norm(now - then, axis=1)) for now, then in zip(ends(), before, strict=True)]
+        assert gaps[-1] >= min(GAP_M, gaps[-2]) - min(steps) - ROUNDING_M
+    assert 0.0 < min(gaps) < GAP_M
+
+
 @pytest.mark.parametrize('deeper_rad', [0.0, 0.15], ids=['at the gap', 'past the gap'])
 def test_a_step_that_takes_each_near_pair_apart_is_free(deeper_rad: float):
     arms = _Pair(IN_THE_WAY)
