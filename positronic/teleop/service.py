@@ -844,19 +844,6 @@ class TeleopService:
         assert self._wire is not None, 'The teleop service has not started'
         return self._wire.served_address
 
-    def __enter__(self) -> 'TeleopService':
-        try:
-            if self.leader_link is not None:
-                self.leader_link.start()
-                # With no headset, the leaders stay open from the start to the stop of the service
-                if len(self._inputs) == 1:
-                    self.leader_link.open()
-            return self._start()
-        except BaseException:
-            if self.leader_link is not None:
-                self.leader_link.close()
-            raise
-
     def _start(self) -> 'TeleopService':
         if isinstance(self._binds, ServedUnixSocket):
             self._prepare_private_directory(self._binds.uds.parent)
@@ -884,6 +871,19 @@ class TeleopService:
             self._travel_watch = threading.Thread(target=self._watch_travels, name='teleop-travel-watch', daemon=True)
             self._travel_watch.start()
         return self
+
+    def __enter__(self) -> 'TeleopService':
+        try:
+            if self.leader_link is not None:
+                self.leader_link.start()
+                # With no headset, the leaders stay open from the start to the stop of the service
+                if len(self._inputs) == 1:
+                    self.leader_link.open()
+            return self._start()
+        except BaseException:
+            if self.leader_link is not None:
+                self.leader_link.close()
+            raise
 
     def __exit__(self, *exc: object) -> None:
         assert self._server is not None and self._thread is not None
