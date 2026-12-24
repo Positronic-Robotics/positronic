@@ -2,6 +2,7 @@
 arms. A leader and its follower are the same arm model, so a joint target needs no inverse kinematics."""
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -9,7 +10,7 @@ from typing import Protocol
 
 import numpy as np
 
-from positronic.utils import check_finite_nonnegative, check_finite_positive
+from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 
 @dataclass(frozen=True)
@@ -52,14 +53,17 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class RestCheck:
     """How a leader arm checks its travel to rest: each joint within ``tolerance_rad`` of rest, in a reading taken
-    once the travel ends. The travel may start, and the reading may come, ``margin_s`` late."""
+    once the travel ends. The travel may start, and the reading may come, ``margin_s`` late. A travel that starts
+    again, as after a reconnect, counts as a new travel, and the check ends after ``max_travels`` travels."""
 
     tolerance_rad: float = 0.05
     margin_s: float = 2.0
+    max_travels: int = 3
 
     def __post_init__(self):
         check_finite_positive(self.tolerance_rad, 'tolerance_rad')
         check_finite_positive(self.margin_s, 'margin_s')
+        check_positive_int(self.max_travels, 'max_travels')
 
 
 # The rest check of a leader arm that names none
@@ -97,10 +101,15 @@ def travel_to_rest(
     if not leader.travel_started():
         logger.error(f'{name} did not start its travel to rest, and it can fall when idle')
         return RestOutcome.NOT_AT_REST
-    ends = leader.travel_ends()
+    ends, travels = leader.travel_ends(), 1
     while True:
-        # A travel that starts again, as after a reconnect, ends later
-        ends = max(ends, leader.travel_ends())
+        latest = leader.travel_ends()
+        # A link that is down has no running travel
+        if latest != ends and math.isfinite(latest):
+            if travels == check.max_travels:
+                logger.error(f'{name} started its travel to rest {travels + 1} times, and it can fall when idle')
+                return RestOutcome.NOT_AT_REST
+            ends, travels = latest, travels + 1
         reading = leader.reading()
         assert reading is not None
         gap = float(np.max(np.abs(reading.joints - rest)))

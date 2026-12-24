@@ -107,10 +107,11 @@ def test_a_leader_is_at_rest_within_the_tolerance_of_its_rest_check(tolerance_ra
 
 
 class _RestartedTraveller:
-    """A leader arm whose link drops 10 ms into its travel to rest. The link comes back ``restart_s`` after the ask, and
-    the travel starts again and reaches rest ``travel_s`` later."""
+    """A leader arm whose link drops 10 ms into its travel to rest, a travel of ``first_s``. The link comes back
+    ``restart_s`` after the ask, and the travel starts again and reaches rest ``travel_s`` later."""
 
-    def __init__(self, restart_s: float, travel_s: float):
+    def __init__(self, restart_s: float, travel_s: float, first_s: float = 0.02):
+        self.first_s = first_s
         self.restart_s = restart_s
         self.travel_s = travel_s
         self.rest: np.ndarray | None = None
@@ -135,16 +136,52 @@ class _RestartedTraveller:
     def travel_ends(self) -> float:
         since = self._since_ask()
         if since < 0.01:
-            return self.asked_at + 0.02
+            return self.asked_at + self.first_s
         if since < self.restart_s:
             return -math.inf
         return self.asked_at + self.restart_s + self.travel_s
 
 
-def test_a_leader_whose_travel_to_rest_starts_again_is_at_rest_at_the_end_of_the_new_travel():
-    leader = _RestartedTraveller(restart_s=0.05, travel_s=0.2)
+@pytest.mark.parametrize('first_s', [0.02, 0.5])
+def test_a_leader_whose_travel_to_rest_starts_again_is_at_rest_at_the_end_of_the_new_travel(first_s: float):
+    leader = _RestartedTraveller(restart_s=0.05, travel_s=0.2, first_s=first_s)
     check = RestCheck(margin_s=0.1)
+    started = time.monotonic()
     assert travel_to_rest(leader, 'The leader', FOLLOWER, check, poll_s=0.001) is RestOutcome.AT_REST
+    assert time.monotonic() - started < leader.restart_s + leader.travel_s + check.margin_s
+
+
+class _RelinkingTraveller:
+    """A leader arm whose link comes back each ``period_s``. Each time, its travel to rest starts again and ends two
+    periods later, and it never reaches rest."""
+
+    def __init__(self, period_s: float):
+        self.period_s = period_s
+        self.rest: np.ndarray | None = None
+        self.asked_at = math.inf
+
+    def reading(self) -> LeaderReading:
+        joints = np.zeros(6) if self.rest is None else self.rest + 0.5
+        return LeaderReading(joints, 0.0, time.monotonic_ns())
+
+    def travel_to(self, joints: np.ndarray | None) -> None:
+        self.rest = joints
+        self.asked_at = time.monotonic()
+
+    def travel_started(self) -> bool:
+        return True
+
+    def travel_ends(self) -> float:
+        starts = math.floor((time.monotonic() - self.asked_at) / self.period_s)
+        return self.asked_at + (starts + 2) * self.period_s
+
+
+def test_a_leader_whose_travel_to_rest_keeps_starting_again_is_not_at_rest_after_the_last_travel_of_its_check():
+    leader = _RelinkingTraveller(period_s=0.05)
+    check = RestCheck(margin_s=0.1, max_travels=3)
+    started = time.monotonic()
+    assert travel_to_rest(leader, 'The leader', FOLLOWER, check, poll_s=0.001) is RestOutcome.NOT_AT_REST
+    assert time.monotonic() - started < 4 * leader.period_s
 
 
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
@@ -153,3 +190,9 @@ def test_a_rest_check_that_is_not_finite_and_positive_is_refused(value: float):
         RestCheck(tolerance_rad=value)
     with pytest.raises(ValueError):
         RestCheck(margin_s=value)
+
+
+@pytest.mark.parametrize('value', [0, -1, 1.5])
+def test_a_rest_check_whose_travel_count_is_not_a_positive_integer_is_refused(value: float):
+    with pytest.raises(ValueError):
+        RestCheck(max_travels=value)  # pyright: ignore[reportArgumentType]
