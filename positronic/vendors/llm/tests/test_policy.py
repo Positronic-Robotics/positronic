@@ -266,6 +266,72 @@ def test_a_camera_mount_of_named_arms_must_name_one_of_them():
         llm_bimanual(model='test', camera_mounts=[{**WRIST_MOUNT, 'camera': keys.WRIST_LEFT_IMAGE}])
 
 
+PLACE = 'Place an object; do not drop it. Lower it until it rests on its support'
+CLOSE = 'the gripper of this robot needs about 2.5 s to close on an object. End a grasp path at the closing waypoint.'
+
+
+def test_the_place_and_grasp_facts_are_stated_only_when_set(model):
+    requests, replies = model
+    replies.extend([finish(), finish(), finish(), finish()])
+    for policy, obs in [
+        (llm(model='test'), observation()),
+        (llm_bimanual(model='test'), bimanual_observation()),
+        (llm(model='test', place_before_release=True, gripper_close_time=2.5), observation()),
+        (llm_bimanual(model='test', place_before_release=True, gripper_close_time=2.5), bimanual_observation()),
+    ]:
+        with execution(policy) as (run, runtime, clock):
+            complete(run, runtime, clock, obs)
+    one, named, one_set, named_set = (str(messages[0]) for messages, _ in requests)
+    plain = 'A waypoint sets its gripper at the start of its segment. When a waypoint changes the gripper'
+    assert all(plain in text and PLACE not in text and 'close on an object' not in text for text in (one, named))
+    assert all(PLACE in text and CLOSE in text for text in (one_set, named_set))
+    assert 'start of its segment, so a closing waypoint must be at the grasp pose' in one_set
+    assert 'Every hand holds still during it. The jaws keep moving after grip_hold ends' in named_set
+    for meta, expected in [
+        (llm(model='test').meta(), (False, None)),
+        (llm(model='test', place_before_release=True, gripper_close_time=2.5).meta(), (True, 2.5)),
+    ]:
+        assert (meta['place_before_release'], meta['gripper_close_time']) == expected
+
+
+def test_one_setting_states_only_its_own_facts(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    for policy in [llm(model='test', place_before_release=True), llm(model='test', gripper_close_time=2.5)]:
+        with execution(policy) as (run, runtime, clock):
+            complete(run, runtime, clock, observation())
+    place, close = (str(messages[0]) for messages, _ in requests)
+    assert PLACE in place and 'close on an object' not in place
+    assert CLOSE in close and PLACE not in close
+
+
+def test_the_second_camera_check_is_stated_only_with_a_second_camera(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    for camera_keys, obs in [
+        ((keys.WRIST_IMAGE,), observation()),
+        ((keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE), observation()),
+    ]:
+        with execution(llm(model='test', camera_keys=camera_keys, place_before_release=True)) as (run, runtime, clock):
+            complete(run, runtime, clock, obs)
+    one_camera, two_cameras = (str(messages[0]) for messages, _ in requests)
+    assert all(PLACE in text and 'To pour, bring the mouth' in text for text in (one_camera, two_cameras))
+    assert 'second camera' not in one_camera
+    assert 'check from a second camera that the object is over the target' in two_cameras
+
+
+@pytest.mark.parametrize(
+    'close_time, match', [(0.5, 'greater than the grip hold'), (0.51, 'greater than the grip hold'), (np.inf, 'finite')]
+)
+def test_gripper_close_time_is_checked(close_time, match):
+    with pytest.raises(ValueError, match=match):
+        llm(model='test', gripper_close_time=close_time)
+
+
+def test_a_gripper_close_time_past_the_whole_frames_of_the_hold_is_accepted():
+    assert llm(model='test', gripper_close_time=0.53).gripper_close_time == 0.53
+
+
 def without_cache_points(messages):
     """The indices of the messages that end with a cache point, and the request as the stored history holds it."""
     marked, stored = [], []
