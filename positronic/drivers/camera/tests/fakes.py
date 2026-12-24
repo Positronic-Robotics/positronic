@@ -71,3 +71,12 @@ class StereoCopies(RecordingEmitter):
         super()._emit(data, time)
         if isinstance(data, CameraFrame):
             self.views.append((data.array.copy(), data.outputs[keys.RIGHT_VIEW].copy()))
+
+
+def with_lost_blocks(side_by_side: np.ndarray, row: int, blocks: int) -> np.ndarray:
+    """``side_by_side``, a raw frame of both eyes, as a ZED sends it when ``blocks`` blocks of 512 pixels before ``row``
+    get lost: the rest of the frame comes early, and pixels of an earlier frame fill its end."""
+    lost = 512 * blocks
+    pixels = side_by_side.reshape(-1, side_by_side.shape[-1])
+    start = row * side_by_side.shape[1] - lost
+    return np.concatenate([pixels[:start], pixels[start + lost :], pixels[-lost:]]).reshape(side_by_side.shape)
