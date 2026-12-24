@@ -100,7 +100,7 @@ class ControllerButtons:
     touch: Touch | None = None
     # None for a device with no display. A page sends one entry per button, null for an unknown view.
     press_views: tuple[int | None, ...] | None = None
-    # Last release duration per button, measured on the page before the transport can drop samples.
+    # The confirmed hold while down, or the upper bound on its duration after release, in milliseconds.
     held_ms: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:

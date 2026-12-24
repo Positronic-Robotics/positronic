@@ -316,7 +316,7 @@ export function startTouch({ signaling, sendControllers }, controls) {
       position[1] += speed[1] * seconds * Z_METRES_PER_SECOND;
       position[2] += speed[2] * seconds * XY_METRES_PER_SECOND;
     }
-    const right = controllerSample(position, HAND_AXES, buttons, presses);
+    const right = controllerSample(position, HAND_AXES, buttons, presses, undefined, controls.durations());
     right.touch = { trial: state[fields.trial], image, ...answerImages };
     sendControllers({ left: null, right });
     sentGrip = buttons[trigger];

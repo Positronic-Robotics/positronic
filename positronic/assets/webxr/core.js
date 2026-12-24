@@ -252,6 +252,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMess
     xrSession = session;
     frames.forgetLastFrame();
     session.addEventListener('end', onSessionEnded);
+    session.addEventListener('visibilitychange', () => rendered.delete(session));
     initGL();
     renderer.xr.setSession(session);
     try { document.body && document.body.classList.add('xr-active'); } catch {}
@@ -289,12 +290,12 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMess
   const rendered = new WeakMap();
   function onXRFrame(t, frame) {
     const session = frame.session;
-    // Each frame, also one with no viewer pose, so that the page sees each change of its input. `onFrame` gets what it
-    // returns
-    const everyFrame = onEveryFrame?.({ frame, session, refSpace: xrRefSpace, rendered: rendered.get(session) });
     const pose = frame.getViewerPose(xrRefSpace);
     frames.count(t, session.frameRate, Boolean(pose));
     const view = pose?.views[0] ?? null;
+    // Count presses through a gap, but only a new visible render can authorize another press.
+    if (!view || session.visibilityState !== 'visible') rendered.delete(session);
+    const everyFrame = onEveryFrame?.({ frame, session, refSpace: xrRefSpace, rendered: rendered.get(session) });
     if (view) {
       const glLayer = session.renderState.baseLayer;
       const viewport = glLayer.getViewport(view);
@@ -309,7 +310,9 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMess
     const controllers = onFrame?.({ frame, session, refSpace: xrRefSpace, view, scene, camera, renderer, everyFrame });
     if (view) {
       renderer.render(scene, camera);
-      if (readRendered) rendered.set(session, readRendered(renderer.xr, session, camera));
+      if (readRendered && session.visibilityState === 'visible') {
+        rendered.set(session, readRendered(renderer.xr, session, camera));
+      }
       if (controllers) sendControllers(controllers);
     } else if (controllers) {
       losses.count(controllers);

@@ -138,7 +138,8 @@ A real rig uses wall time.
    Keep holding until the trial ends. A short tap of **B** can start the model.
 
 The service must see the press and release within 300 ms, or half the configured hold time if shorter.
-A release between that limit and a full hold does nothing. A full hold ends the trial without a handback.
+The device also checks the duration. If a gap in the samples can hide a longer press, the tap does nothing.
+A release between the tap limit and a full hold does nothing. Keep holding until the trial ends.
 While an approval request waits, **B** means Yes and the stick means No. Neither tap ends the trial or hands back.
 Wait for the new controls before pressing again. The headset uses the prompt on the displayed video frame.
 The phone in pose mode uses the prompt above the buttons. A press on the previous prompt cannot approve

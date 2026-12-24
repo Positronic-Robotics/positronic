@@ -35,5 +35,6 @@ class ControlSample:
     # The displayed prompt at each press, retained on release. A missing device display (pedal) uses the
     # station window. An absent or null entry means the press saw no prompt. Touch uses the displayed image.
     press_views: Mapping[Control, int | None] | None = None
-    # Duration at the device on release. A delayed first down sample can shorten the observed hold.
+    # While down, the shortest confirmed hold at the device. On release, the longest possible press.
+    # A gap between samples must neither complete a short press nor turn a hold into a handback.
     held_ms: Mapping[Control, int] = field(default_factory=dict)

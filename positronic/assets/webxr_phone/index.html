@@ -119,6 +119,7 @@
       const presses = new Array(8).fill(0);
       const pressViews = new Array(buttons.length).fill(null);
       const heldMs = new Array(buttons.length).fill(0);
+      const started = new Array(buttons.length).fill(null);
       let buttonView = null;
 
       // Gripper slider state
@@ -327,7 +328,6 @@
           }
         };
 
-        const started = {};
         const setPressed = (name, value, at = performance.now()) => {
           if (pressed[name] === value || (value && touch && !touch.press(name))) return;
           pressed[name] = value;
@@ -336,10 +336,10 @@
           if (value) {
             presses[config.idx] += 1;
             pressViews[config.idx] = buttonView;
-            started[name] = at;
-            heldMs[config.idx] = 0;
+            started[config.idx] = at;
           } else {
-            heldMs[config.idx] = Math.ceil(at - started[name]);
+            heldMs[config.idx] = Math.ceil(at - started[config.idx]);
+            started[config.idx] = null;
           }
           applyVisual(name);
         };
@@ -370,6 +370,11 @@
         // Nothing specific to initialize in 3D scene for the phone
       }
 
+      function durations() {
+        const now = performance.now();
+        return started.map((at, i) => at === null ? heldMs[i] : Math.floor(now - at));
+      }
+
       function onFrame({ view }) {
         if (!view) return { left: null, right: null };
         const p = view.transform.position;
@@ -377,7 +382,7 @@
         const controllers = {
           left: null,
           right: controllerSample(
-            [p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice(), pressViews.slice(), heldMs.slice(),
+            [p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice(), pressViews.slice(), durations(),
           ),
         };
         return controllers;
@@ -391,7 +396,7 @@
       document.getElementById('useTouch').onclick = () => {
         if (touch) return;
         touch = startTouch(app, {
-          controllerChannel, buttons, presses, setGrip, trigger: BUTTON.trigger, cancel: BUTTON.stick,
+          controllerChannel, buttons, presses, durations, setGrip, trigger: BUTTON.trigger, cancel: BUTTON.stick,
           releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE,
         });
       };

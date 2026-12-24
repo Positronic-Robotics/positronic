@@ -261,7 +261,9 @@ def test_the_page_sends_enter_as_confirm_and_escape_as_cancel_and_counts_no_repe
         ['blur'],
     ])
     held = [sample.pop('held_ms') for sample in samples]
-    assert held[:3] == [{}] * 3 and held[3] == held[4] and set(held[3]) == {'confirm'} and held[5] == {}
+    assert all(set(duration) == {'confirm'} for duration in held[:4])
+    assert held[0]['confirm'] <= held[1]['confirm'] <= held[2]['confirm'] <= held[3]['confirm']
+    assert held[4] == {**held[3], 'cancel': held[4]['cancel']} and held[5] == {}
     assert [sample.pop('press_views') for sample in samples] == [*[{'confirm': 3}] * 4, {'confirm': 3, 'cancel': 5}, {}]
     assert samples == [
         {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
@@ -528,3 +530,29 @@ def test_the_window_tells_a_stereo_feed_at_its_connect_and_at_each_change_whethe
             service.ask_for_stereo(camera)
             switches.append(StereoSwitch.model_validate_json(feed.receive_text()))
     assert [switch.on for switch in switches] == [False, True, False, True, False]
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+@pytest.mark.parametrize('duration', [200, 420])
+def test_a_late_enter_sample_cannot_complete_a_trial_without_a_full_hold(
+    key_window: TestClient, service: TeleopService, monkeypatch: pytest.MonkeyPatch, duration: int
+):
+    script = """
+    let now = 0;
+    globalThis.performance = {now: () => now};
+    keys.press('Enter', false, 7);
+    const down = keys.sample();
+    now = JSON.parse(input);
+    const pending = keys.sample();
+    now += 50;
+    keys.release('Enter');
+    console.log(JSON.stringify([down, pending, keys.sample()]));
+    """
+    received: list[ControlSample] = []
+    monkeypatch.setattr(service, 'take_controls', received.append)
+    controls = ControlMap(0.4)
+    events = []
+    for ms, data in zip((0, 420, 480), _window_keys(script, duration), strict=True):
+        assert key_window.post('/keys', json=data).status_code == 200
+        events.extend(controls.events(received[-1], ms * 1_000_000, hand_back=True))
+    assert events == ([Event.COMPLETE] if duration >= 400 else [])

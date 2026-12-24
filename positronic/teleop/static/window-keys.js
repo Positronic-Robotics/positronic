@@ -55,9 +55,11 @@ export class WindowKeys {
   }
 
   #current() {
+    const held = { ...this.#heldMs };
+    for (const control of this.down) held[control] = Math.floor(performance.now() - this.#started[control]);
     return {
       down: [...this.down], presses: { ...this.presses }, press_views: { ...this.pressViews },
-      held_ms: { ...this.#heldMs },
+      held_ms: held,
     };
   }
 }
