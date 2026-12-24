@@ -102,6 +102,9 @@ Give `goes_back=True` to exactly one arm. The guard is off without a `SharedSpac
 - **The park of a shutdown.** It does not wait for a silent arm. It keeps clear of the last pose of that arm.
 - **A blocking move that the other arm holds.** It gets 10 s more than a free move, then answers `BOUNDED`.
 
+`robot_state.guard.other_arm_bindings` counts the commands that the other arm held the arm short of, and the arm meta
+carries the gap as `arm_gap`.
+
 The gap can be smaller than 25 mm for a short time. The pose of the other arm is one tick old or more, so the gap loses
 the speed of approach times that age.
 

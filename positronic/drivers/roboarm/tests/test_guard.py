@@ -1,11 +1,12 @@
 import numpy as np
 import pytest
 
-from positronic.drivers.roboarm import BoxSide
+from positronic.drivers.roboarm import BoxSide, GuardReport
 from positronic.drivers.roboarm.guard import (
     BOUNDS_AT_REST_S,
     Attachment,
     Guard,
+    GuardSlots,
     Side,
     WorkspaceBox,
     clip_to_range,
@@ -55,3 +56,16 @@ def test_a_box_needs_a_guard_and_no_box_needs_none():
         refuse_box_without_guard(DESK, None)
     refuse_box_without_guard(None, None)
     refuse_box_without_guard(DESK, Guard())
+
+
+@pytest.mark.parametrize('other_arm', [None, 0, 70_000])
+def test_the_array_of_an_arm_state_carries_the_bindings_at_the_other_arm(other_arm: int | None):
+    slots = GuardSlots(2, 6)
+    array = np.zeros(slots.end + 1, dtype=np.float32)
+    zeros = dict.fromkeys(BoxSide, 0)
+    slots.write(array, GuardReport(zeros, 3, dict.fromkeys(BoxSide, 0.0), np.ones(6), other_arm))
+    report = slots.read(array)
+    assert report is not None
+    assert (report.self_bindings, report.other_arm_bindings) == (3, other_arm)
+    np.testing.assert_array_equal(report.committed_target, np.ones(6))
+    assert array[slots.end] == 0.0

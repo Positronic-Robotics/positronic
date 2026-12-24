@@ -533,6 +533,7 @@ def test_robot_state_serializer_records_the_report_of_the_guard_in_the_order_of_
         self_bindings=2,
         deepest={**dict.fromkeys(BoxSide, 0.0), BoxSide.LEFT: 0.004},
         committed_target=target,
+        other_arm_bindings=4,
     )
     state = FakeRobotState(np.zeros(7), np.zeros(7), pose, RobotStatus.AVAILABLE, guard=guard)
 
@@ -542,6 +543,7 @@ def test_robot_state_serializer_records_the_report_of_the_guard_in_the_order_of_
     assert by_name[f'{keys.ROBOT_STATE}{keys.GUARD_SELF_BINDINGS_SUFFIX}'] == [2]
     np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_DEEPEST_SUFFIX}'][0], [0, 0, 0.004, 0, 0])
     np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_COMMITTED_TARGET_SUFFIX}'][0], target)
+    assert by_name[f'{keys.ROBOT_STATE}{keys.GUARD_OTHER_ARM_BINDINGS_SUFFIX}'] == [4]
 
 
 def test_robot_state_serializer_records_the_report_of_the_joint_range_brake_per_joint(world: pimm.World):
@@ -579,6 +581,7 @@ def test_robot_state_serializer_records_no_committed_target_before_the_first_mov
 
     assert f'{keys.ROBOT_STATE}{keys.GUARD_BINDINGS_SUFFIX}' in by_name
     assert f'{keys.ROBOT_STATE}{keys.GUARD_COMMITTED_TARGET_SUFFIX}' not in by_name
+    assert f'{keys.ROBOT_STATE}{keys.GUARD_OTHER_ARM_BINDINGS_SUFFIX}' not in by_name
 
 
 def test_robot_command_serializer_variants(world):

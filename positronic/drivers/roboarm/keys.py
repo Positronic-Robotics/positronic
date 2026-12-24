@@ -71,6 +71,8 @@ MAX_GRIPPER_POINT_SPEED = 'max_gripper_point_speed'
 # Whether an arm's guard stops each joint move before two parts of the arm come too close, and the parts fixed to the
 # arm that its guard checks, each a dumped ``guard.Attachment``.
 CLIP_SELF_COLLISION = 'clip_self_collision'
+# The gap in m that an arm's guard keeps to each part of the other arm of a pair. None keeps no gap.
+ARM_GAP = 'arm_gap'
 ATTACHMENTS = 'attachments'
 # Whether a side of the box of an arm's guard takes only the part of a move toward it, so that the arm goes on along the
 # side, else it stops or slows the whole move.

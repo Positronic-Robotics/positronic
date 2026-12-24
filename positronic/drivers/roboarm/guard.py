@@ -302,6 +302,7 @@ class GuardTally:
 
     @property
     def report(self) -> GuardReport:
+        """The report of the checks of the box."""
         bindings = {BoxSide(side): count for side, count in self._holds.sides.items()}
         return GuardReport(bindings, self._holds.self_pairs, dict(self._deepest), self._committed_target)
 
@@ -580,8 +581,8 @@ def _count_at(array: np.ndarray, offset: int) -> int:
 @dataclass(frozen=True)
 class GuardSlots:
     """The slots of a ``GuardReport`` in the float32 array of an arm state, from ``offset``, for an arm of ``joints``
-    joints: 1 while the arm holds a box, then the bindings per side, the self bindings, the deepest pass per side and
-    the committed target. The slots after the first hold a report only while it is 1."""
+    joints: 1 while the arm has a report, then the bindings per side, the self bindings, the deepest pass per side, the
+    committed target and the bindings at the other arm. The slots after the first hold a report only while it is 1."""
 
     offset: int
     joints: int
@@ -603,8 +604,12 @@ class GuardSlots:
         return self._deepest + len(BoxSide)
 
     @property
-    def end(self) -> int:
+    def _other_arm_bindings(self) -> int:
         return self._committed_target + self.joints
+
+    @property
+    def end(self) -> int:
+        return self._other_arm_bindings + 2
 
     def write(self, array: np.ndarray, report: GuardReport | None) -> None:
         """Write ``report`` to ``array``, or zeros for None. The committed target is NaN before the first move."""
@@ -617,19 +622,25 @@ class GuardSlots:
         _put_count(array, self._self_bindings, report.self_bindings)
         array[self._deepest : self._committed_target] = [report.deepest[side] for side in BoxSide]
         target = report.committed_target
-        array[self._committed_target : self.end] = np.nan if target is None else target
+        array[self._committed_target : self._other_arm_bindings] = np.nan if target is None else target
+        if report.other_arm_bindings is None:
+            array[self._other_arm_bindings : self.end] = np.nan
+        else:
+            _put_count(array, self._other_arm_bindings, report.other_arm_bindings)
 
     def read(self, array: np.ndarray) -> GuardReport | None:
-        """The report in ``array``; None while the arm holds no box."""
+        """The report in ``array``; None while the arm has none."""
         if not array[self.offset]:
             return None
         deepest = array[self._deepest : self._committed_target]
-        target = array[self._committed_target : self.end].copy()
+        target = array[self._committed_target : self._other_arm_bindings].copy()
+        other_arm = self._other_arm_bindings
         return GuardReport(
             bindings={side: _count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
             self_bindings=_count_at(array, self._self_bindings),
             deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
             committed_target=None if np.isnan(target).any() else target,
+            other_arm_bindings=None if np.isnan(array[other_arm]) else _count_at(array, other_arm),
         )
 
 

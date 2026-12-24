@@ -9,7 +9,7 @@ that hears nothing from the other arm holds still.
 import logging
 from collections import deque
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,8 @@ import numpy as np
 import pimm
 from pimm.logging import LogEvery
 from positronic.drivers.roboarm.motion import StepRange
+
+from . import BoxSide, GuardReport
 
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
@@ -229,6 +231,13 @@ class ArmToArmGuard:
                 raise TimeoutError(f'the other arm is silent, and the move did not end in {elapsed_s:g}s')
             raise HeldByOtherArm(f'the other arm is in the way, and the move did not end in {elapsed_s:g}s')
         return True
+
+    def report(self, box: GuardReport | None) -> GuardReport:
+        """The report ``box`` of the workspace box, or zeros where the arm has none, with the count of the commands
+        that the other arm held."""
+        if box is None:
+            box = GuardReport(dict.fromkeys(BoxSide, 0), 0, dict.fromkeys(BoxSide, 0.0), None)
+        return replace(box, other_arm_bindings=self.held_commands)
 
     def start_command(self) -> None:
         """A new command is in force: it counts once in ``held_commands`` where the other arm holds it."""

@@ -572,8 +572,8 @@ class _Arm(DriverRun[command.CommandType]):
         it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
         tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
         and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear,
-        the heat limits that the arm stops at, and whether its guard runs the self-collision clip. A guard with a box
-        adds the box."""
+        the heat limits that the arm stops at, whether its guard runs the self-collision clip, and the gap that it
+        keeps to the other arm. A guard with a box adds the box."""
         self._reported_force_cap_n = self._force_cap_n
         info = self._robot_info
         meta = {
@@ -583,6 +583,7 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
             roboarm_keys.SLIDE_ALONG_SIDES: self._guard is not None and self._guard.slide_along_sides,
+            roboarm_keys.ARM_GAP: None if self._arm_to_arm is None else self._arm_to_arm.shared.arm_gap_m,
         }
         if self._guard is not None and self._guard.slide_along_sides:
             meta[roboarm_keys.SLIDE_APPROACH_PER_S] = self._guard.slide_approach_per_s
@@ -659,6 +660,8 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is not None:
             self._guard.record_depth(q, self._gripper(obs, self.read_grip(obs)).measured(self.clock.now()))
         report = None if self._guard is None else self._guard.report
+        if self._arm_to_arm is not None:
+            report = self._arm_to_arm.report(report)
         temperatures = self._temperatures(obs)
         effort = float(obs[_GRIPPER_EFF][0]) if _GRIPPER_EFF in obs else None
         self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures, effort)

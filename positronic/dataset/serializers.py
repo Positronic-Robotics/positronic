@@ -60,6 +60,7 @@ class Serializers:
                 keys.GUARD_SELF_BINDINGS_SUFFIX: guard.self_bindings,
                 keys.GUARD_DEEPEST_SUFFIX: np.array([guard.deepest[side] for side in BoxSide]),
                 keys.GUARD_COMMITTED_TARGET_SUFFIX: guard.committed_target,
+                keys.GUARD_OTHER_ARM_BINDINGS_SUFFIX: guard.other_arm_bindings,
             }
         if (brake := state.joint_brake) is not None:
             entries |= {

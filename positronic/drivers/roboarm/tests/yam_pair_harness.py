@@ -25,6 +25,7 @@ import numpy as np
 import pimm
 from pimm.tests.testing import MockClock
 from positronic.drivers.faults import DeviceFault
+from positronic.drivers.roboarm import State
 from positronic.drivers.roboarm.arm_to_arm import ArmPose, SharedSpace
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S
 from positronic.drivers.roboarm.motion import Motion
@@ -270,6 +271,7 @@ def run_pair(
             np.array(r.chain.where),
             start,
             answers,
+            guard=next((s.guard for _, s in reversed(r.states.emitted) if isinstance(s, State)), None),
             arm_meta=r.arm_metas.emitted[-1][1] if r.arm_metas.emitted else None,
         )
         for c, r, answers in zip(case.arms, runs, pair.answers, strict=True)
