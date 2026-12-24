@@ -17,7 +17,7 @@ class TrossenGuard(ArmGuard):
     ``GuardReport`` since it took the box. A box that the arm at ``TROSSEN_REST_JOINTS`` is past raises ValueError."""
 
     def __init__(self, guard: Guard):
-        super().__init__()
+        super().__init__(pads_press=True)
         with vendor_import('shared_kinematics', 'the Trossen guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 

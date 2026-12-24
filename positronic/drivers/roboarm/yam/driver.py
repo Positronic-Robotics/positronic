@@ -44,7 +44,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..guard import Attachment, SetpointRest, gripper_report, refuse_box_while_moving
+from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
@@ -54,7 +54,7 @@ from ..pose_follow import PoseFollow
 from ..servo import Servo
 from . import chain_log
 from .arm_to_arm import Claim
-from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
+from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
 from .grasp import Grasp, GraspTuning, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
@@ -78,6 +78,7 @@ _TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'  # in C per motor, from a hard
 # rules-allow: stranded-definition — the vendor's observation contract keeps each i2rt key in this block
 _GRIPPER_EFF = 'gripper_eff'  # the torque in Nm that the gripper motor reads, from i2rt's hardware and sim chains
 _JOINT_LIMITS = 'joint_limits'  # the arm's (lower, upper) per joint in the vendor's get_robot_info()
+_KP = 'kp'  # the position gain per motor in Nm/rad, in get_robot_info()
 _GRAVITY_COMP_FACTOR = 'gravity_comp_factor'  # the factor per motor that the chain runs, in get_robot_info()
 # The Coulomb friction per motor that the chain adds, and whether it adds it, in get_robot_info()
 _COULOMB_FRICTION, _USE_COULOMB_FRICTION = 'coulomb_friction', 'use_coulomb_friction'
@@ -476,7 +477,7 @@ class _Arm(DriverRun[command.CommandType]):
         kinematics: YamKinematics,
         state: SixJointState,
         meta_out: pimm.SignalEmitter[dict[str, Any]],
-        ee_mass: float | None,
+        compensation: Compensation,
         gripper_force_cap_n: float | None,
         take_gripper_force_cap: Callable[[], float | None],
         grasp_tuning: GraspTuning | None,
@@ -525,7 +526,7 @@ class _Arm(DriverRun[command.CommandType]):
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
         self.meta_out = meta_out
-        self._ee_mass = ee_mass
+        self._compensation = compensation
         self._force_cap_n = gripper_force_cap_n  # the gripper force cap in force
         self._take_gripper_force_cap = take_gripper_force_cap
         self._grasp_tuning = grasp_tuning
@@ -538,6 +539,20 @@ class _Arm(DriverRun[command.CommandType]):
     @_chain_call()
     def _robot_info(self) -> dict[str, Any]:
         return self.vendor.get_robot_info()
+
+    @functools.cached_property
+    def _spring_at(self) -> Callable[[np.ndarray], JointSpring] | None:
+        """The spring of the joints where they read ``q``: each joint sags by the gravity torque that its factor lacks
+        to ``balance_factor``. None for a chain with no gains, as the sim chain of i2rt, or with no ``balance_factor``.
+        """
+        gains, balance = self._robot_info.get(_KP), self._compensation.balance_factor
+        if gains is None or balance is None:
+            return None
+        arm = slice(len(YAM_JOINT_NAMES))
+        stiffness = np.asarray(gains, dtype=np.float64)[arm]
+        lack = np.asarray(balance) - np.asarray(self._robot_info[_GRAVITY_COMP_FACTOR], dtype=np.float64)[arm]
+        gravity = GravityModel(self._compensation.ee_mass)
+        return lambda q: JointSpring(stiffness, sag=-lack * gravity.torque(q) / stiffness)
 
     @functools.cached_property
     def _joint_range(self) -> tuple[np.ndarray, np.ndarray]:
@@ -557,7 +572,7 @@ class _Arm(DriverRun[command.CommandType]):
         info = self._robot_info
         meta = {
             roboarm_keys.GRAVITY_COMP_FACTOR: np.asarray(info[_GRAVITY_COMP_FACTOR], np.float64).tolist(),
-            roboarm_keys.EE_MASS: self._ee_mass,
+            roboarm_keys.EE_MASS: self._compensation.ee_mass,
             roboarm_keys.ATTACHMENTS: [asdict(part) for part in self._attachments],
             roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
@@ -657,8 +672,16 @@ class _Arm(DriverRun[command.CommandType]):
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
-                opening = self._gripper(obs, grip).to_commanded(self.clock.now())
-                guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ, opening)
+                gripper, now = self._gripper(obs, grip), self.clock.now()
+                guarded = self._guard.step(
+                    np.clip(sent, *self._joint_range),
+                    read,
+                    inside,
+                    1 / _CONTROL_HZ,
+                    gripper.to_commanded(now),
+                    spring=None if self._spring_at is None else self._spring_at(read),
+                    measured=gripper.measured(now),
+                )
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
                 joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
@@ -677,9 +700,15 @@ class _Arm(DriverRun[command.CommandType]):
         """How long the joints sent rest; 0 before the first send."""
         return self._rest.seconds(self.clock.now())
 
+    def set_press_limit(self) -> None:
+        """Let the pads of the arm press on the sides of its box where the spring of the joints is known."""
+        if self._guard is not None:
+            self._guard.let_pads_press(self._spring_at is not None)
+
     def take_guard(self, guard: YamGuard | None) -> None:
         """Guard each command with ``guard`` from now on, and emit the arm meta with its box."""
         self._guard = guard
+        self.set_press_limit()
         self.emit_meta()
 
     def _since_sent(self) -> float:
@@ -1758,7 +1787,7 @@ class Robot(ParkingArm):
                 kinematics,
                 state,
                 self.arm_meta,
-                self._compensation.ee_mass,
+                self._compensation,
                 self._gripper_force_cap_n,
                 self._take_gripper_force_cap,
                 self._grasp_tuning,
@@ -1796,6 +1825,7 @@ class Robot(ParkingArm):
         _set_coulomb_friction(vendor, self._compensation, self._sim)
         _limit_gripper(vendor, self._grasp_tuning, lambda: self._gripper_force_cap_n)
         self.robot_meta.emit(meta)
+        arm.set_press_limit()
         arm.emit_meta()
         arm.refuse_while_hot()
         serving = yield from self._start_or_hold(arm, clock, held)
@@ -2067,6 +2097,7 @@ class _FakeYam:
         self._vel = np.zeros(7)
         self.last_command: np.ndarray | None = None
         self.joint_limits = np.array([[-np.inf, np.inf]] * 6)  # the limits it reports; the echo has none
+        self.kp = np.array([80.0, 80.0, 80.0, 10.0, 10.0, 10.0, 20.0])  # the gains that i2rt gives the hardware chain
         # The compensation it reports, under i2rt's names; the echo models no gravity and no friction
         self.gravity_comp_factor = np.ones(7)
         self.use_coulomb_friction = False
@@ -2078,6 +2109,7 @@ class _FakeYam:
     def get_robot_info(self) -> dict[str, Any]:
         return {
             _JOINT_LIMITS: self.joint_limits.copy(),
+            _KP: self.kp.copy(),
             _GRAVITY_COMP_FACTOR: self.gravity_comp_factor.copy(),
             _USE_COULOMB_FRICTION: self.use_coulomb_friction,
             _COULOMB_FRICTION: self._coulomb_friction.copy(),

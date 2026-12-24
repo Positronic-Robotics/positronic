@@ -150,7 +150,7 @@ class Pace:
         target = np.asarray(self._stream.step(wanted, at).q)
         self._stream_at = at
         if np.any(target - sent) and guard is not None:
-            target = guard.step(sent, read, target, 1.0 / self._hz, opening)
+            target = guard.step(sent, read, target, 1.0 / self._hz, opening, spring=None)
             self._stream.commit(target)
         return target
 
