@@ -142,7 +142,7 @@ class EncodeImages(Codec):
             return encode_jpeg(image, self._quality)
         return encode_jpeg(image, self._quality, opencv_jpeg)
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         images: list[np.ndarray] = []
 
         def collect(value: np.ndarray) -> np.ndarray:
@@ -188,7 +188,7 @@ class EncodeVideo(Codec):
             raise ValueError(f'Video path {list(path)!r} selects no uint8 RGB image of shape (H, W, 3)')
         return b''.join(unit.data for unit in self._encoders[path].encode(value))
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         for path in self._encoders:
             data = update_at(data, path, partial(self._encode_image, path))
         return data
@@ -466,7 +466,7 @@ class EncodeDepth(Codec):
         depths = args.pop('depths')
         return cls({field: (key, (width, height)) for field, (key, (width, height)) in depths.items()}, **args)
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> dict:
         return {
             field: encode_png16(fitted_depth(np.asarray(data[key]), width, height), opencv_png16)
             for field, (key, (width, height)) in self._depths.items()

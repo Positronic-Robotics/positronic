@@ -807,7 +807,7 @@ class TestADroppedConnectionReconnects:
         dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
         reopened = _connection(_ready('second'), _answer(None), _answer(None))
         session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
-        infer = ChangesOnly(['prompt']).wrap(session.infer)
+        infer = ChangesOnly(['prompt']).wrap(lambda obs: session.infer(dict(obs)))
 
         infer({'prompt': 'pick', 'frame': 1})
         infer({'prompt': 'pick', 'frame': 2})
@@ -2229,7 +2229,7 @@ RECEIVED = 'received'
 
 
 class _ReceivedKeys(Codec):
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> dict:
         return {RECEIVED: sorted(data)}
 
     def decode(self, data: Any) -> Any:

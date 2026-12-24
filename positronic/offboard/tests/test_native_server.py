@@ -451,7 +451,7 @@ def test_images_use_client_selection_and_explicit_output_paths(serving, image_ar
         try:
             codec = from_spec(description[spec.SEQ][-1])
             assert isinstance(codec, EncodeImages)
-            result = codec.wrap(session.infer)({'video': {'camera': image}, 'state': state})
+            result = codec.wrap(lambda obs: session.infer(dict(obs)))({'video': {'camera': image}, 'state': state})
             assert seen[0]['video']['camera'].shape == image.shape
             assert result['images'][0].shape == image.shape
             np.testing.assert_allclose(result['images'][0], image, atol=2)
