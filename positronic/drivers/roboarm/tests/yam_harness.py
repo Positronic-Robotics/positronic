@@ -118,7 +118,8 @@ class FaultyChain(yam._FakeYam):
         if not stopped and self._rng.random() >= faults.drop_rate:
             goal = joint_pos.copy()
             goal[:6] -= np.asarray(faults.encoder_offset_rad)
-            goal[SAG_JOINT] += faults.sag_rad * self._lowering_sign(goal[:6])
+            if faults.sag_rad:
+                goal[SAG_JOINT] += faults.sag_rad * self._lowering_sign(goal[:6])
             moved = self.arm + faults.lag * (goal - self.arm)
             self._vel = (moved - self.arm) * yam._CONTROL_HZ
             self.arm = moved
@@ -341,10 +342,11 @@ class _Run:
         robot_kwargs: dict[str, Any],
         clock: MockClock | None = None,
         servo_on: bool = False,
+        make_chain: Callable[[MockClock, Faults, np.random.Generator], FaultyChain] = FaultyChain,
     ):
         self.clock = MockClock() if clock is None else clock
         self.rng = np.random.default_rng(case.seed + 1)
-        self.chain = FaultyChain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
+        self.chain = make_chain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.states = RecordingEmitter()
@@ -455,15 +457,21 @@ def collect_after(run: Callable[P, T]) -> Callable[P, T]:
 
 
 @collect_after
-def run_case(case: Case, servo_on: bool = False, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) -> Trace:
-    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, with its ``servo_on`` input at ``servo_on``,
-    then stop the driver, which parks the arm.
+def run_case(
+    case: Case,
+    servo_on: bool = False,
+    bounds: 'sk.Box | None' = None,
+    make_chain: Callable[[MockClock, Faults, np.random.Generator], FaultyChain] = FaultyChain,
+    **robot_kwargs: Any,
+) -> Trace:
+    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs`` on the chain of ``make_chain``, with its
+    ``servo_on`` input at ``servo_on``, then stop the driver, which parks the arm.
 
     A ``set_bounds`` call gives the arm ``bounds``, where it is not None, at rest after the start move.
     """
     answers: list[MoveStatus | Exception] = []
     with pimm.World() as world:
-        run = _Run(case, world, robot_kwargs, servo_on=servo_on)
+        run = _Run(case, world, robot_kwargs, servo_on=servo_on, make_chain=make_chain)
         run.ready()
         if bounds is not None:
             run.run_for(BOUNDS_AT_REST_S)
@@ -523,14 +531,16 @@ def sent_passes(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] 
     at the opening of that command. The guard does not limit the gripper itself, so a command that holds the joints and
     opens the gripper can put a finger past a side: such a command is not a pass of the joints."""
     passes = []
+    after, measured_opening = np.zeros((len(model.parts), len(sides))), None
     for i, (q, opening) in enumerate(zip(trace.sent[:, :6], trace.sent[:, 6], strict=True)):
-        floor = np.zeros((len(model.parts), len(sides)))
+        before = after
         if i > 0:
             if np.array_equal(q, trace.sent[i - 1, :6]):
                 continue
-            floor = np.minimum(model.side_distances(trace.sent[i - 1, :6], float(opening), sides), 0.0)
-        after = model.side_distances(q, float(opening), sides)
-        deeper = after < floor - DEEPER_TOLERANCE_M
+            if opening != measured_opening:
+                before = model.side_distances(trace.sent[i - 1, :6], float(opening), sides)
+        after, measured_opening = model.side_distances(q, float(opening), sides), opening
+        deeper = after < np.minimum(before, 0.0) - DEEPER_TOLERANCE_M
         for part, side in zip(*np.nonzero(deeper), strict=True):
             passes.append(
                 Nearest(sides[side].name, float(after[part, side]), model.parts[part].body, trace.times[i], Source.SENT)

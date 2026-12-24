@@ -21,6 +21,7 @@ new_subclasses_of = [
 # A change to a file that matches one of these globs. A `*` also matches a `/`.
 guarded_paths = [
     "pimm/*",
+    "positronic/policy/base.py",
     ".github/workflows/api-owner-review.yaml",
     ".github/workflows/api-owner-review-trigger.yaml",
     "utilities/check_api_owner_review.py",

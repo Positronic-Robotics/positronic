@@ -24,7 +24,7 @@ from positronic.offboard.server import serve_model
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd
-from positronic.policy.codecs import ACTION, AbsolutePositionAction, EndCommand, SelectObservationFields
+from positronic.policy.codecs import ACTION, AbsolutePositionAction, EndCommand, SelectObservationFields, SetControlMode
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
@@ -170,7 +170,7 @@ class LLMModel(Model):
 
 def deployment(policy: LLMPolicy) -> PolicyDeployment:
     """The client stack that plays the trajectories of ``policy`` and ends the run on its ``END``, and the codec that
-    selects what ``policy`` reads and decodes its actions."""
+    selects what ``policy`` reads and decodes its actions to commands under its control mode."""
     fields = [
         *(keys.arm_signal(keys.EE_POSE, arm) for arm in policy.arms),
         *(keys.arm_channel(keys.GRIP, arm) for arm in policy.arms),
@@ -180,6 +180,8 @@ def deployment(policy: LLMPolicy) -> PolicyDeployment:
     codec = SelectObservationFields({field: field for field in fields}) & EndCommand()
     for arm in policy.arms:
         codec &= AbsolutePositionAction(rotation_rep=ROTATION, channel_suffix=arm)
+    if policy.control_mode is not None:
+        codec = SetControlMode(policy.control_mode) | codec
     return PolicyDeployment(
         # The local policy plays its trajectory through an arm error, and so does this stack.
         Sequential(EndOnField(), TrajectoryPlayer(replan_on_error=False), ChunkedSchedule(policy.motion.fps)),

@@ -17,6 +17,7 @@ from positronic.policy.executor import Executor
 from positronic.policy.needs import Needs, needs_entry
 from positronic.policy.processors import EndOnField
 from positronic.policy.sequential import Sequential
+from positronic.policy.tests.fakes import start_policy
 
 SOURCE = control.CONTROL_SOURCE
 
@@ -56,7 +57,7 @@ def test_manager_owns_whole_robot_until_release_and_base_stays_current(runtime):
     manager = Script(
         Step({}, 10), Step({'left.pose': 2}, 10, {'grip_error': 0.1}), Step({'left.pose': 3}, 10), Step({}, 10)
     )
-    with closing(runtime.start(Dagger(base, manager))) as run:
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
         assert run.send({}) == Step({'joint': 0}, 10, {SOURCE: 'base'})
         assert run.send({}) == Step(
             {'left.pose': 2}, 10, {SOURCE: 'manager', 'manager.grip_error': 0.1, 'shadow.base.joint': 1}
@@ -69,7 +70,7 @@ def test_manager_owns_whole_robot_until_release_and_base_stays_current(runtime):
 def test_the_hold_mark_of_a_manager_is_its_output_and_its_commands_drive(runtime: Executor):
     base = Script(*(Step({'joint': i}, 20) for i in range(3)))
     manager = Script(Step({'left.pose': 1, HOLD: True}, 10), Step({'left.pose': 2}, 10), Step({HOLD: True}, 10))
-    with closing(runtime.start(Dagger(base, manager))) as run:
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
         held = {SOURCE: MANAGER, 'manager.hold': True, 'shadow.base.joint': 0}
         assert run.send({}) == Step({'left.pose': 1}, 10, held)
         assert run.send({}) == Step({'left.pose': 2}, 10, {SOURCE: MANAGER, 'shadow.base.joint': 1})
@@ -81,7 +82,7 @@ def test_the_commands_of_a_base_that_is_not_selected_are_its_shadow_as_plain_val
     base_commands = {robot_keys.ROBOT_COMMAND: command, robot_keys.TARGET_GRIP: 0.5}
     base = Script(Step(base_commands, 20, {'confidence': 0.9}))
     manager = Script(Step({robot_keys.TARGET_GRIP: 1.0}, 10, {'button': 'b'}))
-    with closing(runtime.start(Dagger(base, manager))) as run:
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
         step = run.send({})
     shadow = {
         f'shadow.base.{robot_keys.ROBOT_COMMAND}{robot_keys.JOINT_TARGETS_SUFFIX}': [0.1, 0.2],
@@ -109,7 +110,7 @@ def test_sibling_frame_declarations_do_not_grant_pose_access(runtime):
 
     frames = ee_frames_entry(dict.fromkeys((robot_keys.EE_POSE, robot_keys.TARGET_EE_POSE), EEFrame(site='gripper')))
     manager = Script(Step({}, 10), runtime_meta=frames)
-    with closing(runtime.start(Dagger(JointsOnly(), manager))) as run:
+    with closing(start_policy(runtime, Dagger(JointsOnly(), manager))) as run:
         with pytest.raises(PolicyCommandError, match='states no'):
             run.send({robot_keys.EE_POSE: geom.Transform3D.identity})
 
@@ -117,7 +118,7 @@ def test_sibling_frame_declarations_do_not_grant_pose_access(runtime):
 def test_base_end_waits_until_handback(runtime):
     base = Script(PolicyEnd.COMPLETE)
     manager = Script(Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
-    with closing(runtime.start(Dagger(base, manager))) as run:
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'manager'})
         assert run.send({}) == Step({'grip': 2}, 10, {SOURCE: 'manager'})
         assert run.send({}) == Step({}, 0, {SOURCE: 'base'})
@@ -131,7 +132,7 @@ def test_base_end_waits_until_handback(runtime):
 def test_a_base_end_while_the_base_drives_keeps_the_last_manager_outputs(runtime):
     base = Script(Step({'motor': 1}, 20), PolicyEnd.COMPLETE)
     manager = Script(Step({}, 10, {'error': 0.2}), Step({}, 10, {'error': 0.1}))
-    with closing(runtime.start(Dagger(base, manager))) as run:
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
         assert run.send({}) == Step({'motor': 1}, 10, {SOURCE: 'base', 'manager.error': 0.2})
         assert run.send({}) == Step({}, 0, {SOURCE: 'base', 'manager.error': 0.1})
         with pytest.raises(StopIteration) as stop:
@@ -148,7 +149,7 @@ def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
     manager = Sequential(
         EndOnField(), Script(Step({'grip': 1} if engaged else {}, 10), Step({keys.END: manager_end.value}, 10))
     )
-    with closing(runtime.start(Dagger(base, manager))) as run:
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
         run.send({})
         with pytest.raises(StopIteration) as stop:
             run.send({})
@@ -160,7 +161,7 @@ def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
 def test_handback_does_not_replay_a_suppressed_base_step(runtime):
     base = Script(Step({'motor': 5}, 10, {'sample': 0.1}), PolicyEnd.COMPLETE)
     manager = Script(Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
-    with closing(runtime.start(Dagger(base, manager))) as run:
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'manager', 'base.sample': 0.1, 'shadow.base.motor': 5})
         assert run.send({}) == Step({'grip': 2}, 10, {SOURCE: 'manager'})
         assert run.send({}) == Step({}, 0, {SOURCE: 'base'})
@@ -183,7 +184,7 @@ def test_child_metadata_is_scoped_and_shared_pose_frames_must_agree(runtime, sit
         with pytest.raises(ValueError, match='pose'):
             runtime.start(policy)
     else:
-        with closing(runtime.start(policy)):
+        with closing(start_policy(runtime, policy)):
             meta = runtime.metadata_snapshot()
             assert meta['base.session_id'] == 'model'
             assert meta['manager.session_id'] == 'headset'

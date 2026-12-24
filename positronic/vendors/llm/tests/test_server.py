@@ -13,6 +13,7 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelRe
 from pydantic_ai.usage import RequestUsage
 
 from positronic import keys
+from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, parse_ee_frames
@@ -22,6 +23,7 @@ from positronic.policy.base import PolicyEnd
 from positronic.policy.codecs import ACTION
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
 from positronic.policy.spec import from_spec
+from positronic.utils import flatten_dict
 from positronic.vendors.llm import server
 from positronic.vendors.llm.client import ANTHROPIC_API_KEYS_ENV, Endpoint
 from positronic.vendors.llm.motion import Motion
@@ -451,6 +453,7 @@ def _turn_and_reach(x: float) -> dict[str, float]:
     return {'x': x, 'y': 0.31, 'z': 0.12, 'roll': 0.4, 'pitch': -0.3, 'yaw': 0.8, 'gripper': 0.3}
 
 
+@pytest.mark.parametrize('mode', [None, DROID_IMPEDANCE], ids=['native_law', 'impedance'])
 @pytest.mark.parametrize(
     ('arms', 'obs', 'waypoint'),
     [
@@ -460,7 +463,7 @@ def _turn_and_reach(x: float) -> dict[str, float]:
     ids=['one_arm', 'two_arms'],
 )
 def test_the_declared_codec_decodes_each_action_to_the_command_that_the_motion_planned(
-    model, make_model, monkeypatch, arms, obs, waypoint
+    model, make_model, monkeypatch, arms, obs, waypoint, mode
 ):
     planned = []
     trajectory = Motion.trajectory
@@ -472,12 +475,12 @@ def test_the_declared_codec_decodes_each_action_to_the_command_that_the_motion_p
 
     monkeypatch.setattr(Motion, 'trajectory', recorded)
     model[1].append(ModelResponse([ToolCallPart(Tool.MOVE_PATH.value, {'waypoints': [waypoint], 'note': 'Reach.'})]))
-    cameras = (keys.EXTERIOR_IMAGE,)
-    codec = deployment(LLMPolicy(Endpoint('test'), Motion(), arms=arms, camera_keys=cameras)).codec
+    settings = {'arms': arms, 'camera_keys': (keys.EXTERIOR_IMAGE,), 'control_mode': mode}
+    codec = deployment(LLMPolicy(Endpoint('test'), Motion(), **settings)).codec
     assert codec is not None
     declared = from_spec(json.loads(json.dumps(codec.to_spec())))
 
-    held, *decoded = declared.decode(make_model(arms=arms, camera_keys=cameras)(obs, session_id='a'))
+    held, *decoded = declared.decode(make_model(**settings)(obs, session_id='a'))
 
     assert held == {}
     assert len(decoded) == len(planned) > 1
@@ -488,6 +491,7 @@ def test_the_declared_codec_decodes_each_action_to_the_command_that_the_motion_p
             # A client reads a command from its wire form.
             pose = command.from_wire(command.to_wire(expected[channel])).pose
             assert isinstance(commands[channel], command.CartesianPosition)
+            assert commands[channel].mode == mode
             np.testing.assert_array_equal(commands[channel].pose.translation, pose.translation)
             np.testing.assert_array_equal(commands[channel].pose.rotation.as_quat, pose.rotation.as_quat)
             grip = keys.arm_channel(keys.TARGET_GRIP, arm)
@@ -526,6 +530,7 @@ def test_the_entry_point_takes_the_flags_of_the_local_config(monkeypatch, model,
         'policy.model': 'test',
         'policy.motion.fps': 10.0,
         'policy.max_calls': 7,
+        'policy.control_mode': '@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE',
         'sessions_dir': str(sessions_dir),
         'decision_timeout': 30.0,
     }).instantiate()
@@ -538,6 +543,7 @@ def test_the_entry_point_takes_the_flags_of_the_local_config(monkeypatch, model,
     try:
         assert llm_model.meta()['max_calls'] == 7
         assert llm_model.meta()['motion.fps'] == 10.0
+        assert flatten_dict({'control_mode': command.to_wire(DROID_IMPEDANCE)}).items() <= llm_model.meta().items()
         llm_model(observation(), session_id='a')
         llm_model.end_session('a')
         assert (sessions_dir / 'a.json').exists()
