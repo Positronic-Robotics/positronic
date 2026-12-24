@@ -45,10 +45,10 @@ class OwnTaskTextInput(OwnTaskText):
 class OwnTaskView(BaseModel):
     """One version of an own task. A version does not change after its approval: the next text is the next version.
 
-    `text` is the text as the organization filed it. `changed_text` is the text that the staff put in its place, and
-    None where they changed nothing. A plan runs `changed_text` where there is one. `reason` is the reason of the newest
-    step, for a step that has one. `change` names the newest step, and `own_tasks.accept` takes it. `filed_by` is the
-    name of the person who filed the version.
+    `text` is the text in force, which a plan runs. `filed_text` is the text as the organization filed it, where the
+    staff changed it, and None where they changed nothing. `reason` is the reason of the newest step, for a step that
+    has one. `change` names the newest step, and `own_tasks.accept` takes it. `filed_by` is the name of the person who
+    filed the version, and None where the platform holds no name.
     """
 
     id: TaskRef
@@ -56,7 +56,7 @@ class OwnTaskView(BaseModel):
     version: int
     state: Slugged[OwnTaskState]
     text: OwnTaskText
-    changed_text: OwnTaskText | None = None
+    filed_text: OwnTaskText | None = None
     reason: str | None = None
     change: int
     filed_by: str | None = None

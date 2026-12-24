@@ -1097,8 +1097,8 @@ OWN_TASK = {
     'org': 'acme',
     'version': 1,
     'state': 'changed',
-    'text': OWN_TASK_TEXT,
-    'changed_text': OWN_TASK_TEXT | {'setup': 'Lay the sponge 10 cm to the left of the bowl'},
+    'text': OWN_TASK_TEXT | {'setup': 'Lay the sponge 10 cm to the left of the bowl'},
+    'filed_text': OWN_TASK_TEXT,
     'reason': 'The setup gives no distance',
     'change': 7,
     'filed_by': 'Ada',
@@ -1126,14 +1126,15 @@ def test_an_own_task_text_refuses_a_field_it_does_not_know_only_where_a_caller_s
     assert make_client(Gateway(200, newer)).own_task(OWN_TASK_ID).text.name == 'sponge-in-bowl'
 
 
-def test_own_tasks_reads_the_filed_and_the_changed_text_of_an_organization():
-    gateway = Gateway(200, {'tasks': [OWN_TASK, OWN_TASK | {'state': 'waiting', 'changed_text': None, 'reason': None}]})
+def test_own_tasks_reads_the_text_in_force_and_the_text_that_the_organization_filed():
+    gateway = Gateway(200, {'tasks': [OWN_TASK, OWN_TASK | {'state': 'waiting', 'filed_text': None, 'reason': None}]})
     changed, waiting = make_client(gateway).own_tasks(OrgSlug('acme')).tasks
 
     assert gateway.request().url.path == routes.OWN_TASKS_LIST
     assert dict(gateway.request().url.params) == {'org': 'acme'}
-    assert changed.changed_text is not None and changed.changed_text.setup != changed.text.setup
-    assert (waiting.state, waiting.changed_text, waiting.reason) == (OwnTaskState.waiting, None, None)
+    assert changed.text.setup == 'Lay the sponge 10 cm to the left of the bowl'
+    assert changed.filed_text is not None and changed.filed_text.setup == OWN_TASK_TEXT['setup']
+    assert (waiting.state, waiting.filed_text, waiting.reason) == (OwnTaskState.waiting, None, None)
 
 
 def test_own_task_asks_by_id():
