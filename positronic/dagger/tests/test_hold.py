@@ -25,8 +25,9 @@ from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURC
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
-from positronic.policy.keys import TYPE
+from positronic.policy.keys import OBS, TYPE
 from positronic.policy.needs import Needs, needs_entry
+from positronic.policy.tests.fakes import start_policy
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
 LIMIT = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
@@ -72,7 +73,7 @@ class Source(Policy):
             while call != self.returns_at:
                 self.observations.append(obs)
                 element = self.elements[min(call, len(self.elements) - 1)]
-                obs = yield Step(element, runtime.time_ns + self.period_ns)
+                obs = yield Step(element, obs[OBS.TIME_NS] + self.period_ns)
                 call += 1
             return self.end
         finally:
@@ -101,7 +102,7 @@ def _held_steps(
     base = Source(base, meta=POSE_FRAMES) if isinstance(base, Sequence) else base
     limits: dict[str | None, StepLimit] = {None: LIMIT} if step_limits is None else step_limits
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(SwitchHold(Dagger(base, Source(manager, meta=POSE_FRAMES)), CHANNELS, limits))
+    run = start_policy(runtime, SwitchHold(Dagger(base, Source(manager, meta=POSE_FRAMES)), CHANNELS, limits))
     try:
         return [_send(run, obs) for obs in observations]
     finally:
@@ -313,7 +314,7 @@ def _observed_grips(base: Sequence[dict[str, Any]], steps: int) -> tuple[list[fl
     0.1. The manager sends no command."""
     base_source, manager = Source(base), Source([{}])
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(SwitchHold(Dagger(base_source, manager), CHANNELS, {}))
+    run = start_policy(runtime, SwitchHold(Dagger(base_source, manager), CHANNELS, {}))
     try:
         for _ in range(steps):
             _send(run, {GRIP: 0.1})
@@ -334,7 +335,7 @@ def test_the_policies_observe_the_grip_that_the_rig_got_last_after_a_step_with_n
 def test_during_a_hold_the_policies_observe_the_grip_that_the_rig_got_last():
     base, manager = Source([{TARGET_GRIP: 0.0}]), Source([{}, {TARGET_GRIP: 1.0}])
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
+    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
     try:
         steps = [_send(run, {_Q: [0.0, 0.0], GRIP: 0.3}) for _ in range(3)]
     finally:
@@ -381,7 +382,7 @@ def test_a_delta_of_the_base_in_an_earlier_step_does_not_hold_the_rig_after_hand
 def test_the_hold_ends_with_the_end_of_its_policy_and_closes_its_run():
     base, manager = Source([{ROBOT_COMMAND: _joints(0.0, 0.0)}], returns_at=1), Source([{}])
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
+    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
     try:
         _send(run, {_Q: [0.0, 0.0]})
         with pytest.raises(StopIteration) as stop:
@@ -397,7 +398,7 @@ def _rollout(base: Source, manager: Source, obs: dict[str, Any]) -> tuple[list[S
     """The steps of a ``SwitchHold`` of a ``Dagger`` of ``base`` and ``manager`` with the step limit ``LIMIT``, with the
     observation ``obs`` at each step, and the end of its run."""
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
+    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
     steps = []
     try:
         while True:

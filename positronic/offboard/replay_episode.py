@@ -40,6 +40,7 @@ from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.harness import (
@@ -92,6 +93,15 @@ class _Rig:
         )
 
 
+def _is_recording_only(ep: Episode, name: str) -> bool:
+    """Whether the harness recorded the signal ``name`` from a privileged input, which it does not give to the policy.
+
+    The statics name each privileged input. An output that came in the frame of its camera has the name of the camera
+    there.
+    """
+    return any(f'{policy_keys.PRIVILEGED_FAULTS}.{source}' in ep.static for source in (name, keys.camera_of(name)))
+
+
 @dataclass
 class _Recording:
     """An episode read on one timeline, and the sink that each line of the play goes to."""
@@ -138,7 +148,7 @@ class _Recording:
         not state.
         """
         samples = self.samples(rig.sent, time_ns)
-        runtime.start_tick(min((stamp for name, (_, stamp) in samples.items() if keys.is_camera(name)), default=None))
+        observed_ns = min((stamp for name, (_, stamp) in samples.items() if keys.is_camera(name)), default=None)
         obs = {
             **{name: value for name, (value, _) in samples.items()},
             keys.TASK: self.instruction(time_ns),
@@ -147,8 +157,10 @@ class _Recording:
         if (bounds := self.ep.static.get(WORKSPACE_BOUNDS)) is not None:
             obs[WORKSPACE_BOUNDS] = bounds
         for image, meta in self.ep.static.get(CAMERAS, {}).items():
-            obs[keys.camera_meta_of(image)] = meta
+            if not _is_recording_only(self.ep, image):
+                obs[keys.camera_meta_of(image)] = meta
         try:
+            obs.update(runtime.start_tick(observed_ns))
             step = run.send(obs)
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
@@ -250,7 +262,7 @@ def play(
         raise ValueError(f'start_sec must be 0 or more, not {start_sec}: every observation has a value only from 0')
     if calls is not None and calls < 0:
         raise ValueError(f'calls must be 0 or more, not {calls}')
-    observed = [name for name in ep.signals if keys.is_observation(name)]
+    observed = [name for name in ep.signals if keys.is_observation(name) and not _is_recording_only(ep, name)]
     timeline = next((t for t in TIMELINES if all(t in ep.signals[name].timelines for name in observed)), None)
     if not observed or timeline is None:
         raise ValueError(f'The episode has no observation on one of the timelines {TIMELINES}')

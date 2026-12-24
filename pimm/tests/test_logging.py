@@ -6,7 +6,8 @@ import pytest
 
 import pimm
 import pimm.logging
-from pimm.logging import LOG_LEVEL_ENV, RESOLVED_LOG_LEVEL_ENV, configure_process_logging, init_logging
+from pimm.logging import LOG_LEVEL_ENV, RESOLVED_LOG_LEVEL_ENV, LogEvery, configure_process_logging, init_logging
+from pimm.tests.testing import MockClock
 from pimm.utils import RateCounter
 
 # What `pimm.utils` and `pimm.world` emit at INFO, and what the assertions look for.
@@ -383,3 +384,58 @@ class TestPerComponentLevels:
 
         assert len(_counter_lines(caplog)) == 1, caplog.text
         assert _world_lines(caplog) == [WORLD_LINE], caplog.text
+
+
+class TestLogEvery:
+    """A fault that stands logs once each period, and a line of another fault logs at once."""
+
+    NAME = 'pimm.tests.log-every'
+
+    def _lines(self, caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [record.getMessage() for record in caplog.records if record.name == self.NAME]
+
+    def test_a_line_that_stands_logs_once_each_period(self, caplog: pytest.LogCaptureFixture):
+        caplog.set_level(logging.WARNING, logger=self.NAME)
+        clock = MockClock()
+        log = LogEvery(logging.getLogger(self.NAME), clock, every_s=5.0)
+
+        log.error('the link is down')
+        clock.advance(4.9)
+        log.error('the link is down')
+        clock.advance(0.1)
+        log.error('the link is down')
+
+        assert self._lines(caplog) == ['the link is down', 'the link is down']
+
+    def test_a_line_of_another_key_logs_at_once(self, caplog: pytest.LogCaptureFixture):
+        caplog.set_level(logging.WARNING, logger=self.NAME)
+        clock = MockClock()
+        log = LogEvery(logging.getLogger(self.NAME), clock, every_s=5.0)
+
+        log.error('the link is down')
+        clock.advance(1.0)
+        log.warning('the target is out of reach')
+        clock.advance(1.0)
+        log.error('the link is down')
+
+        assert self._lines(caplog) == ['the link is down', 'the target is out of reach', 'the link is down']
+
+    def test_lines_of_one_key_log_once_each_period(self, caplog: pytest.LogCaptureFixture):
+        caplog.set_level(logging.WARNING, logger=self.NAME)
+        clock = MockClock()
+        log = LogEvery(logging.getLogger(self.NAME), clock, every_s=5.0)
+
+        log.warning('the target is 0.10 m out of reach', key='out of reach')
+        clock.advance(1.0)
+        log.warning('the target is 0.20 m out of reach', key='out of reach')
+
+        assert self._lines(caplog) == ['the target is 0.10 m out of reach']
+
+    def test_a_line_gives_the_line_that_logs_it(self, caplog: pytest.LogCaptureFixture):
+        caplog.set_level(logging.WARNING, logger=self.NAME)
+        log = LogEvery(logging.getLogger(self.NAME), MockClock(), every_s=5.0)
+
+        log.error('the link is down')
+
+        (record,) = [record for record in caplog.records if record.name == self.NAME]
+        assert (record.filename, record.funcName) == ('test_logging.py', 'test_a_line_gives_the_line_that_logs_it')

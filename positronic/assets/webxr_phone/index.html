@@ -5,8 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
-    <title>WebXR Phone Controller</title>
+    <title>Phone controller</title>
     <script src="/three.min.js"></script>
+    <link rel="stylesheet" href="/touch.css">
     <style>
       html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
       header { position: fixed; top: 10px; left: 10px; z-index: 10; }
@@ -44,11 +45,33 @@
       <details open>
         <summary style="color:#333; background:#fff; padding:6px 10px; border-radius:8px; display:inline-block">WebXR Phone</summary>
       </details>
+      <button id="useTouch">Use touch controls</button>
     </header>
+    <main id="touch" hidden>
+      <section class="monitor">
+        <video muted autoplay playsinline></video>
+        <nav aria-label="Camera"></nav>
+      </section>
+      <section class="movement">
+        <div class="notice" role="status"></div>
+        <div class="axes">
+          <div id="pad" aria-label="Drag to steer">
+            <span>Forward</span><span>Left</span><i></i><span>Right</span><span>Back</span>
+          </div>
+          <button id="up">↑ Up</button>
+          <button id="down">↓ Down</button>
+        </div>
+        <div class="tools">
+          <button id="tilt" aria-pressed="false">Hold to tilt phone</button>
+          <button id="openGrip">Open grip</button>
+          <button id="closeGrip">Close grip</button>
+        </div>
+      </section>
+    </main>
     <div class="hud">
       <div class="panel">
         <div class="row" style="margin-bottom: 10px;">
-          <div style="font-weight:600;">Gripper</div>
+          <div style="font-weight:600;">Gripper<span class="gripRange"> · 0 open · 1 closed</span></div>
           <div class="value" id="sliderValue">0.00</div>
         </div>
         <div class="slider" id="gripSlider" aria-label="Gripper slider">
@@ -79,7 +102,9 @@
     </div>
 
     <script type="module">
-      import { controllerSample, startXRApp } from '/core.js';
+      import { ControllerChannel, controllerSample, startXRApp } from '/core.js';
+      import { hold, startTouch } from '/touch.js';
+      let touch = null;
 
       // The xr-standard gamepad layout of `buttons`.
       const BUTTON = { trigger: 0, stick: 3, a: 4, b: 5 };
@@ -102,15 +127,17 @@
         function setGrip(val) {
           gripValue = clamp(val, 0.0, 1.0);
           buttons[BUTTON.trigger] = gripValue;
-          const pct = gripValue * 100;
+          const fraction = touch ? PADDING_FRAC + gripValue * (1 - 2 * PADDING_FRAC) : gripValue;
+          const pct = fraction * 100;
           handle.style.left = `${pct}%`;
           fill.style.width = `${pct}%`;
           valueEl.textContent = gripValue.toFixed(2);
         }
 
         function updateFromEvent(ev) {
+          if (touch && !touch.allowMotion()) return;
           const rect = slider.getBoundingClientRect();
-          const x = (ev.touches ? ev.touches[0].clientX : ev.clientX) - rect.left;
+          const x = ev.clientX - rect.left;
           const xNorm = clamp(x / rect.width, 0, 1);
           // Map with padding: [0..P] -> 0, [1-P..1] -> 1, middle scaled to [0..1]
           let v;
@@ -120,26 +147,18 @@
           setGrip(v);
         }
 
-        let dragging = false;
-        const start = (e) => { dragging = true; updateFromEvent(e); };
-        const move = (e) => { if (dragging) updateFromEvent(e); };
-        const end = () => { dragging = false; };
-
-        slider.addEventListener('mousedown', start);
-        slider.addEventListener('mousemove', move);
-        window.addEventListener('mouseup', end);
-        slider.addEventListener('touchstart', start, { passive: true });
-        slider.addEventListener('touchmove', move, { passive: true });
-        window.addEventListener('touchend', end);
-
+        const releaseSlider = hold(slider, updateFromEvent, updateFromEvent);
         setGrip(0.0);
-        return setGrip;
+        return { setGrip, releaseSlider };
       }
 
       // The state of the trial, as the teleop service gives it at `STATE_ROUTE`.
       const STATE_ROUTE = '/state';
       // The fields of the state object, as the server names them.
-      const STATE_FIELD = { phase: 'phase', control: 'control' };
+      const STATE_FIELD = {
+        phase: 'phase', control: 'control', cameras: 'cameras', shown: 'shown', tracked: 'tracked',
+        trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec',
+      };
       const PHASE = { idle: 'idle', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
 
       function phaseText(state) {
@@ -165,7 +184,11 @@
         let shownPhase = null;
         const show = async () => {
           try {
-            const state = await (await fetch(STATE_ROUTE)).json();
+            const requestAt = performance.now();
+            const response = await fetch(STATE_ROUTE, { cache: 'no-store', signal: AbortSignal.timeout(1500) });
+            if (!response.ok) throw new Error(response.statusText);
+            const state = await response.json();
+            touch?.update(state, requestAt);
             const phase = state[STATE_FIELD.phase];
             if (phase !== shownPhase && PHASES_THAT_OPEN_THE_GRIP.includes(phase)) setGrip(0.0);
             shownPhase = phase;
@@ -173,15 +196,24 @@
             const control = state[STATE_FIELD.control] === true;
             configs.control.el.classList.toggle('btn--control-on', control);
             configs.control.el.classList.toggle('btn--control-off', !control);
-            configs.cancel.label = phase === PHASE.running ? 'Hold: Give up' : 'Cancel';
-            applyVisual('cancel');
             const running = phase === PHASE.running;
+            const holdTime = running ? `hold ${state[STATE_FIELD.hold] ?? 1} s` : '';
+            if (touch) {
+              configs.control.label = control ? 'Stop control' : 'Start control';
+              configs.control.status = '';
+              applyVisual('control');
+            }
+            configs.cancel.label = running ? 'Give up' : 'Cancel';
+            configs.cancel.status = holdTime;
+            applyVisual('cancel');
             configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
             configs.trial.el.classList.toggle('btn--task-running', running);
             configs.trial.label = trialLabel(phase);
-            configs.trial.status = running ? 'hold 1 s' : '';
+            configs.trial.status = holdTime;
             applyVisual('trial');
           } catch (e) {
+            console.error('Cannot read the trial state:', e);
+            touch?.interrupt();
             phaseEl.textContent = 'The teleop service does not answer';
           }
           setTimeout(show, 250);
@@ -191,7 +223,7 @@
 
       // Each button sends its value only while it is touched. The service gives the colour of Control and of B, and the
       // labels of B and of Cancel.
-      function setupButtons(setGrip) {
+      function setupButtons(setGrip, releaseSlider) {
         const configs = {
           cancel: {
             idx: BUTTON.stick,
@@ -218,29 +250,27 @@
         };
 
         const setPressed = (name, value) => {
-          if (pressed[name] === value) return;
+          if (pressed[name] === value || (value && touch && !touch.press(name))) return;
           pressed[name] = value;
           buttons[configs[name].idx] = value ? 1.0 : 0.0;
           if (value) presses[configs[name].idx] += 1;
           applyVisual(name);
         };
 
-        const releaseAll = () => {
-          for (const name of Object.keys(configs)) setPressed(name, false);
-        };
-
-        for (const name of Object.keys(configs)) {
+        const releases = Object.keys(configs).map(name => {
           applyVisual(name);
-          const el = configs[name].el;
-          el.addEventListener('touchstart', () => setPressed(name, true), { passive: true });
-          el.addEventListener('touchend', () => setPressed(name, false));
-          el.addEventListener('touchcancel', () => setPressed(name, false));
-        }
+          return hold(configs[name].el, () => setPressed(name, true), null, () => setPressed(name, false));
+        });
+        const releaseAll = () => {
+          releases.forEach(release => release());
+          releaseSlider();
+        };
 
         showTeleopState(configs, applyVisual, setGrip);
 
-        window.addEventListener('touchend', releaseAll);
-        window.addEventListener('touchcancel', releaseAll);
+        window.addEventListener('blur', releaseAll);
+        document.addEventListener('visibilitychange', releaseAll);
+        return releaseAll;
       }
 
       function onInit() {
@@ -259,8 +289,17 @@
       }
 
       // Boot using shared core
-      startXRApp({ onInit, onFrame });
-      setupButtons(setupSlider());
+      const controllerChannel = new ControllerChannel();
+      const app = startXRApp({ onInit, onFrame, controllerChannel });
+      const { setGrip, releaseSlider } = setupSlider();
+      const releaseAll = setupButtons(setGrip, releaseSlider);
+      document.getElementById('useTouch').onclick = () => {
+        if (touch) return;
+        touch = startTouch(app, {
+          controllerChannel, buttons, presses, setGrip, trigger: BUTTON.trigger, cancel: BUTTON.stick,
+          releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE,
+        });
+      };
     </script>
   </body>
   </html>

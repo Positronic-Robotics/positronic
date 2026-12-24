@@ -76,7 +76,7 @@ class Person(Policy):
 def main() -> list[Step | None]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(Dagger(Base(), Person()))) as run:
-            steps = [run.send({}) for _ in range(10)]
+            steps = [run.send(runtime.start_tick(None)) for _ in range(10)]
     for i, step in enumerate(steps, start=1):
         assert step is not None
         record = ''

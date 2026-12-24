@@ -4,6 +4,7 @@ arm."""
 import logging
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Generic, TypeVar
 
 import pimm
@@ -38,6 +39,76 @@ class IdleTimer:
     def due(self, now: float, park_after_s: float | None) -> bool:
         """Whether ``park_after_s`` has passed with no command; never for None."""
         return self._since is not None and park_after_s is not None and now - self._since >= park_after_s
+
+
+def stops_idle_park(park_on: bool, grip: float | None, request: object | None) -> bool:
+    """Whether a tick stops an idle park: ``park_on`` off, a ``grip`` for the fingers, or a ``request`` for the arm."""
+    return not park_on or grip is not None or request is not None
+
+
+class ParkTick(Enum):
+    """What a tick did to an idle park."""
+
+    STOPPED = auto()  # the tick closed the park that ran
+    GOES_ON = auto()  # no park runs, or the park goes on
+
+
+class IdlePark(Generic[T]):
+    """The idle park of an arm, which the run loop of its driver steps once a tick.
+
+    The driver gives the park, a generator that moves its arm to rest and answers how the travel ended. A tick whose
+    requests stop the park closes it, and so does the end of a ``with`` block.
+    """
+
+    def __init__(self) -> None:
+        self._park: Generator[pimm.Command, None, T] | None = None
+        self._ended: Callable[[T], None] = lambda answer: None
+
+    def __enter__(self) -> 'IdlePark[T]':
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    @property
+    def running(self) -> bool:
+        return self._park is not None
+
+    def start(self, park: Generator[pimm.Command, None, T], ended: Callable[[T], None], idle: IdleTimer) -> None:
+        """Run ``park`` from the next ``step``, and stop the count of ``idle``. ``ended`` takes the answer of a park
+        that runs to its end."""
+        self._park, self._ended = park, ended
+        idle.parked()
+
+    def step(self) -> pimm.Command | None:
+        """Run the park for one tick, and return its command; None where no park runs or the park ends here."""
+        if self._park is None:
+            return None
+        try:
+            return next(self._park)
+        except StopIteration as end:
+            self._park = None
+            self._ended(end.value)
+            return None
+
+    def stop_on_request(
+        self, park_on: bool, grip: float | None, request: object | None, idle: IdleTimer, now: float
+    ) -> ParkTick:
+        """Close a park that this tick stops, as ``stops_idle_park`` decides, and count ``idle`` from ``now``: STOPPED
+        where it closed one. With ``park_on`` off, ``idle`` counts from ``now`` too."""
+        if not park_on:
+            idle.switched_off(now)
+        if self._park is None or not stops_idle_park(park_on, grip, request):
+            return ParkTick.GOES_ON
+        self.close()
+        idle.commanded(now)
+        return ParkTick.STOPPED
+
+    def close(self) -> None:
+        """Close a park that runs; its answer goes nowhere."""
+        if self._park is not None:
+            self._park.close()
+            self._park = None
 
 
 class ParkingArm(pimm.ControlSystem):

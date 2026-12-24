@@ -32,6 +32,7 @@ from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd, Step
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.llm.client import Endpoint
 from positronic.vendors.llm.motion import Motion, MoveArmsPath, MovePath, Waypoint
 from positronic.vendors.llm.policy import Conversation, Images, LLMPolicy, Tool, llm, llm_bimanual
@@ -83,7 +84,7 @@ def model(monkeypatch):
 def execution(policy):
     clock = VirtualClock()
     runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-    run = cast(Generator[Step, Obs, PolicyEnd], runtime.start(policy))
+    run = cast(Generator[Step, Obs, PolicyEnd], start_policy(runtime, policy))
     try:
         yield run, runtime, clock
     finally:

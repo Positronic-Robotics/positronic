@@ -12,8 +12,10 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+
+import psutil
 
 # What ``server`` and ``protocol`` import beyond the benchmark's own dependencies.
 SERVER_DEPS = ('websockets>=15.0.1', 'msgpack')
@@ -28,6 +30,10 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+# How long a git transfer can receive no data before git ends it, in seconds.
+_GIT_STALL_S = 300
+
+
 def ensure_pinned_checkout(repo_url: str, commit: str, dest: Path, *, lfs: bool = False) -> Path:
     """Clone ``repo_url`` into ``dest``, force it onto ``commit``, and return ``dest``.
 
@@ -37,24 +43,46 @@ def ensure_pinned_checkout(repo_url: str, commit: str, dest: Path, *, lfs: bool 
     without git-lfs installed carries only pointer stubs. Callers sharing ``dest`` (a fan-out of eval jobs
     mounting one cache filesystem) serialize on a lock file beside it — concurrent forced checkouts of the same
     worktree would otherwise collide on ``.git/index.lock`` or reset files from under a starting process.
+    A call that is killed half-way does not break the next one.
     """
     if lfs and shutil.which('git-lfs') is None:
         raise RuntimeError("git-lfs is required to fetch the checkout's LFS assets; install it and re-run")
     dest.parent.mkdir(parents=True, exist_ok=True)
     with open(dest.parent / f'{dest.name}.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+
+        def git(*args: str) -> None:
+            # Git holds the lock too, so the next caller waits for a git that outlives this process. These settings
+            # bound that wait: git ends a stalled transfer, and starts no hook and no ``core.fsmonitor`` daemon.
+            # git-lfs has its own limit for a stalled transfer, ``lfs.activitytimeout``.
+            settings = (
+                'http.lowSpeedLimit=1',
+                f'http.lowSpeedTime={_GIT_STALL_S}',
+                f'core.hooksPath={os.devnull}',
+                'core.fsmonitor=false',
+            )
+            options = [arg for setting in settings for arg in ('-c', setting)]
+            subprocess.run(['git', *options, *args], check=True, pass_fds=[lock.fileno()])
+
         if not (dest / '.git').exists():
-            subprocess.run(['git', 'clone', repo_url, str(dest)], check=True)
+            # A clone gets the name ``dest`` when it is complete, so ``partial`` is what a killed clone left.
+            partial = dest.with_name(f'{dest.name}.partial')
+            if partial.exists():
+                shutil.rmtree(partial)
+            git('clone', repo_url, str(partial))
+            partial.rename(dest)
         head = subprocess.run(
             ['git', '-C', str(dest), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True
         ).stdout.strip()
         if head != commit:
-            subprocess.run(['git', '-C', str(dest), 'fetch', 'origin', commit], check=True)
+            git('-C', str(dest), 'fetch', 'origin', commit)
+        # A killed checkout leaves this file, and git then refuses each later one.
+        (dest / '.git' / 'index.lock').unlink(missing_ok=True)
         # Force onto the pin unconditionally: a cache already at the pinned commit but with locally modified
         # tracked files would otherwise import altered benchmark code or assets despite the pin.
-        subprocess.run(['git', '-C', str(dest), 'checkout', '-f', commit], check=True)
+        git('-C', str(dest), 'checkout', '-f', commit)
         if lfs:
-            subprocess.run(['git', '-C', str(dest), 'lfs', 'pull'], check=True)
+            git('-C', str(dest), 'lfs', 'pull')
     return dest
 
 
@@ -95,12 +123,26 @@ def mujoco_server_env(pythonpath: Sequence[Path]) -> dict[str, str]:
     }
 
 
+# How long a process has to end on SIGTERM, in seconds.
+_STOP_DEADLINE = 10.0
+
+
 def terminate(proc: subprocess.Popen) -> None:
+    """End ``proc`` with SIGTERM. At the deadline, kill it and each process below it.
+
+    ``proc`` can be ``uv``, which passes SIGTERM on to its server and cannot pass SIGKILL on.
+    """
     proc.terminate()
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=_STOP_DEADLINE)
     except subprocess.TimeoutExpired:
+        below: list[psutil.Process] = []
+        with suppress(psutil.NoSuchProcess):  # It can end between the deadline and this line.
+            below = psutil.Process(proc.pid).children(recursive=True)
         proc.kill()
+        for process in below:
+            with suppress(psutil.NoSuchProcess):
+                process.kill()
 
 
 # Server startup can include shader compilation and asset loading.
@@ -154,7 +196,10 @@ def _reserved_port() -> Iterator[int]:
 def serve_subprocess(
     spawn: Callable[[str, int], subprocess.Popen], host: str, bind_deadline: float = _BIND_DEADLINE
 ) -> Iterator[tuple[str, int]]:
-    """Yield the server's (host, port) once it accepts TCP connections; terminate the process on exit."""
+    """Yield the server's (host, port) once it accepts TCP connections; terminate the process on exit.
+
+    SIGTERM skips that exit unless the program handles the signal, as ``pimm.World`` and ``sigterm_calls`` do.
+    """
     with _reserved_port() as port:
         proc = spawn(host, port)
         try:

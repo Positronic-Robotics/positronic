@@ -1,4 +1,4 @@
-"""`positronic eval status|list|cancel|catalog|download`: reading back what the platform did, over a stub transport.
+"""`positronic eval status|list|cancel|station|catalog|download`: a run on the platform, over a stub transport.
 
 The gateway plumbing every command shares — the key, the URL, a refusal — is checked here, on the
 commands that require a key.
@@ -6,16 +6,27 @@ commands that require a key.
 
 import json
 from collections.abc import Callable
+from datetime import timedelta
 
 import httpx
 import pytest
 from platform_client import routes
-from platform_client.catalog import EvalListResponse, EvalSummary, TaskListResponse, TaskSummary
+from platform_client.billing import CREDIT_SCALE, Charge
+from platform_client.catalog import (
+    EmbodimentListResponse,
+    EmbodimentSummary,
+    EvalListResponse,
+    EvalSummary,
+    StationSummary,
+    TaskListResponse,
+    TaskSummary,
+)
 from platform_client.client import PlatformClient
-from platform_client.enums import ErrorCode, ReasonCode, RigShape, SubmissionStatus
+from platform_client.enums import ErrorCode, Executor, ReasonCode, RigShape, StationName, SubmissionStatus
 from platform_client.ids import SubmissionId
-from platform_client.requests import CancelRequest
+from platform_client.requests import CancelRequest, StationRequest
 from platform_client.responses import (
+    SUMMARY_FIELD,
     ArtifactEntry,
     ArtifactListResponse,
     ArtifactRefs,
@@ -28,10 +39,12 @@ from platform_client.responses import (
     EvalView,
     FinishedSubmissionView,
     PendingSubmissionView,
+    Phase,
     PlanOutcome,
     ReplayLink,
     ReportLink,
     Scores,
+    StationResponse,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
@@ -45,7 +58,16 @@ from positronic.cli import _internal_main
 from positronic.cli.account import gateway as gateway_module
 from positronic.cli.account.gateway import CommandFailed, Fault
 from positronic.cli.conftest import BASE, ID, KEY, SUBMISSION, USER, WHEN, StubPlatform, refusal
-from positronic.cli.eval.submissions import LINKS_FILE, CatalogView, cancel, catalog, download, list_submissions, status
+from positronic.cli.eval.submissions import (
+    LINKS_FILE,
+    CatalogView,
+    cancel,
+    catalog,
+    download,
+    list_submissions,
+    set_station,
+    status,
+)
 
 PENDING = PendingSubmissionView(id=SUBMISSION, received_at=WHEN, queued_at=WHEN, queue_position=3)
 PARTIAL = ErroredSubmissionView(
@@ -76,6 +98,16 @@ def test_status_prints_the_fields_of_the_variant_it_got(platform, run_command, c
     assert [line for line in out[1:] if line.startswith(('  id:', '  status:'))] == []
 
 
+def test_status_prints_the_station_of_a_plan(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer(BlockedSubmissionView(id=SUBMISSION, reason='the rig is not ready', station=StationName('bench-b')))
+
+    run_command(status, id=ID)
+
+    assert '  station: bench-b' in capsys.readouterr().out.splitlines()
+
+
 def test_status_prints_the_score_of_a_failed_run_over_the_episodes_that_closed(platform, run_command, capsys):
     platform.answer(PARTIAL)
 
@@ -96,6 +128,7 @@ def test_status_prints_no_score_for_a_failed_run_that_published_no_episodes(plat
         f'submission {ID} errored',
         '  resolved: None',
         '  resumes: None',
+        '  station: None',
         '  reason_code: policy_oom',
         '  reason: out of memory',
         '  started_at: None',
@@ -128,6 +161,90 @@ def _row(id: str = ID, **fields) -> SubmissionListRow:
     return SubmissionListRow(
         id=SubmissionId.parse(id), user_id=USER, status=SubmissionStatus.running, received_at=WHEN, **fields
     )
+
+
+@pytest.mark.parametrize(
+    ('phase', 'text'),
+    [
+        (Phase(name='queued', queue_position=3), 'queued, 3 in the queue'),
+        (Phase(name='awaiting_labels', awaiting_label=4), 'awaiting_labels, 4 episodes wait for a label'),
+        (Phase(name='scoring'), 'scoring'),
+    ],
+)
+def test_status_prints_the_phase_the_filer_and_the_credits(
+    platform: StubPlatform,
+    run_command: Callable[..., object],
+    capsys: pytest.CaptureFixture[str],
+    phase: Phase,
+    text: str,
+):
+    charge = Charge(held_units=2 * CREDIT_SCALE, charged_units=3 * CREDIT_SCALE // 2)
+    summary = _row(phase=phase, filed_by='A Person', charge=charge)
+    platform.answer(PENDING.model_copy(update={SUMMARY_FIELD: summary}))
+    run_command(status, id=ID)
+    out = capsys.readouterr().out.splitlines()
+    assert out[-3:] == [f'  Phase: {text}', '  Filed by: A Person', '  Credits: 1.50 charged, 2.00 on hold']
+
+
+def test_list_asks_for_each_filter_and_the_order_on_every_page(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    newer, older = _row('2f', alias='Demo 2', kind=Executor.rig), _row('1f', alias='my demo', kind=Executor.rig)
+    platform.answer_in_turn(
+        routes.SUBMISSIONS_LIST,
+        [
+            (SubmissionListResponse(submissions=[newer], next=newer.id), 200),
+            (SubmissionListResponse(submissions=[older]), 200),
+        ],
+    )
+
+    run_command(list_submissions, search='demo', status=('running', 'blocked'), kind='rig', newest_first=True)
+
+    asked = [
+        ('order', 'newest_first'),
+        ('search', 'demo'),
+        ('status', 'running'),
+        ('status', 'blocked'),
+        ('kind', 'rig'),
+    ]
+    for sent in platform.sent:
+        assert sorted(item for item in sent.url.params.multi_items() if item[0] != 'after') == sorted(asked)
+    printed = capsys.readouterr()
+    assert (len(printed.out.splitlines()), printed.err) == (2, '')
+
+
+@pytest.mark.parametrize('flags', [{'status': 'blocked'}, {'kind': 'sim'}, {'newest_first': True}])
+def test_list_refuses_a_platform_that_ignores_what_it_asks_for(
+    platform: StubPlatform, run_command: Callable[..., object], flags: dict[str, object]
+):
+    later = _row('2f')
+    later.received_at = WHEN + timedelta(days=1)
+    platform.answer(SubmissionListResponse(submissions=[_row('1f'), later]))
+    with pytest.raises(CommandFailed, match='not available: this platform does not') as refused:
+        run_command(list_submissions, **flags)
+    assert refused.value.fault is Fault.PLATFORM
+
+
+def test_list_notes_a_run_that_does_not_show_the_text_of_the_search(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer(SubmissionListResponse(submissions=[_row(alias='other')]))
+    run_command(list_submissions, search='demo')
+    printed = capsys.readouterr()
+    assert len(printed.out.splitlines()) == 1
+    assert 'too old to search' in printed.err
+
+
+@pytest.mark.parametrize(
+    'flags', [{'search': 2026}, {'status': 'done'}, {'status': 7}, {'kind': 'robot'}, {'newest_first': 'no'}]
+)
+def test_list_refuses_a_filter_that_it_cannot_read_before_any_call(
+    platform: StubPlatform, run_command: Callable[..., object], flags: dict[str, object]
+):
+    with pytest.raises(CommandFailed, match=next(iter(flags)).replace('_', '-')) as refused:
+        run_command(list_submissions, **flags)
+    assert refused.value.fault is Fault.USAGE
+    assert platform.sent == []
 
 
 def test_status_prints_what_a_blocked_run_waits_on(platform, run_command, capsys):
@@ -235,6 +352,25 @@ def test_list_prints_the_success_of_a_run_and_its_change(
     ]
 
 
+CONSOLE_URL = f'https://console.example/requests/{ID}'
+
+
+def test_list_and_status_print_the_console_address_of_a_run(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    row = _row(console_url=CONSOLE_URL)
+    platform.answer_by_route({
+        routes.SUBMISSIONS_LIST: (SubmissionListResponse(submissions=[row]), 200),
+        routes.SUBMISSIONS_GET: (BlockedSubmissionView(id=SUBMISSION, summary=row), 200),
+    })
+
+    run_command(list_submissions)
+    assert capsys.readouterr().out.splitlines() == [f'submission {ID} 2026-03-04 05:06 running {CONSOLE_URL}']
+
+    run_command(status, id=ID)
+    assert capsys.readouterr().out.splitlines()[-1] == f'  Console: {CONSOLE_URL}'
+
+
 def test_status_prints_the_success_and_the_change_of_its_row_in_the_list(
     platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
 ):
@@ -283,51 +419,123 @@ EVAL = EvalSummary(id=EvalRef('fake.smoke'), embodiment='franka', tasks=['a'], c
 TASK = TaskSummary(id=TaskRef('eight-spoons-into-grey-tote'), embodiments=[RigShape.franka], task='spoons')
 EVALS_ANSWER = (EvalListResponse(evals=[EVAL]), 200)
 TASKS_ANSWER = (TaskListResponse(tasks=[TASK]), 200)
+STATION = StationSummary(id=StationName('bench-b'), title='Bench B', description='By the window', paused=False)
+EMBODIMENT = EmbodimentSummary(
+    id=RigShape.yam_d405, arms=RigShape.yam, title='Bimanual YAM', description='Two 6-joint arms', stations=[STATION]
+)
+EMBODIMENTS_ANSWER = (EmbodimentListResponse(embodiments=[EMBODIMENT]), 200)
 IN_NO_ORG = (refusal(ErrorCode.forbidden, 'this key belongs to no org'), 403)
+CATALOG_ANSWERS = {
+    routes.CATALOG_EVALS: EVALS_ANSWER,
+    routes.CATALOG_TASKS: TASKS_ANSWER,
+    routes.CATALOG_EMBODIMENTS: EMBODIMENTS_ANSWER,
+}
+CATALOG_IN_NO_ORG = {**CATALOG_ANSWERS, routes.CATALOG_TASKS: IN_NO_ORG, routes.CATALOG_EMBODIMENTS: IN_NO_ORG}
+IN_NO_ORG_LINES = ['tasks: forbidden: this key belongs to no org', 'embodiments: forbidden: this key belongs to no org']
 
 
-def test_catalog_prints_the_evals_where_the_key_belongs_to_no_org(platform, run_command, capsys):
-    platform.answer_by_route({routes.CATALOG_EVALS: EVALS_ANSWER, routes.CATALOG_TASKS: IN_NO_ORG})
+def test_catalog_prints_the_evals_where_the_key_belongs_to_no_org(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer_by_route(CATALOG_IN_NO_ORG)
 
     run_command(catalog)
 
     out, err = capsys.readouterr()
     assert EvalListResponse.model_validate_json(out).evals == [EVAL]
-    assert err.strip() == 'tasks: forbidden: this key belongs to no org'
+    assert err.splitlines() == IN_NO_ORG_LINES
 
 
-def test_catalog_prints_what_the_key_may_name(platform, run_command, capsys):
+def test_catalog_prints_what_the_key_may_name(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
     two_arm = TaskSummary(id=TaskRef('fold-the-towel'), embodiments=[RigShape.yam], task='towel')
     tasks = TaskListResponse(tasks=[TASK, two_arm])
-    platform.answer_by_route({routes.CATALOG_EVALS: EVALS_ANSWER, routes.CATALOG_TASKS: (tasks, 200)})
+    platform.answer_by_route({**CATALOG_ANSWERS, routes.CATALOG_TASKS: (tasks, 200)})
 
     run_command(catalog)
 
-    assert platform.request.url.path == routes.CATALOG_TASKS
     decoder = json.JSONDecoder()
     out = capsys.readouterr().out
     evals, end = decoder.raw_decode(out)
-    printed_tasks, _ = decoder.raw_decode(out[end:].lstrip())
+    out = out[end:].lstrip()
+    printed_tasks, end = decoder.raw_decode(out)
+    embodiments = EmbodimentListResponse.model_validate_json(out[end:])
     assert EvalListResponse.model_validate(evals).evals == [EVAL]
     assert [task['embodiments'] for task in printed_tasks['tasks']] == [['franka'], ['yam']]
+    assert embodiments.embodiments == [EMBODIMENT]
 
 
-def test_catalog_json_prints_the_evals_and_the_tasks_as_one_value(platform, run_command, capsys):
-    platform.answer_by_route({routes.CATALOG_EVALS: EVALS_ANSWER, routes.CATALOG_TASKS: TASKS_ANSWER})
-
-    run_command(catalog, json=True)
-
-    assert CatalogView.model_validate_json(capsys.readouterr().out) == CatalogView(evals=[EVAL], tasks=[TASK])
-
-
-def test_catalog_json_prints_null_tasks_where_the_key_belongs_to_no_org(platform, run_command, capsys):
-    platform.answer_by_route({routes.CATALOG_EVALS: EVALS_ANSWER, routes.CATALOG_TASKS: IN_NO_ORG})
+def test_catalog_json_prints_every_list_as_one_value(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer_by_route(CATALOG_ANSWERS)
 
     run_command(catalog, json=True)
 
     out, err = capsys.readouterr()
-    assert CatalogView.model_validate_json(out) == CatalogView(evals=[EVAL], tasks=None)
-    assert err.strip() == 'tasks: forbidden: this key belongs to no org'
+    assert CatalogView.model_validate_json(out) == CatalogView(evals=[EVAL], tasks=[TASK], embodiments=[EMBODIMENT])
+    assert err == ''
+
+
+def test_catalog_json_prints_null_lists_where_the_key_belongs_to_no_org(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    platform.answer_by_route(CATALOG_IN_NO_ORG)
+
+    run_command(catalog, json=True)
+
+    out, err = capsys.readouterr()
+    assert CatalogView.model_validate_json(out) == CatalogView(evals=[EVAL], tasks=None, embodiments=None)
+    assert err.splitlines() == IN_NO_ORG_LINES
+
+
+# What a web framework answers for a path that it does not serve: no envelope of the platform.
+NO_SUCH_ROUTE = ({'detail': 'Not Found'}, 404)
+NOT_FOUND_ENVELOPE = (refusal(ErrorCode.not_found, 'no such route'), 404)
+
+
+@pytest.mark.parametrize('no_route', [NO_SUCH_ROUTE, NOT_FOUND_ENVELOPE], ids=['no-envelope', 'envelope'])
+def test_catalog_prints_the_rest_where_the_platform_has_no_embodiment_list(
+    platform: StubPlatform,
+    run_command: Callable[..., object],
+    capsys: pytest.CaptureFixture[str],
+    no_route: tuple[dict, int],
+):
+    platform.answer_by_route({**CATALOG_ANSWERS, routes.CATALOG_EMBODIMENTS: no_route})
+
+    run_command(catalog, json=True)
+
+    out, err = capsys.readouterr()
+    assert CatalogView.model_validate_json(out) == CatalogView(evals=[EVAL], tasks=[TASK], embodiments=None)
+    assert err.splitlines() == ['embodiments: not available: this platform does not list them']
+
+
+def test_catalog_says_that_the_platform_does_not_list_the_stations(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    listed = EmbodimentListResponse(embodiments=[EMBODIMENT]).model_dump(mode='json')
+    del listed['embodiments'][0]['stations']
+    platform.answer_by_route({**CATALOG_ANSWERS, routes.CATALOG_EMBODIMENTS: (listed, 200)})
+
+    run_command(catalog, json=True)
+
+    out, err = capsys.readouterr()
+    view = CatalogView.model_validate_json(out)
+    assert view.embodiments is not None and view.embodiments[0].stations is None
+    assert err.splitlines() == ['stations: not available: this platform does not list them']
+
+
+def test_catalog_fails_where_the_platform_fails_to_list_the_embodiments(
+    platform: StubPlatform, run_command: Callable[..., object]
+):
+    failure = (refusal(ErrorCode.internal_error), 500)
+    platform.answer_by_route({**CATALOG_ANSWERS, routes.CATALOG_EMBODIMENTS: failure})
+
+    with pytest.raises(CommandFailed) as caught:
+        run_command(catalog)
+
+    assert caught.value.fault is Fault.PLATFORM
 
 
 def test_cancel_reports_whether_the_quota_came_back(platform, run_command, capsys):
@@ -345,6 +553,64 @@ def test_cancel_reports_a_run_the_platform_does_not_hold(platform, run_command):
 
     with pytest.raises(SystemExit, match='no such submission'):
         run_command(cancel, id=ID)
+
+
+def test_station_sets_the_station_of_a_plan(
+    platform: StubPlatform, run_command: Callable[..., object], capsys: pytest.CaptureFixture[str]
+):
+    answer = StationResponse(id=SUBMISSION, station=StationName('bench-b'))
+    platform.answer(answer)
+
+    run_command(set_station, id=ID, station='bench-b')
+    assert platform.request.url.path == routes.SUBMISSIONS_STATION
+    assert StationRequest.model_validate(platform.body) == StationRequest(id=SUBMISSION, station=StationName('bench-b'))
+    assert capsys.readouterr().out == f'submission {ID} station bench-b\n'
+
+    run_command(set_station, id=ID, station='bench-b', json=True)
+    assert StationResponse.model_validate_json(capsys.readouterr().out) == answer
+
+
+@pytest.mark.parametrize('no_route', [NO_SUCH_ROUTE, NOT_FOUND_ENVELOPE], ids=['no-envelope', 'envelope'])
+def test_station_says_that_the_platform_cannot_change_it(
+    platform: StubPlatform, run_command: Callable[..., object], no_route: tuple[dict, int]
+):
+    platform.answer_by_route({routes.SUBMISSIONS_STATION: no_route, routes.SUBMISSIONS_GET: (PENDING, 200)})
+
+    with pytest.raises(CommandFailed, match='station: not available: this platform does not change') as caught:
+        run_command(set_station, id=ID, station='bench-b')
+
+    assert caught.value.fault is Fault.PLATFORM
+
+
+def test_station_reports_a_run_the_platform_does_not_hold(platform: StubPlatform, run_command: Callable[..., object]):
+    platform.answer_by_route({routes.SUBMISSIONS_STATION: NO_SUBMISSION, routes.SUBMISSIONS_GET: NO_SUBMISSION})
+
+    with pytest.raises(CommandFailed, match='no such submission') as caught:
+        run_command(set_station, id=ID, station='bench-b')
+
+    assert caught.value.fault is Fault.CALLER
+
+
+def test_station_prints_the_stations_on_offer_where_the_platform_refuses_one(
+    platform: StubPlatform, run_command: Callable[..., object]
+):
+    platform.answer(refusal(ErrorCode.bad_request, 'no such station', stations=['bench-a']), status=400)
+
+    with pytest.raises(CommandFailed, match=r'(?s)no such station.*stations: \["bench-a"\]') as caught:
+        run_command(set_station, id=ID, station='bench-b')
+
+    assert caught.value.fault is Fault.CALLER
+
+
+@pytest.mark.parametrize('name', [True, 7, '', 'two words'])
+def test_station_refuses_a_value_that_is_no_name_before_any_call(
+    platform: StubPlatform, run_command: Callable[..., object], name: object
+):
+    with pytest.raises(CommandFailed, match='station name') as caught:
+        run_command(set_station, id=ID, station=name)
+
+    assert caught.value.fault is Fault.USAGE
+    assert platform.sent == []
 
 
 def test_a_refusal_that_is_not_a_missing_record_is_not_read_as_the_other_kind(platform, run_command):

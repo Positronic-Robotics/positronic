@@ -13,6 +13,7 @@ import pytest
 from positronic import geom, keys
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
+from positronic.cfg.eval.real import yam as yam_eval
 from positronic.cfg.eval.real.bimanual import bimanual_trials
 from positronic.cfg.hardware import camera, gripper, roboarm
 from positronic.dataset.episode import _is_valid_static_value
@@ -231,6 +232,38 @@ def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_the_model_and
     }
 
 
+def test_the_four_camera_yambox_eval_records_and_readies_the_fourth_camera_and_the_policy_does_not_observe_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fourth = keys.EXTERIOR_IMAGE_2
+    for serial_env, serial in (*D405_SERIALS.values(), (camera.YAM_FOURTH_D405_SERIAL_ENV, '44')):
+        monkeypatch.setenv(serial_env, serial)
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+
+    built = yam_eval.bimanual_yambox_d405_4cam.instantiate()
+
+    assert set(built.privileged) == {fourth}
+    source = built.privileged[fourth].owner
+    assert isinstance(source, LinuxVideo)
+    assert source.device_path == camera.D405_COLOR_DEVICE.format(serial='44')
+    assert source in built.embodiment.control_systems
+    assert built.embodiment.ready_handlers[fourth] is source.ready
+    assert {name for name in built.embodiment.observations if keys.is_camera(name)} == set(D405_SERIALS)
+    assert built.embodiment.static_meta[CAMERAS][fourth] == source.meta
+    assert set(built.embodiment.static_meta[CAMERAS]) == {*D405_SERIALS, fourth}
+
+
+def test_a_recorded_camera_of_the_yam_eval_with_the_name_of_an_observed_camera_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+    cameras = {keys.EXTERIOR_IMAGE: SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={})}
+    rig = embodiment.yam_bimanual.override(cameras=cameras)
+
+    with pytest.raises(ValueError, match=keys.EXTERIOR_IMAGE):
+        yam_eval.bimanual.override(embodiment=rig, recorded_cameras=cameras).instantiate()
+
+
 def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records_where_each_arm_stands(monkeypatch):
     arms = {}
 
@@ -310,6 +343,40 @@ def test_each_yam_arm_stops_at_the_heat_limits_of_its_config(monkeypatch: pytest
     expected = yam_heat.HeatLimits(rotor_stop_c=80.0, mos_stop_c=110.0, resume_c=55.0)
     assert limits == {'can0': expected, 'can1': expected, 'can2': expected}
     assert roboarm.yam_heat_limits.instantiate() == yam_heat.DEFAULT_HEAT_LIMITS
+
+
+def test_the_config_of_a_yam_rig_turns_the_self_collision_clip_of_each_arm_off(monkeypatch: pytest.MonkeyPatch):
+    clips: dict[str, bool] = {}
+
+    def robot(channel: str, *, clip_self_collision: bool, **_: object) -> MagicMock:
+        clips[channel] = clip_self_collision
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    embodiment.yam_bimanual.override(cameras={}).instantiate()
+    roboarm.yam.override(channel='can2').instantiate()
+    assert clips == {'can0': True, 'can1': True, 'can2': True}
+
+    embodiment.yam_bimanual.override(cameras={}, clip_self_collision=False).instantiate()
+    roboarm.yam.override(channel='can2', clip_self_collision=False).instantiate()
+    assert clips == {'can0': False, 'can1': False, 'can2': False}
+
+
+def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_the_sides_of_its_box(monkeypatch: pytest.MonkeyPatch):
+    slides: dict[str, tuple[bool, float | None]] = {}
+
+    def robot(channel: str, *, slide_along_sides: bool, slide_approach_per_s: float | None, **_: object) -> MagicMock:
+        slides[channel] = (slide_along_sides, slide_approach_per_s)
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    embodiment.yam_bimanual.override(cameras={}).instantiate()
+    roboarm.yam.override(channel='can2').instantiate()
+    assert slides == dict.fromkeys(('can0', 'can1', 'can2'), (False, None))
+
+    embodiment.yam_bimanual.override(cameras={}, slide_along_sides=True, slide_approach_per_s=3.0).instantiate()
+    roboarm.yam.override(channel='can2', slide_along_sides=True, slide_approach_per_s=3.0).instantiate()
+    assert slides == dict.fromkeys(('can0', 'can1', 'can2'), (True, 3.0))
 
 
 def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
@@ -529,6 +596,9 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
+            clip_self_collision=True,
+            slide_along_sides=False,
+            slide_approach_per_s=None,
             heat_limits=MagicMock(),
             stream=MagicMock(),
             motion=MagicMock(),
@@ -536,8 +606,8 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             attachments=(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(
-            '192.168.1.4',
             '192.168.1.5',
+            '192.168.1.4',
             mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),
             guard=dict.fromkeys(keys.BIMANUAL_ARMS),
             park_after_idle_s=None,

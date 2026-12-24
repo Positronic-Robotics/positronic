@@ -42,6 +42,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_e
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
 from positronic.policy.codecs import SetControlMode
+from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
 
 from .client import Endpoint
@@ -628,35 +629,35 @@ class LLMPolicy(Policy):
             conversation = Conversation(self, runtime.set_metadata)
             obs = yield
             while True:
-                messages = conversation.request(obs, runtime.time_ns)
+                messages = conversation.request(obs, obs[OBS.TIME_NS])
                 if isinstance(messages, PolicyEnd):
                     return messages
                 answer = runtime.submit(client.request, messages, self.tools)
-                obs = yield Step({}, runtime.time_ns)
+                obs = yield Step({}, obs[OBS.TIME_NS])
                 while not answer.done():
-                    obs = yield Step({}, runtime.time_ns)
+                    obs = yield Step({}, obs[OBS.TIME_NS])
                 decision = conversation.respond(answer.result())
                 if decision is None:
                     continue
-                parts = conversation.accept(*decision, obs, runtime.time_ns)
+                parts = conversation.accept(*decision, obs, obs[OBS.TIME_NS])
                 if isinstance(parts, PolicyEnd):
                     return parts
                 chunk = [command for part in parts for command in part]
                 # A late step combines overdue commands, but never past the end of a part: each waypoint and
                 # each gripper hold reaches the robot.
                 part_ends = set(itertools.accumulate(map(len, parts[:-1])))
-                started_ns, index = runtime.time_ns, 0
+                started_ns, index = obs[OBS.TIME_NS], 0
                 end_ns = started_ns + round((len(chunk) + 1) / self.motion.fps * 1e9)
-                while index < len(chunk) or runtime.time_ns < end_ns:
+                while index < len(chunk) or obs[OBS.TIME_NS] < end_ns:
                     due_ns = started_ns + round((index + 1) / self.motion.fps * 1e9)
                     commands = {}
-                    while index < len(chunk) and runtime.time_ns >= due_ns:
+                    while index < len(chunk) and obs[OBS.TIME_NS] >= due_ns:
                         commands.update(chunk[index])
                         index += 1
                         if index in part_ends:
                             # A late part end delays the rest of the path, so each later part keeps its duration.
-                            started_ns += runtime.time_ns - due_ns
-                            end_ns += runtime.time_ns - due_ns
+                            started_ns += obs[OBS.TIME_NS] - due_ns
+                            end_ns += obs[OBS.TIME_NS] - due_ns
                             due_ns = started_ns + round((index + 1) / self.motion.fps * 1e9)
                             break
                         due_ns = started_ns + round((index + 1) / self.motion.fps * 1e9)

@@ -1,7 +1,6 @@
 import errno
 import logging
 import os
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,10 +11,11 @@ from pydantic import TypeAdapter
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
-from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAMERA_MATRIX, CAPTURE_TIME, EYE_SIZE, HANDOFF_TIME, StereoSource, ZedDriver
+from positronic import keys
+from positronic.drivers.camera import CAMERA_MATRIX, EYE_SIZE, CameraFrame, StereoSource, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
+    BufferFlag,  # pyright: ignore[reportAttributeAccessIssue]
     Device,  # pyright: ignore[reportAttributeAccessIssue]
     Frame,  # pyright: ignore[reportAttributeAccessIssue]
     PixelFormat,  # pyright: ignore[reportAttributeAccessIssue]
@@ -48,10 +48,8 @@ from positronic.drivers.camera.zed_calibration import (
     yuyv_to_yuv,
 )
 from positronic.drivers.camera.zed_isp import GAMMA_PRESETS, ZedRegisters
+from positronic.drivers.camera.zed_shifted_rows import unshifted_rows
 from positronic.drivers.faults import DeviceFault
-
-with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
-    from linuxpy.video.device import BufferFlag  # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +153,8 @@ def video_node(serial: int) -> Path:
 class ZedUvcMeta:
     """What shapes each image of a `ZedUvcCamera`: the model of the camera, its stream, its image settings, the factory
     calibration, the rectification with the camera matrix of the image, the colour conversion and the host sharpening.
-    The model is None where the config does not name it."""
+    The model is None where the config does not name it. The size of the right view is None where the driver sends no
+    right view."""
 
     driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
     model: str | None
@@ -167,9 +166,12 @@ class ZedUvcMeta:
     calibration: StereoCalibration
     rectification: Rectification
     camera_matrix: Array
+    # The distance between the two lenses, in metres
+    baseline: float
     colour: YuvToRgb
     sharpening: float
     border_rgb: tuple[int, int, int]
+    right_size: tuple[int, int] | None
 
 
 class ZedUvcCamera(V4l2Camera, StereoSource):
@@ -184,6 +186,10 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
     camera has.
     The driver sharpens the RGB image with the kernel of ``sharpening``, as `SDK_SHARPENING` states. 0 turns it off.
     ``model`` is the model of the camera, and None names no model.
+
+    With a ``right_size``, a width and a height, each frame is a `CameraFrame`: the left image and, as the output
+    `keys.RIGHT_VIEW`, the rectified right image of the same grab at ``right_size``, with the pixel grid of
+    `rectification_maps` at that size. None sends the left image alone.
     """
 
     def __init__(
@@ -199,10 +205,13 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         gamma_preset: int | None = SDK_GAMMA_PRESET,
         border_rgb: tuple[int, int, int] = BORDER_RGB,
         model: str | None = None,
+        right_size: tuple[int, int] | None = None,
     ):
         if gamma_preset is not None and not 1 <= gamma_preset <= len(GAMMA_PRESETS):
             raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {gamma_preset}')
         width, height = resolution.size
+        if right_size is not None and not (1 <= right_size[0] <= width and 1 <= right_size[1] <= height):
+            raise ValueError(f'right_size is {right_size}. Set a width of 1 to {width} and a height of 1 to {height}.')
         super().__init__(f'ZED {serial}', 2 * width, height, fps, 'YUYV', controls, buffers=ZED_BUFFERS)
         self.serial = serial
         self.model = model
@@ -214,13 +223,19 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         self.colour = colour
         self.sharpening = sharpening
         self.border_rgb = border_rgb
+        self.right_size = right_size
+        self._camera_frame: CameraFrame | None = None
+        # The `unshifted_rows` of the last frame that made an image
+        self._last_rows: np.ndarray | None = None
         self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
         self._stereo_adapter: NumpySMAdapter | None = None
-        # Built in `run`, so the instance stays small to pickle. The right maps only while `stereo` is bound.
+        # Built in `run`, so the instance stays small to pickle. The right maps only while `stereo` is bound, and the
+        # maps of the right view only with a `right_size`.
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
         self._right_maps: tuple[np.ndarray, np.ndarray] | None = None
+        self._right_view_maps: tuple[np.ndarray, np.ndarray] | None = None
         self._yuv_to_rgb = colour.affine()
         self._sharpening_kernel = np.array(
             [[0, -sharpening, 0], [-sharpening, 1 + 4 * sharpening, -sharpening], [0, -sharpening, 0]], np.float32
@@ -241,9 +256,11 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
             calibration=self.calibration,
             rectification=self.rectification,
             camera_matrix=camera_matrix,
+            baseline=float(np.linalg.norm(self.calibration.translation)) / 1000,
             colour=self.colour,
             sharpening=self.sharpening,
             border_rgb=self.border_rgb,
+            right_size=self.right_size,
         )
         return TypeAdapter(ZedUvcMeta).dump_python(meta, mode='json')
 
@@ -257,7 +274,11 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
             ZedRegisters(device.fileno()).set_gamma_preset(self.gamma_preset)
             self._set_control(device, 'gamma', self.gamma_preset)
 
-    def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
+    def _raw(self, frame: Frame) -> np.ndarray:
+        """Both raw eyes of ``frame`` side by side, in YUYV of 2 bytes a pixel."""
+        return np.frombuffer(frame.data, dtype=np.uint8).reshape(self.height, self.width, 2)
+
+    def _images(self, stream: _Stream, frame: Frame) -> list[np.ndarray]:
         if frame.flags & BufferFlag.ERROR:
             # uvcvideo flags a frame that lost USB packets. Such a frame is often short.
             logger.warning('Camera %s sent a frame with the error flag; dropping it', self.label)
@@ -272,26 +293,27 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
                 self.height,
             )
             return []
-        return super()._images(stream, frame)
-
-    def _frame_time(self, frame) -> pimm.Time:
-        """The start of the exposure of ``frame``, and the hand-off now, both on the host's monotonic clock.
-
-        uvcvideo stamps each frame at the start of its exposure, on the monotonic clock.
-        """
-        stamp = frame.buff.timestamp
-        capture_ns = stamp.secs * 1_000_000_000 + stamp.usecs * 1_000
-        return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: time.monotonic_ns()})
+        if not any(frame.data[: 2 * self.width]):
+            # After a frame that lost USB data, a ZED can send a frame of full size with no error flag: zero bytes fill
+            # its start, and the rest is shifted. No row of a picture is all zero bytes, because grey chroma is 128.
+            logger.warning('Camera %s sent a torn frame; dropping it', self.label)
+            return []
+        images = super()._images(stream, frame)
+        if images:
+            luma = self._raw(frame)[:, : self.width // 2, 0]
+            self._last_rows = unshifted_rows(luma, self._last_rows)
+            if self._last_rows is None:
+                logger.warning('Camera %s sent a frame with shifted rows; dropping it', self.label)
+                return []
+        return images
 
     def _hold(self, error: DeviceFault) -> DeviceFault:
         self.stereo.emit(error)
         return super()._hold(error)
 
-    def _rectified_rgb(self, yuyv: np.ndarray, maps: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
-        """The sharpened RGB image of the raw YUYV image of one sensor, rectified with ``maps``."""
-        yuv = cv2.remap(
-            yuyv_to_yuv(yuyv), *maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=self._border_yuv
-        )
+    def _rectified_rgb(self, yuv: np.ndarray, maps: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+        """The sharpened RGB image of the YUV image ``yuv`` of one sensor, rectified with ``maps``."""
+        yuv = cv2.remap(yuv, *maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=self._border_yuv)
         rgb = cv2.transform(yuv, self._yuv_to_rgb)
         if self.sharpening == 0:
             return rgb
@@ -299,25 +321,42 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
 
     def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
         assert self._maps is not None, 'a running camera has its maps'
-        return self._rectified_rgb(image[:, : self.width // 2], self._maps)
+        return self._rectified_rgb(yuyv_to_yuv(image[:, : self.width // 2]), self._maps)
+
+    def _right_yuv(self, frame: Frame) -> np.ndarray:
+        return yuyv_to_yuv(self._raw(frame)[:, self.width // 2 :])
+
+    def _frame_with_right_view(self, left: np.ndarray, frame: Frame, right_size: tuple[int, int]) -> CameraFrame:
+        """The ``left`` image of the raw ``frame``, with its rectified right image in RGB at ``right_size``."""
+        assert self._right_view_maps is not None, 'a running camera has its maps'
+        # A remap to fewer pixels than its source has skips source pixels, so the shrink comes first.
+        small = cv2.resize(self._right_yuv(frame), right_size, interpolation=cv2.INTER_AREA)
+        right = self._rectified_rgb(small, self._right_view_maps)
+        self._camera_frame = CameraFrame.lazy_init_outputs(left, {keys.RIGHT_VIEW: right}, self._camera_frame)
+        return self._camera_frame
 
     def _send(self, image: np.ndarray, frame: Frame) -> None:
-        super()._send(image, frame)
+        if self.right_size is None:
+            super()._send(image, frame)
+        else:
+            message = self._frame_with_right_view(image, frame, self.right_size)
+            self.frame.emit(message, time=self._frame_time(frame))
         if self._right_maps is None or not self.stereo_on.value:
             return
         eye_width = self.width // 2
-        raw = np.frombuffer(frame.data, dtype=np.uint8).reshape(self.height, self.width, 2)
         if self._stereo_adapter is None:
             self._stereo_adapter = NumpySMAdapter((self.height, self.width, 3), np.dtype(np.uint8))
         pair = self._stereo_adapter.array
         pair[:, :eye_width] = image
-        pair[:, eye_width:] = self._rectified_rgb(raw[:, eye_width:], self._right_maps)
+        pair[:, eye_width:] = self._rectified_rgb(self._right_yuv(frame), self._right_maps)
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(frame))
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
         self._maps = rectification_maps(self.calibration, self.rectification)
         if self.stereo.num_bound > 0:
             self._right_maps = rectification_maps(self.calibration, self.rectification, Eye.RIGHT)
+        if self.right_size is not None:
+            self._right_view_maps = rectification_maps(self.calibration, self.rectification, Eye.RIGHT, self.right_size)
         _, camera_matrix = rectified(self.calibration, self.rectification)
         self.stereo_meta.emit({CAMERA_MATRIX: camera_matrix.tolist(), EYE_SIZE: list(self.calibration.resolution.size)})
         yield from super().run(should_stop, clock)
