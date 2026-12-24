@@ -243,7 +243,7 @@ class YamboxTwin:
         )
 
     @staticmethod
-    def _open_fully(spec: mj.MjSpec, finger_open: float) -> None:
+    def _set_finger_travel_limits(spec: mj.MjSpec, finger_open: float) -> None:
         """Set the travel limit of each finger joint and its actuator to ``finger_open``."""
         # The upstream arm model stops the finger joints at 37.5 mm and their actuator at 41 mm.
         for side in SIDES:
@@ -307,7 +307,7 @@ class YamboxTwin:
         if robot_config.stand_height != -floor_z:
             raise ValueError(f'the stand height {robot_config.stand_height} must reach the floor at {floor_z}')
         yam_rig.RigYamRobot.add_robot_to_scene(robot_config, spec, PREFIX, pos=[0.0, 0.0, floor_z], quat=[1, 0, 0, 0])
-        self._open_fully(spec, finger_open)
+        self._set_finger_travel_limits(spec, finger_open)
         self._add_table(spec, layout['table'])
         for wall in layout['walls']:
             spec.worldbody.add_geom(

@@ -33,7 +33,13 @@ def _probe(layout: dict, rig: yam_rig.RigYamRobotConfig, finger_open: float) -> 
     twin.reset(_HOME, dict.fromkeys(yambox_twin.SIDES, 0.0))
     twin.act(dict.fromkeys(yambox_twin.SIDES, _HOME), dict.fromkeys(yambox_twin.SIDES, finger_open))
     twin.step(_steps(_OPEN_S))
-    opened = {side: twin.finger_travel(side) for side in yambox_twin.SIDES}
+    opened = {
+        side: [
+            abs(float(twin.data.joint(f'{yambox_twin.PREFIX}{side}_{finger}_finger').qpos[0]))
+            for finger in ('left', 'right')
+        ]
+        for side in yambox_twin.SIDES
+    }
     twin.reset(_HOME, dict.fromkeys(yambox_twin.SIDES, 0.03))
     start = {bottle: twin.bottle_center(bottle) for bottle in twin.bottles}
     at_reset = {'items': twin.items_in_tote(), 'success': twin.success()}

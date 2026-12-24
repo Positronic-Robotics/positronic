@@ -49,7 +49,7 @@ def test_the_three_bottle_layouts_are_in_the_assets() -> None:
 @pytest.mark.parametrize('layout', [p.stem for p in _LAYOUTS])
 def test_each_hand_opens_as_wide_as_on_the_rig(probe: dict[str, Any], layout: str) -> None:
     for side in keys.BIMANUAL_ARMS:
-        assert probe[layout]['opened'][side] == pytest.approx(yam_spec.FINGER_OPEN, abs=5e-4)
+        assert probe[layout]['opened'][side] == pytest.approx([yam_spec.FINGER_OPEN] * 2, abs=5e-4)
 
 
 @pytest.mark.parametrize('layout', [p.stem for p in _LAYOUTS])
