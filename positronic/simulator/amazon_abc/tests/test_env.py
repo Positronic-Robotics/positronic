@@ -600,6 +600,26 @@ def test_a_finite_joint_target_at_the_joint_limit_is_stepped(env, scene):
     np.testing.assert_allclose(left[: mapping.ARM_JOINTS], limit)
 
 
+def test_each_gripper_opens_in_proportion_to_its_grip_target(env: Any, scene: _FakeScene):
+    env.reset(_TOKEN)
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+    hold = {protocol.COMMAND_TYPE: protocol.HOLD}
+
+    opened = []
+    for grip in sweep:
+        env.step({
+            0: {
+                protocol.arm_channel(channel, arm): value
+                for arm in mapping.ARMS
+                for channel, value in ((protocol.ROBOT_COMMAND, hold), (protocol.TARGET_GRIP, float(grip)))
+            }
+        })
+        opened.append([hand[-1] for hand in np.split(scene.actions[-1], len(mapping.ARMS))])
+
+    np.testing.assert_allclose(opened, np.stack([1.0 - sweep] * len(mapping.ARMS), axis=1), rtol=0, atol=1e-6)
+
+
 def test_a_grip_target_that_is_not_finite_holds_the_grippers_measured_width(env, scene):
     scene.apertures = {'left': 0.6, 'right': 0.1}
     env.reset(_TOKEN)
