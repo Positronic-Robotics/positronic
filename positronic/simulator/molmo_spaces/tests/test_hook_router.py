@@ -50,10 +50,12 @@ class _Spawns:
     def __init__(self) -> None:
         self.processes: list[subprocess.Popen] = []
         self.script = _SERVE_PID
+        self.hook_files: list[mapping.HookFile | None] = []
 
-    def __call__(self, host: str, port: int) -> subprocess.Popen:
+    def __call__(self, hook_file: mapping.HookFile | None, host: str, port: int) -> subprocess.Popen:
         process = subprocess.Popen([sys.executable, '-c', self.script, str(port)])
         self.processes.append(process)
+        self.hook_files.append(hook_file)
         return process
 
 
@@ -108,6 +110,7 @@ def test_each_hook_file_runs_in_an_env_server_process_of_its_own(client, spawns,
     pids = [_pid(client, v8), _pid(client, fixed), _pid(client, {}), _pid(client, v8)]
 
     assert pids == [process.pid for process in spawns.processes] + [spawns.processes[0].pid]
+    assert spawns.hook_files == [mapping.HookFile.of(v8), mapping.HookFile.of(fixed), None]
 
 
 def test_a_reset_runs_on_the_env_server_of_its_hook_file_and_each_step_follows_it(client, hook_root):

@@ -1,7 +1,8 @@
 name: YAM harness nightly
 
 # The YAM harness with more cases than the job of a pull request: random commands and chain faults through the YAM
-# driver, judged by the independent Menagerie YAM model.
+# driver, judged by the independent Menagerie YAM model; and more random seeds of the arm-to-arm guard and of the
+# Trossen follow tests.
 on:
   schedule:
     - cron: '30 2 * * *'
@@ -38,11 +39,15 @@ jobs:
         env:
           YAM_HARNESS_CASES: ${{ inputs.cases || '2000' }}
           YAM_PAIR_CASES: ${{ inputs.pair_cases || '200' }}
+          ARM_TO_ARM_SEEDS: '40'
+          TROSSEN_FOLLOW_SEEDS: '12'
         run: >-
           uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
           positronic/drivers/roboarm/tests/test_yam_guard.py
           positronic/drivers/roboarm/tests/test_yam_clearance.py
           positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
+          positronic/drivers/roboarm/tests/test_arm_to_arm.py
+          positronic/drivers/roboarm/tests/test_trossen_follow_lines.py
 
       - name: Write what the judge found in 500 cases of one arm and 200 of two, with no guard and with the guard
         if: always()

@@ -24,7 +24,6 @@ from multiprocessing.connection import Connection
 from multiprocessing.context import BaseContext
 from multiprocessing.managers import SyncManager
 from multiprocessing.process import BaseProcess
-from multiprocessing.synchronize import Lock as LockClass
 from queue import Empty, Queue
 from types import FrameType
 from typing import Any, TypeVar, cast, overload
@@ -91,15 +90,69 @@ class _SharedTime:
     def get(self) -> Time:
         return pickle.loads(memoryview(self._buffer).cast('B')[: self._size.value])
 
-    def set(self, time: Time | None) -> None:
-        if time is None:
-            self._size.value = 0
-            return
+    @staticmethod
+    def pickled(time: Time) -> bytes:
         payload = pickle.dumps(time, protocol=pickle.HIGHEST_PROTOCOL)
         if len(payload) > MAX_PICKLED_TIME_BYTES:
             raise ValueError(f'{time!r} pickles to {len(payload)} bytes; a pipe holds {MAX_PICKLED_TIME_BYTES}')
+        return payload
+
+    def set(self, payload: bytes) -> None:
         memoryview(self._buffer).cast('B')[: len(payload)] = payload
         self._size.value = len(payload)
+
+    def clear(self) -> None:
+        self._size.value = 0
+
+
+_LOCK_RETRY_S = 1e-5
+
+
+class _PipeLock:
+    """The lock of a pipe. A child takes it over from a parent that died with it.
+
+    A process killed while it holds a lock never releases it, so a child of a killed parent could wait forever.
+    """
+
+    def __init__(self, ctx: BaseContext, parent_pid: int):
+        self._lock = ctx.Lock()
+        # A child takes ``_lock`` only while it holds this one, so a child that finds ``_lock`` taken knows that the
+        # parent has it.
+        self._children = ctx.Lock()
+        self._parent_pid = parent_pid
+        self._in_child = False
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._in_child = True
+
+    def __enter__(self) -> None:
+        if not self._in_child:
+            self._lock.acquire()
+            return
+        while not self._try_enter():
+            time.sleep(_LOCK_RETRY_S)
+
+    def _try_enter(self) -> bool:
+        entered = False
+        self._children.acquire()
+        try:
+            entered = self._lock.acquire(block=False)
+            if not entered and _parent_is_gone(self._parent_pid):
+                # The parent can release the lock after the try and then die, so take it if it is free.
+                self._lock.acquire(block=False)
+                entered = True
+            return entered
+        finally:
+            if not entered:
+                self._children.release()
+
+    def __exit__(self, *_: object) -> None:
+        try:
+            self._lock.release()
+        finally:
+            if self._in_child:
+                self._children.release()
 
 
 class MultiprocessEmitter(SignalEmitter[T]):
@@ -118,7 +171,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
         clock: Clock,
         queues: list[deque[bytes]],
         mode_value: ctypes.c_int,
-        lock: LockClass,
+        lock: _PipeLock,
         time_value: _SharedTime,
         up_values: list[ctypes.c_bool],
         error_flags: list[ctypes.c_bool],
@@ -199,9 +252,13 @@ class MultiprocessEmitter(SignalEmitter[T]):
                 'All data instances must have the same buffer size for a given channel.'
             )
 
+        # A time too large for the pipe raises here, before the last frame is touched.
+        pickled_time = _SharedTime.pickled(time)
         with self._lock:
-            # The time goes first: a time too large for the pipe raises before the frame is touched.
-            self._time_value.set(time)
+            # A kill in the copy leaves part of a time or of a frame, which no receiver may take for a new one.
+            for up_value in self._up_values:
+                up_value.value = False
+            self._time_value.set(pickled_time)
             data.set_to_buffer(self._sm.buf)
             for up_value in self._up_values:
                 up_value.value = True
@@ -211,7 +268,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
     def _emit(self, data: T, time: Time):
         if isinstance(data, SignalError):
             with self._lock:
-                self._time_value.set(None)
+                self._time_value.clear()
                 self._emit_queue(data, time)
                 for error_flag in self._error_flags:
                     error_flag.value = True
@@ -257,7 +314,7 @@ class MultiprocessReceiver(SignalReceiver[T]):
         queue: deque[bytes],
         clock: Clock,
         mode_value: ctypes.c_int,
-        lock: LockClass,
+        lock: _PipeLock,
         time_value: _SharedTime,
         up_value: ctypes.c_bool,
         error_flag: ctypes.c_bool,
@@ -352,7 +409,8 @@ class MultiprocessReceiver(SignalReceiver[T]):
                 self._up_value.value = False
                 self._drop_errors()
                 return self._last_shared_message
-            assert self._last_shared_message is not None
+            if self._last_shared_message is None:
+                return None
             return Message(self._last_shared_message.data, self._last_shared_message.time, False)
 
     def _drop_errors(self) -> None:
@@ -1355,7 +1413,7 @@ class World:
         message_queues = [self._manager.deque(maxlen=maxsize or None) for _ in range(num_receivers)]
         sm_queues = [self._manager.Queue() for _ in range(num_receivers)]
         # Every emit and read touches these, and a manager proxy costs a round trip per access.
-        lock = self._mp_ctx.Lock()
+        lock = _PipeLock(self._mp_ctx, os.getpid())
         time_value = _SharedTime(self._mp_ctx)
         up_values = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
         error_flags = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
