@@ -23,6 +23,7 @@ from positronic.drivers.camera import (
     CAMERA_MATRIX,
     CAPTURE_TIME,
     EYE_SIZE,
+    FRAME_NUMBER,
     HANDOFF_TIME,
     CameraFrame,
     linux_video,
@@ -342,6 +343,8 @@ class PixelFormat(enum.Enum):
 
 class BufferFlag(enum.IntFlag):
     ERROR = 0x40
+    TIMESTAMP_MONOTONIC = 0x2000
+    TIMESTAMP_MASK = 0xE000
 
 
 CONTROL_NAMES = (
@@ -382,7 +385,8 @@ class FakeControl:
 class FakeDevice:
     """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high.
 
-    The n-th read carries the n-th of ``flags``, and 0 after them. Its exposure starts n frames after the first.
+    The n-th read carries the n-th of ``flags``, and none after them. Its time is on the monotonic clock, and its
+    exposure starts n frames after the first.
     The reads in ``torn_reads``, counted from 0, send ``frame`` as `_torn_frame` gives it.
     """
 
@@ -431,15 +435,17 @@ class FakeDevice:
         width, height = self.size
         exposed_us = EXPOSED_AT_US + self.reads * FRAME_US
         frame = self._torn_frame() if self.reads in self.torn_reads else self.frame
+        sequence = self.reads
         self.reads += 1
         return types.SimpleNamespace(
             data=frame.tobytes(),
             width=width,
             height=height,
             pixel_format=PixelFormat.YUYV,
-            flags=BufferFlag(self.flags.pop(0) if self.flags else 0),
+            flags=BufferFlag.TIMESTAMP_MONOTONIC | (self.flags.pop(0) if self.flags else 0),
             buff=types.SimpleNamespace(
-                timestamp=types.SimpleNamespace(secs=exposed_us // 1_000_000, usecs=exposed_us % 1_000_000)
+                sequence=sequence,
+                timestamp=types.SimpleNamespace(secs=exposed_us // 1_000_000, usecs=exposed_us % 1_000_000),
             ),
         )
 
@@ -492,6 +498,7 @@ def _camera(
     monkeypatch.setattr(linux_video, 'Device', device)
     monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
     monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
+    monkeypatch.setattr(linux_video, 'BufferFlag', BufferFlag)
     monkeypatch.setattr(zed_uvc, 'BufferFlag', BufferFlag)
     found = zed_uvc.video_node
     monkeypatch.setattr(
@@ -632,9 +639,10 @@ def test_a_full_size_frame_that_starts_with_zero_fill_is_dropped_and_the_frames_
         monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), flags=(0, BufferFlag.ERROR), torn_reads=frozenset({2})
     )
 
-    capture_times = [stamp[CAPTURE_TIME] for stamp, _ in _messages(camera, 2)]
+    stamps = [stamp for stamp, _ in _messages(camera, 2)]
 
-    assert capture_times == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 3)]
+    assert [stamp[CAPTURE_TIME] for stamp in stamps] == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 3)]
+    assert [stamp[FRAME_NUMBER] for stamp in stamps] == [0, 3]
 
 
 def test_a_ready_call_on_a_camera_that_opens_with_a_torn_frame_is_answered_after_the_next_frame(

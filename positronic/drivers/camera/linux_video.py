@@ -1,5 +1,6 @@
 import errno
 import logging
+import time
 from abc import abstractmethod
 from collections.abc import Generator
 from dataclasses import dataclass, field
@@ -9,16 +10,19 @@ from typing import Any
 import av
 import cv2
 import numpy as np
+from av.error import FFmpegError
 from pydantic import TypeAdapter
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic.drivers import vendor_import
+from positronic.drivers.camera import CAPTURE_TIME, FRAME_NUMBER, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 
 with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
     # `linuxpy` is in the `hardware` extra, which the type check venv does not install.
     from linuxpy.video.device import (  # pyright: ignore[reportMissingImports]
+        BufferFlag,
         Device,
         Frame,
         PixelFormat,
@@ -37,6 +41,8 @@ class _Stream:
     capture: VideoCapture
     # The time by which the open must send its first image.
     first_image_by: float
+    # The frame number of sequence number 0, because V4L2 restarts the sequence at each open.
+    first_frame_number: int
     decoders: dict[str, av.CodecContext] = field(default_factory=dict)
     image_at: float | None = None
 
@@ -44,12 +50,12 @@ class _Stream:
         decoder = self.decoders.get(codec_name)
         if decoder is None:
             decoder = self.decoders[codec_name] = av.CodecContext.create(codec_name, 'r')
-        return [
-            decoded.to_ndarray(format='rgb24')
-            for packet in decoder.parse(data.tobytes())
-            # The `av` stubs type `CodecContext.create` as the base class, which declares no `decode`.
-            for decoded in decoder.decode(packet)  # pyright: ignore[reportAttributeAccessIssue]
-        ]
+        # A V4L2 buffer holds one whole frame. `decoder.parse` keeps each frame until the next one starts, so its image
+        # would carry the times of the next frame.
+        packet = av.Packet(data.tobytes())
+        # The `av` stubs type `CodecContext.create` as the base class, which declares no `decode`.
+        images = decoder.decode(packet)  # pyright: ignore[reportAttributeAccessIssue]
+        return [image.to_ndarray(format='rgb24') for image in images]
 
 
 class V4l2Camera(pimm.ControlSystem):
@@ -89,6 +95,7 @@ class V4l2Camera(pimm.ControlSystem):
         # The open that a run holds. Built in `run`, so the instance stays picklable.
         self._stream: _Stream | None = None
         self._error: DeviceFault | None = None
+        self._next_frame_number = 0
 
     @abstractmethod
     def _device_node(self) -> Path:
@@ -133,7 +140,12 @@ class V4l2Camera(pimm.ControlSystem):
             self._close(capture, device)
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} did not open: {e}'))
             return
-        self._stream = _Stream(device, capture, first_image_by=clock.now() + self.FIRST_FRAME_SEC)
+        self._stream = _Stream(
+            device,
+            capture,
+            first_image_by=clock.now() + self.FIRST_FRAME_SEC,
+            first_frame_number=self._next_frame_number,
+        )
         self._error = None
 
     def _set_controls(self, device: Device) -> None:
@@ -148,7 +160,8 @@ class V4l2Camera(pimm.ControlSystem):
             raise OSError(errno.EINVAL, f'Control {name} does not take {value}: {e}') from e
 
     def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
-        """The RGB images in ``frame``. No image for a raw frame whose size is not one image."""
+        """The RGB images in ``frame``. No image for a raw frame whose size is not one image, or for a compressed frame
+        that does not decode."""
         data = np.frombuffer(frame.data, dtype=np.uint8)
         codec_names = {
             PixelFormat.H264: 'h264',
@@ -160,7 +173,17 @@ class V4l2Camera(pimm.ControlSystem):
         }
         codec_name = codec_names.get(frame.pixel_format)
         if codec_name is not None:
-            return stream.decoded(codec_name, data)
+            if data.size == 0:
+                # An empty packet tells the decoder that the stream ended, and it then takes no more frames.
+                logger.error('Camera %s sent an empty %s frame; dropping it', self.label, codec_name)
+                return []
+            try:
+                return stream.decoded(codec_name, data)
+            except FFmpegError as e:
+                logger.error(
+                    'Camera %s sent a %s frame that does not decode; dropping it: %s', self.label, codec_name, e
+                )
+                return []
         bytes_per_pixel = 2 if frame.pixel_format in (PixelFormat.YUYV, PixelFormat.UYVY) else 3
         if data.size != frame.height * frame.width * bytes_per_pixel:
             # A torn frame. A camera that sends no whole frame goes stale, and a ready call reopens it.
@@ -175,9 +198,23 @@ class V4l2Camera(pimm.ControlSystem):
         image = data.reshape((frame.height, frame.width, bytes_per_pixel))
         return [self._rgb_image(image, frame.pixel_format)]
 
-    def _frame_time(self, frame) -> pimm.Time | None:
-        """The times that the camera gives ``frame``, or None, so that each image carries only its emit time."""
-        return None
+    def _frame_number(self, stream: _Stream, frame: Frame) -> int:
+        return stream.first_frame_number + frame.buff.sequence
+
+    def _frame_time(self, frame: Frame) -> pimm.Time:
+        """The number of ``frame``, its capture time as the kernel gives it, and the hand-off now.
+
+        Both times are on the host's monotonic clock. The V4L2 driver sets which instant of the frame the kernel marks.
+
+        A frame that the kernel stamps on no known clock has its number only.
+        """
+        assert self._stream is not None, 'a frame comes from an open camera'
+        number = self._frame_number(self._stream, frame)
+        if frame.flags & BufferFlag.TIMESTAMP_MASK != BufferFlag.TIMESTAMP_MONOTONIC:
+            return pimm.Time(**{FRAME_NUMBER: number})
+        stamp = frame.buff.timestamp
+        capture_ns = stamp.secs * 1_000_000_000 + stamp.usecs * 1_000
+        return pimm.Time(**{FRAME_NUMBER: number, CAPTURE_TIME: capture_ns, HANDOFF_TIME: time.monotonic_ns()})
 
     def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
         """The RGB image of the raw ``image``, which holds 2 bytes a pixel for packed YUV and 3 bytes else."""
@@ -204,6 +241,8 @@ class V4l2Camera(pimm.ControlSystem):
         except OSError as e:
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.label} is lost: {e}'))
             return
+        if frame is not None:
+            self._next_frame_number = self._frame_number(stream, frame) + 1
         for image in [] if frame is None else self._images(stream, frame):
             self._send(image, frame)
             stream.image_at = clock.now()

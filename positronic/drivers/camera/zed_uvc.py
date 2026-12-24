@@ -1,7 +1,6 @@
 import errno
 import logging
 import os
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,18 +12,10 @@ from pydantic import TypeAdapter
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from positronic import keys
-from positronic.drivers import vendor_import
-from positronic.drivers.camera import (
-    CAMERA_MATRIX,
-    CAPTURE_TIME,
-    EYE_SIZE,
-    HANDOFF_TIME,
-    CameraFrame,
-    StereoSource,
-    ZedDriver,
-)
+from positronic.drivers.camera import CAMERA_MATRIX, EYE_SIZE, CameraFrame, StereoSource, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
+    BufferFlag,  # pyright: ignore[reportAttributeAccessIssue]
     Device,  # pyright: ignore[reportAttributeAccessIssue]
     Frame,  # pyright: ignore[reportAttributeAccessIssue]
     PixelFormat,  # pyright: ignore[reportAttributeAccessIssue]
@@ -58,9 +49,6 @@ from positronic.drivers.camera.zed_calibration import (
 )
 from positronic.drivers.camera.zed_isp import GAMMA_PRESETS, ZedRegisters
 from positronic.drivers.faults import DeviceFault
-
-with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
-    from linuxpy.video.device import BufferFlag  # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger(__name__)
 
@@ -305,15 +293,6 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
             logger.warning('Camera %s sent a torn frame; dropping it', self.label)
             return []
         return super()._images(stream, frame)
-
-    def _frame_time(self, frame) -> pimm.Time:
-        """The start of the exposure of ``frame``, and the hand-off now, both on the host's monotonic clock.
-
-        uvcvideo stamps each frame at the start of its exposure, on the monotonic clock.
-        """
-        stamp = frame.buff.timestamp
-        capture_ns = stamp.secs * 1_000_000_000 + stamp.usecs * 1_000
-        return pimm.Time(**{CAPTURE_TIME: capture_ns, HANDOFF_TIME: time.monotonic_ns()})
 
     def _hold(self, error: DeviceFault) -> DeviceFault:
         self.stereo.emit(error)
