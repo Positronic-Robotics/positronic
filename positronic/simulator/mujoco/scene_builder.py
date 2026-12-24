@@ -16,6 +16,7 @@ ASSET_DIR_MESSAGE = """
 See simulator.mujoco.transforms.load_model_from_spec !!!
 """
 INITIAL_CTRL = [0.3314, -0.4919, -0.5844, -2.0910, -0.2424, 1.7946, 0.6114, 0.0400]
+FLOOR_HALF_SIZE = 3.5  # metres
 
 
 def random_range(value: RANGE_OR_VALUE) -> float:
@@ -112,6 +113,10 @@ def generate_scene(
     world_spec.lights[0].specular = [0.3, 0.3, 0.3]
     world_spec.lights[0].directional = 0
     world_spec.lights[0].castshadow = 0
+
+    # From 3.12, MuJoCo lays out the texture of a finite plane from its corner. At this size, that and a layout from
+    # the center give the same image.
+    world_spec.geom('floor').size[:2] = FLOOR_HALF_SIZE
 
     # add panda to world
     origin_site = world_spec.worldbody.add_site(name='origin', pos=[0, 0, 0])

@@ -137,7 +137,7 @@
   </asset>
 
   <worldbody>
-    <geom name="floor" size="3 3 0.125" pos="0.8 0 0" type="plane" group="1" material="floorplane"/>
+    <geom name="floor" size="3.5 3.5 0.125" pos="0.8 0 0" type="plane" group="1" material="floorplane"/>
     <geom name="wall_leftcorner_visual" size="1.06 1.5 0.01" pos="-0.45 2.25 1.5" quat="0.653281 0.653281 0.270598 0.270598" type="box" contype="0" conaffinity="0" group="1" material="walls_mat"/>
     <geom name="wall_rightcorner_visual" size="1.06 1.5 0.01" pos="-0.45 -2.25 1.5" quat="0.653281 0.653281 -0.270598 -0.270598" type="box" contype="0" conaffinity="0" group="1" material="walls_mat"/>
     <geom name="wall_left_visual" size="1.75 1.5 0.01" pos="2.05 3 1.5" quat="0.707107 0.707107 0 0" type="box" contype="0" conaffinity="0" group="1" material="walls_mat"/>

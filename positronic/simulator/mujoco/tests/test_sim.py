@@ -45,6 +45,18 @@ def _answered(scheduler, answer, turns: int):
     raise AssertionError('the move never answered')
 
 
+def tiles_from_floor_corner_to_center(model: mj.MjModel) -> np.ndarray:
+    """The texture tiles between the corner of the floor and its center, along x and y."""
+    floor = model.geom('floor')
+    # `texrepeat` counts the tiles in 2 m of a material with `texuniform`.
+    return floor.size[:2] * model.mat_texrepeat[floor.matid.item()] / 2
+
+
+def test_the_packaged_scene_centers_a_tile_on_the_floor():
+    """From 3.12, MuJoCo lays out the tiles from the corner, not the center. Only half a tile keeps the image."""
+    np.testing.assert_allclose(tiles_from_floor_corner_to_center(MujocoSim(MODEL).model) % 1, 0.5)
+
+
 def test_a_sync_move_travels_the_arm_to_the_joints_it_asks_for():
     sim = MujocoSim(MODEL, loaders=())
 
