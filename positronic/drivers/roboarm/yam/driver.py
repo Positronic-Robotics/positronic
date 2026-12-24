@@ -2037,14 +2037,11 @@ class Robot(ParkingArm):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             park_on = self.idle_park_on.value
             arm.servo_on = self.servo_on.value
-            if serving.parking.stop_on_request(park_on, grip, asked) is ParkTick.STOPPED:
+            if serving.parking.stop_on_request(park_on, grip, asked, serving.idle, clock.now()) is ParkTick.STOPPED:
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
-                serving.idle.commanded(clock.now())
             if grip is not None:
                 serving.grip_target = grip
                 serving.idle.commanded(clock.now())
-            if not park_on:
-                serving.idle.switched_off(clock.now())
             return asked, receipt, arm.observations()[_JOINT_POS]
 
     @staticmethod
