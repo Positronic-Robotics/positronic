@@ -19,6 +19,7 @@ from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime
 from positronic.policy.episode_log import EpisodeLog
+from positronic.policy.obs_keys import TICK, TIME_NS
 from positronic.utils import check_positive_int
 
 P = ParamSpec('P')
@@ -199,14 +200,6 @@ class ExecutionRuntime(Runtime):
         self._closed = False
 
     @property
-    def time_ns(self) -> int:
-        return self._runtime.time_ns
-
-    @property
-    def tick(self) -> int:
-        return self._runtime.tick
-
-    @property
     def observed_ns(self) -> int | None:
         return self._runtime.observed_ns
 
@@ -318,15 +311,6 @@ class Executor(Runtime):
         return deepcopy(self._metadata)
 
     @property
-    def time_ns(self) -> int:
-        return self._clock()
-
-    @property
-    def tick(self) -> int:
-        """The zero-based control-tick index, unchanged when calls occur at the same clock time."""
-        return self._tick
-
-    @property
     def observed_ns(self) -> int | None:
         return self._observed_ns
 
@@ -334,17 +318,18 @@ class Executor(Runtime):
     def observed_ns(self, value: int | None) -> None:
         self._observed_ns = value
 
-    def start_tick(self, observed_ns: int | None) -> None:
-        """Count a new tick if the episode clock has advanced since the previous call.
+    def start_tick(self, observed_ns: int | None) -> dict[str, int]:
+        """Return the decision time and zero-based tick from one clock read. Equal times share a tick.
 
         ``observed_ns`` is the episode-clock time at which the tick's observation was captured, or ``None`` when
         unknown. Each call that the tick submits stamps the age of the observation in ``observed_ns``.
         """
         self._observed_ns = observed_ns
-        now_ns = self.time_ns
+        now_ns = self._clock()
         if now_ns != self._tick_time_ns:
             self._tick += 1
             self._tick_time_ns = now_ns
+        return {TIME_NS: now_ns, TICK: self._tick}
 
     @property
     def has_pending(self) -> bool:
@@ -437,7 +422,7 @@ class Executor(Runtime):
                 return WaitResult(WaitStatus.ANSWERS_READY, completed)
             if not self._simulated:
                 return WaitResult(WaitStatus.CAN_ADVANCE)
-            now_ns = self.time_ns
+            now_ns = self._clock()
             delay_sec = max((answer._delay_sec(now_ns) for answer in self._answers), default=0.0)
             if delay_sec == 0:
                 return WaitResult(WaitStatus.CAN_ADVANCE)
@@ -453,7 +438,7 @@ class Executor(Runtime):
         """Wait in wall time until ``max_real_time_factor`` allows the clock's current time. The caller holds the
         pace after each advance of the clock and before it acts at the new time."""
         if self._pace is not None:
-            time.sleep(self._pace.delay_sec(self.time_ns))
+            time.sleep(self._pace.delay_sec(self._clock()))
 
     def close(self) -> None:
         """Cancel queued calls, drain running calls, and report failures whose results were never read."""
@@ -467,9 +452,14 @@ class Executor(Runtime):
         self._answers.clear()
 
 
-def check_synchronous_inference(runtime: Runtime) -> None:
-    """A synchronous call cannot advance a simulated clock while it waits for a reply."""
+def _episode_executor(runtime: Runtime) -> Executor | None:
     while isinstance(runtime, ExecutionRuntime):
         runtime = runtime._runtime
-    if isinstance(runtime, Executor) and runtime._simulated and runtime._charge is not InferenceCharge.NONE:
+    return runtime if isinstance(runtime, Executor) else None
+
+
+def check_synchronous_inference(runtime: Runtime) -> None:
+    """A synchronous call cannot advance a simulated clock while it waits for a reply."""
+    executor = _episode_executor(runtime)
+    if executor is not None and executor._simulated and executor._charge is not InferenceCharge.NONE:
         raise ValueError('Synchronous inference in a simulation requires InferenceCharge.NONE')

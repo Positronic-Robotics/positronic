@@ -72,6 +72,7 @@ from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Step
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.obs_keys import TIME_NS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -5485,10 +5486,10 @@ class _Idle(Policy):
         self.observed = False
 
     def run(self, runtime) -> PolicyRun:
-        yield
+        obs = yield
         while True:
             self.observed = True
-            yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, obs[TIME_NS] + 100_000_000)
 
 
 def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:

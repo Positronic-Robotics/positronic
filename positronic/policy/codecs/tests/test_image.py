@@ -39,7 +39,9 @@ from positronic.policy.codecs.image import image_observation as image_inference
 from positronic.policy.executor import Executor
 from positronic.policy.keys import RTC
 from positronic.policy.needs import Needs, needs_entry, stated_needs
+from positronic.policy.obs_keys import TIME_NS
 from positronic.policy.sequential import Sequential
+from positronic.policy.tests.fakes import start_policy
 
 
 @pytest.mark.parametrize(
@@ -384,7 +386,7 @@ def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
     inputs = []
     stack = spec.from_spec(declared)
     assert isinstance(stack, Processor)
-    run = runtime.start(stack, infer)
+    run = start_policy(runtime, stack, infer)
     try:
         for step in range(steps):
             now[0] = step * 20_000_000
@@ -654,7 +656,7 @@ class TestTransformImages:
                 obs = yield
                 while True:
                     held = [name for name in ('left', 'right', 'state') if name in obs]
-                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, runtime.time_ns + 1)
+                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, obs[TIME_NS] + 1)
 
         transformed = []
         transform_frames = TransformImages.transform_frames
@@ -666,7 +668,7 @@ class TestTransformImages:
         codec = TransformImages(4, 4, mode=ResizeMode.BOUND)
         frames = {'left': self._textured(8, 8), 'right': self._textured(16, 8)}
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(Sequential(codec, ReadNamed()))
+        run = start_policy(runtime, Sequential(codec, ReadNamed()))
         try:
             held = Step({'held': ['left', 'right', 'state'], 'state': 1}, 1)
             assert run.send({**frames, 'state': 1, 'read': ['state']}) == held

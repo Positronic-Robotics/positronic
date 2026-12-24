@@ -14,8 +14,10 @@ from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
 from positronic.policy.needs import observations_entry
+from positronic.policy.obs_keys import TIME_KEYS, TIME_NS
 from positronic.policy.processors import DelayEstimate, TrajectoryMerge
 from positronic.utils import check_finite_nonnegative, check_positive_int
+from positronic.utils.lazy import OverlayMapping
 from positronic.vendors import dream
 
 # The cameras that the stream uploads, in order.
@@ -73,13 +75,13 @@ class DreamStream(Policy):
             return []
 
         try:
-            yield from self._schedule(runtime, calls, upload, predict, sent)
+            yield from self._schedule(calls, upload, predict, sent)
         finally:
             stopping.set()
             calls.close()
             wire.shutdown()
 
-    def _schedule(self, runtime: Runtime, calls: ExecutionRuntime, upload: Callable, predict: Callable, sent: Event):
+    def _schedule(self, calls: ExecutionRuntime, upload: Callable, predict: Callable, sent: Event):
         delay = DelayEstimate.max(last=5, max_sec=self._max_lead_s).run()
         merge = TrajectoryMerge.after_previous()
         trajectory = prediction = video = None
@@ -88,7 +90,7 @@ class DreamStream(Policy):
         lead_s = 0.0
         obs = yield
         while True:
-            now = runtime.time_ns
+            now = obs[TIME_NS]
             index = obs[policy_keys.SAMPLE_INDEX]
             update = {}
             if obs.get(policy_keys.REPLAN_NOW):
@@ -108,13 +110,14 @@ class DreamStream(Policy):
                     update = asdict(trajectory, recurse=False)
 
             if (index != last_sample or replan) and video is None and (prediction is None or sent.is_set()):
+                request = OverlayMapping(obs, remove=TIME_KEYS)
                 remaining_s = 0.0 if trajectory is None else max(0.0, (trajectory.end_ns - now) / 1e9)
                 if prediction is None and (replan or remaining_s <= lead_s):
                     sent.clear()
                     prediction = calls.submit(
                         predict,
                         {
-                            **obs,
+                            **request,
                             dream.START_PREDICTION: True,
                             dream.ROWS_AHEAD: round(remaining_s * dream.FPS),
                             policy_keys.REPLAN_NOW: replan,
@@ -122,6 +125,6 @@ class DreamStream(Policy):
                     )
                     replan = False
                 elif index != last_sample:
-                    video = calls.submit(upload, dict(obs))
+                    video = calls.submit(upload, request)
                 last_sample = index
             obs = yield Step(update, now)

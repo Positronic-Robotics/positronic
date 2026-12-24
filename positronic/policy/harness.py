@@ -43,7 +43,9 @@ from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.needs import Needs, check, joined_needs, stated_needs
+from positronic.policy.obs_keys import TIME_NS
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
+from positronic.utils.lazy import OverlayMapping
 from positronic.utils.opening import cancel_opening_if
 
 # Harness wake-up intervals on the world's clock.
@@ -689,6 +691,10 @@ class Harness(pimm.ControlSystem):
         merged = deepcopy(flatten_dict(own_meta)) | flatten_dict(runtime_meta)
         return {f'{policy_keys.POLICY_META}.{k}': v for k, v in merged.items()}
 
+    def _now_ns(self) -> int:
+        assert self._clock is not None, 'the episode clock is available only inside run'
+        return self._clock.now_ns()
+
     def _build_episode_meta(self, rollout: Rollout, runtime: Executor) -> dict[str, Any]:
         task = rollout.task
         meta = self._statics()
@@ -702,8 +708,7 @@ class Harness(pimm.ControlSystem):
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
         meta.update(task.meta)
-        assert self._clock is not None, 'an episode records only inside run'
-        now_ns = self._clock.now_ns()
+        now_ns = self._now_ns()
         for name in self.privileged:
             # An error that the input still holds at the end counts until now.
             held_ns = now_ns - self._privileged_fault_since_ns.get(name, now_ns)
@@ -827,8 +832,7 @@ class Harness(pimm.ControlSystem):
         first_read = message.updated or name not in self._read_privileged
         is_new_sample = self._is_new_privileged_sample(name, message)
         self._read_privileged.add(name)
-        assert self._clock is not None, 'an episode records only inside run'
-        now_ns = self._clock.now_ns()
+        now_ns = self._now_ns()
         if isinstance(message.data, pimm.SignalError):
             self._privileged_fault_since_ns.setdefault(name, now_ns)
             if first_read:
@@ -946,8 +950,8 @@ class Harness(pimm.ControlSystem):
         with telemetry.span(telemetry_keys.SPAN_HARNESS_STEP, telemetry.Level.STEP) as span, gc_steps.step(span):
             self._record_wait.stamp(step_ms)
             try:
-                if due_ns is not None and runtime.time_ns >= due_ns:
-                    step_ms[telemetry_keys.ATTR_STEP_LATE_MS] = late_ms = (runtime.time_ns - due_ns) / 1e6
+                if due_ns is not None and (now_ns := self._now_ns()) >= due_ns:
+                    step_ms[telemetry_keys.ATTR_STEP_LATE_MS] = late_ms = (now_ns - due_ns) / 1e6
                     self._telemetry.late_step(late_ms)
                 observe_started_ns = time.perf_counter_ns()
                 obs = self.read_obs(withheld_poses, step_ms)
@@ -955,14 +959,15 @@ class Harness(pimm.ControlSystem):
                 step_ms[telemetry_keys.ATTR_STEP_OBSERVE_MS] = (policy_started_ns - observe_started_ns) / 1e6
                 if obs is None:
                     return None
+                observed_ns = min(self._frame_ns_by_signal.values(), default=None)
+                obs = OverlayMapping(obs, add=runtime.start_tick(observed_ns))
                 if due_ns is None:
                     check(needs, obs.keys(), helpers=())
-                runtime.start_tick(min(self._frame_ns_by_signal.values(), default=None))
-                started_at_ns = runtime.time_ns
+                started_at_ns = obs[TIME_NS]
                 try:
                     step = policy_run.send(obs)
                 except StopIteration as end:
-                    return _PolicyEnded(policy_end(end), runtime.time_ns)
+                    return _PolicyEnded(policy_end(end), self._now_ns())
                 finally:
                     step_ms[telemetry_keys.ATTR_STEP_POLICY_MS] = (time.perf_counter_ns() - policy_started_ns) / 1e6
                 assert step is not None, 'a policy must yield a Step for each observation'
@@ -1038,7 +1043,7 @@ class Harness(pimm.ControlSystem):
                 case WaitStatus.TIMED_OUT:
                     continue
         # A positive real-time sleep gives this loop its own wake-up, independent of other loops' timers.
-        delay_ns = max(1, resume_at_ns - runtime.time_ns)
+        delay_ns = max(1, resume_at_ns - self._now_ns())
         if runtime.has_pending:
             delay_ns = min(delay_ns, round(MIN_POLL_PERIOD_SEC * 1e9))
         yield self._yield(delay_ns / 1e9)
@@ -1113,10 +1118,10 @@ class Harness(pimm.ControlSystem):
         payload = None
         resume_at_ns = None
         ended = None
-        sample_at_ns = runtime.time_ns
+        sample_at_ns = self._now_ns()
         completed = ()
         while not should_stop.value and payload is None:
-            sampled_ns = runtime.time_ns
+            sampled_ns = self._now_ns()
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
                 stepped = self._step(withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps)
                 if isinstance(stepped, _PolicyEnded):
@@ -1134,7 +1139,7 @@ class Harness(pimm.ControlSystem):
             if self._ending_fault is not None:
                 break
             # No complete observation yet: read the sensors again after one poll period.
-            wake_at_ns = runtime.time_ns + round(POLL_PERIOD_SEC * 1e9) if resume_at_ns is None else resume_at_ns
+            wake_at_ns = self._now_ns() + round(POLL_PERIOD_SEC * 1e9) if resume_at_ns is None else resume_at_ns
             if ended is not None:
                 wake_at_ns = ended.time_ns
             if self._writer is not None:
@@ -1148,7 +1153,7 @@ class Harness(pimm.ControlSystem):
             payload = self._trial_terminal(
                 pimm.read_updated(self.done),
                 ended,
-                runtime.time_ns,
+                self._now_ns(),
                 deadline_ns,
                 EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL,
             )

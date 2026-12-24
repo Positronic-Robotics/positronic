@@ -28,7 +28,7 @@ from positronic.policy.codecs import ACTION
 from positronic.policy.executor import report_server_time
 from positronic.policy.keys import ACTION_FPS, CallLog
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
-from positronic.policy.remote import request_digest
+from positronic.policy.remote import call_log_fields, request_digest
 from positronic.vendors.dreamzero import codecs, roboarena
 
 # The action space this codec decodes: seven absolute joint positions and a gripper. A server announcing
@@ -153,16 +153,12 @@ class RoboarenaEndpoint:
             ) from e
 
     def _answer(self, obs: Mapping[str, Any]) -> Mapping[str, Any]:
-        started = {CallLog.SENT_NS: self._runtime.time_ns}
-        try:
+        with call_log_fields(self._runtime) as fields:
             message = self._message(obs)
             send_started_ns = time.monotonic_ns()
             reply = self._reply(message)
-        except Exception as failure:
-            self._runtime.record(CallLog.NAME, {**started, CallLog.ERROR: repr(failure)})
-            raise
         answered = {
-            CallLog.ANSWERED_NS: self._runtime.time_ns,
+            **fields,
             CallLog.ELAPSED_MS: (time.monotonic_ns() - send_started_ns) / 1e6,
             CallLog.ANSWER: reply.received,
             CallLog.REQUEST: request_digest(serialize, message, message),
@@ -171,7 +167,7 @@ class RoboarenaEndpoint:
             served_ms = timing[offboard_roboarena.INFER_MS]
             answered[CallLog.SERVED_MS] = served_ms
             report_server_time(served_ms / 1e3)
-        self._runtime.record(CallLog.NAME, {**started, **answered})
+        self._runtime.record(CallLog.NAME, answered)
         return reply.result
 
     def _chunk(self, reply: Mapping[str, Any]) -> np.ndarray:
