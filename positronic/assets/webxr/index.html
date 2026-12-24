@@ -85,6 +85,7 @@
         import { BuzzCounts } from './haptics.js';
         import { TrialCue } from './trial-cue.js';
         import { ServiceLink } from './service-link.js';
+        import { CONTROLLER_BUTTONS } from '/session-mode.js';
         import { PressCounter, cameraButtonDown, controllerInFrame, countPresses, leftStickY } from './press-count.js';
         import { ControllerChannel, controllerSample, startXRApp, withPairingKey } from '/core.js';
 
@@ -223,7 +224,7 @@
           const controllers = { left: null, right: null };
           for (let inputSource of session.inputSources) {
             if (inputSource.gripSpace && (inputSource.handedness === 'left' || inputSource.handedness === 'right')) {
-              const controller = controllerInFrame(inputSource, frame, refSpace);
+              const controller = controllerInFrame(inputSource, frame, refSpace, CONTROLLER_BUTTONS);
               if (controller === null) continue;
               const { position: pos, orientation: orient, values } = controller;
               const buttons = bendQuestTrigger(values, inputSource.profiles);
@@ -409,10 +410,11 @@
         xrApp = startXRApp({
           onInit,
           onFrame,
-          onEveryFrame: ({ session }) => {
-            // The poll can be newer than the overlay. Bind the press to the frame actually displayed.
-            const view = videoPlayer?.mode === PANEL_MODE.HIDDEN ? null : videoPlayer?.rtc?.timing?.shownButtonView;
-            return countPresses(session, pressCounters, view);
+          onEveryFrame: ({ session, rendered }) => countPresses(session, pressCounters, rendered),
+          readRendered: (xr, session) => {
+            if (!xr.isPresenting || xr.getSession() !== session || !videoPlayer?.placed) return null;
+            if (!videoPlayer.videoGroup.visible || videoPlayer.mode === PANEL_MODE.HIDDEN) return null;
+            return videoPlayer.rtc?.timing?.shownButtonView;
           },
           onMessage: (session, message) => buzzes.take(session, message),
           controllerChannel,

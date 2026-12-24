@@ -32,3 +32,6 @@ class ControlSample:
     down: frozenset[Control]
     presses: Mapping[Control, int]
     restarted: bool = False
+    # The displayed prompt at each press, retained on release. A missing device display (pedal) uses the
+    # station window. A controller with no prompt protocol gives an empty map. An unseen prompt gives a null value.
+    press_views: Mapping[Control, int | None] | None = None

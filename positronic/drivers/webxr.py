@@ -803,7 +803,8 @@ class WebXR(pimm.ControlSystem):
         @app.get('/session-mode.js')
         async def session_mode():
             return Response(
-                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n',
+                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n'
+                f'export const CONTROLLER_BUTTONS = {_CONTROLLER_BUTTONS};\n',
                 media_type='text/javascript',
                 headers=self._NO_CACHE,
             )

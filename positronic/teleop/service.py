@@ -158,6 +158,9 @@ class HeadsetControls:
             ),
             {control: buttons.presses[button] for control, button in self._layout.items()},
             restarted,
+            {}
+            if buttons.press_views is None
+            else {control: buttons.press_views[button] for control, button in self._layout.items()},
         )
 
 
@@ -358,6 +361,8 @@ class TrialState:
     # Changes when Ready, the action of a tap or the request it answers changes.
     button_view: int = 0
     approval_number: int | None = None
+    # The station window must acknowledge this prompt before a physical pedal can answer.
+    needs_pedal_prompt: bool = False
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -629,7 +634,11 @@ class TeleopService:
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
         self._tracked_at_ns: int | None = None
         self._phase = Phase.IDLE
-        self._button_view = 0
+        # Window tabs outlive a service restart. Start a new series within JavaScript's safe integer range.
+        self._button_view = time.time_ns() // 1000
+        self._window_view: int | None = None
+        # After an approval changes, each answer pedal must come up under the new prompt.
+        self._pedal_unseen: set[Control] = set()
         self._ready: ReadyAnswer | None = None
         # Each controller required for a takeover and the arm it drives. Empty for ordinary teleop.
         self._takeover: dict[str, str | None] = {}
@@ -892,16 +901,23 @@ class TeleopService:
             return Event.HAND_BACK if self._events[-1][1] is Event.CLUTCH else None
         return Event.HAND_BACK if self._taken else None
 
-    def _unseen_presses(self, controller: str, buttons: ControllerButtons | None, stop_only: bool) -> set[Control]:
-        """The buttons pressed before the page showed the controls or request now in force. Hold the lock."""
-        unseen: set[Control] = set()
-        if buttons is None:
-            return unseen
-        if buttons.press_views is not None:
-            for control, button in HEADSET_LAYOUT[controller].items():
-                if control is not Control.CLUTCH and buttons.press_views[button] != self._button_view:
-                    unseen.add(control)
-        touch = buttons.touch
+    def window_shown(self, button_view: int) -> None:
+        """The station painted this prompt. A status read alone does not show it to the pedal operator."""
+        with self._changed:  # Only acknowledge the current prompt, in one comparison.
+            if self._button_view == button_view:
+                self._window_view = button_view
+
+    def _take_unseen_presses(
+        self, state: ControlSample, buttons: ControllerButtons | None, stop_only: bool
+    ) -> set[Control]:
+        """Block unseen presses and rearm released pedals after the station paints the prompt. Hold the lock."""
+        if state.press_views is not None:
+            unseen = {control for control, view in state.press_views.items() if view != self._button_view}
+        else:
+            unseen = self._pedal_unseen.copy()
+            if self._window_view == self._button_view:
+                self._pedal_unseen.intersection_update(state.down)
+        touch = None if buttons is None else buttons.touch
         if touch is not None and self._confirm_tap() is Event.YES:
             after = max(self._touch_after, self._help_after)
             for control, image in ((Control.CONFIRM, touch.confirm_image), (Control.CANCEL, touch.cancel_image)):
@@ -922,11 +938,13 @@ class TeleopService:
         control_map = self._control_maps[controller]
         buttons = tracked.get(controller)
         touch = None if buttons is None else buttons.touch
-        unseen = self._unseen_presses(controller, buttons, stop_only)
+        unseen = self._take_unseen_presses(state, buttons, stop_only)
         if self._phase is Phase.READY_WAIT and self._ready is None:
             # A press counted while any required controller was missing cannot start the model.
             answer = control_map.ready_answer(state, now_ns)
-            if answer is ReadyAnswer.READY and Control.CONFIRM in unseen:
+            if (answer is ReadyAnswer.READY and Control.CONFIRM in unseen) or (
+                answer is ReadyAnswer.CANCELLED and Control.CANCEL in unseen
+            ):
                 return
             if answer is ReadyAnswer.READY and self._takeover:
                 required = self._takeover.keys()
@@ -950,8 +968,20 @@ class TeleopService:
                 if stop_only and event is not Event.GIVE_UP:
                     continue
                 if event is Event.CLUTCH:
-                    if self._takeover and controller != RIGHT:
+                    # Two presses of the same displayed Pause must not pause and resume.
+                    if self._takeover and (controller != RIGHT or self._clutched):
                         continue
+                    if Control.CLUTCH in unseen and not self.leaders:
+                        # An ordinary controller can still release its arm with no video.
+                        if (
+                            self._takeover
+                            or controller in self._clutched
+                            or not any(
+                                tracker.on and ARM_CONTROLLERS[arm] == controller
+                                for arm, tracker in self._trackers.items()
+                            )
+                        ):
+                            continue
                     # The selector chooses a single source for the whole rig.
                     sources = tuple(self._takeover) or (controller,)
                     self._clutched.update(sources)
@@ -1060,6 +1090,7 @@ class TeleopService:
             for name in self._trial_cameras:
                 if name in self._images:
                     valid_until = min(valid_until, seen.get(name, -math.inf) + self.FEED_SEC)
+        right = self._sample.controls.get(RIGHT)
         return TrialState(
             self._phase,
             self._task,
@@ -1078,6 +1109,10 @@ class TeleopService:
             self._leader_takeover,
             self._button_view,
             self._help.n if self._help and self._help.request.kind is HelpKind.APPROVE else None,
+            needs_pedal_prompt=bool(self._pedal_unseen)
+            and self._window_view != self._button_view
+            and right is not None
+            and right.press_views is None,
         )
 
     def state(self) -> TrialState:
@@ -1278,24 +1313,31 @@ class TeleopService:
             for name, arrivals in recent.items()
         }
 
-    def cancel_ready_wait(self) -> None:
+    def cancel_ready_wait(self, button_view: int) -> None:
         """Cancel the trial that waits for Ready, from the window on the station screen.
 
         Ready comes only from the headset or the phone, because it confirms that the person holds the controller.
         """
-        with self._changed:
+        with self._changed:  # Check and cancel the same wait.
             if self._phase is not Phase.READY_WAIT or self._ready is not None:
                 raise NotWaiting('no trial waits for Ready')
+            if button_view != self._button_view:
+                raise NotWaiting('The trial changed. Check the new Ready prompt.')
             self._ready = ReadyAnswer.CANCELLED
             self._changed.notify_all()
 
-    def press_clutch_key(self) -> None:
+    def press_clutch_key(self, button_view: int, *, release: bool) -> None:
         """Arm the key clutch of the running trial that leader arms drive, or release it, from the window on the
         station screen (`KeyClutch`). A release turns following off at once."""
         with self._locked():  # One change of the key clutch, and the follows of at most two arms.
             if not self.leaders or self._phase is not Phase.RUNNING:
                 raise NoLeaderTrial('no trial that leader arms drive runs')
             was_off = self._key_clutch.seconds_left(time.monotonic_ns()) is None
+            if release and was_off:
+                return
+            if not release and (button_view != self._button_view or not was_off):
+                raise NoLeaderTrial('The clutch changed. Check the current controls.')
+            self._button_view += 1
             self._key_clutch.press(time.monotonic_ns())
             if was_off:
                 self._log(f'The clutch key holds in {self._key_clutch.seconds_left(time.monotonic_ns()):g} s')
@@ -1453,11 +1495,15 @@ class TeleopService:
         # Whether the operator holds the arms, including a pause
         taken: bool
 
+    def text_snapshot(self, task: bool = True) -> tuple[TrialState, ViewText]:
+        """The prompt and its controls from the same frame, even when the policy changes during layout."""
+        with self._locked():  # One trial state and one image reference per camera.
+            snapshot = self._view_snapshot()
+        return snapshot.state, self._text_of(snapshot, task)
+
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
-        with self._locked():  # It copies the state that the view shows, with one image reference for each camera.
-            snapshot = self._view_snapshot()
-        return self._text_of(snapshot, task)
+        return self.text_snapshot(task)[1]
 
     def view(self, camera: bool = True, task: bool = True) -> HeadsetView:
         """The view for the headset: the camera image of a running trial, or black with no ``camera``, with
@@ -1900,6 +1946,7 @@ class TeleopService:
             # With no pedal, only the window keys can stop the arm
             self._log(f'The clutch key is released: no window key data within {self.silence_limit} s')
             self._key_clutch.release()
+            self._button_view += 1
             key_held = False
         key_pressed, self._key_held = key_held and not self._key_held, key_held
         held = key_held or (pedal is not None and Control.CLUTCH in pedal.down)
@@ -1968,8 +2015,12 @@ class TeleopService:
             waiting = request.get(CONTROL_WAITING_HELP)
             # The presses since the last frame answer the request that the last frame showed.
             asked, self._help = self._help, None if waiting is None else WaitingHelp.model_validate_json(waiting)
-            if asked != self._help:
+            if asked != self._help and any(
+                help_request is not None and help_request.request.kind is HelpKind.APPROVE
+                for help_request in (asked, self._help)
+            ):
                 self._button_view += 1
+                self._pedal_unseen = {Control.CONFIRM, Control.CANCEL}
                 self._help_after = self._shown_image_count
             assert self._trackers or self._follows, 'a running trial has the clutches of its Ready'
             if self._follows:
@@ -1983,7 +2034,10 @@ class TeleopService:
                 return element
             robot = {arm: self._arm_state(request, arm) for arm in self._trackers}
             events, self._events, self._clutched = self._events, [], set()
+            before = self._taken, bool(self._holds)
             element, targets = self._apply(sample, events, robot, asked)
+            if self._takeover and (self._taken, bool(self._holds)) != before:
+                self._button_view += 1
             if self._touch_trial is not None:
                 grip = self._grips.get(None)
                 self._touch_grip = robot[None].grip if grip is None else grip.command

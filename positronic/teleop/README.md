@@ -178,7 +178,8 @@ On PlayStation VR2 they are Cross, Circle and the right stick.
 4. Tap Confirm to return the arms to the model on release. The same tap and hold times apply as above.
    Hold Confirm for Complete. If the controller has Cancel, hold it for Give up. Neither hold hands back.
 
-A loss of the pedal, or of a leader that the arm follows, fails the trial.
+For a pedal approval, keep the station window visible. Wait for the new prompt.
+Release the answer pedal before pressing it again. A loss of the pedal, or of a leader that the arm follows, fails the trial.
 
 ### Leader arms with no pedal
 
@@ -192,7 +193,8 @@ Run `positronic teleop --webxr=None` with `--leaders` and no `--pedal`. The keys
 
 The window must have the focus. Losing focus cancels a tap or hold. The page sends the keys 10 times a second.
 When no keys come in the silence limit, for example from a closed page, the clutch key goes off and the arms stop. A
-new press of Space turns the clutch on again.
+new press of Space turns the clutch on again. Wait for the window to offer the countdown before restarting.
+A press to release the clutch cannot start a new countdown after handback.
 
 ### Record operator terms
 
@@ -603,7 +605,8 @@ The script presses Ready and waits for all camera feeds: 2 s for the first image
 for the page to show it. It leaves the model selected for
 `--model_sec` before each correction and after the last handback. A selects the operator. The hand moves on its
 circle for `--trial_sec`, then a short B tap selects the model on release. The script sends each press once.
-Before Ready, the script checks the assignment and pause support. Each period of the sender and the view
+Before Ready, the script checks the assignment and pause support. If another trial replaces the assignment,
+the old Ready press cannot start it. Each period of the sender and the view
 must be shorter than half the tap limit. Ordinary timing runs refuse a headset takeover. An unconfirmed switch, a pause, an approval request, lost tracking
 or a missing camera stops the script. After the last interval it holds B for Complete, without
 a new press that could approve a request or ready another trial. The service sets the hold duration.

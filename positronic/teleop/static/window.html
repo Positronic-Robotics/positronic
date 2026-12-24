@@ -13,7 +13,8 @@
     #lines { font-size: 20px; margin-bottom: 16px; }
     #no-controller-data { font-size: 22px; margin-bottom: 16px; padding: 8px 12px; background: #ffd166; color: #111; }
     button { font-size: 22px; padding: 12px 28px; margin-right: 12px; }
-    #error { color: #f88; min-height: 1.5em; }
+    #error, #pedal-error { color: #f88; }
+    #error { min-height: 1.5em; }
     #cameras { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin-top: 16px; }
     figure { margin: 0; }
     figure img { display: block; width: 100%; }
@@ -32,6 +33,7 @@
   </div>
   <button id="cancel" disabled>Cancel</button>
   <div id="error"></div>
+  <div id="pedal-error" role="alert"></div>
   <div id="cameras"></div>
   <script type="module">
     import { WindowKeys } from '/window-keys.js';
@@ -54,24 +56,35 @@
     // The fields of `/status`, as the server names them. `parseStatus` reads them once.
     const STATUS_FIELD = {
       phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked', lines: 'lines',
-      clutchKey: 'clutch_key', clutchIn: 'clutch_in', keys: 'keys',
+      needsPedalPrompt: 'needs_pedal_prompt',
+      clutchKey: 'clutch_key', clutchIn: 'clutch_in', keys: 'keys', buttonView: 'button_view',
     };
     function parseStatus(json) {
       return Object.fromEntries(Object.entries(STATUS_FIELD).map(([name, field]) => [name, json[field]]));
     }
     let shownPhase = null;
+    let drawing = null;
+    let painted = null;
+    const promptParams = status => new URLSearchParams({ [STATUS_FIELD.buttonView]: status.buttonView });
+    let confirming = null;
+    const pedalError = document.getElementById('pedal-error');
     // The phase in which the last error came, or 'unreachable'. The error stays until a poll shows another phase.
     let errorPhase = null;
 
-    async function post(path) {
-      const answer = await fetch(path, { method: 'POST' });
+    async function post(path, status) {
+      if (!status) return;
+      const params = promptParams(status);
+      if (path === ROUTES.clutch) params.set('release', status.clutchIn !== null);
+      const answer = await fetch(path + '?' + params, { method: 'POST' });
       document.getElementById('error').textContent = answer.ok ? '' : (await answer.json()).detail;
       errorPhase = answer.ok ? null : shownPhase;
       render(answer.ok ? parseStatus(await answer.json()) : null);
     }
 
     function render(status) {
-      if (status === null) return;
+      if (status === null || (drawing && status.buttonView < drawing.buttonView)) return;
+      if (!status.needsPedalPrompt || drawing?.buttonView !== status.buttonView) pedalError.textContent = '';
+      drawing = status;
       if (errorPhase !== null && status.phase !== errorPhase) {
         document.getElementById('error').textContent = '';
         errorPhase = null;
@@ -101,6 +114,25 @@
         document.title = 'Teleop';
       }
       shownPhase = status.phase;
+      // A key or pedal can answer the prompt only after a paint, not when the poll completes.
+      requestAnimationFrame(() => requestAnimationFrame(async () => {
+        if (drawing !== status || document.hidden) return;
+        painted = status;
+        if (!status.needsPedalPrompt || confirming === status.buttonView) return;
+        confirming = status.buttonView;
+        try {
+          const answer = await fetch(ROUTES.status + '?' + promptParams(status), { method: 'POST' });
+          if (!answer.ok) throw new Error(`Prompt confirmation returned HTTP ${answer.status}`);
+        } catch (error) {
+          // Keep retrying on each poll while this prompt still needs confirmation.
+          console.error('Could not confirm the pedal prompt', status.buttonView, error);
+          if (drawing.buttonView === status.buttonView && drawing.needsPedalPrompt) {
+            pedalError.textContent = 'The pedals cannot answer yet. Release both answer pedals. Retrying…';
+          }
+        } finally {
+          if (confirming === status.buttonView) confirming = null;
+        }
+      }));
     }
 
     // One tile for each camera of the run, with its name, as the camera list of the status gives them.
@@ -164,13 +196,16 @@
       setTimeout(poll, 200);
     }
 
-    document.getElementById('cancel').onclick = () => post(ROUTES.cancel);
+    const cancel = document.getElementById('cancel');
+    let cancelPrompt = null;
+    cancel.onpointerdown = () => { cancelPrompt = painted; };
+    cancel.onclick = event => post(ROUTES.cancel, event.detail ? cancelPrompt : painted);
     document.addEventListener('keydown', (event) => {
       if (event.code === 'Space' && !event.repeat) {
         event.preventDefault();
-        post(ROUTES.clutch);
+        post(ROUTES.clutch, painted);
       }
-      if (keysOn && windowKeys.press(event.key, event.repeat)) {
+      if (keysOn && windowKeys.press(event.key, event.repeat, painted?.buttonView ?? null)) {
         event.preventDefault();
         sendKeys();
       }

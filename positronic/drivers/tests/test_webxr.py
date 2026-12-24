@@ -201,7 +201,7 @@ def test_the_headset_page_serves_the_session_mode_of_its_preset(preset, session)
         assert httpx.get(base + '/', timeout=1.0).status_code == 200
         script = httpx.get(base + '/session-mode.js', timeout=1.0)
         assert script.headers['content-type'].startswith('text/javascript')
-        assert script.text == f'export const SESSION_MODE = "{session}";\n'
+        assert script.text == f'export const SESSION_MODE = "{session}";\nexport const CONTROLLER_BUTTONS = 6;\n'
 
 
 @pytest.mark.parametrize('frontend', list(Frontend))

@@ -207,7 +207,7 @@ export class FrameCounts {
 // `onMessage(session, message)` gets each message of the service while the immersive session runs. The page sends its
 // controller messages on `controllerChannel` (a `ControllerChannel`) while it is open, else on `/ws`, so the control
 // works with no video
-export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   let xrSession = null;
   const signaling = new SocketSignaling();
@@ -285,11 +285,13 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     }
   }
 
+  // An input sampled before the draw belongs to the last frame rendered in this XR session.
+  const rendered = new WeakMap();
   function onXRFrame(t, frame) {
     const session = frame.session;
     // Each frame, also one with no viewer pose, so that the page sees each change of its input. `onFrame` gets what it
     // returns
-    const everyFrame = typeof onEveryFrame === 'function' ? onEveryFrame({ frame, session, refSpace: xrRefSpace }) : undefined;
+    const everyFrame = onEveryFrame?.({ frame, session, refSpace: xrRefSpace, rendered: rendered.get(session) });
     const pose = frame.getViewerPose(xrRefSpace);
     frames.count(t, session.frameRate, Boolean(pose));
     if (pose) {
@@ -309,6 +311,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
       }
 
       renderer.render(scene, camera);
+      if (readRendered) rendered.set(session, readRendered(renderer.xr, session));
       if (controllers) {
         sendControllers(controllers);
       }
