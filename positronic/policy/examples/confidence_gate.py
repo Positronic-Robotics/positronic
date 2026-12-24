@@ -20,7 +20,7 @@ def confidence_gate(threshold: float) -> PickRule:
     """The manager drives a step when it sends commands and the base is not sure or has ended."""
 
     def pick(steps: Mapping[str, Step]) -> str:
-        unsure = BASE not in steps or steps[BASE].outputs.get(CONFIDENCE, 1.0) < threshold
+        unsure = BASE not in steps or steps[BASE].outputs[CONFIDENCE] < threshold
         return MANAGER if unsure and steps[MANAGER].commands else BASE
 
     return pick
@@ -39,15 +39,18 @@ class Scripted(Policy):
         return PolicyEnd.COMPLETE
 
 
-def main() -> list[Step | None]:
+def main() -> list[Step]:
     base = Scripted(*(Step({'joint': joint}, 10, {CONFIDENCE: c}) for joint, c in ((0.0, 0.9), (0.1, 0.2), (0.2, 0.3))))
     manager = Scripted(Step({'joint': 1.0}, 10), Step({'joint': 1.1}, 10), Step({}, 10))
     gate = Selector(Source(BASE, Role.DRIVER, base), Source(MANAGER, Role.HELPER, manager), pick=confidence_gate(0.5))
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(gate)) as run:
-            steps = [run.send({}) for _ in range(3)]
+            steps = []
+            for _ in range(3):
+                step = run.send({})
+                assert step is not None
+                steps.append(step)
     for step in steps:
-        assert step is not None
         print(step.outputs[CONTROL_SOURCE], dict(step.commands))
     return steps
 
