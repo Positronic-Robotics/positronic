@@ -118,7 +118,8 @@ class FaultyChain(yam._FakeYam):
         if not stopped and self._rng.random() >= faults.drop_rate:
             goal = joint_pos.copy()
             goal[:6] -= np.asarray(faults.encoder_offset_rad)
-            goal[SAG_JOINT] += faults.sag_rad * self._lowering_sign(goal[:6])
+            if faults.sag_rad:
+                goal[SAG_JOINT] += faults.sag_rad * self._lowering_sign(goal[:6])
             moved = self.arm + faults.lag * (goal - self.arm)
             self._vel = (moved - self.arm) * yam._CONTROL_HZ
             self.arm = moved
@@ -530,14 +531,16 @@ def sent_passes(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] 
     at the opening of that command. The guard does not limit the gripper itself, so a command that holds the joints and
     opens the gripper can put a finger past a side: such a command is not a pass of the joints."""
     passes = []
+    after, measured_opening = np.zeros((len(model.parts), len(sides))), None
     for i, (q, opening) in enumerate(zip(trace.sent[:, :6], trace.sent[:, 6], strict=True)):
-        floor = np.zeros((len(model.parts), len(sides)))
+        before = after
         if i > 0:
             if np.array_equal(q, trace.sent[i - 1, :6]):
                 continue
-            floor = np.minimum(model.side_distances(trace.sent[i - 1, :6], float(opening), sides), 0.0)
-        after = model.side_distances(q, float(opening), sides)
-        deeper = after < floor - DEEPER_TOLERANCE_M
+            if opening != measured_opening:
+                before = model.side_distances(trace.sent[i - 1, :6], float(opening), sides)
+        after, measured_opening = model.side_distances(q, float(opening), sides), opening
+        deeper = after < np.minimum(before, 0.0) - DEEPER_TOLERANCE_M
         for part, side in zip(*np.nonzero(deeper), strict=True):
             passes.append(
                 Nearest(sides[side].name, float(after[part, side]), model.parts[part].body, trace.times[i], Source.SENT)

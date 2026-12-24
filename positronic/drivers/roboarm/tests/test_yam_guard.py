@@ -1,10 +1,13 @@
 """The YAM guard through the YAM driver: random commands and chain faults with the guard on and off, judged by the
 independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
+
+``YAM_HARNESS_CASES`` sets the count of random cases of each test (default 2); the CI job of the YAM driver runs more.
 """
 
 import dataclasses
 import functools
 import itertools
+import os
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +29,6 @@ from positronic.drivers.roboarm.models import YAM_JOINT_NAMES, YAM_MJCF_PATH, YA
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.desk_press import rest_on_the_desk
 from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, HalfSpace, MenagerieYam
-from positronic.drivers.roboarm.tests.test_yam_harness import CASES
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation, GravityModel
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
 
 sk = pytest.importorskip('shared_kinematics')
 
+CASES = int(os.environ.get('YAM_HARNESS_CASES', '2'))
 BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
 PRESS_BOX = sk.Box(
     sides=[sk.Side(name=BoxSide.DESK, kind='surface', n=(0.0, 0.0, 1.0), d=-harness.DESK_Z)],
