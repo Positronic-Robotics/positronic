@@ -48,6 +48,7 @@ from positronic.drivers.camera.zed_calibration import (
     yuyv_to_yuv,
 )
 from positronic.drivers.camera.zed_isp import GAMMA_PRESETS, ZedRegisters
+from positronic.drivers.camera.zed_shifted_rows import unshifted_rows
 from positronic.drivers.faults import DeviceFault
 
 logger = logging.getLogger(__name__)
@@ -224,6 +225,8 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         self.border_rgb = border_rgb
         self.right_size = right_size
         self._camera_frame: CameraFrame | None = None
+        # The `unshifted_rows` of the last frame that made an image
+        self._last_rows: np.ndarray | None = None
         self.stereo: pimm.ControlSystemEmitter = pimm.ControlSystemEmitter(self)
         self.stereo_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
@@ -271,7 +274,11 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
             ZedRegisters(device.fileno()).set_gamma_preset(self.gamma_preset)
             self._set_control(device, 'gamma', self.gamma_preset)
 
-    def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
+    def _raw(self, frame: Frame) -> np.ndarray:
+        """Both raw eyes of ``frame`` side by side, in YUYV of 2 bytes a pixel."""
+        return np.frombuffer(frame.data, dtype=np.uint8).reshape(self.height, self.width, 2)
+
+    def _images(self, stream: _Stream, frame: Frame) -> list[np.ndarray]:
         if frame.flags & BufferFlag.ERROR:
             # uvcvideo flags a frame that lost USB packets. Such a frame is often short.
             logger.warning('Camera %s sent a frame with the error flag; dropping it', self.label)
@@ -289,10 +296,16 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         if not any(frame.data[: 2 * self.width]):
             # After a frame that lost USB data, a ZED can send a frame of full size with no error flag: zero bytes fill
             # its start, and the rest is shifted. No row of a picture is all zero bytes, because grey chroma is 128.
-            # A frame that tears lower down has no zero first row, and it passes.
             logger.warning('Camera %s sent a torn frame; dropping it', self.label)
             return []
-        return super()._images(stream, frame)
+        images = super()._images(stream, frame)
+        if images:
+            luma = self._raw(frame)[:, : self.width // 2, 0]
+            self._last_rows = unshifted_rows(luma, self._last_rows)
+            if self._last_rows is None:
+                logger.warning('Camera %s sent a frame with shifted rows; dropping it', self.label)
+                return []
+        return images
 
     def _hold(self, error: DeviceFault) -> DeviceFault:
         self.stereo.emit(error)
@@ -311,8 +324,7 @@ class ZedUvcCamera(V4l2Camera, StereoSource):
         return self._rectified_rgb(yuyv_to_yuv(image[:, : self.width // 2]), self._maps)
 
     def _right_yuv(self, frame: Frame) -> np.ndarray:
-        raw = np.frombuffer(frame.data, dtype=np.uint8).reshape(self.height, self.width, 2)
-        return yuyv_to_yuv(raw[:, self.width // 2 :])
+        return yuyv_to_yuv(self._raw(frame)[:, self.width // 2 :])
 
     def _frame_with_right_view(self, left: np.ndarray, frame: Frame, right_size: tuple[int, int]) -> CameraFrame:
         """The ``left`` image of the raw ``frame``, with its rectified right image in RGB at ``right_size``."""
