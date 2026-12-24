@@ -537,6 +537,20 @@ which takes the shake of the hand out of the target and lags the hand by 32 ms. 
    the arms go back to their rest pose, because the controller holds an arm only there.
 3. In the headset, use the controls of the bimanual YAM.
 
+### Tool rotation
+
+At rest each gripper points across the table, so in a wrist view a roll of the hand pitches the gripper. With tool
+rotation on, while the headset shows the wrist camera of an arm, a turn of the hand turns the gripper of that arm about
+its own axes. So a roll of the hand rolls the gripper about its approach axis. A shift of the hand stays in the world
+mapping. The other arm, and both arms in each other view, keep the world mapping. When the view changes while control
+is on, the new turn mapping starts at once from the last target, so the target does not jump. The shift axes stay as
+the clutch set them. The control line of each arm names its turn mapping: `tool` or `world`. `positronic.teleop.clutch.TOOL_AXES` puts the controller axes on the gripper
+frame of the Trossen model.
+
+Tool rotation is off by default. Turn it on for the service with `positronic teleop --tool_rotation=True`. Turn it on
+for one run with `--policy=@positronic.cfg.policy.teleop_trossen_tool` or `--policy.address.query.tool_rotation=true`.
+The session parameter goes before the setting of the service.
+
 ## Time a run with no person
 
 `positronic.teleop.scripted_headset` does the trials in place of the person and the headset. It connects to the page
@@ -597,6 +611,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
 | `hand_cutoff_hz` | the cutoff of a first-order low-pass filter on the pose of each controller that drives an arm, in Hz, or `None` for no filter. A cutoff `f` lags the hand by `1 / (2 pi f)` s: 32 ms at 5 Hz. The filter acts only while control of the arm is on | `None` |
+| `tool_rotation` | in the wrist view of an arm, a turn of the hand turns its gripper about its own axes (see [Tool rotation](#tool-rotation)), or `None` for the `--tool_rotation` of the service | `None` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
 of `teleop` and `teleop_network`, and `teleop_collect_query`, `teleop_molmo_query` and `teleop_yam_query` are the
