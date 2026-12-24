@@ -62,7 +62,7 @@ def main() -> None:
     if run['seed'] is not None:
         layout = _jitter(layout, run['seed'], run['jitter_move_m'], tuple(run['jitter_yaw_deg']))
     drives = yambox_twin.Drives(**run['drives']) if run['drives'] is not None else None
-    twin = yambox_twin.YamboxTwin(layout, yam_rig.RigYamRobotConfig(**run['rig']), drives)
+    twin = yambox_twin.YamboxTwin(layout, yam_rig.RigYamRobotConfig(**run['rig']), run['finger_open'], drives)
     episode = Path(run['episode'])
     sides = yambox_twin.SIDES
     time_column, value_column = run['columns']
