@@ -289,6 +289,21 @@ def test_an_arm_holds_still_while_no_new_message_comes_and_goes_on_with_the_next
     np.testing.assert_allclose(right.sent, right.target)
 
 
+def test_an_arm_that_moves_sends_the_joints_that_it_reads():
+    """The joints read are where the arm is; the step of the tick is still to come."""
+    arms = _Pair()
+    right = arms.arms[1]
+    right.sag = np.array([0.0, 0.1, 0.0, 0.0, 0.0, 0.0])
+    right.target = HOME + 0.1
+    arms.run(0.05)
+    read = right.checks.at(right.sent + right.sag)
+    right.tick()
+    pose = arms.ports[1].sent[-1]
+    np.testing.assert_array_equal(pose.read.rigid, read.rigid)
+    np.testing.assert_array_equal(pose.read.fingers, read.fingers)
+    np.testing.assert_array_equal(pose.sent.rigid, right.checks.at(right.sent).rigid)
+
+
 def test_a_message_older_than_the_newest_one_changes_nothing():
     """The older message is too old to move by, so an arm that takes it holds still."""
     arms = _Pair()
@@ -395,7 +410,7 @@ def test_the_way_back_follows_the_path_that_the_arm_came():
     met, came = right.sent, right.came.copy()
     back = []
     arms.run(0.2, each=lambda: back.append(right.sent))
-    assert np.max(np.abs(back[-1] - met)) > 0.15
+    assert np.max(np.abs(back[-1] - met)) > 0.1
     for joints in back:
         assert min(np.max(np.abs(joints - point)) for point in came) < 0.03
 

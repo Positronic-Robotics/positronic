@@ -231,7 +231,7 @@ class ArmToArmGuard:
             self._report_hold(silent)
         self._advance(admitted, now, blocked=self.holding and not silent)
         held_s = 0.0 if self._held_since is None else now - self._held_since
-        self._last = ArmPose(now, self._checks.at(admitted), self._checks.at(read + (admitted - sent)), held_s)
+        self._last = ArmPose(now, self._checks.at(admitted), self._checks.at(read), held_s)
         self._out.emit(self._last)
         return admitted
 
