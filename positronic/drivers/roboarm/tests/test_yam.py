@@ -6163,6 +6163,27 @@ def test_a_chain_logs_the_temperatures_of_its_motors_and_their_peaks_every_10_s(
     ]
 
 
+def test_the_driver_logs_the_rate_and_the_longest_tick_of_its_commands_every_10_s(
+    reporter: FakeReporter, caplog: pytest.LogCaptureFixture
+):
+    rig = Rig(park_after_idle_s=60.0)
+    try:
+        rig.ready()
+        begun = rig.clock.now()
+        # Ticks of 20 ms with one of 70 ms, over two periods of the line
+        for i in range(1100):
+            rig.commands.push(command.JointPosition(RAISED))
+            next(rig.loop)
+            rig.clock.advance(0.07 if i == 700 else 0.02)
+        assert rig.clock.now() - begun > 20.0
+    finally:
+        rig.loop.close()
+    reporter.run()
+    lines = [line for line in _chain_log_lines(caplog) if 'commands/s' in line]
+    assert len(lines) == 2
+    assert lines[1] == 'CAN chain can0: the driver sent 49.8 commands/s in the last 10.0 s, longest tick 70 ms'
+
+
 @pytest.mark.parametrize(
     'status',
     [
