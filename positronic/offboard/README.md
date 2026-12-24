@@ -365,7 +365,7 @@ keeps them as `policy.log.call.*` ([policy design](../policy/DESIGN.md#recording
 
 | Series | Holds |
 |---|---|
-| `call.id` | the `call_id` of the observation; a call whose observation has no `call_id` records none. `RoboarenaPolicy` records none: its codec keeps only the keys of the server |
+| `call.id` | the `call_id` of the observation, without the leading dimensions that `pack_fields` adds; a call whose observation has no `call_id` records none. `RoboarenaPolicy` records none: its codec keeps only the keys of the server |
 | `call.sent_ns`, `call.answered_ns` | the episode-clock times of the start of the call and of its answer |
 | `call.elapsed_ms` | the time from the send to the answer |
 | `call.served_ms` | the compute time of a server that reports its timing |

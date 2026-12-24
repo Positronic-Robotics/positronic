@@ -74,6 +74,7 @@ from positronic.policy.codecs import (
     EncodeVideo,
     EndCommand,
     Metadata,
+    PackFields,
     PolicyCommandError,
     ResizeMode,
     SelectObservationFields,
@@ -1419,6 +1420,15 @@ def test_a_remote_call_that_fails_records_its_error_and_no_answer(served):
     assert _call(series, CallLog.ID) == [0] and _call(series, CallLog.SENT_NS) == [0]
     assert 'model failed' in _call(series, CallLog.ERROR)[0]
     assert f'{CallLog.NAME}.{CallLog.ANSWER}' not in series
+
+
+def test_a_call_records_the_id_that_the_declared_stack_packs_with_leading_dimensions(served: Callable[..., tuple]):
+    pack = PackFields(encode_layout={policy_keys.CALL_ID: [policy_keys.CALL_ID]}, unsqueeze_dims=2)
+    stack = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, horizon_sec=0.2), pack)
+    address, model, _ = served(local=stack)
+    series = _run_logged_calls(RemotePolicy('websocket', address), {}, times_ns=(0, 200_000_000))
+    assert [obs[policy_keys.CALL_ID] for obs in model.observations] == [[[0]], [[1]]]
+    assert _call(series, CallLog.ID) == [0, 1]
 
 
 def test_a_call_with_no_call_id_records_no_id():
