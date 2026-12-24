@@ -96,7 +96,7 @@ class _Stop(ArmGuard):
     """A guard that stops every step."""
 
     def step(
-        self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float, opening: object = None
+        self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float, opening: object = None, **_: object
     ) -> np.ndarray:
         return sent
 

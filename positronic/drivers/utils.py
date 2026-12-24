@@ -1,4 +1,4 @@
-"""Shared by the drivers: the handles a run owns, and the moves a device is asked to make."""
+"""Shared by the drivers: the handles a run owns, the moves a device is asked to make, and the rate of its commands."""
 
 import logging
 import math
@@ -19,6 +19,45 @@ from positronic.telemetry_keys import ATTR_COMMAND_AGE_MS, ATTR_COMMAND_SYNC, SP
 logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
+
+
+@dataclass(frozen=True)
+class SendPeriod:
+    """The commands that a driver sent to its device in ``seconds``, and the longest time between two of them."""
+
+    count: int
+    seconds: float
+    longest_gap_s: float
+
+    @property
+    def rate_hz(self) -> float:
+        return self.count / self.seconds
+
+
+class SendRate:
+    """Counts the commands that a driver sends to its device, in periods of ``period_s`` or longer. A period ends at the
+    command that starts the next one."""
+
+    def __init__(self, period_s: float):
+        self._period_s = period_s
+        self._begun_at: float | None = None  # None before the first command
+        self._sent_at = 0.0
+        self._count = 0
+        self._longest_gap_s = 0.0
+
+    def sent(self, now: float) -> SendPeriod | None:
+        """Count a command sent at ``now``. Return the period that it ends, or None while the period goes on."""
+        if self._begun_at is None:
+            self._begun_at = self._sent_at = now
+            return None
+        self._count += 1
+        self._longest_gap_s = max(self._longest_gap_s, now - self._sent_at)
+        self._sent_at = now
+        if now - self._begun_at < self._period_s:
+            return None
+        period = SendPeriod(self._count, now - self._begun_at, self._longest_gap_s)
+        self._begun_at, self._count, self._longest_gap_s = now, 0, 0.0
+        return period
 
 
 class MoveStatus(Enum):
