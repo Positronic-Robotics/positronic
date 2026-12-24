@@ -60,15 +60,6 @@ P = ParamSpec('P')
 T = TypeVar('T')
 
 
-def _is_recording_only(ep: Episode, name: str) -> bool:
-    """Whether the harness recorded the signal ``name`` from a privileged input, which it does not give to the policy.
-
-    The statics name each privileged input. An output that came in the frame of its camera has the name of the camera
-    there.
-    """
-    return any(f'{policy_keys.PRIVILEGED_FAULTS}.{source}' in ep.static for source in (name, keys.camera_of(name)))
-
-
 @dataclass
 class _Rig:
     """What the rig of an episode takes from a policy and sends it, as the harness decides it for that policy."""
@@ -100,6 +91,15 @@ class _Rig:
             channels=frozenset(channel for name in ep.signals if (channel := keys.command_channel(name)) is not None),
             stated_poses=stated,
         )
+
+
+def _is_recording_only(ep: Episode, name: str) -> bool:
+    """Whether the harness recorded the signal ``name`` from a privileged input, which it does not give to the policy.
+
+    The statics name each privileged input. An output that came in the frame of its camera has the name of the camera
+    there.
+    """
+    return any(f'{policy_keys.PRIVILEGED_FAULTS}.{source}' in ep.static for source in (name, keys.camera_of(name)))
 
 
 @dataclass
