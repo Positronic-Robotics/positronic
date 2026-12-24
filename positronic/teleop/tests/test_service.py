@@ -1953,6 +1953,34 @@ def test_a_service_with_leader_arms_refuses_a_session_of_other_arms(leader_servi
     assert leader_service.phase is Phase.IDLE
 
 
+def test_a_service_with_leader_arms_refuses_a_session_that_asks_for_the_headset(
+    leader_service: TeleopService, socket_path: Path
+):
+    with pytest.raises(RuntimeError, match='asks for the input HEADSET, and the service takes LEADERS'):
+        _client(socket_path, session_query(arms='BIMANUAL', teleop_input='HEADSET')).new_session()
+    assert leader_service.phase is Phase.IDLE
+
+
+def test_a_service_with_no_leader_arms_refuses_a_session_that_asks_for_leader_arms(
+    service: TeleopService, socket_path: Path
+):
+    with pytest.raises(RuntimeError, match='asks for the input LEADERS, and the service takes HEADSET'):
+        _client(socket_path, session_query(teleop_input='LEADERS')).new_session()
+    assert service.phase is Phase.IDLE
+
+
+def test_a_session_that_names_the_input_of_its_service_drives_as_one_that_names_none(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL', teleop_input='LEADERS')
+        pedal.hold(a=1.0)
+        leaders[left].joints = FOLLOWER_JOINTS[left]
+        step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        np.testing.assert_allclose(_joints(step, left), FOLLOWER_JOINTS[left])
+
+
 def _leader_takeover_policy(socket_path: Path) -> Policy:
     """A model and the leader arms under a ``SwitchHold``."""
     manager = _policy(socket_path, takeover=True, arms='BIMANUAL')
@@ -2393,6 +2421,12 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(warm_up=True)
     with pytest.raises(ValueError, match='remote must be a boolean'):
         session_query(remote='true')
+    with pytest.raises(ValueError, match='teleop_input must be one of HEADSET, LEADERS, or null'):
+        session_query(teleop_input='PEDAL')
+    assert protocol.SessionParams.from_json(None, 'ONE', [], teleop_input='LEADERS').teleop_input is (
+        protocol.TeleopInput.LEADERS
+    )
+    assert protocol.SessionParams(teleop_input=protocol.TeleopInput.HEADSET).to_json()['teleop_input'] == 'HEADSET'
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
         'operator_position=null&cameras=%5B%22image.wrist%22%5D'
     )
