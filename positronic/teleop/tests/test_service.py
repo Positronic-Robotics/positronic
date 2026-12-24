@@ -714,11 +714,6 @@ def _readied_run(
     # The press releases B after Ready. A test press before that release would be lost in it.
     with _press_in_ready_wait(service, headset, b=1.0):
         run = runtime.start(_policy(socket_path, **params))
-    if service.leaders:
-        # The station can show the leader instructions only after the first observation.
-        _drive_until(
-            run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS if leader_obs is None else leader_obs
-        )
     return run
 
 
@@ -1912,8 +1907,6 @@ def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader
     send = pedal.send
     with _in_thread(pedal.ready):
         run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
-    _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
-    pedal.see_prompt()
     send(CLUTCH, press=CLUTCH)
     _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
     send()
@@ -1957,8 +1950,7 @@ def test_the_window_keys_and_the_clutch_key_with_no_pedal_ready_engage_and_compl
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
             run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
-        _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
-        _press_space(service)
+        service.press_clutch_key()
         window_keys.send()
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
         _press_space(service)
@@ -1990,8 +1982,7 @@ def test_a_silence_of_the_window_keys_releases_the_clutch_key_and_stops_the_arm_
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
             run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
-        _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
-        _press_space(service)
+        service.press_clutch_key()
         window_keys.send()
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
 
@@ -2130,7 +2121,6 @@ def test_a_release_of_the_clutch_frees_a_leader_that_travels_and_the_arms_hold(
     with _pedal(leader_service) as pedal:
         with _press_in_ready_wait(leader_service, pedal, b=1.0):
             run = runtime.start(policy)
-        _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
         pedal.hold(a=1.0)
         _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
         pedal.hold()
@@ -2309,8 +2299,6 @@ def test_a_leader_takeover_from_a_pedal_that_gives_only_controls_holds_the_arms_
     pedal = _ControlsPedal(leader_service)
     with _in_thread(pedal.ready):
         run = runtime.start(_leader_takeover_policy(socket_path))
-    _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
-    pedal.see_prompt()
     pedal.send(CLUTCH, press=CLUTCH)
     held = _drive_until(run, _held, obs=LEADER_OBS)
     np.testing.assert_allclose(_joints(held, keys.RIGHT_ARM), FOLLOWER_JOINTS[keys.RIGHT_ARM])
