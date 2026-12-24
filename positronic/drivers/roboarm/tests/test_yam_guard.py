@@ -635,10 +635,10 @@ def test_a_slide_along_a_side_keeps_the_speed_cap_of_each_joint(servo_on: bool):
 
 
 def test_a_slide_along_a_side_keeps_the_arm_clear_of_an_obstacle(judge_model: MenagerieYam):
-    wall = HalfSpace('wall', (-1.0, 0.0, 0.0), 0.70)
-    walled = obstacles.Obstacles((obstacles.Box((wall.offset, -1.0, 0.0), (0.75, 1.0, 1.5)),))
+    wall = HalfSpace('wall', (-1.0, 0.0, 0.0), 0.66)
+    walled = obstacles.Obstacles((obstacles.Box((wall.offset, -1.0, 0.0), (0.71, 1.0, 1.5)),))
     trace = harness.run_case(
-        _random_stream(5), base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True, obstacles=walled
+        _random_stream(19), base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True, obstacles=walled
     )
     passes = harness.sent_passes(trace, judge_model, (wall,))
     assert not passes, passes[0]
