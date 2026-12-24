@@ -20,6 +20,9 @@
 ### Evals
 - `serve_molmo_spaces` takes `hook_env`, and the launcher command takes `--hook-env DIR NAME=VALUE`: environment variables for the env server of each hook file under a directory of the hook root. The env server of a hook file gets the variables of each such directory that holds the file, and the variables of the innermost directory win. A directory outside the hook root is refused, and so is `PYTHONPATH`, which holds the env server modules
 
+### Teleop
+- The session parameter `tool_rotation` and `positronic teleop --tool_rotation=True` turn on tool rotation. While the headset shows the wrist camera of an arm, a turn of the hand turns that arm's gripper about its own axes. A shift of the hand stays in the world mapping. When the view changes while control is on, the new turn mapping starts from the last target, and the shift axes stay. `cfg.policy.teleop_trossen_tool` is `teleop_trossen` with tool rotation. The default is off ([Tool rotation](../positronic/teleop/README.md#tool-rotation))
+
 ## [0.4.21] - 2026-12-23
 
 Client 0.47.80 and its CLI read more of a run. They list the episodes of a run, read its delivered reports and the interim report of a rig plan, and give its address on the console. They read the credit history, the expiry of credits and the price list, and turn the emails about runs off and on. `positronic eval list` takes a search, filters and an order. `positronic eval catalog` lists the real robots that a plan can name. A task of a plan can set the instruction of the policy with `prompt`.
