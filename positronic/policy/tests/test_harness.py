@@ -3164,6 +3164,54 @@ def test_privileged_fault_counts_survive_the_recording_and_reset_each_episode(tm
             assert episode.static[f'{policy_keys.PRIVILEGED_FAULT_NS}.{GROUND_TRUTH}'] == 0
 
 
+def test_a_silent_recording_only_camera_and_a_healthy_one_give_different_statics():
+    """The first camera never sends. The second sends in the first episode only, so the next holds its last image."""
+    never, stops, healthy = keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2, keys.WRIST_IMAGE
+    frames = 10
+    with _episode_ports(privileged=(never, stops, healthy)) as h:
+        h.observation.emit(0)
+        for expected in ({never: 0, stops: frames, healthy: frames}, {never: 0, stops: 1, healthy: frames}):
+            answer = h.caller(Rollout(Task('silent', None), Positions(), h.dataset))
+            h.instruction.emit('silent')
+            start = h.world.clock.now_ns()
+            for frame in range(frames):
+                h.world.clock.advance_to_ns(start + frame * FRAME_NS)
+                h.privileged[healthy].emit(np.array([frame]))
+                if expected[stops] == frames:
+                    h.privileged[stops].emit(np.array([frame]))
+                next(h.loop)
+            h.done.emit({eval_keys.SUCCESS: True})
+            next(h.loop)
+            assert answer.result()[eval_keys.SUCCESS]
+            episode = h.dataset.episodes[-1]
+            recorded = [name for name, _, _ in episode.records]
+            for camera, samples in expected.items():
+                assert episode.static[f'{policy_keys.PRIVILEGED_SAMPLES}.{camera}'] == samples
+                assert recorded.count(camera) == samples
+                assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{camera}'] == 0
+                assert episode.static[f'{policy_keys.PRIVILEGED_FAULT_NS}.{camera}'] == 0
+
+
+def test_a_privileged_message_that_records_nothing_is_not_counted_as_a_sample():
+    """A simulator sends an empty mapping at reset for a task without metrics."""
+    with _episode_ports(privileged=(GROUND_TRUTH,)) as h:
+        h.observation.emit(0)
+        answer = h.caller(Rollout(Task('empty', None), Positions(), h.dataset))
+        h.instruction.emit('empty')
+        start = h.world.clock.now_ns()
+        for frame, value in enumerate(({}, {'.reward': 1.0}, {'.reward': 2.0})):
+            h.world.clock.advance_to_ns(start + frame * FRAME_NS)
+            h.privileged[GROUND_TRUTH].emit(value)
+            next(h.loop)
+        h.done.emit({eval_keys.SUCCESS: True})
+        next(h.loop)
+        assert answer.result()[eval_keys.SUCCESS]
+        episode = h.dataset.episodes[-1]
+        rewards = [value for name, value, _ in episode.records if name == f'{GROUND_TRUTH}.reward']
+        assert rewards == [1.0, 2.0]
+        assert episode.static[f'{policy_keys.PRIVILEGED_SAMPLES}.{GROUND_TRUTH}'] == 2
+
+
 def test_held_privileged_error_counts_once_and_to_the_end_of_each_episode():
     with _episode_ports(privileged=(DEPTH, GROUND_TRUTH)) as h:
         h.observation.emit(0)
