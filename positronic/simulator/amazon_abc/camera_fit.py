@@ -63,6 +63,19 @@ ZED_X_FIT = CameraFit(
 )
 
 
+# The near clip distance of the ABC scenes on MuJoCo 3.8, the version that ABC declares, in metres. With a closer
+# plane, a wrist camera shows a dark part of its gripper finger.
+_NEAR_CLIP = 0.042
+
+
+def keep_near_clip(model: mujoco.MjModel) -> None:
+    """Move the near clip plane of a scene that ABC has just compiled out to ``_NEAR_CLIP``.
+
+    MuJoCo scales the plane by the size that it computes for the scene, and from 3.10 it computes a smaller size.
+    """
+    model.vis.map.znear = max(model.vis.map.znear, _NEAR_CLIP / model.stat.extent)
+
+
 def _rotation(axis: int, angle_deg: float) -> np.ndarray:
     c, s = np.cos(np.radians(angle_deg)), np.sin(np.radians(angle_deg))
     i, j = [(1, 2), (2, 0), (0, 1)][axis]
