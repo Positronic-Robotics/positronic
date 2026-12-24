@@ -286,6 +286,7 @@ def trossen(
     clip_self_collision=True,
     slide_along_sides=False,
     slide_approach_per_s=None,
+    keep_arms_apart=False,
     heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
@@ -328,6 +329,7 @@ def yam_bimanual(
     clip_self_collision: bool,
     slide_along_sides: bool,
     slide_approach_per_s: float | None,
+    keep_arms_apart: bool,
     heat_limits: 'HeatLimits',
 ):
     """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
@@ -341,10 +343,13 @@ def yam_bimanual(
     ``clip_self_collision``, the guard of an arm also keeps its links, gripper and attachments clear of each other. With
     ``slide_along_sides``, a side of the box takes only the part of a move toward it, so the arm goes on along the side,
     and a part nears a side at most at ``slide_approach_per_s`` times its distance to it; None is the driver rate.
+    With ``keep_arms_apart``, each arm stops before a part of it comes within 25 mm of a part of the other arm, but a
+    finger may touch a finger, and the right arm makes way where each arm holds the other (``SharedSpace``).
     ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
     settings that its chain reports.
     """
     from positronic import geom
+    from positronic.drivers.roboarm.arm_to_arm import SharedSpace
     from positronic.drivers.roboarm.yam import driver as yam_driver
 
     arms = {
@@ -365,11 +370,16 @@ def yam_bimanual(
             clip_self_collision=clip_self_collision,
             slide_along_sides=slide_along_sides,
             slide_approach_per_s=slide_approach_per_s,
+            shared_space=SharedSpace(goes_back=side == keys.RIGHT_ARM) if keep_arms_apart else None,
             heat_limits=heat_limits,
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
-    return bimanual('yam_bimanual', arms, cameras)
+    built = bimanual('yam_bimanual', arms, cameras)
+    if keep_arms_apart:
+        left, right = (arms[side] for side in keys.BIMANUAL_ARMS)
+        built.device_links = ((left.pose, right.other_pose), (right.pose, left.other_pose))
+    return built
 
 
 # The yambox station. Its CAN chains carry the names udev gives the two adapters, because `can0` and `can1`

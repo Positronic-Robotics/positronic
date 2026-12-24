@@ -3068,6 +3068,27 @@ def test_wiring_rejects_privileged_names_shared_with_policy_signals(episode_harn
         wire.wire_embodiment(h.world, h.harness, h.embodiment, privileged=privileged)
 
 
+def test_a_device_link_carries_a_signal_from_one_device_to_another():
+    sender, taker = Passive(), Passive()
+    out, into = pimm.ControlSystemEmitter[int](sender), pimm.ControlSystemReceiver[int](taker)
+    embodiment = Embodiment(
+        descriptor='linked-devices',
+        observations={},
+        commands={},
+        prepare_handlers={},
+        static_meta={},
+        meta_source=None,
+        device_links=((out, into),),
+    )
+    harness = Harness(embodiment)
+    with pimm.World() as world:
+        wire.wire_embodiment(world, harness, embodiment)
+        world.start([harness, sender, taker])
+        out.emit(3)
+        message = into.read()
+    assert message is not None and message.data == 3
+
+
 def test_a_command_without_a_device_records_simulation_timestamps(tmp_path):
     class Move(Policy):
         def run(self, runtime):

@@ -106,6 +106,8 @@ def wire_embodiment(
         world.connect(source, harness.camera_meta_in[image_signal])
     for receiver in embodiment.idle_park_inputs:
         world.connect(harness.between_episodes, receiver)
+    for emitter, receiver in embodiment.device_links:
+        world.connect(emitter, receiver)
     if done is not None:
         world.connect(done, harness.done)
 

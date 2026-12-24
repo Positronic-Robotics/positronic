@@ -22,6 +22,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAMERAS, zed_uvc
 from positronic.drivers.camera.linux_video import LinuxVideo
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_to_arm import SharedSpace
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -379,6 +380,24 @@ def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_the_sides_of_its_box(
     assert slides == dict.fromkeys(('can0', 'can1', 'can2'), (True, 3.0))
 
 
+def test_the_config_of_a_yam_rig_keeps_its_arms_apart_only_where_it_says_so(monkeypatch: pytest.MonkeyPatch):
+    arms: dict[str, tuple[SharedSpace | None, MagicMock]] = {}
+
+    def robot(channel: str, *, shared_space: SharedSpace | None, **_: object) -> MagicMock:
+        arms[channel] = shared_space, MagicMock()
+        return arms[channel][1]
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    config = embodiment.yam_bimanual.override(cameras={})
+    assert config.instantiate().device_links == ()
+    assert [shared for shared, _ in arms.values()] == [None, None]
+
+    built = config.override(keep_arms_apart=True).instantiate()
+    (left_shared, left), (right_shared, right) = arms['can0'], arms['can1']
+    assert (left_shared, right_shared) == (SharedSpace(goes_back=False), SharedSpace(goes_back=True))
+    assert built.device_links == ((left.pose, right.other_pose), (right.pose, left.other_pose))
+
+
 def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
     arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
 
@@ -606,6 +625,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             clip_self_collision=True,
             slide_along_sides=False,
             slide_approach_per_s=None,
+            keep_arms_apart=False,
             heat_limits=MagicMock(),
             stream=MagicMock(),
             motion=MagicMock(),
