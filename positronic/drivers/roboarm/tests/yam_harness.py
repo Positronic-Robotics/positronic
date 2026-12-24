@@ -341,10 +341,11 @@ class _Run:
         robot_kwargs: dict[str, Any],
         clock: MockClock | None = None,
         servo_on: bool = False,
+        make_chain: Callable[[MockClock, Faults, np.random.Generator], FaultyChain] = FaultyChain,
     ):
         self.clock = MockClock() if clock is None else clock
         self.rng = np.random.default_rng(case.seed + 1)
-        self.chain = FaultyChain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
+        self.chain = make_chain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.states = RecordingEmitter()
@@ -455,15 +456,21 @@ def collect_after(run: Callable[P, T]) -> Callable[P, T]:
 
 
 @collect_after
-def run_case(case: Case, servo_on: bool = False, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) -> Trace:
-    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, with its ``servo_on`` input at ``servo_on``,
-    then stop the driver, which parks the arm.
+def run_case(
+    case: Case,
+    servo_on: bool = False,
+    bounds: 'sk.Box | None' = None,
+    make_chain: Callable[[MockClock, Faults, np.random.Generator], FaultyChain] = FaultyChain,
+    **robot_kwargs: Any,
+) -> Trace:
+    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs`` on the chain of ``make_chain``, with its
+    ``servo_on`` input at ``servo_on``, then stop the driver, which parks the arm.
 
     A ``set_bounds`` call gives the arm ``bounds``, where it is not None, at rest after the start move.
     """
     answers: list[MoveStatus | Exception] = []
     with pimm.World() as world:
-        run = _Run(case, world, robot_kwargs, servo_on=servo_on)
+        run = _Run(case, world, robot_kwargs, servo_on=servo_on, make_chain=make_chain)
         run.ready()
         if bounds is not None:
             run.run_for(BOUNDS_AT_REST_S)

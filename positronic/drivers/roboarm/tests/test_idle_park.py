@@ -106,16 +106,27 @@ def test_a_tick_that_stops_an_idle_park_closes_it_and_its_answer_goes_nowhere():
     park.start(_travel(5, closed), ended.append, IdleTimer(0.0))
     park.step()
 
-    assert park.stop_on_request(True, None, None) is ParkTick.GOES_ON
-    assert park.stop_on_request(True, 0.5, None) is ParkTick.STOPPED
+    idle = IdleTimer(None)
+    assert park.stop_on_request(True, None, None, idle, 1.0) is ParkTick.GOES_ON
+    assert park.stop_on_request(True, 0.5, None, idle, 2.0) is ParkTick.STOPPED
     assert closed == [True]
     assert not park.running
     assert park.step() is None
     assert ended == []
+    assert idle.due(2.0 + IDLE_S, IDLE_S) and not idle.due(1.0 + IDLE_S, IDLE_S), 'the stop counts from its tick'
 
 
 def test_no_tick_stops_an_idle_park_that_does_not_run():
-    assert IdlePark[str]().stop_on_request(False, 0.5, 'home') is ParkTick.GOES_ON
+    idle = IdleTimer(None)
+    assert IdlePark[str]().stop_on_request(True, 0.5, 'home', idle, 1.0) is ParkTick.GOES_ON
+    assert not idle.due(1.0 + IDLE_S, IDLE_S), 'a request with no park counts nothing here'
+
+
+def test_a_tick_with_the_idle_park_off_counts_the_idle_time_from_that_tick():
+    idle = IdleTimer(0.0)
+    assert IdlePark[str]().stop_on_request(False, None, None, idle, 5.0) is ParkTick.GOES_ON
+    assert not idle.due(IDLE_S, IDLE_S)
+    assert idle.due(5.0 + IDLE_S, IDLE_S)
 
 
 def test_a_closed_idle_park_closes_its_travel():
@@ -124,6 +135,15 @@ def test_a_closed_idle_park_closes_its_travel():
     park.step()
     park.close()
     park.close()
+    assert closed == [True]
+    assert not park.running
+
+
+def test_the_end_of_a_with_block_closes_the_idle_park():
+    closed: list[bool] = []
+    with IdlePark[str]() as park:
+        park.start(_travel(5, closed), lambda answer: None, IdleTimer(0.0))
+        park.step()
     assert closed == [True]
     assert not park.running
 
