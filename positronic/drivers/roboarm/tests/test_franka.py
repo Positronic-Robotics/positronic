@@ -4,7 +4,7 @@ import importlib.util
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Set
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -183,6 +183,14 @@ def _flange_at(q: np.ndarray) -> geom.Transform3D:
     return geom.Transform3D(np.array([0.4, 0.0, 0.3]) + 0.1 * np.asarray(q, dtype=np.float64)[:3], TURN)
 
 
+@dataclass(frozen=True)
+class _PoseIkAnswer:
+    """A ``pf.PoseIkAnswer``: the joints for a pose, and what holds them short of it."""
+
+    q: np.ndarray
+    held_by: set[str]
+
+
 class FakeArm:
     """In-memory ``pf.Robot``: a commanded joint target is reached after ``polls_to_reach`` reads of ``goal``.
 
@@ -231,6 +239,9 @@ class FakeArm:
         self.reference_braked_ticks = np.zeros(7, dtype=np.int64)
         self.reference_band_clamps = np.zeros(7, dtype=np.int64)
         self.ik_targets: list[np.ndarray] = []
+        # The sides, or 'self', that hold each IK answer short of its pose, and whether a side holds the last target.
+        self.ik_held_by: set[str] = set()
+        self.held_at_a_side = False
         # The joint speeds every state reports, and what only the forward kinematics raises.
         self.dq = np.zeros(7)
         self.fk_raises: Exception | None = None
@@ -274,11 +285,16 @@ class FakeArm:
             return _Goal(self.goal_status, 'scripted')
         if self._polls >= self.polls_to_reach:
             self.q = self.targets[-1].copy()
-            return _Goal(franka.pf.GoalStatus.REACHED, None)
+            settled = franka.pf.GoalStatus.BOUNDED if self.held_at_a_side else franka.pf.GoalStatus.REACHED
+            return _Goal(settled, None)
         return _Goal(franka.pf.GoalStatus.IN_FLIGHT, None)
 
-    def set_target_joints(self, target) -> None:
+    def set_target_joints(self, target: np.ndarray, *, held_by: Set[str] = frozenset()) -> None:
+        """Take ``target``, and count it once at each name in ``held_by``."""
         self._record(Call.SET_TARGET_JOINTS)
+        for key in held_by:
+            self.bindings[key] = self.bindings.get(key, 0) + 1
+        self.held_at_a_side = any(key != 'self' for key in held_by)
         self.targets.append(np.asarray(target, dtype=np.float64))
         self._polls = 0
 
@@ -308,12 +324,12 @@ class FakeArm:
         self._record(Call.SET_COLLISION_BEHAVIOR)
         self.collision_thresholds = thresholds
 
-    def inverse_kinematics_with_limits(self, pose) -> np.ndarray:
+    def solve_pose(self, pose: np.ndarray) -> _PoseIkAnswer:
         self._record(Call.INVERSE_KINEMATICS)
         self.ik_targets.append(np.asarray(pose, dtype=np.float64))
         if self.ik_raises is not None:
             raise self.ik_raises
-        return self.q.copy()
+        return _PoseIkAnswer(self.q.copy(), set(self.ik_held_by))
 
     def forward_kinematics(self, q) -> np.ndarray:
         self._record(Call.FORWARD_KINEMATICS)
@@ -750,7 +766,7 @@ def test_a_report_keeps_the_target_and_time_of_one_command_across_shared_memory(
     run = _start_run(world, driver)
     assert reports.read() is None
 
-    monkeypatch.setattr(arm, 'inverse_kinematics_with_limits', lambda pose: PAST_J4)
+    monkeypatch.setattr(arm, 'solve_pose', lambda pose: _PoseIkAnswer(PAST_J4, set()))
     pose = command.CartesianPosition(geom.Transform3D.identity)
     stamp = 2**53 + 1
     feed.push(pose, ts=stamp)
@@ -867,7 +883,7 @@ def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inp
     desk: FakeDesk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     arm = FakeArm(PARK)
-    monkeypatch.setattr(arm, 'inverse_kinematics_with_limits', lambda pose: PAST_J4)
+    monkeypatch.setattr(arm, 'solve_pose', lambda pose: _PoseIkAnswer(PAST_J4, set()))
     driver = _driver(arm, guard=Guard(attachments=(DROID_WRIST_CAMERA,)))
     gripper = FakeRobotiq2F()
     rig = embodiment.droid.target(driver, gripper, {})
@@ -1249,8 +1265,8 @@ def _held_at(arm: FakeArm, *keys: str) -> None:
     move BOUNDED where it stands."""
     take = arm.set_target_joints
 
-    def held(target) -> None:
-        take(target)
+    def held(target: np.ndarray, **kwargs: Any) -> None:
+        take(target, **kwargs)
         for key in keys:
             arm.bindings[key] = arm.bindings.get(key, 0) + 1
 
@@ -1316,6 +1332,40 @@ def _floor(kinematics, name: str) -> float:
     """The least distance that the guard keeps between the two parts of the self pair ``name``, m."""
     index = [pair.name for pair in kinematics.model.self_collision.pairs].index(name)
     return kinematics.self_pair_limit(index)
+
+
+BELOW_THE_DESK = command.CartesianPosition(geom.Transform3D(np.array([0.5, 0.0, -0.1]), TURN))
+
+
+@needs_arm_model
+@pytest.mark.parametrize(
+    ('held_by', 'status', 'holds_named'),
+    [
+        ({'desk'}, MoveStatus.BOUNDED, [((BoxSide.DESK,), False)] * 2),
+        ({'desk', 'self'}, MoveStatus.BOUNDED, [((BoxSide.DESK,), True)] * 2),
+        ({'self'}, MoveStatus.ARRIVED, []),
+    ],
+    ids=['the desk', 'the desk and the links', 'only the links'],
+)
+def test_each_sync_move_that_the_ik_holds_at_a_side_answers_bounded_and_names_what_held_it(
+    world: pimm.World, held_by: set[str], status: MoveStatus, holds_named: list[tuple[tuple[BoxSide, ...], bool]]
+):
+    arm = FakeArm(PARK, polls_to_reach=1)
+    arm.ik_held_by = held_by
+    driver = _driver(arm, manage_desk=False, guard=roboarm_cfg.droid_guard.instantiate())
+    holds, clock = RecordingEmitter(), MockClock()
+    driver.move_holds._bind(holds, clock=clock)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(2):  # through the opening move
+        next(loop)
+    for _ in range(2):
+        answer = move(BELOW_THE_DESK)
+        for _ in range(20):
+            if not answer.done():
+                next(loop)
+        assert answer.result() is status
+    assert [(hold.sides, hold.self_pair is not None) for _, hold in holds.emitted] == holds_named
 
 
 @needs_arm_model
@@ -4486,6 +4536,38 @@ DESK_AND_BACK = _Bounds(
 )
 
 
+@pytest.mark.parametrize(
+    ('held_by', 'cmd', 'desk', 'self_pairs'),
+    [
+        ({'desk'}, BELOW_THE_DESK, 10, 0),
+        ({'self'}, BELOW_THE_DESK, 0, 10),
+        (set(), BELOW_THE_DESK, 0, 0),
+        ({'desk', 'self'}, command.JointPosition(JOGGED), 0, 0),  # a joint command runs no IK
+    ],
+)
+def test_each_streamed_pose_that_the_ik_holds_counts_once_in_the_report(
+    held_by: set[str], cmd: command.CommandType, desk: int, self_pairs: int
+):
+    arm = FakeArm(PARK, polls_to_reach=1)
+    arm.ik_held_by = held_by
+    arm.workspace_bounds = DESK_AND_BACK
+    driver = _driver(arm, manage_desk=False)
+    feed, states, clock = ManualCommandReceiver(), RecordingEmitter(), MockClock()
+    driver.commands._bind(feed)
+    driver.state._bind(states, clock=clock)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(3):  # through the opening move
+        next(loop)
+    for _ in range(10):
+        feed.push(cmd)
+        next(loop)
+    next(loop)
+    report = states.emitted[-1][1].guard
+    assert report is not None
+    assert report.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.DESK: desk}
+    assert report.self_bindings == self_pairs
+
+
 def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(desk, world):
     arm = FakeArm(PARK)
     arm.workspace_bounds = DESK_AND_BACK
@@ -4680,7 +4762,7 @@ def test_a_slide_of_the_guard_keeps_each_joint_in_the_range_that_the_driver_clam
     margin = built.kwargs['joint_limit_margin']
     joints = [link for link in built.kwargs['arm_model'].chain.links if link.joint >= 0]
     arm = _arm(_driver(FakeArm(PARK), manage_desk=False), MockClock())
-    highest, lowest = (arm.to_joints(command.JointPosition(np.full(len(PARK), q))) for q in (10.0, -10.0))
+    highest, lowest = (arm.to_joints(command.JointPosition(np.full(len(PARK), q))).q for q in (10.0, -10.0))
 
     np.testing.assert_array_equal([joint.upper - margin for joint in joints], highest)
     np.testing.assert_array_equal([joint.lower + margin for joint in joints], lowest)
@@ -5384,10 +5466,10 @@ def test_a_libfranka_failure_sending_a_move_loses_the_arm(desk, world, monkeypat
     sent = getattr(arm, send)
     failures = [RuntimeError('libfranka: TCP send: Broken pipe')]
 
-    def send_once_failing(*args):
+    def send_once_failing(*args: Any, **kwargs: Any):
         if failures:
             raise failures.pop()
-        return sent(*args)
+        return sent(*args, **kwargs)
 
     monkeypatch.setattr(arm, send, send_once_failing)
     mover = _mover(world, driver)
@@ -5414,10 +5496,10 @@ def test_a_libfranka_failure_sending_a_streamed_target_loses_the_arm(desk, world
     sent = arm.set_target_joints
     failures = [RuntimeError('libfranka: TCP send: Broken pipe')]
 
-    def send_once_failing(*args):
+    def send_once_failing(*args: Any, **kwargs: Any):
         if failures:
             raise failures.pop()
-        return sent(*args)
+        return sent(*args, **kwargs)
 
     monkeypatch.setattr(arm, 'set_target_joints', send_once_failing)
     feed.push(command.JointPosition(JOGGED))
