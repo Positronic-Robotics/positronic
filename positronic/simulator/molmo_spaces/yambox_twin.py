@@ -243,17 +243,6 @@ class YamboxTwin:
         )
 
     @staticmethod
-    def _set_finger_travel_limits(spec: mj.MjSpec, finger_open: float) -> None:
-        """Set the travel limit of each finger joint and its actuator to ``finger_open``."""
-        # The upstream arm model stops the finger joints at 37.5 mm and their actuator at 41 mm.
-        for side in SIDES:
-            left = spec.joint(f'{PREFIX}{side}_left_finger')
-            left.range = np.array([left.range[0], finger_open])
-            right = spec.joint(f'{PREFIX}{side}_right_finger')
-            right.range = np.array([-finger_open, right.range[1]])
-            spec.actuator(f'{PREFIX}{side}_gripper').ctrlrange = np.array([0.0, finger_open])
-
-    @staticmethod
     def _drive(model: mj.MjModel, actuator: str, kp: float, kd: float, effort: float | None) -> None:
         i = model.actuator(actuator).id
         model.actuator_gainprm[i, 0] = kp
@@ -284,6 +273,17 @@ class YamboxTwin:
                         solref=solref,
                         solimp=list(SQUEEZE_SOLIMP),
                     )
+
+    @staticmethod
+    def _set_finger_travel_limits(spec: mj.MjSpec, finger_open: float) -> None:
+        """Set the travel limit of each finger joint and its actuator to ``finger_open``."""
+        # The upstream arm model stops the finger joints at 37.5 mm and their actuator at 41 mm.
+        for side in SIDES:
+            left = spec.joint(f'{PREFIX}{side}_left_finger')
+            left.range = np.array([left.range[0], finger_open])
+            right = spec.joint(f'{PREFIX}{side}_right_finger')
+            right.range = np.array([-finger_open, right.range[1]])
+            spec.actuator(f'{PREFIX}{side}_gripper').ctrlrange = np.array([0.0, finger_open])
 
     def __init__(
         self,
