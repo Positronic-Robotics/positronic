@@ -1591,6 +1591,27 @@ def test_a_target_back_in_reach_of_the_posture_before_a_turn_starts_gets_no_turn
     assert np.linalg.norm(YamKinematics().fk(asked[0][-1]).translation - back.translation) < 0.002
 
 
+def test_a_search_of_the_postures_for_a_moving_target_keeps_its_budget_in_each_tick(
+    slow_search_rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    follow, follows = YamKinematics.follow, []
+
+    def counted(self: YamKinematics, *args: Any, **kwargs: Any) -> np.ndarray:
+        follows[-1] += 1
+        return follow(self, *args, **kwargs)
+
+    monkeypatch.setattr(YamKinematics, 'follow', counted)
+    follows.append(0)
+    slow_search_rig.ready()
+    follows.clear()
+    for pose in _around_the_base(np.linspace(0.0, -230.0, 800)):
+        follows.append(0)
+        slow_search_rig.commands.push(command.CartesianPosition(pose))
+        slow_search_rig.tick()
+    assert _turns_from_the_end_of_joint_1(_asked(slow_search_rig)), 'no search came to a turn'
+    assert max(follows) == 2, 'a tick follows its target, and the budget of the search holds one follow more'
+
+
 def test_a_turn_whose_target_moves_on_fast_takes_each_goal_found_and_reaches_the_target_when_it_stops(rig, caplog):
     rig.ready()
     carry = _around_the_base(np.linspace(0.0, -230.0, 800))
@@ -1617,7 +1638,7 @@ def _start_a_turn(rig: Rig, degrees: float = -230.0) -> geom.Transform3D:
     return poses[-1]
 
 
-def test_a_turn_whose_target_moves_on_with_no_stop_takes_each_goal_found(rig):
+def test_a_turn_whose_target_moves_on_with_no_stop_takes_each_goal_found(rig: Rig) -> None:
     rig.ready()
     _start_a_turn(rig)
     on = _around_the_base(np.linspace(-230.0, -300.0, 140))[-140:]  # 50°/s, away from the posture that the turn left
@@ -1628,7 +1649,7 @@ def test_a_turn_whose_target_moves_on_with_no_stop_takes_each_goal_found(rig):
     assert asked[-1][0] - asked[0][0] > np.radians(90), 'joint 1 did not turn on toward the other posture'
 
 
-def test_a_turn_whose_target_does_not_stop_moves_the_arm_along_with_it(rig):
+def test_a_turn_whose_target_does_not_stop_moves_the_arm_along_with_it(rig: Rig) -> None:
     rig.ready()
     _start_a_turn(rig)
     back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
@@ -3259,7 +3280,7 @@ def test_a_target_that_jumps_back_during_a_turn_stops_the_turn_at_once(rig, capl
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back.translation) < 0.002
 
 
-def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_turn_on(rig):
+def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_turn_on(rig: Rig) -> None:
     rig.ready()
     _stream_poses(rig, [_start_a_turn(rig)] * 10)
     at = _asked(rig)[-1][0]
@@ -3408,7 +3429,8 @@ def test_a_turn_that_a_search_finds_after_the_stream_stops_holds(monkeypatch: py
     # rules-allow: implementation-bound-tests — the search of the driver runs no slower than one step a tick
     ik_steps = YamKinematics.ik_steps
 
-    def slow_ik_steps(self, *args, **kwargs):  # each step of the search takes four ticks: it ends after the dwell
+    # Each step of the search takes four ticks: it ends after the dwell
+    def slow_ik_steps(self: YamKinematics, *args: Any, **kwargs: Any) -> Generator[int, None, np.ndarray | None]:
         steps = ik_steps(self, *args, **kwargs)
         while True:
             try:
