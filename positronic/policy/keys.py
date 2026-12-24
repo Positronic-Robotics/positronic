@@ -79,6 +79,14 @@ PLAN = 'plan'
 REPLAN_NOW = 'replan_now'
 
 
+class OBS:
+    """Time and tick of the current decision, even when reusing an older sample."""
+
+    TIME_NS = 'policy.time_ns'
+    TICK = 'policy.tick'
+    TIME_KEYS = (TIME_NS, TICK)
+
+
 class CallLog:
     """The series that a remote policy records with ``Runtime.record`` for each call, under ``NAME``.
 

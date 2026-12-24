@@ -108,9 +108,8 @@ often its own interpreter — a helper two of them need belongs in core.
 What the goals and principles force. Each is stated with what forces it —
 revisit a decision only by revisiting its premises.
 
-**One runtime owns policy time.** A policy reads `runtime.time_ns`, which uses the
-world's clock in simulation and on hardware. Sensor values carry no shared current-time
-field. Submitted work becomes available according to the runtime's timing rules, so
+**One clock governs policy time.** The harness supplies the episode time and tick in
+each observation. Submitted work becomes available according to the runtime's timing rules, so
 simulation can include inference latency without exposing its clock implementation.
 
 **The scheduling processor owns and plays the plan; the driver executes commands.**

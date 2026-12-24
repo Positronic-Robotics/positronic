@@ -90,6 +90,7 @@ from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
+from positronic.policy.tests.fakes import start_policy
 from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import CONTROLLER_AXES, OperatorPosition, Tracker
@@ -593,7 +594,7 @@ def _readied_run(service: TeleopService, headset: '_Headset', runtime: Executor,
     """A run of a remote policy that the teleoperator readied. Its session prepares until Ready."""
     # The press releases B after Ready. A test press before that release would be lost in it.
     with _press_in_ready_wait(service, headset, b=1.0):
-        run = runtime.start(_policy(socket_path, **params))
+        run = start_policy(runtime, _policy(socket_path, **params))
     return run
 
 
@@ -624,9 +625,9 @@ class _Grasp(Policy):
     grip = 0.8
 
     def run(self, runtime):
-        yield
+        obs = yield
         while True:
-            yield Step({keys.TARGET_GRIP: self.grip}, runtime.time_ns + 10_000_000)
+            obs = yield Step({keys.TARGET_GRIP: self.grip}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
 
 
 @pytest.mark.parametrize('mode', [DROID_IMPEDANCE, None], ids=['impedance', 'native_law'])
@@ -641,7 +642,7 @@ def test_each_move_of_the_teleoperator_carries_the_control_mode_of_the_service(
             if takeover:
                 limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
                 operator = SwitchHold(Dagger(_Grasp(), operator), (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit})
-            run = runtime.start(operator)
+            run = start_policy(runtime, operator)
         _drive_until(run, lambda _: served.phase is Phase.RUNNING)
         headset.press(a=1.0)
         move = _drive_until(run, _is_move)
@@ -656,7 +657,7 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
     limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
     with service, _Headset(service) as headset:
         with _press_in_ready_wait(service, headset, b=1.0):
-            run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+            run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
         metadata = runtime.metadata_snapshot()[f'{MANAGER}.{policy_keys.SERVER}']
         assert metadata[policy_keys.LICENSE] == 'operator-terms'
         assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
@@ -699,7 +700,7 @@ class _AsksForHelp(Policy):
             if seen is not None and len(self.results) < HelpResult.model_validate_json(seen).n:
                 self.results.append(HelpResult.model_validate_json(seen))
             asked = self._requests[len(self.results) :]
-            obs = yield Step(asked[0].to_commands() if asked else {}, runtime.time_ns + 10_000_000)
+            obs = yield Step(asked[0].to_commands() if asked else {}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
 
 
 def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(socket_path, runtime):
@@ -707,7 +708,7 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
     with TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
         with _Headset(served) as headset:
             with _press_in_ready_wait(served, headset, b=1.0):
-                run = runtime.start(Dagger(base, _policy(socket_path)))
+                run = start_policy(runtime, Dagger(base, _policy(socket_path)))
             _drive_until(run, lambda _: APPROVE.reason in served.view_text().lines)
         # The headset is lost: no answer comes, and the rig holds.
         held, end = _drive(run, 1.0)
@@ -1150,9 +1151,9 @@ class _TwoGrips(Policy):
         self.commands = {ARM_TARGET_GRIPS[keys.LEFT_ARM]: left, ARM_TARGET_GRIPS[keys.RIGHT_ARM]: right}
 
     def run(self, runtime):
-        yield
+        obs = yield
         while True:
-            yield Step(self.commands, runtime.time_ns + 10_000_000)
+            obs = yield Step(self.commands, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
 
 
 @pytest.mark.parametrize('lost', [webxr.LEFT, webxr.RIGHT])
@@ -1165,7 +1166,7 @@ def test_bimanual_takeover_switches_both_arms_and_stops_on_either_loss(service, 
     policy = SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
     with _Headset(service) as headset:
         with _press_in_ready_wait(service, headset, b=1.0):
-            run = runtime.start(policy)
+            run = start_policy(runtime, policy)
         assert run.send(BIMANUAL_OBS).commands == model.commands
         headset.press_left(a=1.0)
         assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == BASE
@@ -1711,7 +1712,7 @@ def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader
     pedal = _ControlsPedal(leader_service)
     send = pedal.send
     with _in_thread(pedal.ready):
-        run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
+        run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
     send(CLUTCH, press=CLUTCH)
     _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
     send()
@@ -1754,7 +1755,7 @@ def test_the_window_keys_and_the_clutch_key_with_no_pedal_ready_engage_and_compl
     ) as service:
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
-            run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
+            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
         service.press_clutch_key()
         window_keys.send()
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
@@ -1785,7 +1786,7 @@ def test_a_silence_of_the_window_keys_releases_the_clutch_key_and_stops_the_arm_
     ) as service:
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
-            run = runtime.start(_policy(socket_path, arms='BIMANUAL'))
+            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
         service.press_clutch_key()
         window_keys.send()
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
@@ -1924,7 +1925,7 @@ def test_a_release_of_the_clutch_frees_a_leader_that_travels_and_the_arms_hold(
     policy = SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
     with _pedal(leader_service) as pedal:
         with _press_in_ready_wait(leader_service, pedal, b=1.0):
-            run = runtime.start(policy)
+            run = start_policy(runtime, policy)
         pedal.hold(a=1.0)
         _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
         pedal.hold()
@@ -2045,7 +2046,7 @@ def _held(step: Step) -> bool:
 def _leader_takeover_run(service: TeleopService, pedal: _Headset, socket_path: Path, runtime: Executor) -> PolicyRun:
     """A run of ``_leader_takeover_policy``, past Ready, where the model drives."""
     with _press_in_ready_wait(service, pedal, b=1.0):
-        run = runtime.start(_leader_takeover_policy(socket_path))
+        run = start_policy(runtime, _leader_takeover_policy(socket_path))
     first = run.send(LEADER_OBS)
     assert first is not None and first.outputs[CONTROL_SOURCE] == BASE
     return run
@@ -2106,7 +2107,7 @@ def test_a_leader_takeover_from_a_pedal_that_gives_only_controls_holds_the_arms_
 ):
     pedal = _ControlsPedal(leader_service)
     with _in_thread(pedal.ready):
-        run = runtime.start(_leader_takeover_policy(socket_path))
+        run = start_policy(runtime, _leader_takeover_policy(socket_path))
     pedal.send(CLUTCH, press=CLUTCH)
     held = _drive_until(run, _held, obs=LEADER_OBS)
     np.testing.assert_allclose(_joints(held, keys.RIGHT_ARM), FOLLOWER_JOINTS[keys.RIGHT_ARM])
@@ -2285,7 +2286,7 @@ def test_a_ready_wait_longer_than_the_infer_timeout_still_ends_with_ready(socket
                 headset.press(b=1.0)
 
             with _in_thread(press_late):
-                run = runtime.start(policy)
+                run = start_policy(runtime, policy)
                 assert service.phase is Phase.RUNNING
             run.close()
 
@@ -2366,7 +2367,7 @@ def test_the_default_deadlines_of_a_teleop_policy_outlast_a_five_minute_wait_for
         patch.object(WebsocketUnixClientWire, 'dial', return_value=_ReadyWaitOnAFakeClock(clock, ready_at)),
         patch('positronic.offboard.client.time', clock),
     ):
-        run = runtime.start(policy)
+        run = start_policy(runtime, policy)
     try:
         assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'teleop'
         assert clock.now == ready_at
@@ -3647,7 +3648,7 @@ def test_a_simulated_trial_with_touch_reaches_the_first_motion_command(service: 
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             ready = pool.submit(_touch_ready, service)
-            run = runtime.start(_policy(socket_path, cameras=[camera]))
+            run = start_policy(runtime, _policy(socket_path, cameras=[camera]))
             trial = ready.result()
         try:
             obs = ({**OBS, keys.camera_delivery(camera): n} for n in itertools.count())
@@ -3682,7 +3683,7 @@ def test_a_delayed_touch_reply_cannot_reach_the_arm(
     service.silence_limit = 0.3
     with ThreadPoolExecutor(max_workers=1) as pool:
         ready = pool.submit(_touch_ready, service)
-        run = runtime.start(_policy(socket_path, cameras=[camera]))
+        run = start_policy(runtime, _policy(socket_path, cameras=[camera]))
         trial = ready.result()
     obs = ({**OBS, keys.camera_delivery(camera): n} for n in itertools.count())
     try:
@@ -3721,7 +3722,7 @@ def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
     policy = _policy(socket_path, cameras=cameras, video_bitrate=bitrate)
     with ThreadPoolExecutor(max_workers=1) as pool:
         ready = pool.submit(_touch_ready, service)
-        run = runtime.start(policy)
+        run = start_policy(runtime, policy)
         assert ready.result() == service.state().touch_trial
     image = OBS[exterior]
     # The service drops a delivery that is not newer than the last one, so the numbers go on from call to call.
@@ -4354,10 +4355,10 @@ class _Watching(Policy):
         self.observations = 0
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        yield
+        obs = yield
         while True:
             self.observations += 1
-            yield Step({}, runtime.time_ns + 20_000_000)
+            obs = yield Step({}, obs[policy_keys.OBS.TIME_NS] + 20_000_000)
 
 
 def _record_one_episode(output_dir: Path, socket_path: Path, feed: bool, asked: bool) -> tuple[Episode, int]:
@@ -5022,7 +5023,7 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
             handoffs=2,
             model_sec=0.3,
         )
-        run = runtime.start(SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
         steps, end = _drive(run, 30.0)
         trials.result(timeout=10)
     assert 'Completion unconfirmed' in caplog.text
@@ -7436,7 +7437,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
             )
             ends, moves = [], []
             for _ in range(2):
-                started = pool.submit(runtime.start, _policy(socket_path, operator_position='BACK'))
+                started = pool.submit(start_policy, runtime, _policy(socket_path, operator_position='BACK'))
                 # A failure of the scripted headset is the cause of a run that never gets Ready, so it raises first.
                 wait([trials, started], return_when=FIRST_COMPLETED)
                 if trials.done():

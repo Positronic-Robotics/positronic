@@ -29,6 +29,7 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs.base import CommandsPathCodec
 from positronic.policy.codecs.image import image_observation
+from positronic.policy.keys import OBS
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -112,7 +113,7 @@ class PauseOnUnavailable(Policy):
                     return end.value
                 obs = yield step
             else:
-                obs = yield Step({}, runtime.time_ns + self.MILLISECOND_NS)
+                obs = yield Step({}, obs[OBS.TIME_NS] + self.MILLISECOND_NS)
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
