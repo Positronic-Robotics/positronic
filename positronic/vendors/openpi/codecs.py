@@ -22,6 +22,7 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
+from positronic.policy.base import Obs
 from positronic.policy.codecs import CartesianDeltaAction, Codec, Metadata, SelectObservationFields
 from positronic.policy.codecs.observation import TASK_FIELD, RenameObservationFields
 from positronic.policy.needs import observations_entry
@@ -133,7 +134,7 @@ class LiberoModelInput(Codec):
     def __init__(self, image_size: tuple[int, int] = (224, 224)):
         self._image_size = image_size
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         model_input = {
             openpi.STATE: self._libero_state(data),
             openpi.WRIST_IMAGE: self._encode_image(data[keys.WRIST_IMAGE]),
@@ -147,7 +148,7 @@ class LiberoModelInput(Codec):
         return data
 
     @staticmethod
-    def _libero_state(data: dict[str, Any]) -> np.ndarray:
+    def _libero_state(data: Obs) -> np.ndarray:
         ee_pose = np.asarray(data[keys.EE_POSE], dtype=float)
         hand_rot = geom.Rotation.from_quat(ee_pose[3:7]) * _GRIP_SITE_TO_HAND
         # TODO: Verify the quaternion hemisphere against LIBERO's axis-angle convention; as_rotvec is principal.

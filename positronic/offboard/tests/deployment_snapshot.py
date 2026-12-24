@@ -11,6 +11,7 @@ import numpy as np
 
 from positronic.drivers.roboarm import command
 from positronic.offboard.spec import PolicyDeployment
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec
 from positronic.policy.spec import from_spec
 
@@ -46,7 +47,7 @@ def snapshot(deployment: PolicyDeployment, obs: dict[str, Any], output: Any) -> 
     def served(codec: Codec) -> dict[str, Any]:
         inputs = []
 
-        def model(model_input: dict[str, Any]) -> Any:
+        def model(model_input: Obs) -> Any:
             inputs.append(model_input)
             return output
 

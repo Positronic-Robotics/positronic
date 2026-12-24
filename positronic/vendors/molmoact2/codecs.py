@@ -8,6 +8,7 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec, FlipGrip, Metadata, SelectObservationFields, StateObservationCodec
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
@@ -36,7 +37,7 @@ class MolmoAct2ModelInput(Codec):
     MolmoAct2 normalizes the state and resizes the images itself.
     """
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         images: list[np.ndarray] = []
         for view in molmoact2.VIEWS:
             # rules-allow: second-source — the codec leaves out a view that repeats the one before it, so that a client

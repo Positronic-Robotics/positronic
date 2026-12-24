@@ -14,6 +14,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.policy.base import Obs
 from positronic.policy.codecs import (
     Codec,
     FlipGrip,
@@ -91,7 +92,7 @@ class AbcModelInput(Codec):
         check_rgb_frame(frame, f"image '{camera}'")
         return np.ascontiguousarray(frame.transpose(2, 0, 1))
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         task = data.get(keys.TASK, '')
         if task not in self._prompts:
             raise ValueError(f'The checkpoint has no prompt for the task {task!r}; it knows {sorted(self._prompts)}')

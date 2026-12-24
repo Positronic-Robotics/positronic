@@ -11,6 +11,7 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec, FlipGrip, Metadata, SelectObservationFields, bimanual_joints_state
 from positronic.policy.needs import observations_entry
 from positronic.vendors import dream
@@ -86,7 +87,7 @@ class DreamModelInput(Codec):
     def __init__(self, crop_to_aspect: bool):
         self._crop_to_aspect = crop_to_aspect
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         if data.get(dream.READ_PREDICTION):
             return {dream.READ_PREDICTION: True}
         state = bimanual_joints_state(data).reshape(len(keys.BIMANUAL_ARMS), YAM_JOINTS + 1)

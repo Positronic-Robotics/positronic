@@ -1146,7 +1146,7 @@ class _Shift(Codec):
     def __init__(self, name: str, by: float):
         self._name, self._by = name, by
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         return {'x': data['x'] + self._by}
 
     def _decode_single(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1158,7 +1158,7 @@ class _Shift(Codec):
 
 
 class _Double(Codec):
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         return {'x': data['x'] * 2}
 
     def _decode_single(self, data: dict[str, Any]) -> dict[str, Any]:
