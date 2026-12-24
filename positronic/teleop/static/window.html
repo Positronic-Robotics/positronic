@@ -190,10 +190,15 @@
       }
       keysSending = true;
       try {
-        const body = JSON.stringify(windowKeys.sample());
-        await fetch(ROUTES.keys, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+        const sample = windowKeys.sample();
+        const answer = await fetch(ROUTES.keys, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(sample),
+        });
+        if (!answer.ok) throw new Error(`Key report returned HTTP ${answer.status}`);
+        windowKeys.delivered(sample);
       } catch (e) {
-        // The next send tries again, and the service sees the gap as a silence.
+        // The next send retries any pending reset. The service stops the arms if the gap lasts too long.
+        console.error('Could not report the window keys', e);
       } finally {
         keysSending = false;
       }

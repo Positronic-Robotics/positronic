@@ -212,29 +212,42 @@ def test_the_window_takes_no_keys_when_another_device_gives_the_controls(window:
     assert window.post('/keys', json={'down': [], 'presses': {}}).status_code == 404
 
 
-def _window_key_samples(events: list[list]) -> list[dict]:
-    """The `/keys` body of the window page after each of ``events``: a key down as ``['down', key, repeat]``, a key up
-    as ``['up', key]``, or a loss of the focus as ``['blur']``."""
-    script = """
+def _window_keys(script: str, data: object) -> list[dict[str, object]]:
+    """Run the window keys under Node and return the samples the script reports."""
+    setup = """
     const { WindowKeys } = await import(process.argv[1]);
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
     const keys = new WindowKeys();
-    const take = {
-      down: (key, repeat, view) => keys.press(key, repeat, view),
-      up: (key) => keys.release(key),
-      blur: () => keys.releaseAll(),
-    };
-    console.log(JSON.stringify(JSON.parse(input).map(([kind, ...args]) => (take[kind](...args), keys.sample()))));
+    keys.delivered(keys.sample());
     """
     node = subprocess.run(
-        ['node', '--input-type=module', '-e', script, (STATIC_DIR / 'window-keys.js').as_uri()],
-        input=json.dumps(events),
+        ['node', '--input-type=module', '-e', setup + script, (STATIC_DIR / 'window-keys.js').as_uri()],
+        input=json.dumps(data),
         capture_output=True,
         text=True,
         check=True,
     )
     return json.loads(node.stdout)
+
+
+def _window_key_samples(events: list[list]) -> list[dict]:
+    """The `/keys` body of the window page after each of ``events``: a key down as ``['down', key, repeat]``, a key up
+    as ``['up', key]``, or a loss of the focus as ``['blur']``."""
+    script = """
+    const take = {
+      down: (key, repeat, view) => keys.press(key, repeat, view),
+      up: (key) => keys.release(key),
+      blur: () => keys.releaseAll(),
+    };
+    console.log(JSON.stringify(JSON.parse(input).map(([kind, ...args]) => {
+      take[kind](...args);
+      const sample = keys.sample();
+      keys.delivered(sample);
+      return sample;
+    })));
+    """
+    return _window_keys(script, events)
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
@@ -268,6 +281,46 @@ def test_only_a_physical_release_of_enter_hands_back_to_the_model(end: list[str]
         state = TypeAdapter(ControlSample).validate_python(sample)
         events.extend(controls.events(state, i * 100_000_000, hand_back=True))
     assert events == expected
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+def test_an_enter_after_refocus_answers_once_even_when_the_previous_request_still_waits(
+    key_window: TestClient, waiting: TeleopConnection
+):
+    ready = key_window.get('/status').json()['button_view']
+    _keys(key_window)
+    _keys(key_window, 'confirm', confirm=1, view=ready)
+    waiting.wait_open()
+    _keys(key_window, confirm=1, view=ready)
+    request = Help(kind=HelpKind.APPROVE, reason='Continue?')
+    frame = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=request, n=1).model_dump_json()}
+    assert ANSWER not in waiting.frame(frame)
+    view = key_window.get('/status').json()['button_view']
+    script = """
+    const [ready, view] = JSON.parse(input);
+    keys.press('Enter', false, ready);
+    keys.delivered(keys.sample());
+    keys.release('Enter');
+    const delayed = keys.sample();
+    keys.releaseAll();
+    keys.press('Enter', false, view);
+    keys.delivered(delayed);
+    const failed = keys.sample();
+    const reset = keys.sample();
+    keys.delivered(reset);
+    console.log(JSON.stringify([delayed, failed, reset, keys.sample()]));
+    """
+    delayed, failed, reset, fresh = _window_keys(script, [ready, view])
+    assert failed == reset
+    for sample in (delayed, reset):
+        assert key_window.post('/keys', json=sample).status_code == 200
+        assert ANSWER not in waiting.frame(frame)
+    assert key_window.post('/keys', json=fresh).status_code == 200
+    answer = waiting.frame(frame)[ANSWER]
+    assert answer['n'] == 1
+    assert key_window.post('/keys', json=fresh).status_code == 200
+    # The same request keeps its answer, including the time of the original press.
+    assert waiting.frame(frame)[ANSWER] == answer
 
 
 def test_the_window_serves_the_keys_module_of_its_page(window: TestClient):
