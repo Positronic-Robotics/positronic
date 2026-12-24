@@ -32,6 +32,7 @@ from platform_client.enums import (
     KeyStatus,
     ListOrder,
     OnExhausted,
+    OwnTaskState,
     QuotaSubject,
     ReasonCode,
     RigShape,
@@ -85,6 +86,7 @@ from platform_client.leaderboards import (
     LeaderboardTag,
     LeaderboardTaskId,
 )
+from platform_client.own_tasks import OwnTaskTextInput
 from platform_client.policy_images import PolicyImage
 from platform_client.requests import BillingPurchaseCreateRequest, CancelRequest, RegisterRequest, ShareCreateRequest
 from platform_client.responses import (
@@ -1078,6 +1080,86 @@ def test_a_run_reads_its_station_where_the_platform_sends_it(stated: dict[str, o
     assert make_client(Gateway(200, wire)).get_submission(SubmissionId(0x1F)).station == read
 
 
+OWN_TASK_TEXT = {
+    'name': 'sponge-in-bowl',
+    'task': 'Put the sponge in the bowl',
+    'setup': 'Lay the sponge to the left of the bowl',
+    'success': 'The sponge is in the bowl',
+    'objects': ['sponge', 'bowl'],
+    'object_counts': {'sponge': 2},
+    'total_items': 2,
+    'rig_shapes': ['franka'],
+    'dangers': 'Nothing in the scene can hurt a person or the rig',
+}
+OWN_TASK_ID = TaskRef('own3f9a1c-sponge-in-bowl-v1')
+OWN_TASK = {
+    'id': OWN_TASK_ID,
+    'org': 'acme',
+    'version': 1,
+    'state': 'changed',
+    'text': OWN_TASK_TEXT,
+    'changed_text': OWN_TASK_TEXT | {'setup': 'Lay the sponge 10 cm to the left of the bowl'},
+    'reason': 'The setup gives no distance',
+    'change': 7,
+    'filed_by': 'Ada',
+    'filed_at': AT,
+    'changed_at': AT,
+}
+
+
+@pytest.mark.parametrize('replaces', [None, OWN_TASK_ID])
+def test_file_own_task_posts_the_organization_the_text_and_the_version_it_replaces(replaces: TaskRef | None):
+    gateway = Gateway(200, OWN_TASK)
+    text = OwnTaskTextInput.model_validate(OWN_TASK_TEXT)
+    filed = make_client(gateway).file_own_task(OrgSlug('acme'), text, replaces=replaces)
+
+    assert gateway.request().url.path == routes.OWN_TASKS_FILE
+    assert gateway.body() == {'org': 'acme', 'text': OWN_TASK_TEXT, 'replaces': replaces}
+    assert (filed.id, filed.state) == (OWN_TASK_ID, OwnTaskState.changed)
+
+
+def test_an_own_task_text_refuses_a_field_it_does_not_know_only_where_a_caller_sends_it():
+    with pytest.raises(ValidationError, match='object_count'):
+        OwnTaskTextInput.model_validate(OWN_TASK_TEXT | {'object_count': {'sponge': 2}})
+
+    newer = OWN_TASK | {'text': OWN_TASK_TEXT | {'lighting': 'dim'}, 'photo': '/v1/photo'}
+    assert make_client(Gateway(200, newer)).own_task(OWN_TASK_ID).text.name == 'sponge-in-bowl'
+
+
+def test_own_tasks_reads_the_filed_and_the_changed_text_of_an_organization():
+    gateway = Gateway(200, {'tasks': [OWN_TASK, OWN_TASK | {'state': 'waiting', 'changed_text': None, 'reason': None}]})
+    changed, waiting = make_client(gateway).own_tasks(OrgSlug('acme')).tasks
+
+    assert gateway.request().url.path == routes.OWN_TASKS_LIST
+    assert dict(gateway.request().url.params) == {'org': 'acme'}
+    assert changed.changed_text is not None and changed.changed_text.setup != changed.text.setup
+    assert (waiting.state, waiting.changed_text, waiting.reason) == (OwnTaskState.waiting, None, None)
+
+
+def test_own_task_asks_by_id():
+    gateway = Gateway(200, OWN_TASK)
+    assert make_client(gateway).own_task(OWN_TASK_ID).change == 7
+    assert gateway.request().url.path == routes.OWN_TASKS_GET
+    assert dict(gateway.request().url.params) == {'id': OWN_TASK_ID}
+
+
+def test_accept_own_task_names_the_change_that_the_person_read():
+    gateway = Gateway(200, OWN_TASK | {'state': 'approved', 'change': 8})
+    assert make_client(gateway).accept_own_task(OWN_TASK_ID, 7).state is OwnTaskState.approved
+    assert gateway.request().url.path == routes.OWN_TASKS_ACCEPT
+    assert gateway.body() == {'id': OWN_TASK_ID, 'change': 7}
+
+
+def test_withdraw_own_task_states_a_reason():
+    gateway = Gateway(200, OWN_TASK | {'state': 'withdrawn'})
+    client = make_client(gateway)
+    assert client.withdraw_own_task(OWN_TASK_ID, 'The bowl broke').state is OwnTaskState.withdrawn
+    assert gateway.request().url.path == routes.OWN_TASKS_WITHDRAW
+    assert gateway.body() == {'id': OWN_TASK_ID, 'reason': 'The bowl broke'}
+    with pytest.raises(ValidationError, match='reason'):
+        client.withdraw_own_task(OWN_TASK_ID, '')
+
+
 def rankings_gateway() -> Gateway:
     return Gateway(
         200,
@@ -1473,6 +1555,11 @@ def test_every_endpoint_has_exactly_one_method():
         'program_entry',
         'accept_platform_terms',
         'redeem_coupon',
+        'file_own_task',
+        'own_tasks',
+        'own_task',
+        'accept_own_task',
+        'withdraw_own_task',
     }
     assert len(declared) == len(methods)
     assert methods <= set(vars(PlatformClient))

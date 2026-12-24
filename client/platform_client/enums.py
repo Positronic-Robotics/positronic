@@ -310,6 +310,20 @@ class StartPose(IntEnum):
 
 
 @unique
+class OwnTaskState(IntEnum):
+    """Where one version of an own task is. A new plan can name an `approved` one. `refused` and `withdrawn` end it."""
+
+    INVALID = 0
+    # The staff of the platform check it.
+    waiting = 1
+    approved = 2
+    refused = 3
+    # The staff changed its text, and the organization has not accepted the new text.
+    changed = 4
+    withdrawn = 5
+
+
+@unique
 class TeleopOperator(IntEnum):
     """Who wears the headset and drives the arm through a teleop server.
 
