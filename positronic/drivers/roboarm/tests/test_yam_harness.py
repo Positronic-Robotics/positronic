@@ -23,7 +23,7 @@ from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 
-CASES = int(os.environ.get('YAM_HARNESS_CASES', '8'))
+CASES = int(os.environ.get(harness.CASES_ENV, '8'))
 # The grip point of the bundled YAM model (``GRIPPER_SITE``) in the ``link_6`` frame of the Menagerie model
 GRIPPER_SITE_IN_LINK_6 = np.array([0.0, -0.0408, 0.1380])
 SAME_POINT_M = 0.0005

@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 sk = pytest.importorskip('shared_kinematics')
 
-CASES = int(os.environ.get('YAM_HARNESS_CASES', '2'))
+CASES = int(os.environ.get(harness.CASES_ENV, '2'))
 BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
 PRESS_BOX = sk.Box(
     sides=[sk.Side(name=BoxSide.DESK, kind='surface', n=(0.0, 0.0, 1.0), d=-harness.DESK_Z)],
