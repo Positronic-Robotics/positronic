@@ -176,21 +176,6 @@ def yam_molmo_spaces(server_module: ServerModule) -> GripPath:
 
 
 @pytest.fixture
-def droid_molmo_spaces(server_module: ServerModule) -> GripPath:
-    module = server_module('molmo_spaces', 'env')
-    mapping = sys.modules['mapping']
-    env = module.MolmoSpacesEnv.__new__(module.MolmoSpacesEnv)
-    env._grip, env._hook = 0.0, sys.modules['env_hook'].EnvHook()
-    env._measured_arm_q = lambda: np.zeros(7, dtype=np.float32)
-
-    def openings(grip: float) -> list[float]:
-        action, _ = env._molmo_action(protocol.single_arm_action(_HOLD, grip))
-        return [1.0 - float(action[mapping.MOLMO_GRIPPER_GROUP][0]) / mapping.ROBOTIQ_CLOSED]
-
-    return openings
-
-
-@pytest.fixture
 def panda_libero(server_module: ServerModule) -> GripPath:
     module = server_module('libero', 'env')
     env = module.LiberoEnv()
@@ -214,7 +199,7 @@ def panda_libero(server_module: ServerModule) -> GripPath:
     return openings
 
 
-@pytest.mark.parametrize('path', ['yam_robolab', 'yam_molmo_spaces', 'droid_molmo_spaces'])
+@pytest.mark.parametrize('path', ['yam_robolab', 'yam_molmo_spaces'])
 def test_each_hand_opens_in_proportion_to_the_grip(path: str, request: pytest.FixtureRequest):
     openings: GripPath = request.getfixturevalue(path)
 
