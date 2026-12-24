@@ -14,6 +14,7 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
@@ -101,7 +102,7 @@ class AbcObservationCodec(Codec):
         frame = image.transform_frame(box.crop(frame), width, height, mode=image.ResizeMode.PAD)
         return np.ascontiguousarray(frame.transpose(2, 0, 1))
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, inputs: Obs) -> dict[str, Any]:
         task = inputs.get(keys.TASK, '')
         if task not in self._prompts:
             raise ValueError(f'The checkpoint has no prompt for the task {task!r}; it knows {sorted(self._prompts)}')
