@@ -5,7 +5,7 @@
 
 import dataclasses
 import os
-from typing import TYPE_CHECKING
+from typing import Any
 
 import mujoco
 import numpy as np
@@ -22,9 +22,6 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
-
-if TYPE_CHECKING:
-    from shared_kinematics import Opening
 
 CASES = int(os.environ.get('YAM_HARNESS_CASES', '8'))
 # The grip point of the bundled YAM model (``GRIPPER_SITE``) in the ``link_6`` frame of the Menagerie model
@@ -173,8 +170,8 @@ def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
         taken = arm._setpoint.q.copy()
         steps.append(_StreamStep(from_s, arm._sent_at, sent, taken, np.array(target), any(changed)))
 
-    def watched(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
-        out = guard_step(guard, sent, read, target, dt, opening)
+    def watched(guard: YamGuard, sent: np.ndarray, read: np.ndarray, target: np.ndarray, *args: Any, **kwargs: Any):
+        out = guard_step(guard, sent, read, target, *args, **kwargs)
         changed.append(not np.allclose(out, target, rtol=0.0, atol=1e-9))
         return out
 

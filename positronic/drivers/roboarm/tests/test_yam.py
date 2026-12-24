@@ -56,7 +56,7 @@ from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
-from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
+from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
 from positronic.drivers.roboarm.yam.kinematics import (
     CLEAR_BODIES,
@@ -5753,6 +5753,21 @@ def test_each_reading_of_the_hardware_chain_of_i2rt_gives_the_temperatures_of_it
     reading = chain.get_observations()
     np.testing.assert_array_equal(reading[yam._TEMP_MOS], np.full(7, 41.0))
     np.testing.assert_array_equal(reading[yam._TEMP_ROTOR], np.full(7, 43.0))
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('ee_mass', [None, STATION_EE_MASS])
+def test_the_gravity_model_gives_the_torque_that_i2rt_computes(ee_mass: float | None):
+    from i2rt.robots import get_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.robots.utils import ArmType, GripperType  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.utils.mujoco_utils import MuJoCoKDL  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    path = get_robot.combine_arm_and_gripper_xml(ArmType.YAM, GripperType.LINEAR_4310, ee_mass=ee_mass)
+    i2rt = MuJoCoKDL(path)
+    q = np.array([0.3, 1.9, 1.2, -0.7, 0.2, 0.5])
+    torque = i2rt.compute_inverse_dynamics(q, np.zeros(6), np.zeros(6))
+    assert np.max(np.abs(torque)) > 5.0
+    np.testing.assert_allclose(GravityModel(ee_mass).torque(q), torque, atol=1e-6)
 
 
 @pytest.mark.extra('yam')
