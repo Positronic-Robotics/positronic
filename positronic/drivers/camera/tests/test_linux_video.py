@@ -25,6 +25,7 @@ from positronic.tests.testing_coutils import RecordingEmitter
 
 PATH = '/dev/v4l/by-id/usb-camera-video-index0'
 WIDTH, HEIGHT, FPS = 8, 6, 30
+PACKET_SIZE = (16, 16)
 LOST_AT = 1.0
 BACK_AT = 3.0
 NEVER = float('inf')
@@ -60,6 +61,7 @@ class FakeCamera:
     An open takes ``open_sec``. A device opened before the camera left stays dead. A device opened by
     ``frames_stop_at`` sends no frame from then on. A device sends a frame each ``frame_interval`` seconds from its
     open: the next packet of its own entry in ``streams``, or else ``frame_bytes`` grey bytes in ``pixel_format``.
+    The device gives each frame the width and height that ``size`` holds at its open.
     The device counts the frames in ``dropped``, by their number since its open, and does not send them. Each frame
     has ``flags``, and the time of ``clock`` as its time.
     A camera with ``can_capture`` false is a node with no capture capability, whose capture refuses to open.
@@ -85,6 +87,7 @@ class FakeCamera:
         self.frame_bytes, self.pixel_format, self.frame_interval = frame_bytes, pixel_format, frame_interval
         self.open_sec, self.streams, self.can_capture = open_sec, streams, can_capture
         self.dropped, self.flags = dropped, flags
+        self.size: tuple[int, int] = PACKET_SIZE if streams else (WIDTH, HEIGHT)
         self.devices: list[FakeDevice] = []
 
     def is_away(self) -> bool:
@@ -100,6 +103,7 @@ class FakeCamera:
 class FakeDevice:
     def __init__(self, camera: FakeCamera, path: Path, stream: list[bytes] | None):
         self.camera, self.path = camera, path
+        self.width, self.height = camera.size
         self.packets = None if stream is None else iter(stream)
         self.info = types.SimpleNamespace(buffers=['capture'])
         self.opened_at: float | None = None
@@ -147,8 +151,8 @@ class FakeDevice:
         time_us = round(now * 1_000_000)
         return types.SimpleNamespace(
             data=data,
-            width=WIDTH,
-            height=HEIGHT,
+            width=self.width,
+            height=self.height,
             pixel_format=self.camera.pixel_format,
             flags=self.camera.flags,
             buff=types.SimpleNamespace(
@@ -214,16 +218,17 @@ def _drive_to_next_image(loop: pimm.Run[None], clock: MockClock, frames: Recordi
     raise AssertionError('the loop ended before it sent an image')
 
 
-def _packets(encoder_name: str, levels: list[int]) -> list[bytes]:
+def _packets(encoder_name: str, levels: list[int], size: tuple[int, int] = PACKET_SIZE) -> list[bytes]:
     """The packet of a uniform image of each of ``levels``. In H.264, a key frame and then predicted frames."""
     encoder = av.CodecContext.create(encoder_name, 'w')
     pixel_format = 'yuvj420p' if encoder_name == 'mjpeg' else 'yuv420p'
-    encoder.width, encoder.height, encoder.pix_fmt = 16, 16, pixel_format  # pyright: ignore[reportAttributeAccessIssue]
+    width, height = size
+    encoder.width, encoder.height, encoder.pix_fmt = width, height, pixel_format  # pyright: ignore[reportAttributeAccessIssue]
     encoder.time_base = Fraction(1, FPS)
     encoder.options = {'tune': 'zerolatency'} if encoder_name == 'libx264' else {}
     packets = []
     for index, level in enumerate(levels):
-        image = av.VideoFrame.from_ndarray(np.full((16, 16, 3), level, np.uint8), format='rgb24')
+        image = av.VideoFrame.from_ndarray(np.full((height, width, 3), level, np.uint8), format='rgb24')
         image.pts = index
         packets.append(b''.join(bytes(p) for p in encoder.encode(image)))  # pyright: ignore[reportAttributeAccessIssue]
     return packets
@@ -331,6 +336,71 @@ def test_a_compressed_frame_that_does_not_decode_is_a_gap_and_the_next_images_go
 
     np.testing.assert_allclose(sent, [40, 80, 160, 200], atol=8)
     assert [stamp[FRAME_NUMBER] for stamp in _image_times(frames)] == [0, 1, 3, 4]
+
+
+@pytest.mark.parametrize('odd_at', [0, 2], ids=['first', 'later'])
+@pytest.mark.parametrize('size', [(8, 8), (1, 16)], ids=['smaller', 'one_column'])
+def test_an_image_of_another_size_is_a_gap_and_the_next_images_go_on(
+    monkeypatch: pytest.MonkeyPatch, size: tuple[int, int], odd_at: int
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    packets = _packets('mjpeg', [40, 80, 160, 200])
+    packets[odd_at:odd_at] = _packets('mjpeg', [120], size)
+    fake = FakeCamera(clock, pixel_format=PixelFormat.MJPEG, streams=(packets,))
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+
+    sent = [_drive_to_next_image(loop, clock, frames).array.copy() for _ in range(4)]
+
+    for image, level in zip(sent, [40, 80, 160, 200], strict=True):
+        np.testing.assert_allclose(image, np.full((16, 16, 3), level), atol=8)
+    assert [stamp[FRAME_NUMBER] for stamp in _image_times(frames)] == [n for n in range(5) if n != odd_at]
+
+
+def test_a_camera_that_reopens_with_another_size_holds_a_fault_until_a_reopen_gives_the_first_size(
+    monkeypatch: pytest.MonkeyPatch, world: pimm.World
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock, lost_at=LOST_AT, back_at=LOST_AT)
+    camera = _camera(monkeypatch, fake, frames)
+    ready = _readier(world, camera)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=BACK_AT)
+    sent = len(_images(frames))
+
+    fake.size, fake.frame_bytes = (WIDTH // 2, HEIGHT), WIDTH // 2 * HEIGHT * 2
+    answer = ready(None)
+    _drive(loop, clock, until=clock.now() + camera.FIRST_FRAME_SEC + 1)
+    with pytest.raises(DeviceFault):
+        answer.result()
+    assert len(_images(frames)) == sent
+
+    fake.size, fake.frame_bytes = (WIDTH, HEIGHT), WIDTH * HEIGHT * 2
+    answer = ready(None)
+    image = _drive_to_next_image(loop, clock, frames)
+    next(loop)
+
+    assert answer.result() is None and image.array.shape == (HEIGHT, WIDTH, 3)
+
+
+def test_a_camera_whose_images_all_change_size_is_reopened_by_a_ready_call(
+    monkeypatch: pytest.MonkeyPatch, world: pimm.World
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    first = _packets('mjpeg', [40]) + _packets('mjpeg', [120], (8, 8)) * 60
+    fake = FakeCamera(clock, pixel_format=PixelFormat.MJPEG, streams=(first, _packets('mjpeg', [200] * 5)))
+    camera = _camera(monkeypatch, fake, frames)
+    ready = _readier(world, camera)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=1.5)
+    assert len(_images(frames)) == 1
+
+    answer = ready(None)
+    image = _drive_to_next_image(loop, clock, frames)
+
+    assert len(fake.devices) == 2
+    np.testing.assert_allclose(image.array, np.full((16, 16, 3), 200), atol=8)
+    next(loop)
+    assert answer.result() is None
 
 
 @pytest.mark.parametrize('flags', [BufferFlag.TIMESTAMP_UNKNOWN, BufferFlag.TIMESTAMP_COPY])

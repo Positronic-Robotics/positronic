@@ -21,6 +21,7 @@ import pytest
 from pydantic import ValidationError
 
 import pimm
+from pimm.shared_memory import NumpySMAdapter
 from pimm.tests.testing import Passive, wire_call
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
 from pimm.world import TransportMode, VirtualClock
@@ -1627,6 +1628,86 @@ def test_a_device_that_answers_ready_with_an_error_fails_the_ask_and_is_asked_ag
     assert [call.request for handler in h.ready.values() for call in handler.incoming()] == [None, None]
 
 
+def _record_with_a_recording_only_camera(h: SimpleNamespace, camera: str, ready_error: DeviceFault | None):
+    """Run one episode in which ``camera`` answers ready with ``ready_error``, or sends one image and is ready."""
+    answer = h.caller(Rollout(Task('record', None), Positions(), h.dataset))
+    next(h.loop)
+    next(h.ready[ARM].incoming()).set_result(None)
+    calls = list(h.ready[camera].incoming())  # after an error, a repair call comes before the call of the ask
+    assert calls
+    if ready_error is None:
+        h.privileged[camera].emit(np.array([7]))
+    for call in calls:
+        if ready_error is None:
+            call.set_result(None)
+        else:
+            call.set_exception(ready_error)
+    next(h.loop)
+    h.world.clock.advance_to_ns(h.world.clock.now_ns() + FRAME_NS)
+    next(h.loop)
+    h.done.emit({eval_keys.SUCCESS: True})
+    next(h.loop)
+    assert answer.result()[eval_keys.SUCCESS]
+    return h.dataset.episodes[-1]
+
+
+def test_a_recording_only_camera_that_is_not_ready_misses_its_episode_and_records_the_next_after_repair():
+    camera = keys.EXTERIOR_IMAGE_2
+    faults, fault_ns = (f'{key}.{camera}' for key in (policy_keys.PRIVILEGED_FAULTS, policy_keys.PRIVILEGED_FAULT_NS))
+    with _episode_ports(devices=(camera, ARM), privileged=(camera,)) as h:
+        h.observation.emit(0)
+        lost = DeviceFault('camera lost', FaultKind.CAMERA)
+        h.privileged[camera].emit(lost)
+        missed = _record_with_a_recording_only_camera(h, camera, lost)
+        repaired = _record_with_a_recording_only_camera(h, camera, None)
+    assert [name for name, _, _ in missed.records if name == camera] == []
+    assert missed.static[faults] == 1
+    assert missed.static[fault_ns] > 0
+    assert [data.tolist() for name, data, _ in repaired.records if name == camera] == [[7]]
+    assert repaired.static[faults] == 0
+    assert repaired.static[fault_ns] == 0
+
+
+def test_an_ask_that_a_device_fails_ends_after_a_recording_only_camera_answers_and_leaves_it_no_open_call():
+    camera = keys.EXTERIOR_IMAGE_2
+    with _episode_ports(devices=(ARM, camera), privileged=(camera,)) as h:
+        refused = h.caller(Rollout(Task('move', None), Hold(), None))
+        next(h.loop)
+        error = DeviceFault('arm lost', FaultKind.ARM)
+        next(h.ready[ARM].incoming()).set_exception(error)
+        pending = next(h.ready[camera].incoming())
+        next(h.loop)
+        assert not refused.done()
+        pending.set_exception(DeviceFault('camera lost', FaultKind.CAMERA))
+        next(h.loop)
+        with pytest.raises(DeviceFault) as raised:
+            refused.result()
+        assert raised.value is error
+
+        h.caller(Rollout(Task('move', None), Hold(), None))
+        next(h.loop)
+        assert _ready_calls(h) == {ARM: 1, camera: 1}
+
+
+def test_an_idle_recording_only_camera_in_error_repairs_and_the_next_episode_records_it():
+    camera = keys.EXTERIOR_IMAGE_2
+    with _episode_ports(devices=(camera, ARM), privileged=(camera,)) as h:
+        h.observation.emit(0)
+        h.privileged[camera].emit(DeviceFault('camera lost', FaultKind.CAMERA))
+        next(h.loop)
+        repair = next(h.ready[camera].incoming())
+        next(h.loop)
+        assert _ready_calls(h) == {camera: 0, ARM: 0}  # one call at a time
+        h.privileged[camera].emit(np.array([1]))
+        repair.set_result(None)
+        next(h.loop)
+        assert _ready_calls(h) == {camera: 0, ARM: 0}
+
+        episode = _record_with_a_recording_only_camera(h, camera, None)
+    assert [data.tolist() for name, data, _ in episode.records if name == camera] == [[7]]
+    assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{camera}'] == 0
+
+
 def _ready_calls(h) -> dict[str, int]:
     return {name: len(list(handler.incoming())) for name, handler in h.ready.items()}
 
@@ -2765,6 +2846,77 @@ def test_rollout_records_commands_and_the_state_they_produce(tmp_path, record_pr
     assert episode.static[f'{schedule}.{eval_keys.SCHEDULED}'] == 4
     assert episode.static[f'{schedule}.{eval_keys.EMITTED}'] == 3
     assert episode.static[f'{schedule}.{eval_keys.DROPPED}'] == 0
+
+
+SIDE_DEPTH = keys.camera_output(keys.EXTERIOR_IMAGE_2, keys.DEPTH)
+SIDE_COLOR_PIXELS = np.full((16, 16, 3), 128, np.uint8)
+SIDE_DEPTH_PIXELS = np.arange(256, dtype=np.uint16).reshape(16, 16) * 257
+
+
+@pytest.mark.parametrize(
+    'messages',
+    [
+        pytest.param(
+            {
+                keys.EXTERIOR_IMAGE_2: CameraFrame.lazy_init_outputs(
+                    SIDE_COLOR_PIXELS, {keys.DEPTH: SIDE_DEPTH_PIXELS}, None
+                )
+            },
+            id='one message',
+        ),
+        pytest.param(
+            {
+                keys.EXTERIOR_IMAGE_2: NumpySMAdapter.lazy_init(SIDE_COLOR_PIXELS, None),
+                SIDE_DEPTH: NumpySMAdapter.lazy_init(SIDE_DEPTH_PIXELS, None),
+            },
+            id='two ports',
+        ),
+        pytest.param({keys.EXTERIOR_IMAGE_2: SIDE_COLOR_PIXELS, SIDE_DEPTH: SIDE_DEPTH_PIXELS}, id='plain arrays'),
+    ],
+)
+def test_a_recording_only_camera_records_its_color_and_exact_depth_and_the_policy_sees_neither(
+    tmp_path: Path, messages: dict[str, Any]
+):
+    policy = Positions()
+    with pimm.World(virtual_time=True) as world:
+        device = Passive()
+        position = pimm.ControlSystemEmitter(device)
+        privileged = {name: pimm.ControlSystemEmitter(device) for name in messages}
+        embodiment = Embodiment(
+            descriptor='recording-test',
+            observations={POSITION: Observation(position, None)},
+            commands={MOTOR: Command(pimm.FakeReceiver(device), None)},
+            prepare_handlers={},
+            static_meta={},
+            meta_source=None,
+            simulated=True,
+        )
+        harness = Harness(embodiment)
+        wire.wire_embodiment(world, harness, embodiment, privileged=privileged)
+        caller = world.pair(harness.perform_task)
+        done = world.pair(harness.done)
+        loop = world.start([harness, device])
+        try:
+            position.emit(0)
+            for name, message in messages.items():
+                privileged[name].emit(message)
+            answer = caller(Rollout(Task('record', None), policy, LocalDatasetWriter(tmp_path)))
+            next(loop)
+            done.emit({eval_keys.SUCCESS: True})
+            while not answer.done():
+                next(loop)
+            assert answer.result()[eval_keys.SUCCESS]
+        finally:
+            world.request_stop()
+            list(loop)
+    [episode] = LocalDataset(tmp_path)
+    [recorded_depth] = episode[SIDE_DEPTH].values()
+    assert recorded_depth.dtype == np.uint16
+    np.testing.assert_array_equal(recorded_depth, SIDE_DEPTH_PIXELS)
+    [recorded_color] = episode[keys.EXTERIOR_IMAGE_2].values()
+    assert recorded_color.shape == SIDE_COLOR_PIXELS.shape
+    assert policy.observations
+    assert all(not name.startswith(keys.IMAGE_PREFIX) for obs in policy.observations for name in obs)
 
 
 @pytest.mark.parametrize('factor', [None, 1.0])
@@ -4229,17 +4381,23 @@ def test_episode_statics_carry_the_meta_of_each_arm_keyed_by_its_joint_signal():
 FIRST_MATRIX, LAST_MATRIX = ([[focal, 0.0, 656.0], [0.0, focal, 359.5], [0.0, 0.0, 1.0]] for focal in (531.5, 532.1))
 
 
-def _run_with_a_camera_opened_twice(policy: StubPolicy, dataset: MemoryDataset) -> Embodiment:
+def _run_with_a_camera_opened_twice(
+    policy: StubPolicy, dataset: MemoryDataset, observed: tuple[str, ...] = (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)
+) -> Embodiment:
     """Run one episode of ``policy`` on a rig whose exterior camera sends a camera matrix at each of two opens, and
-    whose wrist camera sends none. Return the embodiment."""
+    whose wrist camera sends none. The policy observes the cameras ``observed``. Return the embodiment."""
     cameras = {keys.EXTERIOR_IMAGE: {'driver': 'sdk'}, keys.WRIST_IMAGE: {'driver': 'sdk'}}
     with pimm.World(virtual_time=True) as world:
         device = Passive()
         state_out = pimm.ControlSystemEmitter(device)
         open_meta = {name: pimm.ControlSystemEmitter(device) for name in cameras}
+        frames = {name: pimm.ControlSystemEmitter(device) for name in observed}
         embodiment = Embodiment(
             descriptor='robot',
-            observations={keys.ROBOT_STATE: Observation(state_out, Serializers.robot_state)},
+            observations={
+                keys.ROBOT_STATE: Observation(state_out, Serializers.robot_state),
+                **{name: Observation(emitter, None) for name, emitter in frames.items()},
+            },
             commands={
                 keys.ROBOT_COMMAND: Command(pimm.FakeReceiver(device), Serializers.robot_command),
                 keys.TARGET_GRIP: Command(pimm.FakeReceiver(device), None),
@@ -4257,6 +4415,8 @@ def _run_with_a_camera_opened_twice(policy: StubPolicy, dataset: MemoryDataset) 
         loop = world.start([harness, device])
         try:
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
+            for emitter in frames.values():
+                emitter.emit(np.zeros((16, 16, 3), np.uint8))
             open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: FIRST_MATRIX})
             open_meta[keys.EXTERIOR_IMAGE].emit({CAMERA_MATRIX: LAST_MATRIX})
             answer = caller(Rollout(Task('move', None), policy, dataset))
@@ -4295,6 +4455,15 @@ def test_the_policy_gets_the_meta_of_each_camera_under_its_camera_meta_key_and_t
         keys.camera_meta_of(keys.WRIST_IMAGE): {'driver': 'sdk'},
     }
     assert not any(name.startswith(keys.CAMERA_META_PREFIX) for name, _, _ in dataset.episodes[-1].records)
+
+
+def test_the_episode_statics_hold_the_meta_of_a_camera_that_the_policy_does_not_observe_and_the_policy_gets_none():
+    dataset, policy = MemoryDataset(), FramedPolicy(RIG_FRAMES)
+    _run_with_a_camera_opened_twice(policy, dataset, observed=(keys.WRIST_IMAGE,))
+    assert dataset.episodes[-1].static[CAMERAS][keys.EXTERIOR_IMAGE] == {'driver': 'sdk', CAMERA_MATRIX: LAST_MATRIX}
+    assert [name for name in policy.observations[0] if name.startswith(keys.CAMERA_META_PREFIX)] == [
+        keys.camera_meta_of(keys.WRIST_IMAGE)
+    ]
 
 
 def test_real_sleep_stops_at_episode_deadline(episode_harness):

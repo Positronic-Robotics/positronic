@@ -49,8 +49,8 @@ class YamGuard(ArmGuard):
     ``clip_self_collision`` is on. With a side in ``box``, it keeps the ``GuardReport`` since it took the box.
 
     ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
-    ``attachments`` join the box, the self pairs and the claims. A side whose name is not a ``BoxSide``, or a box that
-    the arm at ``YAM_PARK_JOINTS`` is past, raises ValueError.
+    ``attachments`` join the box, the self pairs and the claims. Each pad stops at each side until ``let_pads_press``.
+    A side whose name is not a ``BoxSide``, or a box that the arm at ``YAM_PARK_JOINTS`` is past, raises ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
