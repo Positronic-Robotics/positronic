@@ -1,10 +1,10 @@
-"""Legacy ``positronic-inference`` CLI: the attended ``real`` (keyboard) and ``web`` (browser console) paths, plus
-the ``sim`` and ``stats`` aliases over ``cli.eval.run``."""
+"""Legacy ``positronic-inference`` CLI: the attended ``real`` (keyboard), ``web`` and ``web_eval`` (browser console)
+paths, plus the ``sim`` and ``stats`` aliases over ``cli.eval.run``."""
 
 import logging
 from collections import Counter
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Iterable
+from dataclasses import replace
 from typing import Any
 
 import configuronic as cfn
@@ -151,28 +151,36 @@ web_cfg = cfn.Config(
 )
 
 
-@cfn.config(
-    eval=positronic.cfg.eval.real.droid.pick_place,
-    next_task=positronic.cfg.eval.real.droid.attended_trials,
-    policy=policy_cfg.placeholder,
-)
+class RepeatedTrials:
+    """The trials of an eval in order, one per call. The first follows the last."""
+
+    def __init__(self, tasks: Callable[[], Iterable[Task]]):
+        self._tasks = tasks
+        self._left: list[Task] = []
+
+    def __call__(self) -> Task:
+        self._left = self._left or list(self._tasks())
+        if not self._left:
+            raise ValueError('the eval has no trial to run')
+        trial = self._left.pop(0)
+        # The operator decides how many episodes the run has.
+        return replace(trial, meta={key: value for key, value in trial.meta.items() if key != eval_keys.TRIAL_COUNT})
+
+
+@cfn.config(eval=positronic.cfg.eval.real.droid.pick_place, policy=policy_cfg.placeholder)
 def web_eval(
     policy: Policy,
     eval: Eval,
-    next_task: Callable[[], Task],
-    output_dir: str | Path | None = None,
+    output_dir: str | None = None,
     host: str = '127.0.0.1',
     port: int = 8080,
     dataset_factory: DatasetFactory = LocalDatasetWriter,
 ):
-    """Run the embodiment of ``eval`` as ``web`` does, and record the eval's privileged signals.
-
-    The operator starts each episode on the trial ``next_task`` makes, so the tasks of ``eval`` do not run.
-    """
+    """Run the trials of ``eval`` as ``web`` does, one per Start, and record the eval's privileged signals."""
     web(
         policy,
         eval.embodiment,
-        next_task,
+        RepeatedTrials(eval.tasks),
         output_dir=output_dir,
         host=host,
         port=port,

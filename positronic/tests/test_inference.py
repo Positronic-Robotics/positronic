@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
@@ -34,7 +35,7 @@ from positronic.eval import Embodiment, Eval, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.gui.station import Episode, Outcome, Phase, Verdict
 from positronic.gui.web import EndBody, EpisodeInstructionBody, InstructionBody, StationConsole, Status
-from positronic.inference import KeyboardOperator, real, stats, web, web_eval
+from positronic.inference import KeyboardOperator, RepeatedTrials, real, stats, web, web_eval
 from positronic.policy import Policy
 from positronic.policy.base import Step
 from positronic.policy.harness import Harness, Rollout
@@ -277,12 +278,12 @@ def _serve_station(port: int, output_dir: Path, marks: Path) -> None:
         meta_source=None,
         control_systems=(devices, camera, unseen),
     )
-    rig_eval = Eval(embodiment, tasks=list, privileged={keys.EXTERIOR_IMAGE_2: unseen.frame})
+    trials = [replace(make_trial('pick up the cube')(), meta={eval_keys.TRIAL_COUNT: 1})]
+    rig_eval = Eval(embodiment, partial(list, trials), privileged={keys.EXTERIOR_IMAGE_2: unseen.frame})
     with pos3.mirror():
         web_eval.target(
             _MarkingPolicy(marks, camera_key=keys.WRIST_IMAGE),
             rig_eval,
-            make_trial('pick up the cube'),
             output_dir=str(output_dir),
             port=port,
             dataset_factory=partial(_ProcessCheckedWriter, owner_pid=os.getpid(), events=marks / 'writer-events'),
@@ -409,6 +410,17 @@ def test_the_web_console_records_each_episode_and_end_run_stops_the_whole_comman
     assert first[eval_keys.ENDED_BY] == eval_keys.EndedBy.OPERATOR
     assert second[eval_keys.TRIAL_INDEX] == 1
     assert second[eval_keys.SUCCESS] is False
+    assert eval_keys.TRIAL_COUNT not in first
+
+
+def test_the_trials_of_an_eval_repeat_in_order():
+    next_task = RepeatedTrials(lambda: [make_trial(name)() for name in ('first', 'second')])
+    assert [next_task().instruction for _ in range(5)] == ['first', 'second', 'first', 'second', 'first']
+
+
+def test_an_eval_with_no_trial_is_refused():
+    with pytest.raises(ValueError, match='no trial'):
+        RepeatedTrials(list)()
 
 
 def _phase(base: str) -> Phase | None:
