@@ -251,8 +251,8 @@ _FINGERS = (
 )
 
 
-def yam_parts(base_pose: geom.Transform3D, attachments: Sequence[Attachment], gap_m: float) -> ArmParts:
-    """The checks of a YAM arm at ``base_pose`` in the world frame, with its ``attachments``, against another arm."""
+def yam_parts(base_pose: geom.Transform3D, attachments: Sequence[Attachment]) -> ArmParts:
+    """The parts of a YAM arm at ``base_pose`` in the world frame, with its ``attachments``."""
     with vendor_import('shared_kinematics', 'the arm-to-arm guard', hint=_HINT):
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         from shared_kinematics.tables import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
@@ -274,4 +274,4 @@ def yam_parts(base_pose: geom.Transform3D, attachments: Sequence[Attachment], ga
         base_pose=base_pose.as_matrix,
     )
     first_finger = len(arm.capsules) + len(_HOUSING)
-    return ArmParts(model, range(first_finger, first_finger + len(_FINGERS)), gap_m)
+    return ArmParts(model, range(first_finger, first_finger + len(_FINGERS)))

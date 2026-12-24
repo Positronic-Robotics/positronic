@@ -76,17 +76,25 @@ def _body(rows: np.ndarray) -> list['sk.WorldCapsule']:
     return [sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in rows]
 
 
+@dataclass(frozen=True)
 class ArmParts:
-    """The checks of the parts of one arm against the parts of another arm: ``fingers`` are the indices of the fingers
-    in the bodies of ``model``. Each pair keeps ``gap_m``, but a finger and a finger keep nothing."""
+    """The parts of one arm: its model, and the indices of the fingers in the bodies of the model."""
 
-    def __init__(self, model: 'sk.ArmModel', fingers: Collection[int], gap_m: float):
+    model: 'sk.ArmModel'
+    fingers: Collection[int]
+
+
+class GapChecks:
+    """The checks of the ``parts`` of one arm against the parts of another arm. Each pair keeps ``gap_m``, but a finger
+    and a finger keep nothing."""
+
+    def __init__(self, parts: ArmParts, gap_m: float):
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        params = sk.GuardParams(other_clearance=gap_m)
+        model, params = parts.model, sk.GuardParams(other_clearance=gap_m)
         finger, rigid = [], []
         for i, body in enumerate(model.bodies):
-            (finger if i in fingers else rigid).append(body)
+            (finger if i in parts.fingers else rigid).append(body)
         self._rigid, self._fingers = (
             sk.guard(sk.ArmModel(model.chain, bodies, model.self_collision, model.base_pose), None, params)
             for bodies in (rigid, finger)
@@ -145,7 +153,8 @@ class ArmToArmGuard:
         clock: pimm.Clock,
     ):
         self.shared = shared
-        self._parts, self._out, self._in, self._clock = parts, out, other, clock
+        self._checks = GapChecks(parts, shared.arm_gap_m)
+        self._out, self._in, self._clock = out, other, clock
         self._log = LogEvery(logger, clock, self._LOG_EVERY_S)
         self._pose: ArmPose | None = None  # the newest pose of the other arm
         self._other_moved_at = -np.inf
@@ -221,7 +230,7 @@ class ArmToArmGuard:
             self._report_hold(silent)
         self._advance(admitted, now, blocked=self.holding and not silent)
         held_s = 0.0 if self._held_since is None else now - self._held_since
-        self._last = ArmPose(now, self._parts.at(admitted), self._parts.at(read + (admitted - sent)), held_s)
+        self._last = ArmPose(now, self._checks.at(admitted), self._checks.at(read + (admitted - sent)), held_s)
         self._out.emit(self._last)
         return admitted
 
@@ -232,7 +241,7 @@ class ArmToArmGuard:
             return joints
         for _ in range(self._ROUNDS):
             step = joints - sent
-            clear = self._parts.clear_step((read, sent), step, (self._pose.sent, self._pose.read))
+            clear = self._checks.clear_step((read, sent), step, (self._pose.sent, self._pose.read))
             if np.max(np.abs(clear - step)) <= self._ROUNDING_RAD:
                 return joints
             # A slide turns joints that the step did not turn; no joint goes farther than the farthest one of the step

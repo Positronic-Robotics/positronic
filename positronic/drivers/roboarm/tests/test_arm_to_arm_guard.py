@@ -12,7 +12,7 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock
 from positronic import geom
-from positronic.drivers.roboarm.arm_to_arm import ArmPose, ArmToArmGuard, PartCapsules, SharedSpace
+from positronic.drivers.roboarm.arm_to_arm import ArmPose, ArmToArmGuard, GapChecks, PartCapsules, SharedSpace
 from positronic.drivers.roboarm.guard import Attachment
 
 sk = pytest.importorskip('shared_kinematics')
@@ -51,9 +51,10 @@ class _Port(pimm.SignalEmitter[ArmPose], pimm.SignalReceiver[ArmPose]):
 class _Arm:
     """An arm that moves on a straight joint line toward ``target``, and reads ``sag`` off the joints sent."""
 
-    def __init__(self, side: int, clock: MockClock, out: _Port, other: _Port, joints: np.ndarray):
-        self.parts = yam_parts(MOUNTS[side], [CAMERA], GAP_M)
-        self.guard = ArmToArmGuard(self.parts, SharedSpace(goes_back=side == 1), out, other, clock)
+    def __init__(self, side: int, clock: MockClock, out: _Port, other: _Port, joints: np.ndarray, gap_m: float):
+        parts, shared = yam_parts(MOUNTS[side], [CAMERA]), SharedSpace(goes_back=side == 1, arm_gap_m=gap_m)
+        self.checks = GapChecks(parts, gap_m)
+        self.guard = ArmToArmGuard(parts, shared, out, other, clock)
         self.sent, self.target = joints.copy(), joints.copy()
         self.came: list[np.ndarray] = []  # the joints sent in each tick
         self.shutting_down = False
@@ -71,11 +72,11 @@ class _Arm:
 
 
 class _Pair:
-    def __init__(self, left: np.ndarray = HOME, right: np.ndarray = HOME):
+    def __init__(self, left: np.ndarray = HOME, right: np.ndarray = HOME, gap_m: float = GAP_M):
         self.clock = MockClock()
         self.ports = _Port(), _Port()
         self.arms = tuple(
-            _Arm(side, self.clock, self.ports[side], self.ports[1 - side], joints)
+            _Arm(side, self.clock, self.ports[side], self.ports[1 - side], joints, gap_m)
             for side, joints in enumerate((left, right))
         )
 
@@ -89,7 +90,7 @@ class _Pair:
 
     def nearest(self, sag: bool = False) -> 'NearestPair':
         """The nearest pair of the pairs that keep a gap, at the joints sent, or with ``sag`` at the joints read."""
-        left, right = (arm.parts.at(arm.sent + sag * arm.sag) for arm in self.arms)
+        left, right = (arm.checks.at(arm.sent + sag * arm.sag) for arm in self.arms)
         return min(_nearest(left, right), _nearest(right, left), key=lambda pair: pair.gap_m)
 
 
@@ -190,10 +191,17 @@ def test_an_approach_stops_at_the_gap_of_each_pair_that_keeps_one(pair: tuple[st
     assert GAP_M - ROUNDING_M <= min(nearest.gap_m for nearest in found) <= GAP_M + 0.001
 
 
+def test_the_gap_of_the_shared_space_is_the_gap_that_the_arms_keep():
+    arms = _Pair(IN_THE_WAY, gap_m=0.04)
+    arms.arms[1].target = INTO_MIDDLE[1]
+    arms.run(3.0)
+    assert arms.nearest().gap_m == pytest.approx(0.04, abs=1e-3)
+
+
 def test_an_approach_of_the_two_housings_stops_at_the_gap():
     """The fingers of an arm reach past its housing, so here the other arm is its housing alone, and only the two
     housings count."""
-    left, right = (arm.parts for arm in _Pair().arms)
+    left, right = (arm.checks for arm in _Pair().arms)
     housing = left.at(np.array([-1.3, 1.2, 1.0, 0.0, 0.0, 0.0])).rigid[8:10]
     other, step = PartCapsules(housing, np.empty((0, 7))), np.array([STEP_RAD, 0.0, 0.0, 0.0, 0.0, 0.0])
     joints = np.array([0.0, 1.2, 1.0, 0.0, 0.0, 0.0])
@@ -208,12 +216,12 @@ def test_a_finger_may_touch_a_finger():
     arms = _Pair(np.array([-1.3, 0.9, 1.3, 0.0, -0.1, 0.2]), np.array([1.35, 0.9, 1.3, 0.0, 0.1, -0.2]))
     left, right = arms.arms
     assert arms.nearest().gap_m > 2 * GAP_M  # every other pair is far
-    tips = [arm.parts.at(arm.sent).fingers for arm in arms.arms]
+    tips = [arm.checks.at(arm.sent).fingers for arm in arms.arms]
     apart = min(np.linalg.norm(a[:3] - b[:3]) - a[6] - b[6] for a in tips[0] for b in tips[1])
     assert apart < GAP_M / 2
     step = np.array([STEP_RAD, 0.0, 0.0, 0.0, 0.0, 0.0])
-    other = left.parts.at(left.sent)
-    np.testing.assert_array_equal(right.parts.clear_step((right.sent,), step, (other, other)), step)
+    other = left.checks.at(left.sent)
+    np.testing.assert_array_equal(right.checks.clear_step((right.sent,), step, (other, other)), step)
 
 
 def test_the_joints_read_also_stop_an_approach():
@@ -241,15 +249,15 @@ def test_a_step_that_takes_each_near_pair_apart_is_free(deeper_rad: float):
     right.target = INTO_MIDDLE[1]
     arms.run(3.0)
     joints = right.sent + deeper_rad * np.sign(INTO_MIDDLE[1] - right.sent)
-    other = left.parts.at(left.sent)
-    before = _pair_gaps(right.parts.at(joints), other)
+    other = left.checks.at(left.sent)
+    before = _pair_gaps(right.checks.at(joints), other)
     assert (np.min(before) < GAP_M - 0.005) == bool(deeper_rad)
     near = before < GAP_M + 0.02  # no farther pair comes to the gap in one step
     free = 0
     for step in np.random.default_rng(0).uniform(-STEP_RAD, STEP_RAD, (200, 6)):
-        change = _pair_gaps(right.parts.at(joints + step), other) - before
+        change = _pair_gaps(right.checks.at(joints + step), other) - before
         if np.min(change[near]) > ROUNDING_M:
-            np.testing.assert_array_equal(right.parts.clear_step((joints,), step, (other, other)), step)
+            np.testing.assert_array_equal(right.checks.clear_step((joints,), step, (other, other)), step)
             free += 1
     assert free > 10
 
