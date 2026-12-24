@@ -28,6 +28,8 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from positronic.drivers.utils import SendPeriod
+
 logger = logging.getLogger(__name__)
 
 _RING_S = 2.0  # the time that a snapshot covers
@@ -473,38 +475,16 @@ def _log_temperatures(loop: _CanLoop, newest: list[float], peak_mos: list[float]
     )
 
 
-def _log_command_rate(channel: str, count: int, seconds: float, longest_s: float) -> None:
+def _log_send_period(channel: str, period: SendPeriod) -> None:
     logger.info(
-        f'CAN chain {channel}: the driver sent {count / seconds:.1f} commands/s in the last {seconds:.1f} s, '
-        f'longest tick {longest_s * 1000:.0f} ms'
+        f'CAN chain {channel}: the driver sent {period.rate_hz:.1f} commands/s in the last {period.seconds:.1f} s, '
+        f'longest tick {period.longest_gap_s * 1000:.0f} ms'
     )
 
 
-class CommandRate:
-    """The rate of the commands that the driver sends to the chain ``channel``. Every ``_LINE_S``, one line gives the
-    rate and the longest time between two commands since the line before."""
-
-    _LINE_S = 10.0
-
-    def __init__(self, channel: str):
-        self._channel = channel
-        self._begun_at: float | None = None  # the command that the period starts from; None before the first
-        self._sent_at = 0.0
-        self._count = 0  # the commands since ``_begun_at``
-        self._longest_s = 0.0
-
-    def sent(self, now: float) -> None:
-        """Count a command that the driver sent at ``now``."""
-        if self._begun_at is None:
-            self._begun_at = self._sent_at = now
-            return
-        self._count += 1
-        self._longest_s = max(self._longest_s, now - self._sent_at)
-        self._sent_at = now
-        if (seconds := now - self._begun_at) < self._LINE_S:
-            return
-        _reporter().submit(functools.partial(_log_command_rate, self._channel, self._count, seconds, self._longest_s))
-        self._begun_at, self._count, self._longest_s = now, 0, 0.0
+def submit_send_period(channel: str, period: SendPeriod) -> None:
+    """Leave the line of the commands that the driver sent to the chain ``channel`` in ``period`` to the log thread."""
+    _reporter().submit(functools.partial(_log_send_period, channel, period))
 
 
 def _log_motor_fault(loop: _CanLoop, motor: int, status: int, newest: list[float] | None) -> None:

@@ -36,6 +36,7 @@ from positronic.drivers.utils import (
     MoveStatus,
     RecoveryAsReady,
     RecoveryOutcome,
+    SendRate,
     grip_setpoint,
     log_failure,
 )
@@ -446,6 +447,8 @@ class _Arm(DriverRun[command.CommandType]):
     _BLOCKED_M = 0.001
     # A target out of reach, and a hold of a blocked shutdown that keeps failing, are logged at most this often
     _LOG_EVERY_S = 5.0
+    # One line of the rate of the commands to the chain in this time
+    _LOG_SENDS_EVERY_S = 10.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
@@ -514,7 +517,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._rest = SetpointRest()
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
-        self._command_rate = chain_log.CommandRate(link)
+        self._send_rate = SendRate(self._LOG_SENDS_EVERY_S)
         self._stream = stream
         self._motion = motion
         self._obstacles = obstacles
@@ -670,7 +673,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), grip, from_servo)
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
-        self._command_rate.sent(sent_at)
+        if (period := self._send_rate.sent(sent_at)) is not None:
+            chain_log.submit_send_period(self._link, period)
         self._follow = None
         # A move, a hold and a park end at rest
         self._joint_stream = None
