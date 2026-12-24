@@ -46,7 +46,7 @@ from positronic.utils import check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..arm_to_arm import ArmPose, ArmToArmGuard, SharedSpace
+from ..arm_to_arm import ArmPose, ArmToArmGuard, HeldByOtherArm, SharedSpace
 from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
@@ -432,10 +432,6 @@ class _ArmHold:
     def let_go(self) -> None:
         """The shutdown released the arm with no park: it fell, and the next open holds it whatever its pose."""
         self.state = _Hold.HELD
-
-
-class _HeldByOtherArm(TimeoutError):
-    """A blocking move that the other arm of a shared space held until its timeout."""
 
 
 class _SettleReading(NamedTuple):
@@ -1187,7 +1183,8 @@ class _Arm(DriverRun[command.CommandType]):
         sent = None if self._setpoint is None else self._setpoint.q
         start = np.asarray(self.observations()[_JOINT_POS] if sent is None else sent, dtype=np.float64)
         travel = travel_s(start, reference, tuning.max_speed_rad_s, tuning.min_ramp_s)
-        other_arm_s = 0.0 if self._arm_to_arm is None else self._arm_to_arm.shared.blocked_timeout_s
+        # An obstacle can hold the ramp back to twice its travel time, and the other arm for longer
+        deadline = 2 * travel if self._arm_to_arm is None else self._arm_to_arm.move_deadline_s(2 * travel)
         # When the joints sent reach ``reference``: later than ``travel`` where an obstacle held them back
         ramp_end_s = None
         window: deque[_SettleReading] = deque()  # the readings since the ramp ended
@@ -1201,12 +1198,8 @@ class _Arm(DriverRun[command.CommandType]):
             behind = sent is not None and np.max(np.abs(sent - reference)) > 1e-9
             if ramp_end_s is None and elapsed >= travel and not behind:
                 ramp_end_s = elapsed
-            # An obstacle can hold the ramp back to twice its travel time, and the other arm for longer
-            ramp_end = min(2 * travel + other_arm_s, elapsed if ramp_end_s is None else ramp_end_s)
-            if self._arm_to_arm is not None and self._arm_to_arm.other_arm_in_the_way:
-                if elapsed > ramp_end:
-                    error = TimeoutError if self._arm_to_arm.silent else _HeldByOtherArm
-                    raise error(f'the other arm is in the way of the move to {goal}, or silent, after {elapsed:g}s')
+            ramp_end = min(deadline, elapsed if ramp_end_s is None else ramp_end_s)
+            if self._arm_to_arm is not None and self._arm_to_arm.holds_move(elapsed, ramp_end):
                 window.clear()  # the arm is still, but it goes on once the other arm makes way
             elif elapsed >= travel:
                 window.append(
@@ -1244,14 +1237,12 @@ class _Arm(DriverRun[command.CommandType]):
             yield self.limiter.wait()
 
     def _meet_other_arm(self, grip: float) -> Generator[pimm.Command, None, None]:
-        """Hold still until the other arm of a shared space sends its pose, or until a stop. Raise ``TimeoutError``
-        after ``SharedSpace.meet_timeout_s``. The park of a shutdown does not wait."""
+        """Hold still until the other arm of a shared space sends its pose, or until a stop. The park of a shutdown
+        does not wait."""
         if self._arm_to_arm is None:
             return
-        started, timeout_s = self.clock.now(), self._arm_to_arm.shared.meet_timeout_s
-        while self._arm_to_arm.silent and not (self._shutting_down or self.should_stop.value):
-            if self.clock.now() - started > timeout_s:
-                raise TimeoutError(f'the arm does not move: it heard nothing from the other arm for {timeout_s:g}s')
+        started = self.clock.now()
+        while not (self._shutting_down or self.should_stop.value) and self._arm_to_arm.waits_to_meet(started):
             obs = self.observations()
             self.command_target(obs[_JOINT_POS] if self._setpoint is None else self._setpoint.q, grip)
             self.publish(obs, RobotStatus.BUSY)
@@ -1476,7 +1467,7 @@ class _Arm(DriverRun[command.CommandType]):
         except ChainFault as exc:
             call.set_exception(_chain_fault(exc))
             raise
-        except _HeldByOtherArm as exc:
+        except HeldByOtherArm as exc:
             logger.warning(f'The blocking move ends where the arm is: {exc}')
             self.moves.errored = False
             self.publish(self.observations())

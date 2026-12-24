@@ -12,7 +12,14 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock
 from positronic import geom
-from positronic.drivers.roboarm.arm_to_arm import ArmPose, ArmToArmGuard, GapChecks, PartCapsules, SharedSpace
+from positronic.drivers.roboarm.arm_to_arm import (
+    ArmPose,
+    ArmToArmGuard,
+    GapChecks,
+    HeldByOtherArm,
+    PartCapsules,
+    SharedSpace,
+)
 from positronic.drivers.roboarm.guard import Attachment
 
 sk = pytest.importorskip('shared_kinematics')
@@ -312,6 +319,37 @@ def test_an_arm_holds_still_while_no_new_message_comes_and_goes_on_with_the_next
     arms.ports[0].cut = False
     arms.run(1.5)
     np.testing.assert_allclose(right.sent, right.target)
+
+
+def test_a_blocking_move_waits_for_the_first_pose_of_the_other_arm_until_the_timeout():
+    arms = _Pair()
+    guard, since = arms.arms[0].guard, arms.clock.now()
+    assert guard.waits_to_meet(since)
+    arms.clock.advance(guard.shared.meet_timeout_s + TICK_S)
+    with pytest.raises(TimeoutError, match='heard nothing'):
+        guard.waits_to_meet(since)
+    arms.run(TICK_S)
+    assert not guard.waits_to_meet(since)
+
+
+def test_a_held_move_ends_after_its_deadline_by_what_holds_it():
+    """An arm in the way ends the move as held; an arm that is silent ends it with a plain timeout."""
+    arms = _Pair(IN_THE_WAY)
+    right = arms.arms[1]
+    deadline = right.guard.move_deadline_s(2.0)
+    assert deadline == 2.0 + right.guard.shared.blocked_timeout_s
+    assert not right.guard.holds_move(deadline + 1.0, deadline)
+    right.target = INTO_MIDDLE[1]
+    arms.run(3.0)
+    assert right.guard.holds_move(deadline, deadline)
+    with pytest.raises(HeldByOtherArm):
+        right.guard.holds_move(deadline + 1.0, deadline)
+    arms.ports[0].cut = True
+    arms.run(2 * right.guard.shared.silent_s)
+    assert right.guard.holds_move(deadline, deadline)
+    with pytest.raises(TimeoutError, match='silent') as silent:
+        right.guard.holds_move(deadline + 1.0, deadline)
+    assert not isinstance(silent.value, HeldByOtherArm)
 
 
 def test_an_arm_that_moves_sends_the_joints_that_it_reads():

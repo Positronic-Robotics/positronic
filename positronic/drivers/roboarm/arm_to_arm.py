@@ -66,6 +66,10 @@ class ArmPose:
     parked: bool = False  # the arm parked and let go, so this pose stands until a newer one comes
 
 
+class HeldByOtherArm(TimeoutError):
+    """A blocking move that the other arm held until its deadline."""
+
+
 @dataclass(frozen=True)
 class ArmParts:
     """The parts of one arm: its model, and the indices of the fingers in the bodies of the model."""
@@ -198,6 +202,32 @@ class ArmToArmGuard:
     def other_arm_in_the_way(self) -> bool:
         """Whether the other arm held the last step, or this arm makes way for it."""
         return self.holding or self._mode is not _Mode.FOLLOW
+
+    def waits_to_meet(self, since: float) -> bool:
+        """Whether a blocking move that waits from ``since`` has no pose of the other arm to move by. Raise
+        ``TimeoutError`` after ``SharedSpace.meet_timeout_s``."""
+        if not self.silent:
+            return False
+        if self._clock.now() - since > self.shared.meet_timeout_s:
+            raise TimeoutError(
+                f'the arm does not move: it heard nothing from the other arm for {self.shared.meet_timeout_s:g}s'
+            )
+        return True
+
+    def move_deadline_s(self, free_s: float) -> float:
+        """How long a blocking move may take beside the other arm, where it may take ``free_s`` alone."""
+        return free_s + self.shared.blocked_timeout_s
+
+    def holds_move(self, elapsed_s: float, deadline_s: float) -> bool:
+        """Whether the other arm holds up a blocking move that runs for ``elapsed_s``. After ``deadline_s``, raise
+        ``HeldByOtherArm`` where the other arm is in the way, and ``TimeoutError`` where it is silent."""
+        if not self.other_arm_in_the_way:
+            return False
+        if elapsed_s > deadline_s:
+            if self.silent:
+                raise TimeoutError(f'the other arm is silent, and the move did not end in {elapsed_s:g}s')
+            raise HeldByOtherArm(f'the other arm is in the way, and the move did not end in {elapsed_s:g}s')
+        return True
 
     def start_command(self) -> None:
         """A new command is in force: it counts once in ``held_commands`` where the other arm holds it."""
