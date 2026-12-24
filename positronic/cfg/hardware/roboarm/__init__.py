@@ -14,6 +14,7 @@ from positronic.drivers.roboarm.models import DROID_EE_FRAME
 from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.trossen import heat as trossen_heat
 from positronic.drivers.roboarm.trossen import pace as trossen_pace_limits
+from positronic.drivers.roboarm.yam.guard import SLIDE_APPROACH_PER_S as YAM_SLIDE_APPROACH_PER_S
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -388,6 +389,7 @@ yambox_compensation = yam_compensation.override(
     box=None,
     clip_self_collision=True,
     slide_along_sides=False,
+    slide_approach_per_s=YAM_SLIDE_APPROACH_PER_S,
     heat_limits=yam_heat_limits,
 )
 def yam(
@@ -407,6 +409,7 @@ def yam(
     box: 'sk.Box | None',
     clip_self_collision: bool,
     slide_along_sides: bool,
+    slide_approach_per_s: float,
     heat_limits: 'HeatLimits',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
@@ -428,5 +431,6 @@ def yam(
         box=box,
         clip_self_collision=clip_self_collision,
         slide_along_sides=slide_along_sides,
+        slide_approach_per_s=slide_approach_per_s,
         heat_limits=heat_limits,
     )

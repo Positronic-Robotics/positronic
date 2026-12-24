@@ -659,6 +659,13 @@ def test_a_box_that_slides_needs_the_setting_of_the_arm():
     assert YamGuard(slides, harness.RIGHT_MOUNT, slide_along_sides=True).slide_along_sides
 
 
+@pytest.mark.parametrize('presses', [True, False])
+def test_the_approach_of_a_slide_holds_whether_or_not_the_pads_press(presses: bool):
+    guard = YamGuard(PRESS_BOX, harness.RIGHT_MOUNT, slide_along_sides=True, slide_approach_per_s=3.0)
+    guard.let_pads_press(presses)
+    assert guard._guard.params.approach_gain == 3.0
+
+
 @pytest.mark.parametrize('slide', [True, False])
 def test_the_arm_meta_records_whether_the_arm_slides_along_the_sides_of_its_box(slide: bool):
     with pimm.World() as world:
@@ -667,6 +674,7 @@ def test_the_arm_meta_records_whether_the_arm_slides_along_the_sides_of_its_box(
         run.set_bounds(BOX).result()
         guarded = _last_arm_meta(run)[roboarm_keys.SLIDE_ALONG_SIDES]
     assert (no_guard, guarded) == (False, slide)
+    assert _last_arm_meta(run).get(roboarm_keys.SLIDE_APPROACH_PER_S) == (4.0 if slide else None)
 
 
 def _stream(run: harness._Run, cmd: command.CommandType, seconds: float, rate_hz: float = 30.0) -> None:

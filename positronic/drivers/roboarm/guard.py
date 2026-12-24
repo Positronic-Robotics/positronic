@@ -347,7 +347,8 @@ class ArmGuard:
             import shared_kinematics as sk  # noqa: PLC0415
 
             self._press_cap = box.press_cap
-            self._guard_without_allowance = sk.guard(guard.model, box.model_copy(update={'finger_bend_travel': 0.0}))
+            no_allowance = box.model_copy(update={'finger_bend_travel': 0.0})
+            self._guard_without_allowance = sk.guard(guard.model, no_allowance, guard.params)
         self._choose_guard()
         self._tally = GuardTally() if box is not None and box.sides else None
         self._bounds_meta = None

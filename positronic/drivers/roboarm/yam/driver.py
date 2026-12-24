@@ -57,7 +57,7 @@ from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
 from .grasp import Grasp, GraspTuning, capped_target
-from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
+from .guard import SLIDE_APPROACH_PER_S, ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
 from .servo_model import yam_servo_model
@@ -582,6 +582,8 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
             roboarm_keys.SLIDE_ALONG_SIDES: self._guard is not None and self._guard.slide_along_sides,
         }
+        if self._guard is not None and self._guard.slide_along_sides:
+            meta[roboarm_keys.SLIDE_APPROACH_PER_S] = self._guard.slide_approach_per_s
         if _LIMIT_GRIPPER_EFFORT in info:
             meta[roboarm_keys.GRIPPER_FORCE_CAP] = self._reported_force_cap_n
             meta[roboarm_keys.GRIPPER_STALL_FORCE_LIMIT] = float(info[_LIMIT_GRIPPER_EFFORT])
@@ -1557,7 +1559,14 @@ class Robot(ParkingArm):
     """
 
     def _guard_with(self, box: 'sk.Box') -> YamGuard:
-        return YamGuard(box, self._base_pose, self._attachments, self._clip_self_collision, self._slide_along_sides)
+        return YamGuard(
+            box,
+            self._base_pose,
+            self._attachments,
+            self._clip_self_collision,
+            self._slide_along_sides,
+            self._slide_approach_per_s,
+        )
 
     def __init__(
         self,
@@ -1579,6 +1588,7 @@ class Robot(ParkingArm):
         box: 'sk.Box | None' = None,
         clip_self_collision: bool = True,
         slide_along_sides: bool = False,
+        slide_approach_per_s: float = SLIDE_APPROACH_PER_S,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         connect: Callable = _connect,
@@ -1627,6 +1637,9 @@ class Robot(ParkingArm):
         :param slide_along_sides: A side of the box takes only the part of a move toward it, also after a ``set_bounds``
             call, so the arm goes on along the side. False stops or slows the whole move at a side. The arm meta carries
             it, False with no guard.
+        :param slide_approach_per_s: With ``slide_along_sides``, a part of the arm nears a side at most at this rate
+            times its distance to the side. A higher rate takes the fingers to the desk sooner, and an arm that follows
+            its command late touches the desk harder. The meta of an arm that slides carries it.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1668,7 +1681,7 @@ class Robot(ParkingArm):
         # pickles a background control system, and a guard does not pickle
         self._guard_box = (box or yam_box([])) if guarded else None
         self._clip_self_collision = clip_self_collision
-        self._slide_along_sides = slide_along_sides
+        self._slide_along_sides, self._slide_approach_per_s = slide_along_sides, slide_approach_per_s
         if self._guard_box is not None:  # refuses a bad box or attachment here, not in the background process
             self._guard_with(self._guard_box)
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
