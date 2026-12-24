@@ -516,7 +516,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._publish_failure_logged = False
         self._setpoint: Setpoint | None = None  # None until the chain receives its first command
         self._rest = SetpointRest()
-        self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
+        self._reading: dict[str, np.ndarray] | None = None  # the last reading of the chain, None until the first
+        self._read_at = -np.inf
         self._sent_at = 0.0
         self._send_rate = SendRate(self._LOG_SENDS_EVERY_S)
         self._stream = stream
@@ -615,9 +616,18 @@ class _Arm(DriverRun[command.CommandType]):
             if self._silent_motors.is_set():
                 raise ChainStopped(_MOTORS_SILENT, self._link)
             raise ChainFault(_LOOP_STOPPED)
-        self._measured_joints = np.array(obs[_JOINT_POS], dtype=np.float64)  # the vendor can reuse its buffer
+        # Copies, since the vendor can reuse its buffers
+        self._reading = {name: np.array(value, dtype=np.float64) for name, value in obs.items()}
+        self._read_at = self.clock.now()
         self._check_stop(obs)
         return obs
+
+    def recent_observations(self) -> dict[str, np.ndarray]:
+        """The last reading of the chain, or a new one where the last is a control period old. A read can wait for
+        i2rt's control thread, which holds the lock of the state while it waits for the motors."""
+        if self._reading is None or self.clock.now() - self._read_at >= 1 / _CONTROL_HZ:
+            return self.observations()
+        return self._reading
 
     def refuse_while_hot(self) -> None:
         """Raise ``MotorsHot`` where a motor reads at or above the resume level."""
@@ -688,7 +698,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._force_cap_n = self._take_gripper_force_cap()
         grip = aperture.flip_grip(open_width)
         if self._guard is not None:
-            obs = self.observations()
+            obs = self.recent_observations()
             read = obs[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
@@ -773,9 +783,9 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _read_joints(self) -> np.ndarray:
         """The joints of the last reading, at which the obstacle check keeps the arm clear too."""
-        if self._measured_joints is None:
+        if self._reading is None:
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
-        return self._measured_joints
+        return self._reading[_JOINT_POS]
 
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
@@ -1044,7 +1054,7 @@ class _Arm(DriverRun[command.CommandType]):
             return target
         start = q if self._setpoint is None else self._setpoint.q
         others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
-        opening = self._gripper(self.observations(), grip).to_commanded(self.clock.now())
+        opening = self._gripper(self.recent_observations(), grip).to_commanded(self.clock.now())
         return self._guard.commit(start, target, others, new_command=new_command, opening=opening)
 
     def streamed_goal(self, cmd: command.CommandType, q: np.ndarray, grip: float) -> np.ndarray | geom.Transform3D:
@@ -2093,7 +2103,7 @@ class Robot(ParkingArm):
             if grip is not None:
                 serving.grip_target = grip
                 serving.idle.commanded(clock.now())
-            return asked, receipt, arm.observations()[_JOINT_POS]
+            return asked, receipt, arm.recent_observations()[_JOINT_POS]
 
     @staticmethod
     def _end_park(serving: _Serving, parked: tuple[np.ndarray, float, Exception | None]) -> None:
