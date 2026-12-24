@@ -63,6 +63,9 @@ LOG_REJECTED = 'rejected'
 # that read it to the next sample that read data, or to the episode's end.
 PRIVILEGED_FAULTS = 'privileged_faults'
 PRIVILEGED_FAULT_NS = 'privileged_fault_ns'
+# The static item f'{PRIVILEGED_SAMPLES}.{name}' counts the samples of the privileged input ``name`` that the episode
+# holds. An input that sent nothing has 0 here and 0 faults. A value held from before the episode counts 1.
+PRIVILEGED_SAMPLES = 'privileged_samples'
 
 OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'

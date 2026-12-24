@@ -509,12 +509,12 @@ class Harness(pimm.ControlSystem):
     Real execution polls for completions at most every 5 ms while work is pending. Uncharged simulation
     handles completions before advancing time, including unrestricted chains of calls at one instant.
 
-    Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
-    them. Each pass resets the sampling deadline. The episode statics count the error messages of each privileged
-    input under ``policy_keys.PRIVILEGED_FAULTS`` and the time it held an error under
-    ``policy_keys.PRIVILEGED_FAULT_NS``. Harness appends commands after emission and waits for writer
-    finalization before answering the rollout. A rollout without a writer records nothing. Each pass of the episode
-    loop moves the values that the policy records with ``runtime.record`` into the recording for at most
+    Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between them. Each
+    pass resets the sampling deadline. The episode statics count the error messages of each privileged input under
+    ``policy_keys.PRIVILEGED_FAULTS``, the time it held an error under ``policy_keys.PRIVILEGED_FAULT_NS`` and its
+    recorded samples under ``policy_keys.PRIVILEGED_SAMPLES``. Harness appends commands after emission and waits for
+    writer finalization before answering the rollout. A rollout without a writer records nothing. Each pass of the
+    episode loop moves the values that the policy records with ``runtime.record`` into the recording for at most
     ``LOG_DRAIN_BUDGET_NS``, and the episode end moves the rest. A ``done`` payload that names an item outside
     ``eval_keys.NAMESPACE`` fails the episode.
 
@@ -562,6 +562,7 @@ class Harness(pimm.ControlSystem):
         self._read_privileged: set[str] = set()
         self._privileged_faults: dict[str, int] = {}
         self._privileged_fault_ns: dict[str, int] = {}
+        self._privileged_samples: dict[str, int] = {}
         # The sample time at which each privileged input that holds an error began to hold it.
         self._privileged_fault_since_ns: dict[str, int] = {}
         self._obs_by_signal: dict[str, dict[str, Any] | pimm.SignalError | None] = {}
@@ -708,6 +709,7 @@ class Harness(pimm.ControlSystem):
             held_ns = now_ns - self._privileged_fault_since_ns.get(name, now_ns)
             meta[f'{policy_keys.PRIVILEGED_FAULTS}.{name}'] = self._privileged_faults.get(name, 0)
             meta[f'{policy_keys.PRIVILEGED_FAULT_NS}.{name}'] = self._privileged_fault_ns.get(name, 0) + held_ns
+            meta[f'{policy_keys.PRIVILEGED_SAMPLES}.{name}'] = self._privileged_samples.get(name, 0)
         if self._instruction is not None:
             meta[keys.TASK] = self._instruction
         return meta
@@ -820,8 +822,8 @@ class Harness(pimm.ControlSystem):
     def _sample_privileged(
         self, name: str, message: pimm.Message, timing: Callable[[], AbstractContextManager[object]]
     ) -> None:
-        """Record a new message of the privileged input ``name``, or count the error it carries and time how long it
-        holds one."""
+        """Record and count a new message of the privileged input ``name``, or count the error it carries and time how
+        long it holds one."""
         first_read = message.updated or name not in self._read_privileged
         is_new_sample = self._is_new_privileged_sample(name, message)
         self._read_privileged.add(name)
@@ -838,6 +840,7 @@ class Harness(pimm.ControlSystem):
             is_frame = keys.camera_of(name) is not None and isinstance(message.data, NumpySMAdapter)
             serializer = Serializers.camera_images if is_frame else None
             self._convert_and_record(name, message, serializer, timing=timing)
+            self._privileged_samples[name] = self._privileged_samples.get(name, 0) + 1
 
     def _sample(
         self,
@@ -1060,6 +1063,7 @@ class Harness(pimm.ControlSystem):
             self._read_privileged.clear()
             self._privileged_faults.clear()
             self._privileged_fault_ns.clear()
+            self._privileged_samples.clear()
             self._privileged_fault_since_ns.clear()
             self._obs_by_signal.clear()
             self._ending_fault = None
