@@ -1156,6 +1156,21 @@ def test_the_setpoint_is_the_joints_and_the_grip_that_the_chain_received_last(ri
     assert _last(rig.setpoints).grip == pytest.approx(0.6)
 
 
+def test_the_chain_receives_a_streamed_grip_in_proportion(rig: Rig):
+    rig.raise_arm()
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    opened = []
+    for grip in sweep:
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.grip.push(float(grip))
+        rig.tick()
+        opened.append(rig.vendor.targets[-1][6])
+
+    np.testing.assert_allclose(opened, 1.0 - sweep, rtol=0, atol=1e-6)  # the chain's 1 is open
+
+
 def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
     rig.raise_arm()
     rig.commands.push(command.JointPosition(RAISED + 0.3))
