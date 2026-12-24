@@ -1520,17 +1520,52 @@ def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reac
     assert 'turning the joints' in caplog.text
 
 
-def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_its_target_settles(caplog):
+def test_a_target_that_keeps_moving_past_a_joint_limit_turns_the_arm_to_reach_it(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig.ready()
+    carry = _around_the_base(np.linspace(0.0, -300.0, 400))  # past the end of joint 1, with no stop
+    for pose in carry:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick(0.017)  # a loaded computer: the target leaves each search before it ends
+    assert 'turning the joints' in caplog.text, 'joint 1 stayed at its limit while the target moved on'
+    _stream_poses(rig, [carry[-1]] * 400)
+    reached = YamKinematics().fk(_asked(rig)[-1])
+    assert np.linalg.norm(reached.translation - carry[-1].translation) < 0.01
+
+
+def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_to_where_the_target_is(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     rig = Rig(stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))  # a computer so slow that a search spans seconds
     try:
         rig.ready()
         carry = _around_the_base(np.linspace(0.0, -230.0, 800))  # 29°/s, which carries the target away from each search
-        _stream_poses(rig, carry)
-        assert 'turning the joints' not in caplog.text, 'the arm turned to an answer for a target it had left'
-        _stream_poses(rig, [carry[-1]] * 1200)
-        assert 'turning the joints' in caplog.text, 'a target left still started no turn'
-        reached = YamKinematics().fk(_asked(rig)[-1])
-        assert np.linalg.norm(reached.translation - carry[-1].translation) < 0.002
+        pose = carry[0]
+        for pose in carry:
+            rig.commands.push(command.CartesianPosition(pose))
+            rig.tick()
+            if 'turning the joints' in caplog.text:
+                break
+        joints = re.search(r'turning the joints to \[([^]]*)\]', caplog.text)
+        assert joints is not None, 'the arm started no turn while the target moved'
+        reached = YamKinematics().fk(np.array([float(joint) for joint in joints[1].split()]))
+        assert np.linalg.norm(reached.translation - pose.translation) < 0.05, 'the arm turned to a target it had left'
+    finally:
+        rig.loop.close()
+
+
+def test_a_target_back_in_reach_of_the_posture_before_a_search_ends_starts_no_turn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rig = Rig(stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))
+    try:
+        rig.ready()
+        # Past the end of joint 1 and back, faster than the arm follows, so that the arm misses the target all the way
+        out, back = np.linspace(0.0, -190.0, 500), np.linspace(-190.0, 0.0, 60)
+        poses = _around_the_base(np.concatenate([out, back]))
+        _stream_poses(rig, poses + [poses[-1]] * 300)
+        assert 'turning the joints' not in caplog.text, 'the arm turned for a target that had come back'
     finally:
         rig.loop.close()
 
@@ -1547,10 +1582,16 @@ def test_a_turn_whose_target_moves_on_fast_takes_each_goal_found_and_reaches_the
     assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
 
 
+def _to_past_the_end_of_joint_1(degrees: float, ticks: int) -> list[geom.Transform3D]:
+    """The tool carried around the base to near the end of joint 1, then ``ticks`` still at ``degrees`` past it, so that
+    no search of the postures starts for a target on the way."""
+    return _around_the_base(np.concatenate([np.linspace(0.0, -145.0, 500), np.full(ticks, degrees)]))
+
+
 def _start_a_turn(rig, caplog, degrees: float = -230.0) -> geom.Transform3D:
-    """Carry the target ``degrees`` around the base, past the end of joint 1, until a turn starts, and return the
-    target the turn is for."""
-    poses = _around_the_base(np.linspace(0.0, degrees, 800)) + [_around_the_base(np.array([degrees]))[-1]] * 300
+    """Move the target ``degrees`` around the base, past the end of joint 1, leave it there until a turn starts, and
+    return it."""
+    poses = _to_past_the_end_of_joint_1(degrees, 300)
     for pose in poses:
         rig.commands.push(command.CartesianPosition(pose))
         rig.tick()
@@ -3350,23 +3391,20 @@ def test_a_turn_that_a_search_finds_after_the_stream_stops_holds(caplog, monkeyp
     # rules-allow: implementation-bound-tests — the search of the driver runs no slower than one step a tick
     ik_steps = YamKinematics.ik_steps
 
-    def slow_ik_steps(self, *args, **kwargs):  # each step of the search takes two ticks: it ends after the dwell
+    def slow_ik_steps(self, *args, **kwargs):  # each step of the search takes four ticks: it ends after the dwell
         steps = ik_steps(self, *args, **kwargs)
         while True:
             try:
                 spent = next(steps)
             except StopIteration as done:
                 return done.value
-            yield spent
-            yield spent
+            yield from [spent] * 4
 
     monkeypatch.setattr(YamKinematics, 'ik_steps', slow_ik_steps)
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))  # no idle park
     try:
         rig.ready()
-        for pose in _around_the_base(np.linspace(0.0, -230.0, 800)):
-            rig.commands.push(command.CartesianPosition(pose))
-            rig.tick()
+        _stream_poses(rig, _to_past_the_end_of_joint_1(-230.0, 40))  # the stream stops after the search starts
         assert 'turning the joints' not in caplog.text, 'the turn started while the stream ran'
         for _ in range(3000):
             rig.tick()

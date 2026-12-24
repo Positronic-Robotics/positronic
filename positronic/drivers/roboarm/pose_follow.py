@@ -266,8 +266,6 @@ class PoseFollow:
             return joints
         if self._missing_since is None:
             self._missing_since = now
-        if self._search is not None and not self._same_target(self._search.target, target):
-            self._search = None  # its answer turns the arm to a pose of a target gone by
         if self._search is None and now - self._missing_since >= self._tuning.turn_after_s:
             self._missing_since = now
             self._search = _Search(self._posture_search(target, sent, joints), target)
@@ -304,16 +302,24 @@ class PoseFollow:
         self, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
     ) -> Generator[int, None, np.ndarray | None]:
         """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses, the IK
-        answer in another posture. Start a turn to that answer where it costs less, and return it."""
-        nearest = yield from self._kin.reach_steps(target, joints, *self._range, REACH_FOLLOWS)
-        if self._blocked(nearest):  # an obstacle stops the arm on its way there
-            nearest = sent
-        yield CHECK_STEPS
-        pos, rot = self._kin.miss(target, nearest)
-        self._out_of_reach = pos > MISS_M or rot > MISS_RAD
+        answer in another posture. Where the followed target moved on meanwhile, bring both along to it. Start a turn to
+        that answer where it costs less, and return it."""
+        nearest = yield from self._nearest_reach(target, joints, sent)
         if not self._out_of_reach:  # the followed joints lag the target, and catch up
             return None
         answer = yield from self._kin.ik_steps(target, sent, *self._range, accept=self._unblocked)
+        followed = self._target or target
+        if not self._same_target(followed, target):
+            target = followed
+            nearest = yield from self._nearest_reach(target, self._sent, self._sent)
+            if not self._out_of_reach:
+                return None
+            if answer is not None:
+                answer = yield from self._kin.reach_steps(target, answer, *self._range, REACH_FOLLOWS)
+                if self._blocked(answer):
+                    answer = None
+                yield CHECK_STEPS
+        pos, rot = self._kin.miss(target, nearest)
         failed = self._failed
         if (
             answer is not None
@@ -339,6 +345,19 @@ class PoseFollow:
             f'{target} is {where}; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
         )
         return None
+
+    def _nearest_reach(
+        self, target: geom.Transform3D, joints: np.ndarray, sent: np.ndarray
+    ) -> Generator[int, None, np.ndarray]:
+        """The nearest pose to ``target`` in the posture of ``joints``, or ``sent`` where an obstacle stops the arm on
+        its way there. It sets whether the target is out of reach of that posture."""
+        nearest = yield from self._kin.reach_steps(target, joints, *self._range, REACH_FOLLOWS)
+        if self._blocked(nearest):
+            nearest = sent
+        yield CHECK_STEPS
+        pos, rot = self._kin.miss(target, nearest)
+        self._out_of_reach = pos > MISS_M or rot > MISS_RAD
+        return nearest
 
     def _turn_on(self, turn: _Turn, target: geom.Transform3D, sent: np.ndarray) -> np.ndarray | None:
         """The joints that the turn ends at, or None where it ends: it arrives, or it comes no nearer to its next joints
