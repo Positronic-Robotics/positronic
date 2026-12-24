@@ -57,7 +57,7 @@ from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
 from .grasp import Grasp, GraspTuning, capped_target
-from .guard import SLIDE_APPROACH_PER_S, ArmToArmGuard, SharedSpace, YamGuard, yam_box
+from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
 from .servo_model import yam_servo_model
@@ -1588,7 +1588,7 @@ class Robot(ParkingArm):
         box: 'sk.Box | None' = None,
         clip_self_collision: bool = True,
         slide_along_sides: bool = False,
-        slide_approach_per_s: float = SLIDE_APPROACH_PER_S,
+        slide_approach_per_s: float | None = None,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         connect: Callable = _connect,
@@ -1639,7 +1639,8 @@ class Robot(ParkingArm):
             it, False with no guard.
         :param slide_approach_per_s: With ``slide_along_sides``, a part of the arm nears a side at most at this rate
             times its distance to the side. A higher rate takes the fingers to the desk sooner, and an arm that follows
-            its command late touches the desk harder. The meta of an arm that slides carries it.
+            its command late touches the desk harder. None is ``guard.SLIDE_APPROACH_PER_S``. The meta of
+            an arm that slides carries it.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it

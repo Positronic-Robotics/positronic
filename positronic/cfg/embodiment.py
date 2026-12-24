@@ -281,7 +281,7 @@ def trossen(
     box={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     clip_self_collision=True,
     slide_along_sides=False,
-    slide_approach_per_s=positronic.cfg.hardware.roboarm.YAM_SLIDE_APPROACH_PER_S,
+    slide_approach_per_s=None,
     heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
@@ -323,7 +323,7 @@ def yam_bimanual(
     box: dict[str, 'sk.Box | None'],
     clip_self_collision: bool,
     slide_along_sides: bool,
-    slide_approach_per_s: float,
+    slide_approach_per_s: float | None,
     heat_limits: 'HeatLimits',
 ):
     """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
@@ -336,7 +336,7 @@ def yam_bimanual(
     camera. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no guard. With
     ``clip_self_collision``, the guard of an arm also keeps its links, gripper and attachments clear of each other. With
     ``slide_along_sides``, a side of the box takes only the part of a move toward it, so the arm goes on along the side,
-    and a part nears a side at most at ``slide_approach_per_s`` times its distance to it.
+    and a part nears a side at most at ``slide_approach_per_s`` times its distance to it; None is the driver rate.
     ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
     settings that its chain reports.
     """

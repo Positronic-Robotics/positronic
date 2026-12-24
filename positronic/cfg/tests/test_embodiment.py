@@ -363,16 +363,16 @@ def test_the_config_of_a_yam_rig_turns_the_self_collision_clip_of_each_arm_off(m
 
 
 def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_the_sides_of_its_box(monkeypatch: pytest.MonkeyPatch):
-    slides: dict[str, tuple[bool, float]] = {}
+    slides: dict[str, tuple[bool, float | None]] = {}
 
-    def robot(channel: str, *, slide_along_sides: bool, slide_approach_per_s: float, **_: object) -> MagicMock:
+    def robot(channel: str, *, slide_along_sides: bool, slide_approach_per_s: float | None, **_: object) -> MagicMock:
         slides[channel] = (slide_along_sides, slide_approach_per_s)
         return MagicMock()
 
     monkeypatch.setattr(yam_driver, 'Robot', robot)
     embodiment.yam_bimanual.override(cameras={}).instantiate()
     roboarm.yam.override(channel='can2').instantiate()
-    assert slides == dict.fromkeys(('can0', 'can1', 'can2'), (False, roboarm.YAM_SLIDE_APPROACH_PER_S))
+    assert slides == dict.fromkeys(('can0', 'can1', 'can2'), (False, None))
 
     embodiment.yam_bimanual.override(cameras={}, slide_along_sides=True, slide_approach_per_s=3.0).instantiate()
     roboarm.yam.override(channel='can2', slide_along_sides=True, slide_approach_per_s=3.0).instantiate()
@@ -598,7 +598,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
             clip_self_collision=True,
             slide_along_sides=False,
-            slide_approach_per_s=4.0,
+            slide_approach_per_s=None,
             heat_limits=MagicMock(),
             stream=MagicMock(),
             motion=MagicMock(),
