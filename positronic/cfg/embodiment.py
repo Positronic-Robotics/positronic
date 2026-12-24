@@ -280,6 +280,7 @@ def trossen(
     grasp_tuning={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     box={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     clip_self_collision=True,
+    slide_along_sides=False,
     heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
@@ -320,6 +321,7 @@ def yam_bimanual(
     grasp_tuning: dict[str, 'GraspTuning | None'],
     box: dict[str, 'sk.Box | None'],
     clip_self_collision: bool,
+    slide_along_sides: bool,
     heat_limits: 'HeatLimits',
 ):
     """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
@@ -330,7 +332,8 @@ def yam_bimanual(
     each arm, ``motion`` the speed, acceleration and jerk limit of each joint of each arm, and ``obstacles`` what each
     move of each arm keeps clear of. ``attachments`` are the parts fixed to the wrist of each arm, such as its wrist
     camera. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no guard. With
-    ``clip_self_collision``, the guard of an arm also keeps its links, gripper and attachments clear of each other.
+    ``clip_self_collision``, the guard of an arm also keeps its links, gripper and attachments clear of each other. With
+    ``slide_along_sides``, a side of the box takes only the part of a move toward it, so the arm goes on along the side.
     ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
     settings that its chain reports.
     """
@@ -353,6 +356,7 @@ def yam_bimanual(
             attachments=attachments,
             box=box[side],
             clip_self_collision=clip_self_collision,
+            slide_along_sides=slide_along_sides,
             heat_limits=heat_limits,
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)

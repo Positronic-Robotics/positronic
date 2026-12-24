@@ -362,6 +362,23 @@ def test_the_config_of_a_yam_rig_turns_the_self_collision_clip_of_each_arm_off(m
     assert clips == {'can0': False, 'can1': False, 'can2': False}
 
 
+def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_the_sides_of_its_box(monkeypatch: pytest.MonkeyPatch):
+    slides: dict[str, bool] = {}
+
+    def robot(channel: str, *, slide_along_sides: bool, **_: object) -> MagicMock:
+        slides[channel] = slide_along_sides
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    embodiment.yam_bimanual.override(cameras={}).instantiate()
+    roboarm.yam.override(channel='can2').instantiate()
+    assert slides == {'can0': False, 'can1': False, 'can2': False}
+
+    embodiment.yam_bimanual.override(cameras={}, slide_along_sides=True).instantiate()
+    roboarm.yam.override(channel='can2', slide_along_sides=True).instantiate()
+    assert slides == {'can0': True, 'can1': True, 'can2': True}
+
+
 def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
     arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
 
@@ -580,6 +597,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
             clip_self_collision=True,
+            slide_along_sides=False,
             heat_limits=MagicMock(),
             stream=MagicMock(),
             motion=MagicMock(),

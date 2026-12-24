@@ -387,6 +387,7 @@ yambox_compensation = yam_compensation.override(
     attachments=(),
     box=None,
     clip_self_collision=True,
+    slide_along_sides=False,
     heat_limits=yam_heat_limits,
 )
 def yam(
@@ -405,6 +406,7 @@ def yam(
     attachments: tuple[Attachment, ...],
     box: 'sk.Box | None',
     clip_self_collision: bool,
+    slide_along_sides: bool,
     heat_limits: 'HeatLimits',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
@@ -425,5 +427,6 @@ def yam(
         attachments=attachments,
         box=box,
         clip_self_collision=clip_self_collision,
+        slide_along_sides=slide_along_sides,
         heat_limits=heat_limits,
     )

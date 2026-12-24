@@ -106,3 +106,19 @@ the yambox eval, where the embodiment is `--eval.embodiment=@positronic.cfg.embo
 
 - `--eval.embodiment.obstacles.link_clearance_m=0.02` sets a setting.
 - `--eval.embodiment.obstacles.boxes.2.upper=[1.62,-0.805,1.0]` moves the top of the right wall, the third obstacle.
+
+## The sides of the workspace box
+
+The guard of an arm with a `box` keeps each command inside the sides of the box. `slide_along_sides` sets what a side
+does with a move toward it:
+
+| `slide_along_sides` | At a side |
+| --- | --- |
+| `False` (default) | The side stops or slows the whole move. A target far under the desk can also hold the motion along the desk. |
+| `True` | The side takes only the part of the move toward it. The gripper stops at the desk and goes on along it. |
+
+A streamed step that slides keeps each joint within its own speed and acceleration limit, except where a side or an
+obstacle stops the step. The arm also stays clear of the `obstacles`. On the servo, the gripper can leave the line of a
+target under the desk by some centimeters on the way, with each value.
+
+The arm meta states `slide_along_sides`. It is False for an arm that runs no guard.

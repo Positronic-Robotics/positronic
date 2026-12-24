@@ -50,6 +50,7 @@ class YamGuard(ArmGuard):
 
     ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
     ``attachments`` join the box, the self pairs and the claims. Each pad stops at each side until ``let_pads_press``.
+    With ``slide_along_sides``, a side of each box takes only the part of a move toward it, so the arm goes on along it.
     A side whose name is not a ``BoxSide``, or a box that the arm at ``YAM_PARK_JOINTS`` is past, raises ValueError.
     """
 
@@ -63,6 +64,7 @@ class YamGuard(ArmGuard):
         base_pose: geom.Transform3D,
         attachments: Sequence[Attachment] = (),
         clip_self_collision: bool = True,
+        slide_along_sides: bool = False,
     ):
         super().__init__()
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
@@ -79,7 +81,7 @@ class YamGuard(ArmGuard):
             clip_self_collision=clip_self_collision,
             base_pose=pose,
         )
-        self.clip_self_collision = clip_self_collision
+        self.clip_self_collision, self.slide_along_sides = clip_self_collision, slide_along_sides
         self._model, self._pose = model, pose
         self._sweeps = sk.guard(
             model, None, sk.GuardParams(swept_spacing=self._CLAIM_SPACING_M, max_swept_samples=self._CLAIM_SAMPLES)
@@ -94,6 +96,8 @@ class YamGuard(ArmGuard):
 
         if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
             raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
+        if self.slide_along_sides:
+            box = box.model_copy(update={'side_rule': 'toward_part'})
         guard = sk.guard(self._model, box)
         refuse_box_past_rest(guard, YAM_PARK_JOINTS)
         self.take(guard, box, self._pose)
