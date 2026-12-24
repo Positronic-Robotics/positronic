@@ -14,6 +14,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.guard import WorkspaceBox
 from positronic.drivers.roboarm.ik import frame_transform
 from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_trossen_model
 from positronic.drivers.roboarm.tests import reach_return
@@ -961,6 +962,71 @@ def test_an_idle_park_turned_off_while_it_runs_holds_the_arm_where_it_stopped():
     switch.push(False)
     _settle(loop)
     np.testing.assert_allclose(_joints(arm), stopped, atol=0.1)
+
+
+def test_a_ready_call_during_the_idle_park_takes_the_arm_home_at_once(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    home = caller(None)
+    lowest = stopped[1]
+    for _ in range(400):
+        next(loop)
+        lowest = min(lowest, _joints(arm)[1])
+    home.result()
+    assert lowest > stopped[1] - 0.1, 'the arm went on toward rest'
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_a_box_during_the_idle_park_is_refused_at_once_and_the_park_goes_on(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[WorkspaceBox | None, str | None](driver)
+    wire_call(world, caller, driver.set_bounds)
+    _part_way_to_rest(arm, clock, loop)
+
+    bounds = caller(None)
+    _settle(loop, 3)
+    assert bounds.done(), 'the call is open while the park runs'
+    assert not np.allclose(_joints(arm), np.zeros(ARM), atol=0.1), 'the arm is at rest before the answer'
+    with pytest.raises(RuntimeError, match='moves'):
+        bounds.result()
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_idle_park_that_the_link_drops_in_goes_on_to_rest_on_a_new_session():
+    arm, clock = FakeArm(), MockClock()
+    _, _, loop = _driven(arm, clock)
+    _part_way_to_rest(arm, clock, loop)
+
+    arm.frozen = True
+    next(loop)  # the driver reads the last reading, which the test took
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    next(loop)
+    clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
+    next(loop)
+    assert arm.sessions == 2
+    arm.frozen = False
+    _settle(loop)
+
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_idle_park_that_a_joint_runs_too_fast_in_goes_on_to_rest_once_it_slows():
+    arm, clock = FakeArm(), MockClock()
+    _, _, loop = _driven(arm, clock)
+    _part_way_to_rest(arm, clock, loop)
+
+    arm.velocities = np.full(ARM, 10.0)
+    _settle(loop, 3)
+    arm.velocities = np.zeros(ARM)
+    _settle(loop)
+
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
 
 
 def test_an_arm_parks_once_and_a_ready_call_takes_it_home_again(world: pimm.World):

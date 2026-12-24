@@ -341,6 +341,12 @@ OTHERS_WIDTH = VIEW_SIZE[0] // 2
 
 # The controller that drives each arm, by the arm name of its channels. The one arm of a one-arm session has none.
 ARM_CONTROLLERS: dict[str | None, str] = {None: RIGHT, keys.LEFT_ARM: LEFT, keys.RIGHT_ARM: RIGHT}
+# The wrist camera of each arm, by the arm name of its channels
+WRIST_CAMERAS: dict[str | None, str] = {
+    None: keys.WRIST_IMAGE,
+    keys.LEFT_ARM: keys.WRIST_LEFT_IMAGE,
+    keys.RIGHT_ARM: keys.WRIST_RIGHT_IMAGE,
+}
 
 
 @dataclass(frozen=True)
@@ -454,6 +460,11 @@ class TeleopService:
     for the clutch, the key clutch is the only clutch, as for the keys of the window (`WINDOW_CONTROL_NAMES`).
 
     Each arm command carries ``control_mode``. With None, the arm runs its native law.
+
+    ``tool_rotation`` is the tool rotation of a session that does not set it (`SessionParams`). With it on, only the
+    arm whose wrist camera (`WRIST_CAMERAS`) the headset shows turns its gripper about its own axes. When a change of
+    the shown camera changes the mapping of an arm under control, its control goes on at once from its target, with
+    the shift axes of its clutch.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -503,6 +514,7 @@ class TeleopService:
         key_delay_sec: float = 10.0,
         control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES,
         control_mode: ControlModeType | None = None,
+        tool_rotation: bool = False,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -559,6 +571,7 @@ class TeleopService:
                 bridge_frames=contact_bridge_frames,
             )
         self.control_mode = control_mode
+        self.tool_rotation = tool_rotation
         self.leaders = dict(leaders or {})
         if self.leaders and self._new_contact_sense is not None:
             raise ValueError('the contact buzz needs a controller in the hand, and leader arms drive this service')
@@ -662,6 +675,8 @@ class TeleopService:
         self._stereo_camera: str | None = None
         # The session of this trial says that its teleoperator is away from the computer of the service.
         self._remote = False
+        # The tool rotation of this trial: of its session, or of the service where the session sets none
+        self._tool_rotation = False
         # The camera that the teleoperator chose on the headset page. It holds over trials, and goes before the camera
         # of the session while the run sends it.
         self._chosen_camera: str | None = None
@@ -1076,7 +1091,7 @@ class TeleopService:
         self._operator_position, self._hand_logged_ns = None, {}
         self._free_leaders()
         self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
-        self._remote = False
+        self._remote, self._tool_rotation = False, False
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
 
     def _forget_what_expired(self) -> None:
@@ -1388,6 +1403,8 @@ class TeleopService:
         # Whether leader arms drive a takeover, and whether the operator holds the arms in it
         leader_takeover: bool
         taken: bool
+        # The turn mapping of each arm, `tool` or `world`, in a trial with tool rotation, else empty
+        turns: Mapping[str | None, str]
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -1459,7 +1476,19 @@ class TeleopService:
             self._key_clutch.held(time.monotonic_ns()),
             self._leader_takeover,
             self._taken,
+            {arm: self._turn_name(self._turns_in_tool_axes(arm)) for arm in self._trackers}
+            if self._tool_rotation
+            else {},
         )
+
+    @staticmethod
+    def _turn_name(tool: bool) -> str:
+        return 'tool' if tool else 'world'
+
+    def _turns_in_tool_axes(self, arm: str | None) -> bool:
+        """Whether a turn of the hand turns the gripper of ``arm`` about its own axes now. Hold the lock."""
+        umi = self._operator_position is None
+        return self._tool_rotation and not umi and self._shown_camera() == WRIST_CAMERAS.get(arm)
 
     def _control_lines(self, snapshot: _ViewSnapshot) -> list[Badge]:
         """The state of the clutch of each arm and the button that changes it, on the colour of the state. The line of
@@ -1469,6 +1498,7 @@ class TeleopService:
         connection_lost = snapshot.connection_lost
         for arm, on in snapshot.controls:
             name = self._arm_name(arm)
+            turn = f', turn: {snapshot.turns[arm]}' if arm in snapshot.turns else ''
             clutch = self._clutch_names[RIGHT if self.leaders else ARM_CONTROLLERS[arm]]
             if self.leaders:
                 to_off = f'press {KEY_CLUTCH_NAME}' if snapshot.key_held or self._keys_only else f'release {clutch}'
@@ -1482,10 +1512,10 @@ class TeleopService:
                     Badge(f'{name} waits: move the leader to the arm{apart} ({to_off}: off)', self.WAIT_COLOUR)
                 )
             elif on:
-                lines.append(Badge(f'{name} on ({to_off}: off)', self.CONTROL_ON_COLOUR))
+                lines.append(Badge(f'{name} on{turn} ({to_off}: off)', self.CONTROL_ON_COLOUR))
             else:
                 cause = ': connection lost' if arm in connection_lost else ''
-                lines.append(Badge(f'{name} off{cause} ({to_on}: on)', self.CONTROL_OFF_COLOUR))
+                lines.append(Badge(f'{name} off{cause}{turn} ({to_on}: on)', self.CONTROL_OFF_COLOUR))
         return lines
 
     def _lost_input(self, arms: Collection[str | None]) -> str:
@@ -1601,6 +1631,9 @@ class TeleopService:
             self._heads_up_until = time.monotonic() + self.heads_up_limit
             self._heads_ups += 1
 
+    def _tool_rotation_of(self, settings: SessionParams) -> bool:
+        return self.tool_rotation if settings.tool_rotation is None else settings.tool_rotation
+
     def resume_dropped_trial(self, settings: SessionParams) -> ResumeOutcome:
         """Resume the trial whose session dropped after its first frame request, as the next session of its client.
 
@@ -1613,6 +1646,7 @@ class TeleopService:
             self._resumable_until, self._trial_cameras = None, settings.cameras
             self._headset_camera, self._stereo_camera = settings.headset_camera, settings.stereo_camera
             self._remote = settings.remote
+            self._tool_rotation = self._tool_rotation_of(settings)
             self._log('A new session resumed the dropped trial')
             return ResumeOutcome.RESUMED
 
@@ -1642,6 +1676,7 @@ class TeleopService:
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             self._stereo_camera = settings.stereo_camera
             self._remote = settings.remote
+            self._tool_rotation = self._tool_rotation_of(settings)
             tracked_at_before = self._tracked_at_ns
         # A second hold, so that the start of the wait is in the log while the wait runs
         with self._locked():
@@ -1974,9 +2009,10 @@ class TeleopService:
         ``target`` of the arm in the robot frame. ``control`` is on, held or off. Hold the lock."""
         self._hand_logged_ns[arm] = time.monotonic_ns()
         operator = 'none' if self._operator_position is None else self._operator_position.name
+        turn = self._turn_name(self._trackers[arm].tool_rotation)
         self._log(
             f'Hand pose: controller={ARM_CONTROLLERS[arm]} control={control} {self._pose_text("hand", hand)} '
-            f'{self._pose_text("target", target)} operator={operator}'
+            f'{self._pose_text("target", target)} operator={operator} turn={turn}'
         )
 
     def _drive_arm(
@@ -1992,13 +2028,18 @@ class TeleopService:
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
+        tool = self._turns_in_tool_axes(arm)
+        if pose is not None and target is not None and tracker.on and not umi and tracker.tool_rotation != tool:
+            # A view change goes on from the target, so the target does not jump
+            tracker.change_turn_mapping(target, pose, tool)
+            self._log(f'{name} turn: {self._turn_name(tool)} (the shown camera changed)')
         clutches = [] if umi else [event for source, event in events if source == controller and event is Event.CLUTCH]
         for _ in clutches:
             if tracker.on:
                 tracker.turn_off()
                 change = 'off'
             elif pose is not None:
-                tracker.turn_on(robot.pose, pose)
+                tracker.turn_on(robot.pose, pose, tool)
                 target = tracker.update(pose)
                 self._connection_lost.discard(arm)
                 change = 'on'

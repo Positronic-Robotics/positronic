@@ -104,6 +104,14 @@ def test_the_trossen_teleop_policy_drives_both_arms_as_on_the_yam_and_filters_th
     assert set(cameras) <= set(embodiment.trossen.kwargs['cameras'])
 
 
+def test_the_trossen_tool_teleop_policy_adds_tool_rotation_to_the_trossen_session():
+    tool, trossen = (
+        parse_params(parse_qsl(config.instantiate()._client.session_url.split('?', 1)[1]))
+        for config in (policy_cfg.teleop_trossen_tool, policy_cfg.teleop_trossen)
+    )
+    assert tool == {**trossen, 'tool_rotation': True}
+
+
 @pytest.mark.parametrize('name', ['teleop', 'teleop_network'])
 def test_a_run_sets_one_session_parameter_of_a_teleop_policy(monkeypatch, name):
     monkeypatch.setenv(AUTH_TOKEN_ENV, 'token')
