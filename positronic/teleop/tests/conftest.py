@@ -1,12 +1,32 @@
+import asyncio
 import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
+import uvicorn.server
 from positronic_wire import registry
 from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
 from positronic.offboard.client import InferenceClient, InferenceSession
+
+
+class _AsyncioWithShortSleeps:
+    """The ``asyncio`` module as uvicorn's server sees it, with each sleep cut to 5 ms."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+    @staticmethod
+    async def sleep(seconds: float) -> None:
+        await asyncio.sleep(min(seconds, 0.005))
+
+
+@pytest.fixture(autouse=True)
+def _prompt_server_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """uvicorn polls its stop flag every 0.1 s and sleeps 0.1 s more in its shutdown, at each stop of a service."""
+    monkeypatch.setattr(uvicorn.server, 'asyncio', _AsyncioWithShortSleeps())
 
 
 @pytest.fixture

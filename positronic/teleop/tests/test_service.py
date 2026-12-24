@@ -338,6 +338,32 @@ def service(socket_path):
         yield served
 
 
+class _SkippingTime:
+    """The ``time`` module as one module sees it: the real clock, ahead by the time that the test skipped."""
+
+    sleep = staticmethod(time.sleep)
+
+    def __init__(self) -> None:
+        self._ahead_ns = 0
+
+    def skip(self, seconds: float) -> None:
+        self._ahead_ns += round(seconds * 1e9)
+
+    def monotonic_ns(self) -> int:
+        return time.monotonic_ns() + self._ahead_ns
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self._ahead_ns / 1e9
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _SkippingTime:
+    """The clock of the teleop service. A test skips a hold or a limit on it, and does not wait for it."""
+    skipping = _SkippingTime()
+    monkeypatch.setattr(service_module, 'time', skipping)
+    return skipping
+
+
 @pytest.fixture
 def runtime():
     executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
@@ -399,6 +425,7 @@ class _Headset:
         self.right_buttons_sent = True
         self.sending = True
         self.sent = 0
+        self._sample_sent = threading.Condition()
         self._stop = threading.Event()
         self._sending = ExitStack()
 
@@ -424,8 +451,10 @@ class _Headset:
             right = self.buttons if self.right_buttons_sent else None
             if self.sending:
                 self._service.take_sample(poses, {webxr.LEFT: self.left_buttons, webxr.RIGHT: right})
-                self.sent += 1
-            time.sleep(0.01)
+                with self._sample_sent:
+                    self.sent += 1
+                    self._sample_sent.notify_all()
+            self._stop.wait(0.01)
 
     def __enter__(self) -> '_Headset':
         self._sending.enter_context(_in_thread(self._send))
@@ -437,11 +466,9 @@ class _Headset:
 
     def _samples(self, samples: int) -> None:
         """Wait for at least ``samples`` samples, so a loaded machine does not miss the buttons that they send."""
-        until = self.sent + samples
-        deadline = time.monotonic() + 5
-        while self.sent < until:
-            assert time.monotonic() < deadline, 'the headset sent no sample'
-            time.sleep(0.005)
+        with self._sample_sent:
+            until = self.sent + samples
+            assert self._sample_sent.wait_for(lambda: self.sent >= until, timeout=5), 'the headset sent no sample'
 
     def press(self, trigger=0.0, stick=0.0, a=0.0, b=0.0) -> None:
         """Press the buttons of the right controller for a few samples, and release them."""
@@ -544,9 +571,11 @@ def _drive_until(
 
 
 def _assert_no_commands(run, obs: dict = OBS):
-    steps, end = _drive(run, 0.3, obs)
-    assert end is None and steps
-    assert all(not step.commands for step in steps)
+    """Send ``obs`` for the time of about 10 samples of the headset, and check that no step has a command."""
+    for _ in range(10):
+        step = run.send(obs)
+        assert step is not None and not step.commands
+        time.sleep(0.01)
 
 
 def _target(step: Step) -> geom.Transform3D:
@@ -690,10 +719,9 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
 
 
 def _go_silent(service: TeleopService) -> None:
-    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
-    service.silence_limit = 0.1
-    time.sleep(service.silence_limit + 0.05)
-    assert not service.state().tracked, 'the service sees the silence'
+    """Make the silence limit of ``service`` short, and send no sample until the service sees the silence."""
+    service.silence_limit = 0.02
+    _until_true(lambda: not service.state().tracked)
 
 
 def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_the_log_name_the_cause(
@@ -752,7 +780,7 @@ def lock_probe(service, caplog) -> Generator[_LockProbe]:
 
 
 def test_the_service_logs_each_change_of_the_phase_and_of_control_with_its_cause_after_the_lock(
-    service, socket_path, connect, lock_probe
+    service, socket_path, connect, lock_probe, clock: _SkippingTime
 ):
     connection = _readied_connection(service, socket_path, connect)
     _take(service, _buttons(a=1.0))
@@ -762,7 +790,7 @@ def test_the_service_logs_each_change_of_the_phase_and_of_control_with_its_cause
     _take(service, _buttons())
     connection.frame(FRAME_REQUEST)
     _take(service, _buttons(b=1.0))
-    time.sleep(HOLD_SEC + 0.05)
+    clock.skip(HOLD_SEC)
     _take(service, _buttons(b=1.0))
     assert END in connection.frame(FRAME_REQUEST)
     connection.close()
@@ -896,10 +924,11 @@ def test_the_hand_pose_and_its_target_go_to_the_log_at_each_clutch_press_and_onc
     socket_path: Path,
     connect: Callable[..., TeleopConnection],
     caplog: pytest.LogCaptureFixture,
+    clock: _SkippingTime,
     monkeypatch: pytest.MonkeyPatch,
 ):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    monkeypatch.setattr(TeleopService, 'HAND_LOG_SEC', 60.0)
+    monkeypatch.setattr(TeleopService, 'HAND_LOG_SEC', 30.0)
     connection = _readied_connection(service, socket_path, connect)
     connection.frame(FRAME_REQUEST)
     assert _hand_lines(caplog) == [], 'no line while control is off'
@@ -912,8 +941,7 @@ def test_the_hand_pose_and_its_target_go_to_the_log_at_each_clutch_press_and_onc
     np.testing.assert_allclose(_logged_pose(on, 'hand'), _vector(HAND), atol=5e-4)
     np.testing.assert_allclose(_logged_pose(on, 'target'), _vector(ROBOT_POSE), atol=5e-4)
 
-    monkeypatch.setattr(TeleopService, 'HAND_LOG_SEC', 0.1)
-    time.sleep(0.15)
+    clock.skip(TeleopService.HAND_LOG_SEC)
     moved = connection.frame(FRAME_REQUEST)[ACTION][:7]
     connection.frame(FRAME_REQUEST)
     _press_a(service, connection)
@@ -1548,9 +1576,9 @@ def test_while_the_key_clutch_holds_the_wait_line_names_the_key_press_that_turns
 
 
 def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_stops_the_arm_at_once(
-    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor, clock: _SkippingTime
 ):
-    delay_sec, left = 0.6, keys.LEFT_ARM
+    delay_sec, left = 30.0, keys.LEFT_ARM
     leaders[left].joints = FOLLOWER_JOINTS[left]
     with (
         TeleopService(
@@ -1568,13 +1596,12 @@ def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_sto
         run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
         pedal.sending = False
 
-        pressed_at = time.monotonic()
         service.press_clutch_key()
         clutch_in = service.state().key_clutch_in
         assert clutch_in is not None and 0 < clutch_in <= delay_sec
         _assert_no_commands(run, LEADER_OBS)
+        clock.skip(delay_sec)
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
-        assert time.monotonic() - pressed_at >= delay_sec
         assert service.state().key_clutch_in == 0.0
 
         service.press_clutch_key()
@@ -1659,7 +1686,11 @@ class _ControlsPedal:
 
 
 def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader_trial(
-    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    runtime: Executor,
+    clock: _SkippingTime,
 ):
     left = keys.LEFT_ARM
     leaders[left].joints = FOLLOWER_JOINTS[left]
@@ -1672,7 +1703,7 @@ def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader
     send()
     _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
     send(CONFIRM, press=CONFIRM)
-    time.sleep(2 * HOLD_SEC)
+    clock.skip(HOLD_SEC)
     send(CONFIRM)
     _, end = _drive(run, 2.0, LEADER_OBS)
     assert end is PolicyEnd.COMPLETE
@@ -1694,7 +1725,7 @@ def test_each_joint_target_of_a_leader_arm_carries_the_control_mode_of_the_servi
 
 
 def test_the_window_keys_and_the_clutch_key_with_no_pedal_ready_engage_and_complete_a_leader_trial(
-    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor, clock: _SkippingTime
 ):
     left = keys.LEFT_ARM
     leaders[left].joints = FOLLOWER_JOINTS[left]
@@ -1717,7 +1748,7 @@ def test_the_window_keys_and_the_clutch_key_with_no_pedal_ready_engage_and_compl
         _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
         assert Badge('Left off (press Space: on)', TeleopService.CONTROL_OFF_COLOUR) in service.view_text().lines
         window_keys.send(CONFIRM, press=CONFIRM)
-        time.sleep(2 * HOLD_SEC)
+        clock.skip(HOLD_SEC)
         window_keys.send(CONFIRM)
         _, end = _drive(run, 2.0, LEADER_OBS)
         assert end is PolicyEnd.COMPLETE
@@ -1799,7 +1830,7 @@ def _gap_in_the_samples(pedal: _Headset) -> None:
 
 def _silence_over_the_limit(pedal: _Headset) -> None:
     pedal.sending = False
-    time.sleep(0.5)
+    time.sleep(pedal._service.silence_limit + 0.05)
     pedal.sending = True
     pedal.hold(a=1.0)
 
@@ -2105,10 +2136,11 @@ def test_a_leader_trial_names_the_controls_by_the_names_it_is_given(
     with TeleopService(
         ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names=names
     ) as served:
-        connect(socket_path, session_query(arms='BIMANUAL'))
+        connection = connect(socket_path, session_query(arms='BIMANUAL'))
         _until_phase(served, Phase.READY_WAIT)
         assert served.view_text().lines == ('Human trial', 'Press the right pedal: Ready')
         served.cancel_ready_wait()
+        connection.close()
 
 
 def test_a_leader_service_refuses_control_names_with_no_confirm(socket_path: Path, leaders: dict[str | None, _Leader]):
@@ -2127,10 +2159,11 @@ def test_a_leader_takeover_with_only_the_clutch_key_names_the_key(
     with TeleopService(
         ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, control_names=WINDOW_CONTROL_NAMES
     ) as served:
-        connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+        connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
         _until_phase(served, Phase.READY_WAIT)
         assert 'Press Space: take over. Press Enter: hand back' in served.view_text().lines
         served.cancel_ready_wait()
+        connection.close()
 
 
 def test_a_service_with_leader_arms_refuses_the_contact_buzz(socket_path: Path, leaders: dict[str | None, _Leader]):
@@ -2199,18 +2232,15 @@ def test_the_end_of_the_ready_limit_says_when_no_controller_data_came_in_the_wai
     assert 'controller data' not in str(raised.value)
 
 
-def test_the_state_says_whether_a_sample_came_within_the_silence_limit(socket_path):
-    silence_limit = 0.5
-    service = TeleopService(ServedUnixSocket(socket_path), 1.0, silence_limit, HOLD_SEC)
+def test_the_state_says_whether_a_sample_came_within_the_silence_limit(socket_path, clock: _SkippingTime):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 60.0, HOLD_SEC)
     assert not service.state().tracked
-    before_sample = time.monotonic()
     _take(service, _buttons())
     assert service.state().tracked
-    deadline = before_sample + silence_limit + 5.0
-    while service.state().tracked:
-        assert time.monotonic() < deadline, 'the state stays tracked long after the silence limit'
-        time.sleep(0.01)
-    assert time.monotonic() - before_sample >= silence_limit
+    clock.skip(30.0)
+    assert service.state().tracked
+    clock.skip(30.0)
+    assert not service.state().tracked
 
 
 def test_a_sample_that_tracks_no_controller_is_no_controller_data(socket_path):
@@ -2232,12 +2262,12 @@ def test_a_ready_wait_longer_than_the_infer_timeout_still_ends_with_ready(socket
     with TeleopService(
         ServedUnixSocket(socket_path), ready_limit=10.0, silence_limit=0.1, hold_sec=HOLD_SEC
     ) as service:
-        policy = RemotePolicy('websocket_unix', UnixSocketAddress(socket_path, SESSION_PATH, ''), infer_timeout=1.5)
+        policy = RemotePolicy('websocket_unix', UnixSocketAddress(socket_path, SESSION_PATH, ''), infer_timeout=0.5)
         with _Headset(service) as headset:
 
             def press_late() -> None:
                 _until_phase(service, Phase.READY_WAIT)
-                time.sleep(2.5)
+                time.sleep(1.0)
                 headset.press(b=1.0)
 
             with _in_thread(press_late):
@@ -3259,18 +3289,25 @@ def test_each_takeover_uses_the_grip_in_its_frame(service, socket_path, connect)
 @pytest.mark.parametrize(
     ('buttons', 'end'), [(_buttons(stick=1), PolicyEnd.GIVE_UP), (_buttons(b=1), PolicyEnd.COMPLETE)]
 )
-def test_takeover_keeps_the_operators_deliberate_trial_end(service, socket_path, connect, buttons, end):
+def test_takeover_keeps_the_operators_deliberate_trial_end(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    buttons: ControllerButtons,
+    end: PolicyEnd,
+    clock: _SkippingTime,
+):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     _take(service, buttons)
-    time.sleep(HOLD_SEC + 0.05)
+    clock.skip(HOLD_SEC)
     _take(service, buttons)
     assert connection.frame(FRAME_REQUEST) == {END: end.value}
 
 
-def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect):
+def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect, clock: _SkippingTime):
     connection = _readied_connection(service, socket_path, connect)
     _take(service, _buttons(b=1.0))
-    time.sleep(HOLD_SEC + 0.05)
+    clock.skip(HOLD_SEC)
     _take(service, _buttons(b=1.0))
     ended = connection.frame(FRAME_REQUEST)
     assert ended[END] == PolicyEnd.COMPLETE.value
@@ -3279,7 +3316,7 @@ def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect):
 
 
 def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_has_the_press(
-    service, socket_path, connect
+    service, socket_path, connect, clock: _SkippingTime
 ):
     connection = _readied_connection(service, socket_path, connect)
     approve, takeover, again = (
@@ -3298,7 +3335,7 @@ def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_h
     badge = Badge('Help request', TeleopService.HELP_COLOUR)
     assert service.view_text(task=False).lines[:3] == (badge, APPROVE.reason, 'Press B: Yes. Press the stick: No')
     _take(service, _buttons(stick=1.0))
-    time.sleep(HOLD_SEC + 0.05)
+    clock.skip(HOLD_SEC)
     _take(service, _buttons(stick=1.0))
     answered = connection.frame(approve)
     press = AnswerPress.model_validate(answered[ANSWER])
@@ -3308,10 +3345,10 @@ def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_h
     assert badge not in service.view_text().lines
 
 
-def test_each_frame_request_after_the_end_gets_the_same_end(service, socket_path, connect):
+def test_each_frame_request_after_the_end_gets_the_same_end(service, socket_path, connect, clock: _SkippingTime):
     connection = _readied_connection(service, socket_path, connect)
     _take(service, _buttons(stick=1.0))
-    time.sleep(HOLD_SEC + 0.05)
+    clock.skip(HOLD_SEC)
     _take(service, _buttons(stick=1.0))
     ended = connection.frame(FRAME_REQUEST)
     again = connection.frame(FRAME_REQUEST)
@@ -3453,15 +3490,14 @@ def test_the_service_takes_no_camera_image_outside_a_running_trial(service):
     assert service.state().cameras == () and service.camera_feeds() == {}
 
 
-def test_the_camera_feeds_count_the_images_of_the_last_feed_span(service, socket_path, connect, monkeypatch):
+def test_the_camera_feeds_count_the_images_of_the_last_feed_span(service, socket_path, connect, clock: _SkippingTime):
     _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
     for _ in range(4):
         service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
     [(name, feed)] = service.camera_feeds().items()
     assert name == keys.EXTERIOR_IMAGE and service.state().cameras == (keys.EXTERIOR_IMAGE,)
     assert feed.rate_hz == 4 / TeleopService.FEED_SEC and 0 <= feed.age_sec < 1
-    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.05)
-    time.sleep(0.1)
+    clock.skip(TeleopService.FEED_SEC)
     assert service.camera_feeds() == {}
 
 
@@ -3679,15 +3715,18 @@ def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
                 keys.camera_output(exterior, keys.DELIVERY): n,
             }
 
+    def exterior_is_newer() -> bool:
+        feeds = service.camera_feeds()
+        return exterior in feeds and feeds[shown].age_sec > feeds[exterior].age_sec + 0.1
+
     try:
         start = service.shown_image_count()
         # The first complete observation can contain a cached image from before Ready.
         _drive(run, 0.1, obs=observations(0))
         assert service.shown_image_count() == start
         _drive_until(run, lambda _: service.shown_image_count() > start, obs=observations(1))
-        _drive(run, 0.3, obs=observations(1))
+        _drive_until(run, lambda _: exterior_is_newer(), obs=observations(1))
         assert service.shown_image_count() == start + 1
-        assert service.camera_feeds()[shown].age_sec > service.camera_feeds()[exterior].age_sec
         _drive_until(run, lambda _: service.shown_image_count() > start + 1, obs=observations(2))
         assert service.shown_image_count() == start + 2
     finally:
@@ -3875,7 +3914,11 @@ def test_a_touch_press_answers_only_the_request_visible_at_the_press(
 
 @pytest.mark.parametrize('delayed', [False, True], ids=['frozen', 'delayed'])
 def test_a_give_up_hold_on_a_frozen_phone_ends_the_trial_with_an_unseen_approval(
-    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], delayed: bool
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    delayed: bool,
+    clock: _SkippingTime,
 ):
     camera = keys.EXTERIOR_IMAGE
     connection = connect(socket_path, session_query(cameras=[camera]))
@@ -3890,7 +3933,7 @@ def test_a_give_up_hold_on_a_frozen_phone_ends_the_trial_with_an_unseen_approval
     held = replace(_buttons(stick=1), touch=webxr.Touch(trial, image, cancel_image=image))
     _take(service, held)
     assert connection.frame(request) == {}
-    time.sleep(HOLD_SEC + 0.02)
+    clock.skip(HOLD_SEC)
     _take(service, held)
     assert connection.frame(request) == {END: PolicyEnd.GIVE_UP.value}
 
@@ -4035,17 +4078,16 @@ def test_a_mono_image_of_the_shown_stereo_camera_leaves_the_view_as_is(
 
 
 def test_a_takeover_sees_the_stereo_camera_stale_when_its_pairs_stop_and_its_mono_frames_go_on(
-    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], clock: _SkippingTime
 ):
-    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.3)
     service.take_stereo(keys.EXTERIOR_IMAGE, _stereo_pair(200, 100), 90.0)
     query = session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
     connection = _readied_connection(service, socket_path, connect, query)
-    time.sleep(0.4)
+    clock.skip(TeleopService.FEED_SEC)
     connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
     assert keys.EXTERIOR_IMAGE not in service.cameras().live
     valid_until = service.state().valid_until
-    assert valid_until is not None and valid_until < time.monotonic(), 'the shown picture of the camera is stale'
+    assert valid_until is not None and valid_until < clock.monotonic(), 'the shown picture of the camera is stale'
     connection.close()
 
 
@@ -4422,6 +4464,7 @@ def test_the_camera_that_the_teleoperator_chose_is_the_main_camera_of_the_wait_f
         connection = connect(socket_path, session_query(cameras=station, headset_camera=headset_camera))
         _until_phase(service, Phase.READY_WAIT)
         assert service.cameras().shown == keys.WRIST_IMAGE
+        service.cancel_ready_wait()
         connection.close()
 
 
@@ -4988,6 +5031,7 @@ def test_scripted_handoffs_refuse_an_ordinary_trial_before_ready(service, socket
     with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='single-arm takeover'):
         SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=1)
     assert service.phase is Phase.READY_WAIT
+    service.cancel_ready_wait()
 
 
 def test_takeover_feeds_must_be_recent_and_belong_to_this_trial(service, socket_path, connect, monkeypatch):
@@ -5016,6 +5060,7 @@ def test_a_takeover_with_no_cameras_cannot_use_the_last_trials_camera_at_ready(s
     with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='declare its cameras'):
         SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=1)
     assert service.phase is Phase.READY_WAIT
+    service.cancel_ready_wait()
 
 
 @pytest.mark.timeout(10)
@@ -5043,9 +5088,9 @@ def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(servi
 
 
 def test_scripted_headset_rejects_a_cached_live_snapshot_when_the_camera_expires(
-    service, socket_path, connect, monkeypatch
+    service, socket_path, connect, monkeypatch, clock: _SkippingTime
 ):
-    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.3)
+    monkeypatch.setattr(scripted_headset, 'time', clock)
     _readied_connection(service, socket_path, connect, session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE]))
     service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
     trial, cameras = service.page_snapshot()
@@ -5069,7 +5114,7 @@ def test_scripted_headset_rejects_a_cached_live_snapshot_when_the_camera_expires
         hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
         page = scripted_headset._Page(client, hand, strict=True)
         assert page.state().live
-        time.sleep(0.31)
+        clock.skip(TeleopService.FEED_SEC)
         with pytest.raises(TimeoutError, match='Expired'):
             page.state()
 
@@ -5113,9 +5158,12 @@ def test_the_scripted_headset_does_not_wait_for_an_unrelated_future_assignment(s
 
 
 @pytest.mark.timeout(30)
-def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(service: TeleopService):
+def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(
+    service: TeleopService, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(TeleopService, 'FEED_SEC', 0.2)
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
-        trial = pool.submit(SCRIPTED_HEADSET, page=page.url, trials=1, handoffs=1, model_sec=0.2)
+        trial = pool.submit(SCRIPTED_HEADSET, page=page.url, trials=1, handoffs=1, model_sec=0.2, response_sec=2.0)
         service.wait_for_ready(
             protocol.SessionParams(OperatorPosition.BACK, takeover=True, cameras=(keys.EXTERIOR_IMAGE,)),
             threading.Event(),
