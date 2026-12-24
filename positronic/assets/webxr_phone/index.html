@@ -164,7 +164,7 @@
       // The fields of the state object, as the server names them.
       const STATE_FIELD = {
         phase: 'phase', control: 'control', cameras: 'cameras', shown: 'shown', tracked: 'tracked',
-        leader: 'leader_takeover', buttonView: 'button_view', approval: 'approval_number', handingBack: 'handing_back',
+        leader: 'leader_takeover', keyClutchIn: 'key_clutch_in', buttonView: 'button_view', approval: 'approval_number', handingBack: 'handing_back',
         trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec', paused: 'paused', confirmTap: 'confirm_tap',
       };
       const CONFIRM_TAP = { yes: 'yes', handBack: 'hand_back' };
@@ -218,6 +218,11 @@
           if (!touch && state[STATE_FIELD.handingBack]) {
             phaseEl.textContent = 'Returning control to the model.';
             configs.control.label = 'Please wait';
+            configs.control.status = '';
+          } else if (!touch && running && state[STATE_FIELD.keyClutchIn] != null) {
+            const held = state[STATE_FIELD.keyClutchIn] === 0;
+            phaseEl.textContent = 'Keep hands off while the leaders align.';
+            configs.control.label = held ? 'Press Space to stop following' : 'Press Space to cancel';
             configs.control.status = '';
           } else if (!touch && state[STATE_FIELD.leader]) {
             if (running) phaseEl.textContent = 'Keep hands off while the leaders align.';

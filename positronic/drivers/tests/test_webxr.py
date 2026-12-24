@@ -1354,12 +1354,24 @@ async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum
 
 
 @pytest.mark.asyncio
-async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offset_and_answers_a_ping(world):
+@pytest.mark.parametrize('codec', ['video/VP8', 'video/H264'])
+async def test_the_timing_channel_identifies_the_frames_on_the_wire_and_answers_a_ping(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch, codec: str
+):
+    timestamps: list[int] = []
+    handle = RTCRtpReceiver._handle_rtp_packet
+
+    async def record(self: RTCRtpReceiver, packet: RtpPacket, arrival_time_ms: int) -> None:
+        if packet.marker:
+            timestamps.append(packet.timestamp)
+        await handle(self, packet, arrival_time_ms)
+
+    monkeypatch.setattr(RTCRtpReceiver, '_handle_rtp_packet', record)
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
-        async with _page_peer(base) as (track, timing, _controllers):
+        async with _page_peer(base, codec=codec) as (track, timing, _controllers):
             messages: asyncio.Queue[str] = asyncio.Queue()
             timing.on('message', messages.put_nowait)
             await _open(timing)
@@ -1373,16 +1385,11 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
     assert [pong.pong for pong in pongs] == [12.5] and pongs[0].service_ms > 0
     frames = [message for message in parsed if isinstance(message, webrtc.FrameSent)]
     assert {(message.image, message.button_view) for message in frames} == {(81, 4)}
-    sent = [message.frame for message in frames]
-    # The page finds the offset of the RTP timestamps: the one difference that each shown frame has with a sent time
-    # One offset joins each received frame to a sent time. The decoder of aiortc rounds the RTP time by up to 1 tick.
-    first, *others = rtp_times
-    offsets = [
-        first - pts
-        for pts in sent
-        if all(any(abs(rtp - other - (first - pts)) <= 1 for other in sent) for rtp in others)
-    ]
-    assert len(offsets) == 1
+    assert len(frames) >= len(rtp_times)
+    assert [message.rtp for message in frames[: len(rtp_times)]] == timestamps[: len(rtp_times)]
+    # The receiver returns video time relative to its first frame. Decoding rounds by at most one tick.
+    for sent, received in zip(frames, rtp_times, strict=False):
+        assert abs((sent.frame - frames[0].frame) - (received - rtp_times[0])) <= 1
 
 
 @pytest.mark.asyncio

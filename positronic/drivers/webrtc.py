@@ -26,6 +26,7 @@ from aiortc import (
     RTCIceServer,
     RTCPeerConnection,
     RTCRtpCodecParameters,
+    RTCRtpSender,
     RTCSessionDescription,
     rtcrtpsender,
 )
@@ -240,12 +241,11 @@ class Pong(BaseModel):
 
 
 class FrameSent(BaseModel):
-    """The time of a frame that the track gives to the encoder, in ticks of the RTP clock from the connection start.
-
-    The RTP timestamp of the frame is this time plus an offset that only the sender knows. The page finds the offset
-    from the frames that it shows."""
+    """One sent frame. The page matches its RTP timestamp to the video it shows. The time before encoding,
+    ``frame``, counts ticks of the video clock from the connection start and gives the age of the frame."""
 
     frame: int
+    rtp: int
     image: int | None = None
     button_view: int | None = None
 
@@ -309,7 +309,7 @@ class _ConnectionClock:
 class FrameTrack(MediaStreamTrack):
     """The video track of the RGB frames that ``next_frame`` gives, each one time. ``next_frame`` takes the time of the
     last frame, and gives ``None`` until a newer frame comes.
-    ``on_frame`` takes its pts and the time stamp of the source message."""
+    ``on_frame`` takes the previous frame's pts and source stamp when the sender asks for its next frame."""
 
     kind = 'video'
     # How often the track looks for a new frame.
@@ -325,14 +325,17 @@ class FrameTrack(MediaStreamTrack):
         self._next_frame = next_frame
         self._clock = clock
         self._on_frame = on_frame
-        self._last_time: pimm.Time | None = None
+        self._previous: tuple[int, pimm.Time] | None = None
 
     async def recv(self) -> av.VideoFrame:
-        while (message := self._next_frame(self._last_time)) is None:
+        # aiortc calls recv again only after it sent all packets of the previous frame or skipped that frame.
+        if self._previous is not None:
+            self._on_frame(*self._previous)
+        last_time = None if self._previous is None else self._previous[1]
+        while (message := self._next_frame(last_time)) is None:
             if self.readyState != 'live':
                 raise MediaStreamError
             await asyncio.sleep(self.POLL_SEC)
-        self._last_time = message.time
         rgb = message.data
         # The encoder takes the frame as YUV 4:2:0, which needs an even width and height
         h, w = rgb.shape[:2]
@@ -340,7 +343,7 @@ class FrameTrack(MediaStreamTrack):
         frame = av.VideoFrame.from_ndarray(even, format='rgb24')
         frame.pts = self._clock.ticks()
         frame.time_base = VIDEO_TIME_BASE
-        self._on_frame(frame.pts, message.time)
+        self._previous = frame.pts, message.time
         return frame
 
 
@@ -354,6 +357,7 @@ class _Timing:
     def __init__(self, clock: _ConnectionClock) -> None:
         self._clock = clock
         self._channel: RTCDataChannel | None = None
+        self._last_rtp: int | None = 0
 
     def attach(self, channel: RTCDataChannel) -> None:
         self._channel = channel
@@ -363,8 +367,19 @@ class _Timing:
         if self._channel is not None and self._channel.readyState == 'open':
             self._channel.send(message.model_dump_json())
 
-    def frame_sent(self, pts: int, stamp: pimm.Time) -> None:
-        self._send(FrameSent(frame=pts, image=stamp.get(VIEW_IMAGE), button_view=stamp.get(VIEW_BUTTONS)))
+    def frame_sent(self, sender: RTCRtpSender, pts: int, stamp: pimm.Time) -> None:
+        # HACK: aiortc exposes no public mapping to the timestamp it puts on the wire. Its RTCP report uses
+        # this last sent timestamp. If the encoder skipped a frame it has not changed. Never guess a match.
+        rtp = getattr(sender, '_RTCRtpSender__rtp_timestamp', None)
+        if not isinstance(rtp, int):
+            if self._last_rtp is not None:
+                logger.error('The video sender has no RTP timestamp. The page cannot match controls to video frames.')
+                self._last_rtp = None
+            return
+        if rtp == self._last_rtp:
+            return
+        self._last_rtp = rtp
+        self._send(FrameSent(frame=pts, rtp=rtp, image=stamp.get(VIEW_IMAGE), button_view=stamp.get(VIEW_BUTTONS)))
 
     def _take(self, data: str | bytes) -> None:
         try:
@@ -505,7 +520,11 @@ class VideoPeer:
             logger.info('The video connection %d of the page is %s', offer.id, connection.connectionState)
 
         await connection.setRemoteDescription(RTCSessionDescription(offer.sdp, 'offer'))
-        connection.addTrack(FrameTrack(self._next_frame, clock, timing.frame_sent))
+
+        def sent(pts: int, stamp: pimm.Time) -> None:
+            timing.frame_sent(sender, pts, stamp)
+
+        sender = connection.addTrack(FrameTrack(self._next_frame, clock, sent))
         await connection.setLocalDescription(await connection.createAnswer())
         await self._send(Answer(id=offer.id, sdp=connection.localDescription.sdp).model_dump())
 

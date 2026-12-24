@@ -69,6 +69,8 @@ class PageState:
     button_view: int = 0
     approval_number: int | None = None
     handing_back: bool = False
+    # A station key can hold the clutch independently of the phone pedal.
+    key_clutch_in: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -79,6 +81,8 @@ class PageState:
             del state['confirm_tap']
         if not self.leader_takeover:
             del state['leader_takeover']
+        if self.key_clutch_in is None:
+            del state['key_clutch_in']
         if not self.handing_back:
             del state['handing_back']
         if self.approval_number is None:
@@ -213,6 +217,7 @@ class _Bridge(pimm.ControlSystem):
             state.button_view,
             state.approval_number,
             state.handing_back,
+            state.key_clutch_in,
         )
         self.page_state.emit(page_state.to_json())
 

@@ -142,8 +142,9 @@ A release between that limit and a full hold does nothing. A full hold ends the 
 While an approval request waits, **B** means Yes and the stick means No. Neither tap ends the trial or hands back.
 Wait for the new controls before pressing again. The headset uses the prompt on the displayed video frame.
 The phone in pose mode uses the prompt above the buttons. A press on the previous prompt cannot approve
-a new request, start the next trial or hand back. If the headset panel is hidden or the video timing is unavailable,
-show the panel and wait for live video before trying again. You can still hold the stick to give up.
+a new request, start the next trial or hand back. Keep the whole headset panel in view. Wait for the live controls after
+the waiting screen. If the panel is clipped, recenter it. If the service cannot match the video frame to a prompt,
+wait for live video before trying again. You can still hold the stick to give up.
 
 The headset shows who controls the arm. The rig can hold a command at a switch.
 During a pause, the manager keeps sending the fixed target and marks the steps with `policy.manager.hold`.
@@ -181,6 +182,9 @@ On PlayStation VR2 they are Cross, Circle and the right stick.
 For a pedal approval, keep the whole prompt on screen. If you scroll down to the cameras,
 scroll back to the request and wait for the prompt to appear again.
 Release the answer pedal before pressing it again. A loss of the pedal, or of a leader that the arm follows, fails the trial.
+
+If the station also uses **Space**, releasing the pedal cannot cancel a key hold. Press **Space** again to stop
+following or cancel the countdown. Release the pedal and press it again to resume.
 
 ### Leader arms with no pedal
 
@@ -622,7 +626,8 @@ for the page to show it. It leaves the model selected for
 circle for `--trial_sec`, then a short B tap selects the model on release. The script sends each press once.
 Before Ready, the script checks the assignment and pause support. If another trial replaces the assignment,
 the old Ready press cannot start it. Each period of the sender and the view
-must be shorter than half the tap limit. Ordinary timing runs refuse a takeover or a service that sends no prompt identifier. An unconfirmed switch, a pause, an approval request, lost tracking
+must be shorter than half the tap limit. Ordinary timing runs refuse a takeover. Both modes require a current prompt
+identifier before Ready. An unconfirmed switch, a pause, an approval request, lost tracking
 or a missing camera stops the script. After the last interval it holds B for Complete, without
 a new press that could approve a request or ready another trial. The service sets the hold duration.
 A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.

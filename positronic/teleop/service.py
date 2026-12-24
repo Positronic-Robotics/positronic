@@ -1458,7 +1458,8 @@ class TeleopService:
             self._log('The clutch key is released')
             # So the next hold is a press, also when no frame sees the release
             self._key_held = False
-            self._free_leaders()
+            # The pedal cannot rearm a leader with a press queued before the key release.
+            self._unhold_pedal(time.monotonic_ns())
             for arm, follow in self._follows.items():
                 if follow.on:
                     self._log(f'{self._arm_name(arm)} off (clutch key released)')
@@ -1648,9 +1649,9 @@ class TeleopService:
             height, width = stereo.pair.shape[:2]
             layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
             rendered, fits = self._stereo_view(stereo.pair, text.lines, text.footer, others)
-        # A visible panel alone cannot authorize an approval with missing text.
-        clipped = snapshot.state.confirm_tap is Event.YES and not fits
-        return HeadsetView(rendered, layout, 0 if clipped else snapshot.state.button_view)
+        # The waiting image carries no instructions. Neither it nor clipped text can authorize a press.
+        waiting = snapshot.state.phase is Phase.RUNNING and not snapshot.answered
+        return HeadsetView(rendered, layout, snapshot.state.button_view if fits and not waiting else 0)
 
     def phone_view(self) -> HeadsetView:
         """The chosen camera with the task and any help request. The phone draws its own controls."""
