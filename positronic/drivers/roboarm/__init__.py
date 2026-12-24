@@ -58,9 +58,10 @@ class GuardReport:
     """What the guard of an arm reports while the arm holds a workspace box. Counts and depths run from the time
     that the box was set."""
 
-    # Per side, the moves that the guard shortened or braked at that side.
+    # Per side, the commands that the box kept the arm short of at that side. A command counts once at a side, whether
+    # the IK, the clip of the target or a brake held it there.
     bindings: dict[BoxSide, int]
-    # The moves that the guard shortened or braked to keep the arm links apart.
+    # The commands that the arm itself kept the arm short of, so that its links stay apart.
     self_bindings: int
     # Per side, how far in metres a bounded part of the arm went past its floor at that side; 0 if none did.
     deepest: dict[BoxSide, float]

@@ -92,7 +92,7 @@ from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
 from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
-from positronic.teleop.clutch import OperatorPosition
+from positronic.teleop.clutch import CONTROLLER_AXES, OperatorPosition, Tracker
 from positronic.teleop.controls import Control, ControlSample
 from positronic.teleop.leader import LeaderReading
 from positronic.teleop.protocol import VIEW_SIZE, session_query
@@ -1197,6 +1197,135 @@ def test_in_a_bimanual_session_in_umi_mode_each_arm_is_at_the_pose_of_its_hand(s
         run.close()
 
 
+# The cameras of the Trossen rig, and each gripper pointing across the table at the other
+TROSSEN_VIEWS = [keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE]
+_LEFT_ACROSS = geom.Rotation.from_rotation_matrix(np.array([[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]]))
+ACROSS_POSES = {
+    keys.LEFT_ARM: geom.Transform3D(np.array([0.3, 0.3, 0.2]), _LEFT_ACROSS),
+    keys.RIGHT_ARM: geom.Transform3D(
+        np.array([0.3, -0.3, 0.2]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.pi])) * _LEFT_ACROSS
+    ),
+}
+ACROSS_REQUEST = {
+    protocol.TASK: OBS[keys.TASK],
+    **{keys.arm_channel(protocol.EE_POSE, arm): _vector(pose) for arm, pose in ACROSS_POSES.items()},
+    **{keys.arm_channel(protocol.GRIP, arm): [0.0] for arm in ACROSS_POSES},
+    **dict.fromkeys(TROSSEN_VIEWS, OBS[keys.EXTERIOR_IMAGE]),
+}
+HELD_HANDS = {
+    webxr.LEFT: geom.Transform3D(LEFT_HAND.translation, CONTROLLER_AXES),
+    webxr.RIGHT: geom.Transform3D(HAND.translation, CONTROLLER_AXES),
+}
+
+
+def _rolled_hands(angle: float, shift: float = 0.0) -> dict[str, geom.Transform3D]:
+    """``HELD_HANDS`` after a roll by ``angle`` about the forward axis of each controller, and a shift up."""
+    roll = geom.Rotation.from_rotvec(np.array([0.0, -angle, 0.0]))
+    return {
+        name: geom.Transform3D(hand.translation + [0.0, shift, 0.0], hand.rotation * roll)
+        for name, hand in HELD_HANDS.items()
+    }
+
+
+def _arm_targets(
+    service: TeleopService, connection: TeleopConnection, hands: dict[str, geom.Transform3D]
+) -> dict[str, geom.Transform3D]:
+    service.take_sample(hands, {webxr.LEFT: _buttons(), webxr.RIGHT: _buttons()})
+    element = connection.frame(ACROSS_REQUEST)
+    return {
+        arm: geom.Transform3D.from_vector(element[keys.arm_channel(ACTION, arm)][:7], geom.Rotation.Representation.QUAT)
+        for arm in ACROSS_POSES
+    }
+
+
+def _world_target(arm: str, hand: geom.Transform3D) -> geom.Transform3D:
+    """The target of ``arm`` by the world mapping, from control on at ``HELD_HANDS``."""
+    tracker = Tracker(OperatorPosition.BACK.value)
+    tracker.turn_on(ACROSS_POSES[arm], HELD_HANDS[service_module.ARM_CONTROLLERS[arm]])
+    return tracker.update(hand)
+
+
+def _both_on(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], **params: Any
+) -> TeleopConnection:
+    query = session_query(operator_position='BACK', arms='BIMANUAL', cameras=TROSSEN_VIEWS, **params)
+    connection = _readied_connection(service, socket_path, connect, query)
+    for clutch in (0.0, 1.0):
+        service.take_sample(HELD_HANDS, {webxr.LEFT: _buttons(a=clutch), webxr.RIGHT: _buttons(a=clutch)})
+    _arm_targets(service, connection, HELD_HANDS)
+    return connection
+
+
+@pytest.mark.parametrize(
+    ('tool_rotation', 'shown'),
+    [(None, keys.WRIST_LEFT_IMAGE), (False, keys.WRIST_LEFT_IMAGE), (True, keys.EXTERIOR_IMAGE)],
+    ids=['default', 'off', 'no_wrist_view'],
+)
+def test_with_tool_rotation_off_or_no_wrist_view_each_arm_keeps_the_world_mapping(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    tool_rotation: bool | None,
+    shown: str,
+):
+    connection = _both_on(service, socket_path, connect, tool_rotation=tool_rotation, headset_camera=shown)
+    hands = _rolled_hands(0.5, shift=0.05)
+    targets = _arm_targets(service, connection, hands)
+    for arm, target in targets.items():
+        expected = _world_target(arm, hands[service_module.ARM_CONTROLLERS[arm]])
+        np.testing.assert_allclose(target.as_matrix, expected.as_matrix, atol=1e-6)
+    turn = ', turn: world' if tool_rotation else ''
+    lines = [line.text for line in service.view_text().lines if isinstance(line, Badge)]
+    assert lines == [f'Left on{turn} (X: off)', f'Right on{turn} (A: off)']
+    connection.close()
+
+
+def test_with_tool_rotation_a_view_change_starts_the_new_mapping_from_the_target_for_the_arm_of_the_view_only(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _both_on(service, socket_path, connect, tool_rotation=True)
+    before = _arm_targets(service, connection, _rolled_hands(0.3))
+    service.choose_camera(keys.WRIST_LEFT_IMAGE)
+    switched = _arm_targets(service, connection, _rolled_hands(0.3))
+    for arm in ACROSS_POSES:
+        np.testing.assert_allclose(switched[arm].as_matrix, before[arm].as_matrix, atol=1e-6)
+    assert Badge('Left on, turn: tool (X: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
+    assert Badge('Right on, turn: world (A: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
+
+    hands = _rolled_hands(0.7)
+    after = _arm_targets(service, connection, hands)
+    left, right = keys.LEFT_ARM, keys.RIGHT_ARM
+    # The gripper of the left arm rolls about its approach axis by the further roll of the hand
+    turn = switched[left].rotation.inv * after[left].rotation
+    np.testing.assert_allclose(turn.as_rotvec, [0.0, 0.0, 0.4], atol=1e-6)
+    expected = _world_target(right, hands[webxr.RIGHT])
+    np.testing.assert_allclose(after[right].as_matrix, expected.as_matrix, atol=1e-6)
+    connection.close()
+
+
+def test_with_tool_rotation_a_view_change_keeps_the_shift_axes_of_the_clutch(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    """The controller turns about the vertical after control comes on. A shift then moves the arm as before the view
+    change."""
+    connection = _both_on(service, socket_path, connect, tool_rotation=True)
+    heading = geom.Rotation.from_rotvec(np.array([0.0, 0.6, 0.0]))  # y is up in the headset
+    turned = {name: geom.Transform3D(hand.translation, heading * hand.rotation) for name, hand in HELD_HANDS.items()}
+    _arm_targets(service, connection, turned)
+    service.choose_camera(keys.WRIST_LEFT_IMAGE)
+    switched = _arm_targets(service, connection, turned)
+    shift = np.array([0.05, 0.02, -0.04])
+    shifted = {name: geom.Transform3D(hand.translation + shift, hand.rotation) for name, hand in turned.items()}
+    after = _arm_targets(service, connection, shifted)
+    for arm in ACROSS_POSES:
+        controller = service_module.ARM_CONTROLLERS[arm]
+        expected = (
+            _world_target(arm, shifted[controller]).translation - _world_target(arm, turned[controller]).translation
+        )
+        np.testing.assert_allclose(after[arm].translation - switched[arm].translation, expected, atol=1e-6)
+    connection.close()
+
+
 FOLLOWER_JOINTS = {
     keys.LEFT_ARM: np.array([0.0, 0.5, -0.5, 0.0, 0.2, 0.0]),
     keys.RIGHT_ARM: np.array([0.1, 0.4, -0.4, 0.0, 0.1, 0.0]),
@@ -1824,6 +1953,34 @@ def test_a_service_with_leader_arms_refuses_a_session_of_other_arms(leader_servi
     assert leader_service.phase is Phase.IDLE
 
 
+def test_a_service_with_leader_arms_refuses_a_session_that_asks_for_the_headset(
+    leader_service: TeleopService, socket_path: Path
+):
+    with pytest.raises(RuntimeError, match='asks for the input HEADSET, and the service takes LEADERS'):
+        _client(socket_path, session_query(arms='BIMANUAL', teleop_input='HEADSET')).new_session()
+    assert leader_service.phase is Phase.IDLE
+
+
+def test_a_service_with_no_leader_arms_refuses_a_session_that_asks_for_leader_arms(
+    service: TeleopService, socket_path: Path
+):
+    with pytest.raises(RuntimeError, match='asks for the input LEADERS, and the service takes HEADSET'):
+        _client(socket_path, session_query(teleop_input='LEADERS')).new_session()
+    assert service.phase is Phase.IDLE
+
+
+def test_a_session_that_names_the_input_of_its_service_drives_as_one_that_names_none(
+    leader_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL', teleop_input='LEADERS')
+        pedal.hold(a=1.0)
+        leaders[left].joints = FOLLOWER_JOINTS[left]
+        step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        np.testing.assert_allclose(_joints(step, left), FOLLOWER_JOINTS[left])
+
+
 def _leader_takeover_policy(socket_path: Path) -> Policy:
     """A model and the leader arms under a ``SwitchHold``."""
     manager = _policy(socket_path, takeover=True, arms='BIMANUAL')
@@ -2264,6 +2421,12 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(warm_up=True)
     with pytest.raises(ValueError, match='remote must be a boolean'):
         session_query(remote='true')
+    with pytest.raises(ValueError, match='teleop_input must be one of HEADSET, LEADERS, or null'):
+        session_query(teleop_input='PEDAL')
+    assert protocol.SessionParams.from_json(None, 'ONE', [], teleop_input='LEADERS').teleop_input is (
+        protocol.TeleopInput.LEADERS
+    )
+    assert protocol.SessionParams(teleop_input=protocol.TeleopInput.HEADSET).to_json()['teleop_input'] == 'HEADSET'
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
         'operator_position=null&cameras=%5B%22image.wrist%22%5D'
     )

@@ -161,7 +161,7 @@ class V4l2Camera(pimm.ControlSystem):
 
     def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
         """The RGB images in ``frame``. No image for a raw frame whose size is not one image, or for a compressed frame
-        that does not decode."""
+        that does not decode or whose image has another size than the frame."""
         data = np.frombuffer(frame.data, dtype=np.uint8)
         codec_names = {
             PixelFormat.H264: 'h264',
@@ -178,12 +178,23 @@ class V4l2Camera(pimm.ControlSystem):
                 logger.error('Camera %s sent an empty %s frame; dropping it', self.label, codec_name)
                 return []
             try:
-                return stream.decoded(codec_name, data)
+                images = stream.decoded(codec_name, data)
             except FFmpegError as e:
                 logger.error(
                     'Camera %s sent a %s frame that does not decode; dropping it: %s', self.label, codec_name, e
                 )
                 return []
+            whole = [image for image in images if image.shape == (frame.height, frame.width, 3)]
+            if len(whole) < len(images):
+                logger.error(
+                    'Camera %s sent %s images of %s for a %dx%d frame; dropping those of another size',
+                    self.label,
+                    codec_name,
+                    ', '.join(f'{image.shape[1]}x{image.shape[0]}' for image in images),
+                    frame.width,
+                    frame.height,
+                )
+            return whole
         bytes_per_pixel = 2 if frame.pixel_format in (PixelFormat.YUYV, PixelFormat.UYVY) else 3
         if data.size != frame.height * frame.width * bytes_per_pixel:
             # A torn frame. A camera that sends no whole frame goes stale, and a ready call reopens it.
@@ -244,6 +255,19 @@ class V4l2Camera(pimm.ControlSystem):
         if frame is not None:
             self._next_frame_number = self._frame_number(stream, frame) + 1
         for image in [] if frame is None else self._images(stream, frame):
+            if self._frame_adapter is not None and image.shape != self._frame_adapter.array.shape:
+                # The transport takes one size, and the device can set another one at a reopen, as on a slower USB port.
+                height, width, _ = image.shape
+                sent_height, sent_width, _ = self._frame_adapter.array.shape
+                logger.error(
+                    'Camera %s sent a %dx%d image after %dx%d images; dropping it',
+                    self.label,
+                    width,
+                    height,
+                    sent_width,
+                    sent_height,
+                )
+                continue
             self._send(image, frame)
             stream.image_at = clock.now()
             self.fps_counter.tick()

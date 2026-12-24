@@ -289,9 +289,11 @@ def d405_from_env(serial_env: str, device_path_template: str, width: int, height
 YAM_TOP_D405_SERIAL_ENV = 'YAM_TOP_D405_SERIAL'
 YAM_WRIST_LEFT_D405_SERIAL_ENV = 'YAM_WRIST_LEFT_D405_SERIAL'
 YAM_WRIST_RIGHT_D405_SERIAL_ENV = 'YAM_WRIST_RIGHT_D405_SERIAL'
+YAM_FOURTH_D405_SERIAL_ENV = 'YAM_FOURTH_D405_SERIAL'
 yam_d405_top = d405_from_env.override(serial_env=YAM_TOP_D405_SERIAL_ENV)
 yam_d405_wrist_left = d405_from_env.override(serial_env=YAM_WRIST_LEFT_D405_SERIAL_ENV)
 yam_d405_wrist_right = d405_from_env.override(serial_env=YAM_WRIST_RIGHT_D405_SERIAL_ENV)
+yam_d405_fourth = d405_from_env.override(serial_env=YAM_FOURTH_D405_SERIAL_ENV)
 
 # The four RealSense D405 cameras of the bimanual Trossen station: two over the table and one on each wrist.
 TROSSEN_TOP_D405_SERIAL_ENV = 'TROSSEN_TOP_D405_SERIAL'
