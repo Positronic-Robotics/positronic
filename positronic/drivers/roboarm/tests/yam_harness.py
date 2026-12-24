@@ -41,7 +41,7 @@ from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmi
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
 
-CASES_ENV = 'YAM_HARNESS_CASES'  # the count of random cases of each test; the CI workflows set it
+CASES_ENV = 'YAM_HARNESS_CASES'  # the count of random cases of each test
 # The joint ranges of the i2rt YAM arm, and the limits that its chain reports: the ranges widened by 0.15 rad.
 JOINT_RANGES = np.array([
     [-2.61799, 3.14159],
