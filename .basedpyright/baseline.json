@@ -4712,16 +4712,6 @@
                 }
             }
         ],
-        "./positronic/cfg/eval/real/yam.py": [
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 13,
-                    "endColumn": 23,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./positronic/cfg/eval/sim/amazon_abc.py": [
             {
                 "code": "reportMissingParameterType",

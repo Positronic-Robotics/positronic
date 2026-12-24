@@ -13,6 +13,7 @@ import pytest
 from positronic import geom, keys
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
+from positronic.cfg.eval.real import yam as yam_eval
 from positronic.cfg.eval.real.bimanual import bimanual_trials
 from positronic.cfg.hardware import camera, gripper, roboarm
 from positronic.dataset.episode import _is_valid_static_value
@@ -229,6 +230,38 @@ def test_an_episode_of_a_yambox_with_d405_cameras_keeps_the_device_the_model_and
         }
         for name, (_, serial) in D405_SERIALS.items()
     }
+
+
+def test_the_four_camera_yambox_eval_records_and_readies_the_fourth_camera_and_the_policy_does_not_observe_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fourth = keys.EXTERIOR_IMAGE_2
+    for serial_env, serial in (*D405_SERIALS.values(), (camera.YAM_FOURTH_D405_SERIAL_ENV, '44')):
+        monkeypatch.setenv(serial_env, serial)
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+
+    built = yam_eval.bimanual_yambox_d405_4cam.instantiate()
+
+    assert set(built.privileged) == {fourth}
+    source = built.privileged[fourth].owner
+    assert isinstance(source, LinuxVideo)
+    assert source.device_path == camera.D405_COLOR_DEVICE.format(serial='44')
+    assert source in built.embodiment.control_systems
+    assert built.embodiment.ready_handlers[fourth] is source.ready
+    assert {name for name in built.embodiment.observations if keys.is_camera(name)} == set(D405_SERIALS)
+    assert built.embodiment.static_meta[CAMERAS][fourth] == source.meta
+    assert set(built.embodiment.static_meta[CAMERAS]) == {*D405_SERIALS, fourth}
+
+
+def test_a_recorded_camera_of_the_yam_eval_with_the_name_of_an_observed_camera_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+    cameras = {keys.EXTERIOR_IMAGE: SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={})}
+    rig = embodiment.yam_bimanual.override(cameras=cameras)
+
+    with pytest.raises(ValueError, match=keys.EXTERIOR_IMAGE):
+        yam_eval.bimanual.override(embodiment=rig, recorded_cameras=cameras).instantiate()
 
 
 def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records_where_each_arm_stands(monkeypatch):
