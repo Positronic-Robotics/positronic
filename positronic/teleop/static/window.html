@@ -239,7 +239,7 @@
         if (view) lastSpaceView = view.buttonView;
         post(ROUTES.clutch, params);
       }
-      if (keysOn && windowKeys.press(event.key, event.repeat, promptVisible() ? painted?.buttonView ?? null : null)) {
+      if (keysOn && windowKeys.press(event.key, event.repeat, promptVisible() ? painted?.buttonView ?? null : null, event.timeStamp)) {
         event.preventDefault();
         sendKeys();
       }

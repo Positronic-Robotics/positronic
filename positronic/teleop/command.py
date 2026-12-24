@@ -71,6 +71,7 @@ class PageState:
     handing_back: bool = False
     # A station key can hold the clutch independently of the phone pedal.
     key_clutch_in: float | None = None
+    waiting_for_robot: bool = False
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -83,6 +84,8 @@ class PageState:
             del state['leader_takeover']
         if self.key_clutch_in is None:
             del state['key_clutch_in']
+        if not self.waiting_for_robot:
+            del state['waiting_for_robot']
         if not self.handing_back:
             del state['handing_back']
         if self.approval_number is None:
@@ -190,7 +193,8 @@ class _Bridge(pimm.ControlSystem):
     def _send_view(self, image_count: int) -> None:
         if self._frontend is Frontend.PHONE:
             view = self._service.phone_view()
-            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count}))
+            # Incomplete instructions allow only stop actions, as with a stalled video.
+            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count if view.button_view else 0}))
         else:
             view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
             # A later state poll may show different controls. Stamp the prompt that this frame shows.
@@ -214,10 +218,11 @@ class _Bridge(pimm.ControlSystem):
             state.paused,
             state.confirm_tap,
             state.leader_takeover,
-            state.button_view,
+            0 if state.waiting_for_robot else state.button_view,
             state.approval_number,
             state.handing_back,
             state.key_clutch_in,
+            waiting_for_robot=state.waiting_for_robot,
         )
         self.page_state.emit(page_state.to_json())
 

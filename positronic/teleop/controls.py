@@ -4,7 +4,7 @@ The headset gives them with the buttons of its controllers (`HeadsetControls`), 
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
@@ -35,3 +35,5 @@ class ControlSample:
     # The displayed prompt at each press, retained on release. A missing device display (pedal) uses the
     # station window. An absent or null entry means the press saw no prompt. Touch uses the displayed image.
     press_views: Mapping[Control, int | None] | None = None
+    # Duration at the device on release. A delayed first down sample can shorten the observed hold.
+    held_ms: Mapping[Control, int] = field(default_factory=dict)

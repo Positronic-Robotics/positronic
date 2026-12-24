@@ -230,7 +230,7 @@
               const buttons = bendQuestTrigger(values, inputSource.profiles);
               controllers[inputSource.handedness] = controllerSample(
                 [pos.x, pos.y, pos.z], [orient.w, orient.x, orient.y, orient.z], buttons, presses[inputSource.handedness],
-                pressCounters[inputSource.handedness].pressViews,
+                pressCounters[inputSource.handedness].pressViews, pressCounters[inputSource.handedness].heldMs,
               );
               const axesGroup = controllerAxes[inputSource.handedness];
               if (axesGroup) {

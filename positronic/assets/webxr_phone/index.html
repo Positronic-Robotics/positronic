@@ -39,6 +39,7 @@
       .phase { font-weight: 700; margin-top: 12px; }
       .btn--control-on { background: #06d6a0; color: #111; }
       .btn--control-off { background: #6c757d; color: #fff; }
+      .btn:disabled { background: #39434c; color: #fff; cursor: default; }
       /* The B button pulses while the trial waits for Ready. */
       @keyframes next-press { 50% { opacity: 0.55; } }
       .btn--next-press { background: #ff8c00; color: #111; animation: next-press 1s ease-in-out infinite; }
@@ -117,6 +118,7 @@
       // The presses of each button since the page loaded
       const presses = new Array(8).fill(0);
       const pressViews = new Array(buttons.length).fill(null);
+      const heldMs = new Array(buttons.length).fill(0);
       let buttonView = null;
 
       // Gripper slider state
@@ -164,6 +166,7 @@
       // The fields of the state object, as the server names them.
       const STATE_FIELD = {
         phase: 'phase', control: 'control', cameras: 'cameras', shown: 'shown', tracked: 'tracked',
+        waiting: 'waiting_for_robot',
         leader: 'leader_takeover', keyClutchIn: 'key_clutch_in', buttonView: 'button_view', approval: 'approval_number', handingBack: 'handing_back',
         trial: 'touch_trial', grip: 'touch_grip', imageCount: 'shown_image_count', hold: 'hold_sec', paused: 'paused', confirmTap: 'confirm_tap',
       };
@@ -215,11 +218,18 @@
             if (slider.inert) releaseSlider();
             hint.textContent = slider.inert ? (paused ? 'Resume to use the gripper.' : 'Take over to use the gripper.') : drag;
           }
-          if (!touch && state[STATE_FIELD.handingBack]) {
+          const waiting = running && state[STATE_FIELD.waiting] === true;
+          const keyClutch = running && state[STATE_FIELD.keyClutchIn] != null;
+          if (!touch) configs.control.el.disabled = waiting || keyClutch || !!state[STATE_FIELD.handingBack];
+          if (!touch && waiting) {
+            phaseEl.textContent = 'Waiting for the robot.';
+            configs.control.label = 'Please wait';
+            configs.control.status = '';
+          } else if (!touch && state[STATE_FIELD.handingBack]) {
             phaseEl.textContent = 'Returning control to the model.';
             configs.control.label = 'Please wait';
             configs.control.status = '';
-          } else if (!touch && running && state[STATE_FIELD.keyClutchIn] != null) {
+          } else if (!touch && keyClutch) {
             const held = state[STATE_FIELD.keyClutchIn] === 0;
             phaseEl.textContent = 'Keep hands off while the leaders align.';
             configs.control.label = held ? 'Press Space to stop following' : 'Press Space to cancel';
@@ -317,7 +327,8 @@
           }
         };
 
-        const setPressed = (name, value) => {
+        const started = {};
+        const setPressed = (name, value, at = performance.now()) => {
           if (pressed[name] === value || (value && touch && !touch.press(name))) return;
           pressed[name] = value;
           const config = configs[name];
@@ -325,13 +336,17 @@
           if (value) {
             presses[config.idx] += 1;
             pressViews[config.idx] = buttonView;
+            started[name] = at;
+            heldMs[config.idx] = 0;
+          } else {
+            heldMs[config.idx] = Math.ceil(at - started[name]);
           }
           applyVisual(name);
         };
 
         const releases = Object.keys(configs).map(name => {
           applyVisual(name);
-          return hold(configs[name].el, () => setPressed(name, true), null, lifted => {
+          return hold(configs[name].el, event => setPressed(name, true, event.timeStamp), null, lifted => {
             // A cancelled gesture must never look like a short tap to start the model.
             if (!lifted && !touch && name === 'trial' && pressed[name]) {
               app.sendControllers({left: null, right: null});
@@ -362,7 +377,7 @@
         const controllers = {
           left: null,
           right: controllerSample(
-            [p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice(), pressViews.slice(),
+            [p.x, p.y, p.z], [q.w, q.x, q.y, q.z], buttons.slice(), presses.slice(), pressViews.slice(), heldMs.slice(),
           ),
         };
         return controllers;

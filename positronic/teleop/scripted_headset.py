@@ -265,6 +265,13 @@ def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> N
     assert prompt is not None  # The wait has no deadline.
     # A trial that ends at once after Ready, for example by a short timeout, can end before this poll sees it run.
     ready = _press_until(page, hand, Button.B, prompt, lambda state: not awaits_ready(state), response_sec)
+    # Ready can succeed before the robot has sent a frame. Release B and wait for a usable prompt.
+    if ready.waiting_for_robot:
+        ready = page.until(lambda state: not state.waiting_for_robot, within=response_sec)
+        if ready is None:
+            raise TimeoutError('The robot did not send its first frame after Ready')
+        if awaits_ready(ready):
+            raise RuntimeError('The scripted trial changed before its first frame')
     if ready.phase is not Phase.RUNNING:
         logger.warning('The trial ended before the scripted headset saw it run')
         return
@@ -355,7 +362,7 @@ class _Takeover:
         def has_views(state: PageState) -> bool:
             if state.phase is not Phase.RUNNING or state.takeover != ready.takeover or not state.tracked:
                 raise RuntimeError('The trial stopped, changed or lost tracking')
-            return state.cameras == ready.cameras and state.live == ready.cameras
+            return not state.waiting_for_robot and state.cameras == ready.cameras and state.live == ready.cameras
 
         def selected(state: PageState, operator: bool) -> bool:
             if not has_views(state):

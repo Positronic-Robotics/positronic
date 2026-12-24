@@ -3,13 +3,25 @@ export class PressCounter {
   #counts = [];
   #down = [];
   #views = [];
+  #started = [];
+  #heldMs = [];
 
   // Count each button that is down in `pressed` and was not down in the previous call, and return all the counts
   count(pressed, view = null) {
+    const now = performance.now();
+    this.#heldMs = pressed.map((down, i) => {
+      if (down) return 0;
+      return this.#down[i] ? Math.ceil(now - this.#started[i]) : this.#heldMs[i] ?? 0;
+    });
+    this.#started = pressed.map((down, i) => down && !this.#down[i] ? now : this.#started[i]);
     this.#views = pressed.map((down, index) => down && !this.#down[index] ? view : this.#views[index] ?? null);
     this.#counts = pressed.map((down, index) => (this.#counts[index] ?? 0) + (down && !this.#down[index] ? 1 : 0));
     this.#down = [...pressed];
     return [...this.#counts];
+  }
+
+  get heldMs() {
+    return [...this.#heldMs];
   }
 
   get pressViews() {

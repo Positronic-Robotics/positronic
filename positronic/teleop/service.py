@@ -162,6 +162,9 @@ class HeadsetControls:
             {}
             if buttons.press_views is None
             else {control: buttons.press_views[button] for control, button in self._layout.items()},
+            held_ms={}
+            if buttons.held_ms is None
+            else {control: buttons.held_ms[button] for control, button in self._layout.items()},
         )
 
 
@@ -318,8 +321,12 @@ class ControlMap:
                 # without adding a new press that could approve a request.
                 if count and (accepted or (since is None and new_presses.get(Control.CONFIRM, 0) <= 1)):
                     self._hand_back_press = count
+            # The pending press expires here even if a short tap reaches the service late.
             elif accepted and since is not None and now_ns - since <= self._tap_ns:
-                events.append(Event.HAND_BACK)
+                # The device can veto a long hold whose first samples never arrived. A pedal sends only edges.
+                held_ms = sample.held_ms.get(Control.CONFIRM)
+                if held_ms is None or held_ms * 1_000_000 <= self._tap_ns:
+                    events.append(Event.HAND_BACK)
         # A pause changes the prompt, but an uninterrupted hold still means Complete.
         if answers or (Control.CONFIRM in unseen and (since is None or Control.CONFIRM in new_presses)):
             self.cancel_confirm()
@@ -395,6 +402,8 @@ class TrialState:
     needs_pedal_prompt: bool = False
     # A tap released the controls. The model has yet to take its next frame.
     handing_back: bool = False
+    # The first observation brings the task and the instructions for engaging the arms.
+    waiting_for_robot: bool = False
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -1001,6 +1010,8 @@ class TeleopService:
     ) -> set[Control]:
         """Block unseen presses and rearm released pedals after the station paints the prompt. Hold the lock."""
         touch = None if buttons is None else buttons.touch
+        if self._follows and self._phase is Phase.RUNNING and not self._frames:
+            return set(Control)
         if state.press_views is None:
             self._expire_window_prompt(time.monotonic_ns())
             if self._window_view != self._button_view:
@@ -1064,7 +1075,10 @@ class TeleopService:
                     # Two presses of the same displayed Pause must not pause and resume.
                     if (
                         self._handing_back
-                        or (self._trial_input.uses_leaders and Control.CLUTCH not in state.down)
+                        or (
+                            self._trial_input.uses_leaders
+                            and (Control.CLUTCH not in state.down or self._key_clutch.seconds_left(now_ns) is not None)
+                        )
                         or (self._takeover and (controller != RIGHT or self._clutched))
                     ):
                         continue
@@ -1191,8 +1205,10 @@ class TeleopService:
         right = self._sample.controls.get(RIGHT)
         now = time.monotonic_ns()
         self._expire_window_prompt(now)
+        waiting = self._phase is Phase.RUNNING and self._frames == 0
         needs_prompt = (
             self._phase in (Phase.READY_WAIT, Phase.RUNNING)
+            and not waiting
             and right is not None
             and right.press_views is None
             and (self._window_view != self._button_view or now + self.WINDOW_PROMPT_NS // 2 >= self._window_until_ns)
@@ -1220,6 +1236,7 @@ class TeleopService:
             self._help.n if self._help and self._help.request.kind is HelpKind.APPROVE else None,
             needs_pedal_prompt=needs_prompt,
             handing_back=self._handing_back,
+            waiting_for_robot=waiting,
         )
 
     def state(self) -> TrialState:
@@ -1448,11 +1465,13 @@ class TeleopService:
                 if button_view == self._button_view:
                     self._button_view += 1
                 return
-            if was_off and (button_view != self._button_view or self._handing_back):
+            if was_off and (not self._frames or button_view != self._button_view or self._handing_back):
                 raise NoLeaderTrial('The clutch changed. Check the current controls.')
             self._button_view += 1
             self._key_clutch.press(time.monotonic_ns())
             if was_off:
+                # A pedal press that preceded Space cannot start travel during its countdown.
+                self._unhold_pedal(time.monotonic_ns())
                 self._log(f'The clutch key holds in {self._key_clutch.seconds_left(time.monotonic_ns()):g} s')
                 return
             self._log('The clutch key is released')
@@ -1596,7 +1615,6 @@ class TeleopService:
 
         state: TrialState
         shown: str | None
-        answered: bool
         # Each arm, by the arm name of its channels, and whether its control is on
         controls: tuple[tuple[str | None, bool], ...]
         # The arms whose control went off because no controller data came
@@ -1650,8 +1668,9 @@ class TeleopService:
             layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
             rendered, fits = self._stereo_view(stereo.pair, text.lines, text.footer, others)
         # The waiting image carries no instructions. Neither it nor clipped text can authorize a press.
-        waiting = snapshot.state.phase is Phase.RUNNING and not snapshot.answered
-        return HeadsetView(rendered, layout, snapshot.state.button_view if fits and not waiting else 0)
+        return HeadsetView(
+            rendered, layout, snapshot.state.button_view if fits and not snapshot.state.waiting_for_robot else 0
+        )
 
     def phone_view(self) -> HeadsetView:
         """The chosen camera with the task and any help request. The phone draws its own controls."""
@@ -1659,20 +1678,21 @@ class TeleopService:
             snapshot = self._view_snapshot()
         if snapshot.state.phase is not Phase.RUNNING or snapshot.shown is None:
             return HeadsetView(self._view(None, ())[0], None)
-        lines: list[str | Badge] = [snapshot.state.task] if snapshot.answered else []
+        lines: list[str | Badge] = [] if snapshot.state.waiting_for_robot else [snapshot.state.task]
         if snapshot.help is not None:
             lines.extend((Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason))
             if snapshot.state.confirm_tap is Event.YES and not snapshot.takeover:
                 lines.append('Tap Complete for Yes or Give up for No')
-        return HeadsetView(self._view(snapshot.images.get(snapshot.shown), lines)[0], None)
+        image = snapshot.images.get(snapshot.shown)
+        rendered, fits = self._view(image, lines)
+        visible = image is not None and fits and not snapshot.state.waiting_for_robot
+        return HeadsetView(rendered, None, snapshot.state.button_view if visible else 0)
 
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""
         # The state first, because the end of an old dropped trial clears the arms
         state, shown, names = self._state(), self._shown_camera(), self.cameras().names
         controls = tuple(self._controls().items())
-        # The task and the state of the arms come with the first frame request.
-        answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
         waits = {arm: follow.gap for arm, follow in self._follows.items() if follow.waiting}
         stereo_camera = self._stereo_camera
@@ -1684,7 +1704,6 @@ class TeleopService:
         return self._ViewSnapshot(
             state,
             shown,
-            answered,
             controls,
             connection_lost,
             waits,
@@ -1840,7 +1859,7 @@ class TeleopService:
                 return ViewText(('The trial ended', 'Give the verdict on the console'), footer)
         if snapshot.shown is not None:
             footer = (f'Camera: {snapshot.shown}', *footer)
-        if not snapshot.answered:
+        if snapshot.state.waiting_for_robot:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         request: tuple[str | Badge, ...] = ()
         ends: tuple[str, ...] = (self._end_line(snapshot),)
@@ -2194,7 +2213,12 @@ class TeleopService:
                 events, self._events, self._clutched = self._events, [], set()
                 unheld, self._clutch_unheld = self._clutch_unheld, False
                 element = self._apply_leaders(sample, events, unheld, request, asked)
-                if self._confirm_tap() is not tap or any(event is Event.HAND_BACK for _, event in events):
+                # The first frame replaces the waiting screen with the alignment instructions.
+                if (
+                    not self._frames
+                    or self._confirm_tap() is not tap
+                    or any(event is Event.HAND_BACK for _, event in events)
+                ):
                     self._button_view += 1
                 self._frames += 1
                 return element

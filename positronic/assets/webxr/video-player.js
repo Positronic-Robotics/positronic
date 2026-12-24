@@ -300,7 +300,7 @@ export class WebXRVideoPlayer {
 
     // Each eye image carries the same prompt at the top. A side camera carries no prompt.
     displayedPrompt(eyes) {
-        if (!this.placed || !this.videoGroup.visible || this.mode === PANEL_MODE.HIDDEN) return null;
+        if (!this.placed || !this.videoGroup.visible || this.mode === PANEL_MODE.HIDDEN || this.notice?.visible) return null;
         const planes = this.planes === null ? [this.videoPlane] : [this.leftEye, this.rightEye];
         const point = new THREE.Vector3();
         // A wrapped reason can reach the lower edge. Require a complete image in one rendered eye.

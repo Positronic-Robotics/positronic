@@ -272,8 +272,16 @@ def test_a_page_needs_a_view_number_or_null_for_each_button(views: tuple[Any, ..
         webxr.ControllerButtons((0.0,) * 6, (0,) * 6, press_views=views)
 
 
+@pytest.mark.parametrize('durations', [(0,) * 5, (0,) * 7, (0,) * 5 + (-1,), (0,) * 5 + (True,), (0,) * 5 + (1.5,)])
+def test_each_button_needs_a_nonnegative_duration_in_whole_milliseconds(durations: tuple[Any, ...]):
+    with pytest.raises(ValueError, match='duration'):
+        webxr.ControllerButtons((0.0,) * 6, (0,) * 6, held_ms=durations)
+
+
 def test_a_controller_message_keeps_the_view_shown_at_each_last_press():
-    sent = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 2, 0, 1), press_views=(None, None, None, 9, None, 7))
+    sent = webxr.ControllerButtons(
+        (0.0,) * 6, (0, 0, 0, 2, 0, 1), press_views=(None, None, None, 9, None, 7), held_ms=(0, 0, 0, 100, 0, 440)
+    )
     message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: sent})
     _, buttons = webxr.parse_controller_message(json.loads(json.dumps(message)))
     assert buttons[webxr.RIGHT] == sent

@@ -5,16 +5,20 @@ export const KEY_CONTROL = { Enter: 'confirm', Escape: 'cancel' };
 export class WindowKeys {
   down = new Set();
   pressViews = {};
+  #started = {};
+  #heldMs = {};
   presses = Object.fromEntries(Object.values(KEY_CONTROL).map((control) => [control, 0]));
 
   // A zero sample must reach the service before a new press can reuse the previous count.
   #reset = this.#current();
 
   // Take a key down, and return whether the key gives a control. A key that repeats is no new press.
-  press(key, repeat, view) {
+  press(key, repeat, view, at = performance.now()) {
     const control = KEY_CONTROL[key];
     if (control === undefined) return false;
     if (!repeat) {
+      this.#started[control] = at;
+      delete this.#heldMs[control];
       this.pressViews[control] = view;
       this.down.add(control);
       this.presses[control] += 1;
@@ -24,12 +28,18 @@ export class WindowKeys {
 
   // Take a key up, and return whether its control goes up.
   release(key) {
-    return this.down.delete(KEY_CONTROL[key]);
+    const control = KEY_CONTROL[key];
+    if (!this.down.delete(control)) return false;
+    this.#heldMs[control] = Math.ceil(performance.now() - this.#started[control]);
+    delete this.#started[control];
+    return true;
   }
 
   // Focus loss cancels the gesture. Reset the counts so a synthetic key up cannot hand back.
   releaseAll() {
     this.down.clear();
+    this.#started = {};
+    this.#heldMs = {};
     this.pressViews = {};
     for (const control of Object.keys(this.presses)) this.presses[control] = 0;
     this.#reset = this.#current();
@@ -45,6 +55,9 @@ export class WindowKeys {
   }
 
   #current() {
-    return { down: [...this.down], presses: { ...this.presses }, press_views: { ...this.pressViews } };
+    return {
+      down: [...this.down], presses: { ...this.presses }, press_views: { ...this.pressViews },
+      held_ms: { ...this.#heldMs },
+    };
   }
 }

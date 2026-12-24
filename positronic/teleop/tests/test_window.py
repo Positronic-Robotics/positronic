@@ -26,7 +26,7 @@ from positronic.policy.control import CONTROL_WAITING_HELP
 from positronic.policy.help import Help, HelpKind, WaitingHelp
 from positronic.policy.keys import ANSWER, END
 from positronic.teleop import protocol
-from positronic.teleop.controls import ControlSample
+from positronic.teleop.controls import Control, ControlSample
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import Button, ControlMap, Event, Phase, TeleopService
 from positronic.teleop.stereo import STEREO_PATH, StereoSwitch
@@ -145,7 +145,7 @@ def _keys(window: TestClient, *down: str, confirm: int = 0, cancel: int = 0, vie
         view = window.get('/status').json()['button_view']
     counts = {'confirm': confirm, 'cancel': cancel}
     answer = window.post(
-        '/keys', json={'down': list(down), 'presses': counts, 'press_views': dict.fromkeys(counts, view)}
+        '/keys', json={'down': list(down), 'presses': counts, 'press_views': dict.fromkeys(counts, view), 'held_ms': {}}
     )
     assert answer.status_code == 200, answer.text
 
@@ -260,6 +260,8 @@ def test_the_page_sends_enter_as_confirm_and_escape_as_cancel_and_counts_no_repe
         ['down', 'Escape', False, 5],
         ['blur'],
     ])
+    held = [sample.pop('held_ms') for sample in samples]
+    assert held[:3] == [{}] * 3 and held[3] == held[4] and set(held[3]) == {'confirm'} and held[5] == {}
     assert [sample.pop('press_views') for sample in samples] == [*[{'confirm': 3}] * 4, {'confirm': 3, 'cancel': 5}, {}]
     assert samples == [
         {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
@@ -321,6 +323,40 @@ def test_an_enter_after_refocus_answers_once_even_when_the_previous_request_stil
     assert key_window.post('/keys', json=fresh).status_code == 200
     # The same request keeps its answer, including the time of the original press.
     assert waiting.frame(frame)[ANSWER] == answer
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+@pytest.mark.parametrize(('start', 'arrival', 'hand_back'), [(10, 450, False), (350, 450, True), (350, 600, False)])
+def test_a_handback_needs_a_short_tap_and_a_timely_release_after_reset(
+    key_window: TestClient,
+    service: TeleopService,
+    monkeypatch: pytest.MonkeyPatch,
+    start: int,
+    arrival: int,
+    hand_back: bool,
+):
+    script = """
+    let now = JSON.parse(input);
+    globalThis.performance = {now: () => now};
+    keys.releaseAll();
+    const reset = keys.sample();
+    keys.press('Enter', false, 7);
+    now = 350;
+    keys.delivered(reset);
+    const down = keys.sample();
+    now = 450;
+    keys.release('Enter');
+    console.log(JSON.stringify([reset, down, keys.sample()]));
+    """
+    received: list[ControlSample] = []
+    monkeypatch.setattr(service, 'take_controls', received.append)
+    controls = ControlMap(0.4)
+    events = []
+    for ms, data in zip((0, 350, arrival), _window_keys(script, start), strict=True):
+        assert key_window.post('/keys', json=data).status_code == 200
+        events.extend(controls.events(received[-1], ms * 1_000_000, hand_back=True))
+    assert received[-1].held_ms == {Control.CONFIRM: 450 - start}
+    assert events == ([Event.HAND_BACK] if hand_back else [])
 
 
 def test_the_window_serves_the_keys_module_of_its_page(window: TestClient):

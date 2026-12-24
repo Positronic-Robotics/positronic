@@ -52,6 +52,7 @@ _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'or
 _PRESSES, _TIMESTAMP, _TOUCH = 'presses', 'timestamp', 'touch'
 # The view shown at the last down edge of each button of a pose controller.
 _PRESS_VIEWS = 'press_views'
+_HELD_MS = 'held_ms'
 # The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
 # do not track a hand that the message before tracked. A page that counts no losses sends no field.
 LOSSES_FIELD = 'losses'
@@ -99,6 +100,8 @@ class ControllerButtons:
     touch: Touch | None = None
     # None for a device with no display. A page sends one entry per button, null for an unknown view.
     press_views: tuple[int | None, ...] | None = None
+    # Last release duration per button, measured on the page before the transport can drop samples.
+    held_ms: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if len(self.presses) != len(self.values):
@@ -113,6 +116,10 @@ class ControllerButtons:
             or any(view is not None and (type(view) is not int or view < 0) for view in self.press_views)
         ):
             raise ValueError('a controller needs a nonnegative view number or null for each button')
+        if self.held_ms is not None and (
+            len(self.held_ms) != len(self.values) or any(type(ms) is not int or ms < 0 for ms in self.held_ms)
+        ):
+            raise ValueError('a controller needs a nonnegative duration in milliseconds for each button')
         if not isinstance(self.losses, int) or self.losses < 0:
             raise ValueError(f'a loss count is an integer of at least 0, got {self.losses!r}')
 
@@ -138,7 +145,12 @@ def parse_controller_message(
             touch = Touch(**controller[_TOUCH]) if _TOUCH in controller else None
             views = tuple(controller[_PRESS_VIEWS]) if _PRESS_VIEWS in controller else None
             buttons_dict[side] = ControllerButtons(
-                values, tuple(controller[_PRESSES]), losses.get(side, 0), touch, press_views=views
+                values,
+                tuple(controller[_PRESSES]),
+                losses.get(side, 0),
+                touch,
+                press_views=views,
+                held_ms=tuple(controller[_HELD_MS]) if _HELD_MS in controller else None,
             )
 
     return controller_positions, buttons_dict
@@ -169,6 +181,8 @@ def controller_message(
             tracked[side][_TOUCH] = asdict(state.touch)
         if state.press_views is not None:
             tracked[side][_PRESS_VIEWS] = list(state.press_views)
+        if state.held_ms is not None:
+            tracked[side][_HELD_MS] = list(state.held_ms)
     sent = time.monotonic() * 1000 if sent_ms is None else sent_ms
     losses = {side: state.losses for side, state in buttons.items()}
     return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, LOSSES_FIELD: losses, _TIMESTAMP: sent}

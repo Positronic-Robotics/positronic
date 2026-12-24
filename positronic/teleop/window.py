@@ -89,9 +89,10 @@ def _add_control_route(app: FastAPI, service: TeleopService, keys: bool) -> None
         down: frozenset[Control],
         presses: dict[Control, NonNegativeInt],
         press_views: dict[Control, NonNegativeInt | None],
+        held_ms: dict[Control, NonNegativeInt],
     ) -> None:
         views = {control: press_views.get(control) for control in Control}
-        service.take_controls(ControlSample(down, presses, press_views=views))
+        service.take_controls(ControlSample(down, presses, press_views=views, held_ms=held_ms))
 
 
 def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
@@ -124,7 +125,7 @@ def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
             control=state.control,
             cameras=list(state.cameras),
             tracked=state.tracked,
-            clutch_key=bool(service.leaders),
+            clutch_key=bool(service.leaders) and not state.waiting_for_robot,
             clutch_in=state.key_clutch_in,
             keys=keys,
             needs_pedal_prompt=state.needs_pedal_prompt,
