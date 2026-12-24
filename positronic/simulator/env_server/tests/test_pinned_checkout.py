@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import time
+from contextlib import suppress
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import NamedTuple
@@ -71,6 +72,13 @@ def _run_until_git_waits(
     return process, psutil.Process(process.pid).children(recursive=True)
 
 
+def _kill_all(processes: list[psutil.Process]) -> None:
+    for process in processes:
+        # A git process can exit by itself when the process above or below it dies.
+        with suppress(psutil.NoSuchProcess):
+            process.kill()
+
+
 def _assert_checkout(dest: Path, commit: str, content: str) -> None:
     assert _git(dest, 'rev-parse', 'HEAD') == commit
     assert (dest / _SCENE).read_text() == content
@@ -96,8 +104,8 @@ def test_a_call_makes_the_checkout_that_a_killed_call_left_half_made(
     if has_checkout:
         ensure_pinned_checkout(upstream.url, upstream.first, dest)
     process, below = _run_until_git_waits(monkeypatch, setting, upstream.url, upstream.second, dest)
-    for running in (process, *below):
-        running.kill()
+    process.kill()
+    _kill_all(below)
     process.join()
 
     ensure_pinned_checkout(upstream.url, upstream.second, dest)
@@ -119,8 +127,7 @@ def test_the_git_that_outlives_a_killed_call_holds_the_lock(
         with open(dest.parent / 'src.lock', 'w') as lock, pytest.raises(BlockingIOError):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
-        for running in below:
-            running.kill()
+        _kill_all(below)
 
     ensure_pinned_checkout(upstream.url, upstream.second, dest)
     _assert_checkout(dest, upstream.second, 'second')

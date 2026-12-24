@@ -359,6 +359,7 @@ def serve(
     pedal: 'Pedal | None' = None,
     leaders: Mapping[str | None, LeaderArm] | None = None,
     control_mode: ControlModeType | None = None,
+    tool_rotation: bool = False,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -398,6 +399,7 @@ def serve(
     ``--control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE`` on a Franka. With None, the arm runs its native
     law. An arm whose driver takes no control mode refuses a command with one.
     ``--webxr=None`` with ``leaders`` and no pedal takes the controls from the keys of the window (`operator_controls`).
+    ``--tool_rotation=True`` turns on tool rotation for each session that does not set it (`TeleopService`).
     """
     controls = operator_controls(webxr, pedal, leaders)
     control_names = controls.names
@@ -449,6 +451,7 @@ def serve(
         leaders=leaders,
         control_names=control_names,
         control_mode=control_mode,
+        tool_rotation=tool_rotation,
     )
     bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps, webxr.frontend)
     ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')

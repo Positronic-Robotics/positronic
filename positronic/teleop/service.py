@@ -83,6 +83,7 @@ from .protocol import (
     Arms,
     HelpFields,
     SessionParams,
+    TeleopInput,
     camera_names,
 )
 
@@ -183,6 +184,27 @@ HEADSET_CONTROL_NAMES: Mapping[Control, str] = MappingProxyType({
 WINDOW_CONTROL_NAMES: Mapping[Control, str] = MappingProxyType({Control.CONFIRM: 'Enter', Control.CANCEL: 'Esc'})
 # The name in the view of the key that turns the key clutch on and off
 KEY_CLUTCH_NAME = 'Space'
+
+
+@dataclass(frozen=True)
+class InputControls:
+    """A teleop input, and the name in the view of each control that its operator presses."""
+
+    teleop_input: TeleopInput
+    names: Mapping[Control, str]
+
+    @property
+    def uses_leaders(self) -> bool:
+        return self.teleop_input is TeleopInput.LEADERS
+
+    @property
+    def keys_only(self) -> bool:
+        """Whether the clutch key is the only clutch, as with the window keys and no pedal."""
+        return Control.CLUTCH not in self.names
+
+    def clutch_name(self, controller: str) -> str:
+        """The name of the button that turns control on and off on ``controller``. Leaders take it from the right."""
+        return 'X' if controller == LEFT else self.names.get(Control.CLUTCH, KEY_CLUTCH_NAME)
 
 
 class ControlMap:
@@ -344,6 +366,12 @@ OTHERS_WIDTH = VIEW_SIZE[0] // 2
 
 # The controller that drives each arm, by the arm name of its channels. The one arm of a one-arm session has none.
 ARM_CONTROLLERS: dict[str | None, str] = {None: RIGHT, keys.LEFT_ARM: LEFT, keys.RIGHT_ARM: RIGHT}
+# The wrist camera of each arm, by the arm name of its channels
+WRIST_CAMERAS: dict[str | None, str] = {
+    None: keys.WRIST_IMAGE,
+    keys.LEFT_ARM: keys.WRIST_LEFT_IMAGE,
+    keys.RIGHT_ARM: keys.WRIST_RIGHT_IMAGE,
+}
 
 
 @dataclass(frozen=True)
@@ -457,6 +485,11 @@ class TeleopService:
     for the clutch, the key clutch is the only clutch, as for the keys of the window (`WINDOW_CONTROL_NAMES`).
 
     Each arm command carries ``control_mode``. With None, the arm runs its native law.
+
+    ``tool_rotation`` is the tool rotation of a session that does not set it (`SessionParams`). With it on, only the
+    arm whose wrist camera (`WRIST_CAMERAS`) the headset shows turns its gripper about its own axes. When a change of
+    the shown camera changes the mapping of an arm under control, its control goes on at once from its target, with
+    the shift axes of its clutch.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -506,6 +539,7 @@ class TeleopService:
         key_delay_sec: float = 10.0,
         control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES,
         control_mode: ControlModeType | None = None,
+        tool_rotation: bool = False,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -562,6 +596,7 @@ class TeleopService:
                 bridge_frames=contact_bridge_frames,
             )
         self.control_mode = control_mode
+        self.tool_rotation = tool_rotation
         self.leaders = dict(leaders or {})
         if self.leaders and self._new_contact_sense is not None:
             raise ValueError('the contact buzz needs a controller in the hand, and leader arms drive this service')
@@ -574,10 +609,12 @@ class TeleopService:
             raise ValueError('control_names must name confirm')
         if not leaders and Control.CLUTCH not in control_names:
             raise ValueError('control_names must name the clutch of a controller in the hand')
-        self._control_names = dict(control_names)
-        # The button that turns control on and off, by controller. A leader trial takes it from the right controller,
-        # or with no name for the clutch, from the clutch key only.
-        self._clutch_names = {LEFT: 'X', RIGHT: self._control_names.get(Control.CLUTCH, KEY_CLUTCH_NAME)}
+        teleop_input = TeleopInput.LEADERS if self.leaders else TeleopInput.HEADSET
+        # The input of a session that names none, and the controls of each input, by input
+        self.default_input = teleop_input
+        self._inputs = {teleop_input: InputControls(teleop_input, MappingProxyType(dict(control_names)))}
+        # The input of the trial, or the default input while no trial runs
+        self._trial_input = self._inputs[teleop_input]
         self._binds = served_address
         self._auth_token = auth_token
         self.stereo_pitch_deg = stereo_pitch_deg
@@ -667,6 +704,8 @@ class TeleopService:
         self._stereo_camera: str | None = None
         # The session of this trial says that its teleoperator is away from the computer of the service.
         self._remote = False
+        # The tool rotation of this trial: of its session, or of the service where the session sets none
+        self._tool_rotation = False
         # The camera that the teleoperator chose on the headset page. It holds over trials, and goes before the camera
         # of the session while the run sends it.
         self._chosen_camera: str | None = None
@@ -782,10 +821,11 @@ class TeleopService:
         is absent or ``None``."""
         # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. With
         # leader arms, only the right controller counts.
+        leaders = self._trial_input.uses_leaders
         tracked = {
             name: state
             for name, state in buttons.items()
-            if state is not None and len(state.values) > max(Button) and (not self.leaders or name == RIGHT)
+            if state is not None and len(state.values) > max(Button) and (not leaders or name == RIGHT)
         }
         self._take(poses, tracked, {})
 
@@ -834,8 +874,9 @@ class TeleopService:
             )
             if lost_touch or stop_only:
                 self._release_touch()
-            pedal_lost = bool(self.leaders) and (pedal is None or RIGHT in lost or silent)
-            if pedal_lost or (self.leaders and pedal is not None and Control.CLUTCH not in pedal.down):
+            leaders = self._trial_input.uses_leaders
+            pedal_lost = leaders and (pedal is None or RIGHT in lost or silent)
+            if pedal_lost or (leaders and pedal is not None and Control.CLUTCH not in pedal.down):
                 self._unhold_pedal(now_ns)
             if pedal_lost and self._leader_takeover and self._phase is Phase.RUNNING:
                 # A pedal that comes back before the next frame does not cancel the loss
@@ -1032,7 +1073,7 @@ class TeleopService:
             self._remote,
             self._takeover_start,
             valid_until,
-            self._key_clutch.seconds_left(time.monotonic_ns()) if self.leaders else None,
+            self._key_clutch.seconds_left(time.monotonic_ns()) if self._trial_input.uses_leaders else None,
             self._touch_trial,
             self._touch_grip,
         )
@@ -1094,10 +1135,11 @@ class TeleopService:
         self._touch_grip = None
         self._touch_after = self._shown_image_count
         self._hand_filters, self._follows = {}, {}
+        self._trial_input = self._inputs[self.default_input]
         self._operator_position, self._hand_logged_ns = None, {}
         self._free_leaders()
         self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
-        self._remote = False
+        self._remote, self._tool_rotation = False, False
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
 
     def _forget_what_expired(self) -> None:
@@ -1249,7 +1291,7 @@ class TeleopService:
         """Arm the key clutch of the running trial that leader arms drive, or release it, from the window on the
         station screen (`KeyClutch`). A release turns following off at once."""
         with self._locked():  # One change of the key clutch, and the follows of at most two arms.
-            if not self.leaders or self._phase is not Phase.RUNNING:
+            if not self._trial_input.uses_leaders or self._phase is not Phase.RUNNING:
                 raise NoLeaderTrial('no trial that leader arms drive runs')
             was_off = self._key_clutch.seconds_left(time.monotonic_ns()) is None
             self._key_clutch.press(time.monotonic_ns())
@@ -1397,6 +1439,7 @@ class TeleopService:
         connection_lost: frozenset[str | None]
         # Each arm that waits for its leader, and its largest joint gap in radians, or None before the first check
         waits: Mapping[str | None, float | None]
+        trial_input: InputControls
         names: tuple[str, ...]
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
@@ -1409,6 +1452,8 @@ class TeleopService:
         # Whether leader arms drive a takeover, and whether the operator holds the arms in it
         leader_takeover: bool
         taken: bool
+        # The turn mapping of each arm, `tool` or `world`, in a trial with tool rotation, else empty
+        turns: Mapping[str | None, str]
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -1471,6 +1516,7 @@ class TeleopService:
             controls,
             connection_lost,
             waits,
+            self._trial_input,
             names,
             images,
             self._help,
@@ -1480,20 +1526,34 @@ class TeleopService:
             self._key_clutch.held(time.monotonic_ns()),
             self._leader_takeover,
             self._taken,
+            {arm: self._turn_name(self._turns_in_tool_axes(arm)) for arm in self._trackers}
+            if self._tool_rotation
+            else {},
         )
+
+    @staticmethod
+    def _turn_name(tool: bool) -> str:
+        return 'tool' if tool else 'world'
+
+    def _turns_in_tool_axes(self, arm: str | None) -> bool:
+        """Whether a turn of the hand turns the gripper of ``arm`` about its own axes now. Hold the lock."""
+        umi = self._operator_position is None
+        return self._tool_rotation and not umi and self._shown_camera() == WRIST_CAMERAS.get(arm)
 
     def _control_lines(self, snapshot: _ViewSnapshot) -> list[Badge]:
         """The state of the clutch of each arm and the button that changes it, on the colour of the state. The line of
         an arm in ``connection_lost`` names that cause, and the line of an arm that waits for its leader names the
         gap."""
         lines = []
-        connection_lost = snapshot.connection_lost
+        connection_lost, trial_input = snapshot.connection_lost, snapshot.trial_input
         for arm, on in snapshot.controls:
             name = self._arm_name(arm)
-            clutch = self._clutch_names[RIGHT if self.leaders else ARM_CONTROLLERS[arm]]
-            if self.leaders:
-                to_off = f'press {KEY_CLUTCH_NAME}' if snapshot.key_held or self._keys_only else f'release {clutch}'
-                to_on = f'press {KEY_CLUTCH_NAME}' if self._keys_only else f'hold {clutch}'
+            turn = f', turn: {snapshot.turns[arm]}' if arm in snapshot.turns else ''
+            clutch = trial_input.clutch_name(RIGHT if trial_input.uses_leaders else ARM_CONTROLLERS[arm])
+            if trial_input.uses_leaders:
+                keys_only = trial_input.keys_only
+                to_off = f'press {KEY_CLUTCH_NAME}' if snapshot.key_held or keys_only else f'release {clutch}'
+                to_on = f'press {KEY_CLUTCH_NAME}' if keys_only else f'hold {clutch}'
             else:
                 to_off, to_on = clutch, clutch
             if arm in snapshot.waits:
@@ -1503,68 +1563,75 @@ class TeleopService:
                     Badge(f'{name} waits: move the leader to the arm{apart} ({to_off}: off)', self.WAIT_COLOUR)
                 )
             elif on:
-                lines.append(Badge(f'{name} on ({to_off}: off)', self.CONTROL_ON_COLOUR))
+                lines.append(Badge(f'{name} on{turn} ({to_off}: off)', self.CONTROL_ON_COLOUR))
             else:
                 cause = ': connection lost' if arm in connection_lost else ''
-                lines.append(Badge(f'{name} off{cause} ({to_on}: on)', self.CONTROL_OFF_COLOUR))
+                lines.append(Badge(f'{name} off{cause}{turn} ({to_on}: on)', self.CONTROL_OFF_COLOUR))
         return lines
 
-    def _lost_input(self, arms: Collection[str | None]) -> str:
-        if self.leaders:
+    @staticmethod
+    def _lost_input(trial_input: InputControls, arms: Collection[str | None]) -> str:
+        if trial_input.uses_leaders:
             return 'the pedal or a leader arm'
         if len(arms) > 1:
             return 'both controllers'
         return f'the {ARM_CONTROLLERS[next(iter(arms))]} controller'
 
-    def _ready_lines(self) -> tuple[str, ...]:
+    @staticmethod
+    def _ready_lines(names: Mapping[Control, str]) -> tuple[str, ...]:
         """The lines of a trial that waits for Ready."""
-        cancel_name = self._control_names.get(Control.CANCEL)
+        cancel_name = names.get(Control.CANCEL)
         cancel = () if cancel_name is None else (f'Press {cancel_name}: Cancel',)
-        return (f'Press {self._control_names[Control.CONFIRM]}: Ready', *cancel)
+        return (f'Press {names[Control.CONFIRM]}: Ready', *cancel)
 
-    def _answer_line(self) -> str:
+    @staticmethod
+    def _answer_line(names: Mapping[Control, str]) -> str:
         """The line that tells how to answer an approve request."""
-        cancel_name = self._control_names.get(Control.CANCEL)
+        cancel_name = names.get(Control.CANCEL)
         no = '' if cancel_name is None else f'. Press {cancel_name}: No'
-        return f'Press {self._control_names[Control.CONFIRM]}: Yes{no}'
+        return f'Press {names[Control.CONFIRM]}: Yes{no}'
 
-    def _end_line(self) -> str:
+    @staticmethod
+    def _end_line(names: Mapping[Control, str]) -> str:
         """The line of a running trial that tells how to end it."""
-        cancel_name = self._control_names.get(Control.CANCEL)
+        cancel_name = names.get(Control.CANCEL)
         give_up = '' if cancel_name is None else f'. Hold {cancel_name}: Give up'
-        return f'Hold {self._control_names[Control.CONFIRM]}: Complete{give_up}'
+        return f'Hold {names[Control.CONFIRM]}: Complete{give_up}'
 
-    def _leader_takeover_line(self) -> str:
+    @staticmethod
+    def _leader_takeover_line(trial_input: InputControls) -> str:
         """The line that tells how to take the arms from the model and how to give them back."""
-        names = self._control_names
-        take = f'Press {KEY_CLUTCH_NAME}' if self._keys_only else f'Hold {names[Control.CLUTCH]}'
+        names = trial_input.names
+        take = f'Press {KEY_CLUTCH_NAME}' if trial_input.keys_only else f'Hold {names[Control.CLUTCH]}'
         return f'{take}: take over. Press {names[Control.CONFIRM]}: hand back'
 
     def _text_of(self, snapshot: _ViewSnapshot, task: bool) -> ViewText:
-        footer = (CAMERA_HINT,)
+        footer, trial_input = (CAMERA_HINT,), snapshot.trial_input
+        names = trial_input.names
         match snapshot.state.phase:
             case Phase.IDLE | Phase.HEADS_UP:
                 return ViewText(('Waiting for a trial',), footer)
             case Phase.READY_WAIT:
                 if snapshot.takeover:
-                    clutch = self._control_names[Control.CLUTCH]
+                    clutch = names[Control.CLUTCH]
                     clutch = clutch[:1].upper() + clutch[1:]
                     clutch += (
                         ' takes both arms or hands them back'
                         if len(snapshot.takeover) > 1
                         else ' takes control or hands it back'
                     )
-                    ready, *cancel = self._ready_lines()
+                    ready, *cancel = self._ready_lines(names)
                     return ViewText((f'{ready}. The model starts.', clutch, *cancel), footer)
                 if snapshot.leader_takeover:
-                    ready, *cancel = self._ready_lines()
-                    return ViewText((f'{ready}. The model starts.', self._leader_takeover_line(), *cancel), footer)
-                return ViewText(('Human trial', *self._ready_lines()), footer)
+                    ready, *cancel = self._ready_lines(names)
+                    take_over = self._leader_takeover_line(trial_input)
+                    return ViewText((f'{ready}. The model starts.', take_over, *cancel), footer)
+                return ViewText(('Human trial', *self._ready_lines(names)), footer)
             case Phase.ENDED:
                 if snapshot.takeover or snapshot.leader_takeover:
                     line = 'The trial ended'
                     if snapshot.connection_lost:
-                        line = f'Trial stopped. Lost {self._lost_input(snapshot.connection_lost)}.'
+                        line = f'Trial stopped. Lost {self._lost_input(trial_input, snapshot.connection_lost)}.'
                     return ViewText((line,), footer)
                 return ViewText(('The trial ended', 'Give the verdict on the console'), footer)
         if snapshot.shown is not None:
@@ -1572,15 +1639,15 @@ class TeleopService:
         if not snapshot.answered:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         request: tuple[str | Badge, ...] = ()
-        ends: tuple[str, ...] = (self._end_line(),)
+        ends: tuple[str, ...] = (self._end_line(names),)
         if snapshot.help is not None:
             approve = snapshot.help.request.kind is HelpKind.APPROVE
-            how = self._answer_line() if approve else 'Control on: help. Control off: hand back'
+            how = self._answer_line(names) if approve else 'Control on: help. Control off: hand back'
             request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason, how)
             # A press of B or of the stick answers an approve request, so it does not hold.
             ends = () if approve else ends
         if snapshot.takeover:
-            clutch = self._control_names[Control.CLUTCH]
+            clutch = names[Control.CLUTCH]
             controls = [
                 Badge(f'Operator selected. Press {clutch} to hand back.', self.CONTROL_ON_COLOUR)
                 if snapshot.state.control
@@ -1593,7 +1660,7 @@ class TeleopService:
                 Badge('Operator holds the arms', self.CONTROL_ON_COLOUR)
                 if snapshot.taken
                 else Badge('Model selected', self.CONTROL_OFF_COLOUR),
-                self._leader_takeover_line(),
+                self._leader_takeover_line(trial_input),
                 *controls,
             ]
         lines = (*request, *controls, *ends)
@@ -1613,14 +1680,26 @@ class TeleopService:
                 return name
         return next(iter(self._trial_cameras), None)
 
+    def session_input(self, settings: SessionParams) -> InputControls:
+        """The input of a session with ``settings``. Raise ``ValueError`` for an input that the service lacks."""
+        teleop_input = self.default_input if settings.teleop_input is None else settings.teleop_input
+        if teleop_input not in self._inputs:
+            taken = ', '.join(kind.name for kind in self._inputs)
+            raise ValueError(f'the session asks for the input {teleop_input.name}, and the service takes {taken}')
+        return self._inputs[teleop_input]
+
     def start_heads_up(self, settings: SessionParams) -> None:
         """Start the heads-up of a run that has a teleop episode, in place of the trial that the service kept."""
         with self._locked():  # Field writes only: no reader sees the heads-up with the fields of the old trial.
             self._clear_trial('a warm-up session starts')
+            self._trial_input = self.session_input(settings)
             self._set_phase(Phase.HEADS_UP, 'a warm-up session starts')
             self._remote = settings.remote
             self._heads_up_until = time.monotonic() + self.heads_up_limit
             self._heads_ups += 1
+
+    def _tool_rotation_of(self, settings: SessionParams) -> bool:
+        return self.tool_rotation if settings.tool_rotation is None else settings.tool_rotation
 
     def resume_dropped_trial(self, settings: SessionParams) -> ResumeOutcome:
         """Resume the trial whose session dropped after its first frame request, as the next session of its client.
@@ -1629,11 +1708,13 @@ class TeleopService:
         """
         with self._locked():
             self._forget_what_expired()
-            if self._resumable_until is None or settings.takeover:
+            same_input = self.session_input(settings) is self._trial_input
+            if self._resumable_until is None or settings.takeover or not same_input:
                 return ResumeOutcome.NO_DROPPED_TRIAL
             self._resumable_until, self._trial_cameras = None, settings.cameras
             self._headset_camera, self._stereo_camera = settings.headset_camera, settings.stereo_camera
             self._remote = settings.remote
+            self._tool_rotation = self._tool_rotation_of(settings)
             self._log('A new session resumed the dropped trial')
             return ResumeOutcome.RESUMED
 
@@ -1646,15 +1727,17 @@ class TeleopService:
         deadline = time.monotonic() + self.ready_limit
         with self._locked():
             self._clear_trial('a new trial starts')
+            self._trial_input = self.session_input(settings)
+            leaders = self._trial_input.uses_leaders
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
-            takeover = settings.takeover and not self.leaders
+            takeover = settings.takeover and not leaders
             self._takeover = {ARM_CONTROLLERS[arm]: arm for arm in settings.arms.value} if takeover else {}
-            self._leader_takeover = settings.takeover and bool(self.leaders)
+            self._leader_takeover = settings.takeover and leaders
             if self._takeover == {RIGHT: None}:
                 self._takeover_start = time.monotonic_ns()
             self._ready = None
             if (
-                not self.leaders
+                not leaders
                 and not settings.takeover
                 and settings.arms is Arms.ONE
                 and settings.operator_position is not None
@@ -1663,6 +1746,7 @@ class TeleopService:
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             self._stereo_camera = settings.stereo_camera
             self._remote = settings.remote
+            self._tool_rotation = self._tool_rotation_of(settings)
             tracked_at_before = self._tracked_at_ns
         # A second hold, so that the start of the wait is in the log while the wait runs
         with self._locked():
@@ -1674,7 +1758,7 @@ class TeleopService:
             ):
                 self._changed.wait(min(left, self.CANCEL_POLL_SEC))
             ready, tracked_in_wait = self._ready, self._tracked_at_ns != tracked_at_before
-            if ready is ReadyAnswer.READY and self.leaders:
+            if ready is ReadyAnswer.READY and leaders:
                 self._set_phase(Phase.RUNNING, 'B: Ready')
                 self._follows = {arm: LeaderFollow(self._meet_rad) for arm in settings.arms.value}
             elif ready is ReadyAnswer.READY:
@@ -1720,11 +1804,6 @@ class TeleopService:
                 self.command = trigger
             return self.command
 
-    @property
-    def _keys_only(self) -> bool:
-        """Whether the clutch key is the only clutch, as with the window keys and no pedal."""
-        return Control.CLUTCH not in self._control_names
-
     def _drive_leader(
         self, arm: str | None, follow: LeaderFollow, sample: _Sample | None, request: Mapping[str, Any], key_held: bool
     ) -> np.ndarray | None:
@@ -1740,7 +1819,7 @@ class TeleopService:
         cause = None
         if not key_held and (sample is None or RIGHT not in sample.controls):
             self._connection_lost.add(arm)
-            cause = f'connection lost, no {"window key" if self._keys_only else "pedal"} data {silence}'
+            cause = f'connection lost, no {"window key" if self._trial_input.keys_only else "pedal"} data {silence}'
         elif reading is None or time.monotonic_ns() - reading.taken_ns > self.silence_limit * 1e9:
             self._connection_lost.add(arm)
             cause = f'connection lost, no leader data {silence}'
@@ -1836,7 +1915,7 @@ class TeleopService:
         element = {} if self._press is None else self._press.to_commands()
         pedal = None if sample is None else sample.controls.get(RIGHT)
         key_held = self._key_clutch.held(time.monotonic_ns())
-        if key_held and self._keys_only and pedal is None:
+        if key_held and self._trial_input.keys_only and pedal is None:
             # With no pedal, only the window keys can stop the arm
             self._log(f'The clutch key is released: no window key data within {self.silence_limit} s')
             self._key_clutch.release()
@@ -1893,10 +1972,10 @@ class TeleopService:
                 for tracker in [*self._trackers.values(), *self._follows.values()]:
                     tracker.turn_off()
                 self._free_leaders()
-                self._set_phase(Phase.ENDED, f'lost {self._lost_input(self._connection_lost)}')
+                self._set_phase(Phase.ENDED, f'lost {self._lost_input(self._trial_input, self._connection_lost)}')
             if self._phase is Phase.ENDED:
                 if takeover and self._connection_lost:
-                    lost = self._lost_input(self._connection_lost)
+                    lost = self._lost_input(self._trial_input, self._connection_lost)
                     raise RuntimeError(f'Takeover trial stopped. Lost tracking of {lost}.')
                 assert self._end is not None
                 return self._end
@@ -1995,9 +2074,10 @@ class TeleopService:
         ``target`` of the arm in the robot frame. ``control`` is on, held or off. Hold the lock."""
         self._hand_logged_ns[arm] = time.monotonic_ns()
         operator = 'none' if self._operator_position is None else self._operator_position.name
+        turn = self._turn_name(self._trackers[arm].tool_rotation)
         self._log(
             f'Hand pose: controller={ARM_CONTROLLERS[arm]} control={control} {self._pose_text("hand", hand)} '
-            f'{self._pose_text("target", target)} operator={operator}'
+            f'{self._pose_text("target", target)} operator={operator} turn={turn}'
         )
 
     def _drive_arm(
@@ -2006,20 +2086,25 @@ class TeleopService:
         """Apply clutch presses and return a target and a grip only while the controller drives the arm. Hold the
         lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
-        name, clutch = self._arm_name(arm), self._clutch_names[controller]
+        name, clutch = self._arm_name(arm), self._trial_input.clutch_name(controller)
         pose = None if sample is None else sample.poses.get(controller)
         hand = None if sample is None else sample.hands.get(controller)
         buttons = None if sample is None else sample.buttons.get(controller)
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
+        tool = self._turns_in_tool_axes(arm)
+        if pose is not None and target is not None and tracker.on and not umi and tracker.tool_rotation != tool:
+            # A view change goes on from the target, so the target does not jump
+            tracker.change_turn_mapping(target, pose, tool)
+            self._log(f'{name} turn: {self._turn_name(tool)} (the shown camera changed)')
         clutches = [] if umi else [event for source, event in events if source == controller and event is Event.CLUTCH]
         for _ in clutches:
             if tracker.on:
                 tracker.turn_off()
                 change = 'off'
             elif pose is not None:
-                tracker.turn_on(robot.pose, pose)
+                tracker.turn_on(robot.pose, pose, tool)
                 target = tracker.update(pose)
                 self._connection_lost.discard(arm)
                 change = 'on'
@@ -2253,7 +2338,7 @@ class TeleopModel(Model):
         if self._open:
             raise RuntimeError('the teleop service serves one session at a time')
         settings = SessionParams.from_json(**params)
-        leaders = self._service.leaders
+        leaders = self._service.leaders if self._service.session_input(settings).uses_leaders else {}
         if leaders and set(settings.arms.value) - leaders.keys():
             driven = tuple(leaders)
             raise ValueError(f'the session asks for the arms {settings.arms.value}, and leader arms drive {driven}')
@@ -2277,7 +2362,7 @@ class TeleopModel(Model):
             return session
 
     def _session(self, settings: SessionParams) -> TeleopSession:
-        leaders = self._service.leaders
+        leaders = self._service.leaders if self._service.session_input(settings).uses_leaders else {}
         joint_counts = {arm: leader.joint_count for arm, leader in leaders.items()} if leaders else None
         stack = self.client_stack(
             settings,

@@ -57,12 +57,18 @@ class IdlePark(Generic[T]):
     """The idle park of an arm, which the run loop of its driver steps once a tick.
 
     The driver gives the park, a generator that moves its arm to rest and answers how the travel ended. A tick whose
-    requests stop the park closes it.
+    requests stop the park closes it, and so does the end of a ``with`` block.
     """
 
     def __init__(self) -> None:
         self._park: Generator[pimm.Command, None, T] | None = None
         self._ended: Callable[[T], None] = lambda answer: None
+
+    def __enter__(self) -> 'IdlePark[T]':
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     @property
     def running(self) -> bool:
@@ -85,11 +91,17 @@ class IdlePark(Generic[T]):
             self._ended(end.value)
             return None
 
-    def stop_on_request(self, park_on: bool, grip: float | None, request: object | None) -> ParkTick:
-        """Close a park that this tick stops, as ``stops_idle_park`` decides: STOPPED where it closed one."""
+    def stop_on_request(
+        self, park_on: bool, grip: float | None, request: object | None, idle: IdleTimer, now: float
+    ) -> ParkTick:
+        """Close a park that this tick stops, as ``stops_idle_park`` decides, and count ``idle`` from ``now``: STOPPED
+        where it closed one. With ``park_on`` off, ``idle`` counts from ``now`` too."""
+        if not park_on:
+            idle.switched_off(now)
         if self._park is None or not stops_idle_park(park_on, grip, request):
             return ParkTick.GOES_ON
         self.close()
+        idle.commanded(now)
         return ParkTick.STOPPED
 
     def close(self) -> None:

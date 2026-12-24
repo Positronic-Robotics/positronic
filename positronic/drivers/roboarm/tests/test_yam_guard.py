@@ -3,6 +3,7 @@ independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``ya
 """
 
 import dataclasses
+import functools
 import itertools
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
@@ -23,21 +24,27 @@ from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S, Attachment, SetpointRest, Side, bounds_hash
 from positronic.drivers.roboarm.models import YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK
 from positronic.drivers.roboarm.tests import yam_harness as harness
+from positronic.drivers.roboarm.tests.desk_press import rest_on_the_desk
 from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, MenagerieYam
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
 from positronic.drivers.roboarm.yam import driver as yam
-from positronic.drivers.roboarm.yam.compensation import Compensation
+from positronic.drivers.roboarm.yam.compensation import Compensation, GravityModel
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 from positronic.utils import package_assets_path
 
 if TYPE_CHECKING:
-    from shared_kinematics import Box, Opening
+    from shared_kinematics import Box
 
 sk = pytest.importorskip('shared_kinematics')
 
 BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
+PRESS_BOX = sk.Box(
+    sides=[sk.Side(name=BoxSide.DESK, kind='surface', n=(0.0, 0.0, 1.0), d=-harness.DESK_Z)],
+    finger_bend_travel=0.06,
+    press_cap=10.0,
+)
 ACROSS = command.JointPosition(np.array([1.2, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns toward the other arm
 
 
@@ -76,6 +83,58 @@ def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived():
 TILTED_BELOW_DESK = command.CartesianPosition(
     geom.Transform3D(np.array([0.65, -0.30, harness.DESK_Z - 0.1]), geom.Rotation.from_euler([np.pi - 0.3, 0.0, 0.0]))
 )
+
+
+class ChainOnTheDesk(harness.FaultyChain):
+    """A chain with joints as soft as its gains, times ``gain``, over a desk that carries its pads. Its joint 2 rests at
+    its target at a gravity factor of 1 plus ``lack``. Each command adds the press of the pads to ``presses``, in N."""
+
+    def __init__(self, *args: Any, gain: float, lack: float, presses: list[float]):
+        super().__init__(*args)
+        self.kp = gain * self.kp
+        self._lack = lack * np.eye(6)[harness.SAG_JOINT]
+        self._gravity = GravityModel(ee_mass=None)
+        self._servo, self._presses = self.arm.copy(), presses
+        over_the_desk = YamGuard(PRESS_BOX, harness.RIGHT_MOUNT)
+        over_the_desk.let_pads_press(True)
+        self._over_the_desk = over_the_desk._guard
+
+    def command_joint_pos(self, joint_pos: np.ndarray) -> None:
+        at, self.arm = self.arm, self._servo
+        super().command_joint_pos(joint_pos)
+        self._servo, stiffness = self.arm.copy(), self.kp[:6]
+        hanging = self._servo[:6] - self._lack * self._gravity.torque(at[:6]) / stiffness
+        rest, press = rest_on_the_desk(self._over_the_desk, hanging, stiffness, opening=self._servo[6])
+        self.arm = np.append(rest, self._servo[6])
+        self._presses.append(press)
+
+
+def _pressed(gain: float, lack: float, compensation: Compensation) -> tuple[float, float]:
+    """The most press on the desk under a streamed target below it with the gripper closed, and the press at the end."""
+    case = harness.Case(0, (harness.Step(0.0, harness.Kind.POSE, TILTED_BELOW_DESK, grip=1.0),), harness.Faults(), 4.0)
+    presses: list[float] = []
+    trace = harness.run_case(
+        case,
+        make_chain=functools.partial(ChainOnTheDesk, gain=gain, lack=lack, presses=presses),
+        base_pose=harness.RIGHT_MOUNT,
+        box=PRESS_BOX,
+        compensation=compensation,
+    )
+    end = int(np.searchsorted(trace.times, trace.start_s + case.duration_s)) - 1
+    return max(presses), presses[end]
+
+
+@pytest.mark.parametrize(('gain', 'lack'), [(1.0, 0.0), (2.0, 0.0), (1.0, 0.3)], ids=['soft', 'stiff', 'sags'])
+def test_a_streamed_target_under_the_desk_presses_a_closed_gripper_on_it_with_the_cap(gain: float, lack: float):
+    most, end = _pressed(gain, lack, Compensation(balance_factor=[1.0, 1.0 + lack, 1.0, 1.0, 1.0, 1.0]))
+    assert most < 1.05 * PRESS_BOX.press_cap
+    assert end > 0.95 * PRESS_BOX.press_cap
+
+
+def test_with_no_known_balance_factor_the_pads_stop_at_the_desk_and_the_log_says_so(caplog: pytest.LogCaptureFixture):
+    most, _ = _pressed(1.0, 0.0, Compensation())
+    assert most == 0.0
+    assert 'its pads stop at each side of the box' in caplog.text
 
 
 def test_a_tilted_closed_gripper_stops_with_its_fingertips_at_the_desk(judge_model: MenagerieYam):
@@ -614,8 +673,8 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     floor = 0.02  # where the guard holds joint 2, within a park correction of the stop
     step = YamGuard.step
 
-    def held_above_the_stop(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
-        joints = step(guard, sent, read, target, dt, opening).copy()
+    def held_above_the_stop(guard: YamGuard, *args: Any, **kwargs: Any):
+        joints = step(guard, *args, **kwargs).copy()
         joints[harness.SAG_JOINT] = max(joints[harness.SAG_JOINT], floor)
         return joints
 
@@ -642,11 +701,11 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
     held_from, held_steps = -0.2, 10  # the guard holds the arm for 10 ticks once joint 1 passes held_from
     step, held = YamGuard.step, []
 
-    def held_for_a_while(guard, sent, read, target, dt, opening: 'Opening | float | None' = None):
+    def held_for_a_while(guard: YamGuard, sent: np.ndarray, *args: Any, **kwargs: Any):
         if sent[0] < held_from and len(held) < held_steps:
             held.append(sent)
             return sent.copy()
-        return step(guard, sent, read, target, dt, opening)
+        return step(guard, sent, *args, **kwargs)
 
     monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
     away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
