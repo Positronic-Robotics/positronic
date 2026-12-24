@@ -37,9 +37,11 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from positronic import geom, keys
+from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.codecs import SetControlMode
 from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
 
@@ -507,6 +509,8 @@ class Conversation:
         }
         self._messages.append(ModelRequest([ToolReturnPart(call.tool_name, result, tool_call_id=call.tool_call_id)]))
         self._record({'event': 'accepted', 'call': self._calls, 'time_ns': time_ns, **result})
+        if self._policy.control_mode is not None:
+            parts = SetControlMode(self._policy.control_mode).decode(parts)
         return parts
 
     @staticmethod
@@ -523,7 +527,8 @@ class LLMPolicy(Policy):
     """An API-backed Cartesian policy for one arm or for named arms, with independent episode conversations.
 
     ``arms`` is ``keys.ONE_ARM`` or the names of the arms. ``min_hand_distance`` and ``max_tracking_error`` are in
-    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt.
+    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt. Every arm command runs under
+    ``control_mode``; ``None`` leaves the arm its native law.
     """
 
     def __init__(
@@ -535,6 +540,7 @@ class LLMPolicy(Policy):
         arms: tuple[str | None, ...] = keys.ONE_ARM,
         min_hand_distance: float = 0.1,
         max_tracking_error: float = 0.005,
+        control_mode: command.ControlModeType | None = None,
         camera_keys: tuple[str, ...] = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE),
         camera_mounts: tuple[CameraMount, ...] = (),
         image_size: int = 640,
@@ -575,6 +581,7 @@ class LLMPolicy(Policy):
         self.camera_mounts = camera_mounts
         self.max_calls, self.max_invalid, self.cache_ttl = max_calls, max_invalid, cache_ttl
         self.arms, self.min_hand_distance, self.max_tracking_error = arms, min_hand_distance, max_tracking_error
+        self.control_mode = control_mode
         self.schemas: dict[Tool, type[BaseModel]] = {
             Tool.MOVE_PATH: MovePath if arms == keys.ONE_ARM else MoveArmsPath,
             Tool.REVEAL_FRAMES: RevealFrames,
@@ -604,6 +611,7 @@ class LLMPolicy(Policy):
             'arms': list(self.arms),
             'min_hand_distance': self.min_hand_distance,
             'max_tracking_error': self.max_tracking_error,
+            'control_mode': None if self.control_mode is None else command.to_wire(self.control_mode),
             'max_calls': self.max_calls,
             'max_invalid': self.max_invalid,
             'timeout': self.endpoint.timeout,
@@ -664,6 +672,7 @@ class LLMPolicy(Policy):
     arms=keys.ONE_ARM,
     min_hand_distance=0.1,
     max_tracking_error=0.005,
+    control_mode=None,
     camera_keys=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE),
     camera_mounts=(),
     image_size=640,
@@ -682,6 +691,7 @@ def llm(
     arms: tuple[str | None, ...],
     min_hand_distance: float,
     max_tracking_error: float,
+    control_mode: command.ControlModeType | None,
     camera_keys: tuple[str, ...],
     camera_mounts: Sequence[Mapping[str, Any]],
     image_size: int,
@@ -699,6 +709,7 @@ def llm(
         arms=tuple(arms),
         min_hand_distance=min_hand_distance,
         max_tracking_error=max_tracking_error,
+        control_mode=control_mode,
         camera_keys=tuple(camera_keys),
         camera_mounts=tuple(CameraMount.model_validate(mount) for mount in camera_mounts),
         image_size=image_size,
