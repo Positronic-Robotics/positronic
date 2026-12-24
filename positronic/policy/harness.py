@@ -839,8 +839,8 @@ class Harness(pimm.ControlSystem):
         if is_new_sample:
             is_frame = keys.camera_of(name) is not None and isinstance(message.data, NumpySMAdapter)
             serializer = Serializers.camera_images if is_frame else None
-            self._convert_and_record(name, message, serializer, timing=timing)
-            self._privileged_samples[name] = self._privileged_samples.get(name, 0) + 1
+            if self._convert_and_record(name, message, serializer, timing=timing):
+                self._privileged_samples[name] = self._privileged_samples.get(name, 0) + 1
 
     def _sample(
         self,
