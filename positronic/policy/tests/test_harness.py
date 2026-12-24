@@ -1628,17 +1628,20 @@ def test_a_device_that_answers_ready_with_an_error_fails_the_ask_and_is_asked_ag
     assert [call.request for handler in h.ready.values() for call in handler.incoming()] == [None, None]
 
 
-def _record_with_a_recording_only_camera(h, camera: str, ready_error: DeviceFault | None):
+def _record_with_a_recording_only_camera(h: SimpleNamespace, camera: str, ready_error: DeviceFault | None):
     """Run one episode in which ``camera`` answers ready with ``ready_error``, or sends one image and is ready."""
     answer = h.caller(Rollout(Task('record', None), Positions(), h.dataset))
     next(h.loop)
     next(h.ready[ARM].incoming()).set_result(None)
-    call = next(h.ready[camera].incoming())
+    calls = list(h.ready[camera].incoming())  # after an error, a repair call comes before the call of the ask
+    assert calls
     if ready_error is None:
         h.privileged[camera].emit(np.array([7]))
-        call.set_result(None)
-    else:
-        call.set_exception(ready_error)
+    for call in calls:
+        if ready_error is None:
+            call.set_result(None)
+        else:
+            call.set_exception(ready_error)
     next(h.loop)
     h.world.clock.advance_to_ns(h.world.clock.now_ns() + FRAME_NS)
     next(h.loop)
@@ -1663,6 +1666,46 @@ def test_a_recording_only_camera_that_is_not_ready_misses_its_episode_and_record
     assert [data.tolist() for name, data, _ in repaired.records if name == camera] == [[7]]
     assert repaired.static[faults] == 0
     assert repaired.static[fault_ns] == 0
+
+
+def test_an_ask_that_a_device_fails_ends_after_a_recording_only_camera_answers_and_leaves_it_no_open_call():
+    camera = keys.EXTERIOR_IMAGE_2
+    with _episode_ports(devices=(ARM, camera), privileged=(camera,)) as h:
+        refused = h.caller(Rollout(Task('move', None), Hold(), None))
+        next(h.loop)
+        error = DeviceFault('arm lost', FaultKind.ARM)
+        next(h.ready[ARM].incoming()).set_exception(error)
+        pending = next(h.ready[camera].incoming())
+        next(h.loop)
+        assert not refused.done()
+        pending.set_exception(DeviceFault('camera lost', FaultKind.CAMERA))
+        next(h.loop)
+        with pytest.raises(DeviceFault) as raised:
+            refused.result()
+        assert raised.value is error
+
+        h.caller(Rollout(Task('move', None), Hold(), None))
+        next(h.loop)
+        assert _ready_calls(h) == {ARM: 1, camera: 1}
+
+
+def test_an_idle_recording_only_camera_in_error_repairs_and_the_next_episode_records_it():
+    camera = keys.EXTERIOR_IMAGE_2
+    with _episode_ports(devices=(camera, ARM), privileged=(camera,)) as h:
+        h.observation.emit(0)
+        h.privileged[camera].emit(DeviceFault('camera lost', FaultKind.CAMERA))
+        next(h.loop)
+        repair = next(h.ready[camera].incoming())
+        next(h.loop)
+        assert _ready_calls(h) == {camera: 0, ARM: 0}  # one call at a time
+        h.privileged[camera].emit(np.array([1]))
+        repair.set_result(None)
+        next(h.loop)
+        assert _ready_calls(h) == {camera: 0, ARM: 0}
+
+        episode = _record_with_a_recording_only_camera(h, camera, None)
+    assert [data.tolist() for name, data, _ in episode.records if name == camera] == [[7]]
+    assert episode.static[f'{policy_keys.PRIVILEGED_FAULTS}.{camera}'] == 0
 
 
 def _ready_calls(h) -> dict[str, int]:
@@ -2805,9 +2848,9 @@ def test_rollout_records_commands_and_the_state_they_produce(tmp_path, record_pr
     assert episode.static[f'{schedule}.{eval_keys.DROPPED}'] == 0
 
 
-@pytest.mark.parametrize('one_message', [True, False])
+@pytest.mark.parametrize('source', ['one message', 'two ports', 'plain arrays'])
 def test_a_recording_only_camera_records_its_color_and_exact_depth_and_the_policy_sees_neither(
-    tmp_path: Path, one_message: bool
+    tmp_path: Path, source: str
 ):
     depth_signal = keys.camera_output(keys.EXTERIOR_IMAGE_2, keys.DEPTH)
     color = np.full((16, 16, 3), 128, np.uint8)
@@ -2826,15 +2869,18 @@ def test_a_recording_only_camera_records_its_color_and_exact_depth_and_the_polic
             simulated=True,
         )
         harness = Harness(embodiment)
-        privileged = {keys.EXTERIOR_IMAGE_2: frames} | ({} if one_message else {depth_signal: depths})
+        privileged = {keys.EXTERIOR_IMAGE_2: frames} | ({} if source == 'one message' else {depth_signal: depths})
         wire.wire_embodiment(world, harness, embodiment, privileged=privileged)
         caller = world.pair(harness.perform_task)
         done = world.pair(harness.done)
         loop = world.start([harness, device])
         try:
             position.emit(0)
-            if one_message:
+            if source == 'one message':
                 frames.emit(CameraFrame.lazy_init_outputs(color, {keys.DEPTH: depth}, None))
+            elif source == 'plain arrays':
+                frames.emit(color)
+                depths.emit(depth)
             else:
                 frames.emit(NumpySMAdapter.lazy_init(color, None))
                 depths.emit(NumpySMAdapter.lazy_init(depth, None))

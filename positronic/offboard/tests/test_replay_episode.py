@@ -20,6 +20,7 @@ from positronic.eval import keys as eval_keys
 from positronic.offboard.replay_episode import NOT_RECORDED, play
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Policy, PolicyCommandError, RemotePolicy
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Obs, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -446,6 +447,45 @@ def test_a_tick_is_observed_at_the_capture_of_its_oldest_camera_frame_whatever_t
     )
 
     assert policy.observed_ns == [0, round(0.5e9), round(1.5e9), round(2.5e9)]
+
+
+def test_a_recording_only_camera_stays_out_of_the_replay_and_does_not_move_its_start_or_its_ticks():
+    late = [round(0.7e9), round(1.1e9)]
+    camera = keys.EXTERIOR_IMAGE_2
+    ep = _episode(
+        signals={
+            keys.WRIST_IMAGE: _frames([0, round(1.5e9)]),
+            camera: _frames(late),
+            keys.camera_output(camera, keys.DEPTH): _depth(late),
+        },
+        static={
+            f'{policy_keys.PRIVILEGED_FAULTS}.{camera}': 0,
+            CAMERAS: {keys.WRIST_IMAGE: {BASELINE: 0.063}, camera: {BASELINE: 0.05}},
+        },
+    )
+    ticks, policy = _KeepsEachStep(), _Local()
+
+    play(ep, ticks, out=lambda _: None)
+    play(ep, policy, out=lambda _: None)
+
+    assert ticks.observed_ns == [0, 0, round(1.5e9), round(1.5e9)]
+    np.testing.assert_allclose(policy.seen[0][keys.JOINTS], np.zeros(7))
+    assert keys.WRIST_IMAGE in policy.seen[0]
+    assert keys.camera_meta_of(keys.WRIST_IMAGE) in policy.seen[0]
+    assert not [name for obs in policy.seen for name in obs if camera in name or name == keys.camera_meta_of(camera)]
+
+
+def test_a_recording_only_depth_leaves_the_image_of_its_camera_in_the_replay():
+    depth = keys.camera_output(keys.WRIST_IMAGE, keys.DEPTH)
+    ep = _episode(
+        signals={keys.WRIST_IMAGE: _frames([0]), depth: _depth([0])},
+        static={f'{policy_keys.PRIVILEGED_FAULTS}.{depth}': 0},
+    )
+    policy = _KeepsEachStep()
+
+    play(ep, policy, out=lambda _: None)
+
+    assert all(keys.WRIST_IMAGE in names and depth not in names for names in policy.names)
 
 
 # The depth key of a camera in the form that some recorded episodes hold.

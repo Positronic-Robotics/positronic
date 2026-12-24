@@ -16,11 +16,12 @@ import numpy as np
 from opentelemetry.trace import Span
 
 import pimm
+from pimm.shared_memory import NumpySMAdapter
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD, emission_time
 from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import EpisodeWriter
-from positronic.dataset.serializers import Serializer, expand_suffixed
+from positronic.dataset.serializers import Serializer, Serializers, expand_suffixed
 from positronic.drivers.camera import CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import (
@@ -610,22 +611,25 @@ class Harness(pimm.ControlSystem):
             answer.result()
 
     def _ready_devices(self, should_stop: pimm.SignalReceiver) -> pimm.Run[None]:
-        """Ask every device to be ready and wait for the answers. Raise the first error that a device answers, and log
-        the error of a camera that the embodiment does not observe."""
+        """Ask every device to be ready and wait for all the answers. Raise the first error that a device answers, and
+        log the error of a camera that the embodiment does not observe."""
+        first_error = None
         answers = {name: ready(None) for name, ready in self.ready.items()}
-        unobserved = [name for name in answers if keys.is_camera(name) and name not in self._embodiment.observations]
-        yield from self._wait(
-            should_stop, pimm.calls.all_of([answer for name, answer in answers.items() if name not in unobserved])
-        )
-        for name in unobserved:
-            # rules-allow: swallowed-error — the policy does not read this camera, so its loss must not stop the episode.
+        for name, answer in answers.items():
+            # rules-allow: swallowed-error — the policy does not read this camera, so the episode runs without it.
             try:
-                yield from self._wait(should_stop, answers[name])
+                yield from self._wait(should_stop, answer)
             except Exception as e:
-                logging.error(f'{name} is not ready, and the episode starts without it: {e}')
+                if keys.is_camera(name) and name not in self._embodiment.observations:
+                    logging.error(f'{name} is not ready, and the policy does not observe it: {e}')
+                elif first_error is None:
+                    first_error = e
+        if first_error is not None:
+            raise first_error
 
     def _ready_devices_in_error(self) -> None:
-        """Ask each device whose observation of the same name carries a ``pimm.SignalError`` to be ready.
+        """Ask each device whose observation or privileged input of the same name carries a ``pimm.SignalError`` to be
+        ready.
 
         Log the error of a device that does not repair. The next call finds its error and asks again.
         """
@@ -638,8 +642,13 @@ class Harness(pimm.ControlSystem):
                 answer.result()
             except Exception as e:
                 logging.error(f'{name} is not ready after the harness asked: {e}')
-        for name in (self.ready.keys() & self._embodiment.observations.keys()) - self._repairs.keys():
-            message = self.observations[name].read()
+        for name in self.ready.keys() - self._repairs.keys():
+            if name in self._embodiment.observations:
+                message = self.observations[name].read()
+            elif name in self.privileged:
+                message = self.privileged[name].read()
+            else:
+                continue
             if message is not None and isinstance(message.data, pimm.SignalError):
                 logging.warning(f'{name} sends an error, so the harness asks it to be ready: {message.data}')
                 self._repairs[name] = self.ready[name](None)
@@ -826,7 +835,9 @@ class Harness(pimm.ControlSystem):
         if (since_ns := self._privileged_fault_since_ns.pop(name, None)) is not None:
             self._privileged_fault_ns[name] = self._privileged_fault_ns.get(name, 0) + now_ns - since_ns
         if is_new_sample:
-            self._convert_and_record(name, message, None, timing=timing)
+            is_frame = keys.camera_of(name) is not None and isinstance(message.data, NumpySMAdapter)
+            serializer = Serializers.camera_images if is_frame else None
+            self._convert_and_record(name, message, serializer, timing=timing)
 
     def _sample(
         self,

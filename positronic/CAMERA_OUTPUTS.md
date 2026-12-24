@@ -42,9 +42,10 @@ An output of a camera goes to a remote server only when the needs of the server 
 key as needs. `image_observation` does this for an output with three colour channels, such as a right view.
 `encode_depth` does this for a depth image.
 
-The meta of a camera, for example its camera matrix, travels on ask too. A policy gets it under
-`keys.camera_meta_of(camera)`, for example `camera_meta.exterior`. The episode statics hold the same meta under the key
-of the camera. It is not a recorded signal.
+The meta of a camera, for example its camera matrix, travels on ask too. A policy gets the meta of each camera that the
+embodiment observes, under `keys.camera_meta_of(camera)`, for example `camera_meta.exterior`. The episode statics hold
+the meta of every camera under the key of the camera, also of a camera that is only recorded. It is not a recorded
+signal.
 
 The recording stores each driver output as a signal of its own, at the time of its frame.
 

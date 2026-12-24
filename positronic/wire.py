@@ -1,7 +1,6 @@
 import functools
 import operator
-from collections.abc import Callable, Mapping
-from typing import Any, cast
+from collections.abc import Mapping
 
 import pimm
 from positronic import keys, telemetry, telemetry_keys
@@ -110,9 +109,5 @@ def wire_embodiment(
     if done is not None:
         world.connect(done, harness.done)
 
-    camera_images = cast(Callable[[Any], Any], Serializers.camera_images)
     for name, source in privileged.items():
-        if keys.camera_of(name) is None:
-            world.connect(source, harness.privileged[name])
-        else:
-            world.connect(source, harness.privileged[name], receiver_wrapper=pimm.map(camera_images))
+        world.connect(source, harness.privileged[name])
