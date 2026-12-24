@@ -257,6 +257,8 @@ def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> N
     def awaits_ready(state: PageState) -> bool:
         if state.leader_takeover or state.takeover is not None or state.paused is not None:
             raise RuntimeError('Expected an ordinary trial. Use --handoffs for a takeover')
+        if state.phase is Phase.READY_WAIT and not state.button_view:
+            raise RuntimeError('Expected a current prompt before Ready. Update the teleop service.')
         return state.phase is Phase.READY_WAIT
 
     prompt = page.until(awaits_ready)

@@ -309,14 +309,16 @@ class ControlMap:
                 self._used.add(control)
                 events.append(answer)
         press, self._hand_back_press = self._hand_back_press, None
-        if hand_back and not answers and not sample.restarted and Control.CONFIRM not in unseen:
-            count = sample.presses.get(Control.CONFIRM)
+        # A pause can replace the prompt between the two edges of a valid tap.
+        count = sample.presses.get(Control.CONFIRM)
+        accepted = press is not None and count == press
+        if hand_back and not answers and not sample.restarted and (accepted or Control.CONFIRM not in unseen):
             if Control.CONFIRM in sample.down:
                 # WebXR resets the count to zero for stale input. A script retains its Ready count
                 # without adding a new press that could approve a request.
-                if count and (count == press or (since is None and new_presses.get(Control.CONFIRM, 0) <= 1)):
+                if count and (accepted or (since is None and new_presses.get(Control.CONFIRM, 0) <= 1)):
                     self._hand_back_press = count
-            elif press is not None and count == press and since is not None and now_ns - since <= self._tap_ns:
+            elif accepted and since is not None and now_ns - since <= self._tap_ns:
                 events.append(Event.HAND_BACK)
         # A pause changes the prompt, but an uninterrupted hold still means Complete.
         if answers or (Control.CONFIRM in unseen and (since is None or Control.CONFIRM in new_presses)):
@@ -685,6 +687,9 @@ class TeleopService:
         self._button_view = time.time_ns() // 1000
         self._window_view: int | None = None
         self._window_until_ns = 0
+        # The first snapshot awaiting confirmation. Later polls cannot extend its deadline.
+        self._window_pending: int | None = None
+        self._window_deadline_ns = 0
         # A pedal must come up under the displayed prompt before a press can act on it.
         self._pedal_unseen = set(Control)
         self._ready: ReadyAnswer | None = None
@@ -918,8 +923,17 @@ class TeleopService:
                 self._release_touch()
             leaders = self._trial_input.uses_leaders
             pedal_lost = leaders and (pedal is None or RIGHT in lost or silent)
-            if pedal_lost or (leaders and pedal is not None and Control.CLUTCH not in pedal.down):
-                self._unhold_pedal(now_ns)
+            if leaders:
+                prior = self._sample.controls.get(RIGHT)
+                # A changed count ends the old hold even when the new press saw no prompt.
+                if (
+                    pedal_lost
+                    or pedal is None
+                    or Control.CLUTCH not in pedal.down
+                    or pedal.restarted
+                    or (prior is not None and prior.presses.get(Control.CLUTCH) != pedal.presses.get(Control.CLUTCH))
+                ):
+                    self._unhold_pedal(now_ns)
             if pedal_lost and self._leader_takeover and self._phase is Phase.RUNNING:
                 # A pedal that comes back before the next frame does not cancel the loss
                 self._connection_lost.update(self._follows)
@@ -959,7 +973,9 @@ class TeleopService:
 
     def _expire_window_prompt(self, now_ns: int) -> None:
         """Discard late acknowledgements after a gap in the window polls. Hold the lock."""
-        if self._window_view == self._button_view and now_ns >= self._window_until_ns:
+        if (self._window_view == self._button_view and now_ns >= self._window_until_ns) or (
+            self._window_pending == self._button_view and now_ns >= self._window_deadline_ns
+        ):
             self._button_view += 1
 
     def report_window_prompt(self, button_view: int, *, visible: bool = True) -> None:
@@ -972,10 +988,13 @@ class TeleopService:
             if not visible:
                 self._button_view += 1
                 return
+            if self._window_pending != button_view:
+                return
             if self._window_view != button_view:
                 self._pedal_unseen = set(Control)
             self._window_view = button_view
-            self._window_until_ns = now + self.WINDOW_PROMPT_NS
+            self._window_pending = None
+            self._window_until_ns = self._window_deadline_ns
 
     def _take_unseen_presses(
         self, state: ControlSample, buttons: ControllerButtons | None, stop_only: bool
@@ -1043,7 +1062,11 @@ class TeleopService:
                     continue
                 if event is Event.CLUTCH:
                     # Two presses of the same displayed Pause must not pause and resume.
-                    if self._handing_back or (self._takeover and (controller != RIGHT or self._clutched)):
+                    if (
+                        self._handing_back
+                        or (self._trial_input.uses_leaders and Control.CLUTCH not in state.down)
+                        or (self._takeover and (controller != RIGHT or self._clutched))
+                    ):
                         continue
                     if Control.CLUTCH in unseen:
                         # An ordinary controller can still release its arm with no video.
@@ -1168,6 +1191,15 @@ class TeleopService:
         right = self._sample.controls.get(RIGHT)
         now = time.monotonic_ns()
         self._expire_window_prompt(now)
+        needs_prompt = (
+            self._phase in (Phase.READY_WAIT, Phase.RUNNING)
+            and right is not None
+            and right.press_views is None
+            and (self._window_view != self._button_view or now + self.WINDOW_PROMPT_NS // 2 >= self._window_until_ns)
+        )
+        if needs_prompt and self._window_pending != self._button_view:
+            self._window_pending = self._button_view
+            self._window_deadline_ns = now + self.WINDOW_PROMPT_NS
         return TrialState(
             self._phase,
             self._task,
@@ -1186,10 +1218,7 @@ class TeleopService:
             self._leader_takeover,
             self._button_view,
             self._help.n if self._help and self._help.request.kind is HelpKind.APPROVE else None,
-            needs_pedal_prompt=self._phase in (Phase.READY_WAIT, Phase.RUNNING)
-            and right is not None
-            and right.press_views is None
-            and (self._window_view != self._button_view or now + self.WINDOW_PROMPT_NS // 2 >= self._window_until_ns),
+            needs_pedal_prompt=needs_prompt,
             handing_back=self._handing_back,
         )
 
@@ -1222,6 +1251,8 @@ class TeleopService:
         """Take a sample with the clutch pedal up or no pedal: free each leader that travels, unless the key clutch
         holds, because then the pedal does not count. Hold the lock."""
         self._clutch_unheld = True
+        self._events = [(source, event) for source, event in self._events if event is not Event.CLUTCH]
+        self._clutched.clear()
         if not self._key_clutch.held(now_ns):
             self._free_leaders()
 
@@ -1446,10 +1477,10 @@ class TeleopService:
         cv2.putText(view, badge.text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 2, cv2.LINE_AA)
 
     @staticmethod
-    def _wrapped(line: str, scale: float, width: int) -> list[str]:
+    def _wrapped(line: str, scale: float, width: int) -> tuple[list[str], bool]:
         """``line`` in at most three rows that each fit in ``width`` pixels at ``scale``. The rows break between words,
         and a word wider than ``width`` breaks between its characters. A line that needs more rows ends its third row
-        with '...'."""
+        with '...'. The flag says whether the whole line fits."""
         most_rows = 3
 
         def fits(text: str) -> bool:
@@ -1475,11 +1506,11 @@ class TeleopService:
             else:
                 rows[-1] = joined
         if len(rows) <= most_rows:
-            return rows
+            return rows, all(fits(row) for row in rows)
         last = rows[most_rows - 1]
         while last and not fits(last + '...'):
             last = last.rpartition(' ')[0] if ' ' in last else last[:-1]
-        return [*rows[: most_rows - 1], last + '...']
+        return [*rows[: most_rows - 1], last + '...'], False
 
     @classmethod
     def _view(
@@ -1488,9 +1519,9 @@ class TeleopService:
         lines: Sequence[str | Badge],
         footer: Sequence[str] = (),
         others: Sequence[tuple[str, np.ndarray | None]] = (),
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         """``image``, or a black image, with ``lines`` of text or badges at its top and the smaller ``footer`` at its
-        bottom. Each line of text and each badge wraps to the width of the main camera.
+        bottom. The flag tells whether all the lines fit above the footer without clipping.
 
         With ``others``, the view has a column on its right with one named cell for each of them, and ``image`` fits
         the left part of the view size.
@@ -1507,19 +1538,23 @@ class TeleopService:
             # A copy: the text goes on the view, not on the image that the service holds.
             view = np.array(image, dtype=np.uint8, order='C')
         bottom, main_width = view.shape[0], width if others else view.shape[1]
-        rows = [
-            Badge(row, line.colour) if isinstance(line, Badge) else row
-            for line in lines
-            for row in cls._wrapped(line.text if isinstance(line, Badge) else line, 0.75, main_width - 20)
-        ]
+        rows: list[str | Badge] = []
+        complete = True
+        for line in lines:
+            wrapped, fits = cls._wrapped(line.text if isinstance(line, Badge) else line, 0.75, main_width - 20)
+            complete &= fits
+            rows.extend(Badge(row, line.colour) if isinstance(line, Badge) else row for row in wrapped)
+        spacing = 30
+        footer_spacing = 22
+        complete &= spacing * len(rows) + 6 <= bottom - footer_spacing * len(footer) - 6
         for number, row in enumerate(rows):
             if isinstance(row, Badge):
-                cls._badge(view, (10, 26 + 30 * number), row, 0.75)
+                cls._badge(view, (10, 26 + spacing * number), row, 0.75)
             else:
-                cls._text(view, (10, 26 + 30 * number), row, 0.75)
+                cls._text(view, (10, 26 + spacing * number), row, 0.75)
         for row, line in enumerate(reversed(footer)):
-            cls._text(view, (10, bottom - 10 - 22 * row), line, 0.55)
-        return view
+            cls._text(view, (10, bottom - 10 - footer_spacing * row), line, 0.55)
+        return view, complete
 
     @classmethod
     def _column(cls, others: Sequence[tuple[str, np.ndarray | None]], height: int) -> np.ndarray:
@@ -1543,14 +1578,16 @@ class TeleopService:
         lines: Sequence[str | Badge],
         footer: Sequence[str],
         others: Sequence[tuple[str, np.ndarray | None]],
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         """The two eyes of ``pair`` side by side, each with the text of `_view` at the same place, and the column of
         ``others`` on the right."""
         eye_width = pair.shape[1] // 2
-        parts = [cls._view(pair[:, :eye_width], lines, footer), cls._view(pair[:, eye_width:], lines, footer)]
+        left, fits = cls._view(pair[:, :eye_width], lines, footer)
+        right, right_fits = cls._view(pair[:, eye_width:], lines, footer)
+        parts = [left, right]
         if others:
             parts.append(cls._column(others, pair.shape[0]))
-        return np.hstack(parts)
+        return np.hstack(parts), fits and right_fits
 
     @dataclass(frozen=True)
     class _ViewSnapshot:
@@ -1604,26 +1641,29 @@ class TeleopService:
         main = shown if shown in names else next(iter(names), None)
         others = [(name, snapshot.images.get(name) if shows_images else None) for name in names if name != main]
         stereo = snapshot.stereo
+        layout = None
         if not shows_images or stereo is None or shown != snapshot.stereo_camera:
-            return HeadsetView(self._view(image, text.lines, text.footer, others), None, snapshot.state.button_view)
-        height, width = stereo.pair.shape[:2]
-        layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
-        return HeadsetView(
-            self._stereo_view(stereo.pair, text.lines, text.footer, others), layout, snapshot.state.button_view
-        )
+            rendered, fits = self._view(image, text.lines, text.footer, others)
+        else:
+            height, width = stereo.pair.shape[:2]
+            layout = StereoLayout(stereo.hfov_deg, (width // 2, height), self.stereo_pitch_deg)
+            rendered, fits = self._stereo_view(stereo.pair, text.lines, text.footer, others)
+        # A visible panel alone cannot authorize an approval with missing text.
+        clipped = snapshot.state.confirm_tap is Event.YES and not fits
+        return HeadsetView(rendered, layout, 0 if clipped else snapshot.state.button_view)
 
     def phone_view(self) -> HeadsetView:
         """The chosen camera with the task and any help request. The phone draws its own controls."""
         with self._locked():  # The phase, camera and request must agree. Copy one image reference per camera.
             snapshot = self._view_snapshot()
         if snapshot.state.phase is not Phase.RUNNING or snapshot.shown is None:
-            return HeadsetView(self._view(None, ()), None)
+            return HeadsetView(self._view(None, ())[0], None)
         lines: list[str | Badge] = [snapshot.state.task] if snapshot.answered else []
         if snapshot.help is not None:
             lines.extend((Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason))
             if snapshot.state.confirm_tap is Event.YES and not snapshot.takeover:
                 lines.append('Tap Complete for Yes or Give up for No')
-        return HeadsetView(self._view(snapshot.images.get(snapshot.shown), lines), None)
+        return HeadsetView(self._view(snapshot.images.get(snapshot.shown), lines)[0], None)
 
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""

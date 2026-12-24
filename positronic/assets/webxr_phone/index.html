@@ -351,7 +351,7 @@
       }
 
       function onFrame({ view }) {
-        if (!view) return null;
+        if (!view) return { left: null, right: null };
         const p = view.transform.position;
         const q = view.transform.orientation;
         const controllers = {

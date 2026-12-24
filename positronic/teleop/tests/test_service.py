@@ -1827,6 +1827,7 @@ class _ControlsPedal:
         self._service.take_controls(ControlSample(frozenset(down), dict(self._presses)))
 
     def see_prompt(self) -> None:
+        self.send()
         self._service.report_window_prompt(self._service.state().button_view)
         self.send()
 
@@ -2310,6 +2311,47 @@ def test_a_pedal_needs_a_new_paint_and_release_when_the_window_vanishes(
     pedal.send(CONFIRM, press=CONFIRM)
     connection.wait_open()
     assert leader_service.phase is Phase.RUNNING
+
+
+@pytest.mark.parametrize('release_sample', [True, False])
+def test_an_unseen_repress_does_not_keep_or_start_leader_control(
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    release_sample: bool,
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    pedal = _ControlsPedal(leader_service)
+    pedal.ready()
+    connection.wait_open()
+    request = {
+        protocol.TASK: 'Pick up the cube',
+        **{keys.arm_channel(protocol.JOINTS, arm): q for arm, q in FOLLOWER_JOINTS.items()},
+        **{keys.arm_channel(protocol.GRIP, arm): [0.0] for arm in FOLLOWER_JOINTS},
+        **{keys.arm_channel(protocol.STATUS, arm): RobotStatus.AVAILABLE for arm in FOLLOWER_JOINTS},
+    }
+    pedal.see_prompt()
+    pedal.send(CLUTCH, press=CLUTCH)
+    if release_sample:
+        # Both presses and the release fall between two policy frames.
+        pedal.send()
+    else:
+        connection.frame(request)
+        assert leader_service.state().control
+    leaders[left].joints = FOLLOWER_JOINTS[left] + 0.5
+    leader_service.report_window_prompt(leader_service.state().button_view, visible=False)
+    pedal.send(CLUTCH, press=CLUTCH)
+    answer = connection.frame(request)
+    assert not leader_service.state().control
+    assert not leaders[left].travels
+    if release_sample:
+        assert answer == {}
+    else:
+        assert answer[HOLD]
+        np.testing.assert_allclose(answer[keys.arm_channel(ACTION, left)][:-1], FOLLOWER_JOINTS[left])
 
 
 def test_a_leader_ignores_a_clutch_with_no_current_view_but_a_hold_can_always_give_up(
@@ -4591,8 +4633,10 @@ def _stereo_trial(
         mono = {keys.EXTERIOR_IMAGE: 150, keys.WRIST_IMAGE: 50}
         images = {name: encode_jpeg(np.full((48, 64, 3), level, np.uint8)) for name, level in mono.items()}
         connection.frame({**FRAME_REQUEST, **images})
-        yield service, connection
-        connection.close()
+        try:
+            yield service, connection
+        finally:
+            connection.close()
 
 
 def test_touch_counts_the_numbered_mono_image_even_when_old_stereo_pairs_arrive(
@@ -5844,16 +5888,21 @@ def test_ordinary_timing_cannot_start_the_model_on_a_leader_takeover(
 
 @pytest.mark.timeout(15)
 @pytest.mark.parametrize('handoffs', [0, 1])
-def test_the_script_refuses_a_takeover_without_pause_before_ready(service: TeleopService, handoffs: int):
+@pytest.mark.parametrize('legacy', [True, False])
+def test_the_script_refuses_a_takeover_without_pause_before_ready(service: TeleopService, handoffs: int, legacy: bool):
     ready = command.PageState(
         Phase.READY_WAIT,
         False,
         (keys.EXTERIOR_IMAGE,),
         tracked=True,
-        takeover=1,
+        takeover=None if legacy else 1,
         hold_sec=1,
         valid_until=time.monotonic() + 10,
     )
+    payload = ready.to_json()
+    if legacy:
+        # Older services report neither a leader takeover nor the displayed prompt.
+        del payload['button_view']
     pressed = threading.Event()
 
     class WithoutPause(_PagePassingASampleAtEachPoll):
@@ -5866,10 +5915,15 @@ def test_the_script_refuses_a_takeover_without_pause_before_ready(service: Teleo
 
         def _answer_state(self, connection: ServerConnection, request: Request) -> Response | None:
             if request.path == STATE_PATH:
-                return connection.respond(200, json.dumps(ready.to_json()))
+                if pressed.is_set():
+                    return connection.respond(200, json.dumps(command.PageState(Phase.ENDED, False).to_json()))
+                return connection.respond(200, json.dumps(payload))
             return None
 
-    with WithoutPause(service) as page, pytest.raises(RuntimeError, match='support pausing|ordinary trial'):
+    with (
+        WithoutPause(service) as page,
+        pytest.raises(RuntimeError, match='support pausing|ordinary trial|before Ready|current prompt'),
+    ):
         SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=handoffs)
     assert not pressed.is_set()
 
@@ -6116,6 +6170,12 @@ _PHONE_PAGE = (
     socket.onmessage({data: JSON.stringify({webrtc: {type: 'ice_servers', iceServers: []}})});
 """
 )
+
+
+@needs_node
+def test_a_phone_missing_view_reports_the_missing_hand_to_the_shared_loss_counter():
+    script = _PHONE_PAGE + 'console.log(JSON.stringify(poseFrame({view: null})));'
+    assert _run_page_module('core.js', script, []) == {'left': None, 'right': None}
 
 
 @needs_node
@@ -8921,3 +8981,59 @@ def test_a_symlink_in_place_of_the_socket_directory_is_refused(tmp_path):
     with pytest.raises(PermissionError, match='not a link'):
         with TeleopService(ServedUnixSocket(link / 'teleop.sock'), 1.0, 0.1, HOLD_SEC):
             pass
+
+
+@pytest.mark.parametrize('between_frames', [True, False])
+def test_a_seen_handback_tap_can_finish_across_a_pause(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], between_frames: bool
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    prompt = service.state().button_view
+
+    def sample(a: int, b: int) -> None:
+        state = _buttons(b=b, presses={Button.A: a, Button.B: 1})
+        _take(service, replace(state, press_views=(prompt,) * len(state.values)))
+
+    sample(1, 1)
+    sample(2, 1)
+    if between_frames:
+        assert connection.frame(FRAME_REQUEST)[HOLD]
+    sample(2, 0)
+    assert ACTION not in connection.frame(FRAME_REQUEST)
+    assert not service.state().control
+
+
+def test_the_first_pedal_confirmation_cannot_arrive_after_the_paint_expires(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    pedal = _ControlsPedal(leader_service)
+    pedal.send()
+    view = leader_service.state().button_view
+    time.sleep(leader_service.WINDOW_PROMPT_NS / 1e9 + 0.01)
+    leader_service.report_window_prompt(view)
+    assert leader_service.state().needs_pedal_prompt
+    assert leader_service.state().button_view > view
+
+
+@pytest.mark.parametrize(('height', 'width', 'fits'), [(120, 160, False), (720, 160, False), (720, 960, True)])
+def test_a_small_stereo_view_cannot_authorize_an_approval_it_cropped(
+    socket_path: Path, connect: Callable[..., TeleopConnection], height: int, width: int, fits: bool
+):
+    with _stereo_trial(socket_path, connect) as (service, connection):
+        service.take_stereo(keys.EXTERIOR_IMAGE, np.zeros((height, width * 2, 3), np.uint8), 90.0)
+        image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
+        connection.frame({
+            keys.EXTERIOR_IMAGE: image,
+            keys.WRIST_IMAGE: image,
+            **FRAME_REQUEST,
+            protocol.TASK: 'Put the blue cube on the wooden table in front of the arm',
+            CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json(),
+        })
+        assert APPROVE.reason in service.view_text().lines
+        view = service.view()
+        assert view.stereo is not None
+        assert (view.button_view == service.state().button_view) is fits

@@ -178,7 +178,8 @@ On PlayStation VR2 they are Cross, Circle and the right stick.
 4. Tap Confirm to return the arms to the model on release. The same tap and hold times apply as above.
    Hold Confirm for Complete. If the controller has Cancel, hold it for Give up. Neither hold hands back.
 
-For a pedal approval, keep the station window visible. Wait for the new prompt.
+For a pedal approval, keep the whole prompt on screen. If you scroll down to the cameras,
+scroll back to the request and wait for the prompt to appear again.
 Release the answer pedal before pressing it again. A loss of the pedal, or of a leader that the arm follows, fails the trial.
 
 ### Leader arms with no pedal
@@ -621,7 +622,7 @@ for the page to show it. It leaves the model selected for
 circle for `--trial_sec`, then a short B tap selects the model on release. The script sends each press once.
 Before Ready, the script checks the assignment and pause support. If another trial replaces the assignment,
 the old Ready press cannot start it. Each period of the sender and the view
-must be shorter than half the tap limit. Ordinary timing runs refuse a headset takeover. An unconfirmed switch, a pause, an approval request, lost tracking
+must be shorter than half the tap limit. Ordinary timing runs refuse a takeover or a service that sends no prompt identifier. An unconfirmed switch, a pause, an approval request, lost tracking
 or a missing camera stops the script. After the last interval it holds B for Complete, without
 a new press that could approve a request or ready another trial. The service sets the hold duration.
 A trial can also end on a disconnect. Check the verdict and `eval.policy_end` in the original recording.
