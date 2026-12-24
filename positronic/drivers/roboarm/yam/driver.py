@@ -664,9 +664,9 @@ class _Arm(DriverRun[command.CommandType]):
                 self._publish_failure_logged = True
                 logger.exception('Publishing the arm state failed during shutdown; the park goes on without it')
 
-    def _slid_clear(self, sent: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    def _clear_of_obstacles(self, sent: np.ndarray, joints: np.ndarray) -> np.ndarray:
         """``joints`` where the step to them from ``sent`` keeps the arm clear of the obstacles, else a shorter part of
-        that step: a slide along a side leaves the step that the obstacle check saw."""
+        that step."""
         if self._obstacle_check is None:
             return joints
         step, rate = joints - sent, self._obstacles.approach_rate_per_s / _CONTROL_HZ
@@ -705,7 +705,8 @@ class _Arm(DriverRun[command.CommandType]):
                     bounds=bounds,
                 )
                 if not np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD):
-                    joints = self._slid_clear(start, guarded) if self._guard.slide_along_sides else guarded
+                    # A slide leaves the step that the obstacle check of the stream saw
+                    joints = self._clear_of_obstacles(start, guarded) if self._guard.slide_along_sides else guarded
             if self._arm_to_arm is not None:
                 joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
         # The time of the send is read before the chain takes the command, as each step reads the time it covers

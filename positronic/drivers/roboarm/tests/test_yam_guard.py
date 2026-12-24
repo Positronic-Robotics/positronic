@@ -642,6 +642,14 @@ def test_with_the_slide_no_random_case_sends_the_arm_past_a_side(seed: int, judg
     assert not passes, passes[0]
 
 
+def test_a_box_with_the_side_rule_of_a_slide_does_not_make_an_arm_slide():
+    assert 'side_rule' in sk.Box.model_fields
+    slides = BOX.model_copy(update={'side_rule': 'toward_part'})
+    case = _along_the_desk(harness.Kind.JOINTS, depth_m=0.08)
+    plain, ruled = (harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box).sent for box in (BOX, slides))
+    np.testing.assert_array_equal(ruled, plain)
+
+
 @pytest.mark.parametrize('slide', [True, False])
 def test_the_arm_meta_records_whether_the_arm_slides_along_the_sides_of_its_box(slide: bool):
     with pimm.World() as world:
