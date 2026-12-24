@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
@@ -30,11 +31,11 @@ from positronic.dataset.tests.utils import InMemoryS3
 from positronic.dataset.video import VideoSignal
 from positronic.drivers import keyboard
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
-from positronic.eval import Embodiment, Observation, Task
+from positronic.eval import Embodiment, Eval, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.gui.station import Episode, Outcome, Phase, Verdict
 from positronic.gui.web import EndBody, EpisodeInstructionBody, InstructionBody, StationConsole, Status
-from positronic.inference import KeyboardOperator, real, stats, web
+from positronic.inference import KeyboardOperator, RepeatedTrials, real, stats, web, web_eval
 from positronic.policy import Policy
 from positronic.policy.base import Step
 from positronic.policy.harness import Harness, Rollout
@@ -241,6 +242,7 @@ class _MarkingPolicy(Policy):
                 np.testing.assert_array_equal(value, snapshot)
             steps += 1
             if self._camera_key is not None:
+                assert [name for name in obs if keys.is_camera(name)] == [self._camera_key]
                 frames_seen.add(obs[self._camera_key].tobytes())
             if steps >= 5 and (self._camera_key is None or len(frames_seen) >= 5):
                 (self._marks / f'episode-{number}').write_text(obs[keys.TASK])
@@ -266,7 +268,7 @@ class _ProcessCheckedWriter(LocalDatasetWriter):
 
 
 def _serve_station(port: int, output_dir: Path, marks: Path) -> None:
-    camera, devices = _Camera(), ReadyDevices(parked=marks / 'parked')
+    camera, unseen, devices = _Camera(), _Camera(), ReadyDevices(parked=marks / 'parked')
     embodiment = Embodiment(
         descriptor='stub',
         observations={keys.WRIST_IMAGE: Observation(camera.frame, Serializers.camera_images)},
@@ -274,13 +276,14 @@ def _serve_station(port: int, output_dir: Path, marks: Path) -> None:
         prepare_handlers={eval_keys.ARM: devices.arm, eval_keys.GRIPPER: devices.gripper},
         static_meta={},
         meta_source=None,
-        control_systems=(devices, camera),
+        control_systems=(devices, camera, unseen),
     )
+    trials = [replace(make_trial('pick up the cube')(), meta={eval_keys.TRIAL_COUNT: 1})]
+    rig_eval = Eval(embodiment, partial(list, trials), privileged={keys.EXTERIOR_IMAGE_2: unseen.frame})
     with pos3.mirror():
-        web(
+        web_eval.target(
             _MarkingPolicy(marks, camera_key=keys.WRIST_IMAGE),
-            embodiment,
-            make_trial('pick up the cube'),
+            rig_eval,
             output_dir=str(output_dir),
             port=port,
             dataset_factory=partial(_ProcessCheckedWriter, owner_pid=os.getpid(), events=marks / 'writer-events'),
@@ -321,7 +324,8 @@ def test_the_web_console_records_each_episode_and_end_run_stops_the_whole_comman
     """The whole command, in a process of its own: the page streams the camera, and each episode it starts
     records the instruction it sent, the override flag, its number, and the operator's verdict. End run waits for
     the open episode, then stops the World, so each device runs its teardown and the command returns without a
-    signal. A camera tile stays open on the page through it."""
+    signal. A camera tile stays open on the page through it. Each episode also records a camera that neither the
+    policy nor the page gets."""
     port = free_port()
     base = f'http://127.0.0.1:{port}'
     marks = tmp_path / 'marks'
@@ -332,6 +336,7 @@ def test_the_web_console_records_each_episode_and_end_run_stops_the_whole_comman
     try:
         status = _wait_for(lambda: (s := read_status(base)) and s.cameras[0].live and s, 'the camera to be live')
         assert status.run.configured == 'pick up the cube'
+        assert [tile.name for tile in status.cameras] == [keys.WRIST_IMAGE]
         assert not (marks / 'writer-events').exists()
         with connect(f'ws://127.0.0.1:{port}/video/{keys.WRIST_IMAGE}', open_timeout=10) as tile:
             codec, _init, fragment = (tile.recv(timeout=10) for _ in range(3))
@@ -348,6 +353,9 @@ def test_the_web_console_records_each_episode_and_end_run_stops_the_whole_comman
             assert len(dataset) == number
             expected = ['pick up the red cube'] + ([update] if update is not None else [])
             assert [text for text, _ in dataset[number - 1][eval_keys.INSTRUCTION]] == expected
+            unseen = dataset[number - 1][keys.EXTERIOR_IMAGE_2]
+            assert isinstance(unseen, VideoSignal)
+            assert len(unseen) >= 5
             camera = dataset[number - 1][keys.WRIST_IMAGE]
             assert isinstance(camera, VideoSignal)
             assert len(camera) >= 5
@@ -402,6 +410,17 @@ def test_the_web_console_records_each_episode_and_end_run_stops_the_whole_comman
     assert first[eval_keys.ENDED_BY] == eval_keys.EndedBy.OPERATOR
     assert second[eval_keys.TRIAL_INDEX] == 1
     assert second[eval_keys.SUCCESS] is False
+    assert eval_keys.TRIAL_COUNT not in first
+
+
+def test_the_trials_of_an_eval_repeat_in_order():
+    next_task = RepeatedTrials(lambda: [make_trial(name)() for name in ('first', 'second')])
+    assert [next_task().instruction for _ in range(5)] == ['first', 'second', 'first', 'second', 'first']
+
+
+def test_an_eval_with_no_trial_is_refused():
+    with pytest.raises(ValueError, match='no trial'):
+        RepeatedTrials(list)()
 
 
 def _phase(base: str) -> Phase | None:

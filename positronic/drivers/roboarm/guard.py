@@ -1,6 +1,6 @@
 import logging
 import struct
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -321,10 +321,14 @@ class ArmGuard:
     _guard_with_allowance: 'sk.Guard'
     _guard_without_allowance: 'sk.Guard'  # each pad stops at each side
 
+    # A slid step this close to its target, in rad, is the target: only the rounding of the guard differs
+    _ROUNDING_RAD = 1e-9
+
     def __init__(self, *, pads_press: bool = False) -> None:
         self._tally: GuardTally | None = None
         self._pads_press = pads_press  # as `let_pads_press` sets it
         self._press_cap: float | None = None  # in N; None where the box lets no pad past a side
+        self._slides = False  # whether a step at a side goes on along it, as `sk.Box.side_rule` says
         self._bounds_meta: dict[str, Any] | None = None
         # The capsule sets of other bodies last given, and the same as `shared_kinematics` bodies
         self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
@@ -338,11 +342,13 @@ class ArmGuard:
         planes = [] if box is None else box.planes()
         self._guard_with_allowance = self._guard_without_allowance = guard
         self._press_cap = None
+        self._slides = box is not None and box.side_rule == 'toward_part'
         if box is not None and any(plane.pad_allowance > 0.0 for plane in planes):
             import shared_kinematics as sk  # noqa: PLC0415
 
             self._press_cap = box.press_cap
-            self._guard_without_allowance = sk.guard(guard.model, box.model_copy(update={'finger_bend_travel': 0.0}))
+            no_allowance = box.model_copy(update={'finger_bend_travel': 0.0})
+            self._guard_without_allowance = sk.guard(guard.model, no_allowance, guard.params)
         self._choose_guard()
         self._tally = GuardTally() if box is not None and box.sides else None
         self._bounds_meta = None
@@ -481,13 +487,21 @@ class ArmGuard:
         *,
         spring: JointSpring | None,
         measured: 'sk.Opening | float | None' = None,
+        bounds: 'sk.StepBounds | None' = None,
+        keep_clear: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     ) -> np.ndarray:
         """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last, at the gripper
         ``opening`` of ``clip``.
 
         The step slows near a side at the joints sent and at the joints read, so a joint that sags past a floor does
-        not step farther out. With ``spring``, a pad that the box lets past a side presses with at most the press cap of
-        the box: the step loses only its part into the side. With None, nothing limits the press. The press counts at
+        not step farther out. Where the ``side_rule`` of the box is ``toward_part``, the step loses only its part toward
+        the side, and the arm goes on along the side. Such a step turns no joint farther than the farthest joint of the
+        step to ``target``, and with ``bounds`` it keeps each joint inside them.
+        ``keep_clear`` takes the joints ``sent`` and the joints of a step that a side turned, and gives the joints to
+        send: the caller checked ``target`` against its obstacles, not the turned step.
+
+        With ``spring``, a pad that the box lets past a side presses with at most the press cap of the box: the step
+        loses only its part into the side. With None, nothing limits the press. The press counts at
         the opening ``measured``, where the fingers are now. None is every opening: a pad that presses at one of them
         counts, so an old gripper report gives this.
 
@@ -497,6 +511,11 @@ class ArmGuard:
         """
         if spring is not None and self._press_cap is not None:
             target = self._capped(sent, read, target, spring, self._press_cap, measured)
+        if self._slides:
+            slid = self._guard.slide_step(sent, read, target, dt, bounds=bounds, **self._opening_kwargs(opening))
+            q = np.asarray(slid.q, dtype=np.float64)
+            turned = not np.allclose(q, target, rtol=0.0, atol=self._ROUNDING_RAD)
+            return keep_clear(sent, q) if turned and keep_clear is not None else q
         clipped = self.clip(sent, target, opening=opening)
         step = clipped - sent
         if not np.any(step):

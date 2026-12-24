@@ -78,15 +78,10 @@ class MenagerieYam:
         self._arm_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in ARM_JOINTS]
         self._finger_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in FINGER_JOINTS]
         self.parts = self._parts()
-        self._geom_rows: list[tuple[int, slice, np.ndarray]] = []
-        self._part_starts = np.zeros(len(self.parts), dtype=np.intp)
-        row = 0
-        for i, part in enumerate(self.parts):
-            self._part_starts[i] = row
-            for g, local in zip(part.geoms, part.corners, strict=True):
-                self._geom_rows.append((g, slice(row, row + len(local)), local))
-                row += len(local)
-        self._world = np.empty((row, 3))
+        # The geoms of all parts, part after part, with the corners of each as contiguous x, y and z rows
+        self._geoms = np.array([g for part in self.parts for g in part.geoms])
+        self._corner_rows = [np.ascontiguousarray(local.T) for part in self.parts for local in part.corners]
+        self._part_starts = np.cumsum([0] + [len(part.geoms) for part in self.parts[:-1]])
 
     def pose(self, joints: np.ndarray, opening: float) -> None:
         """Set the arm joints and the fingers; ``opening`` is the open width as a fraction, 0 closed and 1 open."""
@@ -94,22 +89,23 @@ class MenagerieYam:
         self.data.qpos[self._finger_qpos] = np.clip(opening, 0.0, 1.0) * FINGER_TRAVEL_M
         mujoco.mj_kinematics(self.model, self.data)
 
-    def corners(self) -> np.ndarray:
-        """The hull corners of all parts in the world frame at the last pose, part after part."""
-        for g, rows, local in self._geom_rows:
-            self._world[rows] = local @ self.data.geom_xmat[g].reshape(3, 3).T + self.data.geom_xpos[g]
-        return self._world @ self._rotation.T + self._translation
-
     def side_distances(self, joints: np.ndarray, opening: float, sides: tuple[HalfSpace, ...]) -> np.ndarray:
         """The signed distance of each part (rows, in ``parts`` order) to each side (columns), in m.
 
-        The distance of a mesh to a plane is least at a corner of its hull, so this is exact for the mesh.
+        The distance of a mesh to a plane is least at a corner of its hull, so this is exact for the mesh. Each side
+        turns into the frame of each geom, which costs one product per corner.
         """
         self.pose(joints, opening)
-        norms = np.array([np.linalg.norm(s.normal) for s in sides])
-        normals = np.array([s.normal for s in sides]) / norms[:, None]
-        offsets = np.array([s.offset for s in sides]) / norms
-        return np.minimum.reduceat(self.corners() @ normals.T + offsets, self._part_starts, axis=0)
+        normals = np.array([s.normal for s in sides])
+        norms = np.linalg.norm(normals, axis=1)
+        normals = normals / norms[:, None]
+        offsets = np.array([s.offset for s in sides]) / norms + normals @ self._translation
+        in_model = normals @ self._rotation
+        distances = in_model @ self.data.geom_xpos[self._geoms].T  # one row per side, one column per geom
+        in_geoms = in_model @ self.data.geom_xmat[self._geoms].reshape(-1, 3, 3)
+        for column, (in_geom, corners) in enumerate(zip(in_geoms, self._corner_rows, strict=True)):
+            distances[:, column] += (in_geom @ corners).min(axis=1)
+        return np.minimum.reduceat(distances, self._part_starts, axis=1).T + offsets
 
 
 class Source(StrEnum):

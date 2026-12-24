@@ -78,7 +78,10 @@ back keeps the limit, unless only a sharper stop keeps the arm clear.
 
 A streamed step keeps clear with the `GuardedStream` of `shared-kinematics`, and the servo with the same rule: a step
 that an obstacle cuts slides along the obstacle, with each joint within its own speed and acceleration limit over the
-time that the step counts: one control tick at most, for a streamed step and for a step of the servo.
+time that the step counts. A streamed step counts one control tick of 10 ms at most. A step of the servo counts one
+usual tick at most: the median of the last 15 ticks, 10 ms or longer. So the servo moves in real time also in a loop that
+runs slower than 100 Hz, and one slow tick does not make a step longer. When the loop slows down while the arm moves,
+the step grows to the new usual tick no faster than the joint acceleration limits allow.
 The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
 of their step.
 
@@ -103,3 +106,26 @@ the yambox eval, where the embodiment is `--eval.embodiment=@positronic.cfg.embo
 
 - `--eval.embodiment.obstacles.link_clearance_m=0.02` sets a setting.
 - `--eval.embodiment.obstacles.boxes.2.upper=[1.62,-0.805,1.0]` moves the top of the right wall, the third obstacle.
+
+## The sides of the workspace box
+
+The guard of an arm with a `box` keeps each command inside the sides of the box. `slide_along_sides` sets what a side
+does with a move toward it:
+
+| `slide_along_sides` | At a side |
+| --- | --- |
+| `False` (default) | The side stops or slows the whole move. A target far under the desk can also hold the motion along the desk. |
+| `True` | The side takes only the part of the move toward it. The gripper stops at the desk and goes on along it. |
+
+With `True`, a part nears a side at up to `slide_approach_per_s` times its distance to it: 4/s by default, against the
+2/s of an arm that does not slide. The command still stops at the desk, but the arm follows it late, so a higher rate
+takes the fingers to the desk sooner and touches it harder. In simulation, the arm passes the desk by 5 mm at 6/s.
+
+A streamed step that slides keeps each joint within its own speed and acceleration limit, except where a side or an
+obstacle stops the step. The arm also stays clear of the `obstacles`. On the servo, the gripper can leave the line of a
+target under the desk by some centimeters on the way, with each value.
+
+The arm refuses a box whose `side_rule` is `toward_part` while `slide_along_sides` is False.
+
+The arm meta states `slide_along_sides`, False for an arm that runs no guard. With True, it also states
+`slide_approach_per_s`.
