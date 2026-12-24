@@ -26,7 +26,7 @@ import numpy as np
 from pimm.logging import LogEvery
 from pimm.time import SystemClock
 from positronic.drivers import vendor_import
-from positronic.teleop.leader import LeaderReading, RestOutcome
+from positronic.teleop.leader import DEFAULT_REST_CHECK, LeaderReading, RestCheck, RestOutcome, travel_to_rest
 
 from ..guard import clip_to_range
 from ..models import TROSSEN_REST_JOINTS
@@ -56,10 +56,6 @@ _COMPLAIN_EVERY_S = 5.0
 # travels toward the hands of the operator, so it travels slower than a move of a follower.
 TRAVEL_PEAK_SPEED = 0.5
 TRAVEL_PEAK_ACCEL = 1.0
-# A leader is at rest when each joint is this near to rest
-REST_TOLERANCE_RAD = 0.05
-# The time that the exit waits for the travel to rest, past the time of the travel
-REST_MARGIN_S = 2.0
 
 
 def _configure(driver: trossen_arm.TrossenArmDriver, ip: IPv4Address, timeout_s: float) -> None:
@@ -98,6 +94,7 @@ class TrossenLeader:
         gripper_friction_constant: float | None = None,
         connect: Callable[[IPv4Address], trossen_arm.TrossenArmDriver] = _connect,
         hz: float = _HZ,
+        rest_check: RestCheck = DEFAULT_REST_CHECK,
     ):
         """
         :param ip: Address of the controller of the leader arm.
@@ -105,11 +102,13 @@ class TrossenLeader:
             cancels. None keeps the value of the arm. Too large, and the trigger moves by itself.
         :param connect: ``ip -> TrossenArmDriver`` factory. A test injects its own.
         :param hz: The read rate.
+        :param rest_check: How the arm checks its travel to rest.
         """
         self._ip = ip
         self._friction = gripper_friction_constant
         self._connect = connect
         self._period_s = 1.0 / hz
+        self._rest_check = rest_check
         self._reading: LeaderReading | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -159,42 +158,15 @@ class TrossenLeader:
     def __exit__(self, *exc: object) -> None:
         self._exits.close()
 
+    def travel_started(self) -> bool:
+        return self._applied is self._asked
+
+    def travel_ends(self) -> float:
+        return self._travel_ends
+
     def rest(self) -> RestOutcome:
-        """Drive the arm to rest, and wait for the end of that travel and a reading at rest after it. Wait at most
-        ``REST_MARGIN_S`` past the end of the running travel for the rest travel to start, and past its end for the
-        reading."""
-        if self._reading is None:
-            logger.error(f'The leader at {self._ip} gave no reading, so it does not travel to rest')
-            return RestOutcome.NOT_AT_REST
-        self.travel_to(TROSSEN_REST_JOINTS)
-        asked = self._asked
-        deadline = max(time.monotonic(), self._travel_ends) + REST_MARGIN_S
-        while self._applied is not asked and time.monotonic() < deadline:
-            time.sleep(self._period_s)
-        if self._applied is not asked:
-            logger.error(f'The leader at {self._ip} did not start its travel to rest, and it can fall when idle')
-            return RestOutcome.NOT_AT_REST
-        deadline = self._travel_ends + REST_MARGIN_S
-        while not self._rested_after(self._travel_ends) and time.monotonic() < deadline:
-            time.sleep(self._period_s)
-        if not self._rested_after(self._travel_ends):
-            gap = self._rest_gap()
-            logger.error(f'The leader at {self._ip} is {gap:.2f} rad from rest, and it can fall when it goes idle')
-            return RestOutcome.NOT_AT_REST
-        logger.info(f'The leader at {self._ip} is at rest')
-        return RestOutcome.AT_REST
-
-    def _rested_after(self, instant: float) -> bool:
-        """Whether a reading taken after the `time.monotonic()` ``instant`` is at rest."""
-        reading = self._reading
-        assert reading is not None
-        return reading.taken_ns >= instant * 1e9 and self._rest_gap() <= REST_TOLERANCE_RAD
-
-    def _rest_gap(self) -> float:
-        """The largest joint distance in radians of the last reading from rest."""
-        reading = self._reading
-        assert reading is not None
-        return float(np.max(np.abs(reading.joints - TROSSEN_REST_JOINTS)))
+        """Drive the arm to rest, and wait for it (`travel_to_rest`)."""
+        return travel_to_rest(self, f'The leader at {self._ip}', TROSSEN_REST_JOINTS, self._rest_check, self._period_s)
 
     def _join(self) -> None:
         self._stop.set()

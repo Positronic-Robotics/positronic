@@ -13,7 +13,7 @@ from positronic.drivers.roboarm.models import TROSSEN_REST_JOINTS
 from positronic.drivers.roboarm.trossen import leader as leader_module
 from positronic.drivers.roboarm.trossen.leader import TRAVEL_PEAK_ACCEL, TRAVEL_PEAK_SPEED, TrossenLeader
 from positronic.drivers.roboarm.trossen.pace import MIN_MOVE_TIME_S
-from positronic.teleop.leader import LeaderReading, RestOutcome
+from positronic.teleop.leader import LeaderReading, RestCheck, RestOutcome
 
 HZ = 500
 JOINTS = np.array([0.1, 0.9, 0.7, 0.0, -0.2, 0.3])
@@ -284,10 +284,9 @@ def test_the_exit_drives_the_leader_to_rest_before_it_sets_the_arm_idle(caplog: 
 def test_a_leader_that_does_not_come_to_rest_goes_idle_after_the_travel_time_and_says_that_it_can_fall(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
-    monkeypatch.setattr(leader_module, 'REST_MARGIN_S', 0.1)
     arm = FakeLeader()
     arm.positions, arm.arrives = np.append(np.full(6, 0.2), OPEN_M), False
-    with _leader(arm) as leader:
+    with _leader(arm, rest_check=RestCheck(margin_s=0.1)) as leader:
         _until(lambda: leader.reading() is not None)
         started = time.monotonic()
         assert leader.rest() is RestOutcome.NOT_AT_REST
@@ -299,26 +298,24 @@ def test_a_leader_that_does_not_come_to_rest_goes_idle_after_the_travel_time_and
 
 
 def test_a_rest_during_a_travel_that_passes_rest_waits_for_its_own_travel(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(leader_module, 'REST_MARGIN_S', 0.1)
     arm = FakeLeader()
     arm.positions, arm.glides = np.append(TROSSEN_REST_JOINTS, OPEN_M), True
-    with _leader(arm) as leader:
+    with _leader(arm, rest_check=RestCheck(margin_s=0.1)) as leader:
         _until(lambda: leader.reading() is not None)
         leader.travel_to(TROSSEN_REST_JOINTS + 1.0)
         _until(lambda: len(arm.travels) == 1)
         assert leader.rest() is RestOutcome.AT_REST
         assert len(arm.travels) == 2, 'the rest travel ran'
-        assert np.max(np.abs(_reading(leader).joints - TROSSEN_REST_JOINTS)) <= leader_module.REST_TOLERANCE_RAD
+        assert np.max(np.abs(_reading(leader).joints - TROSSEN_REST_JOINTS)) <= RestCheck().tolerance_rad
 
 
 def test_a_rest_waits_for_the_time_of_its_own_travel_from_where_the_running_travel_ends(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(leader_module, 'REST_MARGIN_S', 0.1)
     monkeypatch.setattr(leader_module, 'TRAVEL_PEAK_SPEED', 1.0)
     arm = FakeLeader()
     arm.positions, arm.glides = np.append(TROSSEN_REST_JOINTS + 0.1, OPEN_M), True
-    with _leader(arm) as leader:
+    with _leader(arm, rest_check=RestCheck(margin_s=0.1)) as leader:
         _until(lambda: leader.reading() is not None)
         leader.travel_to(TROSSEN_REST_JOINTS + 1.5)
         _until(lambda: len(arm.travels) == 1)

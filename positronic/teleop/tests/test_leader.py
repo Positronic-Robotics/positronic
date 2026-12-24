@@ -1,7 +1,9 @@
+import time
+
 import numpy as np
 import pytest
 
-from positronic.teleop.leader import KeyClutch, LeaderFollow
+from positronic.teleop.leader import KeyClutch, LeaderFollow, LeaderReading, RestCheck, RestOutcome, travel_to_rest
 
 FOLLOWER = np.array([0.0, 0.5, -0.5, 0.0, 0.2, 0.0])
 
@@ -68,3 +70,42 @@ def test_a_key_clutch_holds_after_its_delay_and_the_next_press_releases_it_also_
 def test_a_key_delay_that_is_not_finite_and_nonnegative_is_refused(delay_sec: float):
     with pytest.raises(ValueError, match='delay_sec'):
         KeyClutch(delay_sec)
+
+
+class _Traveller:
+    """A leader arm that stops ``offset`` rad from each target, at once."""
+
+    def __init__(self, offset: float):
+        self.offset = offset
+        self.joints = np.zeros(6)
+        self.travels: list[np.ndarray | None] = []
+
+    def reading(self) -> LeaderReading:
+        return LeaderReading(self.joints, 0.0, time.monotonic_ns())
+
+    def travel_to(self, joints: np.ndarray | None) -> None:
+        self.travels.append(joints)
+        if joints is not None:
+            self.joints = joints + self.offset
+
+    def travel_started(self) -> bool:
+        return True
+
+    def travel_ends(self) -> float:
+        return time.monotonic()
+
+
+@pytest.mark.parametrize(('tolerance_rad', 'outcome'), [(0.2, RestOutcome.AT_REST), (0.05, RestOutcome.NOT_AT_REST)])
+def test_a_leader_is_at_rest_within_the_tolerance_of_its_rest_check(tolerance_rad: float, outcome: RestOutcome):
+    leader = _Traveller(offset=0.1)
+    check = RestCheck(tolerance_rad=tolerance_rad, margin_s=0.05)
+    assert travel_to_rest(leader, 'The leader', FOLLOWER, check, poll_s=0.001) is outcome
+    assert len(leader.travels) == 1
+
+
+@pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
+def test_a_rest_check_that_is_not_finite_and_positive_is_refused(value: float):
+    with pytest.raises(ValueError):
+        RestCheck(tolerance_rad=value)
+    with pytest.raises(ValueError):
+        RestCheck(margin_s=value)
