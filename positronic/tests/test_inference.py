@@ -39,6 +39,7 @@ from positronic.inference import KeyboardOperator, RepeatedTrials, real, stats, 
 from positronic.policy import Policy
 from positronic.policy.base import Step
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.keys import OBS
 from positronic.tests.testing_coutils import drive_scheduler, scripted_driver
 from positronic.tests.testing_inference import (
     ARM_STOPPED_SHORT,
@@ -68,7 +69,7 @@ class _IdlePolicy(Policy):
             obs = yield
             while True:
                 self.observations.append(obs)
-                obs = yield Step({}, runtime.time_ns + 100_000_000)
+                obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
         finally:
             self.closed = True
 
@@ -237,7 +238,7 @@ class _MarkingPolicy(Policy):
         frames_seen: set[bytes] = set()
         while True:
             snapshots = [(value, value.copy()) for value in obs.values() if isinstance(value, np.ndarray)]
-            obs = yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
             for value, snapshot in snapshots:
                 np.testing.assert_array_equal(value, snapshot)
             steps += 1

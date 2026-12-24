@@ -103,18 +103,6 @@ class Runtime(ABC):
 
     @property
     @abstractmethod
-    def time_ns(self) -> int:
-        """The current time in nanoseconds."""
-        pass
-
-    @property
-    @abstractmethod
-    def tick(self) -> int:
-        """The current tick number."""
-        pass
-
-    @property
-    @abstractmethod
     def observed_ns(self) -> int | None:
         """The capture time of the observation that the next submitted call uses, on this runtime's clock.
 

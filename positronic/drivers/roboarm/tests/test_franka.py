@@ -35,6 +35,7 @@ from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, PolicyEnd, PolicyRun, Runtime, Step
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.keys import OBS
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -903,7 +904,7 @@ def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inp
             observation = yield
             for request in self.moves:
                 assert REQUESTED_JOINTS not in observation
-                observation = yield Step({keys.ROBOT_COMMAND: request}, runtime.time_ns + 20_000_000)
+                observation = yield Step({keys.ROBOT_COMMAND: request}, observation[OBS.TIME_NS] + 20_000_000)
             return PolicyEnd.COMPLETE
 
     with pimm.World(virtual_time=True) as world:
