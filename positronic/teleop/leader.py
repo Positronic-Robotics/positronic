@@ -99,6 +99,8 @@ def travel_to_rest(
         return RestOutcome.NOT_AT_REST
     ends = leader.travel_ends()
     while True:
+        # A travel that starts again, as after a reconnect, ends later
+        ends = max(ends, leader.travel_ends())
         reading = leader.reading()
         assert reading is not None
         gap = float(np.max(np.abs(reading.joints - rest)))

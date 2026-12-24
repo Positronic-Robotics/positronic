@@ -1,3 +1,4 @@
+import math
 import time
 
 import numpy as np
@@ -79,12 +80,14 @@ class _Traveller:
         self.offset = offset
         self.joints = np.zeros(6)
         self.travels: list[np.ndarray | None] = []
+        self.ends = -math.inf
 
     def reading(self) -> LeaderReading:
         return LeaderReading(self.joints, 0.0, time.monotonic_ns())
 
     def travel_to(self, joints: np.ndarray | None) -> None:
         self.travels.append(joints)
+        self.ends = time.monotonic()
         if joints is not None:
             self.joints = joints + self.offset
 
@@ -92,7 +95,7 @@ class _Traveller:
         return True
 
     def travel_ends(self) -> float:
-        return time.monotonic()
+        return self.ends
 
 
 @pytest.mark.parametrize(('tolerance_rad', 'outcome'), [(0.2, RestOutcome.AT_REST), (0.05, RestOutcome.NOT_AT_REST)])
@@ -101,6 +104,47 @@ def test_a_leader_is_at_rest_within_the_tolerance_of_its_rest_check(tolerance_ra
     check = RestCheck(tolerance_rad=tolerance_rad, margin_s=0.05)
     assert travel_to_rest(leader, 'The leader', FOLLOWER, check, poll_s=0.001) is outcome
     assert len(leader.travels) == 1
+
+
+class _RestartedTraveller:
+    """A leader arm whose link drops 10 ms into its travel to rest. The link comes back ``restart_s`` after the ask, and
+    the travel starts again and reaches rest ``travel_s`` later."""
+
+    def __init__(self, restart_s: float, travel_s: float):
+        self.restart_s = restart_s
+        self.travel_s = travel_s
+        self.rest: np.ndarray | None = None
+        self.asked_at = math.inf
+
+    def _since_ask(self) -> float:
+        return time.monotonic() - self.asked_at
+
+    def reading(self) -> LeaderReading:
+        if self.rest is None:
+            return LeaderReading(np.zeros(6), 0.0, time.monotonic_ns())
+        at_rest = self._since_ask() >= self.restart_s + self.travel_s
+        return LeaderReading(self.rest if at_rest else self.rest + 0.5, 0.0, time.monotonic_ns())
+
+    def travel_to(self, joints: np.ndarray | None) -> None:
+        self.rest = joints
+        self.asked_at = time.monotonic()
+
+    def travel_started(self) -> bool:
+        return not 0.01 <= self._since_ask() < self.restart_s
+
+    def travel_ends(self) -> float:
+        since = self._since_ask()
+        if since < 0.01:
+            return self.asked_at + 0.02
+        if since < self.restart_s:
+            return -math.inf
+        return self.asked_at + self.restart_s + self.travel_s
+
+
+def test_a_leader_whose_travel_to_rest_starts_again_is_at_rest_at_the_end_of_the_new_travel():
+    leader = _RestartedTraveller(restart_s=0.05, travel_s=0.2)
+    check = RestCheck(margin_s=0.1)
+    assert travel_to_rest(leader, 'The leader', FOLLOWER, check, poll_s=0.001) is RestOutcome.AT_REST
 
 
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
