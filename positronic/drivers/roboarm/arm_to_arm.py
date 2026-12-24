@@ -66,16 +66,6 @@ class ArmPose:
     parked: bool = False  # the arm parked and let go, so this pose stands until a newer one comes
 
 
-def _rows(capsules: Sequence['sk.WorldCapsule']) -> np.ndarray:
-    return np.array([[*c.a, *c.b, c.radius] for c in capsules], dtype=np.float64).reshape(-1, 7)
-
-
-def _body(rows: np.ndarray) -> list['sk.WorldCapsule']:
-    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-    return [sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in rows]
-
-
 @dataclass(frozen=True)
 class ArmParts:
     """The parts of one arm: its model, and the indices of the fingers in the bodies of the model."""
@@ -100,13 +90,25 @@ class GapChecks:
             for bodies in (rigid, finger)
         )
 
+    @staticmethod
+    def _rows(capsules: Sequence['sk.WorldCapsule']) -> np.ndarray:
+        return np.array([[*c.a, *c.b, c.radius] for c in capsules], dtype=np.float64).reshape(-1, 7)
+
     def at(self, joints: np.ndarray) -> PartCapsules:
-        return PartCapsules(_rows(self._rigid.capsules_at(joints)), _rows(self._fingers.capsules_at(joints)))
+        rigid, fingers = (self._rows(guard.capsules_at(joints)) for guard in (self._rigid, self._fingers))
+        return PartCapsules(rigid, fingers)
+
+    @staticmethod
+    def _bodies(rows: np.ndarray) -> list['sk.WorldCapsule']:
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        return [sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in rows]
 
     def clear_step(self, starts: Sequence[np.ndarray], step: np.ndarray, others: Sequence[PartCapsules]) -> np.ndarray:
         """``step``, or the part of it, with one slide, that each check lets through from each of ``starts``. A pair
         nearer than the gap may only stay or go apart."""
-        rigid, fingers = [_body(other.rigid) for other in others], [_body(other.fingers) for other in others]
+        rigid = [self._bodies(other.rigid) for other in others]
+        fingers = [self._bodies(other.fingers) for other in others]
         for start in starts:
             for guard, bodies in ((self._rigid, [*rigid, *fingers]), (self._fingers, rigid)):
                 clip = guard.clip(start, start + step, bodies)
@@ -178,7 +180,8 @@ class ArmToArmGuard:
         if message is None or message.data is self._pose:
             return
         pose, last = message.data, self._pose
-        if last is not None and pose.at <= last.at:
+        # A clock that stands still between two events gives the pose of a park the time of the pose before it
+        if last is not None and (pose.at, pose.parked) <= (last.at, last.parked):
             return
         if self._other_rest is None or np.max(np.abs(pose.sent.rigid - self._other_rest)) > self._REST_M:
             self._other_moved_at, self._other_rest = pose.at, pose.sent.rigid

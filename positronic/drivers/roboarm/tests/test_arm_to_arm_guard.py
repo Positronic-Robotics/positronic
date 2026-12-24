@@ -351,6 +351,18 @@ def test_the_pose_of_a_parked_arm_stands_after_the_arm_goes():
     assert arms.nearest().gap_m == pytest.approx(GAP_M, abs=1e-3)
 
 
+def test_an_arm_takes_the_parked_pose_that_the_other_arm_sends_at_the_time_of_its_last_pose():
+    """A virtual clock stands still between two events, so the two poses can carry one time."""
+    arms = _Pair()
+    left, right = arms.arms
+    left.tick()
+    assert not right.guard.silent  # it took the pose before the park
+    left.guard.send_parked_pose()
+    assert not right.guard.silent
+    arms.clock.advance(2 * right.guard.shared.silent_s)
+    assert not right.guard.silent
+
+
 @pytest.mark.parametrize('heard', [True, False])
 def test_the_last_park_goes_past_a_silent_arm_but_not_through_its_last_pose(heard: bool):
     arms = _Pair(IN_THE_WAY)
