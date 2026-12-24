@@ -16,11 +16,12 @@ import numpy as np
 from opentelemetry.trace import Span
 
 import pimm
+from pimm.shared_memory import NumpySMAdapter
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD, emission_time
 from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import EpisodeWriter
-from positronic.dataset.serializers import Serializer, expand_suffixed
+from positronic.dataset.serializers import Serializer, Serializers, expand_suffixed
 from positronic.drivers.camera import CAMERAS, CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import (
@@ -523,14 +524,14 @@ class Harness(pimm.ControlSystem):
     episode answered does not end it. The answer of the call carries the terminal payload, or the error that failed the
     episode. The caller decides whether that error ends the run. Between episodes, manual commands pass through. Before
     each episode the harness asks every device to be ready, then prepares what the task names. A device that answers
-    ready with an error fails the episode before it starts. A ``pimm.SignalError`` on an observation fails the episode
-    before the policy reads that value, except a ``DeviceFault`` of a kind in ``_ENDING_FAULTS``: ``FaultKind.E_STOP``
-    or ``FaultKind.OVERHEAT``. The harness keeps the first one that a step or a sample of the record reads, and ends the
-    episode at that read, before a ``done``, the deadline and the error of another device. After that read it does not
-    call the policy, and it sends no command. The answer is the payload of that kind in ``_ENDING_FAULTS``, the record
-    stays, and the harness does not move the rig back. Between episodes the harness repairs a device in error
-    (``_ready_devices_in_error``). ``between_episodes`` is False from the ready call of an episode until the harness
-    answers the call, and True after.
+    ready with an error fails the episode before it starts, except a camera that the embodiment does not observe. A
+    ``pimm.SignalError`` on an observation fails the episode before the policy reads that value, except a
+    ``DeviceFault`` of a kind in ``_ENDING_FAULTS``: ``FaultKind.E_STOP`` or ``FaultKind.OVERHEAT``. The harness keeps
+    the first one that a step or a sample of the record reads, and ends the episode at that read, before a ``done``, the
+    deadline and the error of another device. After that read it does not call the policy, and it sends no command. The
+    answer is the payload of that kind in ``_ENDING_FAULTS``, the record stays, and the harness does not move the rig
+    back. Between episodes the harness repairs a device in error (``_ready_devices_in_error``). ``between_episodes`` is
+    False from the ready call of an episode until the harness answers the call, and True after.
     """
 
     def __init__(
@@ -610,11 +611,25 @@ class Harness(pimm.ControlSystem):
             answer.result()
 
     def _ready_devices(self, should_stop: pimm.SignalReceiver) -> pimm.Run[None]:
-        """Ask every device to be ready and wait for the answers. Raise the first error that a device answers."""
-        yield from self._wait(should_stop, pimm.calls.all_of([ready(None) for ready in self.ready.values()]))
+        """Ask every device to be ready and wait for all the answers. Raise the first error that a device answers, and
+        log the error of a camera that the embodiment does not observe."""
+        first_error = None
+        answers = {name: ready(None) for name, ready in self.ready.items()}
+        for name, answer in answers.items():
+            # rules-allow: swallowed-error — the policy does not read this camera, so the episode runs without it.
+            try:
+                yield from self._wait(should_stop, answer)
+            except Exception as e:
+                if keys.is_camera(name) and name not in self._embodiment.observations:
+                    logging.error(f'{name} is not ready, and the policy does not observe it: {e}')
+                elif first_error is None:
+                    first_error = e
+        if first_error is not None:
+            raise first_error
 
     def _ready_devices_in_error(self) -> None:
-        """Ask each device whose observation of the same name carries a ``pimm.SignalError`` to be ready.
+        """Ask each device whose observation or privileged input of the same name carries a ``pimm.SignalError`` to be
+        ready.
 
         Log the error of a device that does not repair. The next call finds its error and asks again.
         """
@@ -627,8 +642,13 @@ class Harness(pimm.ControlSystem):
                 answer.result()
             except Exception as e:
                 logging.error(f'{name} is not ready after the harness asked: {e}')
-        for name in (self.ready.keys() & self._embodiment.observations.keys()) - self._repairs.keys():
-            message = self.observations[name].read()
+        for name in self.ready.keys() - self._repairs.keys():
+            if name in self._embodiment.observations:
+                message = self.observations[name].read()
+            elif name in self.privileged:
+                message = self.privileged[name].read()
+            else:
+                continue
             if message is not None and isinstance(message.data, pimm.SignalError):
                 logging.warning(f'{name} sends an error, so the harness asks it to be ready: {message.data}')
                 self._repairs[name] = self.ready[name](None)
@@ -815,7 +835,9 @@ class Harness(pimm.ControlSystem):
         if (since_ns := self._privileged_fault_since_ns.pop(name, None)) is not None:
             self._privileged_fault_ns[name] = self._privileged_fault_ns.get(name, 0) + now_ns - since_ns
         if is_new_sample:
-            self._convert_and_record(name, message, None, timing=timing)
+            is_frame = keys.camera_of(name) is not None and isinstance(message.data, NumpySMAdapter)
+            serializer = Serializers.camera_images if is_frame else None
+            self._convert_and_record(name, message, serializer, timing=timing)
 
     def _sample(
         self,
@@ -864,8 +886,8 @@ class Harness(pimm.ControlSystem):
         Put each signal's read and conversion durations into ``step_ms``.
         Record the latest instruction for this episode when a returned observation uses it for the first time.
         Add the workspace box of each arm that holds one, keyed by its joint signal. It is not a recorded signal.
-        Add the meta of each camera of the statics under its camera meta key (``keys.camera_meta_of``). It is not a
-        recorded signal either.
+        Add the meta of each observed camera of the statics under its camera meta key (``keys.camera_meta_of``). It is
+        not a recorded signal either.
         """
         if (instruction := pimm.value_updated(self.instruction)) is not None:
             self._instruction = instruction
@@ -895,7 +917,8 @@ class Harness(pimm.ControlSystem):
         if (bounds := self._arm_statics().get(WORKSPACE_BOUNDS)) is not None:
             inputs[WORKSPACE_BOUNDS] = bounds
         for image, meta in self._statics().get(CAMERAS, {}).items():
-            inputs[keys.camera_meta_of(image)] = meta
+            if image in self._embodiment.observations:
+                inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
 
     def _step(
