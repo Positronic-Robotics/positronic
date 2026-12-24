@@ -514,6 +514,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._rest = SetpointRest()
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
+        self._command_rate = chain_log.CommandRate(link)
         self._stream = stream
         self._motion = motion
         self._obstacles = obstacles
@@ -669,6 +670,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), grip, from_servo)
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
+        self._command_rate.sent(sent_at)
         self._follow = None
         # A move, a hold and a park end at rest
         self._joint_stream = None
