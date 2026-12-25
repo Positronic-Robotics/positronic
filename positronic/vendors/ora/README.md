@@ -147,3 +147,24 @@ uv run --locked python -m positronic.vendors.ora.server abc_sim --model.url=ws:/
 `abc_sim` and `yam` set the default rig. The load waits for the model server and the kinematics, then runs one warm-up
 episode for each rig, so the model server has seen the camera shapes of each rig. A model server with fixed camera
 shapes accepts only the rig of those shapes, and the load fails.
+
+## Docker image
+
+[`docker/Dockerfile.serve-ora`](../../../docker/Dockerfile.serve-ora) builds a policy image that serves on `:8000` with
+no arguments and no network. It holds Ora's code and engine environment, the mixed-precision checkpoint (NVFP4 and FP8)
+with its drafter, and this adapter. [`docker/serve_ora.sh`](../../../docker/serve_ora.sh) starts Ora's model server on
+loopback, then the `yam` command. The session query sets another rig, for example `?rig=abc_sim`. Arguments after the
+image name go to the `yam` command.
+
+The image needs a Blackwell GPU. Ora's engine compiles its GPU kernels at the first start on a type of card, which
+takes about 15 minutes. To put the kernels in the image, start a first build once on the card, copy the kernels out of
+the container, and build again:
+
+```bash
+make -C docker build-serve-ora
+docker run -d --name ora --gpus all -p 8000:8000 <registry>/ora-yam:local   # wait until a session opens
+docker cp ora:/opt/ora-home/.cache/sglang <dir>
+make -C docker push-serve-ora ORA_KERNELS=<dir>
+```
+
+`make -C docker push-serve-ora` pushes the image to the private registry, as `ora-yam`.
