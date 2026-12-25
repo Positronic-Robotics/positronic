@@ -44,6 +44,8 @@ from .service import Button, Event, Phase, TeleopService
 logger = logging.getLogger(__name__)
 
 _STATE_POLL_SEC = 0.05
+# A camera gap changes the prompt and cancels the hold for Complete.
+_COMPLETE_HOLDS = 3
 
 
 def _buttons(*down: Button) -> tuple[float, ...]:
@@ -269,6 +271,31 @@ def _press_until(
             return state
 
 
+def _complete(page: _Page, hand: _Hand, response_sec: float) -> None:
+    """Hold B until the trial ends. A new prompt cancels the hold, so hold again with that prompt."""
+    for _ in range(_COMPLETE_HOLDS):
+        prompt = page.state()
+        if prompt.phase is not Phase.RUNNING:
+            return
+        if prompt.hold_sec is None:
+            raise RuntimeError('The page must show how long to hold Complete. Update the teleop service.')
+        view = prompt.button_view
+        hand.hold_complete(prompt)
+        try:
+            state = page.until(
+                lambda state, view=view: state.phase is not Phase.RUNNING or state.button_view != view,
+                within=prompt.hold_sec + response_sec,
+            )
+        finally:
+            hand.release()
+        time.sleep(hand.hold_sec)
+        if state is None:
+            break
+        if state.phase is not Phase.RUNNING:
+            return
+    raise TimeoutError('The trial did not end during the completion hold')
+
+
 def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> None:
     def awaits_ready(state: PageState) -> bool:
         if state.leader_takeover or state.takeover is not None or state.paused is not None:
@@ -297,12 +324,7 @@ def _trial(page: _Page, hand: _Hand, trial_sec: float, response_sec: float) -> N
         return
     hand.motion = (time.monotonic(), trial_sec)
     if page.until(lambda state: state.phase is not Phase.RUNNING, within=trial_sec) is None:
-        hand.hold_complete(clutch)
-        try:
-            page.until(lambda state: state.phase is not Phase.RUNNING)
-        finally:
-            hand.release()
-        time.sleep(hand.hold_sec)
+        _complete(page, hand, response_sec)
     hand.motion = None
 
 

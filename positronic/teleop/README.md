@@ -145,7 +145,8 @@ Wait for the new controls before pressing again. The headset uses the prompt on 
 The phone in pose mode uses the prompt above the buttons. A press on the previous prompt cannot approve
 a new request, start the next trial or hand back. Keep the whole headset panel in view. Wait for the live controls after
 the waiting screen. If the panel is clipped, recenter it. If the service cannot match the video frame to a prompt,
-wait for live video before trying again. You can still hold the stick to give up.
+wait for live video before trying again. If the arm follows your hand, you can still press **A** once to pause it.
+You need a live prompt to resume. You can always hold the stick to give up.
 
 The headset shows who controls the arm. The rig can hold a command at a switch.
 During a pause, the manager keeps sending the fixed target and marks the steps with `policy.manager.hold`.
@@ -359,7 +360,7 @@ the client stack. It carries two fields:
 The headset and touch video show the request. On the headset, use the buttons in the controls table.
 On touch, wait for a new camera image with the request. Tap **Complete** for Yes or **Give up** for No.
 In phone pose mode, read the question in the station window. Check that its number matches the number on the phone.
-Keep the question in view to enable **Yes** and **No**. If the station stops updating, you can still hold **Give up**.
+Keep the question in view to enable **Yes** and **No**. If the station stops updating, you can still tap **Pause** or hold **Give up**.
 An earlier press cannot answer the request, even if you hold the button.
 
 The example below uses `--policy=.dagger` in MuJoCo with an ordinary helper session.

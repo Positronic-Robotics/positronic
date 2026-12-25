@@ -1124,10 +1124,9 @@ class TeleopService:
                     ):
                         continue
                     if Control.CLUTCH in unseen:
-                        # An ordinary controller can still release its arm with no video.
+                        # A press can stop a moving arm with no live prompt. It cannot start one.
                         if (
                             self._trial_input.uses_leaders
-                            or self._takeover
                             or controller in self._clutched
                             or not any(
                                 tracker.on and ARM_CONTROLLERS[arm] == controller

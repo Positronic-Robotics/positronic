@@ -253,7 +253,7 @@
           const approval = !touch && tap === CONFIRM_TAP.yes;
           const waitingForStation = approval && !state[STATE_FIELD.buttonView];
           configs.trial.el.disabled = waitingForStation;
-          if (waitingForStation && (!control || correction)) configs.control.el.disabled = true;
+          if (waitingForStation && !control) configs.control.el.disabled = true;
           // Keep the previous action until the new text has had a paint. Touch uses the video frame.
           if (!touch) requestAnimationFrame(() => requestAnimationFrame(() => {
             if (drawing !== state || document.hidden) return;

@@ -11,7 +11,7 @@ import time
 import types
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -5701,6 +5701,43 @@ def test_the_scripted_headset_waits_for_the_first_robot_frame_after_ready(servic
     assert presses == [(0, 0), (1, 0), (0, 0), (0, 0)] + ([] if ended else [(0, 1)])
 
 
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize('change', ['before the hold', 'during the hold', 'never ends'])
+def test_the_scripted_headset_completes_with_the_current_prompt_or_stops(monkeypatch: pytest.MonkeyPatch, change: str):
+    clock = _FakeTime()
+    monkeypatch.setattr(scripted_headset, 'time', clock)
+    hand = scripted_headset._Hand(cast(Any, None), 72, 30, 0.1, 0.02, 8)
+    state = command.PageState(Phase.READY_WAIT, False, hold_sec=0.2, button_view=1)
+    holds: list[int | None] = []
+
+    def page_state(request: httpx.Request) -> httpx.Response:
+        nonlocal state
+        views = hand._signal.buttons.press_views
+        if state.phase is Phase.READY_WAIT and hand.buttons[Button.B]:
+            state = replace(state, phase=Phase.RUNNING, button_view=2)
+        elif hand.buttons[Button.A]:
+            state = replace(state, control=True)
+        elif state.control and hand.buttons[Button.B]:
+            assert views is not None
+            if not holds or holds[-1] != views[Button.B]:
+                holds.append(views[Button.B])
+            if change == 'during the hold' and state.button_view == 2:
+                state = replace(state, button_view=3)
+            elif change != 'never ends' and views[Button.B] == state.button_view:
+                state = replace(state, phase=Phase.ENDED)
+        elif state.control and change == 'before the hold':
+            state = replace(state, button_view=3)
+        assert clock.now < 60, 'The scripted headset waits with no limit'
+        return httpx.Response(200, json=state.to_json())
+
+    with httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(page_state)) as client:
+        page = scripted_headset._Page(client, hand, strict=False)
+        with pytest.raises(TimeoutError, match='did not end') if change == 'never ends' else nullcontext():
+            scripted_headset._trial(page, hand, trial_sec=0.5, response_sec=2)
+    assert holds == {'before the hold': [3], 'during the hold': [2, 3], 'never ends': [2]}[change]
+    assert not any(hand.buttons)
+
+
 @pytest.mark.timeout(30)
 def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(service: TeleopService):
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
@@ -6358,6 +6395,10 @@ def test_phone_pose_controls_distinguish_a_pause_an_approval_and_a_handback():
         const cancelled = sent.slice(delivered);
         const pending = await show({confirm_tap: 'yes', button_view: 0});
         if (!get('btnB').disabled || get('btnCancel').disabled) throw new Error(pending);
+        if (!get('btnA').disabled) throw new Error('Resume needs the station prompt');
+        const moving = await show({control: true, paused: false});
+        if (get('btnA').disabled || !get('btnB').disabled) throw new Error(moving);
+        await show({control: false, paused: true});
         const approval = await show({button_view: 3});
         if (get('btnB').disabled) throw new Error(approval);
         const leader = await show({paused: null, confirm_tap: 'hand_back'});
@@ -9670,6 +9711,49 @@ def test_a_stale_stereo_pair_cannot_approve_a_request_while_the_mono_camera_upda
         assert first != service.view().button_view == service.state().button_view
         _take(service, _buttons(presses={Button.B: 3}))
         assert ANSWER in connection.frame(request)
+
+
+@pytest.mark.parametrize('shown', [None, 0, -1])
+def test_a_press_with_no_live_prompt_pauses_a_moving_arm_but_cannot_resume_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], shown: int | None
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+
+    def press(button: Button, count: int) -> None:
+        view = service.state().button_view - 1 if shown == -1 else shown
+        sample = _buttons(presses={Button.A: count, Button.B: 1 + (button is Button.B)})
+        _take(service, replace(sample, press_views=(view,) * len(sample.values)))
+
+    press(Button.A, 1)
+    assert connection.frame(FRAME_REQUEST) == {}, 'A press with no prompt took over'
+    _take(service, _buttons(presses={Button.A: 2, Button.B: 1}))
+    assert HOLD not in connection.frame(FRAME_REQUEST)
+    assert service.state().control
+    # Two presses between two frames must not pause and resume.
+    press(Button.A, 3)
+    press(Button.A, 4)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    press(Button.A, 5)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True, 'A press with no prompt resumed the correction'
+    press(Button.B, 5)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True, 'A press with no prompt handed back'
+    connection.close()
+
+
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
+def test_a_phone_pose_press_pauses_while_the_station_does_not_show_the_approval(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    request = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert HOLD not in connection.frame(request)
+    assert service.page_snapshot()[0].button_view == 0
+    for count in (2, 3):
+        _take(service, _buttons(presses={Button.A: count, Button.B: count}))
+        paused = connection.frame(request)
+        assert paused[HOLD] is True and ANSWER not in paused
+    connection.close()
 
 
 def test_a_stopped_touch_camera_needs_a_new_image_to_answer(
