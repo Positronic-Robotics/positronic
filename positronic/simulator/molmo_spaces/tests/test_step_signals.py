@@ -15,6 +15,7 @@ from positronic.simulator.molmo_spaces import mapping
 
 _MOLMO_DIR = Path(__file__).parents[1]
 _SERVER_DIR = _MOLMO_DIR.parent / 'env_server'
+_ARM_MODULES_DIR = _MOLMO_DIR.parents[1] / 'drivers' / 'roboarm' / 'standalone'
 
 
 def _load(name: str, path: Path) -> types.ModuleType:
@@ -41,7 +42,8 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     _stub('mujoco.cgl', cgl=cgl)
 
     # Register every isolated helper module via monkeypatch so none leak across tests.
-    for name in ('protocol', 'arm_action', 'motion_guard', 'mujoco_state', 'server'):
+    monkeypatch.setitem(sys.modules, 'motion_guard', _load('motion_guard', _ARM_MODULES_DIR / 'motion_guard.py'))
+    for name in ('protocol', 'arm_action', 'fr3_motion', 'motion_fault', 'mujoco_state', 'server'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('mapping', 'env_hook', 'success_profile'):
         monkeypatch.setitem(sys.modules, name, _load(name, _MOLMO_DIR / f'{name}.py'))
@@ -135,24 +137,10 @@ def _make_step_env(
     env._camera_names = []
     env._control_dt = 0.05
     env._grip = 0.0
-    env._motion_guard = molmo_env_module.motion_guard.MotionGuard(1, molmo_env_module.motion_guard.fr3_speed_limit)
+    env._motion_guard = molmo_env_module.motion_guard.MotionGuard(1, molmo_env_module.fr3_motion.FR3_LIMITS)
     env._fault = None
     env._succeeded = False
     return env
-
-
-def _joint_pos(values: Any) -> dict[str, Any]:
-    return protocol.single_arm_action(
-        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.asarray(values)}, 0.0
-    )
-
-
-def _jerky(env: Any) -> list[dict[str, Any]]:
-    """The slots of the frames of a home target, then two targets that jump 0.5 rad on joint 0."""
-    frames = []
-    for jump in (0.0, 0.5, 0.0):
-        frames.append(env.step({0: _joint_pos(_HOME + np.eye(7, dtype=np.float32)[0] * jump)})[protocol.SLOTS][0])
-    return frames
 
 
 @pytest.mark.parametrize(
@@ -218,6 +206,20 @@ def test_molmo_reset_task_metrics_omits_step_end_flags_and_handles_scalar_reward
     assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(0.0)
     assert f'.{mapping.TASK_METRIC_TERMINATED}' not in metrics
     assert f'.{mapping.TASK_METRIC_TRUNCATED}' not in metrics
+
+
+def _joint_pos(values: Any) -> dict[str, Any]:
+    return protocol.single_arm_action(
+        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.asarray(values)}, 0.0
+    )
+
+
+def _jerky(env: Any) -> list[dict[str, Any]]:
+    """The slots of the frames of a home target, then two targets that jump 0.5 rad on joint 0."""
+    frames = []
+    for jump in (0.0, 0.5, 0.0):
+        frames.append(env.step({0: _joint_pos(_HOME + np.eye(7, dtype=np.float32)[0] * jump)})[protocol.SLOTS][0])
+    return frames
 
 
 def test_molmo_step_ends_the_episode_as_a_failure_at_the_second_target_jump(molmo_env_module: Any) -> None:

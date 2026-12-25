@@ -38,7 +38,9 @@ from typing import Any  # noqa: E402
 
 import arm_action  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
 import env_hook  # noqa: E402 -- positronic-free, on PYTHONPATH
+import fr3_motion  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mapping  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
+import motion_fault  # noqa: E402 -- positronic-free, on PYTHONPATH
 import motion_guard  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mujoco  # noqa: E402
 import mujoco_state  # noqa: E402 -- positronic-free, on PYTHONPATH
@@ -192,7 +194,7 @@ class MolmoSpacesEnv(EnvProtocol):
         self._control_dt: float | None = None
         self._judge: success_profile.Judge | None = None
         self._grip = 0.0  # The last grip, which the arm keeps on a wire grip that is not finite.
-        self._motion_guard = motion_guard.MotionGuard(1, motion_guard.fr3_speed_limit)
+        self._motion_guard = motion_guard.MotionGuard(1, fr3_motion.FR3_LIMITS)
         self._fault: str | None = None  # The fault that ended the active episode.
         self._succeeded = False  # Whether the judge found a success at a step of the active episode.
         self._meta: dict[str, Any] = {}
@@ -472,9 +474,10 @@ class MolmoSpacesEnv(EnvProtocol):
         }
 
     def _motion_fault(self) -> str | None:
-        """The fault of the arm's motion now (``motion_guard.MotionGuard``), or ``None``."""
+        """The fault of the arm's motion now (``motion_fault.motion_faults``), or ``None``."""
         arm = self._robot_view.get_move_group(mapping.MOLMO_ARM_GROUP)
-        (fault,) = self._motion_guard.faults(np.asarray(arm.joint_pos)[None], np.asarray(arm.joint_vel)[None])
+        joint_pos, joint_vel = np.asarray(arm.joint_pos)[None], np.asarray(arm.joint_vel)[None]
+        (fault,) = motion_fault.motion_faults(self._motion_guard, joint_pos, joint_vel)
         return fault
 
     def _measured_arm_q(self) -> np.ndarray:
