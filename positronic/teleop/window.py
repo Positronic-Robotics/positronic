@@ -76,13 +76,13 @@ async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, came
 
 
 def _add_control_route(app: FastAPI, service: TeleopService, keys: bool) -> None:
-    """The window confirms a prompt for a pedal or phone, or sends it with each key press."""
+    """The window confirms a prompt for a pedal or phone, and with ``keys`` it also sends the keys."""
+
+    @app.post('/status')
+    async def report_prompt(button_view: NonNegativeInt, visible: bool = True) -> None:
+        service.report_window_prompt(button_view, visible=visible)
+
     if not keys:
-
-        @app.post('/status')
-        async def report_prompt(button_view: NonNegativeInt, visible: bool = True) -> None:
-            service.report_window_prompt(button_view, visible=visible)
-
         return
 
     @app.post('/keys')
