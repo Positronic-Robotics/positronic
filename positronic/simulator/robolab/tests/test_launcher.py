@@ -39,10 +39,6 @@ class _StubProcess:
         return 0
 
 
-def _python_path(robot_dir: Path) -> list[str]:
-    return [str(launcher._ENV_SERVER_DIR), str(robot_dir), str(Path(motion_guard.__file__).parent)]
-
-
 def _stub_subprocess(monkeypatch, popen) -> None:
     """Replace the ``subprocess`` of ``launcher``: each run succeeds and prints uv 0.13.7, and ``popen`` spawns."""
 
@@ -292,6 +288,10 @@ def test_an_eval_with_an_env_server_drives_that_server_and_launches_none(monkeyp
         trials = ev.tasks()
 
     assert [trial.prepare_args[eval_keys.SCENE][eval_keys.TASK] for trial in trials] == ['BananaInBowlTask']
+
+
+def _python_path(robot_dir: Path) -> list[str]:
+    return [str(launcher._ENV_SERVER_DIR), str(robot_dir), str(Path(motion_guard.__file__).parent)]
 
 
 def test_a_run_that_names_no_robot_serves_the_droid_rig(spawned, spawn_envs):
