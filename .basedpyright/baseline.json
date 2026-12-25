@@ -62184,14 +62184,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 75,
-                    "endColumn": 82,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 56,
                     "endColumn": 63,
                     "lineCount": 1
