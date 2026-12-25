@@ -48,7 +48,7 @@ class _RobolabEnv:
 def droid(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """``droid_env`` loaded with the env server's modules, and stubs for Isaac Lab, RoboLab and ``env``."""
     monkeypatch.setitem(sys.modules, 'motion_guard', _load('motion_guard', _ARM_MODULES_DIR / 'motion_guard.py'))
-    for name in ('protocol', 'arm_action', 'fr3_motion'):
+    for name in ('protocol', 'arm_action', 'fr3_motion', 'motion_fault'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('keys', 'pose_ik', 'task_catalog'):
         monkeypatch.setitem(sys.modules, name, _load(name, _ROBOLAB_DIR / f'{name}.py'))

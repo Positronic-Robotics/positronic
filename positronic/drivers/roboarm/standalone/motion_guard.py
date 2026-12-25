@@ -25,28 +25,28 @@ class JointSpeedCurve:
 
 @dataclass(frozen=True)
 class MotionLimits:
-    """The motion of one arm at which ``MotionGuard`` stops it."""
+    """The motion of one arm for which ``MotionGuard`` gives a reason to stop."""
 
     # The change of one joint target between two successive commands, in rad, above which it is a jump.
     jump_rad: float
-    # The number of jumps of an episode at which the guard stops it.
+    # The number of jumps of an episode at which the guard gives ``TARGET_JUMPS``.
     jumps_to_stop: int
     speed: JointSpeedCurve
-    # The part of the speed limit above which the guard stops an episode.
+    # The part of the speed limit above which the guard gives ``JOINT_SPEED``.
     speed_fraction: float
-    # The joint speed, in rad/s, up to which a joint is still, also where its speed limit is zero.
+    # A joint at or below this speed, in rad/s, is never too fast, even where its speed limit is zero.
     still_rad_s: float
 
 
 class MotionStop(Enum):
-    """Why the guard stops an episode."""
+    """The reason to stop an episode."""
 
     TARGET_JUMPS = 'target_jumps'
     JOINT_SPEED = 'joint_speed'
 
 
 class MotionGuard:
-    """Per slot, the target jumps of its episode, and the reason to stop its motion."""
+    """Per slot, the target jumps of its episode, and the reason to stop its motion. The caller ends the episode."""
 
     def __init__(self, num_slots: int, limits: MotionLimits):
         self._limits = limits

@@ -15,6 +15,7 @@ from typing import Any
 import arm_action  # pyright: ignore[reportMissingImports]
 import fr3_motion  # pyright: ignore[reportMissingImports]
 import keys
+import motion_fault  # pyright: ignore[reportMissingImports]
 import motion_guard  # pyright: ignore[reportMissingImports]
 import numpy as np
 import pose_ik
@@ -115,10 +116,10 @@ class DroidEnv(RobolabEnv):
                 )
 
     def _arm_faults(self) -> list[str | None]:
-        """Per slot, the fault of its arm state, or else the fault of its motion (``fr3_motion.motion_faults``)."""
+        """Per slot, the fault of its arm state, or else the fault of its motion (``motion_fault.motion_faults``)."""
         faults = super()._arm_faults()
         data = self._robot.data
-        motion = fr3_motion.motion_faults(
+        motion = motion_fault.motion_faults(
             self._motion_guard,
             self._measured_q().cpu().numpy(),
             as_torch(data.joint_vel)[:, self._joint_ids].cpu().numpy(),

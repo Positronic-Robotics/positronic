@@ -40,6 +40,7 @@ import arm_action  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
 import env_hook  # noqa: E402 -- positronic-free, on PYTHONPATH
 import fr3_motion  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mapping  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
+import motion_fault  # noqa: E402 -- positronic-free, on PYTHONPATH
 import motion_guard  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mujoco  # noqa: E402
 import mujoco_state  # noqa: E402 -- positronic-free, on PYTHONPATH
@@ -473,10 +474,10 @@ class MolmoSpacesEnv(EnvProtocol):
         }
 
     def _motion_fault(self) -> str | None:
-        """The fault of the arm's motion now (``fr3_motion.motion_faults``), or ``None``."""
+        """The fault of the arm's motion now (``motion_fault.motion_faults``), or ``None``."""
         arm = self._robot_view.get_move_group(mapping.MOLMO_ARM_GROUP)
         joint_pos, joint_vel = np.asarray(arm.joint_pos)[None], np.asarray(arm.joint_vel)[None]
-        (fault,) = fr3_motion.motion_faults(self._motion_guard, joint_pos, joint_vel)
+        (fault,) = motion_fault.motion_faults(self._motion_guard, joint_pos, joint_vel)
         return fault
 
     def _measured_arm_q(self) -> np.ndarray:

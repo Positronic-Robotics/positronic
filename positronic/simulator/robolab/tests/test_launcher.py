@@ -18,6 +18,7 @@ import pytest
 
 from positronic import keys
 from positronic.cfg.eval.sim import robolab as robolab_cfg
+from positronic.drivers.roboarm.standalone import motion_guard
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import launcher as env_launcher
 from positronic.simulator.env_server import protocol
@@ -39,7 +40,7 @@ class _StubProcess:
 
 
 def _python_path(robot_dir: Path) -> list[str]:
-    return [str(launcher._ENV_SERVER_DIR), str(robot_dir), str(launcher._ARM_MODULES_DIR)]
+    return [str(launcher._ENV_SERVER_DIR), str(robot_dir), str(Path(motion_guard.__file__).parent)]
 
 
 def _stub_subprocess(monkeypatch, popen) -> None:

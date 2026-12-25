@@ -43,7 +43,7 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     # Register every isolated helper module via monkeypatch so none leak across tests.
     monkeypatch.setitem(sys.modules, 'motion_guard', _load('motion_guard', _ARM_MODULES_DIR / 'motion_guard.py'))
-    for name in ('protocol', 'arm_action', 'fr3_motion', 'mujoco_state', 'server'):
+    for name in ('protocol', 'arm_action', 'fr3_motion', 'motion_fault', 'mujoco_state', 'server'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('mapping', 'env_hook', 'success_profile'):
         monkeypatch.setitem(sys.modules, name, _load(name, _MOLMO_DIR / f'{name}.py'))

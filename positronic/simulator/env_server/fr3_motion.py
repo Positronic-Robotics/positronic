@@ -14,20 +14,11 @@ ERROR state occurs in 16 successes.
 import numpy as np
 
 if __package__:
-    from positronic.drivers.roboarm.standalone.motion_guard import (
-        JointSpeedCurve,
-        MotionGuard,
-        MotionLimits,
-        MotionStop,
-    )
-    from positronic.simulator.env_server import protocol
+    from positronic.drivers.roboarm.standalone.motion_guard import JointSpeedCurve, MotionLimits
 else:
-    import protocol
     from motion_guard import (  # pyright: ignore[reportMissingImports] -- on PYTHONPATH
         JointSpeedCurve,
-        MotionGuard,
         MotionLimits,
-        MotionStop,
     )
 
 FR3_LIMITS = MotionLimits(
@@ -45,10 +36,3 @@ FR3_LIMITS = MotionLimits(
     # A joint that rests at a position where its speed limit is zero jitters in the physics of a sim.
     still_rad_s=0.05,
 )
-
-_FAULTS = {MotionStop.TARGET_JUMPS: protocol.FAULT_TARGET_JUMPS, MotionStop.JOINT_SPEED: protocol.FAULT_JOINT_SPEED}
-
-
-def motion_faults(guard: MotionGuard, joint_pos: np.ndarray, joint_vel: np.ndarray) -> list[str | None]:
-    """Per slot, the wire fault of its motion at the measured ``(slots, joints)`` arm state, or ``None``."""
-    return [None if stop is None else _FAULTS[stop] for stop in guard.stops(joint_pos, joint_vel)]
