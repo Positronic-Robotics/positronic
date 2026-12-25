@@ -10,6 +10,8 @@ import pytest
 
 # OpenBLAS starts one thread per core on import; capping it avoids inflated CPU readings and worker contention.
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+# The threads of OpenCV spin after each parallel call, so a small resize on 4 threads takes 10 times the CPU time.
+os.environ.setdefault('OPENCV_FOR_THREADS_NUM', '1')
 
 _TIME_BUDGET_MODULE = '_positronic_time_budget'
 _TIME_BUDGET_PATH = Path(__file__).parent / 'utilities' / 'time_budget.py'
