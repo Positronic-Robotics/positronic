@@ -1,11 +1,14 @@
 import functools
+import operator
 from collections.abc import Mapping
 
 import pimm
 from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.dataset import DatasetFactory
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.recording import REQUESTED_JOINTS
 from positronic.drivers.recording.ds_writer_agent import DsWriterAgent
+from positronic.drivers.roboarm import JointTargetCommands
 from positronic.eval import ROBOT_STATIC_META, Embodiment
 from positronic.policy.harness import Harness
 
@@ -75,12 +78,22 @@ def wire_embodiment(
 ):
     """Connect policy inputs, commands, lifecycle handlers and recording-only privileged signals."""
     privileged = privileged or {}
-    if privileged.keys() & (embodiment.observations.keys() | embodiment.commands.keys()):
+    policy_signals = embodiment.observations.keys() | embodiment.commands.keys()
+    if privileged.keys() & policy_signals:
         raise ValueError('Observation, command and privileged signal names must be distinct')
     for name, obs in embodiment.observations.items():
         world.connect(obs.source, harness.observations[name])
     for name, cmd in embodiment.commands.items():
         world.connect(harness.commands[name], cmd.dest)
+        if isinstance(cmd.dest, JointTargetCommands):
+            signal = keys.arm_signal(REQUESTED_JOINTS, name.partition('.')[2] or None)
+            if signal in policy_signals or signal in privileged:
+                raise ValueError(f'The driver already records {signal}')
+            world.connect(
+                cmd.dest.requested_joints,
+                harness.privileged[signal],
+                receiver_wrapper=pimm.map(operator.attrgetter('array')),
+            )
     for name, handler in embodiment.ready_handlers.items():
         world.connect(harness.ready[name], handler)
     for name, handler in embodiment.prepare_handlers.items():
@@ -89,6 +102,8 @@ def wire_embodiment(
         world.connect(embodiment.meta_source, harness.robot_meta_in)
     for joint_signal, source in embodiment.arm_meta_sources.items():
         world.connect(source, harness.arm_meta_in[joint_signal])
+    for image_signal, source in embodiment.camera_meta_sources.items():
+        world.connect(source, harness.camera_meta_in[image_signal])
     for receiver in embodiment.idle_park_inputs:
         world.connect(harness.between_episodes, receiver)
     if done is not None:

@@ -12,13 +12,15 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelRe
 from pydantic_ai.usage import RequestUsage
 
 from positronic import keys
+from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.command import CartesianPosition
+from positronic.drivers.roboarm.command import CartesianPosition, to_wire
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, parse_ee_frames
 from positronic.offboard import server as offboard_server
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
+from positronic.utils import flatten_dict
 from positronic.vendors.llm import server
 from positronic.vendors.llm.client import ANTHROPIC_API_KEYS_ENV, Endpoint
 from positronic.vendors.llm.motion import Motion
@@ -469,6 +471,7 @@ def test_the_entry_point_takes_the_flags_of_the_local_config(monkeypatch, model,
         'policy.model': 'test',
         'policy.motion.fps': 10.0,
         'policy.max_calls': 7,
+        'policy.control_mode': '@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE',
         'sessions_dir': str(sessions_dir),
         'decision_timeout': 30.0,
     }).instantiate()
@@ -481,6 +484,7 @@ def test_the_entry_point_takes_the_flags_of_the_local_config(monkeypatch, model,
     try:
         assert llm_model.meta()['max_calls'] == 7
         assert llm_model.meta()['motion.fps'] == 10.0
+        assert flatten_dict({'control_mode': to_wire(DROID_IMPEDANCE)}).items() <= llm_model.meta().items()
         llm_model(observation(), session_id='a')
         llm_model.end_session('a')
         assert (sessions_dir / 'a.json').exists()

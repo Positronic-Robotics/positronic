@@ -1,10 +1,11 @@
 import json
 from typing import cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from positronic_model_server.changes_only import RetainedFields
-from positronic_model_server.spec import ARGS, component
+from positronic_model_server.spec import ARGS, VERSION, component
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
 from positronic import keys as obs_keys
@@ -13,16 +14,54 @@ from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
-from positronic.policy.codecs import LEROBOT_FEATURES
+from positronic.drivers.roboarm.command import CartesianPosition
+from positronic.geom import Rotation
+from positronic.policy import Sample, Step
+from positronic.policy import keys as policy_keys
+from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsolutePositionAction, Codec
 from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
     RenameObservationFields,
+    SelectObservationFields,
     StateObservationCodec,
+    UnpackSamples,
     bimanual_joints_state,
 )
 from positronic.policy.compatibility import ObservationCodecV1
 from positronic.policy.spec import from_spec
+from positronic.utils.lazy import LazyDict
+
+
+def test_select_map_and_unpack_preserve_sample_times_until_unpacking():
+    original = Sample('42', 15, None)
+    selected = SelectObservationFields({'reading': 'sensor'}).encode({'sensor': original})
+    reading = selected['reading'].map(int)
+    assert reading == Sample(42, 15, None)
+    assert original.value == '42'
+    assert UnpackSamples().encode({'reading': reading, 'task': 'move'}) == {'reading': 42, 'task': 'move'}
+
+
+def test_unpack_samples_around_a_run_reads_only_requested_fields_and_preserves_steps():
+    step = Step({'move': 1}, 42, outputs={'state': 'ready'})
+    image = Mock(return_value=Sample(np.array([1]), 15, 23))
+
+    def read():
+        obs = yield
+        assert 'image' in obs
+        assert set(obs) == {'image', 'position'}
+        assert obs['position'] == 7
+        yield step
+        return 'finished'
+
+    inner = read()
+    next(inner)
+    run = UnpackSamples().wrap(inner)
+    assert run.send(LazyDict({'position': Sample(7, None, 19)}, {'image': image})) == step
+    with pytest.raises(StopIteration) as end:
+        run.send({})
+    assert end.value.value == 'finished'
+    image.assert_not_called()
 
 
 def test_changes_only_uses_python_equality_by_default():
@@ -411,6 +450,80 @@ def test_observation_renaming_preserves_training_and_native_results():
 
     assert codec.training_encoder(episode) is episode
     assert codec.decode(result) is result
+
+
+@pytest.mark.parametrize('replan', [{}, {policy_keys.REPLAN_NOW: True}], ids=['absent', 'present'])
+def test_selected_fields_beside_an_action_decode_send_an_optional_field_only_when_present_and_decode_only_the_action(
+    replan: dict[str, bool],
+):
+    matrix = Rotation.Representation.ROTATION_MATRIX
+    action = AbsolutePositionAction(rotation_rep=matrix)
+    select = SelectObservationFields(
+        {'image': 'camera', obs_keys.TASK: obs_keys.TASK, policy_keys.REPLAN_NOW: policy_keys.REPLAN_NOW},
+        optional=[policy_keys.REPLAN_NOW],
+    )
+    codec = from_spec(json.loads(json.dumps((select & action).to_spec())))
+    assert isinstance(codec, Codec)
+    inputs = {'camera': np.zeros((2, 3, 3), dtype=np.uint8), obs_keys.TASK: 'pick', 'state': np.zeros(2), **replan}
+
+    encoded = codec.encode(inputs)
+
+    assert encoded == {'image': inputs['camera'], obs_keys.TASK: 'pick', **replan}
+    assert encoded['image'] is inputs['camera']
+    rotation = Rotation.from_euler([0.1, -0.2, 0.3]).as_rotation_matrix.reshape(-1)
+    rows = [{ACTION: np.array([0.4, 0.0, 0.3, *rotation, grip], dtype=np.float32)} for grip in (0.0, 1.0)]
+    decoded, alone = codec.decode(rows), action.decode(rows)
+    assert [row.keys() for row in decoded] == [row.keys() for row in alone]
+    for row, expected in zip(decoded, alone, strict=True):
+        command = row[obs_keys.ROBOT_COMMAND]
+        assert isinstance(command, CartesianPosition)
+        np.testing.assert_array_equal(
+            command.pose.as_vector(matrix), expected[obs_keys.ROBOT_COMMAND].pose.as_vector(matrix), strict=True
+        )
+        assert row[obs_keys.TARGET_GRIP] == expected[obs_keys.TARGET_GRIP]
+
+
+def test_a_selected_field_outside_optional_is_required():
+    codec = SelectObservationFields({'image': 'camera', 'prompt': obs_keys.TASK}, optional=['prompt'])
+
+    with pytest.raises(KeyError, match='camera'):
+        codec.encode({obs_keys.TASK: 'pick'})
+
+
+def test_optional_must_name_fields_of_the_mapping():
+    with pytest.raises(ValueError, match='camera'):
+        SelectObservationFields({'image': 'camera'}, optional=['camera'])
+
+
+def test_optional_selected_fields_publish_version_2_and_survive_a_wire_round_trip():
+    codec = SelectObservationFields({'image': 'camera', 'prompt': obs_keys.TASK}, optional=['prompt'])
+    description = json.loads(json.dumps(codec.to_spec()))
+    assert description[VERSION] == 2
+    assert description[ARGS] == {'mapping': {'image': 'camera', 'prompt': obs_keys.TASK}, 'optional': ['prompt']}
+
+    restored = from_spec(description)
+
+    assert isinstance(restored, SelectObservationFields)
+    assert restored.to_spec() == description
+    assert restored.encode({'camera': 1}) == {'image': 1}
+
+
+def test_selected_fields_without_optional_publish_version_1():
+    codec = SelectObservationFields({'image': 'camera'})
+
+    assert codec.to_spec() == component(SelectObservationFields.WIRE_NAME, version=1, mapping={'image': 'camera'})
+    restored = from_spec(codec.to_spec())
+    assert isinstance(restored, SelectObservationFields)
+    with pytest.raises(KeyError, match='camera'):
+        restored.encode({})
+
+
+def test_optional_in_a_spec_of_version_1_is_refused():
+    description = component(
+        SelectObservationFields.WIRE_NAME, version=1, mapping={'image': 'camera'}, optional=['image']
+    )
+    with pytest.raises(TypeError, match='optional'):
+        from_spec(description)
 
 
 def test_observation_encode_images_and_state_shapes():

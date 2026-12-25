@@ -5,7 +5,8 @@ Arrays use raw bytes, ``dtype.str``, and shape for compatibility between numpy v
 """
 
 import functools
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, cast
 
@@ -54,8 +55,9 @@ JOINTS_SUFFIX = '.q'
 MOUNTS = 'mounts'
 
 
-def arm_channel(channel: str, arm: str) -> str:
-    return f'{channel}.{arm}'
+def arm_channel(channel: str, arm: str | None) -> str:
+    """``channel`` for ``arm``: the bare channel when the arm is unnamed, ``channel.{arm}`` otherwise."""
+    return channel if arm is None else f'{channel}.{arm}'
 
 
 def mount(position: Iterable[float], rotation_wxyz: Iterable[float]) -> list[float]:
@@ -77,6 +79,11 @@ FRAME_ROBOT_META = 'robot_meta'
 FRAME_CONTROL_DT = 'control_dt'
 FRAME_DONE = 'done'
 FRAME_SUCCESS = 'success'
+# Optional native step signals from the underlying simulator, kept separate from ``FRAME_DONE`` and
+# ``FRAME_SUCCESS`` so training can distinguish a terminal state from a time-limit cutoff.
+FRAME_REWARD = 'reward'
+FRAME_TERMINATED = 'terminated'
+FRAME_TRUNCATED = 'truncated'
 # A simulator that supplies the instruction sets this on reset and on each subsequent change.
 FRAME_GOAL = 'goal'
 # Whether the environment reports an arm error in this observation.
@@ -88,12 +95,59 @@ OBS_JOINT_VEL = 'joint_vel'
 OBS_EEF_POS = 'eef_pos'  # Metres.
 OBS_EEF_QUAT = 'eef_quat'
 OBS_GRIP = 'grip'  # Closure in [0, 1].
+
+
+@dataclass(frozen=True)
+class ArmObs:
+    """The raw observation of one arm: the codec of the ``OBS_*`` fields."""
+
+    joint_pos: np.ndarray
+    joint_vel: np.ndarray
+    eef_pos: np.ndarray
+    eef_quat: np.ndarray
+    grip: float
+    arm_error: bool = False
+
+    def encode(self, arm: str | None = None) -> dict[str, Any]:
+        """The fields of the observation, named for ``arm``; an arm of None writes the bare fields."""
+        fields = {
+            OBS_JOINT_POS: self.joint_pos,
+            OBS_JOINT_VEL: self.joint_vel,
+            OBS_EEF_POS: self.eef_pos,
+            OBS_EEF_QUAT: self.eef_quat,
+            OBS_GRIP: self.grip,
+            OBS_ARM_ERROR: self.arm_error,
+        }
+        return {arm_channel(name, arm): value for name, value in fields.items()}
+
+    @classmethod
+    def decode(cls, raw_obs: Mapping[str, Any], arm: str | None = None) -> 'ArmObs':
+        """The observation of ``arm`` in an env's raw observation; KeyError names a field that it lacks. An env that
+        reports no arm errors sends no ``OBS_ARM_ERROR``."""
+
+        def array(name: str) -> np.ndarray:
+            return np.asarray(raw_obs[arm_channel(name, arm)])
+
+        return cls(
+            joint_pos=array(OBS_JOINT_POS),
+            joint_vel=array(OBS_JOINT_VEL),
+            eef_pos=array(OBS_EEF_POS),
+            eef_quat=array(OBS_EEF_QUAT),
+            grip=float(raw_obs[arm_channel(OBS_GRIP, arm)]),
+            arm_error=bool(raw_obs.get(arm_channel(OBS_ARM_ERROR, arm), False)),
+        )
+
+
 # A step frame's field when the env ended a slot's episode because the slot cannot go on. Its value is the fault.
 FRAME_FAULT = 'fault'
 # The fault of a slot whose arm joints or joint velocities hold a value that is not finite.
 FAULT_NONFINITE_ARM = 'nonfinite_arm_state'
 # The fault of a slot whose finite arm state is far outside what the arm can have (``arm_fault.arm_faults``).
 FAULT_ARM_OUT_OF_RANGE = 'arm_state_out_of_range'
+# The faults of a slot whose arm motion is abrupt (``motion_fault.motion_faults``): too many jumps of the joint
+# target, and a joint speed near the limit of the arm.
+FAULT_TARGET_JUMPS = 'arm_target_jumps'
+FAULT_JOINT_SPEED = 'arm_joint_speed'
 # An env answers the server one entry per slot under this field; the wire to a client carries one slot's frame.
 SLOTS = 'slots'
 

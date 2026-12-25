@@ -11,6 +11,7 @@ import multiprocessing.connection
 import multiprocessing.shared_memory
 import os
 import pickle
+import secrets
 import signal
 import sys
 import threading
@@ -19,11 +20,10 @@ import traceback
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from enum import IntEnum
-from multiprocessing import resource_tracker
+from multiprocessing.connection import Connection
 from multiprocessing.context import BaseContext
 from multiprocessing.managers import SyncManager
 from multiprocessing.process import BaseProcess
-from multiprocessing.synchronize import Lock as LockClass
 from queue import Empty, Queue
 from types import FrameType
 from typing import Any, TypeVar, cast, overload
@@ -90,22 +90,76 @@ class _SharedTime:
     def get(self) -> Time:
         return pickle.loads(memoryview(self._buffer).cast('B')[: self._size.value])
 
-    def set(self, time: Time | None) -> None:
-        if time is None:
-            self._size.value = 0
-            return
+    @staticmethod
+    def pickled(time: Time) -> bytes:
         payload = pickle.dumps(time, protocol=pickle.HIGHEST_PROTOCOL)
         if len(payload) > MAX_PICKLED_TIME_BYTES:
             raise ValueError(f'{time!r} pickles to {len(payload)} bytes; a pipe holds {MAX_PICKLED_TIME_BYTES}')
+        return payload
+
+    def set(self, payload: bytes) -> None:
         memoryview(self._buffer).cast('B')[: len(payload)] = payload
         self._size.value = len(payload)
+
+    def clear(self) -> None:
+        self._size.value = 0
+
+
+_LOCK_RETRY_S = 1e-5
+
+
+class _PipeLock:
+    """The lock of a pipe. A child takes it over from a parent that died with it.
+
+    A process killed while it holds a lock never releases it, so a child of a killed parent could wait forever.
+    """
+
+    def __init__(self, ctx: BaseContext, parent_pid: int):
+        self._lock = ctx.Lock()
+        # A child takes ``_lock`` only while it holds this one, so a child that finds ``_lock`` taken knows that the
+        # parent has it.
+        self._children = ctx.Lock()
+        self._parent_pid = parent_pid
+        self._in_child = False
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._in_child = True
+
+    def __enter__(self) -> None:
+        if not self._in_child:
+            self._lock.acquire()
+            return
+        while not self._try_enter():
+            time.sleep(_LOCK_RETRY_S)
+
+    def _try_enter(self) -> bool:
+        entered = False
+        self._children.acquire()
+        try:
+            entered = self._lock.acquire(block=False)
+            if not entered and _parent_is_gone(self._parent_pid):
+                # The parent can release the lock after the try and then die, so take it if it is free.
+                self._lock.acquire(block=False)
+                entered = True
+            return entered
+        finally:
+            if not entered:
+                self._children.release()
+
+    def __exit__(self, *_: object) -> None:
+        try:
+            self._lock.release()
+        finally:
+            if self._in_child:
+                self._children.release()
 
 
 class MultiprocessEmitter(SignalEmitter[T]):
     """Signal emitter that transparently bridges processes.
 
-    The emitter owns both the queue transport and (when selected) a
-    shared-memory buffer. It defers the transport choice until the first payload
+    The emitter owns the queue transport. It creates the shared-memory buffer
+    (when selected), and the World unlinks it. It defers the transport choice until the first payload
     unless ``forced_mode`` pins the decision. A ``SignalError`` does not choose the transport: it goes on the
     queue, and it clears the shared-memory time, so a receiver reads the queue until the next payload.
 
@@ -117,11 +171,12 @@ class MultiprocessEmitter(SignalEmitter[T]):
         clock: Clock,
         queues: list[deque[bytes]],
         mode_value: ctypes.c_int,
-        lock: LockClass,
+        lock: _PipeLock,
         time_value: _SharedTime,
         up_values: list[ctypes.c_bool],
         error_flags: list[ctypes.c_bool],
         sm_queues: list[Queue[bytes]],
+        buffer_name: str,
         *,
         forced_mode: TransportMode | None = None,
     ):
@@ -138,6 +193,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
         self._up_values = up_values
         self._error_flags = error_flags
         self._sm_queues = sm_queues
+        self.buffer_name = buffer_name
         self._sm: multiprocessing.shared_memory.SharedMemory | None = None
         self._expected_buf_size: int | None = None
         self._closed = False
@@ -184,7 +240,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
 
         if self._sm is None:
             self._expected_buf_size = buf_size
-            self._sm = multiprocessing.shared_memory.SharedMemory(create=True, size=buf_size)
+            self._sm = multiprocessing.shared_memory.SharedMemory(self.buffer_name, create=True, size=buf_size)
 
             # support multiple receivers
             for sm_q in self._sm_queues:
@@ -196,9 +252,13 @@ class MultiprocessEmitter(SignalEmitter[T]):
                 'All data instances must have the same buffer size for a given channel.'
             )
 
+        # A time too large for the pipe raises here, before the last frame is touched.
+        pickled_time = _SharedTime.pickled(time)
         with self._lock:
-            # The time goes first: a time too large for the pipe raises before the frame is touched.
-            self._time_value.set(time)
+            # A kill in the copy leaves part of a time or of a frame, which no receiver may take for a new one.
+            for up_value in self._up_values:
+                up_value.value = False
+            self._time_value.set(pickled_time)
             data.set_to_buffer(self._sm.buf)
             for up_value in self._up_values:
                 up_value.value = True
@@ -208,7 +268,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
     def _emit(self, data: T, time: Time):
         if isinstance(data, SignalError):
             with self._lock:
-                self._time_value.set(None)
+                self._time_value.clear()
                 self._emit_queue(data, time)
                 for error_flag in self._error_flags:
                     error_flag.value = True
@@ -224,6 +284,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
         self._emit_queue(data, time)
 
     def close(self) -> None:
+        """Unmap the buffer. The World unlinks it."""
         if self._closed:
             return
         self._closed = True
@@ -234,8 +295,6 @@ class MultiprocessEmitter(SignalEmitter[T]):
             except BufferError:
                 # Receiver may still hold a view; let GC handle once released.
                 pass
-            else:
-                self._sm.unlink()
             self._sm = None
 
     def __del__(self):
@@ -255,7 +314,7 @@ class MultiprocessReceiver(SignalReceiver[T]):
         queue: deque[bytes],
         clock: Clock,
         mode_value: ctypes.c_int,
-        lock: LockClass,
+        lock: _PipeLock,
         time_value: _SharedTime,
         up_value: ctypes.c_bool,
         error_flag: ctypes.c_bool,
@@ -321,16 +380,9 @@ class MultiprocessReceiver(SignalReceiver[T]):
         except Empty:
             return False
 
+        # FOOTGUN: do not unregister the buffer from the resource tracker. The processes of a World share one tracker,
+        # and it unlinks the buffer of a killed World from the one record that the emitter made.
         self._sm = multiprocessing.shared_memory.SharedMemory(name=sm_name)
-
-        # Unregister from resource tracker to prevent double-cleanup.
-        # The emitter (creator) is responsible for unlinking; the receiver only closes.
-        # This prevents "leaked shared_memory" warnings on process shutdown.
-        try:
-            resource_tracker.unregister(self._sm._name, 'shared_memory')
-        except Exception:
-            # If unregister fails (e.g., not registered), continue anyway.
-            pass
 
         if self._sm.size < buf_size:
             raise RuntimeError(f'Shared memory buffer size mismatch: expected at least {buf_size}, got {self._sm.size}')
@@ -357,7 +409,8 @@ class MultiprocessReceiver(SignalReceiver[T]):
                 self._up_value.value = False
                 self._drop_errors()
                 return self._last_shared_message
-            assert self._last_shared_message is not None
+            if self._last_shared_message is None:
+                return None
             return Message(self._last_shared_message.data, self._last_shared_message.time, False)
 
     def _drop_errors(self) -> None:
@@ -522,7 +575,9 @@ def _bg_wrapper(
     shutdown_policy: ShutdownPolicy,
     parent_pid: int,
     process_scope: ProcessScope | None = None,
+    manager_lease: Connection | None = None,
 ):
+    """``manager_lease`` stays open until this process ends (see ``World._exit_without_a_lease``)."""
     if shutdown_policy is ShutdownPolicy.WAIT_FOR_COMPLETION:
         # Stop only on the parent's stop flag, so the device finishes its shutdown.
         for signum in _STOP_SIGNALS:
@@ -633,6 +688,7 @@ class World:
         self._protected_foreground_loops: list[Iterator[Command]] = []
         self._foreground_cleanup: list[Callable[[], None]] = []
         self._cleanup_emitters_readers = []
+        self._manager_lease = None
         self.entered = False
         self._previous_handlers: dict[int, Callable[[int, FrameType | None], object] | int] = {}
         self._signal_scope = contextlib.ExitStack()
@@ -767,7 +823,7 @@ class World:
         for emitter, receivers in self._cleanup_emitters_readers:
             cleanup.extend(receiver.close for receiver in (receivers if isinstance(receivers, list) else [receivers]))
             cleanup.append(emitter.close)
-        cleanup.append(self._signal_scope.close)
+        cleanup += [self._unlink_buffers, self._signal_scope.close]
         for finish in cleanup:
             try:
                 finish()
@@ -782,6 +838,17 @@ class World:
         if exc_value is None and self._stopped_by_signal is not None:
             # A signal that stopped a protected World takes effect after its shutdown, unless something else raised.
             self._deliver_signal(self._stopped_by_signal, None)
+
+    def _unlink_buffers(self) -> None:
+        """Unlink the buffer of each pipe, whichever process created it and however that process ended."""
+        for emitter, _ in self._cleanup_emitters_readers:
+            try:
+                buffer = multiprocessing.shared_memory.SharedMemory(emitter.buffer_name)
+            except FileNotFoundError:
+                # The pipe carried no shared-memory payload.
+                continue
+            buffer.close()
+            buffer.unlink()
 
     def request_stop(self):
         self._stop_flag.set()
@@ -1239,6 +1306,7 @@ class World:
                     shutdown_policy,
                     os.getpid(),
                     self._process_scope,
+                    self._manager_lease,
                 ),
                 daemon=True,
                 name=name,
@@ -1275,12 +1343,30 @@ class World:
         q = deque(maxlen=maxsize or None)
         return LocalQueueEmitter(q, self._clock), LocalQueueReceiver(q, self._clock)
 
+    @staticmethod
+    def _exit_without_a_lease(leases: Connection) -> None:
+        """End this manager process once no process of its World holds the other end of ``leases``.
+
+        A background process uses the pipes in its shutdown, after a kill of the parent or a SIGTERM to the process
+        group. So neither one ends the manager.
+        """
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+        def watch() -> None:
+            multiprocessing.connection.wait([leases])
+            os._exit(0)
+
+        threading.Thread(target=watch, name='pimm.World.manager-lease', daemon=True).start()
+
     @functools.cached_property
     def _manager(self):
         """A spawn-context manager, so queues and values behave synchronously even within a single process."""
         # It runs as a process of its own, so a world that opens no mp pipe never starts one.
         manager = _PipeManager(ctx=self._mp_ctx)
-        manager.start()
+        leases, lease = self._mp_ctx.Pipe(duplex=False)
+        with leases:
+            manager.start(self._exit_without_a_lease, (leases,))
+        self._manager_lease = lease
         return manager
 
     def mp_pipes(
@@ -1327,12 +1413,15 @@ class World:
         message_queues = [self._manager.deque(maxlen=maxsize or None) for _ in range(num_receivers)]
         sm_queues = [self._manager.Queue() for _ in range(num_receivers)]
         # Every emit and read touches these, and a manager proxy costs a round trip per access.
-        lock = self._mp_ctx.Lock()
+        lock = _PipeLock(self._mp_ctx, os.getpid())
         time_value = _SharedTime(self._mp_ctx)
         up_values = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
         error_flags = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
         initial_mode = forced_mode or TransportMode.UNDECIDED
         mode_value = self._mp_ctx.RawValue(ctypes.c_int, int(initial_mode))
+
+        # macOS allows 31 characters in the name of a buffer, its leading slash included.
+        buffer_name = f'pimm_{secrets.token_hex(8)}'
 
         emitter_clock = clock or self._clock
         emitter = MultiprocessEmitter(
@@ -1344,6 +1433,7 @@ class World:
             up_values,
             error_flags,
             sm_queues,
+            buffer_name,
             forced_mode=forced_mode,
         )
 

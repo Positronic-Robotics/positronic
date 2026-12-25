@@ -19,6 +19,7 @@ from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime
 from positronic.policy.episode_log import EpisodeLog
+from positronic.policy.keys import OBS
 from positronic.utils import check_positive_int
 
 P = ParamSpec('P')
@@ -198,22 +199,6 @@ class ExecutionRuntime(Runtime):
         self._workers = ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix='policy-fn')
         self._closed = False
 
-    @property
-    def time_ns(self) -> int:
-        return self._runtime.time_ns
-
-    @property
-    def tick(self) -> int:
-        return self._runtime.tick
-
-    @property
-    def observed_ns(self) -> int | None:
-        return self._runtime.observed_ns
-
-    @observed_ns.setter
-    def observed_ns(self, value: int | None) -> None:
-        self._runtime.observed_ns = value
-
     def set_metadata(self, name: str, value: Any) -> None:
         self._runtime.set_metadata(name, value)
 
@@ -303,7 +288,6 @@ class Executor(Runtime):
         self._execution = ExecutionRuntime(self, max_in_flight=max_in_flight)
         self._answers: set[_UnchargedAnswer[Any]] = set()
         self._metadata: dict[str, Any] = {}
-        self._observed_ns: int | None = None
         self._log = log
 
     def set_metadata(self, name: str, value: Any) -> None:
@@ -317,34 +301,13 @@ class Executor(Runtime):
         """Return an independent copy of the episode metadata."""
         return deepcopy(self._metadata)
 
-    @property
-    def time_ns(self) -> int:
-        return self._clock()
-
-    @property
-    def tick(self) -> int:
-        """The zero-based control-tick index, unchanged when calls occur at the same clock time."""
-        return self._tick
-
-    @property
-    def observed_ns(self) -> int | None:
-        return self._observed_ns
-
-    @observed_ns.setter
-    def observed_ns(self, value: int | None) -> None:
-        self._observed_ns = value
-
-    def start_tick(self, observed_ns: int | None) -> None:
-        """Count a new tick if the episode clock has advanced since the previous call.
-
-        ``observed_ns`` is the episode-clock time at which the tick's observation was captured, or ``None`` when
-        unknown. Each call that the tick submits stamps the age of the observation in ``observed_ns``.
-        """
-        self._observed_ns = observed_ns
-        now_ns = self.time_ns
+    def start_tick(self) -> dict[str, int]:
+        """Return the decision time and zero-based tick from one clock read. Equal times share a tick."""
+        now_ns = self._clock()
         if now_ns != self._tick_time_ns:
             self._tick += 1
             self._tick_time_ns = now_ns
+        return {OBS.TIME_NS: now_ns, OBS.TICK: self._tick}
 
     @property
     def has_pending(self) -> bool:
@@ -396,7 +359,7 @@ class Executor(Runtime):
         if charge is not None:
             invoke = partial(charge.run, invoke)
         if telemetry.enabled():
-            invoke = partial(self._traced_call, invoke, self._observed_ns, charge)
+            invoke = partial(self._traced_call, invoke, charge)
         work = partial(context.run, invoke)
         answer: _UnchargedAnswer[T]
         if charge is not None:
@@ -408,13 +371,9 @@ class Executor(Runtime):
         self._answers.add(answer)
         return answer
 
-    def _traced_call(self, call: Callable[[], T], observed_ns: int | None, charge: _CallCharge | None) -> T:
-        """Run ``call`` in a ``policy.submit`` span that holds the age of the observation when the call starts.
-
-        Under a ``charge``, the span also holds the episode time that the call costs.
-        """
-        attrs = {} if observed_ns is None else {telemetry_keys.ATTR_OBS_AGE_MS: (self._clock() - observed_ns) / 1e6}
-        with telemetry.span(telemetry_keys.SPAN_POLICY_SUBMIT, **attrs) as span:
+    @staticmethod
+    def _traced_call(call: Callable[[], T], charge: _CallCharge | None) -> T:
+        with telemetry.span(telemetry_keys.SPAN_POLICY_SUBMIT) as span:
             try:
                 return call()
             finally:
@@ -437,7 +396,7 @@ class Executor(Runtime):
                 return WaitResult(WaitStatus.ANSWERS_READY, completed)
             if not self._simulated:
                 return WaitResult(WaitStatus.CAN_ADVANCE)
-            now_ns = self.time_ns
+            now_ns = self._clock()
             delay_sec = max((answer._delay_sec(now_ns) for answer in self._answers), default=0.0)
             if delay_sec == 0:
                 return WaitResult(WaitStatus.CAN_ADVANCE)
@@ -453,7 +412,7 @@ class Executor(Runtime):
         """Wait in wall time until ``max_real_time_factor`` allows the clock's current time. The caller holds the
         pace after each advance of the clock and before it acts at the new time."""
         if self._pace is not None:
-            time.sleep(self._pace.delay_sec(self.time_ns))
+            time.sleep(self._pace.delay_sec(self._clock()))
 
     def close(self) -> None:
         """Cancel queued calls, drain running calls, and report failures whose results were never read."""
@@ -467,9 +426,14 @@ class Executor(Runtime):
         self._answers.clear()
 
 
-def check_synchronous_inference(runtime: Runtime) -> None:
-    """A synchronous call cannot advance a simulated clock while it waits for a reply."""
+def _episode_executor(runtime: Runtime) -> Executor | None:
     while isinstance(runtime, ExecutionRuntime):
         runtime = runtime._runtime
-    if isinstance(runtime, Executor) and runtime._simulated and runtime._charge is not InferenceCharge.NONE:
+    return runtime if isinstance(runtime, Executor) else None
+
+
+def check_synchronous_inference(runtime: Runtime) -> None:
+    """A synchronous call cannot advance a simulated clock while it waits for a reply."""
+    executor = _episode_executor(runtime)
+    if executor is not None and executor._simulated and executor._charge is not InferenceCharge.NONE:
         raise ValueError('Synchronous inference in a simulation requires InferenceCharge.NONE')

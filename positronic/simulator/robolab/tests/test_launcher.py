@@ -12,12 +12,13 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
 from positronic import keys
 from positronic.cfg.eval.sim import robolab as robolab_cfg
+from positronic.drivers.roboarm.standalone import motion_guard
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import launcher as env_launcher
 from positronic.simulator.env_server import protocol
@@ -25,6 +26,7 @@ from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab import launcher
+from positronic.tests.testing_sigterm import SLEEP, check_sigterm_ends_the_child
 
 
 class _StubProcess:
@@ -126,7 +128,7 @@ def test_the_setup_installs_the_shipped_lock_and_leaves_the_checkout_as_pinned(m
     shipped_lock = (src / 'uv.lock').read_text()
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: src)
     monkeypatch.setattr(launcher, '_ROBOLAB_SRC', src)
-    monkeypatch.setattr(launcher, '_ROBOLAB_PYTHON', sys.executable)
+    monkeypatch.setattr(launcher, 'sync_args', lambda stack: ['--python', sys.executable, '--extra', stack.value])
     monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
     # The install runs for real; only the server spawn is stubbed out.
     stub = SimpleNamespace(run=subprocess.run, Popen=lambda command, **kwargs: _StubProcess())
@@ -138,6 +140,98 @@ def test_the_setup_installs_the_shipped_lock_and_leaves_the_checkout_as_pinned(m
     assert (src / '.venv' / 'pyvenv.cfg').is_file()
     assert (src / 'uv.lock').read_text() == shipped_lock
     assert (src / 'pyproject.toml').read_text() == pyproject
+
+
+class _UvRun(NamedTuple):
+    command: list[str]
+    venv: str | None
+
+
+@pytest.fixture
+def synced(monkeypatch: pytest.MonkeyPatch) -> list[_UvRun]:
+    """Each ``uv`` run of the setup and the venv it uses, with the checkout, the run and the spawn stubbed out."""
+    runs: list[_UvRun] = []
+    monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: launcher._ROBOLAB_SRC)
+    monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
+
+    def record(command: list[str], env: dict[str, str] | None) -> None:
+        runs.append(_UvRun(command, (env or {}).get('UV_PROJECT_ENVIRONMENT')))
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        record(command, kwargs.get('env'))
+        return subprocess.CompletedProcess(command, 0, 'uv 0.13.7\n')
+
+    def popen(command: list[str], **kwargs: Any) -> _StubProcess:
+        record(command, kwargs.get('env'))
+        return _StubProcess()
+
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=run, Popen=popen))
+    return runs
+
+
+def _uv(runs: list[_UvRun], verb: str) -> _UvRun:
+    """The one ``uv <verb>`` run of ``runs``."""
+    (found,) = [run for run in runs if run.command[:2] == ['uv', verb]]
+    return found
+
+
+def _python_and_extra(command: list[str]) -> tuple[str, str | None]:
+    return _flag(command, '--python'), _flag(command, '--extra') if '--extra' in command else None
+
+
+def test_a_host_that_names_no_isaac_stack_installs_and_serves_isaac_sim_5(
+    synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(launcher.ISAAC_STACK_ENV, raising=False)
+
+    with launcher.serve_robolab():
+        pass
+
+    sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+    assert _python_and_extra(sync.command) == ('3.11', 'isaac50')
+    assert _python_and_extra(spawn.command) == ('3.11', None)
+    assert '--with' not in spawn.command
+    # The venv that hosts set up before this stack choice hold.
+    assert sync.venv == spawn.venv == str(launcher._ROBOLAB_SRC / '.venv')
+
+
+def test_a_host_that_names_isaac_sim_6_installs_and_serves_it_on_python_3_12(
+    synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv(launcher.ISAAC_STACK_ENV, 'isaac60')
+
+    with launcher.serve_robolab():
+        pass
+
+    sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+    assert _python_and_extra(sync.command) == ('3.12', 'isaac60')
+    assert _python_and_extra(spawn.command) == ('3.12', None)
+    # The env server imports websockets, which the Python 3.12 venv of RoboLab does not hold.
+    assert _flag(spawn.command, '--with') == 'websockets==17.1'
+
+
+def test_each_isaac_stack_syncs_and_serves_its_own_venv(synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch):
+    venvs = {}
+    for stack in launcher.IsaacStack:
+        monkeypatch.setenv(launcher.ISAAC_STACK_ENV, stack.value)
+        with launcher.serve_robolab():
+            pass
+        sync, spawn = _uv(synced, 'sync'), _uv(synced, 'run')
+        assert sync.venv == spawn.venv
+        venvs[stack] = sync.venv
+        synced.clear()
+
+    assert len(set(venvs.values())) == len(launcher.IsaacStack)
+
+
+def test_an_unknown_isaac_stack_fails_before_the_setup(synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(launcher.ISAAC_STACK_ENV, 'isaac45')
+
+    with pytest.raises(ValueError, match=r'POSITRONIC_ROBOLAB_ISAAC names one of isaac50, isaac60'):
+        with launcher.serve_robolab():
+            pass
+
+    assert synced == []
 
 
 def test_the_setup_refuses_a_uv_too_old_for_the_robolab_build_config(monkeypatch, tmp_path):
@@ -196,12 +290,16 @@ def test_an_eval_with_an_env_server_drives_that_server_and_launches_none(monkeyp
     assert [trial.prepare_args[eval_keys.SCENE][eval_keys.TASK] for trial in trials] == ['BananaInBowlTask']
 
 
+def _python_path(robot_dir: Path) -> list[str]:
+    return [str(launcher._ENV_SERVER_DIR), str(robot_dir), str(Path(motion_guard.__file__).parent)]
+
+
 def test_a_run_that_names_no_robot_serves_the_droid_rig(spawned, spawn_envs):
     with launcher.serve_robolab():
         pass
 
     assert _flag(spawned[0], '--robot') == 'droid_env:DroidEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(launcher.ROBOT_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(launcher.ROBOT_DIR)
 
 
 def test_a_yam_run_serves_the_yam_from_the_same_checkout(spawned):
@@ -222,7 +320,7 @@ def test_a_robot_reaches_the_server_as_a_name_a_config_or_an_instance(spawned, s
         pass
 
     assert _flag(spawned[0], '--robot') == 'droid_env:DroidEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(launcher.ROBOT_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(launcher.ROBOT_DIR)
 
 
 @pytest.mark.parametrize(
@@ -281,7 +379,7 @@ def test_a_robot_from_another_package_reaches_the_server_with_its_module_directo
         pass
 
     assert _flag(spawned[0], '--robot') == 'one_arm_env:OneArmEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(_OUTSIDE_SERVER_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(_OUTSIDE_SERVER_DIR)
 
 
 def test_the_config_a_platform_reads_from_an_eval_of_a_robot_from_another_package_reaches_the_server(
@@ -292,7 +390,7 @@ def test_the_config_a_platform_reads_from_an_eval_of_a_robot_from_another_packag
         pass
 
     assert _flag(spawned[0], '--robot') == 'one_arm_env:OneArmEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(_OUTSIDE_SERVER_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(_OUTSIDE_SERVER_DIR)
 
 
 def test_a_shared_server_of_a_robot_from_another_package_gets_its_module_directory(spawned, spawn_envs, monkeypatch):
@@ -302,7 +400,17 @@ def test_a_shared_server_of_a_robot_from_another_package_gets_its_module_directo
         launcher.main()
 
     assert _flag(spawned[0], '--robot') == 'one_arm_env:OneArmEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(_OUTSIDE_SERVER_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(_OUTSIDE_SERVER_DIR)
+
+
+def _run_the_shared_server() -> None:
+    launcher._spawn = lambda *args: subprocess.Popen(SLEEP)
+    sys.argv = ['launcher', '--max-envs', '8', '--port', '9000']
+    launcher.main()
+
+
+def test_sigterm_ends_the_shared_server_with_its_launcher():
+    check_sigterm_ends_the_child(_run_the_shared_server)
 
 
 def test_a_robot_env_without_its_directory_is_refused(spawned, monkeypatch):

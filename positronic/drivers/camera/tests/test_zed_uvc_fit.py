@@ -17,7 +17,7 @@ from positronic.drivers.camera.zed_calibration import (
     StereoReading,
     calibration_file,
     read_calibration,
-    rectified_left,
+    rectified,
 )
 from positronic.drivers.camera.zed_uvc_fit import FreeParameters
 
@@ -46,7 +46,7 @@ def _raw_frame(scene: np.ndarray, path: Path, rectification: Rectification, turn
     """The side-by-side YUYV frame whose left image shows ``scene`` as the SDK image, through the calibration file
     ``path`` read with ``rectification``, from the camera turned by ``turn``."""
     calibration = read_calibration(path, HD720, model=rectification.model)
-    rotation, camera = rectified_left(calibration, rectification)
+    rotation, camera = rectified(calibration, rectification)
     columns, rows = np.meshgrid(np.arange(WIDTH, dtype=np.float64), np.arange(HEIGHT, dtype=np.float64))
     raw_points = np.stack([columns.ravel(), rows.ravel()], axis=1).reshape(-1, 1, 2)
     lens = calibration.left
@@ -174,7 +174,7 @@ def test_the_warped_raw_image_that_the_tool_writes_has_the_colour_of_the_sdk_ima
 def _exact_matches(path: Path, model: DistortionModel) -> tuple[np.ndarray, np.ndarray]:
     """Raw and SDK points of rays of the left sensor, projected forward with the lens model, up to the image edge."""
     calibration = read_calibration(path, HD720, model=model)
-    rotation, camera = rectified_left(calibration, Rectification(model=model, stereo=StereoReading.AS_READ))
+    rotation, camera = rectified(calibration, Rectification(model=model, stereo=StereoReading.AS_READ))
     x, y = np.meshgrid(np.linspace(-1.5, 1.5, 61), np.linspace(-1.0, 1.0, 41))
     rays = np.stack([x.ravel(), y.ravel(), np.ones(x.size)], axis=1)
     lens = calibration.left

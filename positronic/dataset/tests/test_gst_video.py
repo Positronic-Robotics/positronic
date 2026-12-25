@@ -1,3 +1,4 @@
+import os
 import stat
 from pathlib import Path
 
@@ -162,3 +163,34 @@ def test_abort_stops_the_process_and_deletes_the_files(tmp_path):
 
     assert not video.exists()
     assert not index.exists()
+
+
+def _launch_that_keeps_its_input(directory: Path) -> None:
+    """A ``gst-launch-1.0`` in ``directory`` that copies its stdin to the file of its ``location=`` argument."""
+    directory.mkdir()
+    launch = directory / GST_LAUNCH
+    launch.write_text(
+        '#!/bin/sh\nfor arg; do case "$arg" in location=*) out="${arg#location=}";; esac; done\ncat > "$out"\n'
+    )
+    launch.chmod(launch.stat().st_mode | stat.S_IXUSR)
+
+
+@pytest.mark.parametrize('raw_format', list(RawFormat))
+def test_the_process_reads_each_frame_in_its_raw_format_with_an_opaque_fourth_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_format: RawFormat
+):
+    _launch_that_keeps_its_input(tmp_path / 'bin')
+    monkeypatch.setenv('PATH', f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}')
+    encoder = GstH264Encoder(SOFTWARE_H264.encode, SOFTWARE_H264.elements, SOFTWARE_H264.frame_bits, raw_format)
+    rng = np.random.default_rng(0)
+    frames = [rng.integers(0, 256, (480, 640, 3), dtype=np.uint8) for _ in range(3)]
+
+    session = encoder.open(tmp_path / 'raw', 640, 480, 30, 30)
+    for index, frame in enumerate(frames):
+        session.write(frame, index)
+    session.finish()
+
+    channels = [2, 1, 0] if raw_format is RawFormat.BGRX else [0, 1, 2]
+    opaque = np.full((480, 640, 1), 255, dtype=np.uint8)
+    expected = b''.join(np.concatenate([frame[..., channels], opaque], axis=-1).tobytes() for frame in frames)
+    assert (tmp_path / 'raw').read_bytes() == expected

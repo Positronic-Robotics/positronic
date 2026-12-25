@@ -1,3 +1,6 @@
+import operator
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 from positronic_model_server import serialization
@@ -22,10 +25,13 @@ from positronic.policy.codecs import (
     Metadata,
     PackFields,
     PolicyCommandError,
+    SelectObservationFields,
     SplitActionChunk,
 )
 from positronic.policy.codecs.action import AbsoluteJointsAction, AbsolutePositionAction
 from positronic.policy.codecs.observation import StateObservationCodec
+from positronic.policy.needs import Needs, needs_entry, stated_needs
+from positronic.utils.lazy import LazyDict, OverlayMapping
 
 
 class _TaggingCodec(Codec):
@@ -299,6 +305,27 @@ def test_operator_precedence():
     assert result['encoded_by_c'] is True
 
 
+def test_wrapping_a_callable_selects_fields_without_reading_unused_images():
+    obs = LazyDict({'position': 7}, {'image': lambda: pytest.fail('read an unused image')})
+    select = SelectObservationFields({'q': 'position'})
+    received = []
+    select.wrap(received.append)(obs)
+    assert received == [{'q': 7}]
+
+
+def test_a_pass_through_codec_keeps_a_lazy_mapping_around_a_run():
+    def run():
+        obs = yield
+        yield Step({'move': obs['position']}, 42)
+
+    inner = run()
+    next(inner)
+    wrapped = Metadata({}).wrap(inner)
+    image = LazyDict({}, {'image': lambda: pytest.fail('read an unused image')})
+    obs = OverlayMapping(image, add={'position': 7})
+    assert wrapped.send(obs) == Step({'move': 7}, 42)
+
+
 class _DoublingCodec(Codec):
     def _decode_single(self, data):
         return {name: 2 * value for name, value in data.items()}
@@ -409,6 +436,14 @@ class TestCodecComposition:
         composed = Metadata({'action_fps': 10.0}) & Metadata({'action_fps': 5.0})
         with pytest.raises(ValueError, match='action_fps'):
             _ = composed.meta
+
+    @pytest.mark.parametrize('compose', [operator.or_, operator.and_], ids=['|', '&'])
+    def test_the_needs_of_both_codecs_join(self, compose: Callable[[Codec, Codec], Codec]):
+        wrist = Metadata(needs_entry(Needs(observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK), helpers=('manager',))))
+        exterior = Metadata(needs_entry(Needs(observations=(obs_keys.EXTERIOR_IMAGE, obs_keys.TASK))))
+        assert stated_needs(compose(wrist, exterior).meta) == Needs(
+            observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK, obs_keys.EXTERIOR_IMAGE), helpers=('manager',)
+        )
 
     def test_two_frame_codecs_refuse_to_advertise_one_frame(self):
         """Poses come out at the product of both transforms, which neither codec's declaration names."""

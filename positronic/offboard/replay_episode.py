@@ -27,18 +27,20 @@ import pos3
 import positronic.cfg.ds
 import positronic.cfg.policy
 from pimm.logging import init_logging
-from pimm.time import RECEIVED_WORLD
+from pimm.time import EMITTED_WORLD, RECEIVED_WORLD
 from positronic import keys
 from positronic.dataset import Dataset, Episode
 from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME
+from positronic.drivers.camera import CAMERAS
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import WORKSPACE_BOUNDS
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
-from positronic.policy import Policy
+from positronic.policy import Policy, Sample
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.harness import (
@@ -91,6 +93,15 @@ class _Rig:
         )
 
 
+def _is_recording_only(ep: Episode, name: str) -> bool:
+    """Whether the harness recorded the signal ``name`` from a privileged input, which it does not give to the policy.
+
+    The statics name each privileged input. An output that came in the frame of its camera has the name of the camera
+    there.
+    """
+    return any(f'{policy_keys.PRIVILEGED_FAULTS}.{source}' in ep.static for source in (name, keys.camera_of(name)))
+
+
 @dataclass
 class _Recording:
     """An episode read on one timeline, and the sink that each line of the play goes to."""
@@ -100,8 +111,8 @@ class _Recording:
     first_ns: int
     out: Callable[[str], None]
 
-    def samples(self, names: list[str], time_ns: int) -> dict[str, tuple[Any, int]]:
-        """The last sample of each signal in ``names`` at ``time_ns``, as its value and its time on the timeline.
+    def samples(self, names: list[str], time_ns: int) -> dict[str, tuple[Any, Time]]:
+        """The last sample of each signal in ``names`` at ``time_ns``, with all its recorded timestamps.
 
         A signal with no sample by then is absent.
         """
@@ -112,7 +123,7 @@ class _Recording:
                 value, stamp = self.ep.signals[name].time[at]
             except KeyError:
                 continue
-            samples[name] = value, stamp[self.timeline]
+            samples[name] = value, stamp
         return samples
 
     def at(self, names: list[str], time_ns: int) -> dict[str, Any]:
@@ -131,23 +142,27 @@ class _Recording:
     def step(self, runtime: Executor, run: PolicyRun, rig: _Rig, time_ns: int) -> Step | None:
         """Send the observation at ``time_ns`` to ``run``, and write each command it returns beside the recorded ones.
 
-        As the harness does, start the tick of ``runtime`` at the time of the oldest camera frame sent.
         Return ``None`` when the policy ends the run. Raise as the harness does: ``ValueError`` for a run that returns
         another value than a ``PolicyEnd``, and ``PolicyCommandError`` for a pose command whose frame the policy does
         not state.
         """
-        samples = self.samples(rig.sent, time_ns)
-        runtime.start_tick(
-            min((stamp for name, (_, stamp) in samples.items() if name.startswith(keys.IMAGE_PREFIX)), default=None)
-        )
-        obs = {
-            **{name: value for name, (value, _) in samples.items()},
-            keys.TASK: self.instruction(time_ns),
-            keys.DESCRIPTOR: self.ep.static.get(eval_keys.EMBODIMENT, ''),
-        }
+        obs: dict[str, Any] = {}
+        for name, (value, stamp) in self.samples(rig.sent, time_ns).items():
+            # Recording time need not share a clock with the world timestamps.
+            if self.timeline != RECORDED_TIME:
+                emitted_ns, received_ns = stamp.get(EMITTED_WORLD), stamp.get(RECEIVED_WORLD)
+                if emitted_ns is not None or received_ns is not None:
+                    value = Sample(value, emitted_ns, received_ns)
+            obs[name] = value
+        obs[keys.TASK] = self.instruction(time_ns)
+        obs[keys.DESCRIPTOR] = self.ep.static.get(eval_keys.EMBODIMENT, '')
         if (bounds := self.ep.static.get(WORKSPACE_BOUNDS)) is not None:
             obs[WORKSPACE_BOUNDS] = bounds
+        for image, meta in self.ep.static.get(CAMERAS, {}).items():
+            if not _is_recording_only(self.ep, image):
+                obs[keys.camera_meta_of(image)] = meta
         try:
+            obs.update(runtime.start_tick())
             step = run.send(obs)
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
@@ -249,7 +264,7 @@ def play(
         raise ValueError(f'start_sec must be 0 or more, not {start_sec}: every observation has a value only from 0')
     if calls is not None and calls < 0:
         raise ValueError(f'calls must be 0 or more, not {calls}')
-    observed = [name for name in ep.signals if keys.is_observation(name)]
+    observed = [name for name in ep.signals if keys.is_observation(name) and not _is_recording_only(ep, name)]
     timeline = next((t for t in TIMELINES if all(t in ep.signals[name].timelines for name in observed)), None)
     if not observed or timeline is None:
         raise ValueError(f'The episode has no observation on one of the timelines {TIMELINES}')

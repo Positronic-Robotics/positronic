@@ -18,11 +18,18 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from positronic import geom, keys
-from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
+from positronic.drivers.roboarm.command import (
+    CartesianDelta,
+    CartesianPosition,
+    DeltaCommand,
+    JointDelta,
+    JointPosition,
+)
 from positronic.policy import control
 from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
+from positronic.policy.codecs import UnpackSamples
 from positronic.policy.needs import stated_needs
-from positronic.utils import frozen_view
+from positronic.utils.lazy import OverlayMapping
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +145,7 @@ class _Hold:
         """Put each absolute command of ``commands`` in ``targets``. A delta command moves the arm once, so its channel
         has no known target after it. A channel that ``commands`` leaves out keeps its target."""
         for channel, command in commands.items():
-            if isinstance(command, (CartesianDelta, JointDelta)):
+            if isinstance(command, DeltaCommand):
                 targets.pop(channel, None)
             else:
                 targets[channel] = command
@@ -218,16 +225,18 @@ class SwitchHold(Policy):
 
     def run(self, runtime: Runtime) -> PolicyRun:
         hold = _Hold(self._channels, self._step_limits)
+        unpack = UnpackSamples()
         run = runtime.start(self._policy)
         try:
             obs = yield
             while True:
+                values = unpack.encode(obs)
                 try:
-                    step = run.send(frozen_view({**obs, **hold.grips(obs)}))
+                    step = run.send(OverlayMapping(obs, add=hold.grips(values)))
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
-                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), obs)
+                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), values)
                 outputs = dict(step.outputs)
                 if rig.held_back is not None:
                     outputs[control.CONTROL_SOURCE] = control.NO_SOURCE

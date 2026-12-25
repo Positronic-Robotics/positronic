@@ -76,8 +76,7 @@ Other models:
 
 Approximate values, from one run of each image in October 2026. A later build of an image can use
 different values. The platform gives an image 24 GB of GPU memory unless its endpoint states a larger
-need ([GPU memory](#gpu-memory)). The last two images need more, so a competition run of them does
-not fit.
+need ([GPU memory](#gpu-memory)). The last two images need more.
 
 | Image | Disk, pulled image | Memory, test without a GPU | GPU memory |
 |---|---|---|---|
@@ -122,6 +121,8 @@ submission.
 - The default command is `droid`: wrist plus `image.exterior` in both exterior slots. Run the image
   with `droid_3cam` to use `image.exterior_2` as the second exterior view.
 - Ordinary sessions play each chunk whole. `horizon_sec=<seconds>` limits playback before replanning.
+- A gripper value above 0.5 closes the gripper, and a value at or below opens it, as in the RoboLab client that
+  BFL's server is written for.
 - `--offload_text_encoder=True` keeps the text encoder on CPU between prompt-cache misses,
   reducing GPU memory use on cards such as the 32 GB RTX 5090.
 - `droid_rtc` and `droid_3cam_rtc` use the client's remaining plan and recent round-trip durations
@@ -195,7 +196,7 @@ mkdir -p ~/.config/positronic
 install -m 600 /dev/null ~/.config/positronic/registry-password
 printf 'Registry token: '; IFS= read -rs token; echo        # paste the token at the prompt
 printf %s "$token" > ~/.config/positronic/registry-password; unset token
-uv run positronic eval run --eval=<eval> \
+uv run positronic eval run --eval=<eval> --org=<org> \
     --policy-image=<registry>/<you>/<image>@sha256:<digest> \
     --registry-username=<user> \
     --registry-password-file=~/.config/positronic/registry-password
@@ -248,7 +249,7 @@ hours, so make a new password just before you submit:
 mkdir -p ~/.config/positronic
 install -m 600 /dev/null ~/.config/positronic/registry-password
 aws ecr get-login-password --region <region> > ~/.config/positronic/registry-password
-uv run positronic eval run --eval=<eval> \
+uv run positronic eval run --eval=<eval> --org=<org> \
     --policy-image=<account>.dkr.ecr.<region>.amazonaws.com/<repository>@sha256:<digest> \
     --registry-username=AWS \
     --registry-password-file=~/.config/positronic/registry-password
@@ -271,8 +272,9 @@ uv run positronic eval run --eval=<eval> \
    (`image_too_large`). Both are charged to your quota. The image has two more budgets, in
    [The container](#the-container).
 3. It runs the image on a GPU VM with **no arguments**. Your `CMD` or `ENTRYPOINT` starts the
-   server. The platform passes no flags and no secrets. It sets one variable, `AUTH_TOKEN`, the
-   run's bearer token. An image with no start command runs the base image's `CMD ["bash"]`, which
+   server. The platform passes no flags and no secrets. It sets two variables: `AUTH_TOKEN`, the
+   run's bearer token, and `POLICY_FILES_DIR`, the directory for the files that the run returns
+   ([Return your own files](#return-your-own-files)). An image with no start command runs the base image's `CMD ["bash"]`, which
    exits, and the run fails with `policy_setup_crash`.
 4. It denies all network egress from the container for the whole run. Only the simulator can
    reach your container, on port 8000. A download at start hangs or fails.
@@ -282,9 +284,9 @@ uv run positronic eval run --eval=<eval> \
    answer. A 25 GB image takes about 10 minutes to pull.
 6. It opens one WebSocket session per episode at `/api/v1/session`, with the bearer token and the
    endpoint's `query`, if it states one ([Session params](#session-params)). A
-   competition run plays up to 12 episodes at the same time, so up to 12 sessions are open at the same
-   time. The server must answer all of them, with one state for each session. A plan outside the
-   competition can state a lower count ([Session limit](#session-limit)).
+   run plays up to 12 episodes at the same time, so up to 12 sessions are open at the same
+   time. The server must answer all of them, with one state for each session. A plan can state a
+   lower count ([Session limit](#session-limit)).
 7. It fails the run with `policy_setup_crash` if a route refuses the run's own token. The vendor
    servers read `AUTH_TOKEN` and check it. A server of your own may check it or ignore it.
 8. The GPU is one `1g.24gb` slice of an RTX PRO 6000: 24192 MiB of VRAM and a quarter of the card's
@@ -316,7 +318,13 @@ holds each value below. The platform runs every image under them. An endpoint th
 | Limit | Value | Constant |
 |---|---|---|
 | The port the server listens on | 8000 | `POLICY_PORT` |
-| The one variable the platform sets | `AUTH_TOKEN` | `AUTH_TOKEN_ENV` |
+| The variable that holds the run's token | `AUTH_TOKEN` | `AUTH_TOKEN_ENV` |
+| The directory whose files a run returns | `/policy_files` | `FILES_DIR` |
+| The variable that names that directory | `POLICY_FILES_DIR` | `FILES_DIR_ENV` |
+| The room in that directory | 1 GiB | `FILES_ROOM_BYTES` |
+| The entries in that directory | 16,384 | `FILES_ROOM_ENTRIES` |
+| The file data that one run gets | 64 MiB | `FILES_DELIVERED_BYTES` |
+| The files that one run gets | 1,000 | `FILES_DELIVERED_COUNT` |
 | The deadline for VM boot and the pull | 1800 s | `IMAGE_FETCH_DEADLINE_S` |
 | The deadline for the server's start, from the end of the pull | 1800 s | `WARMUP_DEADLINE_S` |
 | The GPU slice, with no `min_vram_gb` | `1g.24gb` | `MIG_PROFILE` |
@@ -420,8 +428,7 @@ bytes. The platform then gives the run the smallest slice that holds it:
 
 `nvidia-smi` reports MiB. Convert a peak you measured with MiB × 2^20 / 10^9, round up, and add
 headroom. The largest slice depends on the GPU the run is placed on. A need that no slice of that GPU
-holds is refused when you submit. A competition run keeps the published slice: a competition plan
-whose `min_vram_gb` is more than 25 is refused. A run that dies when it runs out of GPU memory names
+holds is refused when you submit. A run that dies when it runs out of GPU memory names
 `min_vram_gb` in its failure.
 
 `positronic eval run --min-vram-gb=40` states it beside `--policy-image`. A plan file states it on
@@ -472,8 +479,7 @@ wrong.
 An `image` endpoint may state `max_concurrent_sessions`: the most sessions the platform holds open to
 the image at the same time, an integer of 1 or more. A server that answers one session at a time
 states 1. The platform then plays fewer episodes at the same time, and the run takes longer. With no
-value, a run may open up to 12 sessions. A competition run keeps the published count: a competition
-plan that states `max_concurrent_sessions` is refused.
+value, a run may open up to 12 sessions.
 
 ```yaml
 endpoints:
@@ -490,7 +496,7 @@ An `image` endpoint may state `query`: the params the platform puts on each sess
 `horizon_sec=0.5`. One image then runs with another setting and no rebuild. A positronic server reads
 each value as a JSON literal and applies it to its pipeline config, and it refuses a param that the
 pipeline does not take. The query has no leading `?` and holds visible ASCII only: write a space as
-`%20` and `#` as `%23`. A competition run may state a query too.
+`%20` and `#` as `%23`.
 
 ```yaml
 endpoints:
@@ -510,31 +516,28 @@ client at the version it pins. Run them from the checkout:
 uv run platform-register --alias="<display name>"      # a device sign-in; prints the key once
 export POSITRONIC_PLATFORM_API_KEY=<the key it printed>
 uv run positronic eval catalog                          # the evals your key may name
-uv run positronic eval run --eval=<eval> \
+uv run positronic eval run --eval=<eval> --org=<org> \
     --policy-image=docker.io/<you>/<image>@sha256:<digest> \
     --transaction-key=<a name for this attempt>
 uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 ```
 
+- `--org` names the organization that the run is for. Each account has a personal organization.
+  [Credits and billing](credits-and-billing.md) tells what a run costs. The command refuses a policy
+  image with no `--org`.
 - Pin by digest. A tag is resolved at submission, so a tag can name bytes you did not test.
 - A private image adds `--registry-username` and `--registry-password-file`; see
   [A private image](#a-private-image).
 - `--policy-query=horizon_sec=0.5` states the session params of the image; see
   [Session params](#session-params).
-- `--min-vram-gb=40` states the GPU memory the image needs. A private run (`--org`) then gets a
-  larger slice; see [GPU memory](#gpu-memory).
+- `--min-vram-gb=40` states the GPU memory the image needs. The run then gets a larger slice; see
+  [GPU memory](#gpu-memory).
 - Reuse the transaction key on a retry. The same key returns the original submission; a retry
   without one spends quota again. The same key with a different request is refused as a conflict.
 - `positronic eval catalog` prints the evals your key may name, and the tasks each one runs. The
   catalog changes, so read the names from it. Start with the smallest eval it offers: it answers
   whether the image serves at all.
-- A competition submission needs an entry from your team:
-  [Enter the competition](nebius-competition.md#enter-the-competition).
-- `users.me` reports your quota. A competition submission counts against a daily limit:
-  [Submissions per day](nebius-competition.md#submissions-per-day). An
-  [eval plan](../client/README.md#eval-plans) for the lab rig, a real robot, does not count against
-  it.
 
 ## Read the outcome
 
@@ -601,6 +604,66 @@ at the same time. Your runs that overlap this one get the same lines. Lines from
 container served a run of another account are left out, so such a run can get a short log or no
 log.
 
+### Return your own files
+
+Your server can write its own files, for example a trace of each call, and the run returns them.
+
+- Write the files under `/policy_files`. The variable `POLICY_FILES_DIR` names that path. Any
+  user in the container can write there.
+- The directory holds up to 1 GiB and 16,384 entries for the life of the container. The file
+  system rounds its entry count up, so a few more entries fit, but a run takes no file past the
+  first 16,384 entries (`walk_stopped` below). A write past the room fails with "No space left on
+  device". The platform does not delete your files. Delete the old ones yourself.
+- One container serves many runs and many episodes, also at the same time. Put the session id in
+  each file name, for example `/policy_files/<session_id>/trace.jsonl`. A model in the positronic
+  server gets that id as `session_id` on each call ([Connect your model](connect-your-model.md)).
+  Each episode records it in its metadata as `session_id`, so you can match each file to its
+  episode. A server of your own sends the id in its ready message, as the positronic server does.
+- Each run gets the directory as it was after the run's last session on that container: the
+  newest files first, up to 64 MiB and 1,000 files. A file that does not fit whole gives its last
+  bytes.
+- The platform takes regular files only. It skips links, pipes and sockets, a name that is not
+  UTF-8 or holds a control character, a path deeper than 8 directories, and a name part over
+  255 bytes.
+- The platform takes the files every minute, and when the container exits or stops answering. A
+  VM that the cloud takes back can lose the files of the last minute.
+- A run gets no files from a container that served a run of another account before the files
+  were taken. This happens only where two accounts submit the same image digest.
+- The files are shown only to your team, as the log is. A run returns them on the same runs as
+  `policy_log`.
+
+`positronic eval download --id=<run> --output_dir=<dir>` saves the files under
+`<dir>/policy_files/`: `manifest.json`, and one archive `<number>.tar.gz` for each container that
+gives its files. Unpack an archive with `tar -xzf`. A run whose containers hold no file gets no
+`policy_files/`.
+
+`manifest.json` holds `copies`: one entry for each container that served a session of the run, in
+the order of the run's first session on each. An entry has these fields:
+
+| Field | What it holds |
+|---|---|
+| `number` | The number of the container in the run, from 1. Its archive is `<number>.tar.gz`. |
+| `windows` | The times of the run's sessions on the container, each a `start` and an `end`. An empty list means that the container served this run alone. |
+| `archive` | The name of the archive, or `null` where the container gives no file. |
+| `taken_at` | When the platform took the files. |
+| `files` | Each file in the archive, newest first: its `path` under `/policy_files`, its `size`, its `mtime`, and `cut`, which is `true` where the archive holds only the last bytes of the file. |
+| `left_out` | The newest files past the share of a run, up to 1,000, in the form of `files`. |
+| `more_left_out` | The count of the other files past the share. |
+| `skipped` | The count of each kind of entry that the platform does not take: `links`, `special_files` (pipes, sockets and devices), `bad_names`, `too_deep`, and `unreadable` (an entry that went away or changed while the platform read it). |
+| `walk_stopped` | `true` where the directory held more than 16,384 entries. The platform reads only the first 16,384 entries that it finds, so it does not take the files past them, and `files`, `left_out` and the counts miss them. |
+| `withheld` | Why the run gets no files of the container, or `null`. |
+
+`withheld` is one of these:
+
+- `another_account`: before the files were taken, the container served a run of another account.
+- `unknown_account`: before the files were taken, the container served a session that the
+  platform could not tie to a run.
+- `no_record`: the platform took no files of the container.
+- `another_generation`: the files that the platform holds are of another container.
+- `archive_changed`: the files changed at each of three reads, so the platform got no whole copy.
+- `bad_record`: the platform's record of the files is too large or does not parse.
+- `archive_too_large`: the archive is larger than the share of a run.
+
 ### The episodes
 
 `submissions.artifacts` lists what a finished run wrote, one page at a time, and it is the only
@@ -613,7 +676,9 @@ client calls it with `list_artifacts`, and `positronic eval download` downloads 
 - The route's `prefix` filter is read under the submission's own prefix, so one attempt's
   episodes are `attempts/<n>/episodes/`. A run of a MolmoSpaces or a RoboLab eval writes
   `episodes/` and `timing.jsonl` under an attempt ([below](#the-time-of-each-call)). A run of
-  another eval can also write `logs/`, the output of the eval itself. `control/` is never listed.
+  another eval can also write `logs/`, the output of the eval itself. `policy_files/` holds the
+  files that your policy wrote ([Return your own files](#return-your-own-files)). `control/` is
+  never listed.
 - The route pages: pass `after` with the `next` of the page before it. These links expire after
   15 minutes, like the three above.
 - `attempts/<n>/episodes/` is a positronic dataset root. Download the whole tree, and positronic

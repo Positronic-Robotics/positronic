@@ -9,6 +9,7 @@ from functools import partial
 
 import numpy as np
 import pos3
+import psutil
 import pytest
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import OP_PING
@@ -172,6 +173,37 @@ def test_serve_subprocess_gives_again_the_port_of_a_launcher_that_exited(monkeyp
     for _ in range(2):
         with serve_subprocess(_listening_spawn, 'localhost') as (_, given):
             assert given == port
+
+
+def _runs(process: psutil.Process) -> bool:
+    """False also for a zombie, which stays where PID 1 of a container does not reap orphans."""
+    try:
+        return process.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+@pytest.mark.timeout(60.0)
+def test_serve_subprocess_kills_a_server_below_uv_that_ignores_sigterm(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(launcher, '_STOP_DEADLINE', 0.5)
+    ignore_sigterm = 'import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+    spawned: list[subprocess.Popen] = []
+
+    def spawn(host: str, port: int) -> subprocess.Popen:
+        command = ['uv', 'run', '--no-project', '--', sys.executable, '-c', ignore_sigterm + _LISTEN_SCRIPT, str(port)]
+        spawned.append(subprocess.Popen(command, stdin=subprocess.PIPE, text=True))
+        _let_bind(spawned[0])
+        return spawned[0]
+
+    with serve_subprocess(spawn, 'localhost'):
+        servers = psutil.Process(spawned[0].pid).children(recursive=True)
+    assert servers
+    deadline = time.monotonic() + 10.0
+    while (alive := [server for server in servers if _runs(server)]) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    for server in alive:
+        server.kill()
+    assert not alive
 
 
 @pytest.mark.timeout(60.0)
@@ -466,7 +498,8 @@ class TestSingleArm:
     def test_the_wire_names_mirror_the_positronic_keys(self):
         assert protocol.ROBOT_COMMAND == keys.ROBOT_COMMAND
         assert protocol.TARGET_GRIP == keys.TARGET_GRIP
-        assert protocol.arm_channel(protocol.ROBOT_COMMAND, 'left') == keys.arm_channel(keys.ROBOT_COMMAND, 'left')
+        for arm in ('left', None):
+            assert protocol.arm_channel(protocol.ROBOT_COMMAND, arm) == keys.arm_channel(keys.ROBOT_COMMAND, arm)
         assert protocol.ROBOT_STATE == keys.ROBOT_STATE
         assert protocol.JOINTS_SUFFIX == keys.JOINTS_SUFFIX
         assert protocol.MOUNTS == eval_keys.MOUNTS

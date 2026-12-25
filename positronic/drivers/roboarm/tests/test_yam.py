@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import pickle
+import re
 import struct
 import subprocess
 import sys
@@ -15,11 +16,12 @@ import types
 from collections.abc import Callable, Generator, Iterator
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mujoco as mj
 import numpy as np
 import pytest
+from scipy.spatial.distance import cdist
 
 import pimm
 import positronic.cfg.embodiment as embodiment_cfg
@@ -35,6 +37,7 @@ from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.arm_state import SixJointState
+from positronic.drivers.roboarm.guard import Attachment
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
 from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS, IK_POS_TOL
 from positronic.drivers.roboarm.models import (
@@ -45,14 +48,16 @@ from positronic.drivers.roboarm.models import (
     YAM_MJCF_PATH,
     bundled_yam_model,
 )
+from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.servo import Servo, ServoOutput
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
-from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
+from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
 from positronic.drivers.roboarm.yam.kinematics import (
     CLEAR_BODIES,
@@ -67,17 +72,26 @@ from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Step
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.keys import OBS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 from positronic.utils import package_assets_path
 
+if TYPE_CHECKING:
+    from shared_kinematics import ObstacleCheck  # pyright: ignore[reportMissingImports]
+
 PARK = np.zeros(6)
 RAISED = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 DEFAULT_TUNING = yam.PARK_SETTLE
-MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
-# The largest change of the joint speed of a streamed step in one tick after a refused command
-MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL_HZ
+# The highest joint speed limit of the arm; it sets no acceleration limit by default
+MAX_JOINT_SPEED = float(np.max(yam.DEFAULT_MOTION.speed))
+# The joint motion limits with an acceleration limit on each joint, and that limit
+CAPPED_MOTION = dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(6, 12.0))
+MAX_JOINT_ACCEL = float(np.max(CAPPED_MOTION.accel))
+MAX_STREAMED_STEP = MAX_JOINT_SPEED / yam._CONTROL_HZ
+# The largest change of the joint speed of a streamed step in one tick under ``CAPPED_MOTION``
+MAX_STREAMED_SPEED_CHANGE = MAX_JOINT_ACCEL / yam._CONTROL_HZ
 # A world pose streams on the follow, or on the servo
 STREAMS = pytest.mark.parametrize('servo_on', [False, True], ids=['follow', 'servo'])
 OPEN, CLOSED = 0.0, 1.0
@@ -114,18 +128,26 @@ I2RT_GRAVITY_COMP = [1.0, 1.1, 1.1, 1.2, 1.0, 1.0]  # i2rt's own factors for the
 I2RT_COULOMB_FRICTION = [0.3, 0.3, 0.3, 0.06, 0.06, 0.06]  # i2rt's own Coulomb friction for the YAM arm, in Nm
 # The arm meta of a chain that runs that compensation, and of one that runs i2rt's own
 STATION_ARM_META = {
+    roboarm_keys.ATTACHMENTS: [],
     roboarm_keys.GRAVITY_COMP_FACTOR: [*STATION_GRAVITY_COMP, 1.0],
     roboarm_keys.EE_MASS: STATION_EE_MASS,
     roboarm_keys.USE_COULOMB_FRICTION: True,
     roboarm_keys.COULOMB_FRICTION: [*STATION_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+    roboarm_keys.CLIP_SELF_COLLISION: False,
+    roboarm_keys.SLIDE_ALONG_SIDES: False,
 }
 I2RT_ARM_META = {
+    roboarm_keys.ATTACHMENTS: [],
     roboarm_keys.GRAVITY_COMP_FACTOR: [*I2RT_GRAVITY_COMP, 1.0],
     roboarm_keys.EE_MASS: None,
     roboarm_keys.USE_COULOMB_FRICTION: False,
     roboarm_keys.COULOMB_FRICTION: [*I2RT_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+    roboarm_keys.CLIP_SELF_COLLISION: False,
+    roboarm_keys.SLIDE_ALONG_SIDES: False,
 }
 
 
@@ -285,9 +307,11 @@ class Rig:
         gripper_force_cap_n=None,
         grasp_tuning=None,
         stream=DEFAULT_STREAM,
+        motion: Motion = yam.DEFAULT_MOTION,
         obstacles=NO_OBSTACLES,
         base_pose=None,
         driver: yam.Robot | None = None,
+        attachments: tuple[Attachment, ...] = (),
     ):
         if obstacles.boxes:
             pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
@@ -329,7 +353,9 @@ class Rig:
             grasp_tuning=grasp_tuning,
             gripper_force_cap_n=gripper_force_cap_n,
             stream=stream,
+            motion=motion,
             obstacles=obstacles,
+            attachments=attachments,
             base_pose=base_pose,
         )
         self.clock = MockClock()
@@ -383,6 +409,13 @@ class Rig:
 @pytest.fixture
 def rig():
     result = Rig()
+    yield result
+    result.loop.close()
+
+
+@pytest.fixture
+def capped_rig():
+    result = Rig(motion=CAPPED_MOTION)
     yield result
     result.loop.close()
 
@@ -1015,6 +1048,51 @@ def test_a_move_the_servo_holds_short_of_its_tolerance_settles_onto_its_target(w
     assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+class CreepingJoint:
+    """Readings in which joint 6 rests ``gap_rad`` off its command and creeps on at 15 mrad/s, back by 4 mrad at each
+    slip: no window of the still rule is still."""
+
+    JOINT, RATE_RAD_S, SLIP_RAD = 5, 0.015, 0.004
+
+    def __init__(self, rig: Rig, monkeypatch: pytest.MonkeyPatch, gap_rad: float):
+        self.read, self.clock, self.gap_rad = rig.vendor.get_observations, rig.clock, gap_rad
+        monkeypatch.setattr(rig.vendor, 'get_observations', self)
+
+    def __call__(self) -> dict[str, np.ndarray]:
+        obs = self.read()
+        obs[yam._JOINT_POS][self.JOINT] += self.gap_rad + (self.RATE_RAD_S * self.clock.now()) % self.SLIP_RAD
+        return obs
+
+
+def test_a_blocking_move_on_its_target_that_is_not_still_by_the_timeout_arrives_and_names_the_joint(
+    world: pimm.World, rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Joint 6 rests 8 mrad off, inside the 20 mrad tolerance, and moves more than the 2 mrad per 0.2 s of a still
+    arm."""
+    rig.rest()
+    CreepingJoint(rig, monkeypatch, gap_rad=0.008)
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+    _until_answered(rig, answer)
+    assert answer.result() is MoveStatus.ARRIVED
+    assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(YAM_JOINT_NAMES[CreepingJoint.JOINT] in message for message in warnings), warnings
+
+
+def test_a_blocking_move_off_its_target_that_is_not_still_by_the_timeout_faults_and_names_the_joint(
+    world: pimm.World, rig: Rig, monkeypatch: pytest.MonkeyPatch
+):
+    rig.rest()
+    CreepingJoint(rig, monkeypatch, gap_rad=yam.MOVE_SETTLE.tolerance_rad + 0.005)
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+    _until_answered(rig, answer)
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert isinstance(answered.value.__cause__, TimeoutError)
+    assert YAM_JOINT_NAMES[CreepingJoint.JOINT] in str(answered.value.__cause__)
+    assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
+
+
 @pytest.mark.parametrize('distance', [0.5, 1.047, 2.0])
 def test_a_blocking_move_is_paced_by_the_distance_it_travels(world, rig, monkeypatch, distance):
     rig.rest()
@@ -1079,6 +1157,21 @@ def test_the_setpoint_is_the_joints_and_the_grip_that_the_chain_received_last(ri
     assert _last(rig.setpoints).grip == pytest.approx(0.6)
 
 
+def test_the_chain_receives_a_streamed_grip_in_proportion(rig: Rig):
+    rig.raise_arm()
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    opened = []
+    for grip in sweep:
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.grip.push(float(grip))
+        rig.tick()
+        opened.append(rig.vendor.targets[-1][6])
+
+    np.testing.assert_allclose(opened, 1.0 - sweep, rtol=0, atol=1e-6)  # the chain's 1 is open
+
+
 def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
     rig.raise_arm()
     rig.commands.push(command.JointPosition(RAISED + 0.3))
@@ -1116,7 +1209,7 @@ def test_a_late_tick_moves_the_streamed_target_no_faster_than_the_cap(rig, monke
     rig.clock.advance(0.0095)  # the loop wakes 9.5 ms late, and its next tick comes 0.5 ms later
     rig.tick(0.05)
     steps = np.max(np.abs(np.diff(_asked(rig)[-len(sent_at) :], axis=0)), axis=1)
-    assert np.all(steps <= yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S * np.diff(sent_at) + 1e-12)
+    assert np.all(steps <= MAX_JOINT_SPEED * np.diff(sent_at) + 1e-12)
 
 
 def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes(rig):
@@ -1128,6 +1221,74 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
     rig.tick()
     asked = _asked(rig)[sent - 1 :]
     assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
+
+
+# Joints 2 and 3, the shoulder and the elbow
+SHOULDER_AND_ELBOW = [1, 2]
+# The limits of a user who sets joints 2 and 3 to 2.0 rad/s, and keeps the default on the other joints
+SLOW_SHOULDER_AND_ELBOW = dataclasses.replace(
+    yam.DEFAULT_MOTION, speed=np.array([np.pi, 2.0, 2.0, np.pi, np.pi, np.pi])
+)
+
+
+# Far from RAISED on joints 1, 2 and 3: each path asks joints 2 and 3 for more than 2.0 rad/s
+FAR = RAISED + np.array([1.0, 1.5, 1.2, 0.0, 0.0, 0.0])
+
+
+def _shoulder_and_elbow_speeds(sent: list[tuple[float, np.ndarray]]) -> np.ndarray:
+    """The speeds of joints 2 and 3 between the last commands of each tick in ``sent``."""
+    last = dict(sent)
+    times, joints = np.array(list(last)), np.array(list(last.values()))
+    return np.abs(np.diff(joints, axis=0) / np.diff(times)[:, None])[:, SHOULDER_AND_ELBOW]
+
+
+def _record_commands(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, np.ndarray]]:
+    """From now on, the time on the rig clock and the joints of each command sent."""
+    sent, send = [], rig.vendor.command_joint_pos
+
+    def record(joint_pos: np.ndarray) -> None:
+        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+        send(joint_pos)
+
+    monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
+    return sent
+
+
+@pytest.mark.parametrize('refused', [False, True], ids=['stream', 'after_refused'])
+@pytest.mark.parametrize('motion', [yam.DEFAULT_MOTION, SLOW_SHOULDER_AND_ELBOW], ids=['default', 'slow'])
+def test_a_streamed_joint_target_turns_joints_2_and_3_at_their_speed_limit_at_most(
+    motion: Motion, refused: bool, monkeypatch: pytest.MonkeyPatch
+):
+    rig = Rig(park_after_idle_s=60.0, motion=motion)
+    try:
+        rig.raise_arm()
+        if refused:
+            _refuse_a_command(rig)
+        sent = _record_commands(rig, monkeypatch)
+        rig.commands.push(command.JointPosition(FAR))
+        rig.tick(1.5)
+        peak = np.max(_shoulder_and_elbow_speeds(sent))
+        assert peak == pytest.approx(float(np.max(motion.speed[SHOULDER_AND_ELBOW])))
+        np.testing.assert_array_equal(_asked(rig)[-1], FAR)
+    finally:
+        rig.loop.close()
+
+
+@STREAMS
+def test_a_streamed_cartesian_target_turns_joints_2_and_3_no_faster_than_their_speed_limit(
+    servo_on: bool, monkeypatch: pytest.MonkeyPatch
+):
+    rig = Rig(park_after_idle_s=60.0, motion=SLOW_SHOULDER_AND_ELBOW)
+    rig.servo_on.push(servo_on)
+    try:
+        rig.ready()
+        sent = _record_commands(rig, monkeypatch)
+        _stream_poses(rig, [YamKinematics().fk(FAR)] * 150)
+        speeds = _shoulder_and_elbow_speeds(sent)
+        assert np.max(speeds) <= 2.0 * (1 + 1e-6)
+        assert np.max(speeds) > 0.9 * 2.0, 'the stream did not ask for the speed limit'
+    finally:
+        rig.loop.close()
 
 
 # A streamed command that the driver refuses
@@ -1150,7 +1311,10 @@ def _streamed_speeds(asked: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.parametrize('refused', [NOT_FINITE, PINNED_MODE], ids=['not_finite', 'pinned_mode'])
-def test_a_joint_jump_after_a_refused_command_brakes_to_stop_on_its_target_within_the_acceleration_cap(rig, refused):
+def test_a_joint_jump_after_a_refused_command_brakes_to_stop_on_its_target_within_the_acceleration_cap(
+    capped_rig: Rig, refused: command.CommandType
+):
+    rig = capped_rig
     rig.raise_arm()
     sent = _refuse_a_command(rig, refused)
     target = RAISED + np.array([0.0, 0.0, 0.0, 0.4, 0.0, -0.8])
@@ -1163,19 +1327,17 @@ def test_a_joint_jump_after_a_refused_command_brakes_to_stop_on_its_target_withi
     np.testing.assert_array_equal(asked[-1], target)
 
 
-def test_a_stream_that_landed_after_a_refused_command_steps_at_the_speed_cap_again(rig):
+def test_a_stream_with_no_acceleration_limit_steps_at_the_speed_cap_from_rest_also_after_a_refused_command(rig: Rig):
+    assert np.all(np.isinf(yam.DEFAULT_MOTION.accel)), 'a YAM arm sets an acceleration limit by default'
     rig.raise_arm()
-    _refuse_a_command(rig)
+    sent = _refuse_a_command(rig)
     rig.commands.push(command.JointPosition(RAISED + np.array([0.0, 0.0, 0.0, 0.4, 0.0, 0.0])))
-    rig.tick(0.9)
-    sent = len(rig.vendor.targets)
-    rig.commands.push(command.JointPosition(RAISED))
     rig.tick()
     assert np.max(np.abs(_asked(rig)[sent] - _asked(rig)[sent - 1])) == pytest.approx(MAX_STREAMED_STEP)
 
 
 def test_a_target_after_a_refused_command_that_turns_back_changes_the_joint_speed_within_the_acceleration_cap():
-    rig = Rig(park_after_idle_s=10.0)
+    rig = Rig(park_after_idle_s=10.0, motion=CAPPED_MOTION)
     rig.raise_arm()
     sent = _refuse_a_command(rig)
     rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.5, 0.0])))
@@ -1189,29 +1351,15 @@ def test_a_target_after_a_refused_command_that_turns_back_changes_the_joint_spee
     rig.loop.close()
 
 
-def test_a_refused_command_during_a_fast_step_keeps_the_joint_speed_within_the_acceleration_cap(rig):
+def test_a_capped_stream_that_reaches_a_near_target_at_speed_brakes_within_the_acceleration_cap(capped_rig: Rig):
+    rig = capped_rig
     rig.raise_arm()
-    far = RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    rig.commands.push(command.JointPosition(far))
-    rig.tick(0.05)  # the stream steps at the speed cap
     sent = len(rig.vendor.targets)
-    _refuse_a_command(rig)
-    rig.tick(0.9)
-    asked = _asked(rig)[sent - 2 :]
-    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
-    assert np.max(np.abs(speeds[0])) == pytest.approx(yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S)
-    assert np.all(np.abs(np.diff(speeds, axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
-    np.testing.assert_array_equal(asked[-1], far)
-
-
-def test_a_ramp_that_reaches_a_near_target_at_speed_brakes_within_the_acceleration_cap(rig):
-    rig.raise_arm()
-    sent = _refuse_a_command(rig)
     rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
-    rig.tick(0.1)  # the ramp is at speed
+    rig.tick(0.1)  # the stream is at speed
     last, before = _asked(rig)[-1], _asked(rig)[-2]
     speed = (last - before) * yam._CONTROL_HZ
-    # The next step of the ramp lands on this target at a speed it cannot stop from in one tick
+    # The next step of the stream lands on this target at a speed it cannot stop from in one tick
     near = last + (speed - MAX_STREAMED_SPEED_CHANGE * np.sign(speed)) / yam._CONTROL_HZ
     rig.commands.push(command.JointPosition(near))
     rig.tick(0.9)
@@ -1220,44 +1368,10 @@ def test_a_ramp_that_reaches_a_near_target_at_speed_brakes_within_the_accelerati
     np.testing.assert_allclose(asked[-1], near, atol=1e-12)
 
 
-def test_a_ramp_that_lands_at_speed_after_a_late_tick_stops_within_the_acceleration_cap_on_the_next_quick_tick():
-    rig = Rig(park_after_idle_s=10.0)
-    rig.raise_arm()
-    sent_at = []
-    command_joint_pos = rig.vendor.command_joint_pos
-
-    def timed(joint_pos):
-        sent_at.append(rig.clock.now())
-        command_joint_pos(joint_pos)
-
-    rig.vendor.command_joint_pos = timed
-    _refuse_a_command(rig)
-    rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
-    rig.tick(0.02)  # the ramp is at speed
-    last, before = _asked(rig)[-1], _asked(rig)[-2]
-    speed = (last - before) * yam._CONTROL_HZ
-    late = 0.0195
-    # A 19.5 ms step lands on this target at 0.126 rad/s, more than one control tick of the cap stops from
-    landing = speed - np.sign(speed) * DEFAULT_STREAM.max_joint_accel_rad_s2 * late
-    near = last + landing * late
-    rig.commands.push(command.JointPosition(near))
-    for _ in range(100):
-        rig.clock.advance(0.0095)  # the loop wakes 9.5 ms late, and its next tick comes 0.5 ms later
-        rig.tick()
-    asked, gaps = _asked(rig)[-len(sent_at) :], np.diff(sent_at)
-    speeds = np.diff(asked, axis=0) / gaps[:, None]
-    assert np.max(np.abs(speeds)) == pytest.approx(0.36)
-    # The chain takes a setpoint once a control tick, so a speed change counts one control tick at least
-    accel = np.max(np.abs(np.diff(speeds, axis=0)), axis=1) / np.maximum(gaps[1:], 1 / yam._CONTROL_HZ)
-    assert np.max(accel) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
-    np.testing.assert_allclose(asked[-1], near, atol=1e-12)
-    rig.loop.close()
-
-
 def test_a_stream_after_a_refused_command_changes_the_joint_speed_within_the_acceleration_cap_after_late_ticks(
     monkeypatch,
 ):
-    rig = Rig(park_after_idle_s=10.0)
+    rig = Rig(park_after_idle_s=10.0, motion=CAPPED_MOTION)
     rig.raise_arm()
     sent = _refuse_a_command(rig)
     sent_at = []
@@ -1276,10 +1390,10 @@ def test_a_stream_after_a_refused_command_changes_the_joint_speed_within_the_acc
         rig.tick()
     asked, times = _asked(rig)[sent:], np.array(sent_at)
     np.testing.assert_array_equal(asked[-1], at_the_limit)
-    gaps = np.diff(times)
-    speeds = np.diff(asked, axis=0) / gaps[:, None]
-    accel = np.max(np.abs(np.diff(speeds, axis=0)), axis=1) / gaps[1:]
-    assert np.max(accel) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+    counted = np.minimum(np.diff(times), STEP_S)  # a late step counts one tick
+    speeds = np.diff(asked, axis=0) / counted[:, None]
+    accel = np.max(np.abs(np.diff(speeds, axis=0)), axis=1) / counted[1:]
+    assert np.max(accel) <= MAX_JOINT_ACCEL * (1 + 1e-6)
     rig.loop.close()
 
 
@@ -1331,13 +1445,13 @@ def test_a_followed_pose_on_a_chain_that_reports_no_joint_limits_sends_finite_jo
         start = YamKinematics().fk(RAISED)
         there = start.translation + np.array([0.0, 0.1, 0.0])
         asked = _stream_poses(rig, _line(start.translation, there, start.rotation, 0.5))
-        assert np.all(np.isfinite(asked)), 'the ramp sent joints that are not finite'
+        assert np.all(np.isfinite(asked)), 'the follow sent joints that are not finite'
     finally:
         rig.loop.close()
 
 
 def test_a_cartesian_target_that_needs_joint_4_below_minus_half_pi_reaches_the_chain():
-    rig = Rig(park_after_idle_s=60.0)  # no idle park before the ramped move ends
+    rig = Rig(park_after_idle_s=60.0)  # no idle park before the move ends
     try:
         rig.raise_arm()
         wrist_down = RAISED.copy()
@@ -1514,9 +1628,14 @@ def _accelerations(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
     return np.diff(_speeds(times, joints), axis=0) / np.diff(times)[1:, None]
 
 
+def _accel_limited(accel: float) -> Motion:
+    """The joint motion limits of the arm with the acceleration limit ``accel`` on each joint."""
+    return dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(len(YAM_JOINT_NAMES), accel))
+
+
 def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within_the_cap():
     accel = 25.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.ready()
     start = YamKinematics().fk(RAISED)
     there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)  # a 32 cm jump
@@ -1545,15 +1664,19 @@ def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.
     return np.array(list(last)), np.array(list(last.values()))
 
 
-# A tick longer than this counts as a hold: the chain kept the joints, so a ramp starts again from rest
+# A tick longer than this counts as a hold: the chain kept the joints, so a stream starts again from rest
 CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
+# A streamed step counts this long at most: a late tick does not catch up
+STEP_S = yam._Arm._MAX_STEP_S
 
 
-def _capped_speed_changes(times: np.ndarray, joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _capped_speed_changes(
+    times: np.ndarray, joints: np.ndarray, longest: np.ndarray | float = STEP_S
+) -> tuple[np.ndarray, np.ndarray]:
     """The change of each joint speed from each tick to the next, and the time of the later tick that the cap allows
-    it in. A tick counts its time up to ``CATCH_UP_S``; after a longer one the joints start from rest."""
+    it in. A tick counts its time up to ``longest``; after one longer than ``CATCH_UP_S`` the joints start from rest."""
     intervals = np.diff(times)
-    counted = np.minimum(intervals, CATCH_UP_S)
+    counted = np.minimum(intervals, longest)
     speeds = np.diff(joints, axis=0) / counted[:, None]
     before = np.where((intervals[1:] > CATCH_UP_S)[:, None], 0.0, speeds[:-1])
     return np.abs(speeds[1:] - before), counted[1:]
@@ -1566,55 +1689,91 @@ def _uneven_ticks(count: int) -> np.ndarray:
     return np.where(rng.random(count) < 0.1, rng.uniform(0.01, 0.04, count), even)
 
 
+def _record_servo_steps(monkeypatch: pytest.MonkeyPatch) -> dict[float, float]:
+    """The time that the servo steps sent at each time cover, filled as the servo steps."""
+    covered, record_sent = {}, Servo.record_sent
+
+    def record(servo: Servo, q: np.ndarray, out: ServoOutput, now: float) -> None:
+        covered[now] = covered.get(now, 0.0) + out.elapsed
+        record_sent(servo, q, out, now)
+
+    monkeypatch.setattr(Servo, 'record_sent', record)
+    return covered
+
+
 # From 0.3 s on, at speed, each third tick is 16 ms
 _THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 0.016, 0.01)
 
 
 @pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
 @STREAMS
-def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo_on):
+def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(
+    ticks: np.ndarray, servo_on: bool, monkeypatch: pytest.MonkeyPatch
+):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.servo_on.push(servo_on)
+    servo_steps = _record_servo_steps(monkeypatch)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
         times, joints = _stream_on_ticks(rig, there, ticks)  # the move speeds up, slows down and stops
-        changes, counted = _capped_speed_changes(times, joints)
+        longest = np.array([servo_steps[t] for t in times[1:]]) if servo_on else STEP_S
+        changes, counted = _capped_speed_changes(times, joints, longest)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
     finally:
         rig.loop.close()
 
 
-@pytest.mark.parametrize('late_s', [0.025, 0.035])
-@STREAMS
-def test_a_capped_cartesian_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s, servo_on):
-    accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
-    rig.servo_on.push(servo_on)
+@pytest.mark.parametrize('late_s', [0.03, 0.038])
+def test_a_servo_step_after_a_late_tick_moves_each_joint_one_tick_at_most_within_the_caps(late_s: float):
+    motion = dataclasses.replace(_accel_limited(30.0), speed=np.full(len(YAM_JOINT_NAMES), 2.0))
+    rig = Rig(park_after_idle_s=60.0, motion=motion)
+    rig.servo_on.push(True)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
         ticks = np.where(np.arange(60) == 40, late_s, 0.01)  # one late tick at speed
         times, joints = _stream_on_ticks(rig, there, ticks)
-        intervals = np.diff(times)
-        speeds = np.diff(joints, axis=0) / intervals[:, None]
-        late = int(np.argmax(intervals))
-        assert np.max(np.abs(speeds[late - 1])) > 1.0, 'the move was not at speed at the late tick'
-        change = np.max(np.abs(speeds[late] - speeds[late - 1]))
-        assert change <= accel * intervals[late] * (1 + 1e-6), 'the step after the late tick lost its speed'
+        steps = np.diff(joints, axis=0)
+        late = int(np.argmax(np.diff(times)))
+        assert np.max(np.abs(steps[late - 1])) > 0.9 * np.max(motion.speed) * STEP_S, 'the move was not at speed'
+        assert np.all(np.abs(steps[late]) <= motion.speed * STEP_S * (1 + 1e-6)), 'the step passed the speed cap'
+        change = np.abs(steps[late] - steps[late - 1])
+        assert np.all(change <= motion.accel * STEP_S**2 * (1 + 1e-6)), 'the step passed the acceleration cap'
     finally:
         rig.loop.close()
+
+
+def _servo_settle_s(tick_s: float) -> float:
+    """The time of a servo move of 32 cm to within 1 cm of its target, in a loop that runs on ticks of ``tick_s``."""
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(30.0))
+    rig.servo_on.push(True)
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        _stream_on_ticks(rig, start, np.full(30, tick_s))
+        times, joints = _stream_on_ticks(rig, there, np.full(round(2.0 / tick_s), tick_s))
+        gaps = np.array([np.linalg.norm(YamKinematics().fk(q).translation - there.translation) for q in joints])
+        assert gaps[0] > 0.01 > gaps[-1], 'the arm did not move to the target'
+        return times[int(np.argmax(gaps < 0.01))] - times[0]
+    finally:
+        rig.loop.close()
+
+
+def test_a_servo_move_takes_as_long_in_a_loop_of_slow_ticks_as_in_a_loop_on_time():
+    assert _servo_settle_s(0.016) == pytest.approx(_servo_settle_s(0.01), rel=0.1)
 
 
 @pytest.mark.parametrize('stall_s', [0.05, 0.1])
 @STREAMS
 def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up(servo_on, stall_s):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.servo_on.push(servo_on)
     try:
         rig.ready()
@@ -1640,15 +1799,15 @@ def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_tha
         stall = int(np.argmax(np.diff(times)))
         before = (joints[stall] - joints[stall - 1]) / (times[stall] - times[stall - 1])
         assert np.max(np.abs(before)) > 1.0, 'the move was not at speed when the loop stalled'
-        # The chain held the joints over the stall, so the step after it starts from rest within the cap
-        after = (joints[stall + 1] - joints[stall]) / CATCH_UP_S
-        assert np.max(np.abs(after)) <= accel * CATCH_UP_S * (1 + 1e-6), 'the step after the stall jumped'
+        # The chain held the joints over the stall, so the step after it starts from rest within the cap, for one tick
+        after = (joints[stall + 1] - joints[stall]) / STEP_S
+        assert np.max(np.abs(after)) <= accel * STEP_S * (1 + 1e-6), 'the step after the stall jumped'
     finally:
         rig.loop.close()
 
 
 def test_a_capped_descent_that_stops_does_not_pass_below_its_stop_height():
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(12.0))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1663,7 +1822,7 @@ def test_a_capped_descent_that_stops_does_not_pass_below_its_stop_height():
 
 def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_target():
     """A capped move to a near target keeps the tool near its line to the target, and does not pass the target."""
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(12.0))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1680,7 +1839,7 @@ def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_
 
 def test_a_capped_stream_keeps_the_cap_when_a_send_to_the_chain_blocks(monkeypatch):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     try:
         rig.ready()
         sent, send = [], rig.vendor.command_joint_pos
@@ -1708,7 +1867,7 @@ def test_a_capped_stream_keeps_the_cap_when_a_send_to_the_chain_blocks(monkeypat
 
 @pytest.mark.parametrize('way', [(0.3, 0.0, 0.0), (0.2, 0.2, -0.2)])
 def test_a_capped_stream_that_turns_back_at_speed_keeps_the_tool_near_its_line(way):
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(12.0))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1728,7 +1887,7 @@ def test_a_capped_stream_that_turns_back_at_speed_keeps_the_tool_near_its_line(w
 @pytest.mark.parametrize('turn', [3.0, -3.0])
 def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_the_cap(turn, ticks):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     try:
         rig.ready()
         past_the_limit = YamKinematics().fk(RAISED + np.array([0.0, 0.0, 0.0, 0.0, 0.0, turn]))  # the wrist rolls on
@@ -1744,9 +1903,9 @@ def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_
         rig.loop.close()
 
 
-@pytest.mark.parametrize('ticks', [np.full(120, 0.01), _uneven_ticks(120)], ids=['even', 'uneven'])
+@pytest.mark.parametrize('ticks', [np.full(200, 0.01), _uneven_ticks(200)], ids=['even', 'uneven'])
 def test_a_servo_stream_after_a_joint_stream_into_a_joint_limit_keeps_the_joint_in_its_range(ticks):
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(12.0))
     rig.servo_on.push(True)
     try:
         rig.ready()
@@ -1768,20 +1927,22 @@ def test_a_servo_stream_after_a_joint_stream_into_a_joint_limit_keeps_the_joint_
         rig.loop.close()
 
 
-def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration_cap():
-    rig = Rig(stream=StreamTuning(max_joint_accel_rad_s2=1.0))
+def test_each_step_of_a_streamed_joint_target_keeps_the_acceleration_limit_from_rest():
+    accel = 1.0
+    rig = Rig(motion=_accel_limited(accel))
     rig.rest()
     sent = len(rig.vendor.targets)
     rig.commands.push(command.JointPosition(RAISED))
     rig.tick(0.2)
-    first = _asked(rig)[sent] - _asked(rig)[sent - 1]
-    assert np.max(np.abs(first)) == pytest.approx(MAX_STREAMED_STEP, rel=1e-6)
+    speeds = _streamed_speeds(_asked(rig)[sent - 1 :])[:-1]
+    assert np.max(np.abs(speeds[1])) == pytest.approx(accel / yam._CONTROL_HZ, rel=1e-6)
+    assert np.all(np.abs(np.diff(speeds, axis=0)) <= accel / yam._CONTROL_HZ * (1 + 1e-9))
     rig.loop.close()
 
 
 def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_at_its_own_speed():
     accel, turn_speed = 12.0, 1.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, turn_speed_rad_s=turn_speed))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(turn_speed_rad_s=turn_speed), motion=_accel_limited(accel))
     rig.ready()
     poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 500
     times, asked = _timed_stream(rig, poses)
@@ -1810,8 +1971,7 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
     faster than any cap allows."""
     accel = 12.0
     obstacles = (TABLE, RIGHT_WALL) if kept_clear else ()
-    stream = StreamTuning(max_joint_accel_rad_s2=accel)
-    rig = Rig(park_after_idle_s=60.0, stream=stream, obstacles=Obstacles(obstacles))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel), obstacles=Obstacles(obstacles))
     rig.servo_on.push(servo_on)
     try:
         rig.ready()
@@ -1835,7 +1995,7 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
         last = dict(sent)  # the last joints sent in each tick
         times, joints = np.array(list(last)), np.array(list(last.values()))
         streamed = len(dict(sent[:streamed]))
-        cap = max(yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S, yam.MOVE_SETTLE.max_speed_rad_s)
+        cap = max(MAX_JOINT_SPEED, yam.MOVE_SETTLE.max_speed_rad_s)
         assert np.all(np.abs(np.diff(joints, axis=0)) <= cap * np.diff(times)[:, None] * (1 + 1e-6)), 'a step jumped'
         speeds = np.diff(joints, axis=0) / np.diff(times)[:, None]
         assert np.max(np.abs(speeds[streamed - 2])) > 1.0, 'the stream was not at speed when the move came'
@@ -1856,7 +2016,7 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
 
 def test_a_blocking_move_refused_during_a_capped_stream_at_speed_brakes_the_stream_within_the_cap(world, monkeypatch):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1887,9 +2047,9 @@ def test_a_blocking_move_refused_during_a_capped_stream_at_speed_brakes_the_stre
 
 
 def test_a_blocking_move_after_a_joint_stream_at_speed_sends_no_joints_past_the_last_joints_streamed(world):
-    """A joint stream is not capped, so it can stop at its goal from full speed. The brake before a blocking move must
-    not carry the arm on past the joints streamed."""
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    """A joint stream with no acceleration limit can stop at its goal from full speed. The brake before a blocking move
+    must not carry the arm on past the joints streamed."""
+    rig = Rig(park_after_idle_s=60.0)
     try:
         rig.ready()
         start = _asked(rig)[-1]
@@ -1908,7 +2068,7 @@ def test_a_blocking_move_after_a_joint_stream_at_speed_sends_no_joints_past_the_
 
 def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
     """A capped turn that comes to rest stays at rest at its goal."""
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(12.0))
     try:
         rig.ready()
         poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 600
@@ -1924,10 +2084,6 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
 @pytest.mark.parametrize(
     'fields',
     [
-        {'max_joint_accel_rad_s2': 0.0},
-        {'max_joint_accel_rad_s2': np.inf},
-        {'max_joint_accel_rad_s2': True},
-        {'max_joint_jerk_rad_s3': 0.0},
         {'turn_speed_rad_s': True},
         {'turn_speed_rad_s': 0.0},
         {'turn_speed_rad_s': np.nan},
@@ -1947,6 +2103,18 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
 def test_a_stream_tuning_out_of_the_range_of_its_field_is_refused(fields):
     with pytest.raises(ValueError):
         StreamTuning(**fields)
+
+
+def test_the_driver_refuses_joint_motion_limits_of_another_count_of_joints():
+    seven = Motion(speed=np.full(7, 1.0), accel=np.full(7, 1.0), jerk=np.full(7, 1.0))
+    with pytest.raises(ValueError, match='one value per arm joint'):
+        yam.Robot('can0', motion=seven)
+
+
+def test_the_yam_motion_config_takes_a_limit_per_joint_in_place_of_the_default():
+    motion = roboarm_cfg.yam_motion.override(accel=[6.0] * 6).instantiate()
+    np.testing.assert_array_equal(motion.accel, np.full(6, 6.0))
+    np.testing.assert_array_equal(motion.speed, yam.DEFAULT_MOTION.speed)
 
 
 @pytest.mark.parametrize(
@@ -2096,8 +2264,7 @@ def test_a_joint_target_into_the_table_stops_the_arm_at_it():
 @STREAMS
 def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back(servo_on):
     accel = 12.0
-    stream = StreamTuning(max_joint_accel_rad_s2=accel)
-    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=CLEAR)
+    rig = Rig(park_after_idle_s=600.0, motion=_accel_limited(accel), obstacles=CLEAR)
     rig.servo_on.push(servo_on)
     rig.ready()
     start = YamKinematics().fk(RAISED)
@@ -2115,11 +2282,13 @@ def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_b
 YAMBOX_BASE = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
 
 
-def _fast_moves_near_the_yambox_table() -> tuple[np.ndarray, np.ndarray]:
+def _fast_moves_near_the_yambox_table(motion: Motion | None = None) -> tuple[np.ndarray, np.ndarray]:
     """The time and the joints of each command of a capped stream of fast moves of the right yambox arm near its table:
-    moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it."""
+    moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it. ``motion`` is the
+    ``yam_motion`` config where it is None."""
     stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
-    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=YAMBOX_BASE)
+    limits: Motion = roboarm_cfg.yam_motion.instantiate() if motion is None else motion
+    rig = Rig(park_after_idle_s=600.0, stream=stream, motion=limits, obstacles=obstacles, base_pose=YAMBOX_BASE)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -2134,13 +2303,45 @@ def _fast_moves_near_the_yambox_table() -> tuple[np.ndarray, np.ndarray]:
 
 
 def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
-    stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
-    accel = stream.max_joint_accel_rad_s2
-    assert accel is not None
+    obstacles = roboarm_cfg.yambox_obstacles.instantiate()
+    accel = roboarm_cfg.yam_motion.instantiate().accel
     times, asked = _fast_moves_near_the_yambox_table()
     assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
     tips, links = _gaps(asked, boxes=obstacles.boxes, base=YAMBOX_BASE)
     assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+
+
+def test_a_stream_that_the_yambox_table_holds_back_turns_each_joint_no_faster_than_its_speed_limit():
+    # Joints 2 and 3 at 1.5 rad/s: the slides along the table in these moves reach that speed
+    speed = np.array([np.pi, 1.5, 1.5, np.pi, np.pi, np.pi])
+    times, asked = _fast_moves_near_the_yambox_table(dataclasses.replace(yam.DEFAULT_MOTION, speed=speed))
+    assert np.all(np.abs(_speeds(times, asked)) <= speed * (1 + 1e-6))
+
+
+@pytest.mark.parametrize('late_s', [0.0095, 0.02], ids=['short-tick', 'late-tick'])
+def test_a_joint_stream_that_the_table_holds_back_turns_each_joint_within_its_speed_limit_over_the_tick_it_counts(
+    late_s: float, monkeypatch: pytest.MonkeyPatch
+):
+    # Joints 2 and 3 at 0.3 rad/s: the slides along the table in this turn of the wrist reach that speed
+    speed = np.array([np.pi, 0.3, 0.3, np.pi, np.pi, np.pi])
+    rig = Rig(park_after_idle_s=60.0, motion=dataclasses.replace(yam.DEFAULT_MOTION, speed=speed), obstacles=CLEAR)
+    try:
+        rig.ready()
+        _stream_joints(rig, [np.radians([-82.0, 92.0, 18.0, -53.0, -46.0, -20.0])] * 500)  # the fingers on the table
+        down = rig.vendor._pos[:6] + np.array([0.0, 0.0, 0.0, 0.6, 0.0, 0.0])  # the wrist turns the fingers down
+        sent = _record_commands(rig, monkeypatch)
+        for i in range(300):
+            rig.commands.push(command.JointPosition(down))
+            if i % 3 == 2:
+                rig.clock.advance(late_s)  # the loop wakes late; at 9.5 ms its next tick comes 0.5 ms later
+            rig.tick()
+    finally:
+        rig.loop.close()
+    last = dict(sent)
+    times, joints = np.array(list(last)), np.array(list(last.values()))
+    # A streamed step counts one tick at most
+    most = speed * np.minimum(np.diff(times), 1 / yam._CONTROL_HZ)[:, None]
+    assert np.all(np.abs(np.diff(joints, axis=0)) <= most * (1 + 1e-6) + 1e-12)
 
 
 # The compiled check and the numpy reference sum in another order, so a step differs by rounding alone
@@ -2148,22 +2349,98 @@ SAME_STEP_RAD = 1e-9
 
 
 def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_numpy_reference(monkeypatch):
-    compiled, gaps, cut = yam._Arm._kept_clear, [], []
-
-    def both(arm, sent, step, cap=None):
-        out = compiled(arm, sent, step, cap)
-        gaps.append(float(np.max(np.abs(out - ref.kept_clear(arm, sent, step, cap)))))
-        cut.append(bool(np.any(out != step)))
-        return out
-
-    monkeypatch.setattr(yam._Arm, '_kept_clear', both)
+    sk = pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
     _, asked = _fast_moves_near_the_yambox_table()
+    compiled, gaps, cut = YamKinematics.obstacle_check, [], []
+
+    def reference_check(
+        kinematics: YamKinematics,
+        obstacles: Obstacles,
+        base: geom.Transform3D,
+        attachments: tuple[Attachment, ...] = (),
+    ):
+        scene = ref.Scene(kinematics, obstacles, base)
+        return ref.ReferenceCheck(compiled(kinematics, obstacles, base, attachments), scene, gaps, cut)
+
+    def reference_stream(arm: yam._Arm):
+        check = arm._obstacle_check
+        assert check is not None
+        stream = sk.JointStream(arm._stream_limits(None), rest_after=arm._MAX_CATCH_UP_S)
+        return ref.ReferenceStream(stream, check, arm._obstacles.approach_rate_per_s)
+
+    stream = functools.cached_property(reference_stream)
+    stream.__set_name__(yam._Arm, '_guarded_stream')
+    monkeypatch.setattr(YamKinematics, 'obstacle_check', reference_check)
+    monkeypatch.setattr(yam._Arm, '_guarded_stream', stream)
+    _, by_reference = _fast_moves_near_the_yambox_table()
     assert max(gaps) <= SAME_STEP_RAD
     assert sum(cut) >= 20 and len(cut) - sum(cut) >= 20  # the check cuts some steps and keeps others
-    monkeypatch.setattr(yam._Arm, '_kept_clear', ref.kept_clear)
-    _, by_reference = _fast_moves_near_the_yambox_table()
     assert by_reference.shape == asked.shape
     assert np.max(np.abs(by_reference - asked)) <= SAME_STEP_RAD
+
+
+class _HoldingCheck:
+    """An obstacle check that holds each step at the joints sent while ``holding``, and keeps each step otherwise."""
+
+    def __init__(self, compiled: 'ObstacleCheck'):
+        self._compiled, self.holding = compiled, False
+
+    def least_gap(self, q: np.ndarray) -> float:
+        return self._compiled.least_gap(q)
+
+    def clear_step(
+        self,
+        sent: np.ndarray,
+        measured: np.ndarray,
+        step: np.ndarray,
+        rate: float,
+        low: np.ndarray,
+        high: np.ndarray,
+        within_farthest: bool,
+    ) -> np.ndarray:
+        return np.zeros_like(step) if self.holding else step
+
+
+def test_a_joint_stream_that_an_obstacle_held_speeds_up_again_within_the_acceleration_cap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    sk = pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
+    compiled, checks = YamKinematics.obstacle_check, []
+
+    def holding_check(
+        kinematics: YamKinematics,
+        obstacles: Obstacles,
+        base: geom.Transform3D,
+        attachments: tuple[Attachment, ...] = (),
+    ):
+        checks.append(_HoldingCheck(compiled(kinematics, obstacles, base, attachments)))
+        return checks[-1]
+
+    def reference_stream(arm: yam._Arm):
+        check = arm._obstacle_check
+        assert check is not None
+        stream = sk.JointStream(arm._stream_limits(None), rest_after=arm._MAX_CATCH_UP_S)
+        return ref.ReferenceStream(stream, check, arm._obstacles.approach_rate_per_s)
+
+    stream = functools.cached_property(reference_stream)
+    stream.__set_name__(yam._Arm, '_guarded_stream')
+    monkeypatch.setattr(YamKinematics, 'obstacle_check', holding_check)
+    monkeypatch.setattr(yam._Arm, '_guarded_stream', stream)
+    rig = Rig(park_after_idle_s=60.0, motion=CAPPED_MOTION, obstacles=CLEAR)
+    try:
+        rig.ready()
+        far = _asked(rig)[-1] + np.array([0.6, 0.0, 0.0, 0.0, 0.0, 0.0])
+        checks[-1].holding = True
+        held = _stream_joints(rig, [far] * 5)
+        checks[-1].holding = False
+        away = _stream_joints(rig, [far] * 100)
+    finally:
+        rig.loop.close()
+    assert np.ptp(held, axis=0).max() == 0.0, 'the obstacle did not hold the stream'
+    speeds = np.diff(np.vstack([held[-1:], away]), axis=0) * yam._CONTROL_HZ
+    assert np.max(np.abs(speeds)) > 1.0, 'the stream did not speed up'
+    changes = np.abs(np.diff(np.vstack([np.zeros(6), speeds]), axis=0))
+    assert np.all(changes <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
 
 
 def test_the_least_gap_of_the_compiled_obstacle_check_is_the_least_gap_of_each_point():
@@ -2187,6 +2464,29 @@ def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_o
             answer.result()
     tips, links = _gaps(_asked(rig))
     assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
+    rig.loop.close()
+
+
+# At ``CAMERA_DOWN`` the wrist camera is the lowest part of the arm. It reaches into ``UNDER_THE_CAMERA``, and each
+# other part keeps more than its clearance from it.
+CAMERA_DOWN = np.array([0.0, 1.45, 0.48, -0.95, -1.47, 1.67])
+UNDER_THE_CAMERA = Box((0.05, -0.4, -0.3), (0.7, 0.4, 0.0175))
+WRIST_CAMERA = (roboarm_cfg.YAM_WRIST_CAMERA, roboarm_cfg.YAM_WRIST_CAMERA_BRACKET)
+
+
+@pytest.mark.parametrize('attachments', [(), WRIST_CAMERA])
+def test_a_blocking_move_that_puts_only_the_wrist_camera_in_an_obstacle_is_refused_for_the_camera(
+    world: pimm.World, attachments: tuple[Attachment, ...]
+):
+    rig = Rig(park_after_idle_s=60.0, obstacles=Obstacles((UNDER_THE_CAMERA,)), attachments=attachments)
+    rig.ready()
+    answer = _sync_caller(world, rig)(command.JointPosition(CAMERA_DOWN))
+    _until_answered(rig, answer)
+    if attachments:
+        with pytest.raises(ValueError, match='puts the arm in an obstacle'):
+            answer.result()
+    else:
+        assert answer.result() is MoveStatus.ARRIVED
     rig.loop.close()
 
 
@@ -2229,7 +2529,7 @@ def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch, late_s):
     monkeypatch.setattr(rig.vendor, 'command_joint_pos', timed_send)
     asked = _stream_poses(rig, [geom.Transform3D(below, _pointing_down())] * 250)
     tips, _ = _gaps(asked)
-    approach = -np.diff(tips) / np.diff(sent_at)
+    approach = -np.diff(tips) / np.minimum(np.diff(sent_at), STEP_S)  # a late step counts one tick
     allowed = CLEAR.approach_rate_per_s * np.maximum(tips[:-1], 0.0)
     # Linearized per tick, the approach keeps to its rate within a rounding of the step
     assert np.all(approach <= allowed + 0.02)
@@ -2345,7 +2645,7 @@ def test_obstacles_stay_in_the_world_frame_under_a_shifted_and_turned_base():
 
 
 def test_a_turn_that_an_obstacle_holds_just_short_of_its_goal_ends_without_a_fold(caplog):
-    rig = Rig(park_after_idle_s=600.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0), obstacles=Obstacles((TABLE,)))
+    rig = Rig(park_after_idle_s=600.0, motion=_accel_limited(12.0), obstacles=Obstacles((TABLE,)))
     try:
         rig.ready()
         down = _pointing_down()
@@ -2388,12 +2688,48 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
         rig.loop.close()
 
 
-def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) -> np.ndarray:
-    """Points on the triangle ``a``, ``b``, ``c``, no farther apart than ``spacing``."""
-    n = max(1, int(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - a), np.linalg.norm(c - b)) / spacing)))
-    i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1))
-    inside = i + j <= n
-    return a + np.outer(i[inside] / n, b - a) + np.outer(j[inside] / n, c - a)
+def _mesh_faces_covered(
+    vertices: np.ndarray, faces: np.ndarray, points: np.ndarray, radius: np.ndarray, spacing: float
+) -> bool:
+    """Return True if every point on every triangle lies inside at least one cover sphere.
+
+    A sphere is convex, so any triangle whose three vertices all fall inside one sphere is covered without sampling.
+    Only triangles that straddle multiple spheres are recursively subdivided at edge midpoints down to ``spacing``.
+    """
+    radius_sq = radius**2
+    inside = cdist(vertices, points, 'sqeuclidean') <= radius_sq[None, :]
+    if not np.all(inside.any(axis=1)):
+        return False
+    covered = (inside[faces[:, 0]] & inside[faces[:, 1]] & inside[faces[:, 2]]).any(axis=1)
+    rem = faces[~covered]
+    v0, v1, v2 = vertices[rem[:, 0]], vertices[rem[:, 1]], vertices[rem[:, 2]]
+    in0, in1, in2 = inside[rem[:, 0]], inside[rem[:, 1]], inside[rem[:, 2]]
+    spacing_sq = spacing**2
+    while len(v0):
+        edges_sq = np.maximum(
+            np.maximum(np.sum((v1 - v0) ** 2, axis=1), np.sum((v2 - v0) ** 2, axis=1)), np.sum((v2 - v1) ** 2, axis=1)
+        )
+        big = edges_sq > spacing_sq
+        if not np.any(big):
+            break
+        a, b, c = v0[big], v1[big], v2[big]
+        ia, ib, ic = in0[big], in1[big], in2[big]
+        ab, bc, ca = 0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)
+        in_mids = cdist(np.vstack([ab, bc, ca]), points, 'sqeuclidean') <= radius_sq[None, :]
+        if not np.all(in_mids.any(axis=1)):
+            return False
+        k = len(a)
+        iab, ibc, ica = in_mids[:k], in_mids[k : 2 * k], in_mids[2 * k :]
+        na = np.vstack([a, ab, ca, ab])
+        nb = np.vstack([ab, b, bc, bc])
+        nc = np.vstack([ca, bc, c, ca])
+        ina = np.vstack([ia, iab, ica, iab])
+        inb = np.vstack([iab, ib, ibc, ibc])
+        inc = np.vstack([ica, ibc, ic, ica])
+        sub_cov = (ina & inb & inc).any(axis=1)
+        v0, v1, v2 = na[~sub_cov], nb[~sub_cov], nc[~sub_cov]
+        in0, in1, in2 = ina[~sub_cov], inb[~sub_cov], inc[~sub_cov]
+    return True
 
 
 @pytest.mark.parametrize('opening', np.linspace(0.0, 1.0, FINGER_OPENINGS))
@@ -2410,12 +2746,20 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
         data.qpos[model.joint(name).qposadr.item()] = low + opening * (high - low)
     mj.mj_kinematics(model, data)
     for i, name in enumerate(CLEAR_BODIES):
+        if opening > 0.0 and name not in FINGERTIP_BODIES:
+            continue  # Non-finger links do not move with finger opening; opening == 0.0 checks them once.
         body = model.body(name).id
         meshes = [g for g in range(model.ngeom) if model.geom_bodyid[g] == body and model.geom_dataid[g] >= 0]
-        surface = []
+        shape = kinematics.clear_shapes[i]
+        points = shape.points @ frames.rotations[i].T + frames.origins[i]
+        # A face reaches past the cover of its points only between them, where an edge of an obstacle can meet it
+        allowed = 0.0025 if name in FINGERTIP_BODIES else 0.0045
+        radius = shape.cover_m + allowed
+        checked_mesh = False
         for g in meshes:
             if model.geom_type[g] != mj.mjtGeom.mjGEOM_MESH:
                 continue
+            checked_mesh = True
             mesh = model.geom_dataid[g]
             vertices = (
                 model.mesh_vert[model.mesh_vertadr[mesh] :][: model.mesh_vertnum[mesh]]
@@ -2423,14 +2767,10 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
                 + data.geom_xpos[g]
             )
             faces = model.mesh_face[model.mesh_faceadr[mesh] :][: model.mesh_facenum[mesh]]
-            surface += [vertices, *(_on_triangle(vertices[a], vertices[b], vertices[c], 0.004) for a, b, c in faces)]
-        shape = kinematics.clear_shapes[i]
-        points = shape.points @ frames.rotations[i].T + frames.origins[i]
-        # A face reaches past the cover of its points only between them, where an edge of an obstacle can meet it
-        allowed = 0.0025 if name in FINGERTIP_BODIES else 0.0045
-        for part in np.array_split(np.vstack(surface), 64):
-            reach = np.linalg.norm(part[:, None] - points[None], axis=2) - shape.cover_m
-            assert np.all(reach.min(axis=1) <= allowed), f'a mesh face of {name} is out of the cover of its points'
+            assert _mesh_faces_covered(vertices, faces, points, radius, 0.004), (
+                f'a mesh face of {name} is out of the cover of its points'
+            )
+        assert checked_mesh, f'no mesh geom found for {name}'
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():
@@ -2561,7 +2901,7 @@ def test_a_blocking_move_that_wakes_late_catches_up_a_few_ticks_not_the_whole_st
 
 
 def test_a_turn_that_a_wall_stops_folds_the_arm_and_reaches_the_target_behind_it(caplog):
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0), obstacles=CLEAR)
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(12.0), obstacles=CLEAR)
     rig.ready()
     radius, height = 0.35, 0.15
 
@@ -2896,7 +3236,7 @@ def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_a
 
 
 def test_a_servo_stream_that_stops_brings_the_arm_to_rest_on_its_last_target_within_the_caps(monkeypatch):
-    rig = Rig(park_after_idle_s=60.0)
+    rig = Rig(park_after_idle_s=60.0, motion=CAPPED_MOTION)
     rig.servo_on.push(True)
     try:
         rig.ready()
@@ -2912,8 +3252,8 @@ def test_a_servo_stream_that_stops_brings_the_arm_to_rest_on_its_last_target_wit
         _stream_poses(rig, _line(start.translation, there, start.rotation, 0.3))
         rig.tick(2.0)
         times, joints = np.array([t for t, _ in sent]), np.array([q for _, q in sent])
-        assert np.max(np.abs(_speeds(times, joints))) <= yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S * (1 + 1e-6)
-        assert np.max(np.abs(_accelerations(times, joints))) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+        assert np.max(np.abs(_speeds(times, joints))) <= MAX_JOINT_SPEED * (1 + 1e-6)
+        assert np.max(np.abs(_accelerations(times, joints))) <= MAX_JOINT_ACCEL * (1 + 1e-6)
         still = joints[times >= times[-1] - 0.5]
         assert np.ptp(still, axis=0).max() < 1e-9, 'the arm moved on with no command'
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there) < 0.002
@@ -2928,7 +3268,8 @@ def _jerks(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
 
 def test_servo_on_acts_from_the_next_stream_of_world_poses_and_a_stream_keeps_the_path_it_started_on():
     jerk = 100.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_jerk_rad_s3=jerk))
+    motion = dataclasses.replace(yam.DEFAULT_MOTION, jerk=np.full(len(YAM_JOINT_NAMES), jerk))
+    rig = Rig(park_after_idle_s=60.0, motion=motion)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -2968,7 +3309,7 @@ def test_servo_on_acts_from_the_next_stream_of_world_poses_and_a_stream_keeps_th
 
 
 def test_a_turn_holds_once_the_stream_stops(caplog):
-    rig = Rig(park_after_idle_s=60.0)  # no idle park in the 3 s
+    rig = Rig(park_after_idle_s=60.0, motion=CAPPED_MOTION)  # no idle park in the 3 s
     try:
         rig.ready()
         _start_a_turn(rig, caplog)
@@ -2977,7 +3318,7 @@ def test_a_turn_holds_once_the_stream_stops(caplog):
         held = _asked(rig)[sent:]
         # The turn holds `turn_after_s` after the last command, then brakes from the turn speed within the acceleration
         # cap
-        brake_s = DEFAULT_STREAM.turn_speed_rad_s / DEFAULT_STREAM.max_joint_accel_rad_s2
+        brake_s = DEFAULT_STREAM.turn_speed_rad_s / MAX_JOINT_ACCEL
         still = int(np.ceil((DEFAULT_STREAM.turn_after_s + brake_s) * yam._CONTROL_HZ)) + 1
         assert np.ptp(held[still:], axis=0).max() < 1e-9, 'the turn went on with no command'
     finally:
@@ -2987,7 +3328,7 @@ def test_a_turn_holds_once_the_stream_stops(caplog):
 # Out of reach: behind the base, and ahead
 @pytest.mark.parametrize('there', [np.array([-0.12, -0.10, 0.55]), np.array([1.0, 0.0, 0.30])], ids=['behind', 'ahead'])
 def test_a_followed_pose_holds_once_the_stream_stops(there):
-    rig = Rig(park_after_idle_s=60.0)  # no idle park in the 3 s
+    rig = Rig(park_after_idle_s=60.0, motion=CAPPED_MOTION)  # no idle park in the 3 s
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -2998,7 +3339,7 @@ def test_a_followed_pose_holds_once_the_stream_stops(there):
         held = _asked(rig)[sent:]
         # The arm misses the target from the first command, so a search finds it out of reach about `turn_after_s` after
         # the last command. The follow then holds, and brakes from the speed cap within the acceleration cap
-        brake_s = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / DEFAULT_STREAM.max_joint_accel_rad_s2
+        brake_s = MAX_JOINT_SPEED / MAX_JOINT_ACCEL
         still = int(np.ceil((DEFAULT_STREAM.turn_after_s + brake_s) * yam._CONTROL_HZ)) + 1
         assert np.ptp(held[still:], axis=0).max() < 1e-9, 'the arm moved on toward the last target with no command'
     finally:
@@ -3497,6 +3838,41 @@ def test_failed_command_does_not_end_blocked_shutdown(blocked_shutdown_rig, monk
     assert 'Could not hold the arm; shutdown remains blocked' in caplog.text
     assert not blocked_shutdown_rig.vendor.closed
     assert not blocked_shutdown_rig.vendor.released_at
+
+
+def _failed_holds(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, seconds: float
+) -> list[logging.LogRecord]:
+    """The records of the failed holds of a blocked shutdown whose chain read fails on each tick for ``seconds``."""
+
+    def fail_read():
+        raise OSError('CAN read failed')
+
+    monkeypatch.setattr(rig.vendor, 'get_observations', fail_read)
+    rig.tick(seconds)
+    return [record for record in caplog.records if record.getMessage().startswith('Could not hold the arm')]
+
+
+def test_a_hold_that_fails_on_each_tick_logs_its_traceback_once(
+    blocked_shutdown_rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    records = _failed_holds(blocked_shutdown_rig, monkeypatch, caplog, 1.0)
+    assert [bool(record.exc_info) for record in records] == [True]
+    assert not blocked_shutdown_rig.vendor.closed
+    assert not blocked_shutdown_rig.vendor.released_at
+
+
+def test_a_hold_that_keeps_failing_logs_one_line_with_its_count_each_period(
+    blocked_shutdown_rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    period = yam._Arm._LOG_EVERY_S
+    records = _failed_holds(blocked_shutdown_rig, monkeypatch, caplog, 2.5 * period)
+    lines = [record.getMessage() for record in records if not record.exc_info]
+    assert len(lines) == 2
+    assert all('CAN read failed' in line and '\n' not in line for line in lines)
+    counts = [int(match[1]) for line in lines if (match := re.search(r'(\d+) holds failed', line))]
+    assert len(counts) == 2
+    assert counts[1] - counts[0] == pytest.approx(period * yam._CONTROL_HZ, abs=1)
 
 
 def test_a_blocked_shutdown_ends_when_the_control_loop_of_the_chain_stops(blocked_shutdown_rig, caplog):
@@ -4050,7 +4426,7 @@ def test_the_state_of_a_chain_that_reads_no_gripper_torque_gives_none():
 
 def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
     rig.raise_arm()
-    rig.vendor.temp_rotor[:] = 89.0
+    rig.vendor.temp_rotor[:] = 84.0
     rig.vendor.temp_mos[:] = 109.0
     rig.commands.push(command.JointPosition(_REACH))
     rig.tick(1)
@@ -4063,7 +4439,7 @@ def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
 @pytest.mark.parametrize(
     ('rotor', 'mos', 'reading'),
     [
-        (90.0, 40.0, 'rotor 90 C, at or above its stop level 90 C'),
+        (85.0, 40.0, 'rotor 85 C, at or above its stop level 85 C'),
         (40.0, 110.0, 'MOS 110 C, at or above its stop level 110 C'),
     ],
     ids=['rotor', 'mos'],
@@ -4092,7 +4468,7 @@ def test_a_blocking_move_whose_motor_reaches_its_stop_level_is_answered_with_the
     _until_answered(rig, answer)
 
     with pytest.raises(
-        DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 90 C'
+        DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 85 C'
     ) as fault:
         answer.result()
     assert fault.value.kind is FaultKind.OVERHEAT
@@ -4234,6 +4610,22 @@ def test_power_off_parks_the_arm_releases_its_torque_and_powers_off_its_motors(r
     assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
 
 
+def test_power_off_during_the_travel_to_the_start_pose_turns_the_arm_back_to_park_and_powers_it_off(rig: Rig):
+    rig.tick(0.2)  # the arm is on its way to the start pose
+    reached = float(np.linalg.norm(rig.vendor._pos[:6]))
+    assert 0.05 < reached < float(np.linalg.norm(RAISED)) - 0.2
+    rig.power_off.push(True)
+    farthest = reached
+    for _ in range(1000):
+        rig.tick()
+        farthest = max(farthest, float(np.linalg.norm(rig.vendor._pos[:6])))
+
+    assert farthest < reached + 0.05
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
 @pytest.mark.parametrize('call', ['ready', 'recover'])
 def test_a_powered_off_arm_refuses_a_move_and_keeps_a_call_with_the_chain_closed_and_no_state(world, rig, call):
     _, opens = _power_off_a_raised_arm(rig)
@@ -4341,7 +4733,7 @@ def test_a_heat_recheck_wait_that_is_negative_or_not_finite_is_refused(recheck_s
         yam_heat.HeatLimits(recheck_s=recheck_s)
 
 
-_LIMITS = yam_heat.HeatLimits(rotor_stop_c=90.0, mos_stop_c=110.0, resume_c=60.0)
+_LIMITS = yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=60.0)
 
 
 def _readings(rotor: dict[str, float], mos: dict[str, float]) -> list[yam_heat.MotorReading]:
@@ -4360,7 +4752,7 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
     assert [(one.motor, one.sensor) for one in readings] == [
         (motor, sensor) for motor in yam_heat.MOTORS for sensor in (yam_heat.Sensor.ROTOR, yam_heat.Sensor.MOS)
     ]
-    assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 90.0, yam_heat.Heat.COOL)
+    assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 85.0, yam_heat.Heat.COOL)
     assert readings[-1] == yam_heat.MotorReading('gripper', yam_heat.Sensor.MOS, 36.0, 110.0, yam_heat.Heat.COOL)
 
 
@@ -4369,9 +4761,9 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
     [
         (yam_heat.Sensor.ROTOR, 59.0, yam_heat.Heat.COOL),
         (yam_heat.Sensor.ROTOR, 60.0, yam_heat.Heat.WARM),
-        (yam_heat.Sensor.ROTOR, 89.0, yam_heat.Heat.WARM),
-        (yam_heat.Sensor.ROTOR, 90.0, yam_heat.Heat.HOT),
-        (yam_heat.Sensor.MOS, 90.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 84.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 85.0, yam_heat.Heat.HOT),
+        (yam_heat.Sensor.MOS, 85.0, yam_heat.Heat.WARM),
         (yam_heat.Sensor.MOS, 110.0, yam_heat.Heat.HOT),
     ],
     ids=lambda value: value.name if isinstance(value, Enum) else f'{value:g}',
@@ -5094,10 +5486,10 @@ class _Idle(Policy):
         self.observed = False
 
     def run(self, runtime) -> PolicyRun:
-        yield
+        obs = yield
         while True:
             self.observed = True
-            yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
 
 def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
@@ -5122,7 +5514,11 @@ def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
         pytest.param(
             embodiment_cfg.yam_bimanual_yambox.override(cameras={}),
             [f'{keys.ROBOT_STATE}.{side}{keys.JOINTS_SUFFIX}' for side in keys.BIMANUAL_ARMS],
-            {**STATION_ARM_META, roboarm_keys.COULOMB_FRICTION_FADE: STATION_FADE_META},
+            {
+                **STATION_ARM_META,
+                roboarm_keys.COULOMB_FRICTION_FADE: STATION_FADE_META,
+                roboarm_keys.ATTACHMENTS: json.loads(json.dumps([dataclasses.asdict(part) for part in WRIST_CAMERA])),
+            },
             marks=NEEDS_SHARED_KINEMATICS,
         ),
         (embodiment_cfg.yam, [keys.JOINTS], I2RT_ARM_META),
@@ -5415,6 +5811,21 @@ def test_each_reading_of_the_hardware_chain_of_i2rt_gives_the_temperatures_of_it
     reading = chain.get_observations()
     np.testing.assert_array_equal(reading[yam._TEMP_MOS], np.full(7, 41.0))
     np.testing.assert_array_equal(reading[yam._TEMP_ROTOR], np.full(7, 43.0))
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('ee_mass', [None, STATION_EE_MASS])
+def test_the_gravity_model_gives_the_torque_that_i2rt_computes(ee_mass: float | None):
+    from i2rt.robots import get_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.robots.utils import ArmType, GripperType  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.utils.mujoco_utils import MuJoCoKDL  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    path = get_robot.combine_arm_and_gripper_xml(ArmType.YAM, GripperType.LINEAR_4310, ee_mass=ee_mass)
+    i2rt = MuJoCoKDL(path)
+    q = np.array([0.3, 1.9, 1.2, -0.7, 0.2, 0.5])
+    torque = i2rt.compute_inverse_dynamics(q, np.zeros(6), np.zeros(6))
+    assert np.max(np.abs(torque)) > 5.0
+    np.testing.assert_allclose(GravityModel(ee_mass).torque(q), torque, atol=1e-6)
 
 
 @pytest.mark.extra('yam')
@@ -5768,6 +6179,27 @@ def test_a_chain_logs_the_temperatures_of_its_motors_and_their_peaks_every_10_s(
         header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 47 (52)',
         header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 46 (47)',
     ]
+
+
+def test_the_driver_logs_the_rate_and_the_longest_tick_of_its_commands_every_10_s(
+    reporter: FakeReporter, caplog: pytest.LogCaptureFixture
+):
+    rig = Rig(park_after_idle_s=60.0)
+    try:
+        rig.ready()
+        begun = rig.clock.now()
+        # Ticks of 20 ms with one of 70 ms, over two periods of the line
+        for i in range(1100):
+            rig.commands.push(command.JointPosition(RAISED))
+            next(rig.loop)
+            rig.clock.advance(0.07 if i == 700 else 0.02)
+        assert rig.clock.now() - begun > 20.0
+    finally:
+        rig.loop.close()
+    reporter.run()
+    lines = [line for line in _chain_log_lines(caplog) if 'commands/s' in line]
+    assert len(lines) == 2
+    assert lines[1] == 'CAN chain can0: the driver sent 49.8 commands/s in the last 10.0 s, longest tick 70 ms'
 
 
 @pytest.mark.parametrize(
@@ -7203,7 +7635,28 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
     del reported[yam._USE_COULOMB_FRICTION], reported[yam._COULOMB_FRICTION]
     monkeypatch.setattr(rig.vendor, 'get_robot_info', lambda: reported)
     rig.ready()
-    assert _last(rig.arm_metas) == {roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7, roboarm_keys.EE_MASS: None}
+    assert _last(rig.arm_metas) == {
+        roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7,
+        roboarm_keys.EE_MASS: None,
+        roboarm_keys.ATTACHMENTS: [],
+        roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+        roboarm_keys.CLIP_SELF_COLLISION: False,
+        roboarm_keys.SLIDE_ALONG_SIDES: False,
+    }
+
+
+def test_the_arm_meta_carries_the_heat_limits_of_the_config_that_the_arm_runs_with():
+    limits = []
+    for config in (roboarm_cfg.yam, roboarm_cfg.yam.override(**{'heat_limits.rotor_stop_c': 80.0})):
+        rig = Rig(driver=config.instantiate())
+        rig.driver._connect = lambda channel, sim, compensation, vendor=rig.vendor: vendor
+        rig.ready()
+        limits.append(_last(rig.arm_metas)[roboarm_keys.HEAT_LIMITS])
+        rig.loop.close()
+    assert limits == [
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=80.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
+    ]
 
 
 def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
@@ -7225,6 +7678,18 @@ def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
 def test_the_yambox_station_hands_its_gravity_compensation_to_both_chains(monkeypatch):
     for asked in _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox).values():
         np.testing.assert_array_equal(asked['gravity_comp_factor'], STATION_GRAVITY_COMP)
+
+
+@NEEDS_SHARED_KINEMATICS
+def test_a_yambox_with_d405_cameras_gives_each_chain_the_station_fit_with_the_mass_of_a_d405_wrist_camera(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    asked = _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox_d405)
+    assert len(asked) == 2
+    for chain in asked.values():
+        # The yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg); the two brackets count as equal.
+        assert chain['ee_mass'] == pytest.approx(STATION_EE_MASS - 0.055 + 0.058)
+        np.testing.assert_array_equal(chain['gravity_comp_factor'], STATION_GRAVITY_COMP)
 
 
 @NEEDS_SHARED_KINEMATICS
@@ -7306,7 +7771,7 @@ def test_a_blocking_move_is_timed_once_until_its_first_command_reaches_the_chain
 def test_a_blocking_move_that_brakes_a_capped_stream_is_timed_until_its_first_brake_command(
     world, tmp_path, monkeypatch
 ):
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(12.0))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)

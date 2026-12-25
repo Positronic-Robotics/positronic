@@ -119,7 +119,7 @@ def _assignments(statement: ast.stmt) -> list[tuple[str, ast.expr]] | None:
     return None
 
 
-def _ignored_names(value: ast.expr) -> set[str] | None:
+def ignored_names(value: ast.expr) -> set[str] | None:
     """The names that `_ignore_` lists, as a list or as one string; `None` where the check cannot read them."""
     names = _literal(value)
     if isinstance(names, str):
@@ -150,7 +150,7 @@ def _read_members(node: ast.ClassDef, kind: _Kind, imports: Mapping[str, str]) -
         first_member: dict[int, str] = {}  # of each value; `A = B = auto()` makes one value, so B is an alias of A
         for name, value in pairs:
             if name == '_ignore_':
-                names = _ignored_names(value)
+                names = ignored_names(value)
                 if names is None:
                     members.unread.append('has an _ignore_ that the check cannot read')
                 ignored = names or set()

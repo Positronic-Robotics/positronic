@@ -9,9 +9,11 @@ mesa software EGL — ``EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1``). Run
 """
 
 import argparse
+import sys
 
 import numpy as np
 from eval_vocabulary.episode import MOLMO_REWARD_SIGNAL, MOLMO_TASK_METRICS_SIGNAL
+from positronic_model_server import termination
 
 from positronic import keys
 from positronic.dataset.serializers import expand_suffixed
@@ -19,7 +21,7 @@ from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
-from positronic.simulator.molmo_spaces.adapter import MolmoAdapter, ShoulderSide, trial_cameras
+from positronic.simulator.molmo_spaces.adapter import MolmoAdapter, ShoulderSide, benchmark_params, trial_cameras
 from positronic.simulator.molmo_spaces.launcher import serve_molmo_spaces
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 
@@ -55,7 +57,7 @@ def run(bench: mapping.BenchmarkPath | None, *, episodes: int = 1, steps: int = 
                 i = record[mapping.TOKEN_EPISODE_INDEX]
                 benchmark = mapping.BenchmarkPath(**{d: record[d] for d in mapping.BenchmarkPath._fields})
                 params = {
-                    **dict(zip(molmo_keys.BENCHMARK_DIMENSIONS, benchmark, strict=True)),
+                    **benchmark_params(benchmark),
                     molmo_keys.EPISODE_INDEX: i,
                     molmo_keys.EXTERIOR_SIDES: [side.value for side in ShoulderSide],
                     molmo_keys.EPISODE_CAMERAS: {},
@@ -91,6 +93,7 @@ def run(bench: mapping.BenchmarkPath | None, *, episodes: int = 1, steps: int = 
     print('E2E PASSED')
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description='Drive the MolmoSpaces env server over the socket.')
     parser.add_argument(

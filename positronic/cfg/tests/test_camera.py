@@ -4,8 +4,10 @@ import types
 import configuronic as cfn
 import pytest
 
+import positronic.cfg.embodiment
 from positronic import keys
 from positronic.cfg.hardware import camera
+from positronic.drivers.camera import StereoSource, ZedDriver
 from positronic.drivers.camera.zed_calibration import DEFAULT_RECTIFICATION, CameraMatrix, Rectification, Resolution
 
 
@@ -15,6 +17,8 @@ def _no_camera_matrix_settings(monkeypatch):
         camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV,
         camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV,
         camera.FRANKA_RIGHT_ZED_CAMERA_MATRIX_ENV,
+        camera.FRANKA_ZED_DEPTH_MODE_ENV,
+        camera.FRANKA_ZED_RIGHT_VIEW_ENV,
     ):
         monkeypatch.delenv(env, raising=False)
 
@@ -65,6 +69,7 @@ def test_with_the_uvc_driver_each_camera_of_each_droid_set_opens_its_serial_at_h
     }
     for env, serial in serials.items():
         monkeypatch.setenv(env, str(serial))
+    models = {camera.FRANKA_WRIST_ZED_SERIAL_ENV: 'zed_m'}
 
     for cameras in (camera.droid, camera.droid_3cam, camera.droid_left, camera.droid_right):
         for cfg in cameras.values():
@@ -74,6 +79,8 @@ def test_with_the_uvc_driver_each_camera_of_each_droid_set_opens_its_serial_at_h
                 'fps': 30,
                 'resolution': 'hd720',
                 'rectification': DEFAULT_RECTIFICATION,
+                'model': models.get(cfg.kwargs['serial_env']),
+                'right_size': None,
             }
 
 
@@ -156,6 +163,96 @@ def test_the_uvc_driver_refuses_a_stream_that_it_cannot_send(monkeypatch):
         camera.sideview_left.override(view='right').instantiate()
 
 
+DEPTH_SETTINGS = ('depth_mode', 'depth_size', 'depth_every', 'depth_step_mm')
+
+
+def _sdk_driver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set the rig's ZED driver to the ZED SDK, give each camera a serial, and make `SLCamera` a record of the
+    arguments it gets."""
+    monkeypatch.delenv(camera.FRANKA_ZED_DRIVER_ENV, raising=False)
+    monkeypatch.setitem(sys.modules, 'positronic.drivers.camera.zed', types.SimpleNamespace(SLCamera=dict))
+    for env, serial in (
+        (camera.FRANKA_WRIST_ZED_SERIAL_ENV, 11),
+        (camera.FRANKA_LEFT_ZED_SERIAL_ENV, 22),
+        (camera.FRANKA_RIGHT_ZED_SERIAL_ENV, 33),
+    ):
+        monkeypatch.setenv(env, str(serial))
+
+
+@pytest.mark.parametrize('cameras', [camera.droid_left, camera.droid_right], ids=['left', 'right'])
+def test_a_depth_mode_setting_gives_each_exterior_camera_depth_at_416x234_on_every_second_frame_in_2_mm_steps(
+    monkeypatch: pytest.MonkeyPatch, cameras: dict[str, cfn.Config]
+):
+    _sdk_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, 'ultra')
+
+    built = {name: config.instantiate() for name, config in cameras.items()}
+
+    for name in (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2):
+        assert {setting: built[name][setting] for setting in DEPTH_SETTINGS} == {
+            'depth_mode': 'ultra',
+            'depth_size': (416, 234),
+            'depth_every': 2,
+            'depth_step_mm': 2,
+        }
+    assert built[keys.WRIST_IMAGE]['depth_mode'] == 'none'
+    assert camera.franka_depth_cameras.instantiate() == (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+
+
+def test_with_no_depth_mode_setting_no_camera_computes_depth_and_the_rig_observes_none(monkeypatch: pytest.MonkeyPatch):
+    _sdk_driver(monkeypatch)
+
+    assert {config.instantiate()['depth_mode'] for config in camera.droid_3cam.values()} == {'none'}
+    assert camera.franka_depth_cameras.instantiate() == ()
+
+
+def test_the_uvc_driver_refuses_a_depth_mode_and_names_the_setting(monkeypatch: pytest.MonkeyPatch):
+    _uvc_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, '22')
+    monkeypatch.setenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, 'ultra')
+
+    with pytest.raises(RuntimeError, match=f'Unset {camera.FRANKA_ZED_DEPTH_MODE_ENV}'):
+        camera.droid_3cam[keys.EXTERIOR_IMAGE].instantiate()
+
+
+@pytest.mark.parametrize('driver', ZedDriver)
+@pytest.mark.parametrize('cameras', [camera.droid_left, camera.droid_right], ids=['left', 'right'])
+def test_a_right_view_setting_gives_each_exterior_camera_a_right_view_at_640x360(
+    monkeypatch: pytest.MonkeyPatch, cameras: dict[str, cfn.Config], driver: ZedDriver
+):
+    _sdk_driver(monkeypatch)
+    if driver is ZedDriver.UVC:
+        _uvc_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, '1')
+
+    built = {name: config.instantiate() for name, config in cameras.items()}
+
+    assert {name: built[name]['right_size'] for name in built} == {
+        keys.WRIST_IMAGE: None,
+        keys.EXTERIOR_IMAGE: (640, 360),
+        keys.EXTERIOR_IMAGE_2: (640, 360),
+    }
+
+
+@pytest.mark.parametrize('value', [None, '0'], ids=['unset', 'zero'])
+def test_with_the_right_view_setting_off_no_camera_sends_a_right_view(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+):
+    _sdk_driver(monkeypatch)
+    if value is not None:
+        monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, value)
+
+    assert {config.instantiate()['right_size'] for config in camera.droid_3cam.values()} == {None}
+
+
+def test_a_right_view_setting_that_is_not_0_or_1_refuses_and_names_the_setting(monkeypatch: pytest.MonkeyPatch):
+    _sdk_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, 'yes')
+
+    with pytest.raises(RuntimeError, match=f"{camera.FRANKA_ZED_RIGHT_VIEW_ENV} is 'yes'"):
+        camera.franka_right_size.instantiate()
+
+
 def test_each_sided_droid_declares_the_three_camera_observation_keys():
     three = {keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2}
 
@@ -236,3 +333,15 @@ def test_a_d405_whose_serial_setting_is_unset_refuses_and_names_the_setting(monk
 
     with pytest.raises(RuntimeError, match=f'Set {camera.YAM_WRIST_LEFT_D405_SERIAL_ENV} in the environment'):
         camera.yam_d405_wrist_left.instantiate()
+
+
+def test_the_franka_exterior_and_the_yambox_zed_top_send_stereo_pairs_and_the_yambox_d405_top_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, '22')
+    monkeypatch.setenv(camera.YAM_TOP_D405_SERIAL_ENV, '111111111111')
+    zed_top = positronic.cfg.embodiment.yam_bimanual_yambox.kwargs['cameras'][keys.EXTERIOR_IMAGE]
+    d405_top = positronic.cfg.embodiment.yam_bimanual_yambox_d405.kwargs['cameras'][keys.EXTERIOR_IMAGE]
+    assert isinstance(camera.droid_3cam[keys.EXTERIOR_IMAGE].instantiate(), StereoSource)
+    assert isinstance(zed_top.instantiate(), StereoSource)
+    assert not isinstance(d405_top.instantiate(), StereoSource)

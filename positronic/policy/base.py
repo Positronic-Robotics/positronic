@@ -20,6 +20,20 @@ class NotAnswered(RuntimeError):
 
 
 T = TypeVar('T')
+U = TypeVar('U')
+
+
+@dataclass(frozen=True)
+class Sample(Generic[T]):
+    """A signal value and its emission and first receipt on the episode clock, where known."""
+
+    value: T
+    emitted_ns: int | None
+    received_ns: int | None
+
+    def map(self, transform: Callable[[T], U]) -> Sample[U]:
+        """Change the representation of this measurement without changing its timestamps."""
+        return Sample(transform(self.value), self.emitted_ns, self.received_ns)
 
 
 class Answer(ABC, Generic[T]):
@@ -100,30 +114,6 @@ class Runtime(ABC):
         bytes, a numeric array of one dimension and one length per series, or a flat mapping of at most 64 of those,
         which appends to the series ``<name>.<key>`` of each key.
         """
-
-    @property
-    @abstractmethod
-    def time_ns(self) -> int:
-        """The current time in nanoseconds."""
-        pass
-
-    @property
-    @abstractmethod
-    def tick(self) -> int:
-        """The current tick number."""
-        pass
-
-    @property
-    @abstractmethod
-    def observed_ns(self) -> int | None:
-        """The capture time of the observation that the next submitted call uses, on this runtime's clock.
-
-        ``None`` when unknown. A processor that passes on an older observation sets the capture time of that one.
-        """
-
-    @observed_ns.setter
-    @abstractmethod
-    def observed_ns(self, value: int | None) -> None: ...
 
     @staticmethod
     def _timed_run(run: ProcessorRun[InputT, OutputT, ReturnT], name: str) -> ProcessorRun[InputT, OutputT, ReturnT]:

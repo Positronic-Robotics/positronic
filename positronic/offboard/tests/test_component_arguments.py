@@ -36,6 +36,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('bimanual_cartesian_action', 1): _args(optional=('commands_path',)),
     ('bimanual_joints_action', 1): _args(optional=('num_joints', 'commands_path')),
     ('binarize_grip_inference', 1): _args(optional=('threshold', 'key')),
+    ('binarize_grip_inference', 2): _args(optional=('threshold', 'key', 'close_only')),
     ('binarize_grip_training', 1): _args(required=('keys',), optional=('threshold',)),
     ('cartesian_delta_action', 1): _args(optional=('action_key', 'channel_suffix', 'rotation_rep', 'commands_path')),
     ('change_ee_frame', 2): _args(required=('site', 'transform'), optional=('keys', 'commands_path')),
@@ -45,6 +46,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
         required=('fps',), optional=('horizon_sec', 'record_stats', 'inference_lead', 'replan_on_error')
     ),
     ('convert_pose', 1): _args(required=('output_rotation',), optional=('keys', 'input_rotation', 'rotation_offset')),
+    ('encode_depth', 1): _args(required=('depths',)),
     ('encode_images', 1): _args(optional=('paths', 'quality')),
     ('encode_images', 2): _args(optional=('paths', 'quality', 'encoder')),
     ('encode_video', 1): _args(required=('paths', 'bitrate', 'fps')),
@@ -70,6 +72,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('restrict_image_size', 1): _args(optional=('width', 'height', 'resample')),
     ('rtc_schedule', 1): _args(required=('fps', 'call_after_sec', 'latency_estimate')),
     ('select_observation_fields', 1): _args(required=('mapping',)),
+    ('select_observation_fields', 2): _args(required=('mapping',), optional=('optional',)),
     ('set_control_mode', 1): _args(required=('mode',)),
     ('split_action_chunk', 1): _args(),
     ('state_observation', 1): _args(required=('state',), optional=('task_field',)),
@@ -77,6 +80,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('trajectory_player', 1): _args(optional=('plan_key', 'record_stats', 'replan_on_error')),
     ('transform_images', 1): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths')),
     ('transform_images', 2): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths')),
+    ('transform_images', 3): _args(required=('width', 'height', 'mode'), optional=('resample', 'paths', 'crop')),
     ('unpack_action_chunk', 1): _args(required=('fields',), optional=('squeeze_dims',)),
 }
 
