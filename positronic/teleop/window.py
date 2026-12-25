@@ -47,7 +47,7 @@ class WindowStatus(BaseModel):
     clutch_in: float | None
     # Whether the keys of the window give the controls (`ControlSample`)
     keys: bool
-    needs_pedal_prompt: bool
+    needs_window_prompt: bool
     # The lines of the headset view with no task: what to press, and the state of each arm
     lines: list[str]
 
@@ -75,7 +75,7 @@ async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, came
 
 
 def _add_control_route(app: FastAPI, service: TeleopService, keys: bool) -> None:
-    """The window reports the prompt when a pedal needs it or sends it with each key press."""
+    """The window confirms a prompt for a pedal or phone, or sends it with each key press."""
     if not keys:
 
         @app.post('/status')
@@ -128,7 +128,7 @@ def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
             clutch_key=bool(service.leaders) and not state.waiting_for_robot,
             clutch_in=state.key_clutch_in,
             keys=keys,
-            needs_pedal_prompt=state.needs_pedal_prompt,
+            needs_window_prompt=state.needs_window_prompt,
             lines=[line.text if isinstance(line, Badge) else line for line in text.lines],
         )
 

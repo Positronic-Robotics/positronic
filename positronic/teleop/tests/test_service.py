@@ -428,10 +428,15 @@ class TestControlMap:
 
 
 @pytest.fixture
-def service(socket_path):
+def frontend() -> webxr.Frontend:
+    return webxr.Frontend.HEADSET
+
+
+@pytest.fixture
+def service(socket_path, frontend: webxr.Frontend):
     # No step of a test comes near these limits, so a loaded host ends no wait for Ready and turns no control off.
     with TeleopService(
-        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, frontend=frontend
     ) as served:
         yield served
 
@@ -2339,14 +2344,14 @@ def test_a_pedal_cannot_answer_until_the_window_shows_the_request_and_the_pedal_
     assert ANSWER not in connection.frame(request)
     prompt, text = leader_service.text_snapshot()
     assert APPROVE.reason in text.lines
-    assert prompt.needs_pedal_prompt
+    assert prompt.needs_window_prompt
     leader_service.report_window_prompt(before)
     pedal.send(control, press=control)
     pedal.send()
     assert ANSWER not in connection.frame(request)
     pedal.send(control, press=control)
     leader_service.report_window_prompt(prompt.button_view)
-    assert not leader_service.state().needs_pedal_prompt
+    assert not leader_service.state().needs_window_prompt
     pedal.send(control)
     pedal.send()
     assert ANSWER not in connection.frame(request)
@@ -4280,12 +4285,13 @@ def test_the_headset_shows_the_other_cameras_in_a_column_beside_the_main_camera(
         connection.close()
 
 
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
 def test_the_phone_shows_only_the_selected_camera_and_counts_its_source_images(
     service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
 ):
     cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
     _readied_connection(service, socket_path, connect, session_query(cameras=cameras))
-    bridge = command._Bridge(service, frontend=webxr.Frontend.PHONE)
+    bridge = command._Bridge(service)
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
@@ -6294,7 +6300,7 @@ _PHONE_PAGE = (
     globalThis.setInterval = fn => { tick = fn; };
     globalThis.setTimeout = fn => { poll = fn; };
     const state = {
-      phase: 'ready_wait', touch_trial: 'trial1', touch_grip: 0, control: false, tracked: true,
+      phase: 'ready_wait', touch_trial: 'trial1', touch_grip: 0, control: false, tracked: true, button_view: 1,
       shown: 'main', cameras: ['main', 'wrist'], shown_image_count: 0,
     };
     globalThis.fetch = async () => ({ok: true, json: async () => ({...state})});
@@ -6350,11 +6356,14 @@ def test_phone_pose_controls_distinguish_a_pause_an_approval_and_a_handback():
         get('btnB').onpointerdown(press);
         get('btnB').onpointercancel({...press, type: 'pointercancel'});
         const cancelled = sent.slice(delivered);
-        const approval = await show({confirm_tap: 'yes'});
+        const pending = await show({confirm_tap: 'yes', button_view: 0});
+        if (!get('btnB').disabled || get('btnCancel').disabled) throw new Error(pending);
+        const approval = await show({button_view: 3});
+        if (get('btnB').disabled) throw new Error(approval);
         const leader = await show({paused: null, confirm_tap: 'hand_back'});
         if (!get('btnB').title.includes('Tap for model')) throw new Error(leader);
         const ordinary = await show({paused: null, confirm_tap: null});
-        console.log(JSON.stringify({ready, model, driven, paused, cancelled, approval, ordinary, locked}));
+        console.log(JSON.stringify({ready, model, driven, paused, cancelled, pending, approval, ordinary, locked}));
     """
     )
     labels = _run_page_module('core.js', script, [])
@@ -6363,6 +6372,8 @@ def test_phone_pose_controls_distinguish_a_pause_an_approval_and_a_handback():
     ends = ['Tap for model (hold 1.5 s to complete)', 'Give up (hold 1.5 s)']
     assert labels['driven'] == ['Operator selected', 'Pause', *ends]
     assert labels['paused'] == ['Correction paused', 'Resume', *ends]
+    assert labels['pending'][0] == 'Open the request in the station window to answer.'
+    assert labels['pending'][2:] == ['Wait', 'Give up (hold 1.5 s)']
     assert labels['approval'][0] == 'Correction paused. Check the request before answering.'
     assert labels['approval'][2:] == ['Yes', 'No']
     assert labels['cancelled'] == [None]
@@ -9268,15 +9279,23 @@ def test_the_first_pedal_confirmation_cannot_arrive_after_the_paint_expires(
     view = leader_service.state().button_view
     time.sleep(leader_service.WINDOW_PROMPT_NS / 1e9 + 0.01)
     leader_service.report_window_prompt(view)
-    assert leader_service.state().needs_pedal_prompt
+    assert leader_service.state().needs_window_prompt
     assert leader_service.state().button_view > view
 
 
 @pytest.mark.parametrize(('height', 'width', 'fits'), [(120, 160, False), (720, 160, False), (720, 960, True)])
 def test_a_small_stereo_view_cannot_authorize_an_approval_it_cropped(
-    socket_path: Path, connect: Callable[..., TeleopConnection], height: int, width: int, fits: bool
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    height: int,
+    width: int,
+    fits: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     with _stereo_trial(socket_path, connect) as (service, connection):
+        clock = _FakeTime()
+        clock.now = time.monotonic()
+        monkeypatch.setattr(service_module, 'time', clock)
         service.take_stereo(keys.EXTERIOR_IMAGE, np.zeros((height, width * 2, 3), np.uint8), 90.0)
         image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
         connection.frame({
@@ -9387,7 +9406,7 @@ def test_waiting_screen_before_first_frame(
     pedal.ready()
     connection.wait_open()
     waiting = leader_service.state()
-    assert not waiting.needs_pedal_prompt
+    assert not waiting.needs_window_prompt
     old = waiting.button_view
     if input_device == 'Space':
         with pytest.raises(NoLeaderTrial):
@@ -9414,6 +9433,7 @@ def test_waiting_screen_before_first_frame(
 
 
 @pytest.mark.parametrize('fits', [False, True])
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
 def test_an_approval_on_the_touch_page_needs_the_entire_request(
     service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], fits: bool
 ):
@@ -9429,7 +9449,7 @@ def test_an_approval_on_the_touch_page_needs_the_entire_request(
     assert connection.frame(frame) == {}
     frame[keys.camera_output(camera, keys.DELIVERY)] = 2
     assert connection.frame(frame) == {}
-    bridge = command._Bridge(service, frontend=command.Frontend.PHONE)
+    bridge = command._Bridge(service)
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
@@ -9588,4 +9608,239 @@ def test_a_quest_leader_needs_a_fresh_ready_after_the_pedal_loses_tracking(
     _take(leader_service, _buttons(b=1, presses={Button.B: 2}, losses=lost))
     connection.wait_open()
     assert connection.frame(_leader_frame()) == {}
+    connection.close()
+
+
+@needs_node
+def test_stalled_presentation_with_live_controller_cannot_authorize_the_previous_prompt():
+    script = (
+        _VIDEO_TIMING
+        + """
+    const original = performance.now();
+    let elapsed = 0;
+    Object.defineProperty(performance, 'now', {value: () => original + elapsed});
+    receive({frame: 650, rtp: 825, image: 81, button_view: 4});
+    display(650);
+    sample();
+    elapsed += 2500;
+    sample();
+    receive({frame: 3400, rtp: 3575, image: 82, button_view: 4});
+    sample();
+    display(3400);
+    sample();
+    receive({frame: 225650, rtp: 225825, image: 83, button_view: 4});
+    display(225650);
+    sample();
+    rtc.close();
+    console.log(JSON.stringify(samples.map(pair => pair[1])));
+    """
+    )
+    assert _run_page_module('webrtc-video.js', script, []) == [4, None, None, None, 4]
+
+
+def test_a_stale_stereo_pair_cannot_approve_a_request_while_the_mono_camera_updates(
+    socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+):
+    with _stereo_trial(socket_path, connect) as (service, connection):
+        clock = _FakeTime()
+        clock.now = time.monotonic()
+        monkeypatch.setattr(service_module, 'time', clock)
+        camera = keys.EXTERIOR_IMAGE
+        pair = np.zeros((720, 1920, 3), np.uint8)
+        service.take_stereo(camera, pair, 90.0)
+        image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
+        request = {
+            **FRAME_REQUEST,
+            camera: image,
+            keys.WRIST_IMAGE: image,
+            CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json(),
+        }
+        connection.frame(request)
+        first = service.view().button_view
+        assert first == service.state().button_view
+        clock.sleep(service.FEED_SEC + 0.1)
+        press = _buttons(presses={Button.B: 2})
+        _take(service, replace(press, press_views=(first,) * len(press.values)))
+        assert ANSWER not in connection.frame(request)
+        assert service.view().button_view == 0
+        service.choose_camera(keys.WRIST_IMAGE)
+        assert service.view().button_view == 0
+        assert service.view(camera=False).button_view == service.state().button_view
+        service.take_stereo(camera, pair, 90.0)
+        assert first != service.view().button_view == service.state().button_view
+        _take(service, _buttons(presses={Button.B: 3}))
+        assert ANSWER in connection.frame(request)
+
+
+def test_a_stopped_touch_camera_needs_a_new_image_to_answer(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], clock: _SkippingTime
+):
+    camera = keys.EXTERIOR_IMAGE
+    connection = connect(socket_path, session_query(cameras=[camera]))
+    trial = _touch_ready(service)
+    connection.wait_open()
+    request = {
+        **FRAME_REQUEST,
+        camera: encode_jpeg(np.full((480, 960, 3), 128, np.uint8)),
+        CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json(),
+    }
+
+    def frame(delivery: int):
+        return connection.frame({**request, keys.camera_delivery(camera): delivery})
+
+    assert frame(0) == frame(1) == {}
+    image = service.shown_image_count()
+    assert service.phone_view().button_view
+    clock.skip(service.FEED_SEC + 0.1)
+    assert not service.phone_view().button_view
+    for count, delivery in ((2, 1), (3, 2)):
+        assert not frame(delivery)
+        touch = webxr.Touch(trial, image, confirm_image=image)
+        _take(service, replace(_buttons(presses={Button.B: count}), touch=touch))
+        assert ANSWER not in frame(delivery)
+    assert service.phone_view().button_view
+    fresh = service.shown_image_count()
+    _take(service, replace(_buttons(presses={Button.B: 4}), touch=webxr.Touch(trial, fresh, confirm_image=fresh)))
+    assert ANSWER in frame(2)
+    connection.close()
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_a_loss_after_ready_before_the_leader_trial_starts_requires_a_fresh_press(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], explicit: bool
+):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    _take(leader_service, _buttons())
+    # Keep the waiting thread asleep until the service has taken the controller's next sample.
+    with leader_service._changed:
+        _take(leader_service, _buttons(b=1, presses={Button.B: 1}))
+        if explicit:
+            leader_service.take_sample({}, {})
+        losses = 0 if explicit else 1
+        _take(leader_service, _buttons(presses={Button.B: 1}, losses=losses))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    _take(leader_service, _buttons(b=1, presses={Button.B: 2}, losses=losses))
+    connection.wait_open()
+    assert connection.frame(_leader_frame()) == {}
+    connection.close()
+
+
+def test_a_complete_prompt_does_not_offer_handback_across_the_first_leader_frame(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(
+        leader_service, socket_path, connect, session_query(takeover=True, arms='BIMANUAL')
+    )
+    request = _leader_frame()
+    assert connection.frame(request) == {}
+    initial = leader_service.state()
+    assert initial.confirm_tap is None
+    _take(leader_service, _buttons(a=1, presses={Button.A: 1, Button.B: 1}))
+    b = _buttons(a=1, b=1, presses={Button.A: 1, Button.B: 2})
+    stale = replace(b, press_views=(initial.button_view,) * len(b.values))
+    _take(leader_service, stale)
+    assert connection.frame(request)
+    _take(leader_service, replace(stale, values=_buttons(a=1).values))
+    assert connection.frame(request), 'The phone offered Complete when B went down'
+    assert leader_service.state().confirm_tap is Event.HAND_BACK
+    connection.close()
+
+
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
+def test_a_phone_pose_press_needs_the_station_to_show_the_request(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], clock: _SkippingTime
+):
+    connection = _readied_connection(service, socket_path, connect)
+    request = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert connection.frame(request) == {}
+    state, text = service.text_snapshot()
+    assert state.needs_window_prompt and APPROVE.reason in text.lines
+    bridge = command._Bridge(service)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    ((_, page),) = sent.emitted
+    assert page['confirm_tap'] == 'yes' and page['button_view'] == 0
+    assert APPROVE.reason not in json.dumps(page)
+
+    def press(count: int, view: int):
+        buttons = _buttons(presses={Button.B: count})
+        _take(service, replace(buttons, press_views=(view,) * len(buttons.values)))
+
+    press(2, state.button_view)
+    assert ANSWER not in connection.frame(request)
+    service.report_window_prompt(state.button_view)
+    assert service.page_snapshot()[0].button_view == state.button_view
+    clock.skip(service.WINDOW_PROMPT_NS / 1e9)
+    press(3, state.button_view)
+    assert ANSWER not in connection.frame(request)
+    assert service.page_snapshot()[0].button_view == 0
+    old = service.state().button_view
+    service.report_window_prompt(old)
+    request[CONTROL_WAITING_HELP] = WaitingHelp(request=APPROVE, n=2).model_dump_json()
+    assert ANSWER not in connection.frame(request)
+    assert service.page_snapshot()[0].button_view == 0
+    press(4, old)
+    assert ANSWER not in connection.frame(request)
+    service.report_window_prompt(service.state().button_view)
+    press(5, service.page_snapshot()[0].button_view)
+    assert AnswerPress.model_validate(connection.frame(request)[ANSWER]).n == 2
+    connection.close()
+
+
+def test_a_delayed_scripted_sample_cannot_turn_a_handback_into_complete(monkeypatch: pytest.MonkeyPatch):
+    # The wire delivers two samples from a 50 ms pulse 220 ms apart.
+    now = _FakeTime()
+    monkeypatch.setattr(scripted_headset, 'time', now)
+    messages = []
+    released = threading.Event()
+
+    def send(text: str):
+        if not released.is_set():
+            messages.append(json.loads(text))
+        now.sleep(0.025)
+        if len(messages) == 3:
+            released.set()
+
+    hand = scripted_headset._Hand(cast(Any, types.SimpleNamespace(send=send)), 40, 30, 0.1, 0.02, 8)
+    hand.check_tap_rate(0.2)
+    hand.press(Button.B, command.PageState(Phase.READY_WAIT, False, button_view=1))
+    hand.release()
+    hand.tap_hand_back(command.PageState(Phase.RUNNING, True, button_view=2), 0.2)
+    with hand:
+        assert released.wait(5)
+    hand.check()
+    controls = ControlMap(0.2)
+    headset = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    controls.observe(headset.sample(_buttons(presses={Button.B: 1})), 0)
+    events = []
+    for at, message in zip((10, 230, 255), messages, strict=True):
+        _, buttons = webxr.parse_controller_message(message)
+        right = buttons[RIGHT]
+        assert right is not None
+        events.extend(controls.events(headset.sample(right), at * 1_000_000, hand_back=True))
+    assert events == []
+
+
+def test_the_leader_countdown_shows_handback_if_the_operator_already_took_over(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(
+        leader_service, socket_path, connect, session_query(takeover=True, arms='BIMANUAL')
+    )
+    request = _leader_frame()
+    connection.frame(request)
+    _take(leader_service, _buttons(a=1))
+    assert connection.frame(request)
+    _take(leader_service, _buttons(presses={Button.A: 1}))
+    assert connection.frame(request)
+    _press_space(leader_service)
+    assert leader_service.state().confirm_tap is Event.HAND_BACK
+    lines = ' '.join(line.text if isinstance(line, Badge) else line for line in leader_service.view_text().lines)
+    assert 'hands off' in lines and 'cancel' in lines and 'hand back' in lines
     connection.close()

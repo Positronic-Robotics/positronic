@@ -121,10 +121,9 @@ class _Bridge(pimm.ControlSystem):
     # How many view periods the bridge waits with no new image or page change before it sends the view again.
     REFRESH_PERIODS = 2
 
-    def __init__(self, service: TeleopService, view_fps: float = 30.0, frontend: Frontend = Frontend.HEADSET):
+    def __init__(self, service: TeleopService, view_fps: float = 30.0):
         check_finite_positive(view_fps, 'view_fps')
         self._service = service
-        self._frontend = frontend
         self._view_period_sec = 1 / view_fps
         self.controller_positions = pimm.ControlSystemReceiver(self)
         self.buttons = pimm.ControlSystemReceiver(self)
@@ -191,7 +190,7 @@ class _Bridge(pimm.ControlSystem):
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
     def _send_view(self, image_count: int) -> None:
-        if self._frontend is Frontend.PHONE:
+        if self._service.frontend is Frontend.PHONE:
             view = self._service.phone_view()
             # Incomplete instructions allow only stop actions, as with a stalled video.
             self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count if view.button_view else 0}))
@@ -487,8 +486,9 @@ def serve(
         control_names=control_names,
         control_mode=control_mode,
         tool_rotation=tool_rotation,
+        frontend=Frontend.HEADSET if webxr is None else webxr.frontend,
     )
-    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps, webxr.frontend)
+    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
     ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
     ready_text = (
         f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press {ready_button}, '

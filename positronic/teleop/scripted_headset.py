@@ -84,6 +84,8 @@ class _Hand:
         # Start and duration of the current circle. A delayed poll must not prolong the movement.
         self.motion: tuple[float, float] | None = None
         self._sample_sec = max(self._period_sec, 1 / view_fps)
+        self._down_since: dict[int, float] = {}
+        self._held_ms = [0] * len(self.buttons)
         self._stop = threading.Event()
         self._error: Exception | None = None
         self._thread = threading.Thread(target=self._send, name='scripted-headset', daemon=True)
@@ -140,6 +142,17 @@ class _Hand:
         offset = self._radius * np.array([math.cos(angle) - 1, 0.0, math.sin(angle)])
         return geom.Transform3D(self._REST.translation + offset, self._REST.rotation)
 
+    def _timed(self, buttons: ControllerButtons, now: float, *, fresh: bool) -> ControllerButtons:
+        # Bound the hold at the sender. The service can miss a sample or receive it late.
+        for button, value in enumerate(buttons.values):
+            if value:
+                if fresh:
+                    self._down_since[button] = now
+                self._held_ms[button] = math.floor((now - self._down_since[button]) * 1000)
+            elif button in self._down_since:
+                self._held_ms[button] = math.ceil((now - self._down_since.pop(button)) * 1000)
+        return replace(buttons, held_ms=tuple(self._held_ms))
+
     def _send(self) -> None:
         next_send = time.monotonic()
         sent: _Signal | None = None
@@ -151,10 +164,11 @@ class _Hand:
                 signal = self._signal
                 if signal is not sent:
                     tap_until = now + signal.tap_sec
-                    sent = signal
                 buttons = signal.buttons
                 if now < tap_until:
                     buttons = replace(buttons, values=_buttons(Button.B))
+                buttons = self._timed(buttons, now, fresh=signal is not sent)
+                sent = signal
                 message = controller_message({RIGHT: self._pose(now)}, {RIGHT: buttons})
                 self._websocket.send(json.dumps(message))
                 next_send += self._period_sec

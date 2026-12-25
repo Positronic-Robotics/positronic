@@ -358,7 +358,8 @@ the client stack. It carries two fields:
 
 The headset and touch video show the request. On the headset, use the buttons in the controls table.
 On touch, wait for a new camera image with the request. Tap **Complete** for Yes or **Give up** for No.
-In phone pose mode, check the request number before you tap **Yes** or **No**. The phone does not show the reason.
+In phone pose mode, read the question in the station window. Check that its number matches the number on the phone.
+Keep the question in view to enable **Yes** and **No**. If the station stops updating, you can still hold **Give up**.
 An earlier press cannot answer the request, even if you hold the button.
 
 The example below uses `--policy=.dagger` in MuJoCo with an ordinary helper session.

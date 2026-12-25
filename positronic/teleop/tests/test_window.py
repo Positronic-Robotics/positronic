@@ -77,7 +77,7 @@ def test_the_window_says_when_no_trial_waits(window):
         'clutch_key': False,
         'clutch_in': None,
         'keys': False,
-        'needs_pedal_prompt': False,
+        'needs_window_prompt': False,
         'lines': ['Waiting for a trial'],
     }
 
@@ -449,7 +449,7 @@ def test_a_policy_that_leaves_mid_trial_leaves_no_old_task_in_the_window(window,
         'clutch_key': False,
         'clutch_in': None,
         'keys': False,
-        'needs_pedal_prompt': False,
+        'needs_window_prompt': False,
         'lines': ['Waiting for a trial'],
     }
 
@@ -478,7 +478,7 @@ def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(win
         'clutch_key': False,
         'clutch_in': None,
         'keys': False,
-        'needs_pedal_prompt': False,
+        'needs_window_prompt': False,
         'lines': ['Waiting for a trial'],
     }
 
@@ -556,3 +556,53 @@ def test_a_late_enter_sample_cannot_complete_a_trial_without_a_full_hold(
         assert key_window.post('/keys', json=data).status_code == 200
         events.extend(controls.events(received[-1], ms * 1_000_000, hand_back=True))
     assert events == ([Event.COMPLETE] if duration >= 400 else [])
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+def test_a_failed_poll_with_live_keyboard_reports_withdraws_enter_until_the_next_paint():
+    script = """
+    const elements = {};
+    const get = id => elements[id] ??= {
+      replaceChildren() {}, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({left: 0, top: 0, right: 50, bottom: 50}),
+    };
+    globalThis.window = Object.assign(new EventTarget(), {innerWidth: 390, innerHeight: 844});
+    globalThis.document = Object.assign(new EventTarget(), {getElementById: get, createElement: () => get(Symbol())});
+    let tick, poll, ok = true;
+    const pending = [], messages = [];
+    globalThis.setTimeout = fn => { poll = fn; };
+    globalThis.setInterval = fn => { tick = fn; };
+    globalThis.requestAnimationFrame = fn => pending.push(fn);
+    const paint = () => { while (pending.length) pending.shift()(); };
+    const prompt = {phase: 'running', button_view: 7, cameras: [], keys: true, lines: ['Enter: Yes']};
+    globalThis.fetch = async (url, options) => {
+      if (url === '/keys') messages.push(JSON.parse(options.body));
+      return {ok: url === '/keys' || ok, status: ok ? 200 : 503, json: async () => prompt};
+    };
+    const page = JSON.parse(input).replace("'/window-keys.js'", JSON.stringify(process.argv[1]));
+    await import('data:text/javascript,' + encodeURIComponent(page));
+    await tick();
+    const enter = async () => {
+      const key = {key: 'Enter', repeat: false};
+      document.dispatchEvent(Object.assign(new Event('keydown'), key));
+      await Promise.resolve();
+      document.dispatchEvent(Object.assign(new Event('keyup'), key));
+      await Promise.resolve();
+    };
+    paint();
+    await enter();
+    await poll();
+    ok = false;
+    await poll();
+    paint();
+    await enter();
+    ok = true;
+    await poll();
+    await enter();
+    paint();
+    await enter();
+    console.log(JSON.stringify(messages.filter(sample => sample.down.includes('confirm'))));
+    """
+    page = (STATIC_DIR / 'window.html').read_text().split('<script type="module">')[1].split('</script>')[0]
+    samples = _window_keys(script, page)
+    assert [sample['press_views'] for sample in samples] == [{'confirm': view} for view in (7, None, None, 7)]

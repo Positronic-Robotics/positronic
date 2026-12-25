@@ -251,6 +251,9 @@
           const tap = state[STATE_FIELD.confirmTap];
           // The touch video shows the answer hint. Keep the stop hold visible if the video stalls.
           const approval = !touch && tap === CONFIRM_TAP.yes;
+          const waitingForStation = approval && !state[STATE_FIELD.buttonView];
+          configs.trial.el.disabled = waitingForStation;
+          if (waitingForStation && (!control || correction)) configs.control.el.disabled = true;
           // Keep the previous action until the new text has had a paint. Touch uses the video frame.
           if (!touch) requestAnimationFrame(() => requestAnimationFrame(() => {
             if (drawing !== state || document.hidden) return;
@@ -261,14 +264,17 @@
           if (approval) {
             const number = state[STATE_FIELD.approval];
             const request = number == null ? 'the request' : `request ${number}`;
-            phaseEl.textContent = `${phaseEl.textContent.replace(/\.$/, '')}. Check ${request} before answering.`;
+            phaseEl.textContent = waitingForStation
+              ? `Open ${request} in the station window to answer.`
+              : `${phaseEl.textContent.replace(/\.$/, '')}. Check ${request} before answering.`;
           }
-          configs.cancel.label = approval ? 'No' : running ? 'Give up' : 'Cancel';
-          configs.cancel.status = approval ? '' : holdTime;
+          const canAnswer = approval && !waitingForStation;
+          configs.cancel.label = canAnswer ? 'No' : running ? 'Give up' : 'Cancel';
+          configs.cancel.status = canAnswer ? '' : holdTime;
           applyVisual('cancel');
           configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
           configs.trial.el.classList.toggle('btn--task-running', running);
-          configs.trial.label = approval ? 'Yes' : handBack ? 'Tap for model' : trialLabel(phase);
+          configs.trial.label = waitingForStation ? 'Wait' : approval ? 'Yes' : handBack ? 'Tap for model' : trialLabel(phase);
           configs.trial.status = approval ? '' : handBack ? `${holdTime} to complete` : holdTime;
           applyVisual('trial');
         }

@@ -195,7 +195,12 @@ class FrameTiming {
   }
 
   get shownButtonView() {
-    return this.shownFrame?.button_view ?? null;
+    const frame = this.shownFrame;
+    if (!frame || this.lastShownAt === null) return null;
+    const now = performance.now();
+    if (now - this.lastShownAt > STALL_MS) return null;
+    if (this.clockOffsetMs !== null && now + this.clockOffsetMs - frame.frame / RTP_TICKS_PER_MS > STALL_MS) return null;
+    return frame.button_view ?? null;
   }
 
   shown(metadata) {
