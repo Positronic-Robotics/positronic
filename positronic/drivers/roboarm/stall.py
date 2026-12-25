@@ -9,9 +9,6 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# The round-off of a sum of update times, which must not delay a stall by one update.
-ROUND_OFF_S = 1e-9
-
 
 @dataclass(frozen=True)
 class Stall:
@@ -32,6 +29,9 @@ class StallWatch:
     `arms` gives the joints of each arm, by its name, in the joint vector of the rig.
     """
 
+    # The round-off of a sum of update times, which must not delay a stall by one update.
+    ROUND_OFF_S = 1e-9
+
     def __init__(self, arms: Mapping[str, slice], limit: Stall):
         self._arms = dict(arms)
         self._limit = limit
@@ -47,7 +47,7 @@ class StallWatch:
         for arm, arm_joints in self._arms.items():
             gap = np.abs(joints[arm_joints] - targets[arm_joints]).max()
             self._away_s[arm] = self._away_s[arm] + seconds if gap > self._limit.gap_rad else 0.0
-            if self._away_s[arm] >= self._limit.seconds - ROUND_OFF_S:
+            if self._away_s[arm] >= self._limit.seconds - self.ROUND_OFF_S:
                 logger.warning(
                     'The %s arm is stalled: %.2f rad from its targets after %.1f s', arm, gap, self._away_s[arm]
                 )

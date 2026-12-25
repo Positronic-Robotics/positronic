@@ -53,11 +53,6 @@ def _commands(rows: np.ndarray) -> list[dict[str, Any]]:
     return [{LEFT_ACTION: row[:7], RIGHT_ACTION: row[7:]} for row in rows]
 
 
-def _end_row(end: PolicyEnd) -> dict[str, Any]:
-    """The row that ends the run as `end`."""
-    return {policy_keys.END: end.value}
-
-
 # Each chunk plays at Ora's 30 Hz, at the full speed.
 CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
 # The lowest playback speed of Ora's chunk player (`ora/playground/server.py`).
@@ -153,6 +148,11 @@ class _Episode:
             self._stall_watch.reset()
         self.kinematics.reset()
 
+    @staticmethod
+    def _end_row(end: PolicyEnd) -> dict[str, Any]:
+        """The row that ends the run as `end`."""
+        return {policy_keys.END: end.value}
+
     def stop_if_stalled(self, joints: np.ndarray) -> list[dict[str, Any]] | None:
         """The row that stops the run, once an arm is stalled at the measured `joints`, or `None`.
 
@@ -164,7 +164,7 @@ class _Episode:
             hold = self._tail.copy()
             for arm_joints in ARM_JOINTS:
                 hold[arm_joints] = joints[arm_joints]
-            self._stopped = [_commands(hold[None])[0] | _end_row(PolicyEnd.GIVE_UP)]
+            self._stopped = [_commands(hold[None])[0] | self._end_row(PolicyEnd.GIVE_UP)]
         return self._stopped
 
     def joint_targets(self, actions: np.ndarray, state: np.ndarray, joints: np.ndarray) -> np.ndarray:
@@ -197,7 +197,7 @@ class _Episode:
     def after_done(self, joints: np.ndarray) -> list[dict[str, Any]]:
         """The row that ends the run, or one chunk of the last joint targets, or of `joints` before the first chunk."""
         if self._on_done is codecs.OnDone.END:
-            return [_end_row(PolicyEnd.COMPLETE)]
+            return [self._end_row(PolicyEnd.COMPLETE)]
         return _commands(np.tile(joints if self._tail is None else self._tail, (ACTION_SHAPE[0], 1)))
 
     def close(self) -> None:
