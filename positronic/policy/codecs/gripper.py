@@ -7,6 +7,7 @@ from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic import keys as obs_keys
 from positronic.dataset.transforms import Elementwise
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Group, Identity
+from positronic.policy.base import Obs
 
 from .base import Codec, CommandsPathCodec
 
@@ -124,9 +125,9 @@ class FlipGrip(CommandsPathCodec):
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, Any]:
         return self._flip_target_grips(values)
 
-    def encode(self, data):
-        # ``data`` belongs to the caller, so the flip goes on a copy.
-        flipped = {key: 1.0 - data[key] for key in self._grips if key in data} | super().encode(data)
+    def encode(self, data: Obs) -> Obs:
+        flipped = {key: 1.0 - data[key] for key in self._grips if key in data}
+        flipped.update(super().encode(data))
         return {**data, **flipped} if flipped else data
 
     @property

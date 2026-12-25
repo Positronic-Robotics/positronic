@@ -15,6 +15,7 @@ from positronic.eval import InferenceCharge
 from positronic.policy import spec
 from positronic.policy.codecs import Codec
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.dreamzero.serving import recipe, server
 from positronic.vendors.dreamzero.serving.keys import (
     ACTION_GRIP,
@@ -257,7 +258,7 @@ def test_periodic_recipe_plays_commands_while_history_calls_return_none(mode):
     def round_trip(obs):
         return session.infer(serialization.deserialise(serialization.serialise(obs)))
 
-    run = runtime.start(spec.from_spec(session.client_stack), round_trip)
+    run = start_policy(runtime, spec.from_spec(session.client_stack), round_trip)
     obs = {
         keys.JOINTS: np.zeros(7),
         keys.GRIP: 0.0,

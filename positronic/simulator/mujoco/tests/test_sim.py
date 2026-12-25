@@ -385,6 +385,25 @@ def test_mujoco_grip_one_is_closed():
     assert snapshots['opened_grip'] < 0.1
 
 
+def test_the_gripper_actuator_follows_a_streamed_grip_in_proportion():
+    sim = MujocoSim(MODEL, loaders=())
+    actuator = sim._gripper_actuator
+    closed, opened = sim.model.actuator(actuator).ctrlrange
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+    commanded = []
+
+    with pimm.World(virtual_time=True) as world:
+        target_grip = world.pair(sim.target_grip)
+        scheduler = world.start([sim])
+        for grip in sweep:
+            target_grip.emit(float(grip))
+            drive_scheduler(scheduler, steps=5)
+            commanded.append(sim.data.actuator(actuator).ctrl.item())
+
+    np.testing.assert_allclose(commanded, closed + (1.0 - sweep) * (opened - closed), rtol=0, atol=1e-6)
+
+
 # The return into reach after targets out of reach
 TIMING = reach_return.Timing()
 # The grip point at rest, turned about the base axis by these angles, with the grip as at rest. The base sits at the

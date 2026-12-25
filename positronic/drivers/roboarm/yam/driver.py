@@ -36,6 +36,7 @@ from positronic.drivers.utils import (
     MoveStatus,
     RecoveryAsReady,
     RecoveryOutcome,
+    SendRate,
     grip_setpoint,
     log_failure,
 )
@@ -447,6 +448,8 @@ class _Arm(DriverRun[command.CommandType]):
     _BLOCKED_M = 0.001
     # A target out of reach, and a hold of a blocked shutdown that keeps failing, are logged at most this often
     _LOG_EVERY_S = 5.0
+    # One line of the rate of the commands to the chain in this time
+    _LOG_SENDS_EVERY_S = 10.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
@@ -454,8 +457,8 @@ class _Arm(DriverRun[command.CommandType]):
     # A step of a blocking move covers the real time since the last joints sent, up to this, so that a late tick keeps
     # the speed of the move. A streamed step and a servo step after a longer gap start from rest
     _MAX_CATCH_UP_S = 0.04
-    # A streamed step and a servo step cover the time since the last joints sent up to this: a late tick does not catch
-    # up. A tick sends at the end of its work, so a step that caught up would land just after the send of a slow tick
+    # A streamed step covers the time since the last joints sent up to this: a late tick does not catch up. A tick sends
+    # at the end of its work, so a step that caught up would land just after the send of a slow tick
     _MAX_STEP_S = 1 / _CONTROL_HZ
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
@@ -513,8 +516,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._publish_failure_logged = False
         self._setpoint: Setpoint | None = None  # None until the chain receives its first command
         self._rest = SetpointRest()
-        self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
+        self._reading: dict[str, np.ndarray] | None = None  # the last reading of the chain, None until the first
+        self._read_at = -np.inf
         self._sent_at = 0.0
+        self._send_rate = SendRate(self._LOG_SENDS_EVERY_S)
         self._stream = stream
         self._motion = motion
         self._obstacles = obstacles
@@ -576,7 +581,10 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.ATTACHMENTS: [asdict(part) for part in self._attachments],
             roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
+            roboarm_keys.SLIDE_ALONG_SIDES: self._guard is not None and self._guard.slide_along_sides,
         }
+        if self._guard is not None and self._guard.slide_along_sides:
+            meta[roboarm_keys.SLIDE_APPROACH_PER_S] = self._guard.slide_approach_per_s
         if _LIMIT_GRIPPER_EFFORT in info:
             meta[roboarm_keys.GRIPPER_FORCE_CAP] = self._reported_force_cap_n
             meta[roboarm_keys.GRIPPER_STALL_FORCE_LIMIT] = float(info[_LIMIT_GRIPPER_EFFORT])
@@ -608,9 +616,18 @@ class _Arm(DriverRun[command.CommandType]):
             if self._silent_motors.is_set():
                 raise ChainStopped(_MOTORS_SILENT, self._link)
             raise ChainFault(_LOOP_STOPPED)
-        self._measured_joints = np.array(obs[_JOINT_POS], dtype=np.float64)  # the vendor can reuse its buffer
+        # Copies, since the vendor can reuse its buffers
+        self._reading = {name: np.array(value, dtype=np.float64) for name, value in obs.items()}
+        self._read_at = self.clock.now()
         self._check_stop(obs)
         return obs
+
+    def recent_observations(self) -> dict[str, np.ndarray]:
+        """The last reading of the chain, or a new one where the last is a control period old. A read can wait for
+        i2rt's control thread, which holds the lock of the state while it waits for the motors."""
+        if self._reading is None or self.clock.now() - self._read_at >= 1 / _CONTROL_HZ:
+            return self.observations()
+        return self._reading
 
     def refuse_while_hot(self) -> None:
         """Raise ``MotorsHot`` where a motor reads at or above the resume level."""
@@ -659,14 +676,29 @@ class _Arm(DriverRun[command.CommandType]):
                 self._publish_failure_logged = True
                 logger.exception('Publishing the arm state failed during shutdown; the park goes on without it')
 
-    def _send(self, joints: np.ndarray, open_width: float, goal: np.ndarray, from_servo: bool = False) -> None:
+    def _clear_of_obstacles(self, sent: np.ndarray, joints: np.ndarray) -> np.ndarray:
+        """``joints`` where the step to them from ``sent`` keeps the arm clear of the obstacles, else a shorter part of
+        that step."""
+        if self._obstacle_check is None:
+            return joints
+        step, rate = joints - sent, self._obstacles.approach_rate_per_s / _CONTROL_HZ
+        return sent + self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, step, step, False)
+
+    def _send(
+        self,
+        joints: np.ndarray,
+        open_width: float,
+        goal: np.ndarray,
+        from_servo: bool = False,
+        bounds: 'sk.StepBounds | None' = None,
+    ) -> None:
         # The control thread of the chain can take a command at once, so the newest cap goes in force first. The park on
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
         grip = aperture.flip_grip(open_width)
         if self._guard is not None:
-            obs = self.observations()
+            obs = self.recent_observations()
             read = obs[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
@@ -681,6 +713,8 @@ class _Arm(DriverRun[command.CommandType]):
                     gripper.to_commanded(now),
                     spring=None if self._spring_at is None else self._spring_at(read),
                     measured=gripper.measured(now),
+                    bounds=bounds,
+                    keep_clear=self._clear_of_obstacles,
                 )
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
@@ -692,6 +726,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), grip, from_servo)
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
+        if (period := self._send_rate.sent(sent_at)) is not None:
+            chain_log.submit_send_period(self._link, period)
         self._follow = None
         # A move, a hold and a park end at rest
         self._joint_stream = None
@@ -722,11 +758,12 @@ class _Arm(DriverRun[command.CommandType]):
         receipt: CommandReceipt | None,
         goal: np.ndarray | None,
         from_servo: bool = False,
+        bounds: 'sk.StepBounds | None' = None,
     ) -> None:
         """Command the joints and the grip as ``command_target`` does, for joints that a stream or the servo already
         kept clear of the obstacles. ``from_servo`` says whether the servo sent ``joints``, as
-        ``Setpoint.from_servo``."""
-        self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal, from_servo)
+        ``Setpoint.from_servo``. A step that slides along a side of the box keeps each joint inside ``bounds``."""
+        self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal, from_servo, bounds)
         if receipt is not None:
             receipt.applied()
 
@@ -746,9 +783,9 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _read_joints(self) -> np.ndarray:
         """The joints of the last reading, at which the obstacle check keeps the arm clear too."""
-        if self._measured_joints is None:
+        if self._reading is None:
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
-        return self._measured_joints
+        return self._reading[_JOINT_POS]
 
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
@@ -818,14 +855,15 @@ class _Arm(DriverRun[command.CommandType]):
         if stream is None:
             stream = self._stream_from(sent, self._sent_at, np.zeros(len(YAM_JOINT_NAMES)))
         moved = now > self._sent_at  # the stream takes a step only once time has passed
-        joints, cut = sent, False
+        joints, cut, bounds = sent, False, None
         if moved:
             stream.set_limits(self._stream_limits(top))
+            bounds = stream.step_bounds(now)
             tick = stream.tick(target, sent if self._obstacle_check is None else self._read_joints(), now)
             joints, cut = np.asarray(tick.step.q), tick.obstacle_cut
         if not cut and np.allclose(joints, target, rtol=0.0, atol=self._LANDING_ROUNDING_RAD):
             joints = target
-        self._command(joints, grip, receipt, target)
+        self._command(joints, grip, receipt, target, bounds=bounds)
         self._sent_at = now  # the next step covers the time from this one, also when this one took long to compute
         if moved:
             stream.commit(cast(Setpoint, self._setpoint).q)
@@ -838,18 +876,21 @@ class _Arm(DriverRun[command.CommandType]):
 
     @functools.cached_property
     def _servo(self) -> Servo:
-        model = yam_servo_model(*self._joint_range, self._motion, self._MAX_STEP_S, self._MAX_CATCH_UP_S)
+        model = yam_servo_model(*self._joint_range, self._motion, 1 / _CONTROL_HZ, self._MAX_CATCH_UP_S)
         return Servo(model, self._stream.servo)
 
-    def _servo_kept(self, sent: np.ndarray, step: np.ndarray, speeds: np.ndarray, elapsed: float) -> np.ndarray:
-        """The servo ``step`` from ``sent`` at the joint ``speeds``, of ``elapsed`` s, within the speed and the
-        acceleration limit of each joint for ``_MAX_STEP_S`` at most, kept clear of the obstacles as a stream step
-        is. The plan keeps the acceleration cap at each instant, but a mean speed over a short tick after a long one can
-        change by more than the cap allows."""
+    def _servo_bounds(self, sent: np.ndarray, speeds: np.ndarray, elapsed: float) -> 'sk.StepBounds':
+        """The least and the most step of each joint from ``sent`` at the joint ``speeds``, over ``elapsed`` s, within
+        its speed and its acceleration limit."""
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_STEP_S))
-        bounds = limiter.step_bounds(sent, speeds, elapsed)
+        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_CATCH_UP_S))
+        return limiter.step_bounds(sent, speeds, elapsed)
+
+    def _servo_kept(self, sent: np.ndarray, step: np.ndarray, bounds: 'sk.StepBounds', elapsed: float) -> np.ndarray:
+        """The servo ``step`` from ``sent``, of ``elapsed`` s, inside ``bounds`` and kept clear of the obstacles as a
+        stream step is. The plan keeps the acceleration cap at each instant, but a mean speed over a short tick after a
+        long one can change by more than the cap allows."""
         step = np.clip(step, bounds.least, bounds.most)
         if self._obstacle_check is None:
             return step
@@ -871,8 +912,11 @@ class _Arm(DriverRun[command.CommandType]):
 
         out = servo.step(now, guard)
         speeds = np.zeros(len(YAM_JOINT_NAMES)) if out.stalled else self._stream_speeds
-        step = self._servo_kept(sent, out.q - sent, speeds, out.elapsed) if out.elapsed > 0 else np.zeros_like(sent)
-        self._command(sent + step, grip, receipt, out.goal, from_servo=True)
+        step, bounds = np.zeros_like(sent), None
+        if out.elapsed > 0:
+            bounds = self._servo_bounds(sent, speeds, out.elapsed)
+            step = self._servo_kept(sent, out.q - sent, bounds, out.elapsed)
+        self._command(sent + step, grip, receipt, out.goal, from_servo=True, bounds=bounds)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
         speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else speeds
@@ -1010,7 +1054,7 @@ class _Arm(DriverRun[command.CommandType]):
             return target
         start = q if self._setpoint is None else self._setpoint.q
         others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
-        opening = self._gripper(self.observations(), grip).to_commanded(self.clock.now())
+        opening = self._gripper(self.recent_observations(), grip).to_commanded(self.clock.now())
         return self._guard.commit(start, target, others, new_command=new_command, opening=opening)
 
     def streamed_goal(self, cmd: command.CommandType, q: np.ndarray, grip: float) -> np.ndarray | geom.Transform3D:
@@ -1525,7 +1569,14 @@ class Robot(ParkingArm):
     """
 
     def _guard_with(self, box: 'sk.Box') -> YamGuard:
-        return YamGuard(box, self._base_pose, self._attachments, self._clip_self_collision)
+        return YamGuard(
+            box,
+            self._base_pose,
+            self._attachments,
+            self._clip_self_collision,
+            self._slide_along_sides,
+            self._slide_approach_per_s,
+        )
 
     def __init__(
         self,
@@ -1546,6 +1597,8 @@ class Robot(ParkingArm):
         attachments: Sequence[Attachment] = (),
         box: 'sk.Box | None' = None,
         clip_self_collision: bool = True,
+        slide_along_sides: bool = False,
+        slide_approach_per_s: float | None = None,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         connect: Callable = _connect,
@@ -1591,6 +1644,13 @@ class Robot(ParkingArm):
             or an attachment and an arm link, come too close. False turns these checks off, also after a ``set_bounds``
             call; the sides of the box and the claims of a shared space stay. It has no effect with no guard. The arm
             meta carries it, False with no guard.
+        :param slide_along_sides: A side of the box takes only the part of a move toward it, also after a ``set_bounds``
+            call, so the arm goes on along the side. False stops or slows the whole move at a side. The arm meta carries
+            it, False with no guard.
+        :param slide_approach_per_s: With ``slide_along_sides``, a part of the arm nears a side at most at this rate
+            times its distance to the side. A higher rate takes the fingers to the desk sooner, and an arm that follows
+            its command late touches the desk harder. None is ``guard.SLIDE_APPROACH_PER_S``. The meta of
+            an arm that slides carries it.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1632,6 +1692,7 @@ class Robot(ParkingArm):
         # pickles a background control system, and a guard does not pickle
         self._guard_box = (box or yam_box([])) if guarded else None
         self._clip_self_collision = clip_self_collision
+        self._slide_along_sides, self._slide_approach_per_s = slide_along_sides, slide_approach_per_s
         if self._guard_box is not None:  # refuses a bad box or attachment here, not in the background process
             self._guard_with(self._guard_box)
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change
@@ -2042,7 +2103,7 @@ class Robot(ParkingArm):
             if grip is not None:
                 serving.grip_target = grip
                 serving.idle.commanded(clock.now())
-            return asked, receipt, arm.observations()[_JOINT_POS]
+            return asked, receipt, arm.recent_observations()[_JOINT_POS]
 
     @staticmethod
     def _end_park(serving: _Serving, parked: tuple[np.ndarray, float, Exception | None]) -> None:

@@ -21,8 +21,8 @@ import pimm
 import positronic.cfg.webxr
 from positronic import geom
 from positronic.drivers.roboarm.command import ControlModeType
-from positronic.drivers.webrtc import VIEW_IMAGE
-from positronic.drivers.webxr import Frontend, WebXR
+from positronic.drivers.webrtc import VIEW_BUTTONS, VIEW_IMAGE
+from positronic.drivers.webxr import Frontend, SessionMode, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
@@ -30,7 +30,7 @@ from .clutch import CONTROLLER_AXES
 from .controls import Control
 from .leader import LeaderArm
 from .protocol import DEFAULT_PORT, WINDOW_PORT, default_socket_path
-from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Phase, StereoLayout, TeleopService, TrialState
+from .service import HEADSET_CONTROL_NAMES, WINDOW_CONTROL_NAMES, Event, Phase, StereoLayout, TeleopService, TrialState
 from .window import Window, window_app
 
 if TYPE_CHECKING:
@@ -61,10 +61,38 @@ class PageState:
     touch_trial: str | None = None
     touch_grip: float | None = None
     shown_image_count: int = 0
+    # In a headset takeover, control off can mean either a pause or a return to the model.
+    paused: bool | None = None
+    # The action of the next tap of B, including handback on a leader takeover.
+    confirm_tap: Event | None = None
+    leader_takeover: bool = False
+    button_view: int = 0
+    approval_number: int | None = None
+    handing_back: bool = False
+    # A station key can hold the clutch independently of the phone pedal.
+    key_clutch_in: float | None = None
+    waiting_for_robot: bool = False
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
-        return {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
+        state = {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
+        if self.paused is None:
+            del state['paused']
+        if self.confirm_tap is None:
+            del state['confirm_tap']
+        if not self.leader_takeover:
+            del state['leader_takeover']
+        if self.key_clutch_in is None:
+            del state['key_clutch_in']
+        if not self.waiting_for_robot:
+            del state['waiting_for_robot']
+        if not self.handing_back:
+            del state['handing_back']
+        if self.approval_number is None:
+            del state['approval_number']
+        if self.phase not in (Phase.READY_WAIT, Phase.RUNNING):
+            del state['button_view']
+        return state
 
 
 # The field of a page input that chooses the camera of the headset: a camera name, or null for the camera of the
@@ -93,10 +121,9 @@ class _Bridge(pimm.ControlSystem):
     # How many view periods the bridge waits with no new image or page change before it sends the view again.
     REFRESH_PERIODS = 2
 
-    def __init__(self, service: TeleopService, view_fps: float = 30.0, frontend: Frontend = Frontend.HEADSET):
+    def __init__(self, service: TeleopService, view_fps: float = 30.0):
         check_finite_positive(view_fps, 'view_fps')
         self._service = service
-        self._frontend = frontend
         self._view_period_sec = 1 / view_fps
         self.controller_positions = pimm.ControlSystemReceiver(self)
         self.buttons = pimm.ControlSystemReceiver(self)
@@ -169,12 +196,14 @@ class _Bridge(pimm.ControlSystem):
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
     def _send_view(self, image_count: int) -> None:
-        if self._frontend is Frontend.PHONE:
+        if self._service.frontend is Frontend.PHONE:
             view = self._service.phone_view()
-            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count}))
+            # Incomplete instructions allow only stop actions, as with a stalled video.
+            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count if view.button_view else 0}))
         else:
             view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
-            self.view.emit(view.image)
+            # A later state poll may show different controls. Stamp the prompt that this frame shows.
+            self.view.emit(view.image, time=pimm.Time(**{VIEW_IMAGE: image_count, VIEW_BUTTONS: view.button_view}))
         state, cameras = self._service.page_snapshot()
         page_state = PageState(
             state.phase,
@@ -191,6 +220,14 @@ class _Bridge(pimm.ControlSystem):
             state.touch_trial,
             state.touch_grip,
             image_count,
+            state.paused,
+            state.confirm_tap,
+            state.leader_takeover,
+            0 if state.waiting_for_robot else state.button_view,
+            state.approval_number,
+            state.handing_back,
+            state.key_clutch_in,
+            waiting_for_robot=state.waiting_for_robot,
         )
         self.page_state.emit(page_state.to_json())
 
@@ -311,6 +348,9 @@ def operator_controls(
     if webxr is not None:
         if pedal is not None:
             raise ValueError('the teleop service takes its controls from one of a headset and a pedal')
+        if webxr.session_mode is SessionMode.VR:
+            # Both a PlayStation VR2 and a Quest can request immersive VR.
+            return OperatorControls({**HEADSET_CONTROL_NAMES, Control.CLUTCH: 'A/Cross', Control.CONFIRM: 'B/Circle'})
         return OperatorControls(HEADSET_CONTROL_NAMES)
     if not leaders:
         raise ValueError('with no headset, the teleop service needs leader arms, as a pedal or the window has no pose')
@@ -452,8 +492,9 @@ def serve(
         control_names=control_names,
         control_mode=control_mode,
         tool_rotation=tool_rotation,
+        frontend=Frontend.HEADSET if webxr is None else webxr.frontend,
     )
-    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps, webxr.frontend)
+    bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
     ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
     ready_text = (
         f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press {ready_button}, '

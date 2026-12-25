@@ -25,11 +25,13 @@ from positronic.policy.codecs import (
     Metadata,
     PackFields,
     PolicyCommandError,
+    SelectObservationFields,
     SplitActionChunk,
 )
 from positronic.policy.codecs.action import AbsoluteJointsAction, AbsolutePositionAction
 from positronic.policy.codecs.observation import StateObservationCodec
 from positronic.policy.needs import Needs, needs_entry, stated_needs
+from positronic.utils.lazy import LazyDict, OverlayMapping
 
 
 class _TaggingCodec(Codec):
@@ -301,6 +303,27 @@ def test_operator_precedence():
     assert result['encoded_by_a'] is True
     assert result['encoded_by_b'] is True
     assert result['encoded_by_c'] is True
+
+
+def test_wrapping_a_callable_selects_fields_without_reading_unused_images():
+    obs = LazyDict({'position': 7}, {'image': lambda: pytest.fail('read an unused image')})
+    select = SelectObservationFields({'q': 'position'})
+    received = []
+    select.wrap(received.append)(obs)
+    assert received == [{'q': 7}]
+
+
+def test_a_pass_through_codec_keeps_a_lazy_mapping_around_a_run():
+    def run():
+        obs = yield
+        yield Step({'move': obs['position']}, 42)
+
+    inner = run()
+    next(inner)
+    wrapped = Metadata({}).wrap(inner)
+    image = LazyDict({}, {'image': lambda: pytest.fail('read an unused image')})
+    obs = OverlayMapping(image, add={'position': 7})
+    assert wrapped.send(obs) == Step({'move': 7}, 42)
 
 
 class _DoublingCodec(Codec):

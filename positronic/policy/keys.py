@@ -63,6 +63,10 @@ LOG_REJECTED = 'rejected'
 # that read it to the next sample that read data, or to the episode's end.
 PRIVILEGED_FAULTS = 'privileged_faults'
 PRIVILEGED_FAULT_NS = 'privileged_fault_ns'
+# The static item f'{PRIVILEGED_SAMPLES}.{name}' counts the samples of the privileged input ``name`` that the episode
+# holds. An input that sent nothing has 0 here and 0 faults. A value held from before the episode counts 1, except a
+# joint request, which the episode does not record. An input that sends only on an event can have 0 and be healthy.
+PRIVILEGED_SAMPLES = 'privileged_samples'
 
 OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'
@@ -73,6 +77,14 @@ ELAPSED_SEC = 'elapsed_sec'
 
 PLAN = 'plan'
 REPLAN_NOW = 'replan_now'
+
+
+class OBS:
+    """Time and tick of the current decision, even when reusing an older sample."""
+
+    TIME_NS = 'policy.time_ns'
+    TICK = 'policy.tick'
+    TIME_KEYS = (TIME_NS, TICK)
 
 
 class CallLog:

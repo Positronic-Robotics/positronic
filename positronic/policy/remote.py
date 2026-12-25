@@ -2,6 +2,7 @@ import collections.abc as cabc
 import hashlib
 import logging
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from functools import partial
 from threading import Thread
 from typing import Any, NamedTuple
@@ -38,7 +39,7 @@ from positronic.utils.lazy import OverlayMapping
 from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
-from .executor import ExecutionRuntime, report_server_time
+from .executor import ExecutionRuntime, _episode_executor, report_server_time
 from .needs import Needs, joined_needs_entry, stated_needs
 from .sequential import Sequential
 from .spec import from_spec
@@ -202,6 +203,24 @@ def _encodes_in_order(stack: Processor) -> bool:
     return isinstance(stack, Sequential) and stack._encode_depends_on_previous
 
 
+@contextmanager
+def call_log_fields(runtime: Runtime, call_id: int | None = None) -> cabc.Iterator[dict[str, Any]]:
+    """Stamp a round trip on the episode clock. Record failures here; the caller adds the reply on success."""
+    executor = _episode_executor(runtime)
+    fields: dict[str, Any] = {}
+    if executor is not None:
+        fields[policy_keys.CallLog.SENT_NS] = executor._clock()
+    if call_id is not None:
+        fields[policy_keys.CallLog.ID] = call_id
+    try:
+        yield fields
+    except Exception as failure:
+        runtime.record(policy_keys.CallLog.NAME, {**fields, policy_keys.CallLog.ERROR: repr(failure)})
+        raise
+    if executor is not None:
+        fields[policy_keys.CallLog.ANSWERED_NS] = executor._clock()
+
+
 class _RecordedInference:
     """The inference function of one remote run. It records each call as the series of ``policy_keys.CallLog``.
 
@@ -217,23 +236,16 @@ class _RecordedInference:
         self.answered_session_id = session.session_id
 
     def __call__(self, obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
-        started = {policy_keys.CallLog.SENT_NS: self._runtime.time_ns}
-        if (call_id := obs.get(policy_keys.CALL_ID)) is not None:
-            started[policy_keys.CallLog.ID] = call_id
-        try:
+        with call_log_fields(self._runtime, obs.get(policy_keys.CALL_ID)) as fields:
             trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
-        except Exception as failure:
-            self._runtime.record(policy_keys.CallLog.NAME, {**started, policy_keys.CallLog.ERROR: repr(failure)})
-            raise
         self.answered_session_id = self._session.session_id
-        self._runtime.record(policy_keys.CallLog.NAME, {**started, **self._answered(obs, trip)})
+        self._runtime.record(policy_keys.CallLog.NAME, {**fields, **self._answered(obs, trip)})
         return trip.reply.result
 
     def _answered(self, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
         """The record of the answer of a call. The session's timings are of this thread's latest call."""
         wire_timing = self._session.wire_timing
         record = {
-            policy_keys.CallLog.ANSWERED_NS: self._runtime.time_ns,
             policy_keys.CallLog.ELAPSED_MS: wire_timing[SEND_MS] + wire_timing[RECV_MS],
             policy_keys.CallLog.ANSWER: trip.reply.received,
             policy_keys.CallLog.REQUEST: request_digest(self._session.serialise, obs, trip.sent),

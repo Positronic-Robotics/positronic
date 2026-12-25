@@ -39,12 +39,13 @@ def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_ru
     inner = Mock(send=Mock(side_effect=lambda obs: Step(obs, 100_000_000)))
     run = runtime.start(spec.from_spec(PauseOnUnavailable().to_spec()), inner)
     try:
-        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status}
+        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_tick(None)}
         assert run.send(obs) == Step({}, now[0] + 1_000_000)
         inner.send.assert_not_called()
         obs[channel] = RobotStatus.AVAILABLE
         assert run.send(obs) == Step(obs, 100_000_000)
-        assert run.send({'value': 1}) == Step({'value': 1}, 100_000_000)
+        value = {'value': 1, **runtime.start_tick(None)}
+        assert run.send(value) == Step(value, 100_000_000)
     finally:
         run.close()
 

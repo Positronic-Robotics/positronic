@@ -139,6 +139,10 @@ class MolmoSpacesYamEnv(env.MolmoSpacesEnv):
         self._grips[:] = 0.0  # The grippers start open.
         return super().reset(token, slots)
 
+    def _motion_fault(self) -> str | None:
+        """None: the stops of the guard come from the FR3 rig, and no YAM rig stops are counted yet."""
+        return None
+
     def _robot_meta(self) -> dict[str, Any]:
         # The client holds the arm model, so the meta holds only where each arm stands.
         return {

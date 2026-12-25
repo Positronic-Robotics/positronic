@@ -129,13 +129,11 @@ const REPORT_MS = 5000;
 const PING_SAMPLES = 10;
 // The RTP clock of video, in ticks per ms
 const RTP_TICKS_PER_MS = 90;
-// The number of shown frames that must agree on the RTP offset before the page uses it
-const OFFSET_VOTES = 3;
-// The sent times that the page keeps to find the RTP offset: 3 s of frames at 30 frames per second
+// Keep three seconds of timing messages at 30 frames per second.
 const SENT_KEPT = 90;
 
-// The page end of the timing channel. An age goes from the hand-over of a frame to the encoder to its show on the page.
-// The RTP timestamp of a frame is its sent time plus an offset that only the sender knows, so shown frames vote for it
+// The page matches the displayed frame to the RTP timestamp the sender put on the wire.
+// The time before encoding is separate. Its clock has a different origin.
 class FrameTiming {
   constructor(connection, channel, video) {
     this.connection = connection;
@@ -146,8 +144,6 @@ class FrameTiming {
     this.clockOffsetMs = null;
     this.sent = new Map();
     this.lastRtp = null;
-    this.votes = new Map();
-    this.rtpOffset = null;
     this.lastShownAt = null;
     this.startReport();
     channel.onmessage = (event) => this.take(JSON.parse(event.data));
@@ -182,16 +178,29 @@ class FrameTiming {
       this.clockSamples = this.clockSamples.slice(-PING_SAMPLES);
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
-    } else if ('frame' in message) {
-      this.sent.set(message.frame >>> 0, message.image);
+    } else if (Number.isInteger(message.rtp) && message.rtp >= 0 && message.rtp <= 0xffffffff) {
+      this.sent.set(message.rtp, message);
       if (this.sent.size > SENT_KEPT) this.sent.delete(this.sent.keys().next().value);
     }
   }
 
-  // The data channel can deliver the source number before or after the corresponding video callback.
+  // The timing message can arrive before or after the corresponding video callback.
+  get shownFrame() {
+    if (this.lastRtp === null || this.closed) return null;
+    return this.sent.get(this.lastRtp) ?? null;
+  }
+
   get shownImage() {
-    if (this.rtpOffset === null || this.lastRtp === null || this.closed) return null;
-    return this.sent.get((this.lastRtp - this.rtpOffset) >>> 0) ?? null;
+    return this.shownFrame?.image ?? null;
+  }
+
+  get shownButtonView() {
+    const frame = this.shownFrame;
+    if (!frame || this.lastShownAt === null) return null;
+    const now = performance.now();
+    if (now - this.lastShownAt > STALL_MS) return null;
+    if (this.clockOffsetMs !== null && now + this.clockOffsetMs - frame.frame / RTP_TICKS_PER_MS > STALL_MS) return null;
+    return frame.button_view ?? null;
   }
 
   shown(metadata) {
@@ -199,26 +208,10 @@ class FrameTiming {
     if (this.lastShownAt !== null && at - this.lastShownAt > STALL_MS) this.stalls.push(at - this.lastShownAt);
     this.lastShownAt = at;
     this.frames++;
-    const rtp = metadata.rtpTimestamp;
-    this.lastRtp = rtp ?? null;
-    if (rtp === undefined || this.clockOffsetMs === null) return;
-    if (this.rtpOffset === null) this.vote(rtp);
-    if (this.rtpOffset === null) return;
-    const encodedMs = ((rtp - this.rtpOffset) >>> 0) / RTP_TICKS_PER_MS;
-    this.ages.push(at + this.clockOffsetMs - encodedMs);
-  }
-
-  // The true offset is the same for each shown frame. Another difference repeats only by chance
-  vote(rtp) {
-    for (const ticks of this.sent.keys()) {
-      const offset = (rtp - ticks) >>> 0;
-      const votes = (this.votes.get(offset) || 0) + 1;
-      this.votes.set(offset, votes);
-      if (votes >= OFFSET_VOTES) {
-        this.rtpOffset = offset;
-        this.votes.clear();
-        return;
-      }
+    this.lastRtp = metadata.rtpTimestamp ?? null;
+    const sent = this.shownFrame;
+    if (sent && this.clockOffsetMs !== null) {
+      this.ages.push(at + this.clockOffsetMs - sent.frame / RTP_TICKS_PER_MS);
     }
   }
 
