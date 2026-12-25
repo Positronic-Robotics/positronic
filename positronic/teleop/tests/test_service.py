@@ -14,6 +14,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from enum import StrEnum
+from functools import cache
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -5112,6 +5113,12 @@ def test_the_service_asks_for_the_stereo_pairs_of_the_stereo_camera_of_a_session
         _until(lambda: not service.asks_for_stereo(keys.EXTERIOR_IMAGE), 'the end of the ask at the session end')
 
 
+def _run_feed(feed: StereoFeed, stop: MutableShouldStop) -> None:
+    """Run ``feed`` until ``stop``, and sleep for each time that it asks for."""
+    for sleep in feed.run(cast(pimm.SignalReceiver, stop), SystemClock()):
+        time.sleep(sleep.seconds)
+
+
 def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
     socket_path: Path, connect: Callable[..., TeleopConnection]
 ):
@@ -5125,7 +5132,7 @@ def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
     pairs.push(pimm.shared_memory.NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None))
     service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
     with service, Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
-        running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+        running = pool.submit(_run_feed, feed, stop)
         query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
@@ -5265,7 +5272,7 @@ def test_a_stereo_feed_sends_its_pairs_under_the_camera_name_that_it_reads_last(
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
         service.ask_for_stereo(keys.EXTERIOR_IMAGE)
         with Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
-            running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+            running = pool.submit(_run_feed, feed, stop)
             try:
                 _until(lambda: last_switch() is True, 'the ask of the exterior camera')
                 names.push(keys.EXTERIOR_IMAGE_2)
@@ -6479,21 +6486,22 @@ needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs 
 # The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
 # serves two modules of ``core.js``, and the script has a stand-in for each.
 _CORE_JS_STAND_INS = """
-    import { register } from 'node:module';
+    import { registerHooks } from 'node:module';
     const coreUrl = process.argv[1];
     const served = {
       '/session-mode.js': 'export const SESSION_MODE = "immersive-ar"; export const CONTROLLER_BUTTONS = 6;',
       '/webxr-button.js':
         'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
     };
-    register('data:text/javascript,' + encodeURIComponent(`
-      const served = ${JSON.stringify(served)};
-      export async function resolve(specifier, context, next) {
+    // `registerHooks` runs its hooks on the main thread. `register` starts a thread, which takes 60 ms of CPU time.
+    registerHooks({
+      resolve(specifier, context, next) {
         if (specifier in served) {
           return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
         }
         return next(specifier, context);
-      }`));
+      },
+    });
 """
 
 
@@ -6549,14 +6557,16 @@ def _run_page_module(module: str, script: str, data: object) -> Any:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
     url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
+    return json.loads(_node_output(script, url, json.dumps(data)))
+
+
+@cache
+def _node_output(script: str, url: str, data: str) -> str:
+    """What ``script`` prints under node. The same arguments give the same output, so node runs once for them."""
     node = subprocess.run(
-        ['node', '--input-type=module', '-e', script, url],
-        input=json.dumps(data),
-        capture_output=True,
-        text=True,
-        check=True,
+        ['node', '--input-type=module', '-e', script, url], input=data, capture_output=True, text=True, check=True
     )
-    return json.loads(node.stdout)
+    return node.stdout
 
 
 # Drive the phone module with a clock, a video frame callback and a socket that records its controller messages.
@@ -6573,16 +6583,17 @@ _PHONE_PAGE = (
         return start(options);
       }
     `;
-    register('data:text/javascript,' + encodeURIComponent(`
-      const modules = {
-        '/core.js': ${JSON.stringify('data:text/javascript,' + encodeURIComponent(coreCapturingFrames))},
-        '/webrtc-video.js': '${new URL('webrtc-video.js', coreUrl)}',
-        '/touch.js': '${new URL('../webxr_phone/touch.js', coreUrl)}',
-      };
-      export async function resolve(specifier, context, next) {
+    const modules = {
+      '/core.js': 'data:text/javascript,' + encodeURIComponent(coreCapturingFrames),
+      '/webrtc-video.js': new URL('webrtc-video.js', coreUrl).href,
+      '/touch.js': new URL('../webxr_phone/touch.js', coreUrl).href,
+    };
+    registerHooks({
+      resolve(specifier, context, next) {
         if (specifier in modules) return { url: modules[specifier], shortCircuit: true };
         return next(specifier, context);
-      }`));
+      },
+    });
     const sent = [];
     let socket;
     const record = text => sent.push(JSON.parse(text).controllers.right);

@@ -14,11 +14,11 @@ from positronic.offboard.client import InferenceClient, InferenceSession
 
 @pytest.fixture(autouse=True)
 def _prompt_server_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stop each service at once: cut the sleeps of uvicorn's server to 5 ms. It polls its stop flag every 0.1 s, and
+    """Stop each service at once: cut the sleeps of uvicorn's server to 20 ms. It polls its stop flag every 0.1 s, and
     sleeps 0.1 s more in its shutdown."""
 
     async def short_sleep(seconds: float) -> None:
-        await asyncio.sleep(min(seconds, 0.005))
+        await asyncio.sleep(min(seconds, 0.02))
 
     monkeypatch.setattr(uvicorn.server, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'sleep': short_sleep})))
 
