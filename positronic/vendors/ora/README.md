@@ -87,7 +87,7 @@ renders ABC's own cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X
     does not call Ora again. The sim ends the episode by its own rule and scores it there. An episode that the policy
     ends records no success, so a count task, which the sim decides at its time limit, would always fail.
 - When an arm stalls on a real rig (`yam`, `yam_box`), the server stops the run. An arm is stalled when one of its
-  joints stays more than 0.4 rad from its target for 1 s of playback. `--model.stall_gap_rad` and
+  joints stays more than 0.5 rad from its target for 1 s of playback. `--model.stall_gap_rad` and
   `--model.stall_seconds` set these limits for the server; a session cannot change them. The reply is a row that holds
   the measured joints of both arms and the last grip targets, with `end` set to `give_up`. So the arm does not push on
   against an obstacle. Each later request gets the same row. An arm that a guard of the rig keeps away from Ora's

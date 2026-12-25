@@ -334,10 +334,10 @@ def _warm_request(rig: codecs.Rig) -> dict[str, Any]:
     }
 
 
-# On recorded episodes of one YAM rig, no arm that did its task stayed more than 0.27 rad from its targets for 1 s. An
+# On recorded episodes of one YAM rig, no arm that did its task stayed more than 0.35 rad from its targets for 1 s. An
 # arm that pushed an obstacle stayed 0.66 rad from them. The targets of an arm that did its task turned its base by not
 # more than 1.4 rad/s over 0.5 s. An arm that folded over its own base turned it by 1.9 rad/s.
-@cfn.config(backend_port=9100, stall_gap_rad=0.4, stall_seconds=1.0, base_speed_rad_s=1.57, base_speed_seconds=0.5)
+@cfn.config(backend_port=9100, stall_gap_rad=0.5, stall_seconds=1.0, base_speed_rad_s=1.57, base_speed_seconds=0.5)
 def ora_model(
     url: str,
     ora_python: str,
