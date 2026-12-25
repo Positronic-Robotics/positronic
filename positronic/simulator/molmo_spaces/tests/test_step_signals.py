@@ -143,20 +143,6 @@ def _make_step_env(
     return env
 
 
-def _joint_pos(values: Any) -> dict[str, Any]:
-    return protocol.single_arm_action(
-        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.asarray(values)}, 0.0
-    )
-
-
-def _jerky(env: Any) -> list[dict[str, Any]]:
-    """The slots of the frames of a home target, then two targets that jump 0.5 rad on joint 0."""
-    frames = []
-    for jump in (0.0, 0.5, 0.0):
-        frames.append(env.step({0: _joint_pos(_HOME + np.eye(7, dtype=np.float32)[0] * jump)})[protocol.SLOTS][0])
-    return frames
-
-
 @pytest.mark.parametrize(
     ('rewards', 'term', 'trunc', 'expected_reward', 'expected_term', 'expected_trunc'),
     [
@@ -220,6 +206,20 @@ def test_molmo_reset_task_metrics_omits_step_end_flags_and_handles_scalar_reward
     assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(0.0)
     assert f'.{mapping.TASK_METRIC_TERMINATED}' not in metrics
     assert f'.{mapping.TASK_METRIC_TRUNCATED}' not in metrics
+
+
+def _joint_pos(values: Any) -> dict[str, Any]:
+    return protocol.single_arm_action(
+        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.asarray(values)}, 0.0
+    )
+
+
+def _jerky(env: Any) -> list[dict[str, Any]]:
+    """The slots of the frames of a home target, then two targets that jump 0.5 rad on joint 0."""
+    frames = []
+    for jump in (0.0, 0.5, 0.0):
+        frames.append(env.step({0: _joint_pos(_HOME + np.eye(7, dtype=np.float32)[0] * jump)})[protocol.SLOTS][0])
+    return frames
 
 
 def test_molmo_step_ends_the_episode_as_a_failure_at_the_second_target_jump(molmo_env_module: Any) -> None:
