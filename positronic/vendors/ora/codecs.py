@@ -86,15 +86,28 @@ class OnDone(StrEnum):
 
 
 @dataclass(frozen=True)
+class Stall:
+    """When an arm counts as stalled: one of its joints stays more than `gap_rad` from its target for `seconds` of
+    playback."""
+
+    gap_rad: float
+    seconds: float
+
+
+@dataclass(frozen=True)
 class Rig:
     """An Ora rig: the views of the top, left wrist and right wrist cameras, the largest frame (width, height) that the
-    client sends, the kinematics, the decode settings, and the answer after Ora's done."""
+    client sends, the kinematics, the decode settings, the answer after Ora's done, and the stall that stops the run.
+
+    A rig with no `stall` plays on whatever its arms do.
+    """
 
     views: tuple[View, View, View]
     upload_size: tuple[int, int]
     kinematics: RigKinematics
     sampling: Sampling
     on_done: OnDone
+    stall: Stall | None
 
 
 class RigName(StrEnum):
@@ -112,6 +125,9 @@ YAM_KINEMATICS = RigKinematics(
 # The decode settings of Ora's presets, `SIM` and `REAL` of `ora/playground/presets.py`.
 SIM_SAMPLING = Sampling(text_temperature=0.0, text_top_k=10, action_temperature=0.05, action_top_k=25)
 REAL_SAMPLING = Sampling(text_temperature=0.1, text_top_k=10, action_temperature=0.6, action_top_k=25)
+# On recorded episodes of a YAM rig, no arm that did its task stayed more than 0.27 rad from its targets for 1 s. An arm
+# that pushed an obstacle stayed 0.66 rad from them.
+REAL_STALL = Stall(gap_rad=0.4, seconds=1.0)
 
 # Ora's rigs, from `ora/robot/yam_hardware.py`, `ora/playground/presets.py` and `ora/playground/stations/abc_da.py`.
 RIGS = {
@@ -121,6 +137,7 @@ RIGS = {
         kinematics=YAM_KINEMATICS,
         sampling=SIM_SAMPLING,
         on_done=OnDone.HOLD,
+        stall=None,
     ),
     RigName.YAM: Rig(
         views=(View((320, 512), Alignment.TOP), View((200, 320)), View((200, 320))),
@@ -128,6 +145,7 @@ RIGS = {
         kinematics=YAM_KINEMATICS,
         sampling=REAL_SAMPLING,
         on_done=OnDone.END,
+        stall=REAL_STALL,
     ),
     RigName.YAM_BOX: Rig(
         views=(View((720, 1280), crop=(160, 180, 960, 540)), View((720, 1280), zoom=0.5), View((720, 1280), zoom=0.5)),
@@ -137,6 +155,7 @@ RIGS = {
         ),
         sampling=REAL_SAMPLING,
         on_done=OnDone.END,
+        stall=REAL_STALL,
     ),
 }
 
@@ -162,8 +181,9 @@ class OraObservationCodec(Codec):
 
     Each view of `rig` makes one model frame, in Ora's camera order. The joints are per arm 6 joints, then the grip
     (1 = closed, as Ora's gripper reads), left arm first. `prompts` maps a task instruction to Ora's prompt; any other
-    instruction is the prompt. `policy_keys.REPLAN_NOW` tells the server that the client dropped its plan, and
-    `policy_keys.CALL_TIMINGS` how long each call took. A direct caller can send neither.
+    instruction is the prompt. `policy_keys.REPLAN_NOW` tells the server that the client dropped its plan,
+    `policy_keys.CALL_ID` which call this is, and `policy_keys.CALL_TIMINGS` how long each earlier call took. A direct
+    caller can send none of them.
     """
 
     def __init__(self, rig: RigName, prompts: dict[str, str]):
@@ -184,7 +204,11 @@ class OraObservationCodec(Codec):
             ora.PROMPT: self._prompts.get(task, task),
             ora.RIG: self._rig,
             ora.REPLAN: bool(inputs.get(policy_keys.REPLAN_NOW, False)),
-            ora.ELAPSED: [timing[policy_keys.ELAPSED_SEC] for timing in inputs.get(policy_keys.CALL_TIMINGS, ())],
+            ora.CALL: inputs.get(policy_keys.CALL_ID),
+            ora.ELAPSED: {
+                timing[policy_keys.CALL_ID]: timing[policy_keys.ELAPSED_SEC]
+                for timing in inputs.get(policy_keys.CALL_TIMINGS, ())
+            },
         }
 
     @property

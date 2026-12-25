@@ -14,7 +14,7 @@ import os
 import socket
 import statistics
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -52,8 +52,9 @@ def _commands(rows: np.ndarray) -> list[dict[str, Any]]:
     return [{LEFT_ACTION: row[:7], RIGHT_ACTION: row[7:]} for row in rows]
 
 
-# The row that ends the run, after Ora ends its episode as done.
-END_ROW = {policy_keys.END: PolicyEnd.COMPLETE.value}
+def _end_row(end: PolicyEnd) -> dict[str, Any]:
+    """The row that ends the run as `end`."""
+    return {policy_keys.END: end.value}
 
 
 # Each chunk plays at Ora's 30 Hz, at the full speed.
@@ -64,14 +65,15 @@ MIN_SPEED = 0.25
 
 class _Episode:
     """One session: its Ora episode, its kinematics, the joint targets that its next chunk starts from, its playback
-    speed, and the answer of its rig after Ora's done."""
+    speed, the stall of its arms, and the answer of its rig after Ora's done."""
 
     class _Pace:
         """The playback speed of one session, which starts at 1.
 
         A call is late when its round trip outlasts the chunk that played while it ran. After `LATE_CHUNKS` late calls
         in a row, the speed drops to what the median round trip of those calls keeps up with, as Ora's station sets it.
-        The speed does not rise again in the session.
+        The speed does not rise again in the session. A call in which Ora answered with text does not count: it says
+        nothing about the calls that only make a chunk.
         """
 
         # Ora's station slows its playback after this many late chunks in a row, to the speed that their round trip
@@ -83,10 +85,17 @@ class _Episode:
         def __init__(self):
             self.speed = 1.0
             self._lates: list[float] = []
+            self._text_calls: set[int] = set()
 
-        def update(self, elapsed: Sequence[float]) -> None:
-            """Count the round trips `elapsed` in seconds, oldest first."""
-            for seconds in elapsed:
+        def ignore(self, call: int) -> None:
+            """Do not count the round trip of `call`, in which Ora answered with text."""
+            self._text_calls.add(call)
+
+        def update(self, elapsed: Mapping[int, float]) -> None:
+            """Count the round trips `elapsed` in seconds by their call, oldest first."""
+            for call, seconds in elapsed.items():
+                if call in self._text_calls:
+                    continue
                 if seconds <= CHUNK_SEC / self.speed:
                     self._lates = []
                     continue
@@ -116,11 +125,52 @@ class _Episode:
             steps = np.arange(len(path))
             return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
 
-    def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, on_done: codecs.OnDone):
+    class _Stalls:
+        """How long each arm of one session stays away from its targets.
+
+        A request leaves when a chunk starts to play. By then each arm should be at the targets that this chunk starts
+        from. With no `limit`, no arm is stalled.
+        """
+
+        def __init__(self, limit: codecs.Stall | None):
+            self._limit = limit
+            self.restart()
+
+        def restart(self) -> None:
+            """Forget the chunk that plays."""
+            self._start: np.ndarray | None = None
+            self._rows = 0
+            self._stalled_rows = [0, 0]
+
+        def play(self, start: np.ndarray, rows: int) -> None:
+            """A chunk of `rows` rows that starts from the targets `start` plays next."""
+            self._start, self._rows = start, rows
+
+        def update(self, joints: np.ndarray) -> bool:
+            """Whether an arm is stalled at the measured `joints`."""
+            if self._limit is None or self._start is None:
+                return False
+            for arm, arm_joints in enumerate(ARM_JOINTS):
+                gap = np.abs(joints[arm_joints] - self._start[arm_joints]).max()
+                self._stalled_rows[arm] = self._stalled_rows[arm] + self._rows if gap > self._limit.gap_rad else 0
+                if self._stalled_rows[arm] >= self._limit.seconds * codecs.FPS:
+                    logger.warning(
+                        'The %s arm is stalled: %.2f rad from its targets after %.1f s',
+                        keys.BIMANUAL_ARMS[arm],
+                        gap,
+                        self._stalled_rows[arm] / codecs.FPS,
+                    )
+                    return True
+            return False
+
+    def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, rig: codecs.Rig):
         self.ora = ora_episode
         self.kinematics = kinematics
         self.pace = self._Pace()
-        self._on_done = on_done
+        self._stalls = self._Stalls(rig.stall)
+        self._on_done = rig.on_done
+        # The answer of each request after a stall stopped the run.
+        self._stopped: list[dict[str, Any]] | None = None
         # The last two joint targets that the last chunk sent; `None` before the first chunk and after a replan.
         self._tail: np.ndarray | None = None
         self._previous: np.ndarray | None = None
@@ -131,7 +181,20 @@ class _Episode:
         """Plan the next chunk from the measured joints, as Ora's station does after a reset."""
         self._tail = self._previous = None
         self._held.clear()
+        self._stalls.restart()
         self.kinematics.reset()
+
+    def stop_if_stalled(self, joints: np.ndarray) -> list[dict[str, Any]] | None:
+        """The row that stops the run, once an arm is stalled at the measured `joints`, or `None`.
+
+        The arms hold `joints`, so a stalled arm does not push on after the run. The grippers keep their last targets.
+        """
+        if self._stopped is None and self._tail is not None and self._stalls.update(joints):
+            hold = self._tail.copy()
+            for arm_joints in ARM_JOINTS:
+                hold[arm_joints] = joints[arm_joints]
+            self._stopped = [_commands(hold[None])[0] | _end_row(PolicyEnd.GIVE_UP)]
+        return self._stopped
 
     def joint_targets(self, actions: np.ndarray, state: np.ndarray, joints: np.ndarray) -> np.ndarray:
         """The joint targets of `actions`, relative to `state`, which Ora's kinematics made from `joints`.
@@ -156,12 +219,14 @@ class _Episode:
             else:
                 self._held.pop(arm, None)
         self._tail, self._previous = rows[-1], rows[-2]
-        return self.pace.stretch(rows, seed)
+        played = self.pace.stretch(rows, seed)
+        self._stalls.play(seed, len(played))
+        return played
 
     def after_done(self, joints: np.ndarray) -> list[dict[str, Any]]:
         """The row that ends the run, or one chunk of the last joint targets, or of `joints` before the first chunk."""
         if self._on_done is codecs.OnDone.END:
-            return [END_ROW]
+            return [_end_row(PolicyEnd.COMPLETE)]
         return _commands(np.tile(joints if self._tail is None else self._tail, (ACTION_SHAPE[0], 1)))
 
     def close(self) -> None:
@@ -186,7 +251,8 @@ class OraModel(Model):
     Each session opens one Ora episode with the rig of its first request, and one kinematics session. Each request
     sends the frames and Ora's 20-D state of the joints, and answers the chunk as joint targets, one row per action.
     A new prompt goes to Ora as a chat about the frames. After Ora ends the episode as done, each request answers as
-    the `on_done` of the rig says.
+    the `on_done` of the rig says. After an arm stalls, as the `stall` of the rig says, each request answers the row
+    that holds the arms and gives up the run.
     """
 
     def __init__(self, url: str, backend: subprocess.Popen, backend_port: int, meta: dict[str, Any]):
@@ -200,7 +266,7 @@ class OraModel(Model):
         kinematics = Kinematics(self._backend_port, rig.kinematics)
         try:
             shapes = tuple(view.shape for view in rig.views)
-            return _Episode(OraEpisode(self._url, session_id, prompt, shapes, rig.sampling), kinematics, rig.on_done)
+            return _Episode(OraEpisode(self._url, session_id, prompt, shapes, rig.sampling), kinematics, rig)
         except BaseException:
             kinematics.close()
             raise
@@ -216,10 +282,15 @@ class OraModel(Model):
         episode.pace.update(obs[ora.ELAPSED])
         if obs[ora.REPLAN]:
             episode.restart()
+        if (stopped := episode.stop_if_stalled(joints)) is not None:
+            return stopped
+        text_turns = episode.ora.text_turns
         state = episode.kinematics.encode(joints)
         if prompt != episode.ora.prompt:
             episode.ora.update_prompt(prompt, images, state)
         actions = episode.ora.act(images, state)
+        if obs[ora.CALL] is not None and episode.ora.text_turns > text_turns:
+            episode.pace.ignore(obs[ora.CALL])
         if actions is None:
             return episode.after_done(joints)
         return _commands(episode.joint_targets(actions, state, joints))
@@ -251,7 +322,8 @@ def _warm_request(rig: codecs.Rig) -> dict[str, Any]:
         ora.PROMPT: WARM_PROMPT,
         ora.RIG: rig,
         ora.REPLAN: False,
-        ora.ELAPSED: [],
+        ora.CALL: None,
+        ora.ELAPSED: {},
     }
 
 

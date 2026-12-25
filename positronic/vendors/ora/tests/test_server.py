@@ -254,11 +254,11 @@ def test_a_dropped_plan_starts_the_next_chunk_from_the_measured_joints(start_ser
     assert last[Logged.PLAN][Logged.PREVIOUS] is None
 
 
-def _timings(*elapsed: float) -> dict[str, Any]:
-    """The call timings of calls that took `elapsed` seconds, as the client sends them."""
+def _timings(elapsed: dict[int, float]) -> dict[str, Any]:
+    """The timings of the calls that `elapsed` maps to their seconds, as the client sends them."""
     return {
         policy_keys.CALL_TIMINGS: [
-            {policy_keys.CALL_ID: call, policy_keys.ELAPSED_SEC: seconds} for call, seconds in enumerate(elapsed)
+            {policy_keys.CALL_ID: call, policy_keys.ELAPSED_SEC: seconds} for call, seconds in elapsed.items()
         ]
     }
 
@@ -277,16 +277,95 @@ def _timings(*elapsed: float) -> dict[str, Any]:
 def test_after_three_late_chunks_in_a_row_the_chunks_play_slower_and_never_faster(start_server, checkout, later, rows):
     # A chunk plays 167 ms at the full speed: 0.3 s is late and sets the speed to 0.5, 0.5 s after that sets 0.3 (17
     # rows), and 2 s meets the lowest speed.
-    observations = [_obs(), *(_obs(**_timings(*elapsed)) for elapsed in later)]
+    observations = [_obs(), *(_obs(**_timings(dict(enumerate(elapsed)))) for elapsed in later)]
     with _model(OraStandIn(), checkout) as model:
         _, replies = _session(start_server, model, observations)
 
     assert len(replies[-1]) == rows
 
 
+def test_a_call_with_a_reasoning_turn_does_not_count_as_late(start_server, checkout):
+    # Ora reasons in the first two calls, and answers the third in time for a speed of 0.5.
+    elapsed = {0: 1.2, 1: 0.6, 2: 0.3}
+    calls = [_obs(**{policy_keys.CALL_ID: 0})]
+    calls += [_obs(**{policy_keys.CALL_ID: call + 1}, **_timings({call: elapsed[call]})) for call in elapsed]
+    calls.append(_obs(**{policy_keys.CALL_ID: 4}, **_timings({3: 0.3})))
+    calls.append(_obs(**{policy_keys.CALL_ID: 5}, **_timings({4: 0.3})))
+    with _model(OraStandIn(reasons_before=(0, 1)), checkout) as model:
+        _, replies = _session(start_server, model, calls)
+
+    assert [len(reply) for reply in replies] == [5, 5, 5, 5, 5, 10]
+
+
+def _away(joint: int, gap: float, **changes) -> dict[str, Any]:
+    """An observation of the real rig with one joint of the left arm `gap` below its first position."""
+    joints = LEFT_JOINTS - gap * (np.arange(6) == joint)
+    return _obs(640, 480, **{keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): joints}, **changes)
+
+
+def _ends(replies: list[list[dict[str, Any]]]) -> list[str | None]:
+    return [reply[-1].get(policy_keys.END) for reply in replies]
+
+
+# The requests of the stand-in's 5-row chunks that fill the stall time of the real rig.
+STALLED_REQUESTS = round(codecs.REAL_STALL.seconds * codecs.FPS) // len(ora_stand_in.CHUNK)
+
+
+def test_an_arm_that_stays_away_from_its_targets_gives_up_the_run_and_holds_the_measured_joints(start_server, checkout):
+    away = _away(2, 2 * codecs.REAL_STALL.gap_rad)
+    with _model(OraStandIn(), checkout) as model:
+        _, replies = _session(start_server, model, [_obs(640, 480), *[away] * (STALLED_REQUESTS + 1)], query='rig=yam')
+
+    assert _ends(replies) == [None] * STALLED_REQUESTS + ['give_up'] * 2
+    for reply in replies[-2:]:
+        (row,) = reply
+        left, left_grip = _arm(row, keys.LEFT_ARM)
+        right, right_grip = _arm(row, keys.RIGHT_ARM)
+        np.testing.assert_allclose(left, away[keys.arm_signal(keys.JOINTS, keys.LEFT_ARM)])
+        np.testing.assert_allclose(right, RIGHT_JOINTS)
+        # The grippers keep their last targets, so that a held object stays held.
+        assert (left_grip, right_grip) == pytest.approx((1.0, 0.0))
+
+
+FAR = 2 * codecs.REAL_STALL.gap_rad
+ALMOST_STALLED = [_away(2, FAR)] * (STALLED_REQUESTS - 1)
+
+
+@pytest.mark.parametrize(
+    'observations',
+    [
+        [*ALMOST_STALLED, _away(2, 0.0), *ALMOST_STALLED],
+        [*ALMOST_STALLED, _away(2, FAR, **{policy_keys.REPLAN_NOW: True}), *ALMOST_STALLED],
+    ],
+    ids=['the arm comes back to its targets', 'the client drops its plan'],
+)
+def test_two_short_stalls_do_not_add_up_to_a_stop(start_server, checkout, observations):
+    with _model(OraStandIn(), checkout) as model:
+        _, replies = _session(start_server, model, [_obs(640, 480), *observations], query='rig=yam')
+
+    assert set(_ends(replies)) == {None}
+
+
+def test_a_gripper_that_an_object_holds_open_does_not_stop_the_run(start_server, checkout):
+    # The stand-in closes the left gripper, and the measured gripper stays open.
+    with _model(OraStandIn(), checkout) as model:
+        _, replies = _session(start_server, model, [_obs(640, 480)] * (STALLED_REQUESTS + 2), query='rig=yam')
+
+    assert set(_ends(replies)) == {None}
+
+
+def test_the_abc_sim_rig_never_stops_a_stalled_arm(start_server, checkout):
+    # The sim scores the episode at its own end, so a policy end would lose its verdict.
+    away = {keys.arm_signal(keys.JOINTS, keys.LEFT_ARM): LEFT_JOINTS - FAR}
+    with _model(OraStandIn(), checkout) as model:
+        _, replies = _session(start_server, model, [_obs(), *[_obs(**away)] * (STALLED_REQUESTS + 2)])
+
+    assert set(_ends(replies)) == {None}
+
+
 def test_a_slower_chunk_follows_a_line_from_the_last_target_through_each_target_of_oras_chunk(start_server, checkout):
     with _model(OraStandIn(), checkout) as model:
-        _, (first, slower) = _session(start_server, model, [_obs(), _obs(**_timings(0.3, 0.3, 0.3))])
+        _, (first, slower) = _session(start_server, model, [_obs(), _obs(**_timings({0: 0.3, 1: 0.3, 2: 0.3}))])
 
     # At half the speed each target of Ora's chunk takes two rows, and the row between two targets is their middle.
     last = _arm(first[-1], keys.LEFT_ARM)[0]

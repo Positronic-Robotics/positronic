@@ -115,14 +115,19 @@ def test_the_request_names_the_rig_and_a_dropped_plan():
     assert _encode(_obs())[ora.REPLAN] is False
 
 
-def test_the_request_carries_the_round_trip_of_each_call_that_ended():
+def test_the_request_carries_its_call_id_and_the_round_trip_of_each_call_that_ended():
     timings = [
         {policy_keys.CALL_ID: 3, policy_keys.ELAPSED_SEC: 0.25},
         {policy_keys.CALL_ID: 4, policy_keys.ELAPSED_SEC: 0.2},
     ]
 
-    assert _encode(_obs(**{policy_keys.CALL_TIMINGS: timings}))[ora.ELAPSED] == [0.25, 0.2]
-    assert _encode(_obs())[ora.ELAPSED] == []
+    request = _encode(_obs(**{policy_keys.CALL_ID: 5, policy_keys.CALL_TIMINGS: timings}))
+
+    assert request[ora.CALL] == 5
+    assert request[ora.ELAPSED] == {3: 0.25, 4: 0.2}
+    direct = _encode(_obs())
+    assert direct[ora.CALL] is None
+    assert direct[ora.ELAPSED] == {}
 
 
 def test_the_metadata_names_the_rig_and_the_prompt_map():

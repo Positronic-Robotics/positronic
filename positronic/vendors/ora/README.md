@@ -50,11 +50,11 @@ kinematics. An arm that Ora's kinematics finds still in a chunk keeps the joints
 A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`.
 Each command sets a default.
 
-| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done |
-| --- | --- | --- | --- | --- | --- | --- |
-| `abc_sim` | 450x600, 450x600, 450x600 | 600x450 | 0.75 m | 0.3 | Ora's sim preset: text 0.0, actions 0.05 | hold |
-| `yam` | 320x512 (top rows), 200x320, 200x320 | 640x480 | 0.75 m | 0.3 | Ora's real preset: text 0.1, actions 0.6 | end |
-| `yam_box` | 540x960 (a box of 1280x720), 360x640, 360x640 (half size) | 1280x720 | 0.78 m | 0.2 | Ora's real preset | end |
+| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done | Stalled arm |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `abc_sim` | 450x600, 450x600, 450x600 | 600x450 | 0.75 m | 0.3 | Ora's sim preset: text 0.0, actions 0.05 | hold | plays on |
+| `yam` | 320x512 (top rows), 200x320, 200x320 | 640x480 | 0.75 m | 0.3 | Ora's real preset: text 0.1, actions 0.6 | end | ends the run |
+| `yam_box` | 540x960 (a box of 1280x720), 360x640, 360x640 (half size) | 1280x720 | 0.78 m | 0.2 | Ora's real preset | end | ends the run |
 
 Each view first cuts the frame to the aspect ratio of its render size and resizes it, as Ora's camera pipeline does.
 A frame of another aspect ratio loses its sides or its top and bottom. For the 960x600 (16:10) ZED frames of
@@ -67,9 +67,9 @@ A frame of another aspect ratio loses its sides or its top and bottom. For the 9
 | `yam_box` | 960x540: 30 rows go from the top and the bottom (10 %), before the box of the top view |
 
 The `yam` rig cuts a 640x480 frame to 16:10 too, so on Ora's own cameras its views hold less than a 4:3 frame. The
-field of view of each camera still differs from the cameras that Ora trained on. The ABC sim station of Ora's suite renders ABC's own
-cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X fit at 416x260 by default; its `camera_view=d405`,
-`camera_width=600` and `camera_height=450` give the views of Ora's suite.
+field of view of each camera still differs from the cameras that Ora trained on. The ABC sim station of Ora's suite
+renders ABC's own cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X fit at 416x260 by default; its
+`camera_view=d405`, `camera_width=600` and `camera_height=450` give the views of Ora's suite.
 
 ## Session lifecycle
 
@@ -86,6 +86,11 @@ cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X fit at 416x260 by
   - `hold` (`abc_sim`): one chunk of the last joint targets, and the same chunk for each later request. The adapter
     does not call Ora again. The sim ends the episode by its own rule and scores it there. An episode that the policy
     ends records no success, so a count task, which the sim decides at its time limit, would always fail.
+- When an arm stalls on a real rig (`yam`, `yam_box`), the server stops the run. An arm is stalled when one of its
+  joints stays more than 0.4 rad from its target for 1 s of playback (`REAL_STALL` in [`codecs.py`](codecs.py)). The
+  reply is a row that holds the measured joints of both arms and the last grip targets, with `end` set to `give_up`.
+  So the arm does not push on against an obstacle. Each later request gets the same row. An arm that a guard of the
+  rig keeps away from Ora's targets stalls in the same way.
 - The end of the session closes the Ora episode, if Ora has not closed it, and the kinematics session.
 
 ## Timing
@@ -97,13 +102,14 @@ chunk comes late, the arm keeps the last target until it comes.
 The [server](server.py) slows the playback as Ora's station does. A call is late when its round trip, as the client
 measures it, is longer than the chunk that played during the call. After 3 late calls in a row, the speed drops to the
 speed that the median round trip of those calls keeps up with. It keeps 10 % spare, goes in steps of 0.05, and does
-not go below 0.25. The speed does not rise again in the session. At the speed `s`, the server sends a chunk as
-`round(5 / s)` rows at 30 Hz, on a line from the last target through each target of the chunk. For example, a round
-trip of 240 ms sets the speed 0.6, and each chunk plays as 8 rows, 267 ms.
+not go below 0.25. The speed does not rise again in the session. A call in which Ora answers with reasoning or replies
+to a new prompt does not count: it takes longer than the calls that only make a chunk. At the speed `s`, the server
+sends a chunk as `round(5 / s)` rows at 30 Hz, on a line from the last target through each target of the chunk. For
+example, a round trip of 240 ms sets the speed 0.6, and each chunk plays as 8 rows, 267 ms.
 
 Ora's station counts only the network's part of the round trip, and its operator accepts the new speed. The adapter
-counts the whole round trip, and sets the speed itself: on a real YAM rig, the time of Ora's model server alone can be
-longer than a chunk.
+counts the whole round trip of a call with no text, and sets the speed itself: on a real YAM rig, the time of Ora's
+model server alone can be longer than a chunk.
 
 These parts of Ora's stations are not in the adapter:
 

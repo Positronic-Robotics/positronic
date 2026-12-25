@@ -158,6 +158,8 @@ class OraEpisode:
             raise
         self.prompt = prompt
         self.ended = False
+        # The turns that Ora answered with text: its reasoning and its replies to a new prompt.
+        self.text_turns = 0
 
     def _start(self, prompt: str) -> None:
         hello = self._receive()
@@ -258,6 +260,7 @@ class OraEpisode:
                 return None
             reasoning = ''.join(m[Field.TEXT] for m in messages if m[Field.TYPE] == MessageType.TEXT_DELTA)
             logger.info('Ora reasoning: %s', reasoning.strip())
+            self.text_turns += 1
         raise OraError(f'No action chunk after {MAX_REASONING_TURNS} reasoning turns')
 
     def update_prompt(self, prompt: str, images: list[np.ndarray], state: np.ndarray) -> None:
@@ -265,6 +268,7 @@ class OraEpisode:
         observation = self._message(MessageType.OBSERVATION, self._observation(images, state))
         self._send(MessageType.USER_CHAT, {Field.TEXT: prompt, Field.OBSERVATION: observation})
         self._until(MessageType.TEXT_DONE)
+        self.text_turns += 1
         self.prompt = prompt
 
     def close(self) -> None:

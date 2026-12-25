@@ -9,7 +9,7 @@ import io
 import json
 import textwrap
 import threading
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -48,6 +48,8 @@ class Episode:
     messages: list[dict[str, Any]] = field(default_factory=list)
     # The action chunks that the server sent back.
     chunks: int = 0
+    # The index of each chunk that a reasoning turn came before.
+    reasoned: set[int] = field(default_factory=set)
 
     def of_type(self, kind: MessageType) -> list[dict[str, Any]]:
         return [message for message in self.messages if message[Field.TYPE] == kind]
@@ -56,13 +58,19 @@ class Episode:
 class OraStandIn:
     """Ora's streaming server, on a free port of loopback.
 
-    The first observation of each episode turns to reasoning, as Ora's opening turn does; each later one answers
-    `CHUNK`. With `chunks_before_done`, the observation after that many chunks ends the episode as done. With
-    `flexible_shapes`, the server takes camera shapes per episode.
+    Each observation answers `CHUNK`, after a reasoning turn for the chunks that `reasons_before` indexes: by default
+    the first of each episode, as Ora's opening turn does. With `chunks_before_done`, the observation after that many
+    chunks ends the episode as done. With `flexible_shapes`, the server takes camera shapes per episode.
     """
 
-    def __init__(self, chunks_before_done: int | None = None, flexible_shapes: bool = True):
+    def __init__(
+        self,
+        chunks_before_done: int | None = None,
+        flexible_shapes: bool = True,
+        reasons_before: Collection[int] = (0,),
+    ):
         self._chunks_before_done = chunks_before_done
+        self._reasons_before = reasons_before
         self._flexible_shapes = flexible_shapes
         self.episodes: list[Episode] = []
 
@@ -125,7 +133,8 @@ class OraStandIn:
         session, seq = message[Field.SESSION_ID], message[Field.OBSERVATION_SEQ]
         answer = {Field.OBSERVATION_SEQ: seq}
         self._send(connection, MessageType.OBSERVATION_STATUS, session, {**answer, Field.STATUS: 'accepted'})
-        if episode.chunks == 0 and len(episode.of_type(MessageType.OBSERVATION)) == 1:
+        if episode.chunks in self._reasons_before and episode.chunks not in episode.reasoned:
+            episode.reasoned.add(episode.chunks)
             self._send(connection, 'route', session, answer, turn_id=0, route='text')
             self._send(connection, MessageType.TEXT_DELTA, session, {**answer, Field.TEXT: REASONING}, turn_id=0)
             self._send(connection, MessageType.TEXT_DONE, session, answer, turn_id=0)
