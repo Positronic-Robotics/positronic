@@ -86,28 +86,17 @@ class OnDone(StrEnum):
 
 
 @dataclass(frozen=True)
-class Stall:
-    """When an arm counts as stalled: one of its joints stays more than `gap_rad` from its target for `seconds` of
-    playback."""
-
-    gap_rad: float
-    seconds: float
-
-
-@dataclass(frozen=True)
 class Rig:
     """An Ora rig: the views of the top, left wrist and right wrist cameras, the largest frame (width, height) that the
-    client sends, the kinematics, the decode settings, the answer after Ora's done, and the stall that stops the run.
-
-    A rig with no `stall` plays on whatever its arms do.
-    """
+    client sends, the kinematics, the decode settings, the answer after Ora's done, and whether a stalled arm
+    stops the run."""
 
     views: tuple[View, View, View]
     upload_size: tuple[int, int]
     kinematics: RigKinematics
     sampling: Sampling
     on_done: OnDone
-    stall: Stall | None
+    stops_on_stall: bool
 
 
 class RigName(StrEnum):
@@ -125,9 +114,6 @@ YAM_KINEMATICS = RigKinematics(
 # The decode settings of Ora's presets, `SIM` and `REAL` of `ora/playground/presets.py`.
 SIM_SAMPLING = Sampling(text_temperature=0.0, text_top_k=10, action_temperature=0.05, action_top_k=25)
 REAL_SAMPLING = Sampling(text_temperature=0.1, text_top_k=10, action_temperature=0.6, action_top_k=25)
-# On recorded episodes of a YAM rig, no arm that did its task stayed more than 0.27 rad from its targets for 1 s. An arm
-# that pushed an obstacle stayed 0.66 rad from them.
-REAL_STALL = Stall(gap_rad=0.4, seconds=1.0)
 
 # Ora's rigs, from `ora/robot/yam_hardware.py`, `ora/playground/presets.py` and `ora/playground/stations/abc_da.py`.
 RIGS = {
@@ -137,7 +123,7 @@ RIGS = {
         kinematics=YAM_KINEMATICS,
         sampling=SIM_SAMPLING,
         on_done=OnDone.HOLD,
-        stall=None,
+        stops_on_stall=False,
     ),
     RigName.YAM: Rig(
         views=(View((320, 512), Alignment.TOP), View((200, 320)), View((200, 320))),
@@ -145,7 +131,7 @@ RIGS = {
         kinematics=YAM_KINEMATICS,
         sampling=REAL_SAMPLING,
         on_done=OnDone.END,
-        stall=REAL_STALL,
+        stops_on_stall=True,
     ),
     RigName.YAM_BOX: Rig(
         views=(View((720, 1280), crop=(160, 180, 960, 540)), View((720, 1280), zoom=0.5), View((720, 1280), zoom=0.5)),
@@ -155,7 +141,7 @@ RIGS = {
         ),
         sampling=REAL_SAMPLING,
         on_done=OnDone.END,
-        stall=REAL_STALL,
+        stops_on_stall=True,
     ),
 }
 

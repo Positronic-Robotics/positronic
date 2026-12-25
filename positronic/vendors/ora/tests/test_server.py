@@ -42,9 +42,11 @@ def _free_port() -> int:
 
 
 @contextmanager
-def _model(stand_in: OraStandIn, checkout: Path) -> Iterator[server.OraModel]:
+def _model(stand_in: OraStandIn, checkout: Path, **settings) -> Iterator[server.OraModel]:
     with stand_in.serve() as url:
-        model = server.ora_model(url=url, ora_python=sys.executable, ora_root=str(checkout), backend_port=_free_port())
+        model = server.ora_model(
+            url=url, ora_python=sys.executable, ora_root=str(checkout), backend_port=_free_port(), **settings
+        )
         try:
             yield model
         finally:
@@ -307,12 +309,13 @@ def _ends(replies: list[list[dict[str, Any]]]) -> list[str | None]:
     return [reply[-1].get(policy_keys.END) for reply in replies]
 
 
-# The requests of the stand-in's 5-row chunks that fill the stall time of the real rig.
-STALLED_REQUESTS = round(codecs.REAL_STALL.seconds * codecs.FPS) // len(ora_stand_in.CHUNK)
+FAR = 2 * server.ora_model.kwargs['stall_gap_rad']
+# The requests of the stand-in's 5-row chunks that fill the stall time.
+STALLED_REQUESTS = round(server.ora_model.kwargs['stall_seconds'] * codecs.FPS) // len(ora_stand_in.CHUNK)
 
 
 def test_an_arm_that_stays_away_from_its_targets_gives_up_the_run_and_holds_the_measured_joints(start_server, checkout):
-    away = _away(2, 2 * codecs.REAL_STALL.gap_rad)
+    away = _away(2, FAR)
     with _model(OraStandIn(), checkout) as model:
         _, replies = _session(start_server, model, [_obs(640, 480), *[away] * (STALLED_REQUESTS + 1)], query='rig=yam')
 
@@ -327,7 +330,6 @@ def test_an_arm_that_stays_away_from_its_targets_gives_up_the_run_and_holds_the_
         assert (left_grip, right_grip) == pytest.approx((1.0, 0.0))
 
 
-FAR = 2 * codecs.REAL_STALL.gap_rad
 ALMOST_STALLED = [_away(2, FAR)] * (STALLED_REQUESTS - 1)
 
 
@@ -342,6 +344,15 @@ ALMOST_STALLED = [_away(2, FAR)] * (STALLED_REQUESTS - 1)
 def test_two_short_stalls_do_not_add_up_to_a_stop(start_server, checkout, observations):
     with _model(OraStandIn(), checkout) as model:
         _, replies = _session(start_server, model, [_obs(640, 480), *observations], query='rig=yam')
+
+    assert set(_ends(replies)) == {None}
+
+
+@pytest.mark.parametrize('settings', [{'stall_gap_rad': 2 * FAR}, {'stall_seconds': 60.0}], ids=['gap', 'time'])
+def test_a_server_with_wider_stall_limits_plays_on(start_server, checkout, settings):
+    observations = [_obs(640, 480), *[_away(2, FAR)] * (STALLED_REQUESTS + 1)]
+    with _model(OraStandIn(), checkout, **settings) as model:
+        _, replies = _session(start_server, model, observations, query='rig=yam')
 
     assert set(_ends(replies)) == {None}
 

@@ -16,6 +16,8 @@ import statistics
 import subprocess
 from collections.abc import Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +63,15 @@ def _end_row(end: PolicyEnd) -> dict[str, Any]:
 CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
 # The lowest playback speed of Ora's chunk player (`ora/playground/server.py`).
 MIN_SPEED = 0.25
+
+
+@dataclass(frozen=True)
+class Stall:
+    """When an arm counts as stalled: one of its joints stays more than `gap_rad` from its target for `seconds` of
+    playback."""
+
+    gap_rad: float
+    seconds: float
 
 
 class _Episode:
@@ -125,6 +136,12 @@ class _Episode:
             steps = np.arange(len(path))
             return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
 
+    class _Motion(Enum):
+        """What the arms of one session do against their targets."""
+
+        FOLLOWS = auto()
+        STALLED = auto()
+
     class _Stalls:
         """How long each arm of one session stays away from its targets.
 
@@ -132,7 +149,7 @@ class _Episode:
         from. With no `limit`, no arm is stalled.
         """
 
-        def __init__(self, limit: codecs.Stall | None):
+        def __init__(self, limit: Stall | None):
             self._limit = limit
             self.restart()
 
@@ -146,10 +163,10 @@ class _Episode:
             """A chunk of `rows` rows that starts from the targets `start` plays next."""
             self._start, self._rows = start, rows
 
-        def update(self, joints: np.ndarray) -> bool:
-            """Whether an arm is stalled at the measured `joints`."""
+        def update(self, joints: np.ndarray) -> '_Episode._Motion':
+            """Count the chunk that plays for each arm that the measured `joints` show away from its targets."""
             if self._limit is None or self._start is None:
-                return False
+                return _Episode._Motion.FOLLOWS
             for arm, arm_joints in enumerate(ARM_JOINTS):
                 gap = np.abs(joints[arm_joints] - self._start[arm_joints]).max()
                 self._stalled_rows[arm] = self._stalled_rows[arm] + self._rows if gap > self._limit.gap_rad else 0
@@ -160,14 +177,14 @@ class _Episode:
                         gap,
                         self._stalled_rows[arm] / codecs.FPS,
                     )
-                    return True
-            return False
+                    return _Episode._Motion.STALLED
+            return _Episode._Motion.FOLLOWS
 
-    def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, rig: codecs.Rig):
+    def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, rig: codecs.Rig, stall: Stall):
         self.ora = ora_episode
         self.kinematics = kinematics
         self.pace = self._Pace()
-        self._stalls = self._Stalls(rig.stall)
+        self._stalls = self._Stalls(stall if rig.stops_on_stall else None)
         self._on_done = rig.on_done
         # The answer of each request after a stall stopped the run.
         self._stopped: list[dict[str, Any]] | None = None
@@ -189,7 +206,9 @@ class _Episode:
 
         The arms hold `joints`, so a stalled arm does not push on after the run. The grippers keep their last targets.
         """
-        if self._stopped is None and self._tail is not None and self._stalls.update(joints):
+        if self._stopped is not None or self._tail is None:
+            return self._stopped
+        if self._stalls.update(joints) is self._Motion.STALLED:
             hold = self._tail.copy()
             for arm_joints in ARM_JOINTS:
                 hold[arm_joints] = joints[arm_joints]
@@ -251,14 +270,15 @@ class OraModel(Model):
     Each session opens one Ora episode with the rig of its first request, and one kinematics session. Each request
     sends the frames and Ora's 20-D state of the joints, and answers the chunk as joint targets, one row per action.
     A new prompt goes to Ora as a chat about the frames. After Ora ends the episode as done, each request answers as
-    the `on_done` of the rig says. After an arm stalls, as the `stall` of the rig says, each request answers the row
-    that holds the arms and gives up the run.
+    the `on_done` of the rig says. On a rig that stops on a stall, each request after an arm stalls, as `stall` says,
+    answers the row that holds the arms and gives up the run.
     """
 
-    def __init__(self, url: str, backend: subprocess.Popen, backend_port: int, meta: dict[str, Any]):
+    def __init__(self, url: str, backend: subprocess.Popen, backend_port: int, stall: Stall, meta: dict[str, Any]):
         self._url = url
         self._backend = backend
         self._backend_port = backend_port
+        self._stall = stall
         self._meta = meta
         self._episodes: dict[str, _Episode] = {}
 
@@ -266,7 +286,8 @@ class OraModel(Model):
         kinematics = Kinematics(self._backend_port, rig.kinematics)
         try:
             shapes = tuple(view.shape for view in rig.views)
-            return _Episode(OraEpisode(self._url, session_id, prompt, shapes, rig.sampling), kinematics, rig)
+            episode = OraEpisode(self._url, session_id, prompt, shapes, rig.sampling)
+            return _Episode(episode, kinematics, rig, self._stall)
         except BaseException:
             kinematics.close()
             raise
@@ -327,10 +348,16 @@ def _warm_request(rig: codecs.Rig) -> dict[str, Any]:
     }
 
 
-@cfn.config(backend_port=9100)
-def ora_model(url: str, ora_python: str, ora_root: str, backend_port: int) -> Model:
+# On recorded episodes of one YAM rig, no arm that did its task stayed more than 0.27 rad from its targets for 1 s. An
+# arm that pushed an obstacle stayed 0.66 rad from them.
+@cfn.config(backend_port=9100, stall_gap_rad=0.4, stall_seconds=1.0)
+def ora_model(
+    url: str, ora_python: str, ora_root: str, backend_port: int, stall_gap_rad: float, stall_seconds: float
+) -> Model:
     """The Ora model server at `url` (`ws://<host>:<port>`), with Ora's kinematics in Ora's interpreter `ora_python`,
     from Ora's checkout `ora_root`, on `backend_port` of loopback.
+
+    A real rig stops the run when an arm stays more than `stall_gap_rad` from its targets for `stall_seconds`.
 
     The load waits for the model server and the kinematics, then warms one episode of each rig of `codecs.RIGS`, so
     the model server has seen the camera shapes of each rig.
@@ -366,7 +393,7 @@ def ora_model(url: str, ora_python: str, ora_root: str, backend_port: int) -> Mo
         _stop(backend)
         raise
     meta = {policy_keys.TYPE: 'ora', policy_keys.CHECKPOINT_ID: hello[Field.CHECKPOINT_SHA256]}
-    model = OraModel(url, backend, backend_port, meta)
+    model = OraModel(url, backend, backend_port, Stall(stall_gap_rad, stall_seconds), meta)
     try:
         for rig in codecs.RIGS.values():
             warmup(model, _warm_request(rig))
