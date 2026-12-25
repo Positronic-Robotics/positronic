@@ -199,14 +199,6 @@ class ExecutionRuntime(Runtime):
         self._workers = ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix='policy-fn')
         self._closed = False
 
-    @property
-    def observed_ns(self) -> int | None:
-        return self._runtime.observed_ns
-
-    @observed_ns.setter
-    def observed_ns(self, value: int | None) -> None:
-        self._runtime.observed_ns = value
-
     def set_metadata(self, name: str, value: Any) -> None:
         self._runtime.set_metadata(name, value)
 
@@ -296,7 +288,6 @@ class Executor(Runtime):
         self._execution = ExecutionRuntime(self, max_in_flight=max_in_flight)
         self._answers: set[_UnchargedAnswer[Any]] = set()
         self._metadata: dict[str, Any] = {}
-        self._observed_ns: int | None = None
         self._log = log
 
     def set_metadata(self, name: str, value: Any) -> None:
@@ -310,21 +301,8 @@ class Executor(Runtime):
         """Return an independent copy of the episode metadata."""
         return deepcopy(self._metadata)
 
-    @property
-    def observed_ns(self) -> int | None:
-        return self._observed_ns
-
-    @observed_ns.setter
-    def observed_ns(self, value: int | None) -> None:
-        self._observed_ns = value
-
-    def start_tick(self, observed_ns: int | None) -> dict[str, int]:
-        """Return the decision time and zero-based tick from one clock read. Equal times share a tick.
-
-        ``observed_ns`` is the episode-clock time at which the tick's observation was captured, or ``None`` when
-        unknown. Each call that the tick submits stamps the age of the observation in ``observed_ns``.
-        """
-        self._observed_ns = observed_ns
+    def start_tick(self) -> dict[str, int]:
+        """Return the decision time and zero-based tick from one clock read. Equal times share a tick."""
         now_ns = self._clock()
         if now_ns != self._tick_time_ns:
             self._tick += 1
@@ -381,7 +359,7 @@ class Executor(Runtime):
         if charge is not None:
             invoke = partial(charge.run, invoke)
         if telemetry.enabled():
-            invoke = partial(self._traced_call, invoke, self._observed_ns, charge)
+            invoke = partial(self._traced_call, invoke, charge)
         work = partial(context.run, invoke)
         answer: _UnchargedAnswer[T]
         if charge is not None:
@@ -393,13 +371,9 @@ class Executor(Runtime):
         self._answers.add(answer)
         return answer
 
-    def _traced_call(self, call: Callable[[], T], observed_ns: int | None, charge: _CallCharge | None) -> T:
-        """Run ``call`` in a ``policy.submit`` span that holds the age of the observation when the call starts.
-
-        Under a ``charge``, the span also holds the episode time that the call costs.
-        """
-        attrs = {} if observed_ns is None else {telemetry_keys.ATTR_OBS_AGE_MS: (self._clock() - observed_ns) / 1e6}
-        with telemetry.span(telemetry_keys.SPAN_POLICY_SUBMIT, **attrs) as span:
+    @staticmethod
+    def _traced_call(call: Callable[[], T], charge: _CallCharge | None) -> T:
+        with telemetry.span(telemetry_keys.SPAN_POLICY_SUBMIT) as span:
             try:
                 return call()
             finally:

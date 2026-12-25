@@ -41,7 +41,7 @@ from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
-from positronic.policy.codecs import SetControlMode
+from positronic.policy.codecs import SetControlMode, UnpackSamples
 from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
 
@@ -627,9 +627,10 @@ class LLMPolicy(Policy):
             if client.api_key_fingerprint is not None:
                 runtime.set_metadata(policy_keys.API_KEY_FINGERPRINT, client.api_key_fingerprint)
             conversation = Conversation(self, runtime.set_metadata)
+            unpack = UnpackSamples()
             obs = yield
             while True:
-                messages = conversation.request(obs, obs[OBS.TIME_NS])
+                messages = conversation.request(unpack.encode(obs), obs[OBS.TIME_NS])
                 if isinstance(messages, PolicyEnd):
                     return messages
                 answer = runtime.submit(client.request, messages, self.tools)
@@ -639,7 +640,7 @@ class LLMPolicy(Policy):
                 decision = conversation.respond(answer.result())
                 if decision is None:
                     continue
-                parts = conversation.accept(*decision, obs, obs[OBS.TIME_NS])
+                parts = conversation.accept(*decision, unpack.encode(obs), obs[OBS.TIME_NS])
                 if isinstance(parts, PolicyEnd):
                     return parts
                 chunk = [command for part in parts for command in part]

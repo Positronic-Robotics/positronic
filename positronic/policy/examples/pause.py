@@ -40,7 +40,7 @@ def run(pause: bool) -> list[Step | None]:
     person = Scripted(Step({}, 10), Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10), needs=Needs())
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(Dagger(program, person))) as rollout:
-            return [rollout.send(runtime.start_tick(None)) for _ in range(4)]
+            return [rollout.send(runtime.start_tick()) for _ in range(4)]
 
 
 def main() -> dict[str, list[Step | None]]:

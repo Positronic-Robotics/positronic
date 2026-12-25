@@ -20,7 +20,7 @@ from positronic.keys import (
     TARGET_EE_POSE,
     TARGET_GRIP,
 )
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import Policy, PolicyEnd, Sample, Step
 from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
@@ -337,12 +337,14 @@ def test_during_a_hold_the_policies_observe_the_grip_that_the_rig_got_last():
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
     try:
-        steps = [_send(run, {_Q: [0.0, 0.0], GRIP: 0.3}) for _ in range(3)]
+        grip = Sample(0.3, 0, 0)
+        steps = [_send(run, {_Q: [0.0, 0.0], GRIP: grip}) for _ in range(3)]
     finally:
         runtime.close()
         run.close()
     assert _sources(steps) == [B, NO_SOURCE, NO_SOURCE]
     assert [obs[CONTROL_GRIP] for obs in manager.observations] == [0.3, 0.0, 0.0]
+    assert all(obs[GRIP] is grip for obs in manager.observations)
 
 
 @pytest.mark.parametrize(
