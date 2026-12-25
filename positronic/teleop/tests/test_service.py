@@ -153,6 +153,8 @@ BIMANUAL_OBS = {
 ARM_COMMANDS = {arm: keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in keys.BIMANUAL_ARMS}
 ARM_TARGET_GRIPS = {arm: keys.arm_channel(keys.TARGET_GRIP, arm) for arm in keys.BIMANUAL_ARMS}
 HOLD_SEC = 0.2
+# The time between two images of a 30 Hz camera. A trial of several seconds at this rate takes few steps.
+CAMERA_PERIOD_SEC = 1 / 30
 APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cube in the gripper?')
 TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cube slipped')
 
@@ -667,9 +669,11 @@ def _press_in_ready_wait(service: TeleopService, headset: _Headset, **buttons: f
         yield
 
 
-def _drive(run, seconds: float, obs: dict | Iterator[dict] = OBS) -> tuple[list[Step], PolicyEnd | None]:
-    """Send ``obs``, or each next one of ``obs``, to the run for ``seconds``. Return its steps, and its end if it
-    ended."""
+def _drive(
+    run: PolicyRun, seconds: float, obs: dict | Iterator[dict] = OBS, period_sec: float = 0.005
+) -> tuple[list[Step], PolicyEnd | None]:
+    """Send ``obs``, or each next one of ``obs``, to the run for ``seconds``, with a pause of ``period_sec`` after each.
+    Return its steps, and its end if it ended."""
     steps = []
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -679,7 +683,7 @@ def _drive(run, seconds: float, obs: dict | Iterator[dict] = OBS) -> tuple[list[
             return steps, end.value
         assert step is not None
         steps.append(step)
-        time.sleep(0.005)
+        time.sleep(period_sec)
     return steps, None
 
 
@@ -3230,6 +3234,8 @@ class _BlankRenderer:
 @pytest.mark.timeout(120)
 def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(socket_path, tmp_path, monkeypatch):
     monkeypatch.setattr('positronic.simulator.mujoco.sim.mj.Renderer', _BlankRenderer)
+    # A run writes the 3 MB of `uv.lock` to its metadata, which takes 2 s of CPU time.
+    monkeypatch.setattr('positronic.utils.find_uv_lock', lambda _start_dir: None)
     # The spans of each processor record only at the step level.
     monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, telemetry.Level.STEP.name.lower())
     ev = stack_cubes(
@@ -5864,7 +5870,7 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
             model_sec=0.3,
         )
         run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
-        steps, end = _drive(run, 30.0)
+        steps, end = _drive(run, 30.0, period_sec=CAMERA_PERIOD_SEC)
         trials.result(timeout=10)
     assert 'Completion unconfirmed' in caplog.text
     # Only Ready counts a B press. The handbacks and final hold cannot answer Yes or ready another trial.
@@ -8950,7 +8956,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
                 if trials.done():
                     trials.result()
                 run = started.result()
-                steps, end = _drive(run, 10.0)
+                steps, end = _drive(run, 10.0, period_sec=CAMERA_PERIOD_SEC)
                 run.close()
                 ends.append(end)
                 moves.append(np.array([_target(step).translation for step in _moves(steps)]))
