@@ -654,6 +654,7 @@ Vendors provide their own launch configurations and share the inference protocol
 - **DreamZero**: `positronic.vendors.dreamzero.serving.server` - Serves the public DROID checkpoint directly through the standalone model server
 - **MolmoAct2**: `positronic.vendors.molmoact2.server` - Serves the pretrained MolmoAct2 DROID model
 - **LLM**: `positronic.vendors.llm.server` - Serves an API-backed LLM policy, one conversation per session
+- **Ora**: `positronic.vendors.ora.server` - Serves Ora of Amazon FAR from its own model server, one Ora episode per session
 
 ## See Also
 
