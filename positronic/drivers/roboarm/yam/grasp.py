@@ -11,12 +11,13 @@ class GraspTuning:
     closing motor effort above ``touch_effort_nm`` in two new readings in a row shows a touch, except in the first
     ``launch_s`` of a close. A reading counts its effort less the torque of the larger of the last two steps of the
     target. In the launch, the closing torque stays at ``touch_effort_nm`` or less. After the launch, a motor that
-    closed at ``stand_speed_rad_s`` or faster in this close and then stands, slower than that speed, also shows a touch
+    closed faster than ``stand_speed_rad_s`` in this close and then stands, slower than that speed, also shows a touch
     when its closing torque would pass the force cap. A ``stand_speed_rad_s`` of 0 reads no such touch. A launch can
-    start after the target rested at the request. A mean closing effort near the cap of such a launch also shows a touch
-    when the closing torque would pass the force cap.
+    start after the target rested at the request. Once the motor closed faster than ``stand_speed_rad_s`` in this close,
+    a mean closing effort of such a launch above ``pressing_share`` of its torque cap also shows a touch, when the
+    closing torque would pass the force cap.
 
-    The defaults are measured on one arm, except ``stand_speed_rad_s``.
+    The defaults are measured on one arm, except ``stand_speed_rad_s``, and ``pressing_share``, measured on two.
     """
 
     close_rate_per_s: float = 2.0  # full strokes per second; the motor then meets an object at about 10 rad/s
@@ -24,6 +25,9 @@ class GraspTuning:
     launch_s: float = 0.06  # a close from rest peaks at about 1 Nm in this time
     open_margin_rad: float = 0.02  # about 0.3 mm of jaw; a request this little behind q does not end a close
     stand_speed_rad_s: float = 0.1  # about 7 steps of the speed in a DM4310 reply; a stroke in 64 s is this fast
+    # In the mean of a launch, a motor that presses an object reports the cap, and a free motor reports its friction:
+    # about 0.1 Nm, under a cap of 0.6 Nm.
+    pressing_share: float = 2 / 3
 
     def __post_init__(self) -> None:
         check_finite_positive(self.close_rate_per_s, 'close_rate_per_s')
@@ -31,6 +35,7 @@ class GraspTuning:
         check_finite_nonnegative(self.launch_s, 'launch_s')
         check_finite_nonnegative(self.open_margin_rad, 'open_margin_rad')
         check_finite_nonnegative(self.stand_speed_rad_s, 'stand_speed_rad_s')
+        check_finite_positive(self.pressing_share, 'pressing_share')
 
 
 DEFAULT_GRASP = GraspTuning()
@@ -63,9 +68,6 @@ class Grasp:
     _TOUCH_READINGS = 2  # one reading can catch the motor in the jolt of a target step
     # An update can read the reply of the update before again. A longer run of one reading is new replies.
     _MAX_REREADS = 2
-    # The part of the launch cap that shows an object. In the mean of a launch, a motor that presses an object reports
-    # the cap, and a free motor reports its friction: about 0.1 Nm on two arms, under a cap of 0.6 Nm.
-    _PRESSING_SHARE = 2 / 3
 
     def __init__(self, tuning: GraspTuning, closing_sign: float, stroke_rad: float):
         self._closing_sign = closing_sign
@@ -123,9 +125,8 @@ class Grasp:
         launch_cap_nm = tuning.touch_effort_nm if hold_nm is None else min(tuning.touch_effort_nm, hold_nm)
         if self._phase is _Phase.APPROACH:
             stand_speed = tuning.stand_speed_rad_s
-            self._moved = self._moved or closing_sign * dq >= stand_speed
-            # Before the motor moved in this close, its friction under the launch cap can hold it.
-            stands = self._moved and abs(dq) < stand_speed
+            self._moved = self._moved or closing_sign * dq > stand_speed
+            stands = abs(dq) < stand_speed
             # A reply shows the jolt of the target step of its command, which is one of the last two.
             pressing = closing_sign * effort - kp * max(self._steps) > tuning.touch_effort_nm
             reread = (q, dq, effort) == self._reading and self._rereads < self._MAX_REREADS
@@ -135,9 +136,10 @@ class Grasp:
                 if launching and self._launch_efforts is not None:
                     self._launch_efforts.append(closing_sign * effort)
             pressed = bool(self._launch_efforts) and (
-                fmean(self._launch_efforts) > self._PRESSING_SHARE * launch_cap_nm
+                fmean(self._launch_efforts) > tuning.pressing_share * launch_cap_nm
             )
-            stalled = held != target and (stands or pressed)
+            # Before the motor moved in this close, its friction under the launch cap can hold it.
+            stalled = held != target and self._moved and (stands or pressed)
             if not launching and (stalled or self._pushes >= self._TOUCH_READINGS):
                 self._phase = _Phase.HELD
         if self._phase is _Phase.HELD:

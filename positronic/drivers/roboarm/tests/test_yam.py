@@ -7404,7 +7404,7 @@ REQUEST_STEP_S = 0.066  # a policy gives a new request about 15 times per second
 
 
 @pytest.mark.parametrize('step_s', RIG_STEP_S)
-def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_that_pressed_the_object(step_s):
+def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_that_pressed_the_object(step_s: float):
     """The target reaches each request before the grasp reads a touch, so the next request starts a launch. The fingers
     swing on the object: no reading shows a motor that stands, and no two readings in a row pass the touch effort."""
     grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
@@ -7421,6 +7421,19 @@ def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_t
         now += step_s
     pressed = round((REQUEST_STEP_S + DEFAULT_GRASP.launch_s) / step_s) + 1
     assert max(closing[pressed:]) <= HOLD_NM + 1e-9
+
+
+@pytest.mark.parametrize('stand_speed_rad_s', [DEFAULT_GRASP.stand_speed_rad_s, 0.0])
+def test_a_launch_against_the_friction_of_a_motor_that_never_moved_reads_no_touch(stand_speed_rad_s: float):
+    """A first request too small to move the motor gives a rest, so the full close after it starts a new launch."""
+    tuning = dataclasses.replace(DEFAULT_GRASP, stand_speed_rad_s=stand_speed_rad_s)
+    grasp = Grasp(tuning, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    closing = [0.0]
+    for i in range(3 * LAUNCH_STEPS):
+        request = GRIPPER_OPEN_RAD - 0.01 if i < LAUNCH_STEPS else 0.0
+        target = _target(grasp, i * GripperMotors.STEP_S, GRIPPER_OPEN_RAD, 0.0, request, -closing[-1])
+        closing.append(-GRIPPER_KP * (target - GRIPPER_OPEN_RAD))
+    assert max(closing) > HOLD_NM + 1e-9
 
 
 def _closing_after_a_stop(launch_dq: float, tuning: GraspTuning = DEFAULT_GRASP) -> list[float]:
@@ -7457,7 +7470,8 @@ def test_an_opened_gripper_closes_again_on_nothing_near_the_default_close_rate(m
 
 
 @pytest.mark.parametrize(
-    'field', ['close_rate_per_s', 'touch_effort_nm', 'launch_s', 'open_margin_rad', 'stand_speed_rad_s']
+    'field',
+    ['close_rate_per_s', 'touch_effort_nm', 'launch_s', 'open_margin_rad', 'stand_speed_rad_s', 'pressing_share'],
 )
 @pytest.mark.parametrize('value', [-1.0, math.nan, math.inf])
 def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, value):
@@ -7465,8 +7479,8 @@ def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, v
         GraspTuning(**{field: value})
 
 
-@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm'])
-def test_a_grasp_tuning_close_rate_or_touch_effort_of_zero_is_refused(field):
+@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm', 'pressing_share'])
+def test_a_grasp_tuning_value_that_must_be_positive_is_refused_at_zero(field: str):
     with pytest.raises(ValueError, match=field):
         GraspTuning(**{field: 0.0})
 
