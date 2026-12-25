@@ -16,8 +16,6 @@ import statistics
 import subprocess
 from collections.abc import Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass
-from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +28,7 @@ from websockets.exceptions import WebSocketException
 from pimm.logging import init_logging
 from positronic import keys
 from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.drivers.roboarm.stall import Stall, StallWatch, Tracking
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
 from positronic.offboard.spec import Model, PolicyDeployment
@@ -63,15 +62,6 @@ def _end_row(end: PolicyEnd) -> dict[str, Any]:
 CHUNK_SEC = ACTION_SHAPE[0] / codecs.FPS
 # The lowest playback speed of Ora's chunk player (`ora/playground/server.py`).
 MIN_SPEED = 0.25
-
-
-@dataclass(frozen=True)
-class Stall:
-    """When an arm counts as stalled: one of its joints stays more than `gap_rad` from its target for `seconds` of
-    playback."""
-
-    gap_rad: float
-    seconds: float
 
 
 class _Episode:
@@ -136,55 +126,16 @@ class _Episode:
             steps = np.arange(len(path))
             return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
 
-    class _Motion(Enum):
-        """What the arms of one session do against their targets."""
-
-        FOLLOWS = auto()
-        STALLED = auto()
-
-    class _Stalls:
-        """How long each arm of one session stays away from its targets.
-
-        A request leaves when a chunk starts to play. By then each arm should be at the targets that this chunk starts
-        from. With no `limit`, no arm is stalled.
-        """
-
-        def __init__(self, limit: Stall | None):
-            self._limit = limit
-            self.restart()
-
-        def restart(self) -> None:
-            """Forget the chunk that plays."""
-            self._start: np.ndarray | None = None
-            self._rows = 0
-            self._stalled_rows = [0, 0]
-
-        def play(self, start: np.ndarray, rows: int) -> None:
-            """A chunk of `rows` rows that starts from the targets `start` plays next."""
-            self._start, self._rows = start, rows
-
-        def update(self, joints: np.ndarray) -> '_Episode._Motion':
-            """Count the chunk that plays for each arm that the measured `joints` show away from its targets."""
-            if self._limit is None or self._start is None:
-                return _Episode._Motion.FOLLOWS
-            for arm, arm_joints in enumerate(ARM_JOINTS):
-                gap = np.abs(joints[arm_joints] - self._start[arm_joints]).max()
-                self._stalled_rows[arm] = self._stalled_rows[arm] + self._rows if gap > self._limit.gap_rad else 0
-                if self._stalled_rows[arm] >= self._limit.seconds * codecs.FPS:
-                    logger.warning(
-                        'The %s arm is stalled: %.2f rad from its targets after %.1f s',
-                        keys.BIMANUAL_ARMS[arm],
-                        gap,
-                        self._stalled_rows[arm] / codecs.FPS,
-                    )
-                    return _Episode._Motion.STALLED
-            return _Episode._Motion.FOLLOWS
-
     def __init__(self, ora_episode: OraEpisode, kinematics: Kinematics, rig: codecs.Rig, stall: Stall):
         self.ora = ora_episode
         self.kinematics = kinematics
         self.pace = self._Pace()
-        self._stalls = self._Stalls(stall if rig.stops_on_stall else None)
+        arms = dict(zip(keys.BIMANUAL_ARMS, ARM_JOINTS, strict=True))
+        self._stall_watch = StallWatch(arms, stall) if rig.stops_on_stall else None
+        # The targets that the chunk which plays starts from, and its length; `None` before the first chunk and after
+        # a replan. A request leaves when a chunk starts to play, and by then each arm should be at these targets.
+        self._start: np.ndarray | None = None
+        self._play_sec = 0.0
         self._on_done = rig.on_done
         # The answer of each request after a stall stopped the run.
         self._stopped: list[dict[str, Any]] | None = None
@@ -196,9 +147,10 @@ class _Episode:
 
     def restart(self) -> None:
         """Plan the next chunk from the measured joints, as Ora's station does after a reset."""
-        self._tail = self._previous = None
+        self._tail = self._previous = self._start = None
         self._held.clear()
-        self._stalls.restart()
+        if self._stall_watch is not None:
+            self._stall_watch.reset()
         self.kinematics.reset()
 
     def stop_if_stalled(self, joints: np.ndarray) -> list[dict[str, Any]] | None:
@@ -206,9 +158,9 @@ class _Episode:
 
         The arms hold `joints`, so a stalled arm does not push on after the run. The grippers keep their last targets.
         """
-        if self._stopped is not None or self._tail is None:
+        if self._stopped is not None or self._stall_watch is None or self._tail is None or self._start is None:
             return self._stopped
-        if self._stalls.update(joints) is self._Motion.STALLED:
+        if self._stall_watch.update(joints, self._start, self._play_sec) is Tracking.STALLED:
             hold = self._tail.copy()
             for arm_joints in ARM_JOINTS:
                 hold[arm_joints] = joints[arm_joints]
@@ -239,7 +191,7 @@ class _Episode:
                 self._held.pop(arm, None)
         self._tail, self._previous = rows[-1], rows[-2]
         played = self.pace.stretch(rows, seed)
-        self._stalls.play(seed, len(played))
+        self._start, self._play_sec = seed, len(played) / codecs.FPS
         return played
 
     def after_done(self, joints: np.ndarray) -> list[dict[str, Any]]:
