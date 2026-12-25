@@ -1,5 +1,6 @@
 import enum
 from dataclasses import dataclass
+from statistics import fmean
 
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
@@ -11,7 +12,9 @@ class GraspTuning:
     ``launch_s`` of a close. A reading counts its effort less the torque of the larger of the last two steps of the
     target. In the launch, the closing torque stays at ``touch_effort_nm`` or less. After the launch, a motor that
     closed at ``stand_speed_rad_s`` or faster in this close and then stands, slower than that speed, also shows a touch
-    when its closing torque would pass the force cap. A ``stand_speed_rad_s`` of 0 reads no such touch.
+    when its closing torque would pass the force cap. A ``stand_speed_rad_s`` of 0 reads no such touch. A launch can
+    start after the target rested at the request. A mean closing effort near the cap of such a launch also shows a touch
+    when the closing torque would pass the force cap.
 
     The defaults are measured on one arm, except ``stand_speed_rad_s``.
     """
@@ -60,6 +63,9 @@ class Grasp:
     _TOUCH_READINGS = 2  # one reading can catch the motor in the jolt of a target step
     # An update can read the reply of the update before again. A longer run of one reading is new replies.
     _MAX_REREADS = 2
+    # The part of the launch cap that shows an object. In the mean of a launch, a motor that presses an object reports
+    # the cap, and a free motor reports its friction: about 0.1 Nm on two arms, under a cap of 0.6 Nm.
+    _PRESSING_SHARE = 2 / 3
 
     def __init__(self, tuning: GraspTuning, closing_sign: float, stroke_rad: float):
         self._closing_sign = closing_sign
@@ -74,6 +80,7 @@ class Grasp:
         self._rereads = 0
         self._rest_at: float | None = None
         self._moved = False
+        self._launch_efforts: list[float] | None = None  # the new readings of a launch after a rest; None before one
 
     def target(
         self,
@@ -101,36 +108,42 @@ class Grasp:
             self._phase = _Phase.APPROACH
             self._launch_started = self._sent_at = now
             self._sent, self._steps = q, (0.0, 0.0)
-            self._rest_at, self._moved, self._pushes = None, False, 0
+            self._rest_at, self._moved, self._pushes, self._launch_efforts = None, False, 0, None
         ahead = closing_sign * (request - self._sent)
         if self._phase is _Phase.APPROACH:
             if self._rest_at is None:
                 if ahead <= 0:
                     self._rest_at = request  # the rest cap moves _sent back, so the request ends the rest
             elif closing_sign * (request - self._rest_at) > 0:
-                self._launch_started, self._rest_at = now, None
+                self._launch_started, self._rest_at, self._launch_efforts = now, None, []
         launching = now - self._launch_started <= tuning.launch_s
         step = self._max_speed * min(now - self._sent_at, self._MAX_STEP_S)
         target = request if ahead <= step else self._sent + closing_sign * step
         held = capped_target(closing_sign, q, target, kp, feedforward_and_damping, hold_nm)
+        launch_cap_nm = tuning.touch_effort_nm if hold_nm is None else min(tuning.touch_effort_nm, hold_nm)
         if self._phase is _Phase.APPROACH:
             stand_speed = tuning.stand_speed_rad_s
             self._moved = self._moved or closing_sign * dq >= stand_speed
             # Before the motor moved in this close, its friction under the launch cap can hold it.
-            stalled = self._moved and abs(dq) < stand_speed and held != target
+            stands = self._moved and abs(dq) < stand_speed
             # A reply shows the jolt of the target step of its command, which is one of the last two.
             pressing = closing_sign * effort - kp * max(self._steps) > tuning.touch_effort_nm
             reread = (q, dq, effort) == self._reading and self._rereads < self._MAX_REREADS
             self._reading, self._rereads = (q, dq, effort), (self._rereads + 1 if reread else 0)
             if not reread:
                 self._pushes = self._pushes + 1 if pressing and not launching else 0
+                if launching and self._launch_efforts is not None:
+                    self._launch_efforts.append(closing_sign * effort)
+            pressed = bool(self._launch_efforts) and (
+                fmean(self._launch_efforts) > self._PRESSING_SHARE * launch_cap_nm
+            )
+            stalled = held != target and (stands or pressed)
             if not launching and (stalled or self._pushes >= self._TOUCH_READINGS):
                 self._phase = _Phase.HELD
         if self._phase is _Phase.HELD:
             target = held
         elif launching or self._rest_at is not None:
-            cap_nm = tuning.touch_effort_nm if hold_nm is None else min(tuning.touch_effort_nm, hold_nm)
-            target = capped_target(closing_sign, q, target, kp, feedforward_and_damping, cap_nm)
+            target = capped_target(closing_sign, q, target, kp, feedforward_and_damping, launch_cap_nm)
         self._steps = (self._steps[1], closing_sign * (target - self._sent))
         self._sent, self._sent_at = target, now
         return target

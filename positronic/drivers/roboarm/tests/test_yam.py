@@ -7365,13 +7365,14 @@ def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
     for _ in range(round(1.0 / step)):
         grasp.target(now, q, 0.0, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
         now += step
-    target = q
+    asked = 0.0
     for i in range(LAUNCH_STEPS + 5):
-        # the launch from rest, then a free close
-        effort, dq = (TOUCHING_EFFORT_NM, 0.0) if i < LAUNCH_STEPS // 2 else (0.0, CLOSING_DQ)
-        target = _target(grasp, now, q, dq, 0.0, effort)
+        # the effort peak of a launch from rest in two new readings, then a free close slower than the target
+        effort, dq = ((1 + 0.1 * i) * TOUCHING_EFFORT_NM, 0.0) if i < 2 else (0.0, CLOSING_DQ / 2)
+        q += dq * step
+        asked = -GRIPPER_KP * (_target(grasp, now, q, dq, 0.0, effort) - q)
         now += step
-    assert -GRIPPER_KP * (target - q) > HOLD_NM + 1e-9
+    assert asked > HOLD_NM + 1e-9
 
 
 def test_the_grasp_reads_a_touch_while_the_target_rests():
@@ -7397,6 +7398,29 @@ def test_a_target_that_rests_before_a_touch_asks_for_the_hold_or_less_at_any_mot
     steps = range(1, 3 * LAUNCH_STEPS)
     closing = [_asked_nm(grasp, now + i * GripperMotors.STEP_S, request=past_object, dq=CLOSING_DQ) for i in steps]
     assert max(closing) <= HOLD_NM + 1e-9
+
+
+REQUEST_STEP_S = 0.066  # a policy gives a new request about 15 times per second
+
+
+@pytest.mark.parametrize('step_s', RIG_STEP_S)
+def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_that_pressed_the_object(step_s):
+    """The target reaches each request before the grasp reads a touch, so the next request starts a launch. The fingers
+    swing on the object: no reading shows a motor that stands, and no two readings in a row pass the touch effort."""
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    q, now, request = OBJECT_AT_RAD + 0.5, 0.0, OBJECT_AT_RAD - 0.1
+    while q > OBJECT_AT_RAD:
+        q = max(OBJECT_AT_RAD, _target(grasp, now, q, CLOSING_DQ, request, 0.0))  # the fingers follow the target
+        now += step_s
+    closing = []
+    for i in range(round(1.0 / step_s)):
+        swing = 1.0 if i % 2 else -1.0
+        q, effort = OBJECT_AT_RAD + 0.01 * swing, -HOLD_NM * (1 + swing)  # the mean effort is the hold
+        target = _target(grasp, now, q, 2.0 * swing, request - 0.03 * (i * step_s // REQUEST_STEP_S), effort)
+        closing.append(-GRIPPER_KP * (target - q))
+        now += step_s
+    pressed = round((REQUEST_STEP_S + DEFAULT_GRASP.launch_s) / step_s) + 1
+    assert max(closing[pressed:]) <= HOLD_NM + 1e-9
 
 
 def _closing_after_a_stop(launch_dq: float, tuning: GraspTuning = DEFAULT_GRASP) -> list[float]:
