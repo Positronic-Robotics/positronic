@@ -929,12 +929,7 @@ class TeleopService:
         controls of a device with no buttons."""
         now_ns = time.monotonic_ns()
         with self._locked():  # the events, the filters and the sample change as one; two controllers bound the work
-            if len(self._inputs) > 1 and self._trial_input.uses_leaders != bool(given):
-                # A sample of the other input presses nothing, and its first press after a switch counts
-                other = {name: self._headset[name].sample(state) for name, state in tracked.items()} or given
-                maps = self._input_maps[TeleopInput.LEADERS if given else TeleopInput.HEADSET]
-                for name, state in other.items():
-                    maps[name].observe(state, now_ns)
+            if self._took_other_input(tracked, given, now_ns):
                 return
             right = tracked.get(RIGHT)
             touch = None if right is None else right.touch
@@ -970,16 +965,7 @@ class TeleopService:
             leaders = self._trial_input.uses_leaders
             pedal_lost = leaders and (pedal is None or RIGHT in lost or silent)
             if leaders:
-                prior = self._sample.controls.get(RIGHT)
-                # A changed count ends the old hold even when the new press saw no prompt.
-                if (
-                    pedal_lost
-                    or pedal is None
-                    or Control.CLUTCH not in pedal.down
-                    or pedal.restarted
-                    or (prior is not None and prior.presses.get(Control.CLUTCH) != pedal.presses.get(Control.CLUTCH))
-                ):
-                    self._unhold_pedal(now_ns)
+                self._take_pedal(pedal, pedal_lost, now_ns)
             if pedal_lost and self._leader_takeover:
                 if self._phase is Phase.READY_WAIT and self._ready is ReadyAnswer.READY:
                     self._ready = None
@@ -1004,6 +990,19 @@ class TeleopService:
             filtered = self._filtered(hands, self._clutched, now_ns)
             self._sample = _Sample(now_ns, filtered, tracked, controls, hands)
             self._changed.notify_all()
+
+    def _took_other_input(
+        self, tracked: dict[str, ControllerButtons], given: Mapping[str, ControlSample], now_ns: int
+    ) -> bool:
+        """Observe a sample of the input that the trial does not take, and tell whether it was one. Hold the lock."""
+        if len(self._inputs) == 1 or self._trial_input.uses_leaders == bool(given):
+            return False
+        # A sample of the other input presses nothing, and its first press after a switch counts
+        other = {name: self._headset[name].sample(state) for name, state in tracked.items()} or given
+        maps = self._input_maps[TeleopInput.LEADERS if given else TeleopInput.HEADSET]
+        for name, state in other.items():
+            maps[name].observe(state, now_ns)
+        return True
 
     @property
     def _handing_back(self) -> bool:
@@ -1335,6 +1334,19 @@ class TeleopService:
             self._button_view += 1
             self._log(f'Teleop trial: {self._phase} -> {phase} ({cause})')
         self._phase = phase
+
+    def _take_pedal(self, pedal: ControlSample | None, pedal_lost: bool, now_ns: int) -> None:
+        """End the hold of the clutch pedal when the pedal is lost, goes up or counts a new press. Hold the lock."""
+        prior = self._sample.controls.get(RIGHT)
+        # A changed count ends the old hold even when the new press saw no prompt.
+        if (
+            pedal_lost
+            or pedal is None
+            or Control.CLUTCH not in pedal.down
+            or pedal.restarted
+            or (prior is not None and prior.presses.get(Control.CLUTCH) != pedal.presses.get(Control.CLUTCH))
+        ):
+            self._unhold_pedal(now_ns)
 
     def _unhold_pedal(self, now_ns: int) -> None:
         """Take a sample with the clutch pedal up or no pedal: free each leader that travels, unless the key clutch

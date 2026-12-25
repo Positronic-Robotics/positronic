@@ -2272,10 +2272,10 @@ def test_a_session_that_names_no_input_drives_with_the_headset_and_the_pedal_doe
 ):
     with _Headset(both_service) as headset, _Pedal(both_service) as pedal:
         with _in_thread(_ready_from, both_service, pedal, headset, 'Press B: Ready'):
-            run = runtime.start(_policy(socket_path))
+            run = start_policy(runtime, _policy(socket_path))
         assert both_service.state().teleop_input is TeleopInput.HEADSET
         pedal.hold(a=1.0)
-        _assert_no_commands(run)
+        _assert_no_commands(both_service, run)
         headset.press(a=1.0)
         _drive_until(run, lambda _: both_service.state().control)
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
@@ -2289,11 +2289,11 @@ def test_a_session_that_names_the_leaders_drives_with_the_leaders_and_the_headse
     left = keys.LEFT_ARM
     with _Headset(both_service) as headset, _Pedal(both_service) as pedal:
         with _in_thread(_ready_from, both_service, headset, pedal, 'Press the right pedal: Ready'):
-            run = runtime.start(_policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
+            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
         assert both_service.state().teleop_input is TeleopInput.LEADERS
         headset.hold(a=1.0)
         leaders[left].joints = FOLLOWER_JOINTS[left]
-        _assert_no_commands(run, LEADER_OBS)
+        _assert_no_commands(both_service, run, LEADER_OBS)
         pedal.hold(a=1.0)
         step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
         np.testing.assert_allclose(_joints(step, left), FOLLOWER_JOINTS[left])
@@ -2305,17 +2305,17 @@ def test_a_session_that_names_the_leaders_drives_with_the_leaders_and_the_headse
 def test_a_pedal_press_in_the_first_sample_of_a_leader_trial_is_ready(
     both_service: TeleopService, socket_path: Path, runtime: Executor
 ):
-    def pedal(confirms: int) -> ControlSample:
-        return ControlSample(frozenset(), {Control.CLUTCH: 0, Control.CONFIRM: confirms})
+    def pedal(confirms: int, views: dict[Control, int | None]) -> ControlSample:
+        return ControlSample(frozenset(), {Control.CLUTCH: 0, Control.CONFIRM: confirms}, press_views=views)
 
     def ready() -> None:
         _until_phase(both_service, Phase.READY_WAIT, 60)
-        both_service.take_controls(pedal(1))
+        both_service.take_controls(pedal(1, {Control.CONFIRM: both_service.state().button_view}))
 
     # The pedal sends while no trial runs, and its next sample after the start of the trial presses confirm
-    both_service.take_controls(pedal(0))
+    both_service.take_controls(pedal(0, {}))
     with _in_thread(ready):
-        run = runtime.start(_policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
+        run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
     assert both_service.phase is Phase.RUNNING
     run.close()
 
@@ -2333,9 +2333,11 @@ def test_a_left_press_in_a_leader_trial_does_not_engage_the_left_arm_in_the_next
         # The left controller is out of sight until the next headset trial runs
         headset.left_pose = None
         left, headset._left_buttons = headset.left_buttons, cast(ControllerButtons, None)
+        # A trial that answered one frame stays for a client that reconnects
+        _drive(run, 0.1, obs=LEADER_OBS)
         run.close()
         _until_cleared(both_service)
-        run = _readied_run(both_service, headset, runtime, socket_path, arms='BIMANUAL')
+        run = _readied_run(both_service, headset, runtime, socket_path, leader_obs=BIMANUAL_OBS, arms='BIMANUAL')
         headset.left_pose, headset._left_buttons = LEFT_HAND, left
         headset._samples(5)
         _drive(run, 0.3, obs=BIMANUAL_OBS)
