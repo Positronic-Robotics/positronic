@@ -6493,7 +6493,6 @@ _CORE_JS_STAND_INS = """
       '/webxr-button.js':
         'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
     };
-    // `registerHooks` runs its hooks on the main thread. `register` starts a thread, which takes 60 ms of CPU time.
     registerHooks({
       resolve(specifier, context, next) {
         if (specifier in served) {
@@ -6553,13 +6552,6 @@ _XR_SESSION_STAND_INS = (
 )
 
 
-def _run_page_module(module: str, script: str, data: object) -> Any:
-    """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
-    first argument."""
-    url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
-    return json.loads(_node_output(script, url, json.dumps(data)))
-
-
 @cache
 def _node_output(script: str, url: str, data: str) -> str:
     """What ``script`` prints under node. The same arguments give the same output, so node runs once for them."""
@@ -6567,6 +6559,13 @@ def _node_output(script: str, url: str, data: str) -> str:
         ['node', '--input-type=module', '-e', script, url], input=data, capture_output=True, text=True, check=True
     )
     return node.stdout
+
+
+def _run_page_module(module: str, script: str, data: object) -> Any:
+    """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
+    first argument."""
+    url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
+    return json.loads(_node_output(script, url, json.dumps(data)))
 
 
 # Drive the phone module with a clock, a video frame callback and a socket that records its controller messages.
