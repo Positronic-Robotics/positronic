@@ -373,8 +373,9 @@ def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
         monkeypatch.setattr(webxr.WebSocket, 'send_json', failed_send)
 
     # A phone that sends nothing keeps control, so this limit does nothing
-    monkeypatch.setattr(webxr, '_HOLDER_SILENCE_SEC', 0.0)
-    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY)
+    served = WebXR(
+        port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY, holder_silence_limit=sys.float_info.min
+    )
     positions, buttons = RecordingEmitter(), RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
@@ -395,6 +396,24 @@ def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
     assert _xs(positions) == [1.0, 2.0, None, 3.0, None]
     assert buttons.emitted[2][1][webxr.RIGHT] is None
     assert buttons.emitted[3][1][webxr.RIGHT].losses == 1
+
+
+def test_another_headset_page_takes_control_after_the_silence_limit_of_the_server(world: pimm.World):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY, holder_silence_limit=0.05)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        url = base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED
+        with ws_client.connect(url) as silent, ws_client.connect(url) as other:
+            silent.send(_sample(1.0))
+            deadline = time.monotonic() + 5
+            while len(positions.emitted) < 3:
+                assert time.monotonic() < deadline, 'the other page did not take control'
+                time.sleep(0.02)
+                if positions.emitted:
+                    other.send(_sample(2.0))
+    assert _xs(positions)[:3] == [1.0, None, 2.0]
 
 
 def _assert_closed_as_not_paired(url: str) -> None:
@@ -1157,7 +1176,7 @@ def test_a_page_keeps_control_through_a_short_silence_and_loses_it_to_another_pa
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
     clock = _ManualClock()
-    control = webxr._PageControl(served, webxr._HOLDER_SILENCE_SEC, clock)
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
     silent, other = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
     silent.take_from_channel(_sample(1.0, 0.0))
     clock.now = silence_s
@@ -1182,7 +1201,7 @@ def test_while_viewers_are_kept_a_lost_control_goes_to_a_page_that_connects_afte
     keeps_viewers = ManualCommandReceiver[bool]()
     served.keeps_viewers._bind(keeps_viewers)
     clock = _ManualClock()
-    control = webxr._PageControl(served, webxr._HOLDER_SILENCE_SEC, clock)
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
     holder, viewer = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
     keeps_viewers.push(True)
     clock.now = 1.0
@@ -1207,7 +1226,7 @@ def test_a_freed_control_goes_to_one_of_two_viewers(world: pimm.World):
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
     clock = _ManualClock()
-    control = webxr._PageControl(served, webxr._HOLDER_SILENCE_SEC, clock)
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
     holder, second, third = (webxr._ControllerStream(served, control) for _ in range(3))
     for x, page in [(1.0, holder), (2.0, second), (3.0, third)]:
         page.take_from_channel(_sample(x, 10.0))
@@ -1223,7 +1242,7 @@ def test_a_page_whose_controllers_the_headset_does_not_track_keeps_control(world
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
     clock = _ManualClock()
-    control = webxr._PageControl(served, webxr._HOLDER_SILENCE_SEC, clock)
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
     holder, other = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
     for second in range(1, 6):
         clock.now = float(second)
@@ -1238,7 +1257,7 @@ def test_a_page_that_no_other_page_replaced_goes_on_after_a_long_silence_with_no
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
     clock = _ManualClock()
-    stream = webxr._ControllerStream(served, webxr._PageControl(served, webxr._HOLDER_SILENCE_SEC, clock))
+    stream = webxr._ControllerStream(served, webxr._PageControl(served, served.holder_silence_limit, clock))
     stream.take_from_socket(json.loads(_sample(1.0, 0.0)))
     clock.now = 60.0
     stream.take_from_socket(json.loads(_sample(2.0, 60_000.0)))
@@ -1253,7 +1272,7 @@ def test_the_presses_and_the_losses_of_a_page_while_another_page_has_control_do_
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
     clock = _ManualClock()
-    control = webxr._PageControl(served, webxr._HOLDER_SILENCE_SEC, clock)
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
     first, second = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
 
     def send(page: webxr._ControllerStream, presses: int, losses: int) -> None:
@@ -1354,9 +1373,11 @@ def test_the_controller_stream_logs_the_new_late_frames_and_frames_with_no_head_
 
 
 @pytest.mark.parametrize('limit', [0.0, -0.5, float('inf'), float('nan')])
-def test_a_stale_limit_that_is_not_finite_and_positive_is_refused(limit):
+def test_a_time_limit_that_is_not_finite_and_positive_is_refused(limit: float):
     with pytest.raises(ValueError, match='stale_limit must be finite and positive'):
         WebXR(port=0, stale_limit=limit)
+    with pytest.raises(ValueError, match='holder_silence_limit must be finite and positive'):
+        WebXR(port=0, holder_silence_limit=limit)
 
 
 def test_a_controller_message_refuses_a_controller_with_a_pose_and_no_buttons():

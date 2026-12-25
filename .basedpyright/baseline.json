@@ -40176,14 +40176,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 66,
-                    "endColumn": 71,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 99,
                     "endColumn": 104,
                     "lineCount": 1

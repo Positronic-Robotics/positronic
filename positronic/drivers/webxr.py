@@ -688,11 +688,6 @@ class _ControllerStream:
         return json.dumps({BUZZ_COUNTS_FIELD: counts}) if counts else None
 
 
-# How long a headset page keeps control with no controller message, in seconds. The socket of a headset that sleeps, or
-# that lost its network, can stay open, and then only this limit lets its next connection take control.
-_HOLDER_SILENCE_SEC = 3.0
-
-
 class WebXR(pimm.ControlSystem):
     """WebXR server for a headset or a phone AR controller.
 
@@ -722,7 +717,7 @@ class WebXR(pimm.ControlSystem):
                             does nothing.
                             Only the messages of the page in control emit samples. The first headset page that sends a
                             controller message takes control. It keeps control until its socket closes, or until
-                            another page sends a controller message after ``_HOLDER_SILENCE_SEC`` with none from the
+                            another page sends a controller message after ``holder_silence_limit`` with none from the
                             page in control. While ``keeps_viewers`` is true, only a page that connected after the last
                             controller message of the page in control takes its control. Each other headset page is a
                             viewer: it gets the video, and a message with a ``viewer`` field tells it each change. A
@@ -750,6 +745,9 @@ class WebXR(pimm.ControlSystem):
     - use_https: enable HTTPS; set False for iPhone dev.
     - stale_limit: how many seconds later than the delay base of its connection a controller message may come and
       still count its presses. A later message presses nothing. A stale touch sample also loses tracking.
+    - holder_silence_limit: how many seconds a headset page keeps control with no controller message while another page
+      sends them. The socket of a headset that sleeps, or that lost its network, can stay open, and then only this
+      limit lets its next connection take control. A phone has no such limit.
     - video_fps: the frame rate of the frames that ``frame`` receives.
     - pairing_key: the key that a client of `/ws` and `/input` sends. Each client that sends it is paired. With None,
       the server reads the key from a file in the temporary directory when it starts, and makes the file when it is
@@ -778,6 +776,7 @@ class WebXR(pimm.ControlSystem):
         use_https: bool = True,
         sensitivity: float = 1.0,
         stale_limit: float = 0.5,
+        holder_silence_limit: float = 3.0,
         video_fps: int = 30,
         pairing_key: str | None = None,
         ice_servers_file: str | None = None,
@@ -789,6 +788,7 @@ class WebXR(pimm.ControlSystem):
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
+        utils.check_finite_positive(holder_silence_limit, 'holder_silence_limit')
         if session_mode is SessionMode.VR and frontend is not Frontend.HEADSET:
             raise ValueError(f'session_mode VR needs the headset frontend, got {frontend!r}')
         if '' in (ssl_keyfile, ssl_certfile) or (ssl_keyfile is None) != (ssl_certfile is None):
@@ -823,6 +823,7 @@ class WebXR(pimm.ControlSystem):
         self.tracking_losses = {LEFT: 0, RIGHT: 0}
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
+        self.holder_silence_limit = holder_silence_limit
         self.video_fps = video_fps
         if pairing_key == '':
             raise ValueError('pairing_key must not be empty. Give a key, or None for the key file')
@@ -920,7 +921,7 @@ class WebXR(pimm.ControlSystem):
 
         # A phone that sees another phone's Control must not lend it a pose, so a silent phone keeps control.
         is_phone = self.frontend is Frontend.PHONE
-        control = _PageControl(self, math.inf if is_phone else _HOLDER_SILENCE_SEC)
+        control = _PageControl(self, math.inf if is_phone else self.holder_silence_limit)
 
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):

@@ -59,8 +59,9 @@ The next sample replaces a lost sample. When the channel is closed, the pages us
 Phone pose tracking always uses the socket and shows no video.
 
 One page at a time commands the robot. The first headset that enters VR gets this right. It keeps the right until its
-page closes, or until another headset takes it after 3 s with no controller data, for example outside VR. Each other
-headset page shows the video and "Another headset has control", and its controllers do not move the robot.
+page closes, or until another headset takes it after 3 s with no controller data, for example outside VR.
+`--webxr.holder_silence_limit=<seconds>` changes the 3 s. Each other headset page shows the video and "Another headset
+has control", and its controllers do not move the robot.
 
 While a trial runs, a page that was open before the loss does not get the right. The headset that lost its connection
 gets it back when its page connects again. To use another headset in the same trial, reload the page of that headset.
