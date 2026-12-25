@@ -70,6 +70,7 @@ class Faults:
     sag_rad: float = 0.0  # joint 2 sits this far from its command, to the side that lowers the grip point
     encoder_offset_rad: tuple[float, ...] = (0.0,) * 6  # each joint sits this far from where it reads
     noise_rad: float = 0.0  # the standard deviation of the noise on each joint reading
+    grip_offset: float = 0.0  # the open width reads this far from where the gripper is, also past 0 and 1
     drop_rate: float = 0.0  # the part of the commands that the chain does not take
     stop_at_s: float | None = None  # the control loop stops this long after the start move, as at a power cut
     late_tick_rate: float = 0.0  # the part of the ticks of the driver that come late
@@ -117,7 +118,8 @@ class FaultyChain(yam._FakeYam):
         if not stopped and self._rng.random() >= faults.drop_rate:
             goal = joint_pos.copy()
             goal[:6] -= np.asarray(faults.encoder_offset_rad)
-            goal[SAG_JOINT] += faults.sag_rad * self._lowering_sign(goal[:6])
+            if faults.sag_rad:
+                goal[SAG_JOINT] += faults.sag_rad * self._lowering_sign(goal[:6])
             moved = self.arm + faults.lag * (goal - self.arm)
             self._vel = (moved - self.arm) * yam._CONTROL_HZ
             self.arm = moved
@@ -130,6 +132,7 @@ class FaultyChain(yam._FakeYam):
         read = self.arm.copy()
         read[:6] += np.asarray(self._faults.encoder_offset_rad)
         read[:6] += self._rng.normal(0.0, self._faults.noise_rad, 6) if self._faults.noise_rad > 0 else 0.0
+        read[6] += self._faults.grip_offset
         self._pos = read
         return super().get_observations()
 
@@ -339,10 +342,11 @@ class _Run:
         robot_kwargs: dict[str, Any],
         clock: MockClock | None = None,
         servo_on: bool = False,
+        make_chain: Callable[[MockClock, Faults, np.random.Generator], FaultyChain] = FaultyChain,
     ):
         self.clock = MockClock() if clock is None else clock
         self.rng = np.random.default_rng(case.seed + 1)
-        self.chain = FaultyChain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
+        self.chain = make_chain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.states = RecordingEmitter()
@@ -453,15 +457,21 @@ def collect_after(run: Callable[P, T]) -> Callable[P, T]:
 
 
 @collect_after
-def run_case(case: Case, servo_on: bool = False, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) -> Trace:
-    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, with its ``servo_on`` input at ``servo_on``,
-    then stop the driver, which parks the arm.
+def run_case(
+    case: Case,
+    servo_on: bool = False,
+    bounds: 'sk.Box | None' = None,
+    make_chain: Callable[[MockClock, Faults, np.random.Generator], FaultyChain] = FaultyChain,
+    **robot_kwargs: Any,
+) -> Trace:
+    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs`` on the chain of ``make_chain``, with its
+    ``servo_on`` input at ``servo_on``, then stop the driver, which parks the arm.
 
     A ``set_bounds`` call gives the arm ``bounds``, where it is not None, at rest after the start move.
     """
     answers: list[MoveStatus | Exception] = []
     with pimm.World() as world:
-        run = _Run(case, world, robot_kwargs, servo_on=servo_on)
+        run = _Run(case, world, robot_kwargs, servo_on=servo_on, make_chain=make_chain)
         run.ready()
         if bounds is not None:
             run.run_for(BOUNDS_AT_REST_S)
@@ -510,6 +520,32 @@ def judge_trace(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] 
     """Judge where the arm was and where the driver sent it, at each command of ``trace``."""
     verdict = judge(model, sides, trace.times, trace.where[:, :6], trace.where[:, 6], Source.ARM)
     return judge(model, sides, trace.times, trace.sent[:, :6], trace.sent[:, 6], Source.SENT, verdict=verdict)
+
+
+# How much deeper than the joints sent before a part may go past a side, in m: the rounding of the judge
+DEEPER_TOLERANCE_M = 1e-6
+
+
+def sent_passes(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] = RIGHT_ARM_SIDES) -> list[Nearest]:
+    """Each command of ``trace`` whose joints take a part past a side, or deeper past it than the joints sent before,
+    at the opening of that command. The guard does not limit the gripper itself, so a command that holds the joints and
+    opens the gripper can put a finger past a side: such a command is not a pass of the joints."""
+    passes = []
+    after, measured_opening = np.zeros((len(model.parts), len(sides))), None
+    for i, (q, opening) in enumerate(zip(trace.sent[:, :6], trace.sent[:, 6], strict=True)):
+        before = after
+        if i > 0:
+            if np.array_equal(q, trace.sent[i - 1, :6]):
+                continue
+            if opening != measured_opening:
+                before = model.side_distances(trace.sent[i - 1, :6], float(opening), sides)
+        after, measured_opening = model.side_distances(q, float(opening), sides), opening
+        deeper = after < np.minimum(before, 0.0) - DEEPER_TOLERANCE_M
+        for part, side in zip(*np.nonzero(deeper), strict=True):
+            passes.append(
+                Nearest(sides[side].name, float(after[part, side]), model.parts[part].body, trace.times[i], Source.SENT)
+            )
+    return passes
 
 
 @dataclass(frozen=True)

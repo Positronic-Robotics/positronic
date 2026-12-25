@@ -14,6 +14,7 @@ from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
 from positronic.drivers.roboarm.ik import SOLVERS
+from positronic.policy.base import Obs
 from positronic.policy.codecs import (
     ACTION,
     GR00T_MODALITY,
@@ -24,6 +25,7 @@ from positronic.policy.codecs import (
     lerobot_vector,
 )
 from positronic.policy.codecs.action import AbsoluteJointsAction, IKJointsAction
+from positronic.policy.needs import observations_entry
 from positronic.vendors.dreamzero import roboarena
 
 IMAGE_WIDTH = 320
@@ -40,7 +42,7 @@ class DreamZeroObservationCodec(Codec):
     For training (training_encoder): outputs flat LeRobot keys (state.joint_position,
     state.gripper_position, video columns).
     For inference (encode): outputs roboarena keys (observation/joint_position, etc.)
-    with images resized to 320x176.
+    with images resized to 320x176. ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -101,7 +103,7 @@ class DreamZeroObservationCodec(Codec):
         w, h = self._image_size
         return image.resize_with_pad(w, h, signal=episode[input_key])
 
-    def _encode_image(self, input_key: str, inputs: dict[str, Any]) -> np.ndarray:
+    def _encode_image(self, input_key: str, inputs: Obs) -> np.ndarray:
         w, h = self._image_size
         frame = inputs.get(input_key)
         if frame is None:
@@ -111,7 +113,7 @@ class DreamZeroObservationCodec(Codec):
             return np.stack([image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, f) for f in frame])
         return image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, frame)
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, inputs: Obs) -> dict[str, Any]:
         joint_pos = np.asarray(inputs[keys.JOINTS], dtype=np.float32).reshape(-1)
         grip = np.asarray(inputs[keys.GRIP], dtype=np.float32).reshape(-1)
 
@@ -127,6 +129,10 @@ class DreamZeroObservationCodec(Codec):
             obs[roboarena.PROMPT] = inputs[keys.TASK]
 
         return obs
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        return observations_entry((self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2))
 
     @property
     def training_encoder(self):

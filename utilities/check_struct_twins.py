@@ -3,7 +3,8 @@
 A pair passes when one struct carries `# NOLINT(dup_struct): <reason>` with the name of the other, or when the list
 names it as a twin that waits for clean-up. The list only shrinks, and the change that adds the list lists only
 the pairs that match at its base. An entry covers no struct that the change alters, and a pair leaves the list only
-when it no longer matches or one of its structs marks it.
+when it no longer matches or one of its structs marks it. A file that git sees renamed keeps its structs: they compare
+with the file at its old path, and the list names the new path.
 
 Usage, in a git checkout:
   check_struct_twins.py --base REF [--direct] [--tree PATH[@REV]]... [--list FILE]   # the pairs the range creates
@@ -109,6 +110,7 @@ STALE = 'no longer matches; remove its entry'
 NOT_AT_BASE = 'does not match at the base; the change that adds the list lists only the pairs of the base'
 TOUCHED = 'covers a struct that the change alters; remove the entry, and use one type or mark the pair'
 DROPPED = 'leaves the list, but it still matches; use one type or mark the pair'
+RENAMED = 'names a file that the change renames to {}; write the new path'
 
 
 def check(trees: list[Tree], listed: list[frozenset[Ref]], base: list[frozenset[Ref]] | None, list_name: str) -> int:
@@ -121,20 +123,31 @@ def check(trees: list[Tree], listed: list[frozenset[Ref]], base: list[frozenset[
     """
     by_tree = {tree.name: tree for tree in trees}
 
+    def moved(refs: frozenset[Ref]) -> frozenset[Ref]:
+        """`refs` with the path that each file has now: an entry follows a file that the change renames."""
+        return frozenset(by_tree[ref.tree].moved(ref) if ref.tree in by_tree else ref for ref in refs)
+
     def judged(pairs: list[frozenset[Ref]]) -> list[frozenset[Ref]]:
         """The pairs of `pairs` whose trees this run reads: an entry of another tree is not judged."""
         return [refs for refs in pairs if all(ref.tree in by_tree for ref in refs)]
 
+    lines = [
+        entry_line(list_name, refs, RENAMED.format(' and '.join(sorted(new))))
+        for refs in listed
+        if (new := {str(ref.path) for ref in moved(refs) - refs})
+    ]
+    listed = [moved(refs) for refs in listed]
+    base = None if base is None else [moved(refs) for refs in base]
     dropped = [] if base is None else judged([refs for refs in base if refs not in listed])
     added = [] if base is None else [refs for refs in listed if refs not in base]
-    lines = [entry_line(list_name, refs, 'is new here; the list only shrinks') for refs in added]
+    lines += [entry_line(list_name, refs, 'is new here; the list only shrinks') for refs in added]
     if base is not None and not dropped and not any(tree.touched() for tree in trees):
         for refs in judged(listed):
             if not all(ref.name in {raw.name for raw in by_tree[ref.tree].classes(ref.path)} for ref in refs):
                 lines.append(entry_line(list_name, refs, STALE))
         return report(lines)
     now = {ref: s for tree in trees for ref, s in tree.structs(tree.files).items()}
-    then = {ref: s for tree in trees for ref, s in tree.structs(tree.at_rev).items()}
+    then = {ref: s for tree in trees for ref, s in tree.structs_at_rev().items()}
     counts = Counter(name for s in now.values() for name in s.fields)
     weight = {name: math.log((len(now) + 1) / (n + 0.5)) for name, n in counts.items()}
     subject = trees[0].name

@@ -19,7 +19,7 @@ import tokenize
 from collections import Counter
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -291,6 +291,16 @@ class Tree:
 
     def __init__(self, root: Path, rev: str | None, changed: list[PurePosixPath]) -> None:
         self.name, self.root = tree_name(root), root
+        # Each file that git sees renamed since `rev`, by its path at `rev`, with its path now.
+        status = (
+            git('diff', '--name-status', '-z', '--find-renames', '--diff-filter=R', rev, 'HEAD', cwd=root)
+            if rev
+            else ''
+        )
+        fields = status.split('\0')
+        self.renamed = {
+            PurePosixPath(old): PurePosixPath(new) for old, new in zip(fields[1::3], fields[2::3], strict=True)
+        }
         # Each changed or deleted file, with its classes now and at `rev`: none for a file that one of them lacks.
         gone = (
             git_paths('diff', '--name-only', '-z', '--no-renames', '--diff-filter=D', rev, 'HEAD', cwd=root)
@@ -398,9 +408,22 @@ class Tree:
         structs = (self._struct(k, self._order(k, files, by_name, done, set())[1:]) for k in classes)
         return {s.ref: s for s in structs if s is not None}
 
-    @property
-    def at_rev(self) -> dict[PurePosixPath, list[RawClass]]:
-        return self.files | self.then
+    def moved(self, ref: Ref) -> Ref:
+        """`ref`, named at `rev`, with the path that its file has now: a renamed file keeps its structs."""
+        return ref._replace(path=self.renamed.get(ref.path, ref.path))
+
+    def structs_at_rev(self) -> dict[Ref, Struct]:
+        """Each struct of the tree at `rev` by its ref, where each ref names the path that its file has now."""
+        found = (
+            replace(
+                s,
+                ref=self.moved(s.ref),
+                inherited=frozenset((name, self.moved(base)) for name, base in s.inherited),
+                ancestors=frozenset(map(self.moved, s.ancestors)),
+            )
+            for s in self.structs(self.files | self.then).values()
+        )
+        return {s.ref: s for s in found}
 
 
 def score(a: Struct, b: Struct, weight: dict[str, float]) -> tuple[float, frozenset[str]]:

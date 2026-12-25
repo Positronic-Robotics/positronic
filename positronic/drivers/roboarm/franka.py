@@ -3,21 +3,24 @@ import dataclasses
 import functools
 import logging
 import os
+import re
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, wait
-from enum import StrEnum
+from enum import IntEnum, StrEnum, unique
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 
 import pimm
+from pimm.time import EMITTED_WORLD
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault, raise_as_device_fault
+from positronic.drivers.gripper.aperture import GripperMove
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.utils import (
     CommandReceipt,
@@ -31,8 +34,30 @@ from positronic.drivers.utils import (
     log_failure,
 )
 
-from . import BoxSide, GuardReport, MoveHold, RobotStatus, SelfPairDistance, State, command
-from .guard import Guard, GuardSlots, WorkspaceBox, shared_attachments, shared_box, workspace_bounds_meta
+from . import (
+    BoxSide,
+    GuardReport,
+    JointBrakeReport,
+    JointTargetCommands,
+    MoveHold,
+    RobotStatus,
+    SelfPairDistance,
+    State,
+    command,
+)
+from .guard import (
+    Guard,
+    GuardSlots,
+    JointBrakeSlots,
+    WorkspaceBox,
+    range_margin,
+    refuse_box_without_guard,
+    shared_attachments,
+    shared_box,
+    shared_gripper,
+    workspace_bounds_meta,
+)
+from .idle_park import IdleTimer
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -93,6 +118,23 @@ def _read_desk_credentials() -> tuple[str, str]:
     return login, password
 
 
+@unique
+class FrankaFault(IntEnum):
+    """A fault that a Franka arm holds: an error flag of libfranka by its name, or a reflex with no flag."""
+
+    # A fault that names no flag of this enum. The driver log keeps its text.
+    INVALID = 0
+    EMPTY_REFLEX = 1
+    JOINT_REFLEX = 2
+    CARTESIAN_REFLEX = 3
+    JOINT_POSITION_LIMITS_VIOLATION = 4
+    JOINT_VELOCITY_VIOLATION = 5
+    SELF_COLLISION_AVOIDANCE_VIOLATION = 6
+    POWER_LIMIT_VIOLATION = 7
+    TAU_J_RANGE_VIOLATION = 8
+    COMMUNICATION_CONSTRAINTS_VIOLATION = 9
+
+
 class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 7
@@ -100,7 +142,10 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     EE_WRENCH_OFFSET = EE_POSE_OFFSET + 7
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
     GUARD = GuardSlots(STATUS_OFFSET + 1, 7)
-    TOTAL = GUARD.end
+    JOINT_BRAKE = JointBrakeSlots(GUARD.end, 7)
+    # One slot per ``FrankaFault``: float32 holds each count below 2**24.
+    FAULT_COUNTS_OFFSET = JOINT_BRAKE.end
+    TOTAL = FAULT_COUNTS_OFFSET + len(FrankaFault)
 
     def __init__(self):
         super().__init__(shape=(FrankaState.TOTAL,), dtype=np.float32)
@@ -133,7 +178,20 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def guard(self) -> GuardReport | None:
         return FrankaState.GUARD.read(self.array)
 
-    def encode(self, state: pf.State, status: RobotStatus):
+    @property
+    def joint_brake(self) -> JointBrakeReport:
+        return FrankaState.JOINT_BRAKE.read(self.array)
+
+    @property
+    def fault_counts(self) -> np.ndarray:
+        """Per ``FrankaFault``, by its value, how many readings raised it since the connection to the arm."""
+        return self.array[FrankaState.FAULT_COUNTS_OFFSET : FrankaState.TOTAL].astype(np.int64)
+
+    def encode(
+        self, state: pf.State, status: RobotStatus, joint_range: 'sk.JointSpeedLimits', fault_counts: np.ndarray
+    ):
+        """Write ``state`` with ``status`` and ``fault_counts``. The margin of each joint is to the nearer limit of
+        ``joint_range``."""
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
         gripper = _gripper_pose(state.flange_pose)
@@ -141,6 +199,10 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
         self._encode_guard(state)
+        margin = range_margin(np.asarray(state.q), np.asarray(joint_range.lower), np.asarray(joint_range.upper))
+        brake = JointBrakeReport(state.reference_braked_ticks, state.reference_band_clamps, margin)
+        FrankaState.JOINT_BRAKE.write(self.array, brake)
+        self.array[FrankaState.FAULT_COUNTS_OFFSET : FrankaState.TOTAL] = fault_counts
 
     def _encode_guard(self, state: pf.State) -> None:
         """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
@@ -399,14 +461,20 @@ def _arm_fault(st: pf.State) -> str | None:
     return None
 
 
+class _JointTarget(NamedTuple):
+    """The joints that a command asks for, and what holds them short of its pose: the sides of the box, and
+    ``_SELF_COLLISION_BINDINGS``."""
+
+    q: np.ndarray
+    held_by: Set[str]
+
+
 class _Arm(DriverRun[command.CommandType]):
     """The arm the driver drives: the robot handle while the driver has a connection, and the state and moves that
     go with it."""
 
     # A move needs a deadline at all because the robot reports a goal it abandons, but a goal it never
     # converges on stays in flight for as long as the arm is pushed off course.
-    # FR3 joint velocity limits in rad/s, from the bundled ``fr3.urdf``; ``relative_dynamics_factor`` scales them
-    _MAX_JOINT_VELOCITY = np.array([2.62, 2.62, 2.62, 2.62, 5.26, 4.18, 5.26])
     # On top of the travel itself: the robot's controller ramps in and out of its speed cap, and settles late
     _MOVE_GRACE_S = 5.0
     # At least the length of the chain from joint 2, which sits on the joint 1 axis, to the 2F-85 grip point (1.141 m
@@ -422,6 +490,8 @@ class _Arm(DriverRun[command.CommandType]):
     _RECOVERY_DEADLINE_S = 15.0
     # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
     _LOOP_HZ = 1000
+    # The gripper sends at 200 Hz, and a read from another process takes a round trip to the pipe manager.
+    _GRIPPER_READ_PERIOD_S = 0.01
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
     # The goal statuses that end a move, and the answer each gives
     _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
@@ -432,6 +502,7 @@ class _Arm(DriverRun[command.CommandType]):
         self,
         sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
+        gripper_move: pimm.SignalReceiver[GripperMove],
         out: pimm.SignalEmitter[FrankaState],
         dynamics_factor: float,
         should_stop: pimm.SignalReceiver,
@@ -439,11 +510,14 @@ class _Arm(DriverRun[command.CommandType]):
         safe_inputs: _SafeInputs,
         max_reference_speed: float,
         max_gripper_point_speed: float | None,
+        joint_speed_limits: 'sk.JointSpeedLimits',
         holds: pimm.SignalEmitter[MoveHold],
         kinematics_guard: 'Callable[[], sk.Guard] | None',
         at_rest_joint_speed: float,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=self._LOOP_HZ)
+        self._gripper_move = gripper_move
+        self._gripper_read_due_at = 0.0
         self.holds = holds
         self._at_rest_joint_speed = at_rest_joint_speed
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
@@ -465,6 +539,9 @@ class _Arm(DriverRun[command.CommandType]):
         self.safe_inputs = safe_inputs
         self._max_reference_speed = max_reference_speed
         self._max_gripper_point_speed = max_gripper_point_speed
+        # The FR3 joint speed curve: the joint range, and the speed limits, rad/s, that the dynamics factor scales
+        self._joint_speed_limits = joint_speed_limits
+        self._max_joint_speed = np.asarray(joint_speed_limits.max_speed, dtype=np.float64)
         self._refusals = 0
         self._refused = False
         self._quiet_at = 0.0
@@ -485,6 +562,9 @@ class _Arm(DriverRun[command.CommandType]):
         self._lowest_target = np.array([float(c.attrib['soft_lower_limit']) for c in soft_limits]) + margin
         self._highest_target = np.array([float(c.attrib['soft_upper_limit']) for c in soft_limits]) - margin
         self._clamps = 0
+        # Per ``FrankaFault``, the readings that raised it since the connection, and the faults of the last reading.
+        self._fault_counts = np.zeros(len(FrankaFault), dtype=np.int64)
+        self._held_faults: frozenset[FrankaFault] = frozenset()
 
     def __enter__(self) -> '_Arm':
         return self
@@ -512,6 +592,8 @@ class _Arm(DriverRun[command.CommandType]):
         """Drive the arm over ``robot``, a handle already configured."""
         self._robot, self.disconnect_cause = robot, None
         self._holds_committed_target = False
+        self._fault_counts[:] = 0
+        self._held_faults = frozenset()
 
     def disconnect(self, cause: Exception) -> None:
         """Drive the arm no more, for ``cause``, and stream the error that says so."""
@@ -524,14 +606,53 @@ class _Arm(DriverRun[command.CommandType]):
         if self._robot is not None:
             self._robot.stop()
 
+    # The libfranka name of each error flag in ``FrankaFault``, in lower case:
+    # libfranka writes ``tau_J_range_violation``.
+    _FAULT_BY_FLAG = {
+        fault.name.lower(): fault
+        for fault in FrankaFault
+        if fault not in (FrankaFault.INVALID, FrankaFault.EMPTY_REFLEX)
+    }
+
+    @staticmethod
+    def _faults(st: pf.State) -> frozenset[FrankaFault]:
+        """The faults that the arm holds in ``st``. libfranka lists its error flags in brackets, as
+        ``["cartesian_reflex", "joint_reflex"]``; a fault with no flag of ``FrankaFault`` is ``INVALID``."""
+        if (fault := _arm_fault(st)) is None:
+            return frozenset()
+        if fault == EMPTY_REFLEX:
+            return frozenset({FrankaFault.EMPTY_REFLEX})
+        flags = re.findall(r'[A-Za-z][A-Za-z0-9_]*', ' '.join(re.findall(r'\[[^\]]*\]', fault)))
+        faults = frozenset(_Arm._FAULT_BY_FLAG.get(flag.lower(), FrankaFault.INVALID) for flag in flags)
+        return faults or frozenset({FrankaFault.INVALID})
+
     def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
         """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
+        self._report_gripper_move()
         if status is None:
             faulted = self.moves.errored or _arm_fault(st) is not None
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
-        self.state.encode(st, status)
+        faults = self._faults(st)
+        for fault in faults - self._held_faults:
+            self._fault_counts[fault] += 1
+        self._held_faults = faults
+        self.state.encode(st, status, self._joint_speed_limits, self._fault_counts)
         self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
         self.emit_state()
+
+    def _report_gripper_move(self) -> None:
+        """Give each new gripper reading to pf, whose guard holds the fingers at every opening once they stop. A
+        reading that waited while this loop stood still is no news of the fingers."""
+        if self.clock.now() < self._gripper_read_due_at:
+            return
+        self._gripper_read_due_at = self.clock.now() + self._GRIPPER_READ_PERIOD_S
+        message = self._gripper_move.read()
+        if message is None or not message.updated:
+            return
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        if self.clock.now() - message.time[EMITTED_WORLD] / 1e9 < sk.GripperReport.FRESH_S:
+            self.robot.set_gripper_opening(*message.data)
 
     @property
     def rejects_moves(self) -> bool:
@@ -693,15 +814,21 @@ class _Arm(DriverRun[command.CommandType]):
                 )
 
     def command_target(
-        self, target: np.ndarray, mode: command.ControlModeType | None, *, receipt: CommandReceipt | None = None
+        self,
+        target: np.ndarray,
+        mode: command.ControlModeType | None,
+        *,
+        held_by: Set[str] = frozenset(),
+        receipt: CommandReceipt | None = None,
     ) -> None:
         """Put the arm under ``mode`` and publish ``target`` to it, in that order with nothing in between.
 
+        ``held_by`` is that of the ``_JointTarget`` that gave ``target``: the guard counts the command there.
         ``receipt`` is of the command that asked for ``target``; it is applied once the arm takes the target.
         """
         with self.lose_control_on_failure():
             self.robot.set_control_mode(self._to_pf_mode(mode))  # the robot no-ops a mode already running
-            self.robot.set_target_joints(target)
+            self.robot.set_target_joints(target, held_by=set(held_by))
         self._holds_committed_target = True
         if receipt is not None:
             receipt.applied()
@@ -727,11 +854,12 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _travel_s(self, q: np.ndarray, target: np.ndarray, mode: command.ControlModeType | None) -> float:
         """How long the arm may take to reach ``target``, from the speed its dynamics factor allows, and under an
-        ``Impedance`` mode from the reference speed caps too, where they are slower."""
+        ``Impedance`` mode from the travel of the reference too, where it is slower."""
         step = np.abs(target - q)
-        travel = float(np.max(step / (self._MAX_JOINT_VELOCITY * self._dynamics_factor)))
+        travel = float(np.max(step / (self._max_joint_speed * self._dynamics_factor)))
         if isinstance(mode, command.Impedance):
-            reference = float(np.max(step)) / self._max_reference_speed
+            # The speed cap and the joint range brake of the reference, and not the gripper point cap
+            reference = self.robot.reference_travel_s(q, target, self._to_pf_mode(mode))
             if self._max_gripper_point_speed is not None:
                 # The grip point travels at most its reach times the joint path, so the point cap holds it that long.
                 reference += self._GRIP_POINT_REACH_M * float(np.sum(step)) / self._max_gripper_point_speed
@@ -817,10 +945,12 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray,
         mode: command.ControlModeType | None,
         *,
+        held_by: Set[str] = frozenset(),
         at_teardown: bool = False,
         receipt: CommandReceipt | None = None,
     ) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to ``target`` under ``mode``, yielding until it arrives. ``receipt`` is of the call that asked for it.
+        """Travel to ``target`` under ``mode``, yielding until it arrives. ``receipt`` is of the call that asked for it,
+        and ``held_by`` is that of ``command_target``.
 
         ``at_teardown`` is for the move the driver makes on its way out. The stop is already set by then, so
         heeding it would abandon the move before it began, and recovering from a fault cancels the goal.
@@ -829,8 +959,7 @@ class _Arm(DriverRun[command.CommandType]):
         with self.lose_control_on_failure():
             first = self.robot.state()
         self.publish(first, RobotStatus.BUSY)
-
-        deadline = self.clock.now() + self._travel_s(self.state.q, target, mode)
+        start = np.array(first.q, dtype=np.float64)
 
         def expired() -> bool:
             return self.clock.now() >= deadline
@@ -851,7 +980,9 @@ class _Arm(DriverRun[command.CommandType]):
 
         try:
             self.clear_held_fault()
-            self.command_target(target, mode, receipt=receipt)
+            self.command_target(target, mode, held_by=held_by, receipt=receipt)
+            # The first torque loop of a connection reads the joint speed curve of the robot, which the travel takes
+            deadline = self.clock.now() + self._travel_s(start, target, mode)
             settled = yield from self.await_goal(should_stop, pace)
             # The loop exits before it polls again, so a goal that landed as the deadline passed is unseen.
             if settled is MoveStatus.GAVE_UP and expired():
@@ -933,11 +1064,6 @@ class _Arm(DriverRun[command.CommandType]):
             self._clamps = 0
         return clamped
 
-    def _ik(self, pose: geom.Transform3D) -> np.ndarray:
-        """The joints that put ``GRIPPER_SITE`` at ``pose``, within the arm's limits."""
-        flange = pose * _flange_to_gripper().inv
-        return self.robot.inverse_kinematics_with_limits(flange.as_vector(_QUAT))
-
     def _committed_target(self) -> np.ndarray | None:
         """The target that pf committed last, once the arm stands still at it; None while it moves or holds none."""
         if not (self._holds_committed_target and self._goal_settled) or self._read_committed_target is None:
@@ -959,17 +1085,26 @@ class _Arm(DriverRun[command.CommandType]):
         with self.lose_control_on_failure():  # pf reads the robot for it while no control loop runs
             return _gripper_pose(self.robot.forward_kinematics(committed))
 
-    def to_joints(self, cmd: command.CommandType) -> np.ndarray:
+    def to_joints(self, cmd: command.CommandType) -> _JointTarget:
         """The joints ``cmd`` asks for, a margin inside the soft limits, not applied yet.
 
         Solved here so that a malformed command raises before anything changes; ``command_target``
         applies the result.
         """
         self._to_pf_mode(cmd.mode)  # refuses a mode the arm cannot run
-        # The robot raises on a bad target too late to name the command; one velocity limit per joint sets the width.
-        joints = self._MAX_JOINT_VELOCITY.size
-        target = command.joint_target(cmd, joints, self._delta_start_joints, self._delta_start_pose, self._ik)
-        return self._clamp(target)
+        # The robot raises on a bad target too late to name the command; the joints of the model set the width.
+        joints = len(self._joint_names)
+        held_by: Set[str] = frozenset()
+
+        def ik(pose: geom.Transform3D) -> np.ndarray:
+            """The joints that put ``GRIPPER_SITE`` at ``pose``, within the arm's limits."""
+            nonlocal held_by
+            answer = self.robot.solve_pose((pose * _flange_to_gripper().inv).as_vector(_QUAT))
+            held_by = answer.held_by
+            return answer.q
+
+        target = command.joint_target(cmd, joints, self._delta_start_joints, self._delta_start_pose, ik)
+        return _JointTarget(self._clamp(target), held_by)
 
     def sync_move(
         self, call: pimm.calls.Call[command.CommandType, MoveStatus], receipt: CommandReceipt | None = None
@@ -989,7 +1124,8 @@ class _Arm(DriverRun[command.CommandType]):
             call.set_exception(exc if self.connected else device_fault(exc, FaultKind.ARM))
             return
         try:
-            if (settled := (yield from self.move_to(target, cmd.mode, receipt=receipt))) is MoveStatus.GAVE_UP:
+            move = self.move_to(target.q, cmd.mode, held_by=target.held_by, receipt=receipt)
+            if (settled := (yield from move)) is MoveStatus.GAVE_UP:
                 call.set_exception(MoveAbandoned())
             else:
                 call.set_result(settled)
@@ -1083,7 +1219,7 @@ class _Brakes:
         self._clock = clock
         self._after_idle_s = after_idle_s
         self._closed = False
-        self._idle_since = clock.now()
+        self._idle = IdleTimer(clock.now())
 
     def close(self) -> None:
         """Halt the control loop and lock the brakes."""
@@ -1096,7 +1232,7 @@ class _Brakes:
     def record_opened(self) -> None:
         """Record brakes that ``Desk.prepare()`` opened, and count the idle time from now."""
         self._closed = False
-        self._idle_since = self._clock.now()
+        self._idle.commanded(self._clock.now())
 
     @contextlib.contextmanager
     def opened(self) -> Iterator[None]:
@@ -1110,7 +1246,7 @@ class _Brakes:
         try:
             yield
         finally:
-            self._idle_since = self._clock.now()
+            self._idle.commanded(self._clock.now())
 
     def close_if_idle(self, goal: pf.Goal) -> None:
         """Close the brakes once the idle time passes with the arm at rest. A close that fails ends the driver's control
@@ -1122,9 +1258,9 @@ class _Brakes:
         if self._closed or self._session.desk is None or self._after_idle_s is None:
             return
         if goal.status == pf.GoalStatus.IN_FLIGHT:
-            self._idle_since = self._clock.now()
+            self._idle.commanded(self._clock.now())
             return
-        if self._clock.now() - self._idle_since < self._after_idle_s:
+        if not self._idle.due(self._clock.now(), self._after_idle_s):
             return
         logger.info(f'No command and no move for {self._after_idle_s}s, closing the brakes')
         try:
@@ -1214,7 +1350,11 @@ class Robot(pimm.ControlSystem):
             )
         self._ip = ip
         self._relative_dynamics_factor = relative_dynamics_factor
-        self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
+        self.commands = JointTargetCommands(self)
+        # Where the fingers of the gripper on the arm are and go, as `move` of `Robotiq2F` sends it: the box guard holds
+        # them at those openings. Whoever builds the world connects the two. With no link, or no reading for 0.25 s, the
+        # guard holds them at every opening. It matters only with `Guard.gripper_hulls`, which is off by default.
+        self.gripper_move = pimm.ControlSystemReceiver[GripperMove](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         # Answers once the arm takes moves. A failed libfranka call holds an ARM fault on ``state``; a ready call
         # answers with it, and only a recover call reconnects, through Desk.
@@ -1228,7 +1368,7 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # The step a recover call is at. A control box reboot holds one for minutes.
         self.recovery_step = pimm.ControlSystemEmitter[RecoveryStep](self)
-        # What held each sync move that the guard cut short, sent before the move answers BOUNDED.
+        # What held each sync move that ended short of its target, sent before the move answers BOUNDED.
         self.move_holds = pimm.ControlSystemEmitter[MoveHold](self)
         self._load = NO_LOAD if load is None else Load(*load)
         self._collision_coeff = collision_coeff
@@ -1326,7 +1466,7 @@ class Robot(pimm.ControlSystem):
         return sk.load_arm(
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
-            sk.gripper_table('robotiq_2f85'),
+            shared_gripper('robotiq_2f85', guard),
             shared_attachments(guard.attachments),
             gripper_self_pairs=True,
         )
@@ -1338,7 +1478,18 @@ class Robot(pimm.ControlSystem):
             'workspace_bounds': None if box is None else Robot._workspace_bounds(box),
             'clip_joint_targets_self_collision': guard.clip_self_collision,
             'arm_model': Robot._arm_model(guard),
+            # The guard can move a clamped target along a side, and that slide keeps the margin of the clamp
+            'joint_limit_margin': _Arm._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD,
         }
+
+    @functools.cached_property
+    def _joint_speed_limits(self) -> 'sk.JointSpeedLimits':
+        """The FR3 joint speed curve: the speed limit of each joint, and how it falls near the joint range."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        joint_speed = sk.arm_table('fr3').joint_speed
+        assert joint_speed is not None, 'the FR3 table of shared-kinematics has no joint speed curve'
+        return joint_speed.limits()
 
     @functools.cached_property
     def _robot(self) -> pf.Robot:
@@ -1347,6 +1498,8 @@ class Robot(pimm.ControlSystem):
             self._ip,
             realtime_config=pf.RealtimeConfig.Ignore,
             relative_dynamics_factor=self._relative_dynamics_factor,
+            # The joint range brake of the torque loop reference, at pf's share of the FR3 speed curve near a limit
+            joint_speed_limits=self._joint_speed_limits,
             **({} if self._guard is None else self._guard_arguments(self._guard, self._box)),
         )
 
@@ -1360,6 +1513,7 @@ class Robot(pimm.ControlSystem):
         return _Arm(
             self.sync_move,
             self.commands,
+            self.gripper_move,
             self.state,
             self._relative_dynamics_factor,
             should_stop,
@@ -1367,6 +1521,7 @@ class Robot(pimm.ControlSystem):
             safe_inputs,
             self._max_reference_speed,
             self._max_gripper_point_speed,
+            self._joint_speed_limits,
             self.move_holds,
             None if self._guard is None else functools.cache(functools.partial(self._kinematics_guard, self._guard)),
             self._at_rest_joint_speed,
@@ -1411,6 +1566,7 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.MAX_REFERENCE_SPEED: self._max_reference_speed,
             roboarm_keys.MAX_GRIPPER_POINT_SPEED: self._max_gripper_point_speed,
             roboarm_keys.CLIP_SELF_COLLISION: guard is not None and guard.clip_self_collision,
+            roboarm_keys.GRIPPER_HULLS: guard is not None and guard.gripper_hulls,
             roboarm_keys.ATTACHMENTS: [] if guard is None else [dataclasses.asdict(a) for a in guard.attachments],
         }
         if bounds is not None:
@@ -1423,8 +1579,7 @@ class Robot(pimm.ControlSystem):
         """Give the arm the box of ``call``, send the box on ``arm_meta``, and answer its hash, or None for no box."""
         box = call.request
         with pimm.calls.raise_to(call):
-            if box is not None and self._guard is None:
-                raise ValueError('a workspace box needs a guard in the arm config')
+            refuse_box_without_guard(box, self._guard)
             if not arm.connected:
                 raise arm.no_connection_fault()
             arm.robot.set_workspace_bounds(None if box is None else self._workspace_bounds(box))
@@ -1716,8 +1871,7 @@ class Robot(pimm.ControlSystem):
         if control_calls_due and (asked_to_recover := list(self.recover.incoming())):
             self._recover(session, arm, brakes, asked_to_recover)
 
-    @staticmethod
-    def _serve_next_request(arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
+    def _serve_next_request(self, arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
         """Make the move that the next request asks for. With no request, close the brakes once the arm is idle."""
         asked, receipt = arm.next_request()
         if isinstance(asked, pimm.calls.Call):
@@ -1725,7 +1879,9 @@ class Robot(pimm.ControlSystem):
                 yield from arm.sync_move(asked, receipt)
         elif asked is not None:
             with brakes.opened(), log_failure(asked):
-                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+                target = arm.to_joints(asked)
+                arm.command_target(target.q, asked.mode, held_by=target.held_by, receipt=receipt)
+                self.commands.report(target.q, receipt)
         else:
             brakes.close_if_idle(goal)
 

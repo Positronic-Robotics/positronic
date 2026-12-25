@@ -18,6 +18,7 @@ import pos3
 import pyarrow as pa
 import pyarrow.parquet as pq
 import tqdm
+from eval_vocabulary.episode import SIGNAL_FILE_SUFFIX
 
 from positronic.dataset.dataset import Dataset
 from positronic.dataset.episode import META_CREATED_TS_NS, META_UID
@@ -26,6 +27,7 @@ from positronic.dataset.remote import RemoteDataset
 from positronic.dataset.signal import SupportsEncodedRepresentation
 from positronic.dataset.vector import parquet_write_options
 from positronic.dataset.video import VIDEO_ENCODING_V1, VIDEO_ENCODING_V2
+from positronic.keys import FRAMES_INDEX_SUFFIX
 
 
 def migrate_dataset(source: Dataset, dest_path: str, profile=None) -> int:
@@ -106,7 +108,9 @@ def _write_video(chunks: Iterator[bytes], episode_path: Path, signal_name: str) 
     arrow_size = struct.unpack('<Q', read_bytes(8))[0]
     frames_table = pa.ipc.open_stream(read_bytes(arrow_size)).read_all()
     pq.write_table(
-        frames_table, episode_path / f'{signal_name}.frames.parquet', **parquet_write_options(frames_table.schema)
+        frames_table,
+        episode_path / f'{signal_name}{FRAMES_INDEX_SUFFIX}{SIGNAL_FILE_SUFFIX}',
+        **parquet_write_options(frames_table.schema),
     )
 
 

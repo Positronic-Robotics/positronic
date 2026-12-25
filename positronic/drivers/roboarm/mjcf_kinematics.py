@@ -1,6 +1,7 @@
 """FK, IK and a damped least squares follow of an arm on its vendored MJCF, at ``GRIPPER_SITE``, in the arm-base
 frame."""
 
+import functools
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 
@@ -36,8 +37,14 @@ CHECK_STEPS = 4
 class MjcfKinematics:
     """FK/IK on the MJCF file at ``mjcf_path`` at ``GRIPPER_SITE``, over ``joint_names``, in the arm-base frame."""
 
+    @staticmethod
+    @functools.cache
+    def compiled(mjcf_path: Path) -> mj.MjModel:
+        """The model of ``mjcf_path``, compiled once and shared: read it, and copy it to change it."""
+        return mj.MjModel.from_xml_path(str(mjcf_path))
+
     def __init__(self, mjcf_path: Path, joint_names: Sequence[str]):
-        self._model = mj.MjModel.from_xml_path(str(mjcf_path))
+        self._model = self.compiled(mjcf_path)
         self._data = mj.MjData(self._model)
         self._search_data = mj.MjData(self._model)  # the data of `ik_steps`, which keeps its state between its steps
         self._site_id = mj.mj_name2id(self._model, mj.mjtObj.mjOBJ_SITE, GRIPPER_SITE)

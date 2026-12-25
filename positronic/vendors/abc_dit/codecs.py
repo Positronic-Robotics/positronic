@@ -12,8 +12,11 @@ from positronic_model_server.serialization import check_int_range
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
+from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
+from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import abc_dit
 
@@ -28,26 +31,6 @@ CHUNK_LENGTH = 30
 # The longest action prefix that `abc_dit_xl_200k_model.pt` trained on. Its sidecar records `max_action_prefix` 8, which
 # ABC's training samples as an exclusive bound.
 MAX_PREFIX_LENGTH = 7
-
-
-@dataclass(frozen=True)
-class CropBox:
-    """A box in fractions of a frame's width and height: 0 is the left or top edge, 1 the right or bottom edge."""
-
-    left: float
-    top: float
-    right: float
-    bottom: float
-
-    def __post_init__(self):
-        if not (0.0 <= self.left < self.right <= 1.0 and 0.0 <= self.top < self.bottom <= 1.0):
-            raise ValueError(f'A crop box must lie inside the frame and hold an area, got {self}')
-
-    def crop(self, frame: np.ndarray) -> np.ndarray:
-        height, width = frame.shape[:2]
-        rows = slice(round(self.top * height), round(self.bottom * height))
-        columns = slice(round(self.left * width), round(self.right * width))
-        return frame[rows, columns]
 
 
 FULL_FRAME = CropBox(0.0, 0.0, 1.0, 1.0)
@@ -86,6 +69,7 @@ class AbcObservationCodec(Codec):
     reads. ``prompts`` maps a task instruction to the prompt that the checkpoint trained under, after
     ``prompt_prefix``, and an instruction it does not hold is refused. With
     ``action_prefix``, each request also carries ABC's prefix length and the number of actions the client plays.
+    ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -118,7 +102,7 @@ class AbcObservationCodec(Codec):
         frame = image.transform_frame(box.crop(frame), width, height, mode=image.ResizeMode.PAD)
         return np.ascontiguousarray(frame.transpose(2, 0, 1))
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, inputs: Obs) -> dict[str, Any]:
         task = inputs.get(keys.TASK, '')
         if task not in self._prompts:
             raise ValueError(f'The checkpoint has no prompt for the task {task!r}; it knows {sorted(self._prompts)}')
@@ -143,6 +127,7 @@ class AbcObservationCodec(Codec):
             PROMPT_PREFIX_META: self._prompt_prefix,
             PROMPTS_META: dict(self._prompts),
             PREFIX_LENGTH_META: 0 if prefix is None else prefix.length,
+            **observations_entry(self._cameras.values()),
         }
 
 

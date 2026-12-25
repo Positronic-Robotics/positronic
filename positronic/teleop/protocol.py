@@ -19,8 +19,10 @@ from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_in
 from positronic_model_server.spec import NAME, VERSION
 
 from positronic import geom, keys
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec
 from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.dagger import HOLD
 from positronic.policy.keys import ANSWER
 from positronic.utils import check_finite_positive, check_positive_int
 
@@ -33,6 +35,8 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+# The joint positions of an arm in radians, a field of each arm that a leader arm drives, named by `keys.arm_channel`.
+JOINTS = 'joints'
 # The force and the torque on the gripper of each arm that its driver estimates, named by `keys.arm_channel`.
 EE_WRENCH = 'ee_wrench'
 # The `RobotStatus` value of each arm, named by `keys.arm_channel`.
@@ -42,16 +46,16 @@ TAKEOVER = 'takeover'
 
 
 class HelpFields(Codec):
-    """Put the help request that waits in the frame request, and the answer press of a frame element in the commands.
-    A run with no selector sends no request, and a frame element with no press gives no answer."""
+    """Put the help request that waits in the frame request, and the answer press and the hold mark of a frame element
+    in the commands. A run with no selector sends no request, and a frame element with no press gives no answer."""
 
     WIRE_NAME = 'teleop_help_fields'
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> dict:
         return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
 
     def _decode_single(self, data: dict) -> dict:
-        return {ANSWER: data[ANSWER]} if ANSWER in data else {}
+        return {field: data[field] for field in (ANSWER, HOLD) if field in data}
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
@@ -67,14 +71,27 @@ class Arms(Enum):
 
     def arm_fields(self) -> tuple[str, ...]:
         """The fields of a frame request that carry the state of the arms."""
-        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, EE_WRENCH, STATUS))
+        return tuple(
+            keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, JOINTS, EE_WRENCH, STATUS)
+        )
+
+
+class TeleopInput(Enum):
+    """What the teleoperator drives the arms with."""
+
+    # The controllers of the headset
+    HEADSET = 'headset'
+    # Leader arms (`positronic.teleop.leader`)
+    LEADERS = 'leaders'
 
 
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.
 VIEW_SIZE = (640, 480)
 
-# The port of the sessions of a teleop service on a host and a port. The WebXR page is on 5005 and the window on 5006.
+# The port of the sessions of a teleop service on a host and a port. The WebXR page is on 5005.
 DEFAULT_PORT = 5007
+# The port of the window of the teleop service on the loopback address. It also takes the stereo pairs of the run.
+WINDOW_PORT = 5006
 
 
 def default_socket_path() -> Path:
@@ -105,6 +122,13 @@ class SessionParams:
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     With ``takeover``, A switches all arms between a model and the operator. Tracking loss stops the trial.
+    ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
+    session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
+    ``remote`` says that the teleoperator is away from the computer of the service, so no notice shows there.
+    With ``tool_rotation``, while the headset shows the wrist camera of an arm, a turn of the hand turns that arm's
+    gripper about its own axes (`Tracker`). ``None`` takes the ``tool_rotation`` of the service.
+    ``teleop_input`` names the input that drives the arms, by its ``TeleopInput`` name. ``None`` is the input of the
+    service.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -116,6 +140,10 @@ class SessionParams:
     video_fps: int = 30
     hand_cutoff_hz: float | None = None
     takeover: bool = False
+    stereo_camera: str | None = None
+    remote: bool = False
+    tool_rotation: bool | None = None
+    teleop_input: TeleopInput | None = None
 
     def __post_init__(self) -> None:
         if self.operator_position is not None and not isinstance(self.operator_position, OperatorPosition):
@@ -127,6 +155,13 @@ class SessionParams:
             raise ValueError(f'arms must be one of {", ".join(Arms.__members__)}, got {self.arms!r}')
         if not isinstance(self.takeover, bool):
             raise ValueError(f'takeover must be a boolean, got {self.takeover!r}')
+        if not isinstance(self.remote, bool):
+            raise ValueError(f'remote must be a boolean, got {self.remote!r}')
+        if self.tool_rotation is not None and not isinstance(self.tool_rotation, bool):
+            raise ValueError(f'tool_rotation must be a boolean or null, got {self.tool_rotation!r}')
+        if self.teleop_input is not None and not isinstance(self.teleop_input, TeleopInput):
+            names = ', '.join(TeleopInput.__members__)
+            raise ValueError(f'teleop_input must be one of {names}, or null, got {self.teleop_input!r}')
         if self.takeover and self.operator_position is None:
             raise ValueError('takeover requires a clutch (no UMI mode)')
         check_int_range(self.jpeg_quality, 0, 100, 'jpeg_quality')
@@ -137,19 +172,20 @@ class SessionParams:
             check_finite_positive(self.hand_cutoff_hz, 'hand_cutoff_hz')
         if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):
             raise ValueError(f'a camera name must not be a field of a frame request, got {sorted(fields)}')
-        if self.headset_camera is not None and self.headset_camera not in self.cameras:
-            raise ValueError(
-                f'headset_camera must be one of the cameras {list(self.cameras)}, got {self.headset_camera!r}'
-            )
+        for name, camera in (('headset_camera', self.headset_camera), ('stereo_camera', self.stereo_camera)):
+            if camera is not None and camera not in self.cameras:
+                raise ValueError(f'{name} must be one of the cameras {list(self.cameras)}, got {camera!r}')
 
     @classmethod
     def from_json(cls, operator_position: Any, arms: Any, cameras: Any, **params: Any) -> SessionParams:
-        """The parameters that the JSON values of a session name. Raise for a name that is no ``OperatorPosition`` or
-        no ``Arms``."""
+        """The parameters that the JSON values of a session name. Raise for a name that is no ``OperatorPosition``, no
+        ``Arms`` or no ``TeleopInput``."""
         if isinstance(operator_position, str):
             operator_position = OperatorPosition.__members__.get(operator_position, operator_position)
         if isinstance(arms, str):
             arms = Arms.__members__.get(arms, arms)
+        if isinstance(teleop_input := params.get('teleop_input'), str):
+            params['teleop_input'] = TeleopInput.__members__.get(teleop_input, teleop_input)
         return cls(operator_position, arms, camera_names(cameras), **params)
 
     def to_json(self) -> dict[str, Any]:

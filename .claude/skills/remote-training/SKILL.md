@@ -16,8 +16,10 @@ the repo root. The full reference is `workflows/nebius/README.md`.
 
 ## Vendor tokens
 
-Every script takes a `<vendor>` positional that selects the container image and `uv`
-extra. Supported: `lerobot_0_3_3` (ACT), `lerobot` (SmolVLA), `openpi`, `gr00t`.
+`convert.sh`, `train.sh`, `serve.sh` and `e2e.sh` take a `<vendor>` positional that selects
+the container image and the Python environment. All four support `lerobot_0_3_3` (ACT),
+`lerobot` (SmolVLA), `openpi` and `gr00t`. `train.sh` also takes `dreamzero`, and `serve.sh`
+also takes `molmoact2`.
 
 | Vendor | Image | Train/serve hardware |
 |--------|-------|----------------------|
@@ -27,8 +29,9 @@ extra. Supported: `lerobot_0_3_3` (ACT), `lerobot` (SmolVLA), `openpi`, `gr00t`.
 | `gr00t` | `positro/gr00t:latest` | H100 |
 
 Conversion always runs on CPU (`cpu-e2`, `8vcpu-32gb`); train/serve on
-`gpu-h100-sxm` (`1gpu-16vcpu-200gb`). `openpi`/`gr00t` re-use the `lerobot_0_3_3`
-converter with their own codec namespace.
+`gpu-h100-sxm` (`1gpu-16vcpu-200gb`). `openpi` and `gr00t` re-use the `lerobot_0_3_3`
+converter: `openpi` with its own codecs, `gr00t` with a training recipe from
+`positronic/vendors/gr00t/recipes.py`.
 
 ## S3 Convention
 
@@ -68,7 +71,8 @@ config in the codebase:
   `positronic/vendors/<vendor>/server.py` — the named configs (e.g. `phail`,
   `sim_stack`) set `checkpoints_dir=` to the path currently in use. Read those
   for the live values rather than relying on a checkpoint path memorized
-  anywhere.
+  anywhere. The `gr00t` server is `positronic/vendors/gr00t/serving/server.py`; its
+  configs serve the published checkpoint unless `--model.model_source` names another.
 
 To discover what physically exists, `aws s3 ls` under the convention above; to
 learn what produced a given checkpoint, read its `run_metadata_*.yaml` (see
@@ -91,16 +95,16 @@ running the **old** `:latest` image — the change silently won't take effect.
 
 | Image | Source | Used For |
 |-------|--------|----------|
-| `positro/positronic` | `positronic/docker/` | Conversion, lerobot / SmolVLA train+serve |
-| `positro/openpi` | `positronic/docker/` (depends on `positro/openpi-base`) | OpenPI train+serve, openpi stats |
-| `positro/gr00t` | `positronic/docker/` (depends on `positro/gr00t-base`) | GR00T train+serve |
+| `positro/positronic` | `docker/` | Conversion, lerobot / SmolVLA train+serve |
+| `positro/openpi` | `docker/` (depends on `positro/openpi-base`) | OpenPI train+serve, openpi stats |
+| `positro/gr00t` | `docker/` (depends on `positro/gr00t-base`) | GR00T train+serve |
 
 ```bash
 cd docker
 make push-training  # positro/positronic
 make push-openpi    # positro/openpi, on positro/openpi-base at OPENPI_REF
 make push-groot     # positro/gr00t (rebuild positro/gr00t-base first if ../gr00t changed)
-make push           # all images
+make push           # training, openpi, groot, dreamzero and robolab images
 ```
 
 An openpi fork commit reaches `positro/openpi` when `OPENPI_REF` in `docker/Makefile` names it: CI
@@ -112,8 +116,8 @@ then `cd ../positronic/docker && make push-groot`. See `docker/CONTEXTS.md`.
 The pipeline reads credentials from Nebius MysteryBox secrets and uses a shared
 filesystem for `uv`/HF/openpi caches. This is already provisioned for the
 Positronic-internal project. To (re)create it for a different project, follow
-"One-time setup" in `workflows/nebius/README.md` (five MysteryBox secrets +
-one `network_ssd` filesystem).
+"One-time setup" (the MysteryBox secrets) and "Shared cache filesystem" (one
+`network_ssd` filesystem) in `workflows/nebius/README.md`.
 
 Defaults point at the Positronic-internal project; override via env when needed:
 
@@ -124,7 +128,7 @@ Defaults point at the Positronic-internal project; override via env when needed:
 | `WANDB_SECRET` | `positronic-serverless-wandb-api-key` | MysteryBox name for WandB key. Set empty to disable wandb. |
 | `NEBIUS_AUTH_TOKEN_SECRET` | `positronic-serverless-inference-token` | MysteryBox name (payload key `AUTH_TOKEN`) for the token gating served endpoints. No open-endpoint mode. |
 | `NEBIUS_CACHE_FS` | none, required | Shared cache filesystem **ID** (mounted RW at `/cache`) |
-| `POSITRONIC_STORE_ENDPOINT` | none, required by `train.sh`, `serve.sh` and `eval.sh` | Endpoint of the checkpoint store (`s3://store@...`) |
+| `POSITRONIC_STORE_ENDPOINT` | none, required by `train.sh`, `serve.sh`, `eval.sh` and `e2e.sh` | Endpoint of the checkpoint store (`s3://store@...`) |
 
 ## Pipeline
 
@@ -145,10 +149,17 @@ bash workflows/nebius/convert.sh openpi \
   --dataset.codec=@positronic.vendors.openpi.codecs.ee \
   --output_dir=s3://interim/sim_stack/openpi/ee/
 # → also submits openpi-stats-* ; note the printed --stats_path=<...>/stats/assets/
+
+# GR00T takes a training recipe in place of a codec
+bash workflows/nebius/convert.sh gr00t \
+  --dataset=@positronic.cfg.ds.transform \
+  --dataset.base=@positronic.cfg.ds.sim.sim_stack_cubes \
+  --dataset.transforms='["@positronic.vendors.gr00t.recipes.droid"]' \
+  --output_dir=s3://interim/sim_stack/gr00t/droid/
 ```
 
-Default codecs: gr00t `ee_rot6d`, lerobot `ee`, openpi `ee`,
-lerobot_0_3_3 `ee`.
+The usual codec for `lerobot_0_3_3`, `lerobot` and `openpi` is `ee`. The usual recipe for
+`gr00t` is `droid`.
 
 ### 2. Train
 
@@ -157,11 +168,12 @@ dataset bucket is mounted read-only via Mountpoint-S3 at `/mnt/input` for
 `lerobot_0_3_3`; other vendors stream via `pos3` from the `s3://` path directly.
 `--output_dir` / `--output_path` stays an `s3://` URL (handled by `pos3`).
 
-Read each vendor's `positronic/vendors/<vendor>/train.py` docstring for its exact
-flags. `--resume=true` resumes an interrupted run.
+Read each vendor's `positronic/vendors/<vendor>/train.py` for its exact flags.
+`--resume=true` resumes an interrupted run. `lerobot` (SmolVLA) takes a training mode
+before the flags: `train.sh lerobot expert_only ...` or `train.sh lerobot full_finetune ...`.
 
 ```bash
-# ACT / SmolVLA
+# ACT
 bash workflows/nebius/train.sh lerobot_0_3_3 \
   --input_path=s3://interim/sim_stack/lerobot/ee/ \
   --exp_name=act_sim_stack_v1 \
@@ -184,8 +196,10 @@ The first job after a dependency change pays the full `uv`/HF cold-download
 ### 3. Serve a Checkpoint
 
 `serve.sh <vendor> <unique-endpoint-name> [server args...]` creates an Endpoint
-on H100 port 8000, blocks until Nebius allocates its managed `https://` URL, and
-prints a banner containing `Endpoint URL:  https://<managed-url>`, the endpoint
+on H100 that serves the websocket wire on port 8000 and the gRPC wire on port 9000
+(`NEBIUS_GRPC_PORT=` serves the websocket wire alone). It blocks until Nebius
+allocates a managed `https://` URL for each port, and prints a banner containing
+`Endpoint URL:  https://<managed-url>` (the websocket wire), the gRPC host, the endpoint
 ID/name, and the teardown command. The container then takes ~10–15 min more
 to `uv sync` and load the model. There is no public IP and no open mode: the
 server rejects anything without `Authorization: Bearer $AUTH_TOKEN`.
@@ -207,8 +221,8 @@ bash workflows/nebius/serve.sh openpi pi-server ee \
   --model.checkpoints_dir=<ckpt-dir> \
   --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame
 
-bash workflows/nebius/serve.sh gr00t groot-server ee_rot6d \
-  --model.checkpoints_dir=<ckpt-dir>
+bash workflows/nebius/serve.sh gr00t groot-server droid \
+  --model.model_source=<ckpt-dir>
 ```
 
 Load the token once per shell, then sanity-check the endpoint once warm:
@@ -234,14 +248,15 @@ To pause and keep the URL: `nebius ai endpoint stop <id>` (`start` resumes).
 
 ### 4. Run Inference Client
 
-`serve.sh` prints the managed URL in its banner. To read it again later (by
-endpoint name):
+`serve.sh` prints the managed URLs in its banner. To read the websocket URL again later
+(by endpoint name):
 
 ```bash
-nebius ai endpoint list --parent-id "$NEBIUS_PARENT_ID" --format json \
+source workflows/nebius/common.sh   # sets PARENT_ID
+nebius ai endpoint list --parent-id "$PARENT_ID" --format json \
   | jq -r --arg n "<endpoint-name>" \
     '.items[] | select(.metadata.name==$n)
-     | .status.public_endpoints[] | select(startswith("https://"))'
+     | .status.public_endpoints[] | select(startswith("https://port8000-"))'
 ```
 
 Point `positronic eval run` at it; `.authed_remote` sends `AUTH_TOKEN`
@@ -256,9 +271,9 @@ uv run --locked positronic eval run --eval=.sim.positronic.stack_cubes \
 View results locally (top-level dir compares multiple runs):
 
 ```bash
-uv run --locked python -m positronic.cfg.analysis sim \
+uv run --locked python -m positronic.cfg.analysis stacking \
   --dataset.base.path=s3://store@inference/sim_stack_validation/<run_name> --reset_cache --https
-# http://localhost:5001
+# https://localhost:5001
 ```
 
 ## Serving locally (desktop / notebook)
@@ -274,9 +289,10 @@ H100 (use the Nebius pipeline above).
 Run from `docker/`. Set `CACHE_ROOT=/home/<user>` when targeting a remote
 context from a Mac (the `${HOME}` volume path differs). `--service-ports`
 exposes the WebSocket API on port 8000. Servers take a subcommand: a pipeline
-name (`ee`, `ee_rot6d`, …) with a custom
+name (`ee`, `joints`, …) with a custom
 `--model.checkpoints_dir`, or a named preset (`phail`, `sim_stack`, …)
 that already has one bound — check the vendor's `server.py` for both lists.
+`groot-server` takes `droid`, `droid_three_cameras` or `droid_rtc`, with `--model.model_source`.
 
 ```bash
 # Named preset (desktop)
@@ -288,9 +304,9 @@ CACHE_ROOT=/home/<user> docker --context desktop compose run --rm --pull always 
   --service-ports lerobot-server ee --model.checkpoints_dir=<ckpt-dir> \
   --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame
 
-# GR00T inference — codec subcommand required
+# GR00T inference — subcommand required
 CACHE_ROOT=/home/<user> docker --context notebook compose run --rm --pull always \
-  --service-ports groot-server ee_rot6d --model.checkpoints_dir=<ckpt-dir>
+  --service-ports groot-server droid --model.model_source=<ckpt-dir>
 ```
 
 Run detached with `-d` for a background server; `docker --context <ctx> ps` /
@@ -309,8 +325,8 @@ on a port conflict, `docker --context <ctx> ps -a | grep -E "server"` then
 
 ## End-to-End Validation
 
-`e2e.sh` runs the whole pipeline for one vendor (convert → train 200 steps → serve
-→ `/api/v1/keepalive` smoke → teardown), polling Nebius and printing a per-stage
+`e2e.sh` runs the whole pipeline for one vendor (convert → a short train → serve
+→ `/api/v1/keepalive` and the served-endpoint tests → teardown), polling Nebius and printing a per-stage
 status line. ~$2–5 per run. Use it to verify a vendor still works after an
 image/dependency/script change.
 
@@ -347,21 +363,23 @@ resubmit it via the matching `workflows/nebius/*.sh` wrapper (set
 
 For inference runs, each episode also has a `static.json` alongside the recorded
 data; the eval viewer in [4. Run Inference Client](#4-run-inference-client)
-(`positronic.cfg.analysis sim --dataset.base.path=…`) renders these for inspection
+(`positronic.cfg.analysis stacking --dataset.base.path=…`) renders these for inspection
 and side-by-side comparison of multiple runs.
 
 ## Monitoring Jobs & Endpoints
 
 ```bash
+source workflows/nebius/common.sh              # sets PARENT_ID
+
 # Jobs
 nebius ai job get  <aijob-id>                 # state: PROVISIONING/STARTING/RUNNING/COMPLETED/FAILED
 nebius ai job logs <aijob-id> --follow
-nebius ai job list --parent-id "$NEBIUS_PARENT_ID" --format json | jq '.items[].metadata.name'
+nebius ai job list --parent-id "$PARENT_ID" --format json | jq '.items[].metadata.name'
 
 # Endpoints
 nebius ai endpoint get  <endpoint-id>
 nebius ai endpoint logs <endpoint-id> --follow   # wait for "INFO Started server process"
-nebius ai endpoint list --parent-id "$NEBIUS_PARENT_ID" --format json
+nebius ai endpoint list --parent-id "$PARENT_ID" --format json
 ```
 
 The `create` call streams the job ID and ready-to-paste follow-up commands.

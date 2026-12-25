@@ -31,6 +31,7 @@ from isaaclab.utils.math import (  # pyright: ignore[reportMissingImports]
 )
 from task_catalog import camera_sets
 
+from robolab.core.utils.isaaclab_compat import as_torch, quat_wxyz_to_isaaclab  # pyright: ignore[reportMissingImports]
 from robolab.registrations.droid import camera_presets  # pyright: ignore[reportMissingImports]
 from robolab.registrations.droid.auto_env_registrations_jointpos import (  # pyright: ignore[reportMissingImports]
     auto_register_droid_envs,
@@ -86,9 +87,10 @@ class DroidEnv(RobolabEnv):
         self._body_idx = robot.data.body_names.index('base_link')  # the Robotiq gripper mount flange
         self._link0_idx = robot.data.body_names.index('panda_link0')
         self._eef_frame_idx = self._env.scene['frames'].data.target_frame_names.index('eef_frame')
-        # One row per slot: isaaclab's quat ops require both operands to share a shape.
-        self._eef_offset_rot = torch.tensor(
-            [EEF_OFFSET_ROT] * self._num_envs, dtype=torch.float32, device=self._env.device
+        # One row per slot: isaaclab's quat ops require both operands to share a shape. RoboLab gives the offset as
+        # wxyz, and the quat ops take Isaac Lab's own order.
+        self._eef_offset_rot = quat_wxyz_to_isaaclab(
+            torch.tensor([EEF_OFFSET_ROT] * self._num_envs, dtype=torch.float32, device=self._env.device)
         )
         self._grip = torch.zeros(self._num_envs, dtype=torch.float32, device=self._env.device)
         (self._gripper,) = self._env_cfg.contact_gripper
@@ -136,7 +138,7 @@ class DroidEnv(RobolabEnv):
         # The eef pose is reported in the control frame Cartesian commands arrive in (``eef_frame``: env-local
         # position, world quat wxyz), so the observed and commanded pose share a frame. The proprio group has
         # no joint velocities, so they read straight from the articulation.
-        joint_vel = self._robot.data.joint_vel[:, self._joint_ids].cpu().numpy()
+        joint_vel = as_torch(self._robot.data.joint_vel)[:, self._joint_ids].cpu().numpy()
         return [
             {
                 protocol.OBS_JOINT_POS: proprio['arm_joint_pos'][slot].cpu().numpy(),
@@ -205,8 +207,9 @@ class DroidEnv(RobolabEnv):
         translation is zero). The flange-to-base_link transform comes from the measured joints and base_link pose.
         """
         robot = self._robot
-        link0_pos_w = robot.data.body_pos_w[:, self._link0_idx]
-        link0_quat_w = robot.data.body_quat_w[:, self._link0_idx]
+        body_pos_w, body_quat_w = as_torch(robot.data.body_pos_w), as_torch(robot.data.body_quat_w)
+        link0_pos_w = body_pos_w[:, self._link0_idx]
+        link0_quat_w = body_quat_w[:, self._link0_idx]
         target = self._link0_poses(
             link0_pos_w,
             link0_quat_w,
@@ -214,13 +217,10 @@ class DroidEnv(RobolabEnv):
             quat_mul(target_quat, quat_inv(self._eef_offset_rot)),
         )
         measured = self._link0_poses(
-            link0_pos_w,
-            link0_quat_w,
-            robot.data.body_pos_w[:, self._body_idx],
-            robot.data.body_quat_w[:, self._body_idx],
+            link0_pos_w, link0_quat_w, body_pos_w[:, self._body_idx], body_quat_w[:, self._body_idx]
         )
         joint_pos = self._measured_q().double().cpu().numpy()
-        limits = robot.data.joint_pos_limits[:, self._joint_ids].double().cpu().numpy()
+        limits = as_torch(robot.data.joint_pos_limits)[:, self._joint_ids].double().cpu().numpy()
         targets = []
         for slot in slots:
             flange_to_tool = np.linalg.inv(pose_ik.panda_flange(joint_pos[slot])) @ measured[slot]
@@ -250,10 +250,10 @@ class DroidEnv(RobolabEnv):
 
     def _eef_pose(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Every slot's measured eef control-frame pose: env-local position ``(num_envs, 3)``, world-frame
-        quat wxyz ``(num_envs, 4)``."""
+        quat ``(num_envs, 4)`` in Isaac Lab's order."""
         frames = self._env.scene['frames'].data
-        pos = frames.target_pos_w[:, self._eef_frame_idx] - self._env.scene.env_origins
-        return pos, frames.target_quat_w[:, self._eef_frame_idx]
+        pos = as_torch(frames.target_pos_w)[:, self._eef_frame_idx] - self._env.scene.env_origins
+        return pos, as_torch(frames.target_quat_w)[:, self._eef_frame_idx]
 
     def _wire_pose(self, vec: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """One slot's flat ``[translation(3), rotation_matrix(9)]`` wire pose as ``(pos (3,), quat (4,))``."""

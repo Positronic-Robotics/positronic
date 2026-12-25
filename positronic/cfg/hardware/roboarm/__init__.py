@@ -1,23 +1,28 @@
 import dataclasses
+from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
 import numpy as np
 
 import positronic.cfg.hardware.motors
-from positronic import geom
+from positronic import geom, keys
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import BoxSide, command
 from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 from positronic.drivers.roboarm.motion import Motion
+from positronic.drivers.roboarm.trossen import heat as trossen_heat
+from positronic.drivers.roboarm.trossen import pace as trossen_pace_limits
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
+    from positronic.drivers.roboarm.trossen.leader import TrossenLeader
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
+    from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 
@@ -70,6 +75,38 @@ YAM_WRIST_CAMERA_BRACKET = Attachment(
     a=(-0.066, 0.0, -0.031),
     b=(-0.035, 0.0, -0.008),
     radius=0.016,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
+# A RealSense D405 on I2RT's D405 bracket for the linear_4310 gripper, at I2RT's CAD pose: the capsules hold the
+# collision boxes of the camera and of the bracket in the Menagerie YAM model. They pair as the ZED X One parts do.
+YAM_D405_WRIST_CAMERA = Attachment(
+    name='wrist_camera',
+    mount_type='d405',
+    link='link6',
+    a=(-0.075, -0.012, -0.066),
+    b=(-0.075, 0.030, -0.066),
+    radius=0.025,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
+YAM_D405_WRIST_CAMERA_BRACKET = Attachment(
+    name='wrist_camera_bracket',
+    mount_type='d405',
+    link='link6',
+    a=(-0.079, -0.018, -0.050),
+    b=(-0.079, 0.020, -0.050),
+    radius=0.025,
+    self_clearance=0.005,
+    pairs_with=('base', 'link1', 'link2'),
+)
+YAM_D405_WRIST_CAMERA_BRACKET_BASE = Attachment(
+    name='wrist_camera_bracket_base',
+    mount_type='d405',
+    link='link6',
+    a=(-0.041, -0.023, -0.042),
+    b=(-0.041, 0.023, -0.042),
+    radius=0.019,
     self_clearance=0.005,
     pairs_with=('base', 'link1', 'link2'),
 )
@@ -176,6 +213,15 @@ def trossen(ip: str, home_joints: list[float], guard: Guard | None = None, base_
     return Robot(ip, home_joints, base_pose=base_pose, guard=guard)
 
 
+# TODO: Check on the bench which leader stands at the left arm, and which at the right.
+@cfn.config(left_ip='192.168.1.2', right_ip='192.168.1.3')
+def trossen_leaders(left_ip: str, right_ip: str) -> dict[str, 'TrossenLeader']:
+    """The two Trossen leader arms of a bimanual station, by the name of the arm that each one drives."""
+    from positronic.drivers.roboarm.trossen.leader import TrossenLeader
+
+    return {keys.LEFT_ARM: TrossenLeader(IPv4Address(left_ip)), keys.RIGHT_ARM: TrossenLeader(IPv4Address(right_ip))}
+
+
 @cfn.config()
 def yam_park_tuning(**fields: float) -> 'SettleTuning':
     from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
@@ -227,6 +273,21 @@ def box(lower: list[float], upper: list[float]) -> 'Box':
 
     (lx, ly, lz), (ux, uy, uz) = lower, upper
     return Box((lx, ly, lz), (ux, uy, uz))
+
+
+@cfn.config()
+def yam_heat_limits(**fields: float) -> 'HeatLimits':
+    """The motor temperatures at which a YAM arm stops and opens again: the YAM levels with ``fields`` of
+    ``HeatLimits`` replaced."""
+    from positronic.drivers.roboarm.yam.heat import DEFAULT_HEAT_LIMITS
+
+    return dataclasses.replace(DEFAULT_HEAT_LIMITS, **fields)
+
+
+# The motor temperatures at which a Trossen arm stops and opens again, and its speed limits. Each is the dataclass
+# itself, so the config of a rig records each value.
+trossen_heat_limits = cfn.Config(trossen_heat.HeatLimits)
+trossen_pace = cfn.Config(trossen_pace_limits.PaceLimits)
 
 
 @cfn.config()
@@ -295,6 +356,20 @@ yambox_obstacles = yam_obstacles.override(
     ],
 )
 
+# A fit to live data over all poses of the yambox station gives the mass of the end effector and the gravity factors,
+# except joint 2: its factor 0.96 is below the 1.045 of the fit, so that the arm sags into the friction that holds it
+# high on a descent to the desk. Each friction value is below the static friction measured on its joint. The friction
+# fades out at rest: the sign of the speed noise flips it there, and the arms rattle. The fit is with ZED X One wrist
+# cameras.
+yambox_compensation = yam_compensation.override(
+    gravity_comp_factor=[1.0, 0.96, 1.041, 0.994, 0.944, 1.0],
+    balance_factor=[1.0, 1.045, 1.041, 0.994, 0.944, 1.0],
+    ee_mass=0.925,
+    use_coulomb_friction=True,
+    coulomb_friction=[0.0, 0.85, 1.0, 0.04, 0.07, 0.0],
+    coulomb_friction_fade=yam_friction_fade.override(zero_below_rad_s=0.01, full_from_rad_s=0.02),
+)
+
 
 @cfn.config(
     channel='can0',
@@ -311,6 +386,10 @@ yambox_obstacles = yam_obstacles.override(
     obstacles=yam_obstacles,
     attachments=(),
     box=None,
+    clip_self_collision=True,
+    slide_along_sides=False,
+    slide_approach_per_s=None,
+    heat_limits=yam_heat_limits,
 )
 def yam(
     channel: str,
@@ -327,6 +406,10 @@ def yam(
     obstacles: 'Obstacles',
     attachments: tuple[Attachment, ...],
     box: 'sk.Box | None',
+    clip_self_collision: bool,
+    slide_along_sides: bool,
+    slide_approach_per_s: float | None,
+    heat_limits: 'HeatLimits',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -345,4 +428,8 @@ def yam(
         obstacles=obstacles,
         attachments=attachments,
         box=box,
+        clip_self_collision=clip_self_collision,
+        slide_along_sides=slide_along_sides,
+        slide_approach_per_s=slide_approach_per_s,
+        heat_limits=heat_limits,
     )

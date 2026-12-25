@@ -22,6 +22,7 @@ from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.flux3_action.serving import keys, recipe, server
 
 
@@ -343,7 +344,7 @@ def test_rtc_schedule_keeps_playing_during_next_prediction(rtc):
             assert release.wait(5)
         return session.infer(obs)
 
-    run = runtime.start(spec.from_spec(session.client_stack), infer)
+    run = start_policy(runtime, spec.from_spec(session.client_stack), infer)
     obs = observation()
     try:
         run.send(obs)

@@ -188,6 +188,20 @@ def test_molmo_step_preserves_native_reward_terminated_and_truncated_alongside_j
     assert bool(metrics[f'.{mapping.TASK_METRIC_TRUNCATED}']) is expected_trunc
 
 
+def test_molmo_step_opens_the_hand_in_proportion_to_the_wire_grip(molmo_env_module: Any) -> None:
+    env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False)
+    env._hook = sys.modules['env_hook'].EnvHook()
+    hold = {protocol.COMMAND_TYPE: protocol.HOLD}
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    for grip in sweep:
+        env.step({0: protocol.single_arm_action(hold, float(grip))})
+
+    commanded = [action[mapping.MOLMO_GRIPPER_GROUP][0] for action in env._task.actions]
+    np.testing.assert_allclose(commanded, sweep * mapping.ROBOTIQ_CLOSED, rtol=0, atol=1e-4)  # of 255
+
+
 def test_molmo_step_keeps_the_last_grip_when_the_wire_grip_is_not_finite(molmo_env_module: Any) -> None:
     env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False)
     hold = {protocol.COMMAND_TYPE: protocol.HOLD}

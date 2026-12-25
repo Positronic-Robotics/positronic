@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import pickle
+import re
 import struct
 import subprocess
 import sys
@@ -49,13 +50,14 @@ from positronic.drivers.roboarm.models import (
 )
 from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.servo import Servo, ServoOutput
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
-from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
+from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
 from positronic.drivers.roboarm.yam.kinematics import (
     CLEAR_BODIES,
@@ -70,6 +72,7 @@ from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Step
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.keys import OBS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -131,6 +134,9 @@ STATION_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: True,
     roboarm_keys.COULOMB_FRICTION: [*STATION_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+    roboarm_keys.CLIP_SELF_COLLISION: False,
+    roboarm_keys.SLIDE_ALONG_SIDES: False,
 }
 I2RT_ARM_META = {
     roboarm_keys.ATTACHMENTS: [],
@@ -139,6 +145,9 @@ I2RT_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: False,
     roboarm_keys.COULOMB_FRICTION: [*I2RT_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+    roboarm_keys.CLIP_SELF_COLLISION: False,
+    roboarm_keys.SLIDE_ALONG_SIDES: False,
 }
 
 
@@ -1039,6 +1048,51 @@ def test_a_move_the_servo_holds_short_of_its_tolerance_settles_onto_its_target(w
     assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+class CreepingJoint:
+    """Readings in which joint 6 rests ``gap_rad`` off its command and creeps on at 15 mrad/s, back by 4 mrad at each
+    slip: no window of the still rule is still."""
+
+    JOINT, RATE_RAD_S, SLIP_RAD = 5, 0.015, 0.004
+
+    def __init__(self, rig: Rig, monkeypatch: pytest.MonkeyPatch, gap_rad: float):
+        self.read, self.clock, self.gap_rad = rig.vendor.get_observations, rig.clock, gap_rad
+        monkeypatch.setattr(rig.vendor, 'get_observations', self)
+
+    def __call__(self) -> dict[str, np.ndarray]:
+        obs = self.read()
+        obs[yam._JOINT_POS][self.JOINT] += self.gap_rad + (self.RATE_RAD_S * self.clock.now()) % self.SLIP_RAD
+        return obs
+
+
+def test_a_blocking_move_on_its_target_that_is_not_still_by_the_timeout_arrives_and_names_the_joint(
+    world: pimm.World, rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Joint 6 rests 8 mrad off, inside the 20 mrad tolerance, and moves more than the 2 mrad per 0.2 s of a still
+    arm."""
+    rig.rest()
+    CreepingJoint(rig, monkeypatch, gap_rad=0.008)
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+    _until_answered(rig, answer)
+    assert answer.result() is MoveStatus.ARRIVED
+    assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(YAM_JOINT_NAMES[CreepingJoint.JOINT] in message for message in warnings), warnings
+
+
+def test_a_blocking_move_off_its_target_that_is_not_still_by_the_timeout_faults_and_names_the_joint(
+    world: pimm.World, rig: Rig, monkeypatch: pytest.MonkeyPatch
+):
+    rig.rest()
+    CreepingJoint(rig, monkeypatch, gap_rad=yam.MOVE_SETTLE.tolerance_rad + 0.005)
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+    _until_answered(rig, answer)
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert isinstance(answered.value.__cause__, TimeoutError)
+    assert YAM_JOINT_NAMES[CreepingJoint.JOINT] in str(answered.value.__cause__)
+    assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
+
+
 @pytest.mark.parametrize('distance', [0.5, 1.047, 2.0])
 def test_a_blocking_move_is_paced_by_the_distance_it_travels(world, rig, monkeypatch, distance):
     rig.rest()
@@ -1101,6 +1155,21 @@ def test_the_setpoint_is_the_joints_and_the_grip_that_the_chain_received_last(ri
         assert setpoint.grip == pytest.approx(1.0 - sent[6])  # the chain's 1 is open
     assert not np.allclose(_last(rig.setpoints).q, RAISED, atol=0.05)
     assert _last(rig.setpoints).grip == pytest.approx(0.6)
+
+
+def test_the_chain_receives_a_streamed_grip_in_proportion(rig: Rig):
+    rig.raise_arm()
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    opened = []
+    for grip in sweep:
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.grip.push(float(grip))
+        rig.tick()
+        opened.append(rig.vendor.targets[-1][6])
+
+    np.testing.assert_allclose(opened, 1.0 - sweep, rtol=0, atol=1e-6)  # the chain's 1 is open
 
 
 def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
@@ -1597,15 +1666,17 @@ def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.
 
 # A tick longer than this counts as a hold: the chain kept the joints, so a stream starts again from rest
 CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
-# A streamed joint step counts this long at most; a step of the servo counts up to ``CATCH_UP_S``
+# A streamed step counts this long at most: a late tick does not catch up
 STEP_S = yam._Arm._MAX_STEP_S
 
 
-def _capped_speed_changes(times: np.ndarray, joints: np.ndarray, step_s: float) -> tuple[np.ndarray, np.ndarray]:
+def _capped_speed_changes(
+    times: np.ndarray, joints: np.ndarray, longest: np.ndarray | float = STEP_S
+) -> tuple[np.ndarray, np.ndarray]:
     """The change of each joint speed from each tick to the next, and the time of the later tick that the cap allows
-    it in. A tick counts its time up to ``step_s``; after one longer than ``CATCH_UP_S`` the joints start from rest."""
+    it in. A tick counts its time up to ``longest``; after one longer than ``CATCH_UP_S`` the joints start from rest."""
     intervals = np.diff(times)
-    counted = np.minimum(intervals, step_s)
+    counted = np.minimum(intervals, longest)
     speeds = np.diff(joints, axis=0) / counted[:, None]
     before = np.where((intervals[1:] > CATCH_UP_S)[:, None], 0.0, speeds[:-1])
     return np.abs(speeds[1:] - before), counted[1:]
@@ -1618,32 +1689,48 @@ def _uneven_ticks(count: int) -> np.ndarray:
     return np.where(rng.random(count) < 0.1, rng.uniform(0.01, 0.04, count), even)
 
 
+def _record_servo_steps(monkeypatch: pytest.MonkeyPatch) -> dict[float, float]:
+    """The time that the servo steps sent at each time cover, filled as the servo steps."""
+    covered, record_sent = {}, Servo.record_sent
+
+    def record(servo: Servo, q: np.ndarray, out: ServoOutput, now: float) -> None:
+        covered[now] = covered.get(now, 0.0) + out.elapsed
+        record_sent(servo, q, out, now)
+
+    monkeypatch.setattr(Servo, 'record_sent', record)
+    return covered
+
+
 # From 0.3 s on, at speed, each third tick is 16 ms
 _THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 0.016, 0.01)
 
 
 @pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
 @STREAMS
-def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo_on):
+def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(
+    ticks: np.ndarray, servo_on: bool, monkeypatch: pytest.MonkeyPatch
+):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.servo_on.push(servo_on)
+    servo_steps = _record_servo_steps(monkeypatch)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
         times, joints = _stream_on_ticks(rig, there, ticks)  # the move speeds up, slows down and stops
-        changes, counted = _capped_speed_changes(times, joints, CATCH_UP_S if servo_on else STEP_S)
+        longest = np.array([servo_steps[t] for t in times[1:]]) if servo_on else STEP_S
+        changes, counted = _capped_speed_changes(times, joints, longest)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
     finally:
         rig.loop.close()
 
 
-@pytest.mark.parametrize('late_s', [0.025, 0.035])
-def test_a_capped_servo_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s: float):
-    accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
+@pytest.mark.parametrize('late_s', [0.03, 0.038])
+def test_a_servo_step_after_a_late_tick_moves_each_joint_one_tick_at_most_within_the_caps(late_s: float):
+    motion = dataclasses.replace(_accel_limited(30.0), speed=np.full(len(YAM_JOINT_NAMES), 2.0))
+    rig = Rig(park_after_idle_s=60.0, motion=motion)
     rig.servo_on.push(True)
     try:
         rig.ready()
@@ -1651,14 +1738,35 @@ def test_a_capped_servo_move_keeps_its_speed_over_a_late_tick_within_its_catch_u
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
         ticks = np.where(np.arange(60) == 40, late_s, 0.01)  # one late tick at speed
         times, joints = _stream_on_ticks(rig, there, ticks)
-        intervals = np.diff(times)
-        speeds = np.diff(joints, axis=0) / intervals[:, None]
-        late = int(np.argmax(intervals))
-        assert np.max(np.abs(speeds[late - 1])) > 1.0, 'the move was not at speed at the late tick'
-        change = np.max(np.abs(speeds[late] - speeds[late - 1]))
-        assert change <= accel * intervals[late] * (1 + 1e-6), 'the step after the late tick lost its speed'
+        steps = np.diff(joints, axis=0)
+        late = int(np.argmax(np.diff(times)))
+        assert np.max(np.abs(steps[late - 1])) > 0.9 * np.max(motion.speed) * STEP_S, 'the move was not at speed'
+        assert np.all(np.abs(steps[late]) <= motion.speed * STEP_S * (1 + 1e-6)), 'the step passed the speed cap'
+        change = np.abs(steps[late] - steps[late - 1])
+        assert np.all(change <= motion.accel * STEP_S**2 * (1 + 1e-6)), 'the step passed the acceleration cap'
     finally:
         rig.loop.close()
+
+
+def _servo_settle_s(tick_s: float) -> float:
+    """The time of a servo move of 32 cm to within 1 cm of its target, in a loop that runs on ticks of ``tick_s``."""
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(30.0))
+    rig.servo_on.push(True)
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        _stream_on_ticks(rig, start, np.full(30, tick_s))
+        times, joints = _stream_on_ticks(rig, there, np.full(round(2.0 / tick_s), tick_s))
+        gaps = np.array([np.linalg.norm(YamKinematics().fk(q).translation - there.translation) for q in joints])
+        assert gaps[0] > 0.01 > gaps[-1], 'the arm did not move to the target'
+        return times[int(np.argmax(gaps < 0.01))] - times[0]
+    finally:
+        rig.loop.close()
+
+
+def test_a_servo_move_takes_as_long_in_a_loop_of_slow_ticks_as_in_a_loop_on_time():
+    assert _servo_settle_s(0.016) == pytest.approx(_servo_settle_s(0.01), rel=0.1)
 
 
 @pytest.mark.parametrize('stall_s', [0.05, 0.1])
@@ -1691,9 +1799,9 @@ def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_tha
         stall = int(np.argmax(np.diff(times)))
         before = (joints[stall] - joints[stall - 1]) / (times[stall] - times[stall - 1])
         assert np.max(np.abs(before)) > 1.0, 'the move was not at speed when the loop stalled'
-        # The chain held the joints over the stall, so the step after it starts from rest within the cap
-        after = (joints[stall + 1] - joints[stall]) / CATCH_UP_S
-        assert np.max(np.abs(after)) <= accel * CATCH_UP_S * (1 + 1e-6), 'the step after the stall jumped'
+        # The chain held the joints over the stall, so the step after it starts from rest within the cap, for one tick
+        after = (joints[stall + 1] - joints[stall]) / STEP_S
+        assert np.max(np.abs(after)) <= accel * STEP_S * (1 + 1e-6), 'the step after the stall jumped'
     finally:
         rig.loop.close()
 
@@ -1784,7 +1892,7 @@ def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_
         rig.ready()
         past_the_limit = YamKinematics().fk(RAISED + np.array([0.0, 0.0, 0.0, 0.0, 0.0, turn]))  # the wrist rolls on
         times, joints = _stream_on_ticks(rig, past_the_limit, ticks)
-        changes, counted = _capped_speed_changes(times, joints, STEP_S)
+        changes, counted = _capped_speed_changes(times, joints)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6)), 'the speed changed faster than the cap'
         assert np.all(joints >= I2RT_YAM_RANGES[:, 0]) and np.all(joints <= I2RT_YAM_RANGES[:, 1]), 'a joint passed'
         limit = I2RT_YAM_RANGES[5, 1 if turn > 0 else 0]
@@ -3732,6 +3840,41 @@ def test_failed_command_does_not_end_blocked_shutdown(blocked_shutdown_rig, monk
     assert not blocked_shutdown_rig.vendor.released_at
 
 
+def _failed_holds(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, seconds: float
+) -> list[logging.LogRecord]:
+    """The records of the failed holds of a blocked shutdown whose chain read fails on each tick for ``seconds``."""
+
+    def fail_read():
+        raise OSError('CAN read failed')
+
+    monkeypatch.setattr(rig.vendor, 'get_observations', fail_read)
+    rig.tick(seconds)
+    return [record for record in caplog.records if record.getMessage().startswith('Could not hold the arm')]
+
+
+def test_a_hold_that_fails_on_each_tick_logs_its_traceback_once(
+    blocked_shutdown_rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    records = _failed_holds(blocked_shutdown_rig, monkeypatch, caplog, 1.0)
+    assert [bool(record.exc_info) for record in records] == [True]
+    assert not blocked_shutdown_rig.vendor.closed
+    assert not blocked_shutdown_rig.vendor.released_at
+
+
+def test_a_hold_that_keeps_failing_logs_one_line_with_its_count_each_period(
+    blocked_shutdown_rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    period = yam._Arm._LOG_EVERY_S
+    records = _failed_holds(blocked_shutdown_rig, monkeypatch, caplog, 2.5 * period)
+    lines = [record.getMessage() for record in records if not record.exc_info]
+    assert len(lines) == 2
+    assert all('CAN read failed' in line and '\n' not in line for line in lines)
+    counts = [int(match[1]) for line in lines if (match := re.search(r'(\d+) holds failed', line))]
+    assert len(counts) == 2
+    assert counts[1] - counts[0] == pytest.approx(period * yam._CONTROL_HZ, abs=1)
+
+
 def test_a_blocked_shutdown_ends_when_the_control_loop_of_the_chain_stops(blocked_shutdown_rig, caplog):
     blocked_shutdown_rig.vendor.stop_loop()
     blocked_shutdown_rig.finish()
@@ -4283,7 +4426,7 @@ def test_the_state_of_a_chain_that_reads_no_gripper_torque_gives_none():
 
 def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
     rig.raise_arm()
-    rig.vendor.temp_rotor[:] = 89.0
+    rig.vendor.temp_rotor[:] = 84.0
     rig.vendor.temp_mos[:] = 109.0
     rig.commands.push(command.JointPosition(_REACH))
     rig.tick(1)
@@ -4296,7 +4439,7 @@ def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
 @pytest.mark.parametrize(
     ('rotor', 'mos', 'reading'),
     [
-        (90.0, 40.0, 'rotor 90 C, at or above its stop level 90 C'),
+        (85.0, 40.0, 'rotor 85 C, at or above its stop level 85 C'),
         (40.0, 110.0, 'MOS 110 C, at or above its stop level 110 C'),
     ],
     ids=['rotor', 'mos'],
@@ -4325,7 +4468,7 @@ def test_a_blocking_move_whose_motor_reaches_its_stop_level_is_answered_with_the
     _until_answered(rig, answer)
 
     with pytest.raises(
-        DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 90 C'
+        DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 85 C'
     ) as fault:
         answer.result()
     assert fault.value.kind is FaultKind.OVERHEAT
@@ -4467,6 +4610,22 @@ def test_power_off_parks_the_arm_releases_its_torque_and_powers_off_its_motors(r
     assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
 
 
+def test_power_off_during_the_travel_to_the_start_pose_turns_the_arm_back_to_park_and_powers_it_off(rig: Rig):
+    rig.tick(0.2)  # the arm is on its way to the start pose
+    reached = float(np.linalg.norm(rig.vendor._pos[:6]))
+    assert 0.05 < reached < float(np.linalg.norm(RAISED)) - 0.2
+    rig.power_off.push(True)
+    farthest = reached
+    for _ in range(1000):
+        rig.tick()
+        farthest = max(farthest, float(np.linalg.norm(rig.vendor._pos[:6])))
+
+    assert farthest < reached + 0.05
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
 @pytest.mark.parametrize('call', ['ready', 'recover'])
 def test_a_powered_off_arm_refuses_a_move_and_keeps_a_call_with_the_chain_closed_and_no_state(world, rig, call):
     _, opens = _power_off_a_raised_arm(rig)
@@ -4574,7 +4733,7 @@ def test_a_heat_recheck_wait_that_is_negative_or_not_finite_is_refused(recheck_s
         yam_heat.HeatLimits(recheck_s=recheck_s)
 
 
-_LIMITS = yam_heat.HeatLimits(rotor_stop_c=90.0, mos_stop_c=110.0, resume_c=60.0)
+_LIMITS = yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=60.0)
 
 
 def _readings(rotor: dict[str, float], mos: dict[str, float]) -> list[yam_heat.MotorReading]:
@@ -4593,7 +4752,7 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
     assert [(one.motor, one.sensor) for one in readings] == [
         (motor, sensor) for motor in yam_heat.MOTORS for sensor in (yam_heat.Sensor.ROTOR, yam_heat.Sensor.MOS)
     ]
-    assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 90.0, yam_heat.Heat.COOL)
+    assert readings[0] == yam_heat.MotorReading('joint1', yam_heat.Sensor.ROTOR, 40.0, 85.0, yam_heat.Heat.COOL)
     assert readings[-1] == yam_heat.MotorReading('gripper', yam_heat.Sensor.MOS, 36.0, 110.0, yam_heat.Heat.COOL)
 
 
@@ -4602,9 +4761,9 @@ def test_heat_limits_read_each_motor_by_name_with_the_rotor_before_the_mos():
     [
         (yam_heat.Sensor.ROTOR, 59.0, yam_heat.Heat.COOL),
         (yam_heat.Sensor.ROTOR, 60.0, yam_heat.Heat.WARM),
-        (yam_heat.Sensor.ROTOR, 89.0, yam_heat.Heat.WARM),
-        (yam_heat.Sensor.ROTOR, 90.0, yam_heat.Heat.HOT),
-        (yam_heat.Sensor.MOS, 90.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 84.0, yam_heat.Heat.WARM),
+        (yam_heat.Sensor.ROTOR, 85.0, yam_heat.Heat.HOT),
+        (yam_heat.Sensor.MOS, 85.0, yam_heat.Heat.WARM),
         (yam_heat.Sensor.MOS, 110.0, yam_heat.Heat.HOT),
     ],
     ids=lambda value: value.name if isinstance(value, Enum) else f'{value:g}',
@@ -5327,10 +5486,10 @@ class _Idle(Policy):
         self.observed = False
 
     def run(self, runtime) -> PolicyRun:
-        yield
+        obs = yield
         while True:
             self.observed = True
-            yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
 
 def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
@@ -5652,6 +5811,21 @@ def test_each_reading_of_the_hardware_chain_of_i2rt_gives_the_temperatures_of_it
     reading = chain.get_observations()
     np.testing.assert_array_equal(reading[yam._TEMP_MOS], np.full(7, 41.0))
     np.testing.assert_array_equal(reading[yam._TEMP_ROTOR], np.full(7, 43.0))
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('ee_mass', [None, STATION_EE_MASS])
+def test_the_gravity_model_gives_the_torque_that_i2rt_computes(ee_mass: float | None):
+    from i2rt.robots import get_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.robots.utils import ArmType, GripperType  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.utils.mujoco_utils import MuJoCoKDL  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    path = get_robot.combine_arm_and_gripper_xml(ArmType.YAM, GripperType.LINEAR_4310, ee_mass=ee_mass)
+    i2rt = MuJoCoKDL(path)
+    q = np.array([0.3, 1.9, 1.2, -0.7, 0.2, 0.5])
+    torque = i2rt.compute_inverse_dynamics(q, np.zeros(6), np.zeros(6))
+    assert np.max(np.abs(torque)) > 5.0
+    np.testing.assert_allclose(GravityModel(ee_mass).torque(q), torque, atol=1e-6)
 
 
 @pytest.mark.extra('yam')
@@ -6005,6 +6179,27 @@ def test_a_chain_logs_the_temperatures_of_its_motors_and_their_peaks_every_10_s(
         header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 47 (52)',
         header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 46 (47)',
     ]
+
+
+def test_the_driver_logs_the_rate_and_the_longest_tick_of_its_commands_every_10_s(
+    reporter: FakeReporter, caplog: pytest.LogCaptureFixture
+):
+    rig = Rig(park_after_idle_s=60.0)
+    try:
+        rig.ready()
+        begun = rig.clock.now()
+        # Ticks of 20 ms with one of 70 ms, over two periods of the line
+        for i in range(1100):
+            rig.commands.push(command.JointPosition(RAISED))
+            next(rig.loop)
+            rig.clock.advance(0.07 if i == 700 else 0.02)
+        assert rig.clock.now() - begun > 20.0
+    finally:
+        rig.loop.close()
+    reporter.run()
+    lines = [line for line in _chain_log_lines(caplog) if 'commands/s' in line]
+    assert len(lines) == 2
+    assert lines[1] == 'CAN chain can0: the driver sent 49.8 commands/s in the last 10.0 s, longest tick 70 ms'
 
 
 @pytest.mark.parametrize(
@@ -7444,7 +7639,24 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
         roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7,
         roboarm_keys.EE_MASS: None,
         roboarm_keys.ATTACHMENTS: [],
+        roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+        roboarm_keys.CLIP_SELF_COLLISION: False,
+        roboarm_keys.SLIDE_ALONG_SIDES: False,
     }
+
+
+def test_the_arm_meta_carries_the_heat_limits_of_the_config_that_the_arm_runs_with():
+    limits = []
+    for config in (roboarm_cfg.yam, roboarm_cfg.yam.override(**{'heat_limits.rotor_stop_c': 80.0})):
+        rig = Rig(driver=config.instantiate())
+        rig.driver._connect = lambda channel, sim, compensation, vendor=rig.vendor: vendor
+        rig.ready()
+        limits.append(_last(rig.arm_metas)[roboarm_keys.HEAT_LIMITS])
+        rig.loop.close()
+    assert limits == [
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=85.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
+        dataclasses.asdict(yam_heat.HeatLimits(rotor_stop_c=80.0, mos_stop_c=110.0, resume_c=60.0, recheck_s=60.0)),
+    ]
 
 
 def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
@@ -7466,6 +7678,18 @@ def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
 def test_the_yambox_station_hands_its_gravity_compensation_to_both_chains(monkeypatch):
     for asked in _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox).values():
         np.testing.assert_array_equal(asked['gravity_comp_factor'], STATION_GRAVITY_COMP)
+
+
+@NEEDS_SHARED_KINEMATICS
+def test_a_yambox_with_d405_cameras_gives_each_chain_the_station_fit_with_the_mass_of_a_d405_wrist_camera(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    asked = _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox_d405)
+    assert len(asked) == 2
+    for chain in asked.values():
+        # The yambox fit less a ZED X One GS (0.055 kg) plus a D405 (0.058 kg); the two brackets count as equal.
+        assert chain['ee_mass'] == pytest.approx(STATION_EE_MASS - 0.055 + 0.058)
+        np.testing.assert_array_equal(chain['gravity_comp_factor'], STATION_GRAVITY_COMP)
 
 
 @NEEDS_SHARED_KINEMATICS

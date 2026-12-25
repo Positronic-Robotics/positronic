@@ -41,7 +41,7 @@ from positronic.drivers.camera.zed_calibration import (
     StereoReading,
     YuvToRgb,
     read_calibration,
-    rectified_left,
+    rectified,
     yuyv_to_yuv,
 )
 
@@ -210,7 +210,7 @@ def _fit(
     """
     alpha, output_camera = output
     rectification = Rectification(model=calibration.left.model, stereo=stereo, alpha=alpha, camera=output_camera)
-    rotation, camera = rectified_left(calibration, rectification)
+    rotation, camera = rectified(calibration, rectification)
     lens = calibration.left
     # The rays of the left sensor through the raw points, and the points that the rays project back onto
     if lens.model is DistortionModel.FISHEYE:
@@ -283,7 +283,7 @@ def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.nd
 
 def warp_to_sdk(calibration: StereoCalibration, fit: GeometryFit, raw_yuv: np.ndarray) -> np.ndarray:
     """The raw YUV image, warped onto the SDK image by ``fit``."""
-    rotation, _ = rectified_left(calibration, Rectification(model=fit.model, stereo=fit.stereo))
+    rotation, _ = rectified(calibration, Rectification(model=fit.model, stereo=fit.stereo))
     turned = cv2.Rodrigues(np.array(fit.rotation_vector))[0] @ rotation
     (fx, fy), (cx, cy) = fit.focal_px, fit.principal_point
     camera = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])

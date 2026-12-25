@@ -51,6 +51,7 @@ export class WebRTCVideo {
     this.timing = new FrameTiming(connection, connection.createDataChannel(TIMING_CHANNEL), this.video);
     this.controllerChannel.open(connection);
     connection.ontrack = (event) => {
+      if (connection !== this.connection) return;
       this.video.srcObject = new MediaStream([event.track]);
       this.video.play().catch((error) => console.error('Cannot play the video:', error));
     };
@@ -143,7 +144,8 @@ class FrameTiming {
     this.closed = false;
     this.clockSamples = [];
     this.clockOffsetMs = null;
-    this.sent = [];
+    this.sent = new Map();
+    this.lastRtp = null;
     this.votes = new Map();
     this.rtpOffset = null;
     this.lastShownAt = null;
@@ -181,9 +183,15 @@ class FrameTiming {
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
     } else if ('frame' in message) {
-      this.sent.push(message.frame % 2 ** 32);
-      if (this.sent.length > SENT_KEPT) this.sent.shift();
+      this.sent.set(message.frame >>> 0, message.image);
+      if (this.sent.size > SENT_KEPT) this.sent.delete(this.sent.keys().next().value);
     }
+  }
+
+  // The data channel can deliver the source number before or after the corresponding video callback.
+  get shownImage() {
+    if (this.rtpOffset === null || this.lastRtp === null || this.closed) return null;
+    return this.sent.get((this.lastRtp - this.rtpOffset) >>> 0) ?? null;
   }
 
   shown(metadata) {
@@ -192,6 +200,7 @@ class FrameTiming {
     this.lastShownAt = at;
     this.frames++;
     const rtp = metadata.rtpTimestamp;
+    this.lastRtp = rtp ?? null;
     if (rtp === undefined || this.clockOffsetMs === null) return;
     if (this.rtpOffset === null) this.vote(rtp);
     if (this.rtpOffset === null) return;
@@ -201,7 +210,7 @@ class FrameTiming {
 
   // The true offset is the same for each shown frame. Another difference repeats only by chance
   vote(rtp) {
-    for (const ticks of this.sent) {
+    for (const ticks of this.sent.keys()) {
       const offset = (rtp - ticks) >>> 0;
       const votes = (this.votes.get(offset) || 0) + 1;
       this.votes.set(offset, votes);

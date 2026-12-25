@@ -12,6 +12,7 @@ from positronic import keys
 from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get, Identity
+from positronic.policy.base import Obs
 
 from .base import Codec
 from .metadata import LEROBOT_FEATURES, lerobot_vector
@@ -20,7 +21,7 @@ from .metadata import LEROBOT_FEATURES, lerobot_vector
 TASK_FIELD = 'task'
 
 
-def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
+def bimanual_joints_state(data: Obs) -> np.ndarray:
     """The two-arm state: per arm, the joints and then the grip, left arm first. ``FlipGrip(arms=...)`` turns the grip
     into a gripper width for a model that reads one."""
     state = []
@@ -31,18 +32,33 @@ def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
 
 
 class SelectObservationFields(Codec):
-    """Select and rename literal input fields; contribute no decoded commands."""
+    """Select and rename literal input fields; contribute no decoded commands.
+
+    A field named in ``optional`` is left out when its source is absent. Every other field is required. ``optional``
+    publishes version 2; without it the codec publishes version 1.
+    """
 
     WIRE_NAME = 'select_observation_fields'
+    WIRE_VERSION = 2
+    REQUIRED_VERSION = 1
 
-    def __init__(self, mapping: dict[str, str]):
+    def __init__(self, mapping: dict[str, str], *, optional: Sequence[str] = ()):
         self._mapping = dict(mapping)
+        self._optional = tuple(optional)
+        unknown = set(self._optional) - self._mapping.keys()
+        if unknown:
+            raise ValueError(f'optional names fields that are not in mapping: {sorted(unknown)}')
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
-        return {name: data[source] for name, source in self._mapping.items()}
+    def encode(self, data: Obs) -> dict[str, Any]:
+        return {
+            name: data[source] for name, source in self._mapping.items() if source in data or name not in self._optional
+        }
 
     def to_spec(self):
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
+        args = {'mapping': dict(self._mapping)}
+        if not self._optional:
+            return {NAME: self.WIRE_NAME, VERSION: self.REQUIRED_VERSION, ARGS: args}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | {'optional': list(self._optional)}}
 
 
 FieldComparator = Callable[[Any, Any], bool]
@@ -80,7 +96,7 @@ class ChangesOnly(Codec):
             args['comparators'] = resolved
         return cls(**args)
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         encoded = dict(data)
         changes = {}
         for name, compare in self._comparators.items():
@@ -245,7 +261,7 @@ class RenameObservationFields(Codec):
     def __init__(self, mapping: dict[str, str]):
         self._mapping = dict(mapping)
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         renamed: dict[str, Any] = {}
         for name, value in data.items():
             destination = self._mapping.get(name, name)
@@ -311,7 +327,7 @@ class StateObservationCodec(Codec):
         timeline = recording_timeline({name for signal in signals for name in signal.timelines})
         return transforms.concat(*signals, dtype=np.float32, timelines=(timeline,))
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         obs: dict[str, Any] = {}
 
         if keys.TASK in data:

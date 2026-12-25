@@ -1,10 +1,14 @@
 import pickle
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from positronic import geom
-from positronic.teleop.clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
+from positronic.drivers.roboarm.models import GRIPPER_SITE, TROSSEN_MJCF_PATH, TROSSEN_WRIST_LINK
+from positronic.teleop.clutch import CONTROLLER_AXES, TOOL_AXES, HandFilter, OperatorPosition, Tracker
+from positronic.utils import package_assets_path
 
 
 def test_an_operator_position_pickles_by_its_name():
@@ -92,6 +96,65 @@ def test_a_station_sets_its_own_axes_of_the_controller():
     hand = geom.Transform3D(np.array([0.2, 1.0, -0.3]))
     moved = _moved(tracker, hand, geom.Transform3D(np.array([0.1, 0.05, -0.2])))
     np.testing.assert_allclose(moved.translation, OperatorPosition.FRONT.value.rotation([0.1, 0.05, -0.2]), atol=1e-9)
+
+
+# The controller axes, forward and up, as `CONTROLLER_AXES` holds them
+FORWARD, UP = np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, -1.0])
+# A gripper that points across the table, along -y, with its fingers closing along x
+ACROSS = geom.Rotation.from_rotation_matrix(np.array([[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]]))
+
+
+def _rolled(hand: geom.Transform3D, angle: float) -> geom.Transform3D:
+    """``hand`` after a roll by ``angle`` about its own forward axis."""
+    return geom.Transform3D(hand.translation, hand.rotation * geom.Rotation.from_rotvec(angle * FORWARD))
+
+
+def test_with_tool_rotation_a_hand_roll_rolls_a_gripper_that_points_across_the_table():
+    robot = geom.Transform3D(np.array([0.3, 0.3, 0.2]), ACROSS)
+    hand = geom.Transform3D(np.array([0.2, 1.0, -0.3]), CONTROLLER_AXES)
+    approach = {}
+    for tool in (False, True):
+        tracker = Tracker(OperatorPosition.BACK.value)
+        tracker.turn_on(robot, hand, tool_rotation=tool)
+        moved = tracker.update(_rolled(hand, 0.5))
+        approach[tool] = moved.rotation([0.0, 0.0, 1.0])
+        if tool:
+            turn = robot.rotation.inv * moved.rotation
+            np.testing.assert_allclose(turn.as_rotvec, [0.0, 0.0, 0.5], atol=1e-9)
+            np.testing.assert_allclose(moved.translation, robot.translation, atol=1e-9)
+    np.testing.assert_allclose(approach[True], [0.0, -1.0, 0.0], atol=1e-9)
+    assert abs(approach[False][2]) > 0.4, 'the world mapping pitches the gripper'
+
+
+def test_tool_rotation_keeps_the_shift_of_the_hand_in_the_axes_of_the_rig():
+    robot = geom.Transform3D(np.array([0.3, 0.3, 0.2]), ACROSS)
+    hand = geom.Transform3D(np.array([0.2, 1.0, -0.3]), CONTROLLER_AXES)
+    move = geom.Transform3D(np.array([0.1, -0.05, 0.2]), geom.Rotation.from_euler([0.2, 0.1, -0.3]))
+    shifts = []
+    for tool in (False, True):
+        tracker = Tracker(OperatorPosition.BACK.value)
+        tracker.turn_on(robot, hand, tool_rotation=tool)
+        shifts.append(tracker.update(hand * move).translation)
+    np.testing.assert_allclose(shifts[1], shifts[0], atol=1e-12)
+
+
+def _frame(body: ET.Element, tag: str, name: str) -> geom.Rotation:
+    """The rotation of the MJCF element ``tag`` named ``name`` in ``body``."""
+    element = body.find(f"{tag}[@name='{name}']")
+    assert element is not None
+    return geom.Rotation.from_quat(np.fromstring(element.attrib['quat'], sep=' '))
+
+
+def test_the_tool_axes_put_the_controller_axes_on_the_wrist_camera_of_the_trossen_model():
+    """Right is the image right of the camera, and forward is the approach axis, 20 degrees from the camera axis."""
+    wrist = ET.parse(Path(package_assets_path(TROSSEN_MJCF_PATH))).find(f".//body[@name='{TROSSEN_WRIST_LINK}']")
+    assert wrist is not None
+    site, camera = (_frame(wrist, tag, name) for tag, name in (('site', GRIPPER_SITE), ('camera', 'cam')))
+    in_site = site.inv * camera  # MuJoCo: image right x, image up y, view along -z
+    np.testing.assert_allclose(TOOL_AXES([1.0, 0.0, 0.0]), in_site([1.0, 0.0, 0.0]), atol=1e-3)
+    np.testing.assert_allclose(TOOL_AXES(FORWARD), [0.0, 0.0, 1.0], atol=1e-12)
+    for controller, image in ((FORWARD, [0.0, 0.0, -1.0]), (UP, [0.0, 1.0, 0.0])):
+        assert np.degrees(np.arccos(np.dot(TOOL_AXES(controller), in_site(image)))) == pytest.approx(20.0, abs=0.1)
 
 
 MS = 1_000_000  # nanoseconds

@@ -116,7 +116,7 @@ model and commands on the way back.
 An episode begins, and the assembled half becomes a run — the
 running instance of the policy that controls this robot for this
 episode. The framework resumes the run repeatedly, sending the sensor
-data. The run reads world time from its runtime. A resumption yields
+data and decision clock. A resumption yields
 commands and the time of the next call, and the framework sends the
 commands to the robot immediately. The run can also return instead of a
 yield, and the return ends the episode.
@@ -196,7 +196,8 @@ the run processes an observation and returns control to the framework.
   run returned.
 - Observations contain the latest available sensor values, task, and rig descriptor.
   They form a read-only snapshot: later sensor updates must not change an earlier
-  input. Current time comes from the runtime, separately from observations.
+  input. `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and
+  zero-based tick, even for an older `Periodic` sample. Neither goes to the model.
 - Returned commands are emitted towards the robot driver immediately.
 - Observations and commands are named channels. A channel value can be
   of any type, structured or unstructured (a robot command, an image).
@@ -205,7 +206,7 @@ the run processes an observation and returns control to the framework.
 - The requested next call time is how the policy paces itself: the instant
   at which it wants to be called next, absolute on the episode clock.
 - The framework calls best-effort at that time: it may be earlier or later,
-  and the run reads the actual moment from the runtime.
+  and the run reads the actual moment from `obs[OBS.TIME_NS]`.
 
 Every newly available submitted answer also schedules a call through the whole
 policy stack. Each completion prompts a call once, independently of whether
@@ -229,8 +230,7 @@ real latency.
 - Submitted functions must not mutate the run's episode state. Their inputs
   must also remain unchanged until the call finishes. The framework does not
   enforce this restriction; callers must copy buffers they need to reuse.
-- A submitted function may call `runtime.record` and read `runtime.time_ns`.
-  It calls no other runtime method.
+- A submitted function may call `runtime.record` but no other runtime method.
 - Submission returns an answer handle. The run can check it without waiting
   when it next has control. Reading a result before it is available on the
   episode clock raises an error.
@@ -280,8 +280,8 @@ explicit which data reaches each component and which transformations it applies.
 - The outer processor decides what input its inner run receives, whether to call it,
   and how often. A custom processor may use several inner runs. Calls at the same
   clock time are allowed; code must not assume a positive time step.
-- Runs share the episode runtime. Each reads the clock when it needs it;
-  real time continues to pass while synchronous code executes.
+- Runs share the episode runtime. Real time continues to pass during synchronous
+  work, but the decision clock in the observation does not advance.
 - A codec is a pair of transforms — encode and decode, as in a video
   codec. Around an inference function, encode converts the arguments and decode
   converts the answer. Around a policy run, encode converts the observations
@@ -451,6 +451,9 @@ To make a selector, write a pick rule: [examples/confidence_gate.py](examples/co
 
 `Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
 Its rule is "the manager drives when it sends commands".
+A manager that only holds the robot at its last target sends that target with the field `hold` (`dagger.HOLD`) set
+to true. `Dagger` moves the field to the outputs of the manager, so the record keeps it as `manager.hold`, and the
+DAgger reader counts that step as no correction.
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
@@ -520,6 +523,9 @@ wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `posit
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
+Add `executor.start_tick(observed_ns)` to each outer observation. `observed_ns`
+is the oldest camera frame's emission time on the episode clock, or `None` if unknown.
+
 ```python
 # One runtime shared by the runs in an episode.
 class Runtime(ABC):
@@ -527,12 +533,6 @@ class Runtime(ABC):
 
     # Append a value to the episode's series `name`. Any thread may call it.
     def record(self, name: str, value: Any) -> None: ...
-
-    @property
-    def time_ns(self) -> int: ...
-
-    @property
-    def tick(self) -> int: ...
 
     def start(
         self, processor: Processor[InputT, OutputT, ReturnT], /, *args: Any, **kwargs: Any
@@ -567,28 +567,32 @@ A minimal policy yields no commands and asks to be called in 100 ms:
 
 ```python
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
+from positronic.policy.keys import OBS
 
 
 class Hold(Policy):
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
         while True:
-            obs = yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 ```
 
 ### Composition and codecs
 
 ```python
 class Codec:
-    def encode(self, data: dict) -> dict: ...
+    def encode(self, data: Obs) -> Obs: ...
 
     # `data` may be a list of commands; the codec decodes each one.
     def decode(self, data: Any) -> Any: ...
 
     def wrap(
-        self, function: Callable[[dict], Any] | ProcessorRun[Obs, Any]
+        self, function: Callable[[Obs], Any] | ProcessorRun[Obs, Any]
     ) -> Callable[[Obs], Any] | ProcessorRun[Obs, Any]: ...
 ```
+
+`encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
+its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
 
 For example, `runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)), infer)`
 passes the inference callable into the scheduler, and the scheduler's live run
@@ -606,7 +610,8 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
 - Coordinating recovery across guards and schedulers, including pending inference
   and whether temporal history or server session state needs resetting;
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
-- TODO: Let a policy select which answers may wake it early with `wake_on`.
+- Selecting which answers may wake a policy early. The [processor execution proposal](docs/processor-execution.md)
+  covers waiting, observation snapshots, simulation charging and remote runs.
 - Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
   [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.

@@ -11,6 +11,7 @@ const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
 // The close code of `/ws` for a client with no pairing key or a wrong one (`NOT_PAIRED_CODE` of
 // `positronic/drivers/webxr.py`)
 const NOT_PAIRED_CODE = 1008;
+const PHONE_BUSY_CODE = 4001;
 
 // Move the pairing key in the fragment of the page URL to the local storage, and return it, or ''. A reload of a URL
 // that keeps an old key would store the old key over a newer one. A key that the page cannot store stays in the URL.
@@ -165,6 +166,44 @@ class TrackingLosses {
   }
 }
 
+// The field of a controller message with the frame counts of the page, and its fields (`FRAMES_FIELD`, `LATE_FRAMES`
+// and `POSELESS_FRAMES` of `positronic/drivers/webxr.py`)
+const FRAMES_FIELD = 'frames';
+const LATE_FRAMES = 'late';
+const POSELESS_FRAMES = 'poseless';
+
+// The late frames and the frames with no head pose since the page loaded. The headset can show the room in
+// place of a frame that the page did not draw
+export class FrameCounts {
+  // A frame is late when it comes more than this many frame times after the frame before it
+  static #LATE_FRAME_TIMES = 1.5;
+  #late = 0;
+  #poseless = 0;
+  #frameRate = null;
+  #lastMs = null;
+
+  // The next frame is then not late, as the first frame of a session
+  forgetLastFrame() {
+    this.#lastMs = null;
+  }
+
+  // Count the frame at `timeMs`, for a session of `frameRate` frames a second, or undefined where the browser gives
+  // none
+  count(timeMs, frameRate, hasPose) {
+    this.#frameRate = frameRate ?? null;
+    if (this.#frameRate !== null && this.#lastMs !== null) {
+      const frameTimes = (timeMs - this.#lastMs) * this.#frameRate / 1000;
+      if (frameTimes > FrameCounts.#LATE_FRAME_TIMES) this.#late += 1;
+    }
+    if (!hasPose) this.#poseless += 1;
+    this.#lastMs = timeMs;
+  }
+
+  get counts() {
+    return { [LATE_FRAMES]: this.#frameRate === null ? null : this.#late, [POSELESS_FRAMES]: this.#poseless };
+  }
+}
+
 // `onMessage(session, message)` gets each message of the service while the immersive session runs. The page sends its
 // controller messages on `controllerChannel` (a `ControllerChannel`) while it is open, else on `/ws`, so the control
 // works with no video
@@ -173,6 +212,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
   let xrSession = null;
   const signaling = new SocketSignaling();
   const losses = new TrackingLosses();
+  const frames = new FrameCounts();
   let xrButton = null;
   let xrRefSpace = null;
   let scene = null, camera = null, renderer = null, gl = null;
@@ -210,6 +250,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
 
   function onSessionStarted(session) {
     xrSession = session;
+    frames.forgetLastFrame();
     session.addEventListener('end', onSessionEnded);
     initGL();
     renderer.xr.setSession(session);
@@ -234,7 +275,9 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
 
   function sendControllers(controllers) {
     // The timestamp is on the monotonic clock of the page, so that the service can find a message that comes late
-    const payload = { controllers, losses: losses.count(controllers), timestamp: performance.now() };
+    const payload = {
+      controllers, losses: losses.count(controllers), [FRAMES_FIELD]: frames.counts, timestamp: performance.now()
+    };
     if (controllerChannel?.isOpen) {
       controllerChannel.send(payload);
     } else if (websocket.readyState === WebSocket.OPEN) {
@@ -248,6 +291,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     // returns
     const everyFrame = typeof onEveryFrame === 'function' ? onEveryFrame({ frame, session, refSpace: xrRefSpace }) : undefined;
     const pose = frame.getViewerPose(xrRefSpace);
+    frames.count(t, session.frameRate, Boolean(pose));
     if (pose) {
       const glLayer = session.renderState.baseLayer;
       const view = pose.views[0];
@@ -283,6 +327,11 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     websocket.addEventListener('open', () => showNotPaired(false));
     websocket.addEventListener('message', (event) => takeMessage(JSON.parse(event.data)));
     websocket.onclose = (event) => {
+      if (event.code === PHONE_BUSY_CODE) {
+        const notice = document.querySelector('header');
+        if (notice) notice.textContent = 'Another phone is connected. Close that page, then reload this one.';
+        return;
+      }
       if (event.code !== NOT_PAIRED_CODE) {
         console.log('Controller WebSocket closed, attempting to reconnect...');
         setTimeout(connectWebSocket, 1000);
@@ -318,5 +367,13 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
   }
 
   // return handles for optional external use
-  return { get scene() { return scene; }, get camera() { return camera; }, get renderer() { return renderer; } };
+  return {
+    signaling,
+    sendControllers,
+    get scene() { return scene; },
+    get camera() { return camera; },
+    get renderer() { return renderer; },
+    // The server answers the socket while it is open, and after it refused the key of the socket
+    get serverAnswers() { return notPaired || websocket.readyState === WebSocket.OPEN; },
+  };
 }

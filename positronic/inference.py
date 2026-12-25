@@ -1,9 +1,10 @@
-"""Legacy ``positronic-inference`` CLI: the attended ``real`` (keyboard) and ``web`` (browser console) paths, plus
-the ``sim`` and ``stats`` aliases over ``cli.eval.run``."""
+"""Legacy ``positronic-inference`` CLI: the attended ``real`` (keyboard), ``web`` and ``web_eval`` (browser console)
+paths, plus the ``sim`` and ``stats`` aliases over ``cli.eval.run``."""
 
 import logging
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import replace
 from typing import Any
 
 import configuronic as cfn
@@ -20,7 +21,7 @@ from positronic.cli.eval.run import prepare_output_dir, run, run_world, scoped_e
 from positronic.dataset.dataset import DatasetFactory, DatasetWriter
 from positronic.dataset.local_dataset import LocalDatasetWriter, load_all_datasets
 from positronic.drivers.keyboard import KeyboardControl
-from positronic.eval import Embodiment, Task
+from positronic.eval import Embodiment, Eval, Task
 from positronic.eval import keys as eval_keys
 from positronic.gui.web import StationConsole
 from positronic.policy import Policy
@@ -114,12 +115,14 @@ def web(
     host: str = '127.0.0.1',
     port: int = 8080,
     dataset_factory: DatasetFactory = LocalDatasetWriter,
+    privileged: dict[str, pimm.ControlSystemEmitter] | None = None,
 ):
     """Run one hardware embodiment attended from a browser, at ``http://{host}:{port}/``.
 
-    The page shows each camera, starts an episode on the trial ``next_task`` makes, and ends it with a pass or fail
-    verdict. The run ends on the page's End run or on Ctrl-C. The policy's metadata is read once before the page opens,
-    so a policy that cannot answer stops the run there.
+    The page shows each camera that the policy observes, starts an episode on the trial ``next_task`` makes, and ends
+    it with a pass or fail verdict. The run ends on the page's End run or on Ctrl-C. The policy's metadata is read once
+    before the page opens, so a policy that cannot answer stops the run there. Each episode also records the
+    ``privileged`` signals, which neither the policy nor the page gets.
     """
     if embodiment.simulated:
         raise ValueError('the web console drives hardware in real time; run a simulated embodiment as `sim`')
@@ -129,11 +132,12 @@ def web(
     console = StationConsole(next_task, policy, writer, host=host, port=port)
     harness = Harness(embodiment)
     with telemetry.one_run_id(), pimm.World(process_scope=telemetry.bind_from_env) as world:
-        wire.wire_embodiment(world, harness, embodiment, done=console.done)
+        recorded = privileged if writer is not None else None
+        wire.wire_embodiment(world, harness, embodiment, privileged=recorded, done=console.done)
         world.connect(console.instruction, harness.instruction)
         world.connect(console.perform_task, harness.perform_task)
         for name, observation in embodiment.observations.items():
-            if name.startswith(keys.IMAGE_PREFIX):
+            if keys.is_camera(name):
                 world.connect(observation.source, console.cameras[name])
         producers = [cs for cs in embodiment.control_systems if cs is not None]
         world.run([harness], [*producers, console])
@@ -147,6 +151,44 @@ web_cfg = cfn.Config(
 )
 
 
+class RepeatedTrials:
+    """The trials of an eval in order, one per call. The first follows the last."""
+
+    def __init__(self, tasks: Callable[[], Iterable[Task]]):
+        self._tasks = tasks
+        self._left: list[Task] = []
+
+    def __call__(self) -> Task:
+        self._left = self._left or list(self._tasks())
+        if not self._left:
+            raise ValueError('the eval has no trial to run')
+        trial = self._left.pop(0)
+        # The operator decides how many episodes the run has.
+        return replace(trial, meta={key: value for key, value in trial.meta.items() if key != eval_keys.TRIAL_COUNT})
+
+
+@cfn.config(eval=positronic.cfg.eval.real.droid.pick_place, policy=policy_cfg.placeholder)
+def web_eval(
+    policy: Policy,
+    eval: Eval,
+    output_dir: str | None = None,
+    host: str = '127.0.0.1',
+    port: int = 8080,
+    dataset_factory: DatasetFactory = LocalDatasetWriter,
+):
+    """Run the trials of ``eval`` as ``web`` does, one per Start, and record the eval's privileged signals."""
+    web(
+        policy,
+        eval.embodiment,
+        RepeatedTrials(eval.tasks),
+        output_dir=output_dir,
+        host=host,
+        port=port,
+        dataset_factory=dataset_factory,
+        privileged=eval.privileged,
+    )
+
+
 # Console entry point for [project.scripts].
 @pos3.with_mirror()
 def _internal_main():
@@ -155,6 +197,7 @@ def _internal_main():
         'run': real_cfg,
         'real': real_cfg,  # `real` is the documented name for the hardware path
         'web': web_cfg,
+        'web_eval': web_eval,
         'sim': run.override(eval=stack_cubes),
         'stats': stats,
     })

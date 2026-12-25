@@ -2,6 +2,7 @@ import ast
 from pathlib import Path
 
 import eval_vocabulary
+import pytest
 
 from positronic import keys
 from positronic.eval import keys as eval_keys
@@ -137,19 +138,91 @@ def test_a_recorded_command_names_the_channel_it_unfolds_from():
     assert keys.command_channel(f'{keys.ROBOT_SETPOINT}{keys.JOINTS_SUFFIX}') is None
 
 
-def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_a_camera_or_its_depth():
+def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_a_camera_or_an_output_of_a_camera():
     assert keys.is_observation(keys.EE_POSE)
     assert keys.is_observation(f'{keys.arm_channel(keys.ROBOT_SETPOINT, keys.LEFT_ARM)}{keys.GRIP_SUFFIX}')
     assert keys.is_observation(keys.arm_channel(keys.GRIP, keys.RIGHT_ARM))
     assert keys.is_observation(keys.EXTERIOR_IMAGE_2)
-    assert keys.is_observation(keys.EXTERIOR_DEPTH_2)
+    assert keys.is_observation(keys.camera_output(keys.EXTERIOR_IMAGE_2, keys.DEPTH))
     assert not keys.is_observation(keys.TARGET_GRIP)
     assert not keys.is_observation(keys.TASK)
 
 
-def test_the_depth_key_of_a_camera_follows_its_image_key():
-    assert keys.depth_of(keys.EXTERIOR_IMAGE) == keys.EXTERIOR_DEPTH
-    assert keys.depth_of(keys.EXTERIOR_IMAGE_2) == keys.EXTERIOR_DEPTH_2
+# An output name that no camera of positronic sends, so the tests show that no code knows the names of the outputs.
+OUTPUT = 'test_output'
+
+
+def test_the_key_of_an_output_of_a_camera_is_the_camera_key_and_the_output_name():
+    assert keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH) == 'image.exterior.depth'
+    assert keys.camera_output(keys.WRIST_IMAGE, OUTPUT) == f'{keys.WRIST_IMAGE}.{OUTPUT}'
+
+
+def test_the_suffix_of_an_output_follows_the_camera_key_in_the_key_of_the_output():
+    assert keys.WRIST_IMAGE + keys.output_suffix(OUTPUT) == keys.camera_output(keys.WRIST_IMAGE, OUTPUT)
+
+
+@pytest.mark.parametrize(
+    'output', ['', f'{OUTPUT}.{OUTPUT}', keys.FRAMES_INDEX_SUFFIX.removeprefix('.')], ids=['empty', 'dotted', 'frames']
+)
+def test_the_suffix_of_an_output_needs_an_output_name_of_one_segment(output: str):
+    with pytest.raises(ValueError, match='is not the name of an output'):
+        keys.output_suffix(output)
+
+
+@pytest.mark.parametrize(
+    'camera, output',
+    [
+        (keys.EXTERIOR_IMAGE, ''),
+        (keys.EXTERIOR_IMAGE, f'{OUTPUT}.{OUTPUT}'),
+        (keys.EXTERIOR_IMAGE, keys.FRAMES_INDEX_SUFFIX.removeprefix('.')),
+        (keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT), OUTPUT),
+        (keys.IMAGE_PREFIX, OUTPUT),
+        (keys.GRIP, OUTPUT),
+    ],
+    ids=['empty-output', 'dotted-output', 'frames-index', 'output-as-camera', 'empty-camera', 'not-a-camera'],
+)
+def test_an_output_key_needs_a_camera_key_and_an_output_name_of_one_segment(camera: str, output: str):
+    with pytest.raises(ValueError, match='is not the'):
+        keys.camera_output(camera, output)
+
+
+def test_a_camera_key_has_one_segment_after_the_image_prefix():
+    output = keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT)
+
+    assert keys.is_camera(keys.EXTERIOR_IMAGE)
+    assert not keys.is_camera(output)
+    assert not keys.is_camera(keys.IMAGE_PREFIX)
+    assert not keys.is_camera(keys.JOINTS)
+
+
+def test_the_camera_of_a_camera_key_or_an_output_key_is_the_camera_key():
+    assert keys.camera_of(keys.EXTERIOR_IMAGE) == keys.EXTERIOR_IMAGE
+    assert keys.camera_of(keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT)) == keys.EXTERIOR_IMAGE
+    assert keys.camera_of(f'{keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT)}.{OUTPUT}') is None
+    assert keys.camera_of(f'{keys.EXTERIOR_IMAGE}{keys.FRAMES_INDEX_SUFFIX}') is None
+    assert keys.camera_of(keys.IMAGE_PREFIX) is None
+    assert keys.camera_of(keys.JOINTS) is None
+
+
+def test_the_meta_key_of_a_camera_follows_its_camera_key():
+    assert keys.camera_meta_of(keys.EXTERIOR_IMAGE) == 'camera_meta.exterior'
+    assert keys.camera_meta_of(keys.EXTERIOR_IMAGE_2) == 'camera_meta.exterior_2'
+
+
+@pytest.mark.parametrize(
+    'name', [keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT), keys.JOINTS], ids=['output', 'not-a-camera']
+)
+def test_only_a_camera_has_a_meta_key(name: str):
+    with pytest.raises(ValueError, match='is not the key of a camera'):
+        keys.camera_meta_of(name)
+
+
+def test_only_an_output_and_the_meta_of_a_camera_travel_on_ask():
+    assert keys.travels_on_ask(keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH))
+    assert keys.travels_on_ask(keys.camera_output(keys.EXTERIOR_IMAGE, OUTPUT))
+    assert keys.travels_on_ask(keys.camera_meta_of(keys.EXTERIOR_IMAGE))
+    assert not keys.travels_on_ask(keys.EXTERIOR_IMAGE)
+    assert not keys.travels_on_ask(keys.JOINTS)
 
 
 def test_a_signal_of_a_named_arm_carries_the_arm_after_its_channel():

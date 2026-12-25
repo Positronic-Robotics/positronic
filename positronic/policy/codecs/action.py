@@ -13,6 +13,7 @@ from positronic.dataset.signal import Signal
 from positronic.dataset.transforms.episode import Derive, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import ik_joints_from_episode
+from positronic.policy.base import Obs
 from positronic.policy.keys import RESERVED_FIELDS
 
 from .base import Codec, CommandsPathCodec
@@ -32,7 +33,7 @@ class SplitActionChunk(Codec):
 
     WIRE_NAME = 'split_action_chunk'
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         return data
 
     def decode(self, data: Any) -> list[dict[str, Any]]:
@@ -282,7 +283,7 @@ class AbsoluteJointsAction(CommandsPathCodec):
         return {self._action: _with_grip(_joint_targets(values, self._command, self.num_joints), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._action):
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(data, self._channel_suffix, self._action):
             return {}
         action_vector = np.asarray(data[self._action])
         if action_vector.shape != (self.num_joints + 1,):

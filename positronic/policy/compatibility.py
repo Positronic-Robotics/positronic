@@ -1,24 +1,21 @@
-"""Support legacy processor specs and protocol v1 server stacks.
+"""Support legacy processor specs.
 
 The offboard README states the translation and what the client refuses.
 """
 
-import logging
-import time
-from collections.abc import Callable, Generator, Mapping
-from typing import Any, overload
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import numpy as np
-from positronic_model_server.spec import ARGS, NAME, SEQ, VERSION, component, sequence
+from positronic_model_server.spec import ARGS, NAME, VERSION, component, sequence
 
 from positronic import keys as obs_keys
-from positronic import telemetry
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get
 from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import Obs, Policy, PolicyRun, Processor, ProcessorRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -32,7 +29,7 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs.base import CommandsPathCodec
 from positronic.policy.codecs.image import image_observation
-from positronic.policy.keys import ACTION_FPS
+from positronic.policy.keys import OBS
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -70,7 +67,7 @@ class _PackedArmActionsV1(CommandsPathCodec):
             raise ValueError(f'Expected a {size}-D action, got shape {vector.shape}')
         return self._arms.decode(dict(zip(self._fields, vector.reshape(-1, self._width), strict=True)))
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         return super().encode(self._arms.encode(data))
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -116,22 +113,13 @@ class PauseOnUnavailable(Policy):
                     return end.value
                 obs = yield step
             else:
-                obs = yield Step({}, runtime.time_ns + self.MILLISECOND_NS)
+                obs = yield Step({}, obs[OBS.TIME_NS] + self.MILLISECOND_NS)
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
 
-TIMESTAMP = 'timestamp'
 CHUNKED_SCHEDULE = 'chunked_schedule'
-WALL_TIME_NS = 'wall_time_ns'
-ACTION_TIMESTAMP = 'action_timestamp'
-ACTION_HORIZON = 'action_horizon'
-V1_FPS_ARG = 'fps'
-V1_HORIZON_SEC_ARG = 'horizon_sec'
-V1_SERVER_DEFAULT_ACTION_FPS = 15.0
-
-logger = logging.getLogger(__name__)
 
 
 class WithTraining(Codec):
@@ -220,7 +208,7 @@ class ObservationCodecV1(Codec):
         self._state_names = tuple(state)
         self._task_field = task_field
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         # V1 inference gives state precedence over images, and images over the prompt.
         obs = {self._task_field: data[obs_keys.TASK]} if obs_keys.TASK in data else {}
         obs.update(self._images.encode(data))
@@ -320,102 +308,3 @@ class RTCScheduleV1(Policy):
             call_after_sec=self._call_after_sec,
             latency_estimate=self._latency_estimate.to_spec(),
         )
-
-
-class StampObservationTimes(Policy):
-    """Add the control clock's ``obs_time_ns`` and the wall clock's ``wall_time_ns``, which a v1 server reads."""
-
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
-        obs = yield
-        while True:
-            stamped = {**obs, policy_keys.OBS_TIME_NS: runtime.time_ns, WALL_TIME_NS: time.time_ns()}
-            try:
-                step = inner.send(stamped)
-            except StopIteration as end:
-                return end.value
-            obs = yield step
-
-
-class ChunkFromV1Answer(Codec):
-    """Turn a v1 answer into a chunk: ``None`` becomes no rows, a single row one row, and timestamps and the end row go.
-
-    It wraps the call itself, because ``Codec.wrap`` does not decode ``None``.
-    """
-
-    @overload
-    def wrap(
-        self, function: Callable[[dict], Any], *, level: telemetry.Level = telemetry.Level.CALL
-    ) -> Callable[[Obs], Any]: ...
-
-    @overload
-    def wrap(
-        self, function: ProcessorRun[Obs, Any], *, level: telemetry.Level = telemetry.Level.CALL
-    ) -> ProcessorRun[Obs, Any]: ...
-
-    def wrap(
-        self, function: Callable[[dict], Any] | ProcessorRun[Obs, Any], *, level: telemetry.Level = telemetry.Level.CALL
-    ) -> Callable[[Obs], Any] | ProcessorRun[Obs, Any]:
-        if isinstance(function, Generator):
-            return super().wrap(function, level=level)
-        infer = function
-
-        def answer_or_empty_chunk(obs: dict) -> Any:
-            answer = infer(obs)
-            return [] if answer is None else answer
-
-        return super().wrap(answer_or_empty_chunk, level=level)
-
-    def encode(self, data: dict) -> dict:
-        return data
-
-    def decode(self, data: Any) -> list[dict[str, Any]]:
-        rows = [data] if isinstance(data, Mapping) else data
-        return [{key: row[key] for key in row if key != TIMESTAMP} for row in rows if set(row) != {TIMESTAMP}]
-
-
-def _unnest_seq(node: dict[str, Any]) -> list[dict[str, Any]]:
-    if SEQ in node:
-        return [part for entry in node[SEQ] for part in _unnest_seq(entry)]
-    return [node]
-
-
-def _is_v1(part: dict[str, Any], name: str) -> bool:
-    return part.get(NAME) == name and part.get(VERSION, 1) == 1
-
-
-def from_v1_spec(
-    node: dict[str, Any], server_meta: Mapping[str, Any], build_stack: Callable[[dict[str, Any]], Processor | Codec]
-) -> Processor[Obs, Any]:
-    """Build the stack a protocol v1 server declares, from its spec and its handshake metadata."""
-    timing: dict[str, float] = {}
-    parts: list[dict[str, Any]] = []
-    for part in _unnest_seq(node):
-        if part.get(NAME) == RTCScheduleV1.WIRE_NAME:
-            raise ValueError('Protocol v1 adds its own chunked schedule; serve rtc_schedule over protocol v2 or later')
-        if _is_v1(part, ACTION_TIMESTAMP):
-            timing[ChunkedSchedule.FPS_ARG] = part[ARGS][V1_FPS_ARG]
-        elif _is_v1(part, ACTION_HORIZON):
-            timing[ChunkedSchedule.HORIZON_SEC_ARG] = part[ARGS][V1_HORIZON_SEC_ARG]
-        elif _is_v1(part, PauseOnUnavailable.WIRE_NAME):
-            parts.append({**part, VERSION: 2})
-        else:
-            parts.append(part)
-    if ChunkedSchedule.FPS_ARG not in timing:
-        if ACTION_FPS not in server_meta:
-            logger.warning(
-                'The v1 server declares no action_timestamp and sends no action_fps; the client assumes %s '
-                'actions per second. Rebuild the server on current positronic so that it declares its rate.',
-                V1_SERVER_DEFAULT_ACTION_FPS,
-            )
-        timing[ChunkedSchedule.FPS_ARG] = server_meta.get(ACTION_FPS, V1_SERVER_DEFAULT_ACTION_FPS)
-    if ChunkedSchedule.HORIZON_SEC_ARG not in timing and server_meta.get(policy_keys.ACTION_HORIZON_SEC) is not None:
-        timing[ChunkedSchedule.HORIZON_SEC_ARG] = server_meta[policy_keys.ACTION_HORIZON_SEC]
-
-    schedule = {NAME: CHUNKED_SCHEDULE, VERSION: 2, ARGS: timing}
-    positions = [i for i, part in enumerate(parts) if _is_v1(part, CHUNKED_SCHEDULE)]
-    if positions:
-        parts[positions[0]] = schedule
-    else:
-        layers = [i for i, part in enumerate(parts) if part.get(NAME) == PauseOnUnavailable.WIRE_NAME]
-        parts.insert(layers[-1] + 1 if layers else 0, schedule)
-    return Sequential(StampObservationTimes(), build_stack({SEQ: parts}), ChunkFromV1Answer())
