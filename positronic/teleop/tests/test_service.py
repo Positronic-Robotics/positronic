@@ -545,6 +545,8 @@ class _Headset:
         self.sending = True
         self.sent = 0
         self._sample_sent = threading.Condition()
+        # Keeps the samples of a tap together
+        self._sample_turn = threading.Lock()
         self._stop = threading.Event()
         self._sending = ExitStack()
 
@@ -564,16 +566,21 @@ class _Headset:
     def left_buttons(self, buttons: ControllerButtons) -> None:
         self._left_buttons = _pressed_after(self._left_buttons, buttons, self._service.state().button_view)
 
+    def _send_sample(self) -> None:
+        """Send one sample. Hold ``_sample_turn``."""
+        poses = {webxr.LEFT: self.left_pose, webxr.RIGHT: self.pose}
+        right = self.buttons if self.right_buttons_sent else None
+        self._service.take_sample(poses, {webxr.LEFT: self.left_buttons, webxr.RIGHT: right})
+        # Counts the sample and wakes the waiters together. It holds the lock for an addition.
+        with self._sample_sent:
+            self.sent += 1
+            self._sample_sent.notify_all()
+
     def _send(self) -> None:
         while not self._stop.is_set():
-            poses = {webxr.LEFT: self.left_pose, webxr.RIGHT: self.pose}
-            right = self.buttons if self.right_buttons_sent else None
             if self.sending:
-                self._service.take_sample(poses, {webxr.LEFT: self.left_buttons, webxr.RIGHT: right})
-                # Counts the sample and wakes the waiters together. It holds the lock for an addition.
-                with self._sample_sent:
-                    self.sent += 1
-                    self._sample_sent.notify_all()
+                with self._sample_turn:
+                    self._send_sample()
             self._stop.wait(0.01)
 
     def __enter__(self) -> '_Headset':
@@ -597,6 +604,14 @@ class _Headset:
         self._samples(3)
         self.buttons = _buttons()
         self._samples(3)
+
+    def tap_b(self, a: float = 0.0) -> None:
+        """Press and release B in two samples with no wait between them, so that the tap stays below
+        ``hand_back_tap_sec`` on a slow machine. A stays at ``a``."""
+        with self._sample_turn:
+            for b in (1.0, 0.0):
+                self.buttons = _buttons(a=a, b=b)
+                self._send_sample()
 
     def hold(self, trigger: float = 0.0, stick: float = 0.0, a: float = 0.0, b: float = 0.0) -> None:
         """Hold the buttons of the right controller at these values for a few samples, and keep them there."""
@@ -819,7 +834,7 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
         assert resumed.outputs[CONTROL_SOURCE] == MANAGER
         np.testing.assert_allclose(_target(resumed).translation, ROBOT_POSE.translation, atol=1e-6)
         model.grip = 0.15
-        headset.press(b=1.0)
+        headset.tap_b()
         returned = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
         assert returned.commands == {keys.TARGET_GRIP: model.grip}
         headset.press(a=1.0)
@@ -827,7 +842,7 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
         assert again.commands[keys.TARGET_GRIP] == pytest.approx(model.grip)
         headset.press(a=1.0)
         _drive_until(run, _held)
-        headset.press(b=1.0)
+        headset.tap_b()
         _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
         headset.pose = None
         with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
@@ -1356,8 +1371,9 @@ def test_bimanual_takeover_switches_both_arms_and_stops_on_either_loss(service, 
             np.testing.assert_allclose(_arm_target(paused, arm).translation, pose.translation, atol=1e-6)
         assert paused.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(0.9)
         assert paused.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(0.25)
-        headset.press(b=1.0)
-        assert run.send(BIMANUAL_OBS).commands == model.commands
+        headset.tap_b()
+        returned = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE, obs=BIMANUAL_OBS)
+        assert returned.commands == model.commands
         headset.press(a=1.0)
         assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == MANAGER
         if lost == webxr.LEFT:
@@ -2283,7 +2299,7 @@ def test_a_leader_takeover_holds_the_arms_while_the_leaders_travel_to_them_and_a
         pedal.hold()
         released = _drive_until(run, _held, obs=LEADER_OBS)
         np.testing.assert_allclose(_joints(released, left), FOLLOWER_JOINTS[left])
-        pedal.press(b=1.0)
+        pedal.tap_b()
         _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE, obs=LEADER_OBS)
 
         pedal.right_buttons_sent = False
@@ -2302,10 +2318,8 @@ def test_a_press_of_b_after_a_press_of_the_clutch_between_two_frames_hands_the_a
         _drive(run, 0.1, obs=LEADER_OBS)
 
         pedal.hold(a=1.0)
-        pedal.hold(a=1.0, b=1.0)
-        pedal.hold(a=1.0)
-        step = run.send(LEADER_OBS)
-        assert step is not None and step.outputs[CONTROL_SOURCE] == BASE
+        pedal.tap_b(a=1.0)
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE, obs=LEADER_OBS)
         run.close()
 
 
@@ -5570,6 +5584,8 @@ class _PagePassingASampleAtEachPoll:
     def __init__(self, service: TeleopService):
         self._service = service
         self._latest: dict | None = None
+        # Keeps the order of the samples that the threads of the page pass
+        self._pass_turn = threading.Lock()
         self._server = serve(self._take_samples, '127.0.0.1', 0, process_request=self._answer_state)
         self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}/{PAIRED_FRAGMENT}'
         self._serving = ExitStack()
@@ -5586,14 +5602,18 @@ class _PagePassingASampleAtEachPoll:
         for message in connection:
             self._latest = json.loads(message)
 
+    def _pass_latest(self) -> None:
+        with self._pass_turn:  # One sample, in memory
+            if self._latest is None:
+                return
+            positions, buttons = webxr.parse_controller_message(self._latest)
+            if self._passes(buttons[webxr.RIGHT]):
+                self._service.take_sample(positions, buttons)
+
     def _answer_state(self, connection: ServerConnection, request: Request) -> Response | None:
         if request.path != STATE_PATH:
             return None
-        if self._latest is not None:
-            positions, buttons = webxr.parse_controller_message(self._latest)
-            right = buttons[webxr.RIGHT]
-            if self._passes(right):
-                self._service.take_sample(positions, buttons)
+        self._pass_latest()
         state, cameras = self._service.page_snapshot()
         self._answered(state.phase)
         view = command.PageState(
@@ -5797,7 +5817,24 @@ def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of
     assert np.ptp(moves, axis=0).max() > 0.01, f'{len(moves)} moves with no motion'
 
 
-class _CompletionPage(_PagePassingASampleAtEachPoll):
+class _PagePassingEachButtonChange(_PagePassingASampleAtEachPoll):
+    """A page that also passes each sample that changes a button when it comes. So a slow poll neither misses a tap nor
+    makes it longer."""
+
+    def _take_samples(self, connection: ServerConnection) -> None:
+        values = None
+        for message in connection:
+            sample = json.loads(message)
+            self._latest = sample
+            _, buttons = webxr.parse_controller_message(sample)
+            right = buttons[webxr.RIGHT]
+            assert right is not None, 'the scripted headset tracks its right controller'
+            if right.values != values:
+                values = right.values
+                self._pass_latest()
+
+
+class _CompletionPage(_PagePassingEachButtonChange):
     """Save the sample at the last hold, after two takeovers and handbacks."""
 
     completion: ControllerButtons | None = None
@@ -5923,14 +5960,16 @@ def test_a_takeover_with_no_cameras_cannot_use_the_last_trials_camera_at_ready(s
 
 
 @pytest.mark.timeout(10)
-def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(service):
-    class LoseTracking(_PagePassingASampleAtEachPoll):
+def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(socket_path: Path):
+    class LoseTracking(_PagePassingEachButtonChange):
         def _passes(self, buttons: ControllerButtons | None) -> bool:
             if buttons and buttons.presses[Button.A] == 1 and buttons.values[Button.B] and not service.state().control:
                 service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: None})
                 return False
             return True
 
+    # A hold of 1 s allows the longest tap, so a slow machine does not turn the tap into a hold
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=1.0)
     settings = protocol.SessionParams(OperatorPosition.BACK, takeover=True, cameras=(keys.EXTERIOR_IMAGE,))
     with LoseTracking(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trial = pool.submit(
