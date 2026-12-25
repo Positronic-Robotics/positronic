@@ -93,6 +93,7 @@ Defaults are experimental bounds for supervised testing:
 | `camera_keys` | `image.wrist`, `image.exterior` |
 | `camera_mounts` | none |
 | `arms` / `min_hand_distance` / `max_tracking_error` | `ONE_ARM` (one arm with no name) / 0.1 m / 0.005 m |
+| `control_mode` | none: the arm runs its native law |
 | `image_size` | 640 pixels on the longest edge; aspect ratio preserved |
 | `image_horizon` | Frames of the most recent 3 observations |
 | `images` | `always` |
@@ -104,6 +105,14 @@ Set, for example, `--policy.motion.max_translation=0.02` or `--policy.images=on_
 ```bash
 '--policy.camera_mounts=[{"camera": "image.wrist", "position_m": [-0.074, 0.031, -0.126], "view": [0.313, 0.008, 0.95], "image_up": [-0.95, -0.016, 0.313]}]'
 ```
+
+`--policy.control_mode` sets the control mode of every arm command. The native law of a Franka is a stiff position servo, and the workspace guard gives it no allowance to press into a surface. For contact with a table, as when the hand picks up a flat object, run the Franka under the DROID impedance:
+
+```bash
+--policy.control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE
+```
+
+An arm that runs only its native law refuses a command with a control mode.
 
 A path plays its waypoints in order, with no observation between them. Translation is linear and rotation follows the shortest spherical interpolation. The first segment starts from the latest measured pose, and each later segment from the previous bounded waypoint. Oversized translation and rotation are clamped independently to the per-segment limits, preserving the translation direction and shortest rotation path. A waypoint sets its gripper at the start of its segment. When the gripper changes, the hand holds still at the waypoint for `motion.grip_hold`. The processor waits one sampling period after the final command before requesting the next decision. The tool result and recorded acceptance contain the bounded waypoints, whether any was clamped, and the trajectory duration including that final period. The next observation reports the final waypoint as `previous_target` alongside the measured state; scheduling a path does not confirm arrival. Malformed tool arguments still require correction. The driver performs inverse kinematics and enforces its own joint constraints. These bounds are not collision detection or contact-force limits.
 

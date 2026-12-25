@@ -581,15 +581,18 @@ class Hold(Policy):
 
 ```python
 class Codec:
-    def encode(self, data: dict) -> dict: ...
+    def encode(self, data: Obs) -> Obs: ...
 
     # `data` may be a list of commands; the codec decodes each one.
     def decode(self, data: Any) -> Any: ...
 
     def wrap(
-        self, function: Callable[[dict], Any] | ProcessorRun[Obs, Any]
+        self, function: Callable[[Obs], Any] | ProcessorRun[Obs, Any]
     ) -> Callable[[Obs], Any] | ProcessorRun[Obs, Any]: ...
 ```
+
+`encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
+its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
 
 For example, `runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)), infer)`
 passes the inference callable into the scheduler, and the scheduler's live run

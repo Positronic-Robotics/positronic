@@ -80,6 +80,26 @@ retain an input across yields or pass it to a worker without defensively copying
 > An observation is a consistent selection of independently timestamped signal samples, not a claim that
 > every sensor captured its value at the same instant.
 
+### Codecs and image placement
+
+> A codec is a processor that transforms inputs on the way in and results on the way out.
+
+`encode` and `decode` are convenient for simple transformations. A stateful codec can keep its history in
+its run. Once `Async` can resume a processor, that run can live inside the submitted computation without
+having to masquerade as an `infer` function.
+
+`Codec.wrap` passes the observation mapping to `encode` directly. Selecting one field need not read another.
+A consumer that needs a dictionary, such as a serializer, makes one at that boundary.
+
+Requirements name the cameras. The server's codec specifies how to resize their images. For new stacks,
+let the schedule select the input, then resize eagerly inside the submitted call. This skips unused frames
+and keeps resizing off the control thread without a general lazy-transform API.
+
+**Follow-up:** retire `TransformImages._wrap_run`. Check [deployed stack orders](../codecs/tests/test_image.py)
+for pixel values, validation errors, resize counts and execution thread. Isolate any necessary
+[legacy behavior](https://github.com/Positronic-Robotics/positronic/pull/1849) in compatibility code rather
+than silently moving a resize past a processor that might read the images.
+
 ### Signal samples
 
 Carry timing with the value it describes. Use a policy-level `Sample`, not a mutable timestamp on the

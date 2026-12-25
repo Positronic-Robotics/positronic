@@ -6,6 +6,7 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm import command
+from positronic.policy.base import Obs
 from positronic.policy.codecs import BinarizeGripInference, Codec, FlipGrip
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_finite_positive
@@ -56,7 +57,7 @@ class DroidCodec(Codec):
             raise ValueError(f'{name} must be a nonempty uint8 HWC RGB image, got {image.shape}, {image.dtype}')
         return np.ascontiguousarray(image.transpose(2, 0, 1))
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> dict:
         grip = self._vector(data[keys.GRIP], 1, keys.GRIP)
         if np.any((grip < 0) | (grip > 1)):
             raise ValueError('Observed grip must be in [0, 1]')

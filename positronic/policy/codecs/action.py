@@ -13,6 +13,7 @@ from positronic.dataset.signal import Signal
 from positronic.dataset.transforms.episode import Derive, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import ik_joints_from_episode
+from positronic.policy.base import Obs
 from positronic.policy.keys import RESERVED_FIELDS
 
 from .base import Codec, CommandsPathCodec
@@ -32,7 +33,7 @@ class SplitActionChunk(Codec):
 
     WIRE_NAME = 'split_action_chunk'
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         return data
 
     def decode(self, data: Any) -> list[dict[str, Any]]:

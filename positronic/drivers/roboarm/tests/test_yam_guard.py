@@ -88,6 +88,39 @@ TILTED_BELOW_DESK = command.CartesianPosition(
 )
 
 
+class CountedReads(harness.FaultyChain):
+    """A chain that adds the time of each command, and the reads of its state since the command before, to ``reads``."""
+
+    def __init__(self, *args: Any, reads: list[tuple[float, int]]):
+        super().__init__(*args)
+        self._reads, self._since_command = reads, 0
+
+    def get_observations(self) -> dict[str, np.ndarray]:
+        self._since_command += 1
+        return super().get_observations()
+
+    def command_joint_pos(self, joint_pos: np.ndarray) -> None:
+        super().command_joint_pos(joint_pos)
+        self._reads.append((self._clock.now(), self._since_command))
+        self._since_command = 0
+
+
+@pytest.mark.parametrize(
+    ('cmd', 'kind'), [(TILTED_BELOW_DESK, harness.Kind.POSE), (ACROSS, harness.Kind.JOINTS)], ids=['pose', 'joints']
+)
+def test_the_guard_adds_no_read_of_the_chain_to_a_streamed_tick(cmd: command.CommandType, kind: harness.Kind):
+    case = _one_step(cmd, kind)
+
+    def most_reads_per_tick(box: 'Box | None') -> int:
+        reads: list[tuple[float, int]] = []
+        make_chain = functools.partial(CountedReads, reads=reads)
+        trace = harness.run_case(case, make_chain=make_chain, base_pose=harness.RIGHT_MOUNT, box=box)
+        streamed = trace.start_s + 0.1, trace.start_s + case.duration_s
+        return max(count for at, count in reads if streamed[0] < at < streamed[1])
+
+    assert most_reads_per_tick(BOX) == most_reads_per_tick(None)
+
+
 class ChainOnTheDesk(harness.FaultyChain):
     """A chain with joints as soft as its gains, times ``gain``, over a desk that carries its pads. Its joint 2 rests at
     its target at a gravity factor of 1 plus ``lack``. Each command adds the press of the pads to ``presses``, in N."""

@@ -19,6 +19,7 @@ from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_in
 from positronic_model_server.spec import NAME, VERSION
 
 from positronic import geom, keys
+from positronic.policy.base import Obs
 from positronic.policy.codecs import Codec
 from positronic.policy.control import CONTROL_WAITING_HELP
 from positronic.policy.dagger import HOLD
@@ -50,7 +51,7 @@ class HelpFields(Codec):
 
     WIRE_NAME = 'teleop_help_fields'
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> dict:
         return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
 
     def _decode_single(self, data: dict) -> dict:
