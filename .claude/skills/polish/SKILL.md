@@ -148,8 +148,8 @@ For **every** comment and docstring in the touched files (not just new ones in t
 4. **Width** — re-wrap anything beyond 120 columns.
 5. **Dead suppressions** — for each `noqa` in touched code, remove it and check whether
    `ruff check` flags the line; keep only the ones that fire. Apply the same test to
-   `# type: ignore` only if the project runs a type checker (mypy/pyright configured) —
-   ruff cannot prove a type suppression dead, so without one, leave them alone.
+   `# type: ignore` and `# pyright: ignore` with basedpyright, the type checker that the
+   pre-commit hook runs. ruff cannot prove a type suppression dead.
 
 ## Step 5: Iterate to a fixed point
 

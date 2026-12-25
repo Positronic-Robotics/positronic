@@ -29,7 +29,8 @@ class Codec:
     WIRE_NAME: ClassVar[str]
     WIRE_VERSION: ClassVar[int] = 1
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
+        """Treat the input as read-only. The result may share fields with it or compute them on access."""
         return {}
 
     def decode(self, data: Any) -> Any:
@@ -56,7 +57,7 @@ class Codec:
 
     @overload
     def wrap(
-        self, function: cabc.Callable[[dict], Any], *, level: telemetry.Level = telemetry.Level.CALL
+        self, function: cabc.Callable[[Obs], Any], *, level: telemetry.Level = telemetry.Level.CALL
     ) -> cabc.Callable[[Obs], Any]: ...
 
     @overload
@@ -66,12 +67,13 @@ class Codec:
 
     def wrap(
         self,
-        function: cabc.Callable[[dict], Any] | ProcessorRun[Obs, Any],
+        function: cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any],
         *,
         level: telemetry.Level = telemetry.Level.CALL,
     ) -> cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any]:
         """Encode inputs and decode outputs around a callable or a primed processor run.
 
+        Neither the codec nor the wrapped function owns the observation. Copy it before making changes.
         Steps retain their wake-up time and auxiliary outputs; commands are decoded even when empty.
         A decode error becomes a ``PolicyCommandError``. The caller owns the wrapped dependency,
         including closing it when it is a generator. The spans of a wrapped callable have ``level``, and those of a
@@ -88,7 +90,7 @@ class Codec:
 
         @telemetry.traced(telemetry.component_name(self), level)
         def call(obs: Obs) -> Any:
-            encoded = encode(dict(obs))
+            encoded = encode(obs)
             result = function(encoded)
             if result is None:
                 return result
@@ -155,10 +157,11 @@ class CommandsPathCodec(Codec):
     def _encode_command(self, values: cabc.Mapping[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         if self._commands_path is None or self._commands_path[0] not in data:
             return {}
         name, rest = self._commands_path[0], self._commands_path[1:]
+        assert isinstance(name, str)  # Validated in the constructor.
         return {name: tree.update_at(data[name], rest, lambda commands: [self._encode_command(c) for c in commands])}
 
     def _commands_path_args(self) -> dict[str, Any]:

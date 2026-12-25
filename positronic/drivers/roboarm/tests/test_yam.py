@@ -72,6 +72,7 @@ from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Step
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.keys import OBS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -1154,6 +1155,21 @@ def test_the_setpoint_is_the_joints_and_the_grip_that_the_chain_received_last(ri
         assert setpoint.grip == pytest.approx(1.0 - sent[6])  # the chain's 1 is open
     assert not np.allclose(_last(rig.setpoints).q, RAISED, atol=0.05)
     assert _last(rig.setpoints).grip == pytest.approx(0.6)
+
+
+def test_the_chain_receives_a_streamed_grip_in_proportion(rig: Rig):
+    rig.raise_arm()
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    opened = []
+    for grip in sweep:
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.grip.push(float(grip))
+        rig.tick()
+        opened.append(rig.vendor.targets[-1][6])
+
+    np.testing.assert_allclose(opened, 1.0 - sweep, rtol=0, atol=1e-6)  # the chain's 1 is open
 
 
 def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
@@ -5470,10 +5486,10 @@ class _Idle(Policy):
         self.observed = False
 
     def run(self, runtime) -> PolicyRun:
-        yield
+        obs = yield
         while True:
             self.observed = True
-            yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
 
 def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:

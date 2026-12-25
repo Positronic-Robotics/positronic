@@ -154,4 +154,9 @@ class MolmoAdapter(WireCommandAdapter):
         return {name: raw_obs[name] for name in (mapping.OBS_SIM_STATE, mapping.OBS_TASK_METRICS)}
 
     def terminal(self, result: dict[str, Any]) -> dict[str, Any] | None:
-        return {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])} if result[protocol.FRAME_DONE] else None
+        if not result[protocol.FRAME_DONE]:
+            return None
+        payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
+        if protocol.FRAME_FAULT in result:
+            payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
+        return payload

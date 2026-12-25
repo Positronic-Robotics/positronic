@@ -15,6 +15,7 @@ from positronic.simulator.molmo_spaces import mapping
 
 _MOLMO_DIR = Path(__file__).parents[1]
 _SERVER_DIR = _MOLMO_DIR.parent / 'env_server'
+_ARM_MODULES_DIR = _MOLMO_DIR.parents[1] / 'drivers' / 'roboarm' / 'standalone'
 
 
 def _load(name: str, path: Path) -> types.ModuleType:
@@ -41,7 +42,8 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     _stub('mujoco.cgl', cgl=cgl)
 
     # Register every isolated helper module via monkeypatch so none leak across tests.
-    for name in ('protocol', 'arm_action', 'mujoco_state', 'server'):
+    monkeypatch.setitem(sys.modules, 'motion_guard', _load('motion_guard', _ARM_MODULES_DIR / 'motion_guard.py'))
+    for name in ('protocol', 'arm_action', 'fr3_motion', 'motion_fault', 'mujoco_state', 'server'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('mapping', 'env_hook', 'success_profile'):
         monkeypatch.setitem(sys.modules, name, _load(name, _MOLMO_DIR / f'{name}.py'))
@@ -79,20 +81,29 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     return module
 
 
-def _make_step_env(molmo_env_module: Any, *, rewards: Any, term: Any, trunc: Any) -> Any:
+# A DROID home pose, where the FR3 speed limit of each joint is not zero.
+_HOME = np.array([0.0, -0.628, 0.0, -2.513, 0.0, 1.885, 0.0], dtype=np.float32)
+
+
+def _make_step_env(
+    molmo_env_module: Any, *, rewards: Any, term: Any, trunc: Any, first_success: int | None = None
+) -> Any:
+    """A stepped env whose judge finds a success from the step ``first_success`` on, counted from 0."""
     model = mujoco.MjModel.from_xml_string('<mujoco><worldbody/></mujoco>')
     data = mujoco.MjData(model)
 
     class _MoveGroup:
-        joint_pos = np.zeros(7, dtype=np.float32)
+        joint_pos = _HOME.copy()
         joint_vel = np.zeros(7, dtype=np.float32)
         leaf_frame_to_root = np.eye(4, dtype=np.float64)
+
+    arm = _MoveGroup()
 
     class _RobotView:
         mj_data = data
 
         def get_move_group(self, name: str) -> _MoveGroup:
-            return _MoveGroup()
+            return arm
 
     class _Task:
         def __init__(self) -> None:
@@ -104,8 +115,12 @@ def _make_step_env(molmo_env_module: Any, *, rewards: Any, term: Any, trunc: Any
             return obs, rewards, term, trunc, [{'distance': 0.05}]
 
     class _Judge:
+        steps = 0
+
         def step(self, info: dict[str, Any]) -> Any:
-            return types.SimpleNamespace(done=False, success=False, metrics={'profile_hit': 0.0})
+            success = first_success is not None and self.steps >= first_success
+            self.steps += 1
+            return types.SimpleNamespace(done=False, success=success, metrics={'profile_hit': 0.0})
 
     class _Hook:
         def grip_actuator(self, grip: float) -> float:
@@ -122,6 +137,9 @@ def _make_step_env(molmo_env_module: Any, *, rewards: Any, term: Any, trunc: Any
     env._camera_names = []
     env._control_dt = 0.05
     env._grip = 0.0
+    env._motion_guard = molmo_env_module.motion_guard.MotionGuard(1, molmo_env_module.fr3_motion.FR3_LIMITS)
+    env._fault = None
+    env._succeeded = False
     return env
 
 
@@ -158,6 +176,20 @@ def test_molmo_step_preserves_native_reward_terminated_and_truncated_alongside_j
     assert bool(metrics[f'.{mapping.TASK_METRIC_TRUNCATED}']) is expected_trunc
 
 
+def test_molmo_step_opens_the_hand_in_proportion_to_the_wire_grip(molmo_env_module: Any) -> None:
+    env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False)
+    env._hook = sys.modules['env_hook'].EnvHook()
+    hold = {protocol.COMMAND_TYPE: protocol.HOLD}
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    for grip in sweep:
+        env.step({0: protocol.single_arm_action(hold, float(grip))})
+
+    commanded = [action[mapping.MOLMO_GRIPPER_GROUP][0] for action in env._task.actions]
+    np.testing.assert_allclose(commanded, sweep * mapping.ROBOTIQ_CLOSED, rtol=0, atol=1e-4)  # of 255
+
+
 def test_molmo_step_keeps_the_last_grip_when_the_wire_grip_is_not_finite(molmo_env_module: Any) -> None:
     env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False)
     hold = {protocol.COMMAND_TYPE: protocol.HOLD}
@@ -174,3 +206,52 @@ def test_molmo_reset_task_metrics_omits_step_end_flags_and_handles_scalar_reward
     assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(0.0)
     assert f'.{mapping.TASK_METRIC_TERMINATED}' not in metrics
     assert f'.{mapping.TASK_METRIC_TRUNCATED}' not in metrics
+
+
+def _joint_pos(values: Any) -> dict[str, Any]:
+    return protocol.single_arm_action(
+        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.asarray(values)}, 0.0
+    )
+
+
+def _jerky(env: Any) -> list[dict[str, Any]]:
+    """The slots of the frames of a home target, then two targets that jump 0.5 rad on joint 0."""
+    frames = []
+    for jump in (0.0, 0.5, 0.0):
+        frames.append(env.step({0: _joint_pos(_HOME + np.eye(7, dtype=np.float32)[0] * jump)})[protocol.SLOTS][0])
+    return frames
+
+
+def test_molmo_step_ends_the_episode_as_a_failure_at_the_second_target_jump(molmo_env_module: Any) -> None:
+    env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False)
+
+    first, second, third = _jerky(env)
+
+    assert not first[protocol.FRAME_DONE] and not second[protocol.FRAME_DONE]
+    assert protocol.FRAME_FAULT not in second
+    assert third[protocol.FRAME_DONE] is True
+    assert third[protocol.FRAME_SUCCESS] is False
+    assert third[protocol.FRAME_FAULT] == protocol.FAULT_TARGET_JUMPS
+
+
+def test_molmo_step_keeps_a_success_of_an_earlier_step_at_a_motion_fault(molmo_env_module: Any) -> None:
+    env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False, first_success=1)
+
+    *_, last = _jerky(env)
+
+    assert last[protocol.FRAME_DONE] is True
+    assert last[protocol.FRAME_SUCCESS] is True
+    assert protocol.FRAME_FAULT not in last
+
+
+def test_molmo_step_ends_the_episode_at_a_joint_speed_near_the_fr3_limit(molmo_env_module: Any) -> None:
+    env = _make_step_env(molmo_env_module, rewards=0.0, term=False, trunc=False)
+    hold = protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.0)
+    arm = env._robot_view.get_move_group('arm')
+
+    arm.joint_vel = np.array([2.5, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    (slot,) = env.step({0: hold})[protocol.SLOTS]
+
+    assert slot[protocol.FRAME_DONE] is True
+    assert slot[protocol.FRAME_SUCCESS] is False
+    assert slot[protocol.FRAME_FAULT] == protocol.FAULT_JOINT_SPEED

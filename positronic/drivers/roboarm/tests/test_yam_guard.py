@@ -1,10 +1,13 @@
 """The YAM guard through the YAM driver: random commands and chain faults with the guard on and off, judged by the
 independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
+
+``YAM_HARNESS_CASES`` sets the count of random cases of each test (default 2); the CI job of the YAM driver runs more.
 """
 
 import dataclasses
 import functools
 import itertools
+import os
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +29,6 @@ from positronic.drivers.roboarm.models import YAM_JOINT_NAMES, YAM_MJCF_PATH, YA
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.desk_press import rest_on_the_desk
 from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, HalfSpace, MenagerieYam
-from positronic.drivers.roboarm.tests.test_yam_harness import CASES
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation, GravityModel
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
 
 sk = pytest.importorskip('shared_kinematics')
 
+CASES = int(os.environ.get('YAM_HARNESS_CASES', '2'))
 BOX = harness.guard_box()  # the mid plane between the two arms, and the desk top
 PRESS_BOX = sk.Box(
     sides=[sk.Side(name=BoxSide.DESK, kind='surface', n=(0.0, 0.0, 1.0), d=-harness.DESK_Z)],
@@ -83,6 +86,39 @@ def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived():
 TILTED_BELOW_DESK = command.CartesianPosition(
     geom.Transform3D(np.array([0.65, -0.30, harness.DESK_Z - 0.1]), geom.Rotation.from_euler([np.pi - 0.3, 0.0, 0.0]))
 )
+
+
+class CountedReads(harness.FaultyChain):
+    """A chain that adds the time of each command, and the reads of its state since the command before, to ``reads``."""
+
+    def __init__(self, *args: Any, reads: list[tuple[float, int]]):
+        super().__init__(*args)
+        self._reads, self._since_command = reads, 0
+
+    def get_observations(self) -> dict[str, np.ndarray]:
+        self._since_command += 1
+        return super().get_observations()
+
+    def command_joint_pos(self, joint_pos: np.ndarray) -> None:
+        super().command_joint_pos(joint_pos)
+        self._reads.append((self._clock.now(), self._since_command))
+        self._since_command = 0
+
+
+@pytest.mark.parametrize(
+    ('cmd', 'kind'), [(TILTED_BELOW_DESK, harness.Kind.POSE), (ACROSS, harness.Kind.JOINTS)], ids=['pose', 'joints']
+)
+def test_the_guard_adds_no_read_of_the_chain_to_a_streamed_tick(cmd: command.CommandType, kind: harness.Kind):
+    case = _one_step(cmd, kind)
+
+    def most_reads_per_tick(box: 'Box | None') -> int:
+        reads: list[tuple[float, int]] = []
+        make_chain = functools.partial(CountedReads, reads=reads)
+        trace = harness.run_case(case, make_chain=make_chain, base_pose=harness.RIGHT_MOUNT, box=box)
+        streamed = trace.start_s + 0.1, trace.start_s + case.duration_s
+        return max(count for at, count in reads if streamed[0] < at < streamed[1])
+
+    assert most_reads_per_tick(BOX) == most_reads_per_tick(None)
 
 
 class ChainOnTheDesk(harness.FaultyChain):

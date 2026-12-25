@@ -16,15 +16,19 @@ from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from positronic_model_server.serialization import encode_jpeg
 from positronic_model_server.websocket_wire import ServedUnixSocket
+from pydantic import TypeAdapter
 from starlette.status import WS_1008_POLICY_VIOLATION
 
 from positronic import geom, keys
 from positronic.drivers.webxr import RIGHT, ControllerButtons
 from positronic.policy.base import PolicyEnd
-from positronic.policy.keys import END
+from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.help import Help, HelpKind, WaitingHelp
+from positronic.policy.keys import ANSWER, END
 from positronic.teleop import protocol
+from positronic.teleop.controls import Control, ControlSample
 from positronic.teleop.protocol import session_query
-from positronic.teleop.service import Button, Phase, TeleopService
+from positronic.teleop.service import Button, ControlMap, Event, Phase, TeleopService
 from positronic.teleop.stereo import STEREO_PATH, StereoSwitch
 from positronic.teleop.tests.conftest import TeleopConnection
 from positronic.teleop.window import STATIC_DIR, Window, WindowStatus, window_app
@@ -65,6 +69,7 @@ def waiting(service, socket_path, connect):
 def test_the_window_says_when_no_trial_waits(window):
     assert window.get('/status').json() == {
         'phase': 'idle',
+        'button_view': ANY,
         'task': '',
         'control': False,
         'cameras': [],
@@ -72,15 +77,16 @@ def test_the_window_says_when_no_trial_waits(window):
         'clutch_key': False,
         'clutch_in': None,
         'keys': False,
+        'needs_window_prompt': False,
         'lines': ['Waiting for a trial'],
     }
 
 
-def _b(down: bool, presses: int) -> ControllerButtons:
+def _b(down: bool, presses: int, view: int | None = None) -> ControllerButtons:
     """The buttons of the right controller with B ``down`` or up, and ``presses`` presses of B."""
     values, counts = [0.0] * (max(Button) + 1), [0] * (max(Button) + 1)
     values[Button.B], counts[Button.B] = float(down), presses
-    return ControllerButtons(tuple(values), tuple(counts))
+    return ControllerButtons(tuple(values), tuple(counts), press_views=(view,) * len(values))
 
 
 def test_the_status_says_whether_the_service_gets_controller_data(socket_path):
@@ -94,7 +100,7 @@ def test_the_status_says_whether_the_service_gets_controller_data(socket_path):
 def _ready_from_the_headset(service, waiting) -> None:
     """Press B on the headset, as only the headset or the phone gives Ready."""
     service.take_sample({}, {RIGHT: _b(False, 0)})
-    service.take_sample({}, {RIGHT: _b(True, 1)})
+    service.take_sample({}, {RIGHT: _b(True, 1, service.state().button_view)})
     waiting.wait_open()
 
 
@@ -103,24 +109,26 @@ def test_the_window_offers_no_ready(window, waiting):
     assert 'id="ready"' not in window.get('/').text
     status = window.get('/status').json()
     assert status['phase'] == 'ready_wait'
-    assert status['lines'] == ['Human trial', 'Press B: Ready', 'Press the stick: Cancel']
+    assert status['lines'] == ['Human trial', 'Press B: Ready', 'Press the right stick: Cancel']
 
 
 def test_cancel_from_the_window_cancels_the_trial(window, waiting):
-    assert window.post('/cancel').status_code == 200
+    view = window.get('/status').json()['button_view']
+    assert window.post('/cancel', params={'button_view': view - 1}).status_code == 409
+    assert window.post('/cancel', params={'button_view': view}).status_code == 200
     with pytest.raises(RuntimeError, match='cancelled the trial'):
         waiting.wait_open()
     assert window.get('/status').json()['phase'] == 'idle'
 
 
 def test_cancel_with_no_trial_that_waits_is_refused(window):
-    answer = window.post('/cancel')
+    answer = window.post('/cancel', params={'button_view': 0})
     assert answer.status_code == 409
     assert answer.json()['detail'] == 'no trial waits for Ready'
 
 
 def test_the_clutch_key_with_no_trial_that_leader_arms_drive_is_refused(window: TestClient):
-    answer = window.post('/clutch')
+    answer = window.post('/clutch', params={'button_view': 0, 'repeated': False})
     assert answer.status_code == 409
     assert answer.json()['detail'] == 'no trial that leader arms drive runs'
 
@@ -131,10 +139,33 @@ def key_window(service: TeleopService) -> TestClient:
     return TestClient(window_app(service, keys=True), base_url='http://127.0.0.1:5006')
 
 
-def _keys(window: TestClient, *down: str, confirm: int = 0, cancel: int = 0) -> None:
+def _keys(window: TestClient, *down: str, confirm: int = 0, cancel: int = 0, view: int | None = None) -> None:
     """Send the window keys that are ``down`` and the press count of each control."""
-    answer = window.post('/keys', json={'down': list(down), 'presses': {'confirm': confirm, 'cancel': cancel}})
+    if view is None:
+        view = window.get('/status').json()['button_view']
+    counts = {'confirm': confirm, 'cancel': cancel}
+    answer = window.post(
+        '/keys', json={'down': list(down), 'presses': counts, 'press_views': dict.fromkeys(counts, view), 'held_ms': {}}
+    )
     assert answer.status_code == 200, answer.text
+
+
+def test_enter_cannot_answer_a_request_that_the_window_did_not_show(key_window: TestClient, waiting: TeleopConnection):
+    _keys(key_window)
+    _keys(key_window, 'confirm', confirm=1)
+    waiting.wait_open()
+    _keys(key_window, confirm=1)
+    old = key_window.get('/status').json()['button_view']
+    help_request = Help(kind=HelpKind.APPROVE, reason='Continue?')
+    request = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=help_request, n=1).model_dump_json()}
+    assert ANSWER not in waiting.frame(request)
+    status = key_window.get('/status').json()
+    assert help_request.reason in status['lines']
+    _keys(key_window, 'confirm', confirm=2, view=old)
+    _keys(key_window, confirm=2, view=old)
+    assert ANSWER not in waiting.frame(request)
+    _keys(key_window, 'confirm', confirm=3, view=status['button_view'])
+    assert ANSWER in waiting.frame(request)
 
 
 def test_a_press_of_enter_is_ready_and_a_hold_of_enter_completes_the_trial(
@@ -181,24 +212,18 @@ def test_the_window_takes_no_keys_when_another_device_gives_the_controls(window:
     assert window.post('/keys', json={'down': [], 'presses': {}}).status_code == 404
 
 
-def _window_key_samples(events: list[list]) -> list[dict]:
-    """The `/keys` body of the window page after each of ``events``: a key down as ``['down', key, repeat]``, a key up
-    as ``['up', key]``, or a loss of the focus as ``['blur']``."""
-    script = """
+def _window_keys(script: str, data: object) -> list[dict[str, object]]:
+    """Run the window keys under Node and return the samples the script reports."""
+    setup = """
     const { WindowKeys } = await import(process.argv[1]);
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
     const keys = new WindowKeys();
-    const take = {
-      down: (key, repeat) => keys.press(key, repeat),
-      up: (key) => keys.release(key),
-      blur: () => keys.releaseAll(),
-    };
-    console.log(JSON.stringify(JSON.parse(input).map(([kind, ...args]) => (take[kind](...args), keys.sample()))));
+    keys.delivered(keys.sample());
     """
     node = subprocess.run(
-        ['node', '--input-type=module', '-e', script, (STATIC_DIR / 'window-keys.js').as_uri()],
-        input=json.dumps(events),
+        ['node', '--input-type=module', '-e', setup + script, (STATIC_DIR / 'window-keys.js').as_uri()],
+        input=json.dumps(data),
         capture_output=True,
         text=True,
         check=True,
@@ -206,24 +231,134 @@ def _window_key_samples(events: list[list]) -> list[dict]:
     return json.loads(node.stdout)
 
 
+def _window_key_samples(events: list[list]) -> list[dict]:
+    """The `/keys` body of the window page after each of ``events``: a key down as ``['down', key, repeat]``, a key up
+    as ``['up', key]``, or a loss of the focus as ``['blur']``."""
+    script = """
+    const take = {
+      down: (key, repeat, view) => keys.press(key, repeat, view),
+      up: (key) => keys.release(key),
+      blur: () => keys.releaseAll(),
+    };
+    console.log(JSON.stringify(JSON.parse(input).map(([kind, ...args]) => {
+      take[kind](...args);
+      const sample = keys.sample();
+      keys.delivered(sample);
+      return sample;
+    })));
+    """
+    return _window_keys(script, events)
+
+
 @pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
 def test_the_page_sends_enter_as_confirm_and_escape_as_cancel_and_counts_no_repeat_as_a_press():
     samples = _window_key_samples([
-        ['down', 'Enter', False],
-        ['down', 'Enter', True],
-        ['down', 'a', False],
+        ['down', 'Enter', False, 3],
+        ['down', 'Enter', True, 4],
+        ['down', 'a', False, 4],
         ['up', 'Enter'],
-        ['down', 'Escape', False],
+        ['down', 'Escape', False, 5],
         ['blur'],
     ])
+    held = [sample.pop('held_ms') for sample in samples]
+    assert all(set(duration) == {'confirm'} for duration in held[:4])
+    assert held[0]['confirm'] <= held[1]['confirm'] <= held[2]['confirm'] <= held[3]['confirm']
+    assert held[4] == {**held[3], 'cancel': held[4]['cancel']} and held[5] == {}
+    assert [sample.pop('press_views') for sample in samples] == [*[{'confirm': 3}] * 4, {'confirm': 3, 'cancel': 5}, {}]
     assert samples == [
         {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
         {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
         {'down': ['confirm'], 'presses': {'confirm': 1, 'cancel': 0}},
         {'down': [], 'presses': {'confirm': 1, 'cancel': 0}},
         {'down': ['cancel'], 'presses': {'confirm': 1, 'cancel': 1}},
-        {'down': [], 'presses': {'confirm': 1, 'cancel': 1}},
+        {'down': [], 'presses': {'confirm': 0, 'cancel': 0}},
     ]
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+@pytest.mark.parametrize(('end', 'expected'), [(['blur'], []), (['up', 'Enter'], [Event.HAND_BACK])])
+def test_only_a_physical_release_of_enter_hands_back_to_the_model(end: list[str], expected: list[Event]):
+    keys = _window_key_samples([['up', 'Enter'], ['down', 'Enter', False], end])
+    controls = ControlMap(1)
+    events = []
+    for i, sample in enumerate(keys):
+        state = TypeAdapter(ControlSample).validate_python(sample)
+        events.extend(controls.events(state, i * 100_000_000, hand_back=True))
+    assert events == expected
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+def test_an_enter_after_refocus_answers_once_even_when_the_previous_request_still_waits(
+    key_window: TestClient, waiting: TeleopConnection
+):
+    ready = key_window.get('/status').json()['button_view']
+    _keys(key_window)
+    _keys(key_window, 'confirm', confirm=1, view=ready)
+    waiting.wait_open()
+    _keys(key_window, confirm=1, view=ready)
+    request = Help(kind=HelpKind.APPROVE, reason='Continue?')
+    frame = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=request, n=1).model_dump_json()}
+    assert ANSWER not in waiting.frame(frame)
+    view = key_window.get('/status').json()['button_view']
+    script = """
+    const [ready, view] = JSON.parse(input);
+    keys.press('Enter', false, ready);
+    keys.delivered(keys.sample());
+    keys.release('Enter');
+    const delayed = keys.sample();
+    keys.releaseAll();
+    keys.press('Enter', false, view);
+    keys.delivered(delayed);
+    const failed = keys.sample();
+    const reset = keys.sample();
+    keys.delivered(reset);
+    console.log(JSON.stringify([delayed, failed, reset, keys.sample()]));
+    """
+    delayed, failed, reset, fresh = _window_keys(script, [ready, view])
+    assert failed == reset
+    for sample in (delayed, reset):
+        assert key_window.post('/keys', json=sample).status_code == 200
+        assert ANSWER not in waiting.frame(frame)
+    assert key_window.post('/keys', json=fresh).status_code == 200
+    answer = waiting.frame(frame)[ANSWER]
+    assert answer['n'] == 1
+    assert key_window.post('/keys', json=fresh).status_code == 200
+    # The same request keeps its answer, including the time of the original press.
+    assert waiting.frame(frame)[ANSWER] == answer
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+@pytest.mark.parametrize(('start', 'arrival', 'hand_back'), [(10, 450, False), (350, 450, True), (350, 600, False)])
+def test_a_handback_needs_a_short_tap_and_a_timely_release_after_reset(
+    key_window: TestClient,
+    service: TeleopService,
+    monkeypatch: pytest.MonkeyPatch,
+    start: int,
+    arrival: int,
+    hand_back: bool,
+):
+    script = """
+    let now = JSON.parse(input);
+    globalThis.performance = {now: () => now};
+    keys.releaseAll();
+    const reset = keys.sample();
+    keys.press('Enter', false, 7);
+    now = 350;
+    keys.delivered(reset);
+    const down = keys.sample();
+    now = 450;
+    keys.release('Enter');
+    console.log(JSON.stringify([reset, down, keys.sample()]));
+    """
+    received: list[ControlSample] = []
+    monkeypatch.setattr(service, 'take_controls', received.append)
+    controls = ControlMap(0.4)
+    events = []
+    for ms, data in zip((0, 350, arrival), _window_keys(script, start), strict=True):
+        assert key_window.post('/keys', json=data).status_code == 200
+        events.extend(controls.events(received[-1], ms * 1_000_000, hand_back=True))
+    assert received[-1].held_ms == {Control.CONFIRM: 450 - start}
+    assert events == ([Event.HAND_BACK] if hand_back else [])
 
 
 def test_the_window_serves_the_keys_module_of_its_page(window: TestClient):
@@ -306,6 +441,7 @@ def test_a_policy_that_leaves_mid_trial_leaves_no_old_task_in_the_window(window,
     # The samples of the trial can be younger than the silence limit.
     assert window.get('/status').json() == {
         'phase': 'idle',
+        'button_view': ANY,
         'task': '',
         'control': False,
         'cameras': [],
@@ -313,6 +449,7 @@ def test_a_policy_that_leaves_mid_trial_leaves_no_old_task_in_the_window(window,
         'clutch_key': False,
         'clutch_in': None,
         'keys': False,
+        'needs_window_prompt': False,
         'lines': ['Waiting for a trial'],
     }
 
@@ -320,9 +457,9 @@ def test_a_policy_that_leaves_mid_trial_leaves_no_old_task_in_the_window(window,
 def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(window, service, waiting):
     _ready_from_the_headset(service, waiting)
     service.take_sample({}, {RIGHT: _b(False, 1)})
-    service.take_sample({}, {RIGHT: _b(True, 2)})
+    service.take_sample({}, {RIGHT: _b(True, 2, service.state().button_view)})
     time.sleep(0.3)
-    service.take_sample({}, {RIGHT: _b(True, 2)})
+    service.take_sample({}, {RIGHT: _b(True, 2, service.state().button_view)})
     assert waiting.frame(FRAME_REQUEST)[END] == PolicyEnd.COMPLETE.value
     assert window.get('/status').json()['phase'] == 'ended'
     waiting.close()
@@ -333,6 +470,7 @@ def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(win
     # The samples of the trial can be younger than the silence limit.
     assert window.get('/status').json() == {
         'phase': 'idle',
+        'button_view': ANY,
         'task': '',
         'control': False,
         'cameras': [],
@@ -340,6 +478,7 @@ def test_the_window_shows_no_trial_after_the_last_session_ends_with_complete(win
         'clutch_key': False,
         'clutch_in': None,
         'keys': False,
+        'needs_window_prompt': False,
         'lines': ['Waiting for a trial'],
     }
 
@@ -391,3 +530,79 @@ def test_the_window_tells_a_stereo_feed_at_its_connect_and_at_each_change_whethe
             service.ask_for_stereo(camera)
             switches.append(StereoSwitch.model_validate_json(feed.receive_text()))
     assert [switch.on for switch in switches] == [False, True, False, True, False]
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+@pytest.mark.parametrize('duration', [200, 420])
+def test_a_late_enter_sample_cannot_complete_a_trial_without_a_full_hold(
+    key_window: TestClient, service: TeleopService, monkeypatch: pytest.MonkeyPatch, duration: int
+):
+    script = """
+    let now = 0;
+    globalThis.performance = {now: () => now};
+    keys.press('Enter', false, 7);
+    const down = keys.sample();
+    now = JSON.parse(input);
+    const pending = keys.sample();
+    now += 50;
+    keys.release('Enter');
+    console.log(JSON.stringify([down, pending, keys.sample()]));
+    """
+    received: list[ControlSample] = []
+    monkeypatch.setattr(service, 'take_controls', received.append)
+    controls = ControlMap(0.4)
+    events = []
+    for ms, data in zip((0, 420, 480), _window_keys(script, duration), strict=True):
+        assert key_window.post('/keys', json=data).status_code == 200
+        events.extend(controls.events(received[-1], ms * 1_000_000, hand_back=True))
+    assert events == ([Event.COMPLETE] if duration >= 400 else [])
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the window page')
+def test_a_failed_poll_with_live_keyboard_reports_withdraws_enter_until_the_next_paint():
+    script = """
+    const elements = {};
+    const get = id => elements[id] ??= {
+      replaceChildren() {}, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({left: 0, top: 0, right: 50, bottom: 50}),
+    };
+    globalThis.window = Object.assign(new EventTarget(), {innerWidth: 390, innerHeight: 844});
+    globalThis.document = Object.assign(new EventTarget(), {getElementById: get, createElement: () => get(Symbol())});
+    let tick, poll, ok = true;
+    const pending = [], messages = [];
+    globalThis.setTimeout = fn => { poll = fn; };
+    globalThis.setInterval = fn => { tick = fn; };
+    globalThis.requestAnimationFrame = fn => pending.push(fn);
+    const paint = () => { while (pending.length) pending.shift()(); };
+    const prompt = {phase: 'running', button_view: 7, cameras: [], keys: true, lines: ['Enter: Yes']};
+    globalThis.fetch = async (url, options) => {
+      if (url === '/keys') messages.push(JSON.parse(options.body));
+      return {ok: url === '/keys' || ok, status: ok ? 200 : 503, json: async () => prompt};
+    };
+    const page = JSON.parse(input).replace("'/window-keys.js'", JSON.stringify(process.argv[1]));
+    await import('data:text/javascript,' + encodeURIComponent(page));
+    await tick();
+    const enter = async () => {
+      const key = {key: 'Enter', repeat: false};
+      document.dispatchEvent(Object.assign(new Event('keydown'), key));
+      await Promise.resolve();
+      document.dispatchEvent(Object.assign(new Event('keyup'), key));
+      await Promise.resolve();
+    };
+    paint();
+    await enter();
+    await poll();
+    ok = false;
+    await poll();
+    paint();
+    await enter();
+    ok = true;
+    await poll();
+    await enter();
+    paint();
+    await enter();
+    console.log(JSON.stringify(messages.filter(sample => sample.down.includes('confirm'))));
+    """
+    page = (STATIC_DIR / 'window.html').read_text().split('<script type="module">')[1].split('</script>')[0]
+    samples = _window_keys(script, page)
+    assert [sample['press_views'] for sample in samples] == [{'confirm': view} for view in (7, None, None, 7)]

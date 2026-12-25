@@ -61,6 +61,7 @@ from positronic.eval import Embodiment, Eval, InferenceCharge, Task, rig_config_
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, PolicyRun, Runtime, Step
 from positronic.policy.harness import Rollout
+from positronic.policy.keys import OBS
 from positronic.simulator.env_server.telemetry import ENV_TELEMETRY_DIR
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
@@ -83,9 +84,9 @@ class _IdlePolicy(Policy):
     """A policy that asks for regular calls without emitting commands."""
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        yield
+        obs = yield
         while True:
-            yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
 
 @pytest.mark.timeout(30.0)

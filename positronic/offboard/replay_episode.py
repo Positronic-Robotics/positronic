@@ -148,7 +148,7 @@ class _Recording:
         not state.
         """
         samples = self.samples(rig.sent, time_ns)
-        runtime.start_tick(min((stamp for name, (_, stamp) in samples.items() if keys.is_camera(name)), default=None))
+        observed_ns = min((stamp for name, (_, stamp) in samples.items() if keys.is_camera(name)), default=None)
         obs = {
             **{name: value for name, (value, _) in samples.items()},
             keys.TASK: self.instruction(time_ns),
@@ -160,6 +160,7 @@ class _Recording:
             if not _is_recording_only(self.ep, image):
                 obs[keys.camera_meta_of(image)] = meta
         try:
+            obs.update(runtime.start_tick(observed_ns))
             step = run.send(obs)
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')

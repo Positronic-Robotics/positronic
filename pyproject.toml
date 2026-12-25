@@ -385,7 +385,7 @@ ignore = ["positronic/vendors"]
 # Isolated simulators import env_server modules directly from PYTHONPATH.
 [[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/robolab"
-extraPaths = [".", "positronic/simulator/env_server"]
+extraPaths = [".", "positronic/simulator/env_server", "positronic/drivers/roboarm/standalone"]
 
 [[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/libero"
@@ -393,7 +393,7 @@ extraPaths = [".", "positronic/simulator/env_server"]
 
 [[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/molmo_spaces"
-extraPaths = [".", "positronic/simulator/env_server"]
+extraPaths = [".", "positronic/simulator/env_server", "positronic/drivers/roboarm/standalone"]
 
 [[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/amazon_abc"

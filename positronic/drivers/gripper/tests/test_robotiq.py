@@ -5,6 +5,7 @@ import logging
 from enum import Enum, auto
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import pimm
@@ -290,6 +291,21 @@ def test_speed_and_force_reach_their_own_bytes(monkeypatch):
     _pump(loop, clock, 1)
 
     assert bus.writes[-1][2] == 10 << 8 | 200
+
+
+def test_the_position_request_follows_a_streamed_grip_in_proportion(monkeypatch: pytest.MonkeyPatch):
+    bus, clock = FakeBus(), MockClock()
+    _, requests, loop = _driven(monkeypatch, bus, clock)
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    asked = []
+    for grip in sweep:
+        requests.push(float(grip))
+        _pump(loop, clock, 1)
+        asked.append(bus.writes[-1][1])
+
+    np.testing.assert_allclose(asked, sweep * 255, rtol=0, atol=1)  # the register holds whole counts
 
 
 def _readier(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[None, None]:
