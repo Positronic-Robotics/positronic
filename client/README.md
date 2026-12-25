@@ -489,7 +489,8 @@ an answer from a platform that does not send them. `positronic eval status` prin
 the report and the replay as plain lines.
 `artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`
 as the account that filed the plan, or as a member of the organization it was filed for: it gives a
-signed URL for each file. An episode is every file
+signed URL for each file. While the plan runs or waits for its labels, `partial=true` gives the recordings
+so far. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
 
 Each row of `submissions.list` carries `kind`, `sim` or `rig`, and `success`: the judged episodes and the
@@ -880,6 +881,11 @@ refuses an `eval` that the submission does not run. A platform that sends no `ev
 refuses every other run: a run still going has a part-written prefix, and a run that failed with no
 `scores` reads its records off `submissions.get`. It also lists a finished rig plan, for the account
 that filed it (§Eval plans).
+
+`partial=true` also lists a rig plan that runs, or that waits for its labels. The page then holds the whole
+recording of each episode so far that counts or that waits for its label. `complete` is false on each page, also
+on the last one, until the plan finishes. A list is whole only where each of its pages is complete. An episode that
+the lab rejects leaves the list and runs again, and its new recording has another key.
 
 `users.me` reports the plan's rules as a list of `QuotaLimit`, each with its own key, window and
 subject; `MeResponse.quota_for(QUOTA_SUBMISSIONS_DAY)` reads one by key, from the keys the package

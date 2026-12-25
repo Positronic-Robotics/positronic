@@ -18,13 +18,34 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir> --eval=<eval na
 - A submission of several evals has the files of each eval in `<dir>/<eval name>/`. `--eval` downloads the
   files of one eval into `<dir>`. `positronic eval status --id=<hex id>` lists the evals of a submission.
 - The platform refuses a run that is not finished. It also lists a failed run that has scores.
+- `--partial` also downloads a rig plan that runs, or that waits for its labels (below).
 - A file that is already in `<dir>` with the same size is not downloaded again. If a download stops, run the
   same command again.
 - The command writes a file as `<name>.part` until the file is complete.
 - The command gets the links one page at a time, and each link expires after 15 minutes. When a link expires
   before its file starts, the command stops. Run it again for new links.
 
+## Download a rig plan that runs
+
+A rig plan can run for days, and its last episodes can then wait for their labels. `--partial` downloads each
+episode that is recorded so far:
+
+```bash
+uv run positronic eval download --id=<hex id> --output_dir=<dir> --partial
+```
+
+- A recording is ready soon after its episode ends, and the command gets only whole recordings. A label can add
+  files to a recording later.
+- The command says when the plan had not finished. Run it again to get the new episodes.
+- An episode can wait for its label. `PlatformClient.list_episodes` gives such an episode the outcome `unlabeled`.
+- An episode that the lab rejects runs again under another path. The command does not delete the recording that you
+  downloaded before. When the plan finishes, download it into a new directory: `<dir>` then holds no such recording.
+- A plan that is canceled or that fails gives no files.
+
+## The files
+
 [Submit a policy image](../../../docs/submit-a-policy-image.md#the-episodes) tells what the files of a run
 hold and where to start: `result.json`, then the episodes under `attempts/<n>/episodes/`.
 
-In Python, `PlatformClient.list_artifacts` gives the same files, one page at a time, each with a signed URL.
+In Python, `PlatformClient.list_artifacts` gives the same files, one page at a time, each with a signed URL. Pass
+`partial=True` for a rig plan that runs. `complete` of a page is false until the plan finishes.

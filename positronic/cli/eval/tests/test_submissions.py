@@ -7,6 +7,7 @@ commands that require a key.
 import json
 from collections.abc import Callable
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -43,6 +44,7 @@ from platform_client.responses import (
     PlanOutcome,
     ReplayLink,
     ReportLink,
+    RunningSubmissionView,
     Scores,
     StationResponse,
     SubmissionListResponse,
@@ -1060,6 +1062,48 @@ def test_download_of_a_run_that_has_not_finished_reports_the_refusal(platform, s
 
     assert caught.value.fault is Fault.CALLER
     assert store.seen == []
+
+
+def test_download_of_a_plan_that_runs_gets_its_recordings_so_far_and_says_that_more_can_come(
+    platform: StubPlatform,
+    store: StubStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    evals = [EvalView(status=SubmissionStatus.running)]
+    running = RunningSubmissionView(id=SUBMISSION, running_since=WHEN, evals=evals)
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (running, 200)})
+    first, last = store.entries({'episodes/0/meta.json': b'{}', 'episodes/1/meta.json': b'[]'})
+    pages = [
+        ArtifactListResponse(artifacts=[first], next=first.key, complete=False),
+        # The plan finished between the two pages, so the first page can lack a file.
+        ArtifactListResponse(artifacts=[last]),
+    ]
+    platform.answer_in_turn(routes.SUBMISSIONS_ARTIFACTS, [(page, 200) for page in pages])
+
+    argv = ['positronic', 'eval', 'download', f'--id={ID}', f'--output_dir={tmp_path}', '--partial']
+    monkeypatch.setattr('sys.argv', argv)
+
+    _internal_main()
+
+    assert (tmp_path / 'episodes/1/meta.json').read_bytes() == b'[]'
+    assert [page.url.params['partial'] for page in _artifact_requests(platform)] == ['true', 'true']
+    assert capsys.readouterr().out.splitlines() == [
+        f'{tmp_path}: 2 downloaded, 0 already there',
+        'These files are not complete: the run had not finished. Run the command again to get the rest.',
+    ]
+
+
+def test_download_asks_for_a_whole_run_unless_partial_is_given(
+    platform: StubPlatform, store: StubStore, run_command: Callable[..., object], tmp_path: Path
+):
+    _pages(platform, store.entries({'result.json': b'{}'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert platform.request_to(routes.SUBMISSIONS_ARTIFACTS).url.params['partial'] == 'false'
 
 
 WITH_PAGES = FinishedSubmissionView(

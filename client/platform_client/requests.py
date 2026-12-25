@@ -92,6 +92,7 @@ class SubmissionArtifactsQuery(BaseModel):
     prefix: `episodes/` lists the episodes alone. `after` is the key the page before it ended on.
     A `limit` above the gateway's cap is clamped to it. `eval` names the eval of the submission whose records
     to list; None lists those of its first eval. A platform that sends no `evals` on a view ignores it.
+    `partial` also lists a rig plan that runs: the recordings of its episodes so far.
     """
 
     model_config = INPUT_MODEL_CONFIG
@@ -101,6 +102,7 @@ class SubmissionArtifactsQuery(BaseModel):
     prefix: str | None = None
     after: str | None = None
     limit: int | None = Field(default=None, gt=0)
+    partial: bool = False
 
 
 class SubmissionReportQuery(BaseModel):

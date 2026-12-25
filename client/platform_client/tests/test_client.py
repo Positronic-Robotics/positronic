@@ -626,7 +626,7 @@ def test_list_artifacts_parses_every_entry_and_its_cursor():
     assert response.artifacts[0].size == 812
     assert response.next == response.artifacts[-1].key
     assert gateway.request().url.path == routes.SUBMISSIONS_ARTIFACTS
-    assert dict(gateway.request().url.params) == {'id': '1f'}
+    assert dict(gateway.request().url.params) == {'id': '1f', 'partial': 'false'}
 
 
 def test_list_artifacts_sends_only_the_narrowing_the_caller_named():
@@ -634,14 +634,22 @@ def test_list_artifacts_sends_only_the_narrowing_the_caller_named():
     gateway = Gateway(200, {'artifacts': [], 'next': None})
     make_client(gateway).list_artifacts(SubmissionId(0x1F), prefix='episodes/', limit=2)
 
-    assert dict(gateway.request().url.params) == {'id': '1f', 'prefix': 'episodes/', 'limit': '2'}
+    assert dict(gateway.request().url.params) == {'id': '1f', 'prefix': 'episodes/', 'limit': '2', 'partial': 'false'}
 
 
 def test_list_artifacts_names_the_eval_whose_records_it_lists():
     gateway = Gateway(200, {'artifacts': [], 'next': None})
     make_client(gateway).list_artifacts(SubmissionId(0x1F), eval=EvalRef('example.part_b'))
 
-    assert dict(gateway.request().url.params) == {'id': '1f', 'eval': 'example.part_b'}
+    assert dict(gateway.request().url.params) == {'id': '1f', 'eval': 'example.part_b', 'partial': 'false'}
+
+
+def test_list_artifacts_asks_for_the_recordings_so_far_and_reads_that_more_can_come():
+    gateway = Gateway(200, {'artifacts': [], 'next': None, 'complete': False})
+    page = make_client(gateway).list_artifacts(SubmissionId(0x1F), partial=True)
+
+    assert dict(gateway.request().url.params) == {'id': '1f', 'partial': 'true'}
+    assert not page.complete
 
 
 REPORT_VERSION = ReportVersionId('00000000-0000-4000-8000-000000000001')

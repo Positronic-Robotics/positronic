@@ -117,10 +117,14 @@ class ArtifactListResponse(BaseModel):
     `next` is the LAST key this page returned, which is what the next page passes as its `after`.
     It is absent on the last page. A first-unseen key here would skip one object per boundary,
     because `after` is exclusive.
+
+    `complete` is false while the run still goes on, also on the last page. A list is whole only where each of
+    its pages is complete. A platform that does not send it lists only runs that ended.
     """
 
     artifacts: list[ArtifactEntry] = Field(default_factory=list)
     next: str | None = None
+    complete: bool = True
 
 
 class EpisodeCounts(BaseModel):

@@ -342,17 +342,25 @@ def _place_under(base: Path, name: str) -> Path:
 
 
 def _download_eval(
-    client: PlatformClient, files: httpx.Client, run: SubmissionId, eval: EvalRef | None, directory: Path
+    client: PlatformClient,
+    files: httpx.Client,
+    run: SubmissionId,
+    eval: EvalRef | None,
+    directory: Path,
+    *,
+    partial: bool,
 ) -> None:
     """Every page of `list_artifacts` for one eval of `run`, each file written under `directory`. A file that is
-    already there with its listed size is kept.
+    already there with its listed size is kept. With `partial`, a rig plan that runs gives its recordings so far.
 
     A page is fetched only when the files of the page before it are written: its signed URLs expire.
     """
     fetched = kept = 0
+    complete = True
     cursor: str | None = None
     while True:
-        page = client.list_artifacts(run, eval=eval, after=cursor)
+        page = client.list_artifacts(run, eval=eval, after=cursor, partial=partial)
+        complete = complete and page.complete
         for entry in page.artifacts:
             target = _place_under(directory, entry.key)
             if target.is_file() and target.stat().st_size == entry.size:
@@ -364,6 +372,8 @@ def _download_eval(
             break
         cursor = page.next
     print(f'{directory}: {fetched} downloaded, {kept} already there')
+    if not complete:
+        print('These files are not complete: the run had not finished. Run the command again to get the rest.')
 
 
 def _evals_to_download(evals: list[EvalView], eval: EvalRef | None, root: Path) -> list[tuple[EvalRef | None, Path]]:
@@ -398,11 +408,12 @@ def _write_links(view: SubmissionView, root: Path) -> None:
 
 
 @cfn.config()
-def download(id: str, output_dir: str, eval: str | None = None, platform_url: str | None = None):
+def download(id: str, output_dir: str, eval: str | None = None, partial: bool = False, platform_url: str | None = None):
     """Download each file that a finished run stored into `output_dir`, at the path of its key.
 
     A submission of several evals puts the files of each eval in `output_dir/<eval>`. `--eval` downloads the
     files of one eval into `output_dir`. A file that is already there with its listed size is not downloaded again.
+    `--partial` also downloads a rig plan that runs, or that waits for its labels: its recordings so far.
     Where the platform gives the run a replay or a report page, `output_dir/links.md` links each of them.
     """
     run = parse_id(id, SubmissionId)
@@ -414,4 +425,4 @@ def download(id: str, output_dir: str, eval: str | None = None, platform_url: st
         view = client.get_submission(run)
         _write_links(view, root)
         for each, directory in _evals_to_download(view.evals, named, root):
-            _download_eval(client, files, run, each, directory)
+            _download_eval(client, files, run, each, directory, partial=partial)

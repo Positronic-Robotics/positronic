@@ -40,6 +40,9 @@
 ### Teleop
 - The session parameter `tool_rotation` and `positronic teleop --tool_rotation=True` turn on tool rotation. While the headset shows the wrist camera of an arm, a turn of the hand turns that arm's gripper about its own axes. A shift of the hand stays in the world mapping. When the view changes while control is on, the new turn mapping starts from the last target, and the shift axes stay. `cfg.policy.teleop_trossen_tool` is `teleop_trossen` with tool rotation. The default is off ([Tool rotation](../positronic/teleop/README.md#tool-rotation))
 
+### Platform client
+- `positronic eval download --partial` and `PlatformClient.list_artifacts(partial=True)` download the recordings of a rig plan that runs, or that waits for its labels. Before, the platform refused each plan that was not finished. `complete` of a page is false until the plan finishes, and the command says that more files can come. Without `partial`, a plan that is not finished is refused, as before ([Download a rig plan that runs](../positronic/cli/eval/download.md#download-a-rig-plan-that-runs)). `positronic-platform-client` goes to 0.47.81
+
 ## [0.4.21] - 2026-12-23
 
 Client 0.47.80 and its CLI read more of a run. They list the episodes of a run, read its delivered reports and the interim report of a rig plan, and give its address on the console. They read the credit history, the expiry of credits and the price list, and turn the emails about runs off and on. `positronic eval list` takes a search, filters and an order. `positronic eval catalog` lists the real robots that a plan can name. A task of a plan can set the instruction of the policy with `prompt`.
