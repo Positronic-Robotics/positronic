@@ -1,6 +1,11 @@
 # Changelog
 
 ## [Unreleased]
+### Teleoperation
+- During a [headset takeover](../positronic/teleop/README.md#take-over-from-a-model), press A to take over, pause or resume. Tap B to return control to the model on release. Holding B for Complete keeps control away from the model, including with leader arms. Update the service, console and scripted headset together. Earlier services hand back on A.
+- For leader-arm trials, keep the whole station prompt in view before pressing a pedal. A hidden prompt cannot start alignment. Press Space again to cancel a key hold. Resuming then needs a fresh pedal press.
+- Keep the full headset panel in view. The controls require a prompt that fits on screen and matches a live frame. If a prompt is missing, you can still press A to pause a moving arm or hold the stick to give up.
+- In phone pose mode, keep the question in view on the station to answer an approval request.
 
 ### Inference
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.

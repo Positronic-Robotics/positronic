@@ -11,7 +11,7 @@ import time
 import types
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -228,6 +228,103 @@ class TestHeadsetControls:
 
 
 class TestControlMap:
+    @pytest.mark.parametrize(
+        ('duration_ms', 'expected'),
+        [(120, [Event.HAND_BACK]), (300, [Event.HAND_BACK]), (301, []), (999, []), (1100, [])],
+    )
+    def test_only_releasing_a_short_confirm_hands_back(self, duration_ms: int, expected: list[Event]):
+        controls = _map(hold_sec=1)
+        assert controls.events(_controls(CONFIRM), 0, hand_back=True) == []
+        up = _controls(presses={CONFIRM: 1})
+        assert controls.events(up, duration_ms * 1_000_000, hand_back=True) == expected
+        assert controls.events(up, 2_000_000_000, hand_back=True) == []
+
+    def test_a_tap_shortens_with_the_configured_hold_and_requires_both_edges(self):
+        controls = _map(hold_sec=0.2)
+        assert controls.events(_controls(CONFIRM), 0, hand_back=True) == []
+        up = _controls(presses={CONFIRM: 1})
+        assert controls.events(up, 100_000_000, hand_back=True) == [Event.HAND_BACK]
+        down = _controls(CONFIRM, presses={CONFIRM: 2})
+        assert controls.events(down, 200_000_000, hand_back=True) == []
+        assert controls.events(_controls(presses={CONFIRM: 2}), 301_000_000, hand_back=True) == []
+        # Missing the press or the release invalidates the tap, even when the count records both presses.
+        assert controls.events(_controls(presses={CONFIRM: 3}), 400_000_000, hand_back=True) == []
+        for count in (4, 5):
+            assert controls.events(_controls(CONFIRM, presses={CONFIRM: count}), 420_000_000, hand_back=True) == []
+        assert controls.events(_controls(presses={CONFIRM: 5}), 460_000_000, hand_back=True) == []
+
+    def test_a_restart_in_the_middle_of_a_tap_requires_a_new_press(self):
+        controls = _map(hold_sec=1)
+        assert controls.events(_controls(CONFIRM), 0, hand_back=True) == []
+        assert controls.events(_controls(CONFIRM, restarted=True), 10, hand_back=True) == []
+        assert controls.events(_controls(CONFIRM), 20, hand_back=True) == []
+        assert controls.events(_controls(presses={CONFIRM: 1}), 30, hand_back=True) == []
+
+    def test_a_scripted_tap_hands_back_without_a_press_that_could_answer_yes(self):
+        for approval, expected in [(False, [Event.HAND_BACK]), (True, [])]:
+            controls = _map(hold_sec=1)
+            # Ready counts once. A handback never adds a press to that count.
+            ready = {CONFIRM: 1}
+            controls.observe(_controls(presses=ready), 0)
+            pulse = _controls(CONFIRM, presses=ready)
+            assert controls.events(pulse, 0, hand_back=True, answers=approval) == []
+            assert controls.events(_controls(presses=ready), 150_000_000, hand_back=True) == expected
+
+    def test_a_press_with_its_count_discarded_cannot_hand_back(self):
+        # A stale WebXR sample keeps button levels but reports zero presses.
+        controls = _map(hold_sec=1)
+        assert controls.events(_controls(CONFIRM, presses={}), 0, hand_back=True) == []
+        assert controls.events(_controls(), 100_000_000, hand_back=True) == []
+        assert controls.events(_controls(CONFIRM), 200_000_000, hand_back=True) == []
+        assert controls.events(_controls(presses={CONFIRM: 1}), 300_000_000, hand_back=True) == [Event.HAND_BACK]
+
+    def test_two_short_holds_never_add_up_to_complete_even_if_a_release_was_missed(self):
+        controls = _map(hold_sec=1)
+        assert controls.events(_controls(CONFIRM), 0, hand_back=True) == []
+        second = _controls(CONFIRM, presses={CONFIRM: 2})
+        assert controls.events(second, 800_000_000, hand_back=True) == []
+        assert controls.events(second, 1_000_000_000, hand_back=True) == []
+        assert controls.events(second, 1_800_000_000, hand_back=True) == [Event.COMPLETE]
+
+    @pytest.mark.parametrize(
+        ('button', 'answer', 'end'), [(CONFIRM, Event.YES, Event.COMPLETE), (CANCEL, Event.NO, Event.GIVE_UP)]
+    )
+    def test_a_fresh_hold_after_an_answer_works_even_when_the_release_was_lost(
+        self, button: Control, answer: Event, end: Event
+    ):
+        controls = _map(hold_sec=1)
+        assert controls.events(_controls(button), 0, answers=True) == [answer]
+        second = _controls(button, presses={button: 2})
+        assert controls.events(second, 100_000_000, hand_back=True) == []
+        assert controls.events(second, 1_000_000_000, hand_back=True) == []
+        assert controls.events(second, 1_100_000_000, hand_back=True) == [end]
+        assert controls.events(second, 2_200_000_000, hand_back=True) == []
+
+    def test_holding_complete_never_hands_back_first(self):
+        controls = _map(hold_sec=1)
+        assert controls.events(_controls(CONFIRM), 0, hand_back=True) == []
+        assert controls.events(_controls(CONFIRM), 1_000_000_000, hand_back=True) == [Event.COMPLETE]
+        assert controls.events(_controls(presses={CONFIRM: 1}), 1_100_000_000, hand_back=True) == []
+
+    @pytest.mark.parametrize('used', ['ready', 'yes', 'cancelled', 'restart', 'model', 'unknown', 'approval'])
+    def test_a_confirm_without_a_fresh_tap_cannot_hand_back(self, used: str):
+        controls = _map(hold_sec=1)
+        down = _controls(CONFIRM)
+        if used == 'ready':
+            assert controls.ready_answer(down, 0) is ReadyAnswer.READY
+        elif used == 'yes':
+            assert controls.events(down, 0, answers=True, hand_back=True) == [Event.YES]
+        elif used == 'model':
+            assert controls.events(down, 0) == []
+        elif used != 'unknown':
+            assert controls.events(down, 0, hand_back=True) == []
+            if used == 'cancelled':
+                controls.cancel_holds()
+            if used == 'approval':
+                assert controls.events(down, 20, answers=True, hand_back=True) == []
+        up = _controls(presses={CONFIRM: 1}, restarted=used == 'restart')
+        assert controls.events(up, 100_000_000, hand_back=True) == []
+
     def test_confirm_and_cancel_answer_the_wait_for_ready(self):
         assert _map().ready_answer(_controls(CONFIRM), 0) is ReadyAnswer.READY
         assert _map().ready_answer(_controls(CANCEL), 0) is ReadyAnswer.CANCELLED
@@ -331,10 +428,15 @@ class TestControlMap:
 
 
 @pytest.fixture
-def service(socket_path):
+def frontend() -> webxr.Frontend:
+    return webxr.Frontend.HEADSET
+
+
+@pytest.fixture
+def service(socket_path, frontend: webxr.Frontend):
     # No step of a test comes near these limits, so a loaded host ends no wait for Ready and turns no control off.
     with TeleopService(
-        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, frontend=frontend
     ) as served:
         yield served
 
@@ -344,6 +446,8 @@ class _SkippingTime:
 
     It runs on, for a test in which other threads send samples and leader readings with real instants. A test that
     checks exact instants takes ``_FakeTime``."""
+
+    time_ns = staticmethod(time.time_ns)
 
     def __init__(self) -> None:
         self._ahead_ns = 0
@@ -384,12 +488,18 @@ def _client(socket_path: Path, query: str = '') -> InferenceClient:
     return InferenceClient(registry.client_wire('websocket_unix'), address, infer_timeout=5, connect_deadline=5)
 
 
+def _with_current_view(service: TeleopService, buttons: ControllerButtons) -> ControllerButtons:
+    if buttons.press_views is not None or buttons.touch is not None:
+        return buttons
+    return replace(buttons, press_views=(service.state().button_view,) * len(buttons.values))
+
+
 def _take(service: TeleopService, buttons: ControllerButtons) -> None:
     """Pass one sample of the right controller at ``HAND`` with ``buttons`` to ``service``."""
-    service.take_sample({webxr.RIGHT: HAND}, {webxr.RIGHT: buttons})
+    service.take_sample({webxr.RIGHT: HAND}, {webxr.RIGHT: _with_current_view(service, buttons)})
 
 
-def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons) -> ControllerButtons:
+def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons, view: int) -> ControllerButtons:
     """The values of ``buttons`` with the press counts that a page sends after ``previous``: each button that goes down
     counts one press more."""
     if len(buttons.values) != len(previous.values):
@@ -398,7 +508,14 @@ def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons) -> C
         count + int(value >= 0.5 > before)
         for count, value, before in zip(previous.presses, buttons.values, previous.values, strict=True)
     )
-    return ControllerButtons(buttons.values, counts)
+    views = previous.press_views or (None,) * len(counts)
+    return ControllerButtons(
+        buttons.values,
+        counts,
+        press_views=tuple(
+            view if new > old else shown for old, new, shown in zip(previous.presses, counts, views, strict=True)
+        ),
+    )
 
 
 @contextmanager
@@ -437,7 +554,7 @@ class _Headset:
 
     @buttons.setter
     def buttons(self, buttons: ControllerButtons) -> None:
-        self._buttons = _pressed_after(self._buttons, buttons)
+        self._buttons = _pressed_after(self._buttons, buttons, self._service.state().button_view)
 
     @property
     def left_buttons(self) -> ControllerButtons:
@@ -445,7 +562,7 @@ class _Headset:
 
     @left_buttons.setter
     def left_buttons(self, buttons: ControllerButtons) -> None:
-        self._left_buttons = _pressed_after(self._left_buttons, buttons)
+        self._left_buttons = _pressed_after(self._left_buttons, buttons, self._service.state().button_view)
 
     def _send(self) -> None:
         while not self._stop.is_set():
@@ -496,7 +613,7 @@ class _Headset:
         """Count two more presses of A on the right controller in one sample, as a quick double press does."""
         counts = list(self._buttons.presses)
         counts[Button.A] += 2
-        self._buttons = ControllerButtons(self._buttons.values, tuple(counts))
+        self._buttons = _with_current_view(self._service, ControllerButtons(self._buttons.values, tuple(counts)))
         self._samples(3)
 
     def press_left(self, trigger=0.0, stick=0.0, a=0.0, b=0.0) -> None:
@@ -590,11 +707,24 @@ def _target(step: Step) -> geom.Transform3D:
     return step.commands[keys.ROBOT_COMMAND].pose
 
 
-def _readied_run(service: TeleopService, headset: '_Headset', runtime: Executor, socket_path: Path, **params):
+def _readied_run(
+    service: TeleopService,
+    headset: '_Headset',
+    runtime: Executor,
+    socket_path: Path,
+    *,
+    leader_obs: dict | None = None,
+    **params: Any,
+):
     """A run of a remote policy that the teleoperator readied. Its session prepares until Ready."""
     # The press releases B after Ready. A test press before that release would be lost in it.
     with _press_in_ready_wait(service, headset, b=1.0):
         run = start_policy(runtime, _policy(socket_path, **params))
+    if service.leaders:
+        # The station can show the leader instructions only after the first observation.
+        _drive_until(
+            run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS if leader_obs is None else leader_obs
+        )
     return run
 
 
@@ -650,6 +780,13 @@ def test_each_move_of_the_teleoperator_carries_the_control_mode_of_the_service(
         run.close()
 
 
+MANAGER_HOLD = f'{MANAGER}.{HOLD}'
+
+
+def _held(step: Step) -> bool:
+    return step.outputs[CONTROL_SOURCE] == MANAGER and step.outputs.get(MANAGER_HOLD) is True
+
+
 def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
     service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
     model = _Grasp()
@@ -668,17 +805,29 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
         taken = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
         np.testing.assert_allclose(_target(taken).translation, ROBOT_POSE.translation, atol=1e-6)
         assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.8)
-        assert Badge('Operator selected. Press A to hand back.', service.CONTROL_ON_COLOUR) in service.view_text().lines
+        assert Badge('Operator selected. Press A to pause.', service.CONTROL_ON_COLOUR) in service.view_text().lines
         headset.pose = _raised(HAND)
         _drive_until(run, lambda step: bool(np.linalg.norm(_target(step).translation - ROBOT_POSE.translation) > 0.04))
-        model.grip = 0.15
         headset.press(a=1.0)
+        paused = _drive_until(run, _held)
+        assert Badge('Paused. Press A to resume.', service.WAIT_COLOUR) in service.view_text().lines
+        assert 'Tap B to return control to the model.' in service.view_text().lines
+        np.testing.assert_allclose(_target(paused).translation, ROBOT_POSE.translation, atol=1e-6)
+        headset.pose = HAND
+        headset.press(a=1.0)
+        resumed = _drive_until(run, lambda step: not _held(step))
+        assert resumed.outputs[CONTROL_SOURCE] == MANAGER
+        np.testing.assert_allclose(_target(resumed).translation, ROBOT_POSE.translation, atol=1e-6)
+        model.grip = 0.15
+        headset.press(b=1.0)
         returned = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
         assert returned.commands == {keys.TARGET_GRIP: model.grip}
         headset.press(a=1.0)
         again = _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
         assert again.commands[keys.TARGET_GRIP] == pytest.approx(model.grip)
         headset.press(a=1.0)
+        _drive_until(run, _held)
+        headset.press(b=1.0)
         _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE)
         headset.pose = None
         with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
@@ -1020,7 +1169,11 @@ def test_the_view_shows_that_the_trial_starts_until_its_first_frame(service, soc
     connection = _readied_connection(service, socket_path, connect)
     starting = service.view_text().lines
     assert starting == ('Trial starting: waiting for the robot',), 'no task and no control line before the first frame'
-    connection.frame(FRAME_REQUEST)
+    waiting = service.view().button_view
+    press = _buttons(presses={Button.A: 1})
+    _take(service, replace(press, press_views=(waiting,) * len(press.values)))
+    assert ACTION not in connection.frame(FRAME_REQUEST)
+    assert waiting == 0 and service.view().button_view > 0
     running = service.view_text().lines
     assert OBS[keys.TASK] in running
     assert Badge('Control off (A: on)', TeleopService.CONTROL_OFF_COLOUR) in running
@@ -1036,7 +1189,21 @@ def test_a_dropped_trial_with_no_frame_ends_at_once_and_the_view_waits_for_a_tri
 
 
 def test_the_view_names_the_left_stick_that_places_the_panel_in_front_of_the_head(service):
-    assert any('Left stick: recenter' in line for line in service.view_text().footer)
+    assert any('Press left stick: recenter' in line for line in service.view_text().footer)
+
+
+@pytest.mark.parametrize('together', [True, False])
+def test_two_stale_clutch_presses_can_release_an_arm_but_never_reengage_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], together: bool
+):
+    connection = _readied_connection(service, socket_path, connect)
+    _press_a(service, connection)
+    assert service.state().control
+    for count in [2] if together else [1, 2]:
+        sample = _buttons(presses={Button.A: count})
+        _take(service, replace(sample, press_views=(service.state().button_view - 1,) * len(sample.values)))
+    connection.frame(FRAME_REQUEST)
+    assert not service.state().control
 
 
 def test_control_follows_the_hand_until_the_clutch_turns_off(service, socket_path, runtime):
@@ -1183,6 +1350,13 @@ def test_bimanual_takeover_switches_both_arms_and_stops_on_either_loss(service, 
         assert moved.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(0.25)
         np.testing.assert_allclose(_arm_target(moved, right).translation, ARM_POSES[right].translation, atol=1e-6)
         headset.press(a=1.0)
+        paused = _drive_until(run, _held, obs=BIMANUAL_OBS)
+        assert set(paused.commands) == set(channels)
+        for arm, pose in ARM_POSES.items():
+            np.testing.assert_allclose(_arm_target(paused, arm).translation, pose.translation, atol=1e-6)
+        assert paused.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(0.9)
+        assert paused.commands[ARM_TARGET_GRIPS[right]] == pytest.approx(0.25)
+        headset.press(b=1.0)
         assert run.send(BIMANUAL_OBS).commands == model.commands
         headset.press(a=1.0)
         assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == MANAGER
@@ -1292,7 +1466,7 @@ def _both_on(
     query = session_query(operator_position='BACK', arms='BIMANUAL', cameras=TROSSEN_VIEWS, **params)
     connection = _readied_connection(service, socket_path, connect, query)
     for clutch in (0.0, 1.0):
-        service.take_sample(HELD_HANDS, {webxr.LEFT: _buttons(a=clutch), webxr.RIGHT: _buttons(a=clutch)})
+        service.take_sample(HELD_HANDS, dict.fromkeys(HELD_HANDS, _with_current_view(service, _buttons(a=clutch))))
     _arm_targets(service, connection, HELD_HANDS)
     return connection
 
@@ -1546,7 +1720,7 @@ def test_an_arm_meets_its_leader_only_while_it_takes_commands(
     busy = _with_status(RobotStatus.BUSY)
     leaders[left].joints = FOLLOWER_JOINTS[left]
     with _pedal(leader_service) as pedal:
-        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        run = _readied_run(leader_service, pedal, runtime, socket_path, leader_obs=busy, arms='BIMANUAL')
         pedal.hold(a=1.0)
         _assert_no_commands(leader_service, run, busy)
         leaders[left].joints = FOLLOWER_JOINTS[left] + 0.5
@@ -1561,6 +1735,32 @@ def test_an_arm_meets_its_leader_only_while_it_takes_commands(
         # The pedal is still down, so the arm follows once it meets its leader again
         leaders[left].joints = FOLLOWER_JOINTS[left]
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        run.close()
+
+
+def _press_space(service: TeleopService) -> None:
+    prompt = service.state()
+    service.press_clutch_key(prompt.button_view, repeated=False)
+
+
+@pytest.mark.parametrize('reversed_delivery', [True, False])
+def test_a_second_space_before_a_repaint_leaves_the_clutch_off_in_either_delivery_order(
+    leader_service: TeleopService, socket_path: Path, runtime: Executor, reversed_delivery: bool
+):
+    with _pedal(leader_service) as pedal:
+        run = _readied_run(leader_service, pedal, runtime, socket_path, arms='BIMANUAL')
+        view = leader_service.state().button_view
+        leader_service.press_clutch_key(view, repeated=reversed_delivery)
+        if reversed_delivery:
+            with pytest.raises(NoLeaderTrial, match='clutch changed'):
+                leader_service.press_clutch_key(view, repeated=False)
+        else:
+            assert leader_service.state().key_clutch_in is not None
+            leader_service.press_clutch_key(view, repeated=True)
+        assert leader_service.state().key_clutch_in is None
+        _assert_no_commands(leader_service, run, LEADER_OBS)
+        _press_space(leader_service)
+        assert leader_service.state().key_clutch_in is not None
         run.close()
 
 
@@ -1579,7 +1779,7 @@ def test_while_the_key_clutch_holds_the_wait_line_names_the_key_press_that_turns
         _pedal(service) as pedal,
     ):
         run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
-        service.press_clutch_key()
+        _press_space(service)
         _assert_no_commands(service, run, LEADER_OBS)
         wait = Badge(
             'Left waits: move the leader to the arm, 0.50 rad apart (press Space: off)', TeleopService.WAIT_COLOUR
@@ -1606,11 +1806,11 @@ def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_sto
         _pedal(service) as pedal,
     ):
         with pytest.raises(NoLeaderTrial):
-            service.press_clutch_key()
+            _press_space(service)
         run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
         pedal.sending = False
 
-        service.press_clutch_key()
+        _press_space(service)
         clutch_in = service.state().key_clutch_in
         assert clutch_in is not None and delay_sec - 5 < clutch_in <= delay_sec
         clock.skip(delay_sec - 5)
@@ -1619,7 +1819,7 @@ def test_a_key_clutch_holds_after_its_delay_with_no_pedal_and_its_next_press_sto
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
         assert service.state().key_clutch_in == 0.0
 
-        service.press_clutch_key()
+        _press_space(service)
         _drive_until(run, lambda step: not step.commands, seconds=0.3, obs=LEADER_OBS)
         assert service.state().key_clutch_in is None
         _assert_no_commands(service, run, LEADER_OBS)
@@ -1644,10 +1844,10 @@ def test_a_release_and_a_press_of_the_clutch_key_between_two_frames_make_the_arm
     ):
         run = _readied_run(service, pedal, runtime, socket_path, arms='BIMANUAL')
         pedal.sending = False
-        service.press_clutch_key()
+        _press_space(service)
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
-        service.press_clutch_key()
-        service.press_clutch_key()
+        _press_space(service)
+        _press_space(service)
         moved = FOLLOWER_JOINTS[left] + 0.05
         leaders[left].joints = moved
         _drive_until(
@@ -1692,10 +1892,15 @@ class _ControlsPedal:
             self._presses[press] += 1
         self._service.take_controls(ControlSample(frozenset(down), dict(self._presses)))
 
+    def see_prompt(self) -> None:
+        self.send()
+        self._service.report_window_prompt(self._service.state().button_view)
+        self.send()
+
     def ready(self) -> None:
         """A press of confirm once the service waits for Ready."""
         _until_phase(self._service, Phase.READY_WAIT, seconds=60)
-        self.send()
+        self.see_prompt()
         self.send(CONFIRM, press=CONFIRM)
         self.send()
 
@@ -1713,6 +1918,8 @@ def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader
     send = pedal.send
     with _in_thread(pedal.ready):
         run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
+    _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
+    pedal.see_prompt()
     send(CLUTCH, press=CLUTCH)
     _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
     send()
@@ -1756,12 +1963,14 @@ def test_the_window_keys_and_the_clutch_key_with_no_pedal_ready_engage_and_compl
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
             run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
-        service.press_clutch_key()
+        _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
+        _press_space(service)
         window_keys.send()
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
-        service.press_clutch_key()
+        _press_space(service)
         _drive_until(run, lambda step: not step.commands, obs=LEADER_OBS)
         assert Badge('Left off (press Space: on)', TeleopService.CONTROL_OFF_COLOUR) in service.view_text().lines
+        window_keys.see_prompt()
         window_keys.send(CONFIRM, press=CONFIRM)
         clock.skip(HOLD_SEC)
         window_keys.send(CONFIRM)
@@ -1787,7 +1996,8 @@ def test_a_silence_of_the_window_keys_releases_the_clutch_key_and_stops_the_arm_
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
             run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
-        service.press_clutch_key()
+        _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
+        _press_space(service)
         window_keys.send()
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
 
@@ -1798,7 +2008,7 @@ def test_a_silence_of_the_window_keys_releases_the_clutch_key_and_stops_the_arm_
         monkeypatch.setattr(service, 'silence_limit', 60.0)
         window_keys.send()
         _assert_no_commands(service, run, LEADER_OBS)
-        service.press_clutch_key()
+        _press_space(service)
         _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
         run.close()
 
@@ -1904,11 +2114,11 @@ def test_a_leader_travels_on_while_the_clutch_key_holds_with_the_pedal_up_and_st
         _pedal(service) as pedal,
     ):
         run = _leader_takeover_run(service, pedal, socket_path, runtime)
-        service.press_clutch_key()
+        _press_space(service)
         _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
         _drive(run, 0.3, obs=LEADER_OBS)
         assert len(leaders[left].travels) == 1
-        service.press_clutch_key()
+        _press_space(service)
         assert leaders[left].travels[-1] is None
         run.close()
 
@@ -1926,6 +2136,7 @@ def test_a_release_of_the_clutch_frees_a_leader_that_travels_and_the_arms_hold(
     with _pedal(leader_service) as pedal:
         with _press_in_ready_wait(leader_service, pedal, b=1.0):
             run = start_policy(runtime, policy)
+        _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
         pedal.hold(a=1.0)
         _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
         pedal.hold()
@@ -2036,13 +2247,6 @@ def _leader_takeover_policy(socket_path: Path) -> Policy:
     return SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
 
 
-MANAGER_HOLD = f'{MANAGER}.{HOLD}'
-
-
-def _held(step: Step) -> bool:
-    return step.outputs[CONTROL_SOURCE] == MANAGER and step.outputs.get(MANAGER_HOLD) is True
-
-
 def _leader_takeover_run(service: TeleopService, pedal: _Headset, socket_path: Path, runtime: Executor) -> PolicyRun:
     """A run of ``_leader_takeover_policy``, past Ready, where the model drives."""
     with _press_in_ready_wait(service, pedal, b=1.0):
@@ -2064,6 +2268,9 @@ def test_a_leader_takeover_holds_the_arms_while_the_leaders_travel_to_them_and_a
         held = _drive_until(run, _held, obs=LEADER_OBS)
         for arm in (left, right):
             np.testing.assert_allclose(_joints(held, arm), FOLLOWER_JOINTS[arm])
+        hints = [line.text for line in leader_service.view_text().lines if isinstance(line, Badge)]
+        assert any('hands off' in text for text in hints)
+        assert all('move the leader' not in text for text in hints)
         # Each leader travels by its motors to its arm, and its arm follows it from there
         taken = _drive_until(run, lambda step: not _held(step), obs=LEADER_OBS)
         assert taken.outputs[CONTROL_SOURCE] == MANAGER
@@ -2108,11 +2315,146 @@ def test_a_leader_takeover_from_a_pedal_that_gives_only_controls_holds_the_arms_
     pedal = _ControlsPedal(leader_service)
     with _in_thread(pedal.ready):
         run = start_policy(runtime, _leader_takeover_policy(socket_path))
+    _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
+    pedal.see_prompt()
     pedal.send(CLUTCH, press=CLUTCH)
     held = _drive_until(run, _held, obs=LEADER_OBS)
     np.testing.assert_allclose(_joints(held, keys.RIGHT_ARM), FOLLOWER_JOINTS[keys.RIGHT_ARM])
-    pedal.send(press=CONFIRM)
+    pedal.see_prompt()
+    pedal.send(CONFIRM, press=CONFIRM)
+    pedal.send()
     _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE, obs=LEADER_OBS)
+    run.close()
+
+
+@pytest.mark.parametrize('control', [CONFIRM, CANCEL])
+def test_a_pedal_cannot_answer_until_the_window_shows_the_request_and_the_pedal_comes_up(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], control: Control
+):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    pedal = _ControlsPedal(leader_service)
+    pedal.ready()
+    connection.wait_open()
+    request = {
+        protocol.TASK: 'Pick up the cube',
+        **{keys.arm_channel(protocol.JOINTS, arm): q for arm, q in FOLLOWER_JOINTS.items()},
+        CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json(),
+    }
+    before = leader_service.state().button_view
+    assert ANSWER not in connection.frame(request)
+    prompt, text = leader_service.text_snapshot()
+    assert APPROVE.reason in text.lines
+    assert prompt.needs_window_prompt
+    leader_service.report_window_prompt(before)
+    pedal.send(control, press=control)
+    pedal.send()
+    assert ANSWER not in connection.frame(request)
+    pedal.send(control, press=control)
+    leader_service.report_window_prompt(prompt.button_view)
+    assert not leader_service.state().needs_window_prompt
+    pedal.send(control)
+    pedal.send()
+    assert ANSWER not in connection.frame(request)
+    pedal.send(control, press=control)
+    answer = AnswerPress.model_validate(connection.frame(request)[ANSWER])
+    assert answer.answer is (HelpAnswer.YES if control is CONFIRM else HelpAnswer.NO)
+
+
+@pytest.mark.parametrize('expired', [True, False])
+def test_a_pedal_needs_a_new_paint_and_release_when_the_window_vanishes(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], expired: bool
+):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    pedal = _ControlsPedal(leader_service)
+    old = leader_service.state().button_view
+    pedal.see_prompt()
+    if expired:
+        time.sleep(leader_service.WINDOW_PROMPT_NS / 1e9 + 0.01)
+    else:
+        leader_service.report_window_prompt(old, visible=False)
+    # A late response to the previous poll cannot bring the hidden window back.
+    leader_service.report_window_prompt(old)
+    pedal.send(CONFIRM, press=CONFIRM)
+    assert leader_service.phase is Phase.READY_WAIT
+    view = leader_service.state().button_view
+    assert view > old
+    leader_service.report_window_prompt(view)
+    pedal.send(CONFIRM, press=CONFIRM)
+    assert leader_service.phase is Phase.READY_WAIT
+    pedal.send()
+    pedal.send(CONFIRM, press=CONFIRM)
+    connection.wait_open()
+    assert leader_service.phase is Phase.RUNNING
+
+
+@pytest.mark.parametrize('release_sample', [True, False])
+def test_an_unseen_repress_does_not_keep_or_start_leader_control(
+    leader_service: TeleopService,
+    leaders: dict[str | None, _Leader],
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    release_sample: bool,
+):
+    left = keys.LEFT_ARM
+    leaders[left].joints = FOLLOWER_JOINTS[left]
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    pedal = _ControlsPedal(leader_service)
+    pedal.ready()
+    connection.wait_open()
+    request = {
+        protocol.TASK: 'Pick up the cube',
+        **{keys.arm_channel(protocol.JOINTS, arm): q for arm, q in FOLLOWER_JOINTS.items()},
+        **{keys.arm_channel(protocol.GRIP, arm): [0.0] for arm in FOLLOWER_JOINTS},
+        **{keys.arm_channel(protocol.STATUS, arm): RobotStatus.AVAILABLE for arm in FOLLOWER_JOINTS},
+    }
+    assert connection.frame(request) == {}
+    pedal.see_prompt()
+    pedal.send(CLUTCH, press=CLUTCH)
+    if release_sample:
+        # Both presses and the release fall between two policy frames.
+        pedal.send()
+    else:
+        connection.frame(request)
+        assert leader_service.state().control
+    leaders[left].joints = FOLLOWER_JOINTS[left] + 0.5
+    leader_service.report_window_prompt(leader_service.state().button_view, visible=False)
+    pedal.send(CLUTCH, press=CLUTCH)
+    answer = connection.frame(request)
+    assert not leader_service.state().control
+    assert not leaders[left].travels
+    if release_sample:
+        assert answer == {}
+    else:
+        assert answer[HOLD]
+        np.testing.assert_allclose(answer[keys.arm_channel(ACTION, left)][:-1], FOLLOWER_JOINTS[left])
+
+
+def test_a_leader_ignores_a_clutch_with_no_current_view_but_a_hold_can_always_give_up(
+    leader_service: TeleopService, socket_path: Path, runtime: Executor
+):
+    pedal = _ControlsPedal(leader_service)
+    with _in_thread(pedal.ready):
+        run = start_policy(runtime, _leader_takeover_policy(socket_path))
+    _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
+    counts = dict.fromkeys(Control, 0)
+    counts[CONFIRM] = 1
+    current = leader_service.state().button_view
+    for view in ({}, {CLUTCH: current - 1}, {CLUTCH: None}):
+        counts[CLUTCH] += 1
+        leader_service.take_controls(ControlSample(frozenset({CLUTCH}), dict(counts), press_views=view))
+        step = run.send(LEADER_OBS)
+        assert step is not None and step.outputs[CONTROL_SOURCE] == BASE
+        leader_service.take_controls(ControlSample(frozenset(), dict(counts), press_views={}))
+    counts[CLUTCH] += 1
+    leader_service.take_controls(ControlSample(frozenset({CLUTCH}), dict(counts), press_views={CLUTCH: current}))
+    _drive_until(run, _held, obs=LEADER_OBS)
+    counts[CANCEL] += 1
+    stop = ControlSample(frozenset({CANCEL}), dict(counts), press_views={})
+    leader_service.take_controls(stop)
+    time.sleep(HOLD_SEC + 0.05)
+    leader_service.take_controls(stop)
+    assert _drive(run, 2.0, obs=LEADER_OBS)[1] is PolicyEnd.GIVE_UP
     run.close()
 
 
@@ -2154,7 +2496,7 @@ def test_a_leader_trial_names_the_controls_by_the_names_it_is_given(
         connection = connect(socket_path, session_query(arms='BIMANUAL'))
         _until_phase(served, Phase.READY_WAIT)
         assert served.view_text().lines == ('Human trial', 'Press the right pedal: Ready')
-        served.cancel_ready_wait()
+        served.cancel_ready_wait(served.state().button_view)
         connection.close()
 
 
@@ -2168,6 +2510,37 @@ def test_a_service_with_no_leader_arms_refuses_control_names_with_no_clutch(sock
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, control_names={CONFIRM: 'B'})
 
 
+def test_a_keyboard_handback_releases_space_so_the_next_press_takes_over(
+    leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), 60, 60, 1, leaders=leaders, control_names=WINDOW_CONTROL_NAMES, key_delay_sec=0
+    ) as service:
+        window = _ControlsPedal(service)
+        with _in_thread(window.ready):
+            run = start_policy(runtime, _leader_takeover_policy(socket_path))
+        _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
+        activate = service.state().button_view
+        _press_space(service)
+        window.send()
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER and not _held(step), obs=LEADER_OBS)
+        release = service.state().button_view
+        window.see_prompt()
+        window.send(CONFIRM, press=CONFIRM)
+        window.send()
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == BASE, obs=LEADER_OBS)
+        assert service.state().key_clutch_in is None
+        with pytest.raises(NoLeaderTrial, match='changed'):
+            service.press_clutch_key(release, repeated=False)
+        with pytest.raises(NoLeaderTrial, match='changed'):
+            service.press_clutch_key(activate, repeated=False)
+        assert service.state().key_clutch_in is None
+        _press_space(service)
+        window.send()
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER and not _held(step), obs=LEADER_OBS)
+        run.close()
+
+
 def test_a_leader_takeover_with_only_the_clutch_key_names_the_key(
     socket_path: Path, leaders: dict[str | None, _Leader], connect: Callable[..., Any]
 ):
@@ -2176,8 +2549,8 @@ def test_a_leader_takeover_with_only_the_clutch_key_names_the_key(
     ) as served:
         connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
         _until_phase(served, Phase.READY_WAIT)
-        assert 'Press Space: take over. Press Enter: hand back' in served.view_text().lines
-        served.cancel_ready_wait()
+        assert 'Press Space: take over. Tap Enter: hand back' in served.view_text().lines
+        served.cancel_ready_wait(served.state().button_view)
         connection.close()
 
 
@@ -3021,7 +3394,7 @@ def _cancel_in_ready_wait(service: TeleopService) -> Iterator[None]:
 
     def cancel() -> None:
         _until_phase(service, Phase.READY_WAIT)
-        service.cancel_ready_wait()
+        service.cancel_ready_wait(service.state().button_view)
 
     with _in_thread(cancel):
         yield
@@ -3104,7 +3477,7 @@ def test_takeover_waits_for_ready_with_a_tracked_right_controller(service, socke
 def test_bimanual_takeover_needs_both_controllers_before_and_after_ready(service, socket_path, connect):
     connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
     _until_phase(service, Phase.READY_WAIT)
-    assert 'A takes both arms or hands them back' in service.view_text().lines
+    assert 'Press A: take both arms, pause, resume' in service.view_text().lines
     _take(service, _buttons())
     _take(service, _buttons(b=1))
     poses = {webxr.RIGHT: HAND, webxr.LEFT: LEFT_HAND}
@@ -3112,7 +3485,9 @@ def test_bimanual_takeover_needs_both_controllers_before_and_after_ready(service
     service.take_sample(poses, buttons)
     with pytest.raises(TimeoutError):
         connection.opening.result(timeout=0.05)
-    service.take_sample(poses, {**buttons, webxr.RIGHT: _buttons(b=1, presses={Button.B: 2})})
+    service.take_sample(
+        poses, {**buttons, webxr.RIGHT: _with_current_view(service, _buttons(b=1, presses={Button.B: 2}))}
+    )
     connection.wait_open()
     # A fresh sample must not hide a brief tracking failure while the model drives.
     service.take_sample(poses, {webxr.RIGHT: _buttons()})
@@ -3169,7 +3544,7 @@ def test_takeover_fails_on_a_loss_that_the_headset_counted_for_a_required_contro
     poses = {webxr.RIGHT: HAND, webxr.LEFT: LEFT_HAND}
     # The counts before the trial are the base, and do not read as a loss
     service.take_sample(poses, _both(_buttons(losses=3), _buttons(losses=5)))
-    service.take_sample(poses, _both(_buttons(b=1, losses=3), _buttons(losses=5)))
+    service.take_sample(poses, _both(_with_current_view(service, _buttons(b=1, losses=3)), _buttons(losses=5)))
     connection.wait_open()
     counted = {webxr.RIGHT: 3, webxr.LEFT: 5, lost: {webxr.RIGHT: 3, webxr.LEFT: 5}[lost] + 1}
     after_loss = _both(_buttons(losses=counted[webxr.RIGHT]), _buttons(losses=counted[webxr.LEFT]))
@@ -3209,6 +3584,20 @@ def test_a_loss_count_does_not_turn_off_the_control_of_an_ordinary_trial(
     assert ACTION in connection.frame(FRAME_REQUEST) and service.state().control
 
 
+def test_a_takeover_names_the_installed_controls_and_omits_an_absent_cancel(
+    socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), 60, 60, 1, control_names={CLUTCH: 'take', CONFIRM: 'done'}
+    ) as service:
+        connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+        connection.frame(FRAME_REQUEST)
+        text = ' '.join(str(line) for line in service.view_text().lines).lower()
+        connection.close()
+        assert 'done' in text and 'complete' in text
+        assert 'stick' not in text and 'give up' not in text
+
+
 def test_takeover_hands_back_to_the_model_while_the_loss_counts_hold(
     service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
 ):
@@ -3217,12 +3606,11 @@ def test_takeover_hands_back_to_the_model_while_the_loss_counts_hold(
     for buttons in (_buttons(losses=2), _buttons(b=1, losses=2), _buttons(losses=2)):
         _take(service, buttons)
     connection.wait_open()
-    # A takes over, and A again hands back
     _take(service, _buttons(a=1, losses=2))
     _take(service, _buttons(losses=2))
     assert ACTION in connection.frame(FRAME_REQUEST)
-    _take(service, _buttons(a=1, losses=2))
-    _take(service, _buttons(losses=2))
+    _take(service, _buttons(b=1, losses=2))
+    _take(service, _buttons(presses={Button.B: 1}, losses=2))
     assert connection.frame(FRAME_REQUEST) == {}
     assert service.phase is Phase.RUNNING and not service.state().control
 
@@ -3290,14 +3678,336 @@ def test_the_log_tells_a_loss_that_the_headset_counted_from_a_silence(
     assert (counted in caplog.text) == (loss == 'counted')
 
 
+def test_pausing_holds_the_measured_pose_and_grip_until_the_hand_reanchors(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    initial = connection.frame(CLOSED_REQUEST)[ACTION]
+    # The hand moved further than the arm could travel. A pause must stop there.
+    service.take_sample({RIGHT: _raised(HAND)}, {RIGHT: _with_current_view(service, _buttons(presses={Button.A: 1}))})
+    ahead = connection.frame(CLOSED_REQUEST)[ACTION]
+    assert not np.allclose(ahead[:3], initial[:3])
+    service.take_sample({RIGHT: _raised(HAND)}, {RIGHT: _with_current_view(service, _buttons(presses={Button.A: 2}))})
+    paused = connection.frame(CLOSED_REQUEST)
+    assert paused[HOLD] is True
+    np.testing.assert_allclose(paused[ACTION], initial)
+    assert service.state().paused and not service.state().control
+    _take(service, _buttons(trigger=1, presses={Button.A: 2}))
+    # The arm settles below its target while the operator repositions the hand.
+    settled = _vector(geom.Transform3D(ROBOT_POSE.translation - [0, 0, 0.005], ROBOT_POSE.rotation))
+    latest = {**FRAME_REQUEST, protocol.EE_POSE: settled}
+    still = connection.frame(latest)
+    assert still[HOLD] is True
+    np.testing.assert_allclose(still[ACTION], initial)
+    _take(service, _buttons(presses={Button.A: 3}))
+    resumed = connection.frame(latest)
+    assert HOLD not in resumed and service.state().control and not service.state().paused
+    np.testing.assert_allclose(resumed[ACTION][:-1], settled)
+    assert resumed[ACTION][-1] == OBS[keys.GRIP]
+    # Only a new hand motion relative to the resume point should move the target.
+    service.take_sample({RIGHT: _raised(HAND)}, {RIGHT: _with_current_view(service, _buttons(presses={Button.A: 3}))})
+    moved = connection.frame(latest)[ACTION]
+    np.testing.assert_allclose(moved[:3] - np.asarray(settled[:3]), ahead[:3] - initial[:3], atol=1e-6)
+
+
+def test_tracking_loss_during_a_pause_ends_the_takeover(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    _take(service, _buttons(presses={Button.A: 2}))
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    service.take_sample({}, {})
+    _take(service, _buttons(presses={Button.A: 3}))
+    with pytest.raises(RuntimeError, match='Lost tracking'):
+        connection.frame(FRAME_REQUEST)
+    assert service.phase is Phase.ENDED and not service.state().control
+
+
+@pytest.mark.parametrize('take_first', [False, True])
+def test_only_a_tap_started_after_a_take_between_frames_can_hand_back(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], take_first: bool
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    if take_first:
+        _take(service, _buttons(presses={Button.A: 1}))
+    _take(service, _buttons(b=1, presses={Button.A: int(take_first), Button.B: 1}))
+    _take(service, _buttons(presses={Button.A: 1, Button.B: 1}))
+    element = connection.frame(FRAME_REQUEST)
+    assert (ACTION in element) is not take_first
+    assert service.state().control is not take_first
+    assert not service.state().paused
+
+
+@pytest.mark.parametrize('clutch_first', [False, True])
+def test_a_handback_tap_wins_over_a_clutch_until_the_model_consumes_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], clutch_first: bool
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    count = 2 if clutch_first else 1
+    if clutch_first:
+        _take(service, _buttons(presses={Button.A: count}))
+    presses = {Button.A: count, Button.B: 1}
+    _take(service, _buttons(b=1, presses=presses))
+    _take(service, _buttons(presses=presses))
+    pending = service.state()
+    assert pending.handing_back and pending.confirm_tap is None
+    assert Badge('Returning control to the model.', TeleopService.WAIT_COLOUR) in service.view_text().lines
+    if not clutch_first:
+        _take(service, _buttons(presses={Button.A: 2, Button.B: 1}))
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert not service.state().control and not service.state().handing_back
+    assert service.state().button_view != pending.button_view
+    _take(service, _buttons(presses={Button.A: 3, Button.B: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+
+
+def test_a_pause_keeps_the_arm_through_an_approval_and_a_complete_hold(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    _take(service, _buttons(presses={Button.A: 2}))
+    approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert connection.frame(approve)[HOLD] is True
+    assert service.state().confirm_tap is Event.YES and service.state().paused
+    assert not any('return control' in str(line) for line in service.view_text().lines)
+    presses = {Button.A: 2, Button.B: 1}
+    _take(service, _buttons(b=1, presses=presses))
+    answered = connection.frame(approve)
+    assert AnswerPress.model_validate(answered[ANSWER]).answer is HelpAnswer.YES
+    assert answered[HOLD] is True
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    _take(service, _buttons(presses=presses))
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    assert service.state().confirm_tap is Event.HAND_BACK
+    assert 'Tap B to return control to the model.' in service.view_text().lines
+    complete = _buttons(b=1, presses={Button.A: 2, Button.B: 2})
+    _take(service, complete)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    time.sleep(HOLD_SEC + 0.05)
+    _take(service, complete)
+    assert connection.frame(FRAME_REQUEST) == {END: PolicyEnd.COMPLETE.value}
+
+
+def test_the_headset_video_keeps_its_own_prompt_when_the_phone_poll_already_sees_the_next_request(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    view = service.view()
+    approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    connection.frame(approve)
+    monkeypatch.setattr(service, 'view', lambda camera, task: view)
+    bridge = command._Bridge(service)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    [(stamp, _)] = views.emitted
+    [(_, state)] = sent.emitted
+    assert stamp.get(command.VIEW_IMAGE) == service.shown_image_count()
+    assert stamp.get(command.VIEW_BUTTONS) == view.button_view
+    assert state['button_view'] != view.button_view
+    assert state['approval_number'] == 1 and state['confirm_tap'] == 'yes'
+    assert APPROVE.reason not in json.dumps(state)
+
+
+def test_an_old_clutch_press_cannot_engage_an_ordinary_replacement_trial(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect)
+    old = service.state().button_view - 1
+    sample = _buttons(presses={Button.A: 1})
+    _take(service, replace(sample, press_views=(old,) * len(sample.values)))
+    assert ACTION not in connection.frame(FRAME_REQUEST)
+
+
+def test_an_old_no_cannot_cancel_the_next_ready(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    ready = service.state().button_view
+    _take(service, _buttons())
+    for held in (1, 0):
+        no = _buttons(stick=held, presses={Button.STICK: 1})
+        _take(service, replace(no, press_views=(ready - 1,) * len(no.values)))
+    yes = _buttons(b=1, presses={Button.STICK: 1, Button.B: 1})
+    _take(service, replace(yes, press_views=(ready,) * len(yes.values)))
+    connection.wait_open()
+    assert service.phase is Phase.RUNNING
+
+
+@pytest.mark.parametrize('together', [False, True])
+def test_two_presses_on_pause_cannot_resume_tracking(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], together: bool
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+
+    def clutch(view: int, count: int) -> None:
+        sample = _buttons(presses={Button.A: count})
+        _take(service, replace(sample, press_views=(view,) * len(sample.values)))
+
+    take = service.state().button_view
+    clutch(take, 1)
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    pause = service.state().button_view
+    if not together:
+        clutch(pause, 2)
+    clutch(pause, 3)
+    pending = service.state().button_view
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    for count, old in enumerate((pause, pending), start=4):
+        clutch(old, count)
+        assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    clutch(service.state().button_view, 6)
+    assert HOLD not in connection.frame(FRAME_REQUEST)
+    assert service.state().control
+
+
+@pytest.mark.parametrize('repress', [True, False])
+def test_a_complete_hold_survives_a_pause_and_resume_but_a_new_press_needs_the_prompt(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], repress: bool
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    before = service.state().button_view
+
+    def hold(a: int, b: int) -> None:
+        sample = _buttons(b=1, presses={Button.A: a, Button.B: b})
+        views = [service.state().button_view] * len(sample.values)
+        views[Button.B] = before
+        _take(service, replace(sample, press_views=tuple(views)))
+
+    hold(1, 1)
+    hold(2, 1)
+    assert connection.frame(FRAME_REQUEST)[HOLD]
+    count = 2 if repress else 1
+    hold(3, count)
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    time.sleep(HOLD_SEC + 0.05)
+    hold(3, count)
+    assert (connection.frame(FRAME_REQUEST).get(END) == PolicyEnd.COMPLETE.value) is not repress
+
+
+@pytest.mark.parametrize('request_kind', [TAKEOVER, APPROVE])
+def test_only_an_approval_interrupts_a_complete_hold(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], request_kind: Help
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    sample = _buttons(b=1, presses={Button.B: 1})
+    complete = replace(sample, press_views=(service.state().button_view,) * len(sample.values))
+    _take(service, complete)
+    request = WaitingHelp(request=request_kind, n=1)
+    assert not connection.frame({**FRAME_REQUEST, CONTROL_WAITING_HELP: request.model_dump_json()})
+    assert not connection.frame(FRAME_REQUEST)
+    time.sleep(HOLD_SEC + 0.05)
+    _take(service, complete)
+    assert connection.frame(FRAME_REQUEST) == ({} if request_kind is APPROVE else {END: PolicyEnd.COMPLETE.value})
+
+
+def test_only_a_fresh_ready_press_on_the_current_prompt_can_start_the_model(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    ready = service.view().button_view
+    _take(service, _buttons())
+    service.take_sample({RIGHT: HAND}, {RIGHT: _buttons(b=1, presses={Button.B: 1})})
+    assert service.phase is Phase.READY_WAIT
+    for count, view in enumerate((None, ready - 1, ready), start=2):
+        for b in (1, 0):
+            press = _buttons(b=b, presses={Button.B: count})
+            _take(service, replace(press, press_views=(view,) * len(press.values)))
+        if view != ready:
+            assert service.phase is Phase.READY_WAIT
+    connection.wait_open()
+    assert service.phase is Phase.RUNNING
+
+
+@pytest.mark.parametrize('button', [Button.B, Button.STICK])
+def test_only_a_press_on_the_current_request_can_answer_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], button: Button
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    hand_back = service.view().button_view
+    approve, again = (
+        {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=n).model_dump_json()} for n in (1, 2)
+    )
+    assert ANSWER not in connection.frame(approve)
+    first = service.view().button_view
+    assert first != hand_back
+    assert service.state().approval_number == 1
+
+    def tap(view: int | None, count: int) -> None:
+        counts = {Button.A: 1, button: count}
+        pressed = _buttons(b=float(button == Button.B), stick=float(button == Button.STICK), presses=counts)
+        for sample in (pressed, _buttons(presses=counts)):
+            _take(service, replace(sample, press_views=(view,) * len(sample.values)))
+
+    tap(hand_back, 1)
+    assert ANSWER not in connection.frame(approve)
+    assert ANSWER not in connection.frame(again)
+    second = service.view().button_view
+    assert second != first
+    tap(first, 2)
+    assert ANSWER not in connection.frame(again)
+    tap(None, 3)
+    assert ANSWER not in connection.frame(again)
+    tap(second, 4)
+    answer = AnswerPress.model_validate(connection.frame(again)[ANSWER])
+    assert answer.n == 2 and answer.answer is (HelpAnswer.YES if button is Button.B else HelpAnswer.NO)
+
+
+def test_a_second_quest_yes_on_the_old_overlay_cannot_hand_back_from_pause(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    _take(service, _buttons(presses={Button.A: 2}))
+    approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert connection.frame(approve)[HOLD] is True
+    yes = service.view().button_view
+
+    def tap(view: int | None, count: int) -> None:
+        for level in (1, 0):
+            sample = _buttons(b=level, presses={Button.A: 2, Button.B: count})
+            _take(service, replace(sample, press_views=(view,) * len(sample.values)))
+
+    tap(yes, 1)
+    assert AnswerPress.model_validate(connection.frame(approve)[ANSWER]).answer is HelpAnswer.YES
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    tap(yes, 2)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    tap(None, 3)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    tap(service.view().button_view, 4)
+    assert ACTION not in connection.frame(FRAME_REQUEST)
+    assert not service.state().paused
+
+
 def test_each_takeover_uses_the_grip_in_its_frame(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     assert connection.frame(FRAME_REQUEST) == {}
     _take(service, _buttons(presses={Button.A: 1}))
     assert connection.frame({**FRAME_REQUEST, protocol.GRIP: [0.6]})[ACTION][-1] == pytest.approx(0.6)
-    _take(service, _buttons(presses={Button.A: 2}))
+    _take(service, _buttons(b=1, presses={Button.A: 1, Button.B: 1}))
+    _take(service, _buttons(presses={Button.A: 1, Button.B: 1}))
     assert connection.frame(FRAME_REQUEST) == {}
-    _take(service, _buttons(presses={Button.A: 3}))
+    _take(service, _buttons(presses={Button.A: 2, Button.B: 1}))
     assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.8)
 
 
@@ -3349,8 +4059,8 @@ def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_h
             _take(service, _buttons())
         assert connection.frame(then) == {}
     assert connection.frame(approve) == {}
-    badge = Badge('Help request', TeleopService.HELP_COLOUR)
-    assert service.view_text(task=False).lines[:3] == (badge, APPROVE.reason, 'Press B: Yes. Press the stick: No')
+    badge = Badge('Help request 1', TeleopService.HELP_COLOUR)
+    assert service.view_text(task=False).lines[:3] == (badge, APPROVE.reason, 'Press B: Yes. Press the right stick: No')
     _take(service, _buttons(stick=1.0))
     clock.skip(HOLD_SEC)
     _take(service, _buttons(stick=1.0))
@@ -3417,7 +4127,9 @@ def test_two_presses_of_a_between_two_samples_take_control_again_from_the_new_pl
     assert service.state().control
     # A goes off and on again while the hand moves 5 cm
     moved = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
-    service.take_sample({webxr.RIGHT: moved}, {webxr.RIGHT: _buttons(presses={Button.A: 3})})
+    service.take_sample(
+        {webxr.RIGHT: moved}, {webxr.RIGHT: _with_current_view(service, _buttons(presses={Button.A: 3}))}
+    )
     reply = connection.frame(FRAME_REQUEST)
     assert service.state().control
     np.testing.assert_allclose(reply[ACTION][:3], OBS[keys.EE_POSE][:3], atol=1e-6)
@@ -3573,12 +4285,13 @@ def test_the_headset_shows_the_other_cameras_in_a_column_beside_the_main_camera(
         connection.close()
 
 
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
 def test_the_phone_shows_only_the_selected_camera_and_counts_its_source_images(
     service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
 ):
     cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
     _readied_connection(service, socket_path, connect, session_query(cameras=cameras))
-    bridge = command._Bridge(service, frontend=webxr.Frontend.PHONE)
+    bridge = command._Bridge(service)
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
@@ -3600,6 +4313,9 @@ def test_the_phone_shows_only_the_selected_camera_and_counts_its_source_images(
         now[0] += 1
         next(loop)
     assert [state['shown_image_count'] for _, state in sent.emitted] == [1, 1, 1, 2]
+    # The camera can stream before the first robot frame, but that video cannot authorize a press.
+    assert [stamp.get(command.VIEW_IMAGE) for stamp, _ in views.emitted] == [0, 0, 0, 0]
+    assert all(stamp.get(command.VIEW_BUTTONS) is None for stamp, _ in views.emitted)
     for (_, view), image in zip(views.emitted, (exterior, exterior, wrist, wrist), strict=True):
         np.testing.assert_array_equal(view, image, 'the phone shows only the selected camera, with no headset prompts')
 
@@ -3618,7 +4334,7 @@ def test_only_one_arm_with_a_clutch_allows_touch(
     connection = connect(socket_path, session_query(**settings))
     _until_phase(service, Phase.READY_WAIT)
     assert (service.state().touch_trial is not None) is allowed
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
     connection.close()
 
 
@@ -3629,7 +4345,7 @@ def test_touch_cannot_drive_a_leader_arm(socket_path: Path, connect: Callable[..
         connection = connect(socket_path)
         _until_phase(service, Phase.READY_WAIT)
         assert service.state().touch_trial is None
-        service.cancel_ready_wait()
+        service.cancel_ready_wait(service.state().button_view)
         connection.close()
 
 
@@ -3866,7 +4582,7 @@ def test_a_dropped_touch_trial_always_requires_ready_again(
     assert service.state().touch_trial != trial
     for b in [0.0, 1.0]:
         _take(service, replace(_buttons(b=b), touch=webxr.Touch(trial, None)))
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
     with pytest.raises(RuntimeError, match='cancelled the trial'):
         new.wait_open()
 
@@ -3884,7 +4600,7 @@ def test_touch_ready_from_an_old_trial_cannot_start_a_new_one(
     _until_phase(service, Phase.READY_WAIT)
     for b in [0.0, 1.0, 0.0, 1.0]:
         _take(service, replace(_buttons(b=b), touch=webxr.Touch(trial, None)))
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
     with pytest.raises(RuntimeError, match='cancelled the trial'):
         new.wait_open()
 
@@ -3896,7 +4612,8 @@ def test_a_touch_press_answers_only_the_request_visible_at_the_press(
     camera = keys.EXTERIOR_IMAGE
     connection = connect(socket_path, session_query(cameras=[camera]))
     trial = _touch_ready(service)
-    frame = {**FRAME_REQUEST, camera: encode_jpeg(OBS[camera]), keys.camera_output(camera, keys.DELIVERY): 1}
+    picture = np.full((480, 960, 3), 128, dtype=np.uint8)
+    frame = {**FRAME_REQUEST, camera: encode_jpeg(picture), keys.camera_output(camera, keys.DELIVERY): 1}
     assert connection.frame({**frame, keys.camera_delivery(camera): 0}) == {}
     assert connection.frame(frame) == {}
     before = service.shown_image_count()
@@ -3912,12 +4629,16 @@ def test_a_touch_press_answers_only_the_request_visible_at_the_press(
     previous = webxr.Touch(trial, shown, confirm_image=before, cancel_image=before)
     _take(service, replace(held, touch=previous))
     assert connection.frame(frame) == {}
+    first_view = service.phone_view()
+    assert first_view.button_view
     # If the first sample was lost, the next one still carries the image at the press.
     frame[CONTROL_WAITING_HELP] = WaitingHelp(request=APPROVE, n=2).model_dump_json()
     assert connection.frame(frame) == {}
     frame[keys.camera_output(camera, keys.DELIVERY)] = 3
     assert connection.frame(frame) == {}
     live = service.shown_image_count()
+    second_view = service.phone_view()
+    assert second_view.button_view and not np.array_equal(first_view.image, second_view.image)
     late = webxr.Touch(trial, live, confirm_image=shown, cancel_image=shown)
     _take(service, replace(_buttons(presses={button: 2}), touch=late))
     assert connection.frame(frame) == {}
@@ -4018,8 +4739,10 @@ def _stereo_trial(
         mono = {keys.EXTERIOR_IMAGE: 150, keys.WRIST_IMAGE: 50}
         images = {name: encode_jpeg(np.full((48, 64, 3), level, np.uint8)) for name, level in mono.items()}
         connection.frame({**FRAME_REQUEST, **images})
-        yield service, connection
-        connection.close()
+        try:
+            yield service, connection
+        finally:
+            connection.close()
 
 
 def test_touch_counts_the_numbered_mono_image_even_when_old_stereo_pairs_arrive(
@@ -4488,7 +5211,7 @@ def test_the_camera_that_the_teleoperator_chose_is_the_main_camera_of_the_wait_f
         connection = connect(socket_path, session_query(cameras=station, headset_camera=headset_camera))
         _until_phase(service, Phase.READY_WAIT)
         assert service.cameras().shown == keys.WRIST_IMAGE
-        service.cancel_ready_wait()
+        service.cancel_ready_wait(service.state().button_view)
         connection.close()
 
 
@@ -4882,6 +5605,10 @@ class _PagePassingASampleAtEachPoll:
             takeover=state.takeover,
             hold_sec=self._service.hold_sec,
             valid_until=state.valid_until,
+            paused=state.paused,
+            confirm_tap=state.confirm_tap,
+            button_view=0 if state.waiting_for_robot else state.button_view,
+            waiting_for_robot=state.waiting_for_robot,
         )
         return connection.respond(200, json.dumps(view.to_json()))
 
@@ -4945,6 +5672,82 @@ def _frames_until_end(service: TeleopService) -> list[dict]:
     return elements
 
 
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize('ended', [True, False])
+def test_the_scripted_headset_waits_for_the_first_robot_frame_after_ready(service: TeleopService, ended: bool):
+    waiting = command.PageState(Phase.RUNNING, False, waiting_for_robot=True)
+    stopped = command.PageState(Phase.ENDED, False)
+    states = iter([
+        command.PageState(Phase.READY_WAIT, False, button_view=7),
+        waiting,
+        waiting,
+        stopped if ended else command.PageState(Phase.RUNNING, False, button_view=8),
+        stopped,
+    ])
+    presses = []
+
+    def page_state(request: httpx.Request) -> httpx.Response:
+        presses.append((hand.buttons[Button.B], hand.buttons[Button.A]))
+        return httpx.Response(200, json=next(states).to_json())
+
+    with (
+        _PagePassingASampleAtEachPoll(service) as server,
+        ws_client.connect(server.url.replace('http:', 'ws:').split('#')[0]) as websocket,
+        httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(page_state)) as client,
+    ):
+        hand = scripted_headset._Hand(websocket, 72, 30, 0.1, 0.02, 8)
+        page = scripted_headset._Page(client, hand, strict=False)
+        scripted_headset._trial(page, hand, trial_sec=0.1, response_sec=2)
+    assert presses == [(0, 0), (1, 0), (0, 0), (0, 0)] + ([] if ended else [(0, 1)])
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize('change', ['before the hold', 'during the hold', 'never ends'])
+def test_the_scripted_headset_completes_with_the_current_prompt_or_stops(monkeypatch: pytest.MonkeyPatch, change: str):
+    clock = _FakeTime()
+    monkeypatch.setattr(scripted_headset, 'time', clock)
+    hand = scripted_headset._Hand(cast(Any, None), 72, 30, 0.1, 0.02, 8)
+    state = command.PageState(Phase.READY_WAIT, False, hold_sec=0.2, button_view=1)
+    holds: list[int | None] = []
+
+    def page_state(request: httpx.Request) -> httpx.Response:
+        nonlocal state
+        views = hand._signal.buttons.press_views
+        if state.phase is Phase.READY_WAIT and hand.buttons[Button.B]:
+            state = replace(state, phase=Phase.RUNNING, button_view=2)
+        elif hand.buttons[Button.A]:
+            state = replace(state, control=True)
+        elif state.control and hand.buttons[Button.B]:
+            assert views is not None
+            if not holds or holds[-1] != views[Button.B]:
+                holds.append(views[Button.B])
+            if change == 'during the hold' and state.button_view == 2:
+                state = replace(state, button_view=3)
+            elif change != 'never ends' and views[Button.B] == state.button_view:
+                state = replace(state, phase=Phase.ENDED)
+        elif state.control and change == 'before the hold':
+            state = replace(state, button_view=3)
+        assert clock.now < 60, 'The scripted headset waits with no limit'
+        return httpx.Response(200, json=state.to_json())
+
+    with httpx.Client(base_url='http://localhost', transport=httpx.MockTransport(page_state)) as client:
+        page = scripted_headset._Page(client, hand, strict=False)
+        with pytest.raises(TimeoutError, match='did not end') if change == 'never ends' else nullcontext():
+            scripted_headset._trial(page, hand, trial_sec=0.5, response_sec=2)
+    assert holds == {'before the hold': [3], 'during the hold': [2, 3], 'never ends': [2]}[change]
+    assert not any(hand.buttons)
+
+
+@pytest.mark.parametrize('confirm_tap', [Event.YES, Event.HAND_BACK, None])
+def test_the_scripted_headset_reads_the_action_of_a_tap_as_an_event(confirm_tap: Event | None):
+    sent = command.PageState(Phase.RUNNING, True, confirm_tap=confirm_tap)
+    hand = scripted_headset._Hand(cast(Any, None), 72, 30, 0.1, 0.02, 8)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=sent.to_json()))
+    with httpx.Client(base_url='http://localhost', transport=transport) as client:
+        state = scripted_headset._Page(client, hand, strict=False).state()
+    assert state.confirm_tap is confirm_tap
+
+
 @pytest.mark.timeout(30)
 def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(service: TeleopService):
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
@@ -5000,7 +5803,7 @@ class _CompletionPage(_PagePassingASampleAtEachPoll):
     completion: ControllerButtons | None = None
 
     def _passes(self, buttons: ControllerButtons | None) -> bool:
-        if buttons is not None and buttons.presses[Button.A] == 4 and buttons.values[Button.B]:
+        if buttons is not None and buttons.presses[Button.A] == 2 and buttons.values[Button.B]:
             self.completion = buttons
         return True
 
@@ -5027,9 +5830,10 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
         steps, end = _drive(run, 30.0)
         trials.result(timeout=10)
     assert 'Completion unconfirmed' in caplog.text
-    # Only the initial Ready counted a B press. A delayed final sample can neither answer Yes nor ready another trial.
+    # Only Ready counts a B press. The handbacks and final hold cannot answer Yes or ready another trial.
     sample = page.completion
     assert sample is not None and sample.presses[Button.B] == 1
+    assert sample.press_views and sample.press_views[Button.B] != sample.press_views[Button.A]
     headset = HeadsetControls(HEADSET_LAYOUT[RIGHT])
     mapping = _map()
     mapping.observe(headset.sample(replace(sample, values=_buttons().values)), 0)
@@ -5049,13 +5853,44 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
 
 
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize('handoffs', [0, 1])
+def test_a_scripted_ready_press_cannot_start_a_replacement_assignment(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], handoffs: int
+):
+    query = session_query(takeover=bool(handoffs), cameras=[keys.EXTERIOR_IMAGE])
+    connect(socket_path, query)
+    _until_phase(service, Phase.READY_WAIT)
+    press = threading.Event()
+
+    class Replaced(_PagePassingASampleAtEachPoll):
+        def _passes(self, buttons: ControllerButtons | None) -> bool:
+            if buttons and buttons.presses[Button.B]:
+                press.set()
+            return True
+
+        def _answer_state(self, connection: ServerConnection, request: Request) -> Response | None:
+            response = super()._answer_state(connection, request)
+            if response is None or press.is_set():
+                return response
+            # The checked Ready prompt belongs to a previous assignment. Deliver the press to the current one.
+            fields = json.loads(response.body)
+            fields['button_view'] -= 1
+            return connection.respond(200, json.dumps(fields))
+
+    with Replaced(service) as page, pytest.raises(RuntimeError, match='prompt changed'):
+        scripted_headset.drive(page=page.url, trials=1, handoffs=handoffs, response_sec=0.5)
+    assert press.is_set()
+    assert service.phase is Phase.READY_WAIT
+
+
+@pytest.mark.timeout(10)
 def test_scripted_handoffs_refuse_an_ordinary_trial_before_ready(service, socket_path, connect):
     connect(socket_path, session_query())
     _until_phase(service, Phase.READY_WAIT)
     with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='single-arm takeover'):
         SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=1)
     assert service.phase is Phase.READY_WAIT
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
 
 
 def test_takeover_feeds_must_be_recent_and_belong_to_this_trial(service, socket_path, connect, monkeypatch):
@@ -5084,14 +5919,14 @@ def test_a_takeover_with_no_cameras_cannot_use_the_last_trials_camera_at_ready(s
     with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(RuntimeError, match='declare its cameras'):
         SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=1)
     assert service.phase is Phase.READY_WAIT
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
 
 
 @pytest.mark.timeout(10)
 def test_the_scripted_headset_stops_on_tracking_loss_during_the_final_hold(service):
     class LoseTracking(_PagePassingASampleAtEachPoll):
         def _passes(self, buttons: ControllerButtons | None) -> bool:
-            if buttons and buttons.presses[Button.A] == 2 and buttons.values[Button.B]:
+            if buttons and buttons.presses[Button.A] == 1 and buttons.values[Button.B] and not service.state().control:
                 service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: None})
                 return False
             return True
@@ -5202,6 +6037,96 @@ def test_the_scripted_headset_does_not_take_over_before_the_first_camera_frame(
 
 
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize('rate', ['rate_hz', 'view_fps'])
+def test_a_script_too_slow_to_hand_back_refuses_the_takeover_before_ready(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], rate: str
+):
+    connect(socket_path, session_query(takeover=True, cameras=[keys.EXTERIOR_IMAGE]))
+    _until_phase(service, Phase.READY_WAIT)
+    with _PagePassingASampleAtEachPoll(service) as page, pytest.raises(ValueError, match='short handback tap'):
+        SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=1, **{rate: 4})
+    assert service.phase is Phase.READY_WAIT
+
+
+@pytest.mark.timeout(15)
+def test_ordinary_timing_cannot_start_the_model_on_a_leader_takeover(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., Any]
+):
+    connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    bridge = command._Bridge(leader_service)
+    sent = RecordingEmitter[dict]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+    bridge.controller_positions._bind(ManualCommandReceiver())
+    bridge.buttons._bind(ManualCommandReceiver())
+    stop = types.SimpleNamespace(value=False)
+    next(bridge.run(cast(pimm.SignalReceiver, stop), SystemClock()))
+    [(_, state)] = sent.emitted
+    assert state['leader_takeover'] is True
+    assert state['takeover'] is None and 'paused' not in state
+
+    class LeaderPage(_PagePassingASampleAtEachPoll):
+        def _answer_state(self, connection: ServerConnection, request: Request) -> Response | None:
+            if request.path == STATE_PATH:
+                return connection.respond(200, json.dumps(state))
+            return None
+
+    with LeaderPage(leader_service) as page, pytest.raises(RuntimeError, match='ordinary trial'):
+        SCRIPTED_HEADSET(page=page.url, trials=1)
+    assert leader_service.phase is Phase.READY_WAIT
+    leader_service.cancel_ready_wait(leader_service.state().button_view)
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize('handoffs', [0, 1])
+@pytest.mark.parametrize('missing', ['takeover', 'pause', 'prompt', 'invalid_prompt'])
+def test_the_script_refuses_incomplete_takeover_controls_before_ready(
+    service: TeleopService, handoffs: int, missing: str
+):
+    ready = command.PageState(
+        Phase.READY_WAIT,
+        False,
+        (keys.EXTERIOR_IMAGE,),
+        tracked=True,
+        takeover=None if missing == 'takeover' else 1,
+        paused=None if missing in ('takeover', 'pause') else False,
+        button_view=13,
+        hold_sec=1,
+        valid_until=time.monotonic() + 10,
+    )
+    payload = ready.to_json()
+    if missing == 'invalid_prompt':
+        payload['button_view'] = -1
+    elif missing != 'pause':
+        # A service may support a pause without knowing which prompt the script saw.
+        del payload['button_view']
+    pressed = threading.Event()
+
+    class OlderService(_PagePassingASampleAtEachPoll):
+        def _take_samples(self, connection: ServerConnection) -> None:
+            for message in connection:
+                _, buttons = webxr.parse_controller_message(json.loads(message))
+                right = buttons[webxr.RIGHT]
+                if right and (right.presses[Button.B] or right.values[Button.B]):
+                    pressed.set()
+
+        def _answer_state(self, connection: ServerConnection, request: Request) -> Response | None:
+            if request.path == STATE_PATH:
+                if pressed.is_set():
+                    return connection.respond(200, json.dumps(command.PageState(Phase.ENDED, False).to_json()))
+                return connection.respond(200, json.dumps(payload))
+            return None
+
+    with (
+        OlderService(service) as page,
+        pytest.raises(RuntimeError, match='support pausing|ordinary trial|before Ready|current prompt'),
+    ):
+        SCRIPTED_HEADSET(page=page.url, trials=1, handoffs=handoffs)
+    assert not pressed.is_set()
+
+
+@pytest.mark.timeout(10)
 def test_the_scripted_headset_waits_a_feed_span_for_the_feeds_and_times_the_model_from_them(service):
     # The feeds go live after both the model interval and the response time of the scripted headset.
     feed_sec, model_sec, response_sec = 0.4, 0.05, 0.2
@@ -5214,7 +6139,15 @@ def test_the_scripted_headset_waits_a_feed_span_for_the_feeds_and_times_the_mode
         nonlocal ready_at, live_at, takeover_at
         now = time.monotonic()
         state = command.PageState(
-            Phase.READY_WAIT, False, cameras, tracked=True, takeover=1, hold_sec=HOLD_SEC, valid_until=now + 10
+            Phase.READY_WAIT,
+            False,
+            cameras,
+            tracked=True,
+            takeover=1,
+            hold_sec=HOLD_SEC,
+            valid_until=now + 10,
+            paused=False,
+            button_view=13,
         )
         if ready_at is None and hand.buttons[Button.B]:
             ready_at = now
@@ -5259,7 +6192,8 @@ def test_the_pages_name_the_routes_the_page_state_fields_and_the_input_fields_of
     phone = Path(package_assets_path('assets/webxr_phone/index.html')).read_text()
     touch = Path(package_assets_path('assets/webxr_phone/touch.js')).read_text()
     routes_and_inputs = [STATE_PATH, INPUT_PATH, command.HEADSET_CAMERA, command.TEXT_ONLY, command.TASK_HIDDEN]
-    phone_only = {'touch_trial', 'touch_grip', 'shown_image_count'}
+    # The phone reads the prompt and key clutch from a poll. In VR the video carries both.
+    phone_only = {'touch_trial', 'touch_grip', 'shown_image_count', 'button_view', 'key_clutch_in', 'waiting_for_robot'}
     contract = [*routes_and_inputs, *(command.PageState.__dataclass_fields__.keys() - phone_only), *Phase]
     assert [name for name in contract if not re.search(f"""['"]{re.escape(name)}['"]""", page)] == []
     assert all(f"'{name}'" in touch for name in (INPUT_PATH, command.HEADSET_CAMERA))
@@ -5284,7 +6218,7 @@ _CORE_JS_STAND_INS = """
     import { register } from 'node:module';
     const coreUrl = process.argv[1];
     const served = {
-      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
+      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar"; export const CONTROLLER_BUTTONS = 6;',
       '/webxr-button.js':
         'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
     };
@@ -5332,10 +6266,12 @@ _XR_SESSION_STAND_INS = (
       },
     };
     let nextFrame = null;
+    const sessionListeners = {};
     const session = {
       inputSources: [],
+      visibilityState: 'visible',
       renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
-      addEventListener() {},
+      addEventListener(event, listener) { sessionListeners[event] = listener; },
       requestReferenceSpace: async () => ({}),
       requestAnimationFrame: callback => { nextFrame = callback; },
     };
@@ -5360,14 +6296,22 @@ def _run_page_module(module: str, script: str, data: object) -> Any:
 
 
 # Drive the phone module with a clock, a video frame callback and a socket that records its controller messages.
-_PHONE = (
+_PHONE_PAGE = (
     _CORE_JS_STAND_INS
     + """
     import { readFileSync } from 'node:fs';
     const page = readFileSync(new URL('../webxr_phone/index.html', coreUrl), 'utf8');
+    const coreCapturingFrames = `
+      export * from '${coreUrl}';
+      import {startXRApp as start} from '${coreUrl}';
+      export function startXRApp(options) {
+        globalThis.poseFrame = options.onFrame;
+        return start(options);
+      }
+    `;
     register('data:text/javascript,' + encodeURIComponent(`
       const modules = {
-        '/core.js': '${coreUrl}',
+        '/core.js': ${JSON.stringify('data:text/javascript,' + encodeURIComponent(coreCapturingFrames))},
         '/webrtc-video.js': '${new URL('webrtc-video.js', coreUrl)}',
         '/touch.js': '${new URL('../webxr_phone/touch.js', coreUrl)}',
       };
@@ -5398,11 +6342,12 @@ _PHONE = (
     globalThis.localStorage = { getItem: () => null };
     globalThis.screen = { orientation: { angle: 0 } };
     let now = 0, tick, poll, paint;
+    globalThis.requestAnimationFrame = fn => fn();
     globalThis.performance = { now: () => now };
     globalThis.setInterval = fn => { tick = fn; };
     globalThis.setTimeout = fn => { poll = fn; };
     const state = {
-      phase: 'ready_wait', touch_trial: 'trial1', touch_grip: 0, control: false, tracked: true,
+      phase: 'ready_wait', touch_trial: 'trial1', touch_grip: 0, control: false, tracked: true, button_view: 1,
       shown: 'main', cameras: ['main', 'wrist'], shown_image_count: 0,
     };
     globalThis.fetch = async () => ({ok: true, json: async () => ({...state})});
@@ -5424,11 +6369,285 @@ _PHONE = (
     const code = page.split('<script type="module">')[1].split('</script>')[0];
     await import('data:text/javascript,' + encodeURIComponent(code));
     socket.onmessage({data: JSON.stringify({webrtc: {type: 'ice_servers', iceServers: []}})});
+"""
+)
+
+
+@needs_node
+def test_a_phone_missing_view_reports_the_missing_hand_to_the_shared_loss_counter():
+    script = _PHONE_PAGE + 'console.log(JSON.stringify(poseFrame({view: null})));'
+    assert _run_page_module('core.js', script, []) == {'left': None, 'right': None}
+
+
+@needs_node
+def test_phone_pose_controls_distinguish_a_pause_an_approval_and_a_handback():
+    script = (
+        _PHONE_PAGE
+        + """
+        const show = async changes => {
+          Object.assign(state, changes);
+          await poll();
+          return [get('phase').textContent, get('btnA').title, get('btnB').title, get('btnCancel').title];
+        };
+        const ready = await show({touch_trial: null, paused: false, hold_sec: 1.5});
+        const model = await show({phase: 'running'});
+        const locked = [get('gripSlider').inert];
+        const driven = await show({control: true, confirm_tap: 'hand_back'});
+        locked.push(get('gripSlider').inert);
+        const paused = await show({control: false, paused: true});
+        locked.push(get('gripSlider').inert);
+        const press = {pointerId: 1};
+        get('btnB').onpointerdown(press);
+        get('btnB').onpointerup({...press, type: 'pointerup'});
+        const delivered = sent.length;
+        get('btnB').onpointerdown(press);
+        get('btnB').onpointercancel({...press, type: 'pointercancel'});
+        const cancelled = sent.slice(delivered);
+        const pending = await show({confirm_tap: 'yes', button_view: 0});
+        if (!get('btnB').disabled || get('btnCancel').disabled) throw new Error(pending);
+        if (!get('btnA').disabled) throw new Error('Resume needs the station prompt');
+        const moving = await show({control: true, paused: false});
+        if (get('btnA').disabled || !get('btnB').disabled) throw new Error(moving);
+        await show({control: false, paused: true});
+        const approval = await show({button_view: 3});
+        if (get('btnB').disabled) throw new Error(approval);
+        const leader = await show({paused: null, confirm_tap: 'hand_back'});
+        if (!get('btnB').title.includes('Tap for model')) throw new Error(leader);
+        const ordinary = await show({paused: null, confirm_tap: null});
+        console.log(JSON.stringify({ready, model, driven, paused, cancelled, pending, approval, ordinary, locked}));
+    """
+    )
+    labels = _run_page_module('core.js', script, [])
+    assert labels['ready'][0] == 'Ready starts the model'
+    assert labels['model'] == ['Model selected', 'Take over', 'Complete (hold 1.5 s)', 'Give up (hold 1.5 s)']
+    ends = ['Tap for model (hold 1.5 s to complete)', 'Give up (hold 1.5 s)']
+    assert labels['driven'] == ['Operator selected', 'Pause', *ends]
+    assert labels['paused'] == ['Correction paused', 'Resume', *ends]
+    assert labels['pending'][0] == 'Open the request in the station window to answer.'
+    assert labels['pending'][2:] == ['Wait', 'Give up (hold 1.5 s)']
+    assert labels['approval'][0] == 'Correction paused. Check the request before answering.'
+    assert labels['approval'][2:] == ['Yes', 'No']
+    assert labels['cancelled'] == [None]
+    assert labels['locked'] == [True, False, True]
+    assert labels['ordinary'][1:3] == ['Control (tap: on / off)', 'Complete (hold 1.5 s)']
+
+
+@needs_node
+def test_the_phone_waits_for_the_first_robot_frame_before_allowing_takeover():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {touch_trial: null, leader_takeover: true, phase: 'running', waiting_for_robot: true});
+        await poll();
+        const a = get('btnA');
+        const waiting = [get('phase').textContent, a.title, a.disabled];
+        delete state.waiting_for_robot;
+        state.button_view = 7;
+        await poll();
+        console.log(JSON.stringify([waiting, a.title, a.disabled]));
+    """
+    )
+    waiting, title, disabled = _run_page_module('core.js', script, [])
+    assert waiting == ['Waiting for the robot.', 'Please wait', True]
+    assert title == 'Hold to take over' and not disabled
+
+
+@needs_node
+def test_the_phone_names_the_start_and_the_held_clutch_of_a_leader_takeover():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {touch_trial: null, leader_takeover: true, phase: 'ready_wait'});
+        await poll();
+        const ready = get('phase').textContent;
+        Object.assign(state, {phase: 'running', control: false});
+        await poll();
+        const take = get('btnA').title;
+        Object.assign(state, {control: true, confirm_tap: 'hand_back'});
+        await poll();
+        const held = get('btnA').title;
+        const phase = get('phase').textContent;
+        Object.assign(state, {key_clutch_in: 0});
+        await poll();
+        const key = get('btnA').title;
+        Object.assign(state, {control: false, key_clutch_in: 2});
+        await poll();
+        const a = get('btnA');
+        a.onpointerdown({pointerId: 1});
+        const view = {transform: {position: {x: 0, y: 1, z: 0}, orientation: {x: 0, y: 0, z: 0, w: 1}}};
+        const sample = poseFrame({view}).right;
+        console.log(JSON.stringify([ready, take, held, phase, key, a.title, sample]));
+    """
+    )
+    ready, take, held, phase, key, armed, sample = _run_page_module('core.js', script, [])
+    assert sample['presses'][Button.A] == 0 and sample['buttons'][Button.A] == 0
+    assert key == 'Press Space to stop following'
+    assert armed == 'Press Space to cancel'
+    assert ready == 'Ready starts the model'
+    assert take == 'Hold to take over' and held == 'Release to stop following'
+    assert 'hands off' in phase.lower()
+
+
+@needs_node
+def test_a_second_phone_tap_keeps_the_action_shown_at_press_even_if_the_next_poll_changes_it():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {
+          touch_trial: null, phase: 'running', paused: true, confirm_tap: 'hand_back', button_view: 8
+        });
+        await poll();
+        const view = {transform: {position: {x: 0, y: 1, z: 0}, orientation: {x: 0, y: 0, z: 0, w: 1}}};
+        const b = get('btnB');
+        const samples = [];
+        for (let pointerId = 1; pointerId <= 3; ++pointerId) {
+          b.onpointerdown({pointerId});
+          if (pointerId === 2) {
+            Object.assign(state, {confirm_tap: 'yes', button_view: 9, approval_number: 2});
+            await poll();
+          }
+          samples.push(poseFrame({view}).right);
+          b.onpointerup({pointerId, type: 'pointerup'});
+          samples.push(poseFrame({view}).right);
+        }
+        console.log(JSON.stringify([get('phase').textContent, samples]));
+    """
+    )
+    text, samples = _run_page_module('core.js', script, [])
+    assert text == 'Correction paused. Check request 2 before answering.'
+    views = []
+    for sample in samples:
+        _, buttons = webxr.parse_controller_message({'controllers': {RIGHT: sample, LEFT: None}})
+        frame = buttons[RIGHT]
+        assert frame is not None and frame.press_views is not None
+        views.append(frame.press_views[Button.B])
+    assert views == [8, 8, 8, 8, 9, 9]
+
+
+@needs_node
+def test_the_phone_changes_the_button_view_and_the_hold_together_after_paint_and_keeps_stop_on_poll_failure():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {touch_trial: null, phase: 'running', paused: false, button_view: 7});
+        await poll();
+        const paintQueue = [];
+        globalThis.requestAnimationFrame = fn => paintQueue.push(fn);
+        Object.assign(state, {button_view: 8, confirm_tap: 'yes', approval_number: 3});
+        await poll();
+        const view = {transform: {position: {x: 0, y: 1, z: 0}, orientation: {x: 0, y: 0, z: 0, w: 1}}};
+        const sample = () => poseFrame({view}).right;
+        const b = get('btnB');
+        const frames = [];
+        paintQueue.shift()();
+        b.onpointerdown({pointerId: 1});
+        frames.push(sample());
+        paintQueue.shift()();
+        frames.push(sample());
+        b.onpointerup({pointerId: 1, type: 'pointerup'});
+        b.onpointerdown({pointerId: 2});
+        frames.push(sample());
+        b.onpointerup({pointerId: 2, type: 'pointerup'});
+        globalThis.fetch = async () => ({ok: false, statusText: 'offline'});
+        await poll();
+        get('btnCancel').onpointerdown({pointerId: 3});
+        frames.push(sample());
+        console.log(JSON.stringify([get('btnCancel').title, frames]));
+        """
+    )
+    title, samples = _run_page_module('core.js', script, [])
+    assert title == 'Hold to give up'
+    for sample, button, view, level in zip(
+        samples, (Button.B, Button.B, Button.B, Button.STICK), (7, 7, 8, None), (1, 1, 0, 1), strict=True
+    ):
+        _, buttons = webxr.parse_controller_message({'controllers': {RIGHT: sample, LEFT: None}})
+        frame = buttons[RIGHT]
+        assert frame is not None and frame.press_views is not None
+        assert frame.press_views[button] == view and frame.values[button] == level
+
+
+@needs_node
+def test_the_quest_keeps_the_view_of_each_press_even_when_it_cannot_send_a_pose_until_later():
+    script = """
+    const { PressCounter, countPresses } = await import(process.argv[1]);
+    const counters = { right: new PressCounter() };
+    const frame = (pressed, view) => {
+      const gamepad = {buttons: pressed.map(pressed => ({pressed}))};
+      const session = {inputSources: [{handedness: 'right', gamepad}]};
+      countPresses(session, counters, view);
+      return counters.right.pressViews;
+    };
+    console.log(JSON.stringify([
+      frame([false, true], 4), frame([true, true], 5), frame([false, false], 6), frame([true, false], null)
+    ]));
+    """
+    assert _run_page_module('press-count.js', script, []) == [[None, 4], [5, 4], [5, 4], [None, 4]]
+
+
+@needs_node
+def test_a_second_phone_yes_before_the_next_poll_cannot_become_a_handback():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {touch_trial: null, phase: 'running', paused: true, confirm_tap: 'yes'});
+        await poll();
+        const view = {transform: {position: {x: 0, y: 1, z: 0}, orientation: {x: 0, y: 0, z: 0, w: 1}}};
+        const frames = [poseFrame({view}).right];
+        const b = get('btnB');
+        for (let pointerId = 1; pointerId <= 2; ++pointerId) {
+          b.onpointerdown({pointerId});
+          frames.push(poseFrame({view}).right);
+          b.onpointerup({pointerId, type: 'pointerup'});
+          frames.push(poseFrame({view}).right);
+        }
+        console.log(JSON.stringify(frames));
+    """
+    )
+    samples = _run_page_module('core.js', script, [])
+    device = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    controls = ControlMap(1)
+    events = []
+    for i, frame in enumerate(samples):
+        buttons = ControllerButtons(tuple(frame['buttons']), tuple(frame['presses']))
+        events.extend(controls.events(device.sample(buttons), i * 50_000_000, answers=i <= 1, hand_back=i > 1))
+    assert events == [Event.YES]
+
+
+@needs_node
+def test_cancelling_a_phone_gesture_reports_loss_even_before_the_next_page_poll():
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {touch_trial: null, phase: 'running', paused: false, control: false});
+        await poll();
+        const press = {pointerId: 1};
+        const b = get('btnB');
+        // The service can accept A while the phone still shows the model.
+        get('btnA').onpointerdown(press);
+        get('btnA').onpointerup({...press, type: 'pointerup'});
+        b.onpointerdown(press);
+        b.onpointercancel({...press, type: 'pointercancel'});
+        // An approval can also end before the page sees it.
+        Object.assign(state, {control: true, confirm_tap: 'yes'});
+        await poll();
+        b.onpointerdown(press);
+        b.onlostpointercapture({...press, type: 'lostpointercapture'});
+        b.onpointerdown(press);
+        window.dispatchEvent(new Event('blur'));
+        console.log(JSON.stringify(sent));
+    """
+    )
+    assert _run_page_module('core.js', script, []) == [None, None, None]
+
+
+_PHONE = (
+    _PHONE_PAGE
+    + """
     get('useTouch').onclick();
     const timing = data => channels.timing.onmessage({data: JSON.stringify(data)});
     timing({pong: 0, service_ms: 0});
     const show = (frame, image) => {
-      timing({frame, image});
+      timing({frame, rtp: frame + 12345, image});
       paint(now, {presentationTime: now, rtpTimestamp: frame + 12345});
     };
     for (const frame of [0, 31, 155]) show(frame, 0);
@@ -5448,6 +6667,23 @@ _PHONE = (
     };
 """
 )
+
+
+@needs_node
+def test_touch_keeps_the_stop_hold_visible_during_an_approval_even_when_the_video_stops():
+    script = (
+        _PHONE
+        + """
+        await start();
+        await step({hold_sec: 1.5, confirm_tap: 'yes'});
+        const titles = () => [get('btnB').title, get('btnCancel').title];
+        const live = titles();
+        now += 2000;
+        await step({}, false);
+        console.log(JSON.stringify([live, titles()]));
+    """
+    )
+    assert _run_page_module('core.js', script, []) == [['Complete (hold 1.5 s)', 'Give up (hold 1.5 s)']] * 2
 
 
 @needs_node
@@ -5641,7 +6877,7 @@ def test_a_motion_input_on_an_unmatched_picture_releases_the_phone(control: str)
         if (target === 'sliderMove') get('gripSlider').onpointermove(point(1, 0));
         else get(target).onpointerdown(point(1, 0));
         const released = sent.at(-1) === null;
-        timing({frame, image: 2});
+        timing({frame, rtp: frame + 12345, image: 2});
         const waiting = await step({shown_image_count: 2});
         const off = await step({control: false, shown_image_count: 3});
         const live = await step({shown_image_count: 4});
@@ -5702,7 +6938,7 @@ def test_control_ignores_a_tap_on_an_unmatched_frame_even_if_timing_arrives_befo
         paint(now, {presentationTime: now, rtpTimestamp: frame + 12345});
         get('btnA').onpointerdown(point(2, 0));
         get('btnA').onpointerup(point(2, 0));
-        timing({frame, image: 2});
+        timing({frame, rtp: frame + 12345, image: 2});
         const recovered = await step({shown_image_count: 2});
         get('btnA').onpointerdown(point(3, 0));
         const pressed = await step({shown_image_count: 3});
@@ -6294,6 +7530,7 @@ def _page_packets(frames: list[dict[str, Any]]) -> list[tuple[str, dict] | None]
         + """
 
     const { ControllerChannel, controllerSample, startXRApp } = await import(coreUrl);
+    const { CONTROLLER_BUTTONS } = await import('/session-mode.js');
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
     const counters = { left: new PressCounter(), right: new PressCounter() };
     const onChannel = [];
@@ -6302,14 +7539,17 @@ def _page_packets(frames: list[dict[str, Any]]) -> list[tuple[str, dict] | None]
     controllerChannel.open({ createDataChannel: () => dataChannel });
     startXRApp({
       controllerChannel,
-      onEveryFrame: ({ session }) => countPresses(session, counters),
+      readRendered: () => videoView,
+      onEveryFrame: ({ session, rendered }) => countPresses(session, counters, rendered),
       onFrame: ({ session, frame, refSpace, everyFrame: presses }) => {
         const controllers = { left: null, right: null };
         for (const inputSource of session.inputSources) {
-          const controller = controllerInFrame(inputSource, frame, refSpace);
+          const controller = controllerInFrame(inputSource, frame, refSpace, CONTROLLER_BUTTONS);
           if (controller === null) continue;
           const hand = inputSource.handedness;
-          controllers[hand] = controllerSample([0, 0, 0], [1, 0, 0, 0], controller.values, presses[hand]);
+          controllers[hand] = controllerSample(
+            [0, 0, 0], [1, 0, 0, 0], controller.values, presses[hand], counters[hand].pressViews, counters[hand].heldMs
+          );
         }
         return controllers;
       },
@@ -6321,11 +7561,18 @@ def _page_packets(frames: list[dict[str, Any]]) -> list[tuple[str, dict] | None]
     for await (const chunk of process.stdin) input += chunk;
     const identity = { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } };
     const view = { transform: { matrix: [] }, projectionMatrix: [] };
-    const read = JSON.parse(input).map(({ hands, viewer, channel }) => {
+    let videoView = null;
+    const read = JSON.parse(input).map(({ hands, viewer, channel, prompt, ms, visibility = 'visible' }) => {
+      if (session.visibilityState !== visibility) {
+        session.visibilityState = visibility;
+        sessionListeners.visibilitychange?.();
+      }
+      if (ms !== undefined) globalThis.performance = {now: () => ms};
+      videoView = prompt;
       dataChannel.readyState = channel === 'closed' ? 'closed' : 'open';
       dataChannel.bufferedAmount = channel === 'busy' ? 1 : 0;
       session.inputSources = Object.entries(hands).map(([handedness, [pressed]]) => ({
-        gamepad: { buttons: pressed.map(down => ({ pressed: down, value: down ? 1 : 0 })) },
+        gamepad: pressed === null ? null : { buttons: pressed.map(down => ({ pressed: down, value: down ? 1 : 0 })) },
         gripSpace: { handedness },
         handedness,
         profiles: [],
@@ -6699,6 +7946,90 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     assert _video_streams_at_each_close() == [None, None]
 
 
+_VIDEO_TIMING = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let show;
+    let channel;
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() { return channel = {}; }
+      createOffer() { return new Promise(() => {}); }
+      close() {}
+    };
+    const video = { requestVideoFrameCallback(callback) { show = callback; } };
+    const rtc = new WebRTCVideo({ isReady: true, iceServers: [], send() {} }, video, { open() {} });
+    const timing = rtc.timing;
+    const receive = data => channel.onmessage({data: JSON.stringify(data)});
+    const samples = [];
+    const sample = () => samples.push([timing.shownImage, timing.shownButtonView]);
+    const display = ticks => show(0, {presentationTime: performance.now(), rtpTimestamp: (ticks + 175) >>> 0});
+    receive({pong: performance.now(), service_ms: 10});
+"""
+
+
+@needs_node
+def test_the_video_keeps_the_prompt_on_the_displayed_frame_separate_from_the_camera_image():
+    script = (
+        _VIDEO_TIMING
+        + """
+    for (const frame of [650, 3400, 6345, 9100]) {
+      receive({frame, rtp: frame + 175, image: 81, button_view: 4});
+      display(frame);
+    }
+    sample();
+    receive({frame: 12200, rtp: 12375, image: 81, button_view: 5});
+    sample();
+    display(12200);
+    sample();
+    display(15501);
+    sample();
+    receive({frame: 15501, rtp: 15676, image: 82, button_view: 0});
+    sample();
+    receive({frame: 18111, rtp: 18286, image: 83});
+    display(18111);
+    sample();
+    rtc.close();
+    sample();
+    console.log(JSON.stringify(samples));
+    """
+    )
+    assert _run_page_module('webrtc-video.js', script, []) == [
+        [81, 4],
+        [81, 4],
+        [81, 5],
+        [None, None],
+        [82, 0],
+        [83, None],
+        [None, None],
+    ]
+
+
+@needs_node
+def test_video_timing_cannot_authorize_the_following_frame_when_the_first_stamp_is_lost():
+    script = (
+        _VIDEO_TIMING
+        + """
+    // The first stamp is missing. Each message describes the frame after the one on screen.
+    for (const frame of [12000, 15000, 18000]) {
+      receive({frame, image: frame, button_view: frame === 18000 ? 9 : 8});
+      display(frame - 3000);
+    }
+    sample();
+    // An exact stamp may arrive before or after the display. A future approval never applies early.
+    receive({frame: 18000, rtp: 18175, image: 99, button_view: 9});
+    sample();
+    receive({frame: 15000, rtp: 15175, image: 98, button_view: 8});
+    sample();
+    display(18000);
+    sample();
+    rtc.close();
+    console.log(JSON.stringify(samples));
+    """
+    )
+    assert _run_page_module('webrtc-video.js', script, []) == [[None, None], [None, None], [98, 8], [99, 9]]
+
+
 def _video_report(selected: str | None) -> VideoReport:
     """The report that the headset page sends on its timing channel when ``getStats`` gives the stats of a video
     that came over a relay, and of two nominated pairs: a direct pair, then a relay pair. ``selected`` names the pair
@@ -6938,6 +8269,98 @@ def _in_front(position: tuple[float, float, float], yaw: float, pitch: float = 0
 
 def _place(panel: dict) -> dict:
     return {'position': panel['position'], 'orientation': panel['orientation']}
+
+
+@needs_node
+def test_the_visible_prompt_follows_the_rendered_eye_planes_and_disappears_until_recentered():
+    script = """
+    const {readFileSync} = await import('node:fs');
+    const {runInThisContext} = await import('node:vm');
+    const url = process.argv[1];
+    runInThisContext(readFileSync(new URL('three.min.js', url), 'utf8'));
+    const {WebXRVideoPlayer, PANEL_MODE} = await import(url);
+    const scene = new THREE.Scene();
+    const player = new WebXRVideoPlayer();
+    globalThis.document = {createElement: () => new EventTarget()};
+    globalThis.setInterval = () => {};
+    const log = console.log;
+    console.log = () => {};
+    await player.init(scene, {}, {});
+    console.log = log;
+    player.rtc.timing = {shownButtonView: 42};
+    Object.assign(player.video, {videoWidth: 960, videoHeight: 240});
+    player.fitPlane();
+    const eyes = [1, 2].map(layer => {
+      const eye = new THREE.PerspectiveCamera(96, 1, 0.1, 10);
+      eye.layers.enable(layer);
+      eye.position.x = layer === 1 ? -0.032 : 0.032;
+      eye.updateMatrixWorld();
+      return eye;
+    });
+    const head = {
+      transform: {position: new THREE.Vector3(), orientation: new THREE.Quaternion()},
+      views: eyes.map((eye, i) => ({eye: i ? 'right' : 'left', transform: {position: eye.position}}))
+    };
+    const found = [];
+    const check = () => {
+      scene.updateMatrixWorld(true);
+      found.push(player.displayedPrompt(eyes));
+    };
+    check();
+    player.update(head);
+    check();
+    player.notice = {visible: true};
+    const obscured = player.displayedPrompt(eyes);
+    player.notice.visible = false;
+    const restored = player.displayedPrompt(eyes);
+    player.notice = null;
+    player.videoGroup.position.z = 2;
+    check();
+    player.videoGroup.position.set(0, 2.2, -2);
+    check();
+    player.recenter();
+    check();
+    player.update(head);
+    check();
+    player.setStereo({eyeWidth: 320, eyeHeight: 240, hfovDeg: 90, pitchDeg: 0}, 'stereo');
+    player.update(head);
+    check();
+    eyes.forEach(eye => eye.layers.set(0));
+    check();
+    eyes[1].layers.enable(2);
+    check();
+    // Only the top and centre remain in view when the wearer looks above the panel.
+    eyes.forEach(eye => {
+      eye.rotation.x = THREE.MathUtils.degToRad(38);
+      eye.updateMatrixWorld();
+    });
+    check();
+    eyes.forEach(eye => {
+      eye.rotation.x = 0;
+      eye.updateMatrixWorld();
+    });
+    check();
+    player.mode = PANEL_MODE.HIDDEN;
+    player.applyMode();
+    check();
+    console.log(JSON.stringify([obscured, restored, ...found]));
+    """
+    assert _run_page_module('video-player.js', script, []) == [
+        None,
+        42,
+        None,
+        42,
+        None,
+        None,
+        None,
+        42,
+        42,
+        None,
+        42,
+        None,
+        42,
+        None,
+    ]
 
 
 @needs_node
@@ -7193,7 +8616,7 @@ def test_an_emulated_left_grip_does_not_release_the_camera_button():
     const session = { inputSources: [left] };
     const held = [false, true, false].map(emulatedPosition => {
       const frame = { getPose: () => ({ transform: {}, emulatedPosition }) };
-      return [controllerInFrame(left, frame, {}) !== null, cameraButtonDown(session)];
+      return [controllerInFrame(left, frame, {}, buttons.length) !== null, cameraButtonDown(session)];
     });
     buttons[5].value = 0;
     console.log(JSON.stringify([held, cameraButtonDown(session)]));
@@ -7205,13 +8628,39 @@ def test_an_emulated_left_grip_does_not_release_the_camera_button():
 def test_the_headset_page_sends_a_press_from_a_frame_with_no_pose_with_the_next_pose():
     # A press while the controller has no pose, and one while the headset has none, each released with a pose
     frames = [
-        ([False], 'pose'),
-        ([True], 'no_grip_pose'),
-        ([False], 'pose'),
-        ([True], 'no_viewer_pose'),
-        ([False], 'pose'),
+        ([False] * 6, 'pose'),
+        ([True] * 6, 'no_grip_pose'),
+        ([False] * 6, 'pose'),
+        ([True] * 6, 'no_viewer_pose'),
+        ([False] * 6, 'pose'),
     ]
-    assert _presses_in_frames(frames) == [[0], None, [1], 'skipped', [2]]
+    assert _presses_in_frames(frames) == [[0] * 6, None, [1] * 6, 'skipped', [2] * 6]
+
+
+@needs_node
+@pytest.mark.parametrize(('viewer', 'visibility'), [(False, 'visible'), (True, 'visible-blurred'), (True, 'hidden')])
+def test_a_quest_press_needs_a_visible_render_before_the_press_and_a_view_at_the_press(viewer: bool, visibility: str):
+    frames = [
+        {**_frame(pressed=[held] * 6, viewer=visible), 'prompt': prompt, 'visibility': state}
+        for held, visible, prompt, state in [
+            (True, True, 3, 'visible'),
+            (False, True, 4, 'visible'),
+            (True, viewer, 5, visibility),
+            (False, viewer, 6, visibility),
+            (True, True, 7, 'visible'),
+            (False, True, 8, 'visible'),
+            (True, True, 9, 'visible'),
+        ]
+    ]
+    sent = _page_packets(frames)
+    views = []
+    for packet in sent:
+        if packet is not None:
+            _, buttons = webxr.parse_controller_message(packet[1])
+            right = buttons[RIGHT]
+            assert right is not None and right.press_views is not None
+            views.append(right.press_views[Button.B])
+    assert views == [None] * (6 if viewer else 4) + [8]
 
 
 @needs_node
@@ -7222,7 +8671,9 @@ def test_the_headset_page_counts_each_loss_of_a_controller_before_it_chooses_a_p
         _frame(left='no_grip_pose', channel=_Channel.CLOSED),
         _frame('emulated', left='no_grip_pose'),
         _frame(left='pose'),
-        # The headset has no pose, so the page draws no frame and counts no loss
+        # The viewer alone disappears, then both the viewer and the right hand disappear.
+        _frame(left='pose', viewer=False),
+        _frame(left='pose'),
         _frame('no_grip_pose', left='pose', viewer=False),
         _frame(left='pose'),
     ]
@@ -7235,6 +8686,8 @@ def test_the_headset_page_counts_each_loss_of_a_controller_before_it_chooses_a_p
         ('channel', {webxr.LEFT: 1, webxr.RIGHT: 2}),
         None,
         ('channel', {webxr.LEFT: 1, webxr.RIGHT: 2}),
+        None,
+        ('channel', {webxr.LEFT: 1, webxr.RIGHT: 3}),
     ]
 
 
@@ -7262,16 +8715,31 @@ def _poll_through_the_stream(service: TeleopService, polls: list[list[dict]]) ->
 
 
 @needs_node
-@pytest.mark.parametrize('control', ['model', 'operator'])
+@pytest.mark.parametrize(('take_over', 'pause'), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    ('lost_buttons', 'pose'), [([False] * 6, 'no_grip_pose'), (None, 'pose'), ([False] * 5, 'pose')]
+)
 @pytest.mark.parametrize('miss', ['late', 'dropped', 'busy', 'overwritten'])
 def test_takeover_fails_on_a_loss_of_tracking_that_no_sample_of_the_service_shows(
-    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], control: str, miss: str
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    take_over: bool,
+    pause: bool,
+    lost_buttons: list[bool] | None,
+    pose: str,
+    miss: str,
 ):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
-    if control == 'operator':
+    if take_over:
         _press_a(service, connection)
-    # The headset loses the right controller for one frame, between two frames that track it
-    frames = [_frame(), _frame('no_grip_pose', channel=_Channel.BUSY if miss == 'busy' else _Channel.OPEN), _frame()]
+    if pause:
+        _press_a(service, connection)
+        assert service.state().paused
+    # Lose the pose, gamepad or a required button for one frame in each control state.
+    loss = _frame(channel=_Channel.BUSY if miss == 'busy' else _Channel.OPEN)
+    loss['hands'][RIGHT] = [lost_buttons, pose]
+    frames = [_frame(), loss, _frame()]
     tracked, lost, recovered = (None if packet is None else packet[1] for packet in _page_packets(frames))
     assert (lost is None) == (miss == 'busy')
     assert recovered is not None and recovered[webxr.LOSSES_FIELD] == {webxr.LEFT: 0, webxr.RIGHT: 1}
@@ -7532,13 +9000,13 @@ def test_a_remote_session_shows_no_notice_and_the_next_session_at_the_station_sh
     _until_phase(service, Phase.READY_WAIT)
     poll()
     assert notice.calls == [], 'a remote teleoperator is away from the screen of the service'
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
     _until_cleared(service)
     connect(socket_path)
     _until_phase(service, Phase.READY_WAIT)
     poll()
     assert notice.calls == ['show Press Ready']
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
 
 
 def test_the_notice_hides_the_heads_up_when_it_expires():
@@ -7735,7 +9203,7 @@ def test_a_session_that_ends_before_its_first_frame_ends_its_trial_at_once(servi
     connection = connect(socket_path)
     _until_phase(service, Phase.READY_WAIT)
     assert not connection.opening.done(), 'the next session waits for Ready'
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
 
 
 def _warm_up(service: TeleopService, socket_path: Path, connect) -> None:
@@ -7798,7 +9266,7 @@ def test_a_warm_up_session_does_not_resume_a_dropped_trial(service, socket_path,
     connection = connect(socket_path)
     _until_phase(service, Phase.READY_WAIT)
     assert not connection.opening.done(), 'the dropped trial went with the heads-up, so the session waits for Ready'
-    service.cancel_ready_wait()
+    service.cancel_ready_wait(service.state().button_view)
 
 
 def test_the_next_session_of_a_run_starts_a_new_trial_after_the_last_one_ended(service, socket_path, runtime):
@@ -7828,3 +9296,645 @@ def test_a_symlink_in_place_of_the_socket_directory_is_refused(tmp_path):
     with pytest.raises(PermissionError, match='not a link'):
         with TeleopService(ServedUnixSocket(link / 'teleop.sock'), 1.0, 0.1, HOLD_SEC):
             pass
+
+
+@pytest.mark.parametrize('between_frames', [True, False])
+def test_a_seen_handback_tap_can_finish_across_a_pause(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], between_frames: bool
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    prompt = service.state().button_view
+
+    def sample(a: int, b: int) -> None:
+        state = _buttons(b=b, presses={Button.A: a, Button.B: 1})
+        _take(service, replace(state, press_views=(prompt,) * len(state.values)))
+
+    sample(1, 1)
+    sample(2, 1)
+    if between_frames:
+        assert connection.frame(FRAME_REQUEST)[HOLD]
+    sample(2, 0)
+    assert ACTION not in connection.frame(FRAME_REQUEST)
+    assert not service.state().control
+
+
+def test_the_first_pedal_confirmation_cannot_arrive_after_the_paint_expires(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    pedal = _ControlsPedal(leader_service)
+    pedal.send()
+    view = leader_service.state().button_view
+    time.sleep(leader_service.WINDOW_PROMPT_NS / 1e9 + 0.01)
+    leader_service.report_window_prompt(view)
+    assert leader_service.state().needs_window_prompt
+    assert leader_service.state().button_view > view
+
+
+@pytest.mark.parametrize(('height', 'width', 'fits'), [(120, 160, False), (720, 160, False), (720, 960, True)])
+def test_a_small_stereo_view_cannot_authorize_an_approval_it_cropped(
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    height: int,
+    width: int,
+    fits: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with _stereo_trial(socket_path, connect) as (service, connection):
+        clock = _FakeTime()
+        clock.now = time.monotonic()
+        monkeypatch.setattr(service_module, 'time', clock)
+        service.take_stereo(keys.EXTERIOR_IMAGE, np.zeros((height, width * 2, 3), np.uint8), 90.0)
+        image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
+        connection.frame({
+            keys.EXTERIOR_IMAGE: image,
+            keys.WRIST_IMAGE: image,
+            **FRAME_REQUEST,
+            protocol.TASK: 'Put the blue cube on the wooden table in front of the arm',
+            CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json(),
+        })
+        assert APPROVE.reason in service.view_text().lines
+        view = service.view()
+        assert view.stereo is not None
+        assert (view.button_view == service.state().button_view) is fits
+
+
+def _leader_frame() -> dict[str, Any]:
+    return {
+        protocol.TASK: 'Pick up the cube',
+        **{keys.arm_channel(protocol.JOINTS, arm): q for arm, q in FOLLOWER_JOINTS.items()},
+        **{keys.arm_channel(protocol.GRIP, arm): [grip] for arm, grip in ARM_GRIPS.items()},
+        **{keys.arm_channel(protocol.STATUS, arm): RobotStatus.AVAILABLE for arm in FOLLOWER_JOINTS},
+    }
+
+
+@pytest.mark.parametrize('separated', [True, False])
+def test_a_pedal_pressed_while_space_holds_cannot_undo_the_key_release(
+    leaders: dict[str | None, _Leader], socket_path: Path, connect: Callable[..., TeleopConnection], separated: bool
+):
+    left = keys.LEFT_ARM
+    for arm, joints in FOLLOWER_JOINTS.items():
+        leaders[arm].joints = joints
+    request = _leader_frame()
+    with TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, leaders=leaders, key_delay_sec=0) as service:
+        pedal = _ControlsPedal(service)
+        connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+        pedal.ready()
+        connection.wait_open()
+        connection.frame(request)
+        _press_space(service)
+        connection.frame(request)
+        assert service.state().control
+        if separated:
+            leaders[left].joints = FOLLOWER_JOINTS[left] + 0.5
+        leaders[left].arrives = False
+        pedal.see_prompt()
+        pedal.send(CLUTCH, press=CLUTCH)
+        _press_space(service)
+        for _ in range(2):
+            assert connection.frame(request).get(HOLD) is True
+            assert not service.state().control
+            assert not leaders[left].travels
+        pedal.see_prompt()
+        pedal.send(CLUTCH, press=CLUTCH)
+        connection.frame(request)
+        if separated:
+            assert leaders[left].travels
+        else:
+            assert service.state().control
+        connection.close()
+
+
+@pytest.mark.parametrize('button', [Button.A, Button.B])
+def test_a_clipped_view_cannot_resume_a_paused_takeover_or_hand_back(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], button: Button
+):
+    camera = keys.EXTERIOR_IMAGE
+    service.take_stereo(camera, np.zeros((120, 320, 3), np.uint8), 90.0)
+    query = session_query(takeover=True, cameras=[camera], stereo_camera=camera)
+    connection = _readied_connection(service, socket_path, connect, query)
+    request = {
+        **FRAME_REQUEST,
+        camera: encode_jpeg(np.zeros((48, 64, 3), np.uint8)),
+        protocol.TASK: 'Put the blue cube on the wooden table in front of the arm',
+    }
+    _take(service, _buttons(presses={Button.A: 1}))
+    assert ACTION in connection.frame(request)
+    _take(service, _buttons(presses={Button.A: 2}))
+    assert connection.frame(request)[HOLD]
+    view = service.view()
+    assert view.stereo is not None and service.state().paused
+    counts = {Button.A: 3} if button == Button.A else {Button.A: 2, Button.B: 2}
+    down = _buttons(a=float(button == Button.A), b=float(button == Button.B), presses=counts)
+    for sample in (down, _buttons(presses=counts)):
+        _take(service, replace(sample, press_views=(view.button_view,) * len(sample.values)))
+    assert connection.frame(request)[HOLD]
+    assert view.button_view == 0
+    # A press that can only stop the trial still works without the video.
+    stop = _buttons(stick=1, presses={**counts, Button.STICK: 1})
+    stop = replace(stop, press_views=(view.button_view,) * len(stop.values))
+    _take(service, stop)
+    time.sleep(HOLD_SEC + 0.05)
+    _take(service, stop)
+    assert connection.frame(request) == {END: PolicyEnd.GIVE_UP.value}
+
+
+@pytest.mark.parametrize('input_device', ['Space', 'pedal'])
+def test_waiting_screen_before_first_frame(
+    leader_service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    leaders: dict[str | None, _Leader],
+    input_device: str,
+):
+    for arm, joints in FOLLOWER_JOINTS.items():
+        leaders[arm].joints = joints
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    pedal = _ControlsPedal(leader_service)
+    pedal.ready()
+    connection.wait_open()
+    waiting = leader_service.state()
+    assert not waiting.needs_window_prompt
+    old = waiting.button_view
+    if input_device == 'Space':
+        with pytest.raises(NoLeaderTrial):
+            _press_space(leader_service)
+    else:
+        pedal.see_prompt()
+        pedal.send(CLUTCH, press=CLUTCH)
+    request = _leader_frame()
+    connection.frame(request)
+    assert not leader_service.state().control
+    assert not any(leader.travels for leader in leaders.values())
+    assert leader_service.state().button_view != old
+    with pytest.raises(NoLeaderTrial):
+        leader_service.press_clutch_key(old, repeated=False)
+    leader_service.report_window_prompt(old)
+    pedal.send(CLUTCH, press=CLUTCH)
+    connection.frame(request)
+    assert not leader_service.state().control
+    pedal.see_prompt()
+    pedal.send(CLUTCH, press=CLUTCH)
+    connection.frame(request)
+    assert leader_service.state().control
+    connection.close()
+
+
+@pytest.mark.parametrize('fits', [False, True])
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
+def test_an_approval_on_the_touch_page_needs_the_entire_request(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], fits: bool
+):
+    camera = keys.EXTERIOR_IMAGE
+    connection = connect(socket_path, session_query(cameras=[camera]))
+    trial = _touch_ready(service)
+    connection.wait_open()
+    picture = np.full((480, 960, 3), 128, dtype=np.uint8)
+    frame = {**FRAME_REQUEST, camera: encode_jpeg(picture), keys.camera_output(camera, keys.DELIVERY): 1}
+    frame[CONTROL_WAITING_HELP] = WaitingHelp(
+        request=Help(kind=HelpKind.APPROVE, reason='Can you move? ' * (1 if fits else 80)), n=1
+    ).model_dump_json()
+    assert connection.frame(frame) == {}
+    frame[keys.camera_output(camera, keys.DELIVERY)] = 2
+    assert connection.frame(frame) == {}
+    bridge = command._Bridge(service)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    [(stamp, _)] = views.emitted
+    image = stamp.get(command.VIEW_IMAGE)
+    assert image == (service.shown_image_count() if fits else 0)
+    _take(service, replace(_buttons(presses={Button.B: 2}), touch=webxr.Touch(trial, image, confirm_image=image)))
+    assert (ANSWER in connection.frame(frame)) is fits
+    connection.close()
+
+
+@needs_node
+@pytest.mark.parametrize(('early_b_down', 'hand_back'), [(True, False), (None, False), (False, True)])
+def test_a_busy_controller_channel_cannot_turn_a_hold_into_a_tap(early_b_down: bool | None, hand_back: bool):
+    frames = []
+    for ms, held, channel in (
+        (0, False, _Channel.OPEN),
+        (10 if early_b_down else 340, early_b_down, _Channel.BUSY),
+        (350, True, _Channel.OPEN),
+        (450, False, _Channel.OPEN),
+    ):
+        if held is None:
+            continue
+        pressed = [False] * 6
+        pressed[Button.B] = held
+        frames.append({**_frame(channel=channel, pressed=pressed), 'prompt': 7, 'ms': ms})
+    controls = ControlMap(0.4)
+    headset = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    events = []
+    packets = _page_packets(frames)
+    if early_b_down is not None:
+        assert packets[1] is None
+    for frame, packet in zip(frames, packets, strict=True):
+        if packet is None:
+            continue
+        _, buttons = webxr.parse_controller_message(packet[1])
+        right = buttons[RIGHT]
+        assert right is not None
+        events.extend(controls.events(headset.sample(right), frame['ms'] * 1_000_000, hand_back=True))
+    assert events == ([Event.HAND_BACK] if hand_back else [])
+
+
+@needs_node
+@pytest.mark.parametrize('start', [10, 350])
+def test_the_phone_measures_a_hold_before_the_first_sample_reaches_the_service(start: int):
+    script = (
+        _PHONE_PAGE
+        + """
+        Object.assign(state, {
+          touch_trial: null, phase: 'running', paused: true, confirm_tap: 'hand_back', button_view: 7
+        });
+        await poll();
+        const view = {transform: {position: {x: 0, y: 1, z: 0}, orientation: {x: 0, y: 0, z: 0, w: 1}}};
+        const b = get('btnB');
+        const samples = [poseFrame({view}).right];
+        now = 350;
+        b.onpointerdown({pointerId: 1, timeStamp: START});
+        samples.push(poseFrame({view}).right);
+        now = 450;
+        b.onpointerup({pointerId: 1, type: 'pointerup'});
+        samples.push(poseFrame({view}).right);
+        console.log(JSON.stringify(samples));
+    """.replace('START', str(start))
+    )
+    controls = ControlMap(0.4)
+    headset = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    events = []
+    for ms, packet in zip((0, 350, 450), _run_page_module('core.js', script, []), strict=True):
+        _, buttons = webxr.parse_controller_message({'controllers': {RIGHT: packet, LEFT: None}})
+        right = buttons[RIGHT]
+        assert right is not None
+        events.extend(controls.events(headset.sample(right), ms * 1_000_000, hand_back=True))
+    assert events == ([Event.HAND_BACK] if start == 350 else [])
+
+
+@pytest.mark.parametrize('queued', [False, True])
+def test_pressing_the_pedal_cannot_bypass_the_space_countdown(
+    leader_service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    leaders: dict[str | None, _Leader],
+    queued: bool,
+):
+    pedal = _ControlsPedal(leader_service)
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    pedal.ready()
+    connection.wait_open()
+    request = _leader_frame()
+    connection.frame(request)
+    if queued:
+        pedal.see_prompt()
+        pedal.send(CLUTCH, press=CLUTCH)
+    _press_space(leader_service)
+    if not queued:
+        pedal.see_prompt()
+        pedal.send(CLUTCH, press=CLUTCH)
+    remaining = leader_service.state().key_clutch_in
+    assert remaining is not None and remaining > 0
+    assert connection.frame(request) == {}
+    assert not any(leader.travels for leader in leaders.values())
+    lines = ' '.join(line.text if isinstance(line, Badge) else line for line in leader_service.view_text().lines)
+    assert 'Space' in lines and 'cancel' in lines and 'hands off' in lines
+    assert 'hold a' not in lines.lower()
+    _press_space(leader_service)
+    assert connection.frame(request) == {}
+    connection.close()
+
+
+@pytest.mark.parametrize('tap_first', [False, True])
+def test_only_a_tap_after_the_first_leader_clutch_press_can_cancel_the_pending_travel(
+    leader_service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    leaders: dict[str | None, _Leader],
+    tap_first: bool,
+):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    pedal = _ControlsPedal(leader_service)
+    pedal.ready()
+    connection.wait_open()
+    request = _leader_frame()
+    assert connection.frame(request) == {}
+    pedal.see_prompt()
+    if tap_first:
+        pedal.send(CONFIRM, press=CONFIRM)
+        pedal.send(CLUTCH, CONFIRM, press=CLUTCH)
+    else:
+        pedal.send(CLUTCH, press=CLUTCH)
+        pedal.send(CLUTCH, CONFIRM, press=CONFIRM)
+    pedal.send(CLUTCH)
+    result = connection.frame(request)
+    assert bool(result) is tap_first
+    assert all(bool(leader.travels) is tap_first for leader in leaders.values())
+    if not tap_first:
+        pedal.send(CLUTCH)
+        assert connection.frame(request) == {}
+    connection.close()
+
+
+@pytest.mark.parametrize('explicit_loss', [False, True])
+def test_a_quest_leader_needs_a_fresh_ready_after_the_pedal_loses_tracking(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], explicit_loss: bool
+):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    _take(leader_service, _buttons())
+    if explicit_loss:
+        leader_service.take_sample({}, {})
+    lost = 0 if explicit_loss else 1
+    _take(leader_service, _buttons(presses={Button.B: 1}, losses=lost))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    _take(leader_service, _buttons(b=1, presses={Button.B: 2}, losses=lost))
+    connection.wait_open()
+    assert connection.frame(_leader_frame()) == {}
+    connection.close()
+
+
+@needs_node
+def test_stalled_presentation_with_live_controller_cannot_authorize_the_previous_prompt():
+    script = (
+        _VIDEO_TIMING
+        + """
+    const original = performance.now();
+    let elapsed = 0;
+    Object.defineProperty(performance, 'now', {value: () => original + elapsed});
+    receive({frame: 650, rtp: 825, image: 81, button_view: 4});
+    display(650);
+    sample();
+    elapsed += 2500;
+    sample();
+    receive({frame: 3400, rtp: 3575, image: 82, button_view: 4});
+    sample();
+    display(3400);
+    sample();
+    receive({frame: 225650, rtp: 225825, image: 83, button_view: 4});
+    display(225650);
+    sample();
+    rtc.close();
+    console.log(JSON.stringify(samples.map(pair => pair[1])));
+    """
+    )
+    assert _run_page_module('webrtc-video.js', script, []) == [4, None, None, None, 4]
+
+
+def test_a_stale_stereo_pair_cannot_approve_a_request_while_the_mono_camera_updates(
+    socket_path: Path, connect: Callable[..., TeleopConnection], monkeypatch: pytest.MonkeyPatch
+):
+    with _stereo_trial(socket_path, connect) as (service, connection):
+        clock = _FakeTime()
+        clock.now = time.monotonic()
+        monkeypatch.setattr(service_module, 'time', clock)
+        camera = keys.EXTERIOR_IMAGE
+        pair = np.zeros((720, 1920, 3), np.uint8)
+        service.take_stereo(camera, pair, 90.0)
+        image = encode_jpeg(np.full((48, 64, 3), 10, np.uint8))
+        request = {
+            **FRAME_REQUEST,
+            camera: image,
+            keys.WRIST_IMAGE: image,
+            CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json(),
+        }
+        connection.frame(request)
+        first = service.view().button_view
+        assert first == service.state().button_view
+        clock.sleep(service.FEED_SEC + 0.1)
+        press = _buttons(presses={Button.B: 2})
+        _take(service, replace(press, press_views=(first,) * len(press.values)))
+        assert ANSWER not in connection.frame(request)
+        assert service.view().button_view == 0
+        service.choose_camera(keys.WRIST_IMAGE)
+        assert service.view().button_view == 0
+        assert service.view(camera=False).button_view == service.state().button_view
+        service.take_stereo(camera, pair, 90.0)
+        assert first != service.view().button_view == service.state().button_view
+        _take(service, _buttons(presses={Button.B: 3}))
+        assert ANSWER in connection.frame(request)
+
+
+@pytest.mark.parametrize('shown', [None, 0, -1])
+def test_a_press_with_no_live_prompt_pauses_a_moving_arm_but_cannot_resume_it(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], shown: int | None
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+
+    def press(button: Button, count: int) -> None:
+        view = service.state().button_view - 1 if shown == -1 else shown
+        sample = _buttons(presses={Button.A: count, Button.B: 1 + (button is Button.B)})
+        _take(service, replace(sample, press_views=(view,) * len(sample.values)))
+
+    press(Button.A, 1)
+    assert connection.frame(FRAME_REQUEST) == {}, 'A press with no prompt took over'
+    _take(service, _buttons(presses={Button.A: 2, Button.B: 1}))
+    assert HOLD not in connection.frame(FRAME_REQUEST)
+    assert service.state().control
+    # Two presses between two frames must not pause and resume.
+    press(Button.A, 3)
+    press(Button.A, 4)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    press(Button.A, 5)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True, 'A press with no prompt resumed the correction'
+    press(Button.B, 5)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True, 'A press with no prompt handed back'
+    connection.close()
+
+
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
+def test_a_phone_pose_press_pauses_while_the_station_does_not_show_the_approval(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _take(service, _buttons(presses={Button.A: 1}))
+    request = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert HOLD not in connection.frame(request)
+    assert service.page_snapshot()[0].button_view == 0
+    for count in (2, 3):
+        _take(service, _buttons(presses={Button.A: count, Button.B: count}))
+        paused = connection.frame(request)
+        assert paused[HOLD] is True and ANSWER not in paused
+    connection.close()
+
+
+def test_a_stopped_touch_camera_needs_a_new_image_to_answer(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], clock: _SkippingTime
+):
+    camera = keys.EXTERIOR_IMAGE
+    connection = connect(socket_path, session_query(cameras=[camera]))
+    trial = _touch_ready(service)
+    connection.wait_open()
+    request = {
+        **FRAME_REQUEST,
+        camera: encode_jpeg(np.full((480, 960, 3), 128, np.uint8)),
+        CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json(),
+    }
+
+    def frame(delivery: int):
+        return connection.frame({**request, keys.camera_delivery(camera): delivery})
+
+    assert frame(0) == frame(1) == {}
+    image = service.shown_image_count()
+    assert service.phone_view().button_view
+    clock.skip(service.FEED_SEC + 0.1)
+    assert not service.phone_view().button_view
+    for count, delivery in ((2, 1), (3, 2)):
+        assert not frame(delivery)
+        touch = webxr.Touch(trial, image, confirm_image=image)
+        _take(service, replace(_buttons(presses={Button.B: count}), touch=touch))
+        assert ANSWER not in frame(delivery)
+    assert service.phone_view().button_view
+    fresh = service.shown_image_count()
+    _take(service, replace(_buttons(presses={Button.B: 4}), touch=webxr.Touch(trial, fresh, confirm_image=fresh)))
+    assert ANSWER in frame(2)
+    connection.close()
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_a_loss_after_ready_before_the_leader_trial_starts_requires_a_fresh_press(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], explicit: bool
+):
+    connection = connect(socket_path, session_query(takeover=True, arms='BIMANUAL'))
+    _until_phase(leader_service, Phase.READY_WAIT)
+    _take(leader_service, _buttons())
+    # Keep the waiting thread asleep until the service has taken the controller's next sample.
+    with leader_service._changed:
+        _take(leader_service, _buttons(b=1, presses={Button.B: 1}))
+        if explicit:
+            leader_service.take_sample({}, {})
+        losses = 0 if explicit else 1
+        _take(leader_service, _buttons(presses={Button.B: 1}, losses=losses))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    _take(leader_service, _buttons(b=1, presses={Button.B: 2}, losses=losses))
+    connection.wait_open()
+    assert connection.frame(_leader_frame()) == {}
+    connection.close()
+
+
+def test_a_complete_prompt_does_not_offer_handback_across_the_first_leader_frame(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(
+        leader_service, socket_path, connect, session_query(takeover=True, arms='BIMANUAL')
+    )
+    request = _leader_frame()
+    assert connection.frame(request) == {}
+    initial = leader_service.state()
+    assert initial.confirm_tap is None
+    _take(leader_service, _buttons(a=1, presses={Button.A: 1, Button.B: 1}))
+    b = _buttons(a=1, b=1, presses={Button.A: 1, Button.B: 2})
+    stale = replace(b, press_views=(initial.button_view,) * len(b.values))
+    _take(leader_service, stale)
+    assert connection.frame(request)
+    _take(leader_service, replace(stale, values=_buttons(a=1).values))
+    assert connection.frame(request), 'The phone offered Complete when B went down'
+    assert leader_service.state().confirm_tap is Event.HAND_BACK
+    connection.close()
+
+
+@pytest.mark.parametrize('frontend', [webxr.Frontend.PHONE])
+def test_a_phone_pose_press_needs_the_station_to_show_the_request(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], clock: _SkippingTime
+):
+    connection = _readied_connection(service, socket_path, connect)
+    request = {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    assert connection.frame(request) == {}
+    state, text = service.text_snapshot()
+    assert state.needs_window_prompt and APPROVE.reason in text.lines
+    bridge = command._Bridge(service)
+    sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
+    bridge.page_state._bind(sent, clock=SystemClock())
+    bridge.view._bind(views, clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    ((_, page),) = sent.emitted
+    assert page['confirm_tap'] == 'yes' and page['button_view'] == 0
+    assert APPROVE.reason not in json.dumps(page)
+
+    def press(count: int, view: int):
+        buttons = _buttons(presses={Button.B: count})
+        _take(service, replace(buttons, press_views=(view,) * len(buttons.values)))
+
+    press(2, state.button_view)
+    assert ANSWER not in connection.frame(request)
+    service.report_window_prompt(state.button_view)
+    assert service.page_snapshot()[0].button_view == state.button_view
+    clock.skip(service.WINDOW_PROMPT_NS / 1e9)
+    press(3, state.button_view)
+    assert ANSWER not in connection.frame(request)
+    assert service.page_snapshot()[0].button_view == 0
+    old = service.state().button_view
+    service.report_window_prompt(old)
+    request[CONTROL_WAITING_HELP] = WaitingHelp(request=APPROVE, n=2).model_dump_json()
+    assert ANSWER not in connection.frame(request)
+    assert service.page_snapshot()[0].button_view == 0
+    press(4, old)
+    assert ANSWER not in connection.frame(request)
+    service.report_window_prompt(service.state().button_view)
+    press(5, service.page_snapshot()[0].button_view)
+    assert AnswerPress.model_validate(connection.frame(request)[ANSWER]).n == 2
+    connection.close()
+
+
+def test_a_delayed_scripted_sample_cannot_turn_a_handback_into_complete(monkeypatch: pytest.MonkeyPatch):
+    # The wire delivers two samples from a 50 ms pulse 220 ms apart.
+    now = _FakeTime()
+    monkeypatch.setattr(scripted_headset, 'time', now)
+    messages = []
+    released = threading.Event()
+
+    def send(text: str):
+        if not released.is_set():
+            messages.append(json.loads(text))
+        now.sleep(0.025)
+        if len(messages) == 3:
+            released.set()
+
+    hand = scripted_headset._Hand(cast(Any, types.SimpleNamespace(send=send)), 40, 30, 0.1, 0.02, 8)
+    hand.check_tap_rate(0.2)
+    hand.press(Button.B, command.PageState(Phase.READY_WAIT, False, button_view=1))
+    hand.release()
+    hand.tap_hand_back(command.PageState(Phase.RUNNING, True, button_view=2), 0.2)
+    with hand:
+        assert released.wait(5)
+    hand.check()
+    controls = ControlMap(0.2)
+    headset = HeadsetControls(HEADSET_LAYOUT[RIGHT])
+    controls.observe(headset.sample(_buttons(presses={Button.B: 1})), 0)
+    events = []
+    for at, message in zip((10, 230, 255), messages, strict=True):
+        _, buttons = webxr.parse_controller_message(message)
+        right = buttons[RIGHT]
+        assert right is not None
+        events.extend(controls.events(headset.sample(right), at * 1_000_000, hand_back=True))
+    assert events == []
+
+
+def test_the_leader_countdown_shows_handback_if_the_operator_already_took_over(
+    leader_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    connection = _readied_connection(
+        leader_service, socket_path, connect, session_query(takeover=True, arms='BIMANUAL')
+    )
+    request = _leader_frame()
+    connection.frame(request)
+    _take(leader_service, _buttons(a=1))
+    assert connection.frame(request)
+    _take(leader_service, _buttons(presses={Button.A: 1}))
+    assert connection.frame(request)
+    _press_space(leader_service)
+    assert leader_service.state().confirm_tap is Event.HAND_BACK
+    lines = ' '.join(line.text if isinstance(line, Badge) else line for line in leader_service.view_text().lines)
+    assert 'hands off' in lines and 'cancel' in lines and 'hand back' in lines
+    connection.close()
