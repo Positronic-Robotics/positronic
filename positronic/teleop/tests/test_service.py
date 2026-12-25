@@ -2361,7 +2361,9 @@ def test_a_headset_session_never_opens_the_leaders_and_a_leader_session_opens_th
     for leader in leaders.values():
         leader.open_fails = ConnectionError('the leader does not answer')
     with _Headset(both_service) as headset:
-        run = _readied_run(both_service, headset, runtime, socket_path)
+        run = _readied_run(both_service, headset, runtime, socket_path, leader_obs=OBS)
+        # A trial that answered one frame stays for a client that reconnects
+        _drive(run, 0.1)
         run.close()
     _until_cleared(both_service)
     assert [leader.opens for leader in leaders.values()] == [0, 0]
@@ -2374,12 +2376,14 @@ def test_a_headset_session_never_opens_the_leaders_and_a_leader_session_opens_th
     with _Pedal(both_service) as pedal:
         run = _readied_run(both_service, pedal, runtime, socket_path, arms='BIMANUAL', teleop_input='LEADERS')
         assert [leader.opens for leader in leaders.values()] == [1, 1]
+        # A trial that answered one frame stays for a client that reconnects
+        _drive(run, 0.1, obs=LEADER_OBS)
         run.close()
     _until_cleared(both_service)
     assert both_service.leader_link is not None and both_service.leader_link.state is LinkState.HELD
 
     with _Headset(both_service) as headset:
-        run = _readied_run(both_service, headset, runtime, socket_path)
+        run = _readied_run(both_service, headset, runtime, socket_path, leader_obs=OBS)
         _until_true(lambda: [(leader.rests, leader.closes) for leader in leaders.values()] == [(1, 1), (1, 1)])
         assert both_service.leader_link.state is LinkState.CLOSED
         run.close()
