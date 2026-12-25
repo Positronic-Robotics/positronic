@@ -7,7 +7,7 @@ ora=/opt/ora
 ora_python=$ora/envs/sglang/.venv/bin/python
 model_port=18060
 
-trap 'trap - TERM INT; kill 0; wait' TERM INT
+trap 'trap - TERM INT; kill $(jobs -p); wait; exit 143' TERM INT
 
 # The settings of Ora's `scripts/playground.sh` for `--precision mixed` on a Blackwell card, with
 # `PLAYGROUND_ENGINE_PROFILE=fast`. Two sessions fit, so a new session does not wait for the end of the last one.
