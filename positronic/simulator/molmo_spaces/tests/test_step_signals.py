@@ -15,6 +15,7 @@ from positronic.simulator.molmo_spaces import mapping
 
 _MOLMO_DIR = Path(__file__).parents[1]
 _SERVER_DIR = _MOLMO_DIR.parent / 'env_server'
+_ARM_MODULES_DIR = _MOLMO_DIR.parents[1] / 'drivers' / 'roboarm' / 'standalone'
 
 
 def _load(name: str, path: Path) -> types.ModuleType:
@@ -41,7 +42,8 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     _stub('mujoco.cgl', cgl=cgl)
 
     # Register every isolated helper module via monkeypatch so none leak across tests.
-    for name in ('protocol', 'arm_action', 'motion_guard', 'mujoco_state', 'server'):
+    monkeypatch.setitem(sys.modules, 'motion_guard', _load('motion_guard', _ARM_MODULES_DIR / 'motion_guard.py'))
+    for name in ('protocol', 'arm_action', 'fr3_motion', 'mujoco_state', 'server'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('mapping', 'env_hook', 'success_profile'):
         monkeypatch.setitem(sys.modules, name, _load(name, _MOLMO_DIR / f'{name}.py'))
@@ -135,7 +137,7 @@ def _make_step_env(
     env._camera_names = []
     env._control_dt = 0.05
     env._grip = 0.0
-    env._motion_guard = molmo_env_module.motion_guard.MotionGuard(1, molmo_env_module.motion_guard.fr3_speed_limit)
+    env._motion_guard = molmo_env_module.motion_guard.MotionGuard(1, molmo_env_module.fr3_motion.FR3_LIMITS)
     env._fault = None
     env._succeeded = False
     return env

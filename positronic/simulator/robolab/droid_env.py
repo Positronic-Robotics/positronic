@@ -13,6 +13,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import arm_action  # pyright: ignore[reportMissingImports]
+import fr3_motion  # pyright: ignore[reportMissingImports]
 import keys
 import motion_guard  # pyright: ignore[reportMissingImports]
 import numpy as np
@@ -65,7 +66,7 @@ class DroidEnv(RobolabEnv):
         self._eef_frame_idx = None
         self._eef_offset_rot = None
         self._far_past_limit_solves: list[int] = []  # per slot, this episode's IK solves with a joint far past a limit
-        self._motion_guard = motion_guard.MotionGuard(0, motion_guard.fr3_speed_limit)
+        self._motion_guard = motion_guard.MotionGuard(0, fr3_motion.FR3_LIMITS)
         presets = {
             keys.WRIST_LEFT_RIGHT: camera_presets.WRIST_LEFT_RIGHT,
             keys.WRIST_LEFT: camera_presets.WRIST_LEFT,
@@ -95,7 +96,7 @@ class DroidEnv(RobolabEnv):
         self._grip = torch.zeros(self._num_envs, dtype=torch.float32, device=self._env.device)
         (self._gripper,) = self._env_cfg.contact_gripper
         self._far_past_limit_solves = [0] * self._num_envs
-        self._motion_guard = motion_guard.MotionGuard(self._num_envs, motion_guard.fr3_speed_limit)
+        self._motion_guard = motion_guard.MotionGuard(self._num_envs, fr3_motion.FR3_LIMITS)
 
     def _robot_meta(self) -> dict[str, Any]:
         return {}
@@ -114,11 +115,13 @@ class DroidEnv(RobolabEnv):
                 )
 
     def _arm_faults(self) -> list[str | None]:
-        """Per slot, the fault of its arm state, or else the fault of its motion (``motion_guard.MotionGuard``)."""
+        """Per slot, the fault of its arm state, or else the fault of its motion (``fr3_motion.motion_faults``)."""
         faults = super()._arm_faults()
         data = self._robot.data
-        motion = self._motion_guard.faults(
-            self._measured_q().cpu().numpy(), as_torch(data.joint_vel)[:, self._joint_ids].cpu().numpy()
+        motion = fr3_motion.motion_faults(
+            self._motion_guard,
+            self._measured_q().cpu().numpy(),
+            as_torch(data.joint_vel)[:, self._joint_ids].cpu().numpy(),
         )
         return [fault or moved for fault, moved in zip(faults, motion, strict=True)]
 

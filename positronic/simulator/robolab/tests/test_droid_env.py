@@ -17,6 +17,7 @@ torch = pytest.importorskip('torch')
 
 _ROBOLAB_DIR = Path(__file__).parents[1]
 _SERVER_DIR = _ROBOLAB_DIR.parent / 'env_server'
+_ARM_MODULES_DIR = _ROBOLAB_DIR.parents[1] / 'drivers' / 'roboarm' / 'standalone'
 _JOINTS = 7
 
 
@@ -46,7 +47,8 @@ class _RobolabEnv:
 @pytest.fixture
 def droid(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """``droid_env`` loaded with the env server's modules, and stubs for Isaac Lab, RoboLab and ``env``."""
-    for name in ('protocol', 'arm_action', 'motion_guard'):
+    monkeypatch.setitem(sys.modules, 'motion_guard', _load('motion_guard', _ARM_MODULES_DIR / 'motion_guard.py'))
+    for name in ('protocol', 'arm_action', 'fr3_motion'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('keys', 'pose_ik', 'task_catalog'):
         monkeypatch.setitem(sys.modules, name, _load(name, _ROBOLAB_DIR / f'{name}.py'))
@@ -79,7 +81,7 @@ def env(droid: types.ModuleType) -> Any:
     env._robot = types.SimpleNamespace(data=types.SimpleNamespace(joint_vel=np.zeros((1, _JOINTS), np.float32)))
     env._state_faults = [None]
     env._far_past_limit_solves = [0]
-    env._motion_guard = sys.modules['motion_guard'].MotionGuard(1, sys.modules['motion_guard'].fr3_speed_limit)
+    env._motion_guard = sys.modules['motion_guard'].MotionGuard(1, sys.modules['fr3_motion'].FR3_LIMITS)
     env._eef_pose = lambda: (torch.zeros(1, 3), torch.tensor([[1.0, 0.0, 0.0, 0.0]]))
     return env
 
