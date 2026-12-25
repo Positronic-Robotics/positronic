@@ -24,6 +24,7 @@ from positronic.simulator.robolab import launcher as robolab_launcher
 
 _SIMULATOR_DIR = Path(__file__).parents[2]
 _APERTURE_DIR = _SIMULATOR_DIR.parent / 'drivers' / 'gripper'
+_ARM_MODULES_DIR = _SIMULATOR_DIR.parent / 'drivers' / 'roboarm' / 'standalone'
 _STOOD_IN = ('carb', 'isaaclab', 'libero', 'molmo_spaces', 'pxr', 'robolab', 'robosuite', 'torch')
 _HOLD = {protocol.COMMAND_TYPE: protocol.HOLD}
 _ARMS = ('left', 'right')
@@ -112,7 +113,7 @@ def server_module(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[S
     monkeypatch.setenv(libero_keys.CONFIG_PATH_ENV, str(tmp_path / 'libero'))
 
     def load(simulator: str, name: str, **stubs: types.ModuleType) -> types.ModuleType:
-        for folder in (_APERTURE_DIR, _SIMULATOR_DIR / 'env_server', _SIMULATOR_DIR / simulator):
+        for folder in (_APERTURE_DIR, _ARM_MODULES_DIR, _SIMULATOR_DIR / 'env_server', _SIMULATOR_DIR / simulator):
             monkeypatch.syspath_prepend(folder)
         sys.modules.update(stubs)
         return importlib.import_module(name)
@@ -229,7 +230,7 @@ def test_droid_robolab_passes_the_grip_in_full_to_the_binary_gripper_of_robolab(
     env._num_envs, env._env = 1, types.SimpleNamespace(device='cpu')
     env._grip = _zeros(1)
     env._joint_targets = lambda commands: _zeros(1, 7)
-    env._motion_guard = module.motion_guard.MotionGuard(1, module.motion_guard.fr3_speed_limit)
+    env._motion_guard = sys.modules['motion_guard'].MotionGuard(1, sys.modules['fr3_motion'].FR3_LIMITS)
 
     sent = [float(env._action({0: protocol.single_arm_action(_HOLD, float(grip))})[0, 7]) for grip in _SWEEP]
 

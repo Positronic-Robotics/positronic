@@ -44,6 +44,7 @@ class Robot(StrEnum):
 
 
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
+_ARM_MODULES_DIR = Path(__file__).parents[2] / 'drivers' / 'roboarm' / 'standalone'
 _MAPPING_DIR = Path(__file__).parent
 _LAUNCHER_MODULE = 'positronic.simulator.molmo_spaces.launcher'
 
@@ -76,7 +77,7 @@ def ensure_molmo_venv() -> Path:
 
 def molmo_subprocess_env() -> dict[str, str]:
     """Subprocess environment with the server's Python paths and GL backend."""
-    return mujoco_server_env([_ENV_SERVER_DIR, _MAPPING_DIR])
+    return mujoco_server_env([_ENV_SERVER_DIR, _MAPPING_DIR, _ARM_MODULES_DIR])
 
 
 # The environment variables of the env server of each hook file under a directory.

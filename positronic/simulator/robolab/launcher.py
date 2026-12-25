@@ -1,8 +1,8 @@
 """Launches the RoboLab env server as a subprocess and owns its lifetime.
 
 The server runs ``serve.py`` in the interpreter of the pinned RoboLab checkout, through ``uv run --project``. The
-positronic-free ``env_server`` package and the directory of the robot module are on its ``PYTHONPATH``; positronic
-is not importable there.
+positronic-free ``env_server`` package, the directory of the robot module and the shared arm modules of
+``drivers/roboarm/standalone`` are on its ``PYTHONPATH``; positronic is not importable there.
 """
 
 import argparse
@@ -32,6 +32,7 @@ _ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 ROBOT_DIR = Path(__file__).parent
 ROBOT_ENVS = {keys.DROID: 'droid_env:DroidEnv', keys.YAM: 'yam_env:YamEnv', keys.YAM_ABC: 'yam_env:YamAbcEnv'}
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
+_ARM_MODULES_DIR = Path(__file__).parents[2] / 'drivers' / 'roboarm' / 'standalone'
 
 _ROBOLAB_REPO = 'https://github.com/NVLabs/RoboLab.git'
 _ROBOLAB_COMMIT = 'dc3383888b7279b4256312268a35a5f9046c44d3'  # v0.3.3
@@ -152,7 +153,7 @@ def _spawn(
         '--headless',
     ]
     # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless, so accept it here.
-    python_path = os.pathsep.join((str(_ENV_SERVER_DIR), str(env_dir)))
+    python_path = os.pathsep.join((str(_ENV_SERVER_DIR), str(env_dir), str(_ARM_MODULES_DIR)))
     return subprocess.Popen(command, env={**uv_env(src, stack), 'PYTHONPATH': python_path, 'OMNI_KIT_ACCEPT_EULA': 'Y'})
 
 
