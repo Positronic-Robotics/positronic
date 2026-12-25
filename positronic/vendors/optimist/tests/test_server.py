@@ -37,7 +37,6 @@ from positronic.vendors.optimist.tests.optimist_stand_in import (
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, Timeouts, server_metadata
 
 TASK = 'put the cup on the plate'
-_QUAT = geom.Rotation.Representation.QUAT
 LEFT_POSE = geom.Transform3D(np.array([0.3, 0.2, 0.1]), geom.Rotation.from_euler([0.1, -0.4, 0.7]))
 RIGHT_POSE = geom.Transform3D(np.array([0.35, -0.25, 0.15]), geom.Rotation.from_euler([-0.6, 0.2, 1.9]))
 PERIOD_NS = round(1e9 / server.SAMPLE_FPS)
@@ -57,21 +56,33 @@ def _model(stand_in: OptimistStandIn, **settings) -> Iterator[server.OptimistMod
             model.close()
 
 
+_QUAT = geom.Rotation.Representation.QUAT
+
+
 class _Client:
     """A client stack in short: one sample each `period_ns`, and the time that each answered call took in the next
-    call. `lift_m` moves `arm` up by that much at each call, so the arms never settle."""
+    call. `lift_m` moves `arm` up by that much at each call, so the arms never settle. `frame_shape` is the rows and
+    the columns of each camera frame."""
 
-    def __init__(self, session, lift_m: float = 0.0, arm: str = keys.LEFT_ARM, period_ns: int = PERIOD_NS):
+    def __init__(
+        self,
+        session,
+        lift_m: float = 0.0,
+        arm: str = keys.LEFT_ARM,
+        period_ns: int = PERIOD_NS,
+        frame_shape: tuple[int, int] = (360, 480),
+    ):
         self._session = session
         self._lift_m = lift_m
         self._arm = arm
         self._period_ns = period_ns
+        self._frame_shape = frame_shape
+        self._wrist_frame = self._frame(0)
         self.call = 0
         self._finished: list[dict[str, Any]] = []
 
-    @staticmethod
-    def _frame(red: int) -> np.ndarray:
-        frame = np.empty((480, 640, 3), dtype=np.uint8)
+    def _frame(self, red: int) -> np.ndarray:
+        frame = np.empty((*self._frame_shape, 3), dtype=np.uint8)
         frame[...] = (red, 100, 200)
         return frame
 
@@ -84,8 +95,8 @@ class _Client:
             keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 1.0,
             # The red channel of the top view numbers the call.
             keys.EXTERIOR_IMAGE: self._frame(self.call),
-            keys.WRIST_LEFT_IMAGE: self._frame(0),
-            keys.WRIST_RIGHT_IMAGE: self._frame(0),
+            keys.WRIST_LEFT_IMAGE: self._wrist_frame,
+            keys.WRIST_RIGHT_IMAGE: self._wrist_frame,
             keys.TASK: TASK,
             policy_keys.OBS_TIME_NS: self.call * self._period_ns,
             policy_keys.CALL_ID: self.call,
@@ -440,16 +451,6 @@ GRAPH = {
 YES, NO = json.dumps({'answer': 'yes'}), json.dumps({'answer': 'no'})
 
 
-def _checker(*replies: str | None | int) -> CheckerStandIn:
-    """A checker stand-in that answers the question of the load, then each of `replies`."""
-    return CheckerStandIn([NO, *replies])
-
-
-def _session_questions(checker: CheckerStandIn) -> list[dict[str, Any]]:
-    """The questions of the sessions: the load asks the first one."""
-    return checker.requests[1:]
-
-
 @pytest.fixture
 def graphs_dir(tmp_path) -> Path:
     (tmp_path / 'put_the_cup_on_the_plate-0a1b2c3d.json').write_text(json.dumps(GRAPH))
@@ -508,6 +509,16 @@ def test_a_checker_that_fails_its_first_question_fails_the_load(graphs_dir):
     with checker.serve() as checker_url, pytest.raises(CheckerError, match='500'):
         with _model(OptimistStandIn(), graphs_dir=str(graphs_dir), checker_url=checker_url):
             pass
+
+
+def _checker(*replies: str | None | int) -> CheckerStandIn:
+    """A checker stand-in that answers the question of the load, then each of `replies`."""
+    return CheckerStandIn([NO, *replies])
+
+
+def _session_questions(checker: CheckerStandIn) -> list[dict[str, Any]]:
+    """The questions of the sessions: the load asks the first one."""
+    return checker.requests[1:]
 
 
 def test_the_task_graph_mode_moves_to_the_next_step_when_the_checker_answers_yes(start_server, graphs_dir):
@@ -591,7 +602,7 @@ def test_the_checker_sees_the_camera_frame_after_the_chunk(start_server, graphs_
     checker = _checker(YES, YES)
     with checker.serve() as checker_url, _model(stand_in, graphs_dir=str(graphs_dir), checker_url=checker_url) as model:
         with _session(start_server, model, 'mode=task_graph') as session:
-            client = _Client(session)
+            client = _Client(session, frame_shape=(480, 640))
             client.until_reply()
             client.until_reply()
             checked = client.call - 1

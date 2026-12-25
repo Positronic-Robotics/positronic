@@ -56,22 +56,6 @@ METADATA = {
 }
 
 
-def _pack_array(obj: Any) -> Any:
-    if isinstance(obj, np.ndarray):
-        return {b'__ndarray__': True, b'data': obj.tobytes(), b'dtype': obj.dtype.str, b'shape': obj.shape}
-    if isinstance(obj, np.generic):
-        return {b'__npgeneric__': True, b'data': obj.item(), b'dtype': obj.dtype.str}
-    return obj
-
-
-def _unpack_array(obj: dict) -> Any:
-    if b'__ndarray__' in obj:
-        return np.ndarray(buffer=obj[b'data'], dtype=np.dtype(obj[b'dtype']), shape=obj[b'shape'])
-    if b'__npgeneric__' in obj:
-        return np.dtype(obj[b'dtype']).type(obj[b'data'])
-    return obj
-
-
 def check_request(request: dict[str, Any], contract: dict[str, Any]) -> None:
     """Raise for a request that Optimist's `yam_inputs.ValidateHistoryRequest` refuses under `contract`, which holds one
     state history segment, or whose state is not 16 finite floats."""
@@ -139,14 +123,30 @@ class OptimistStandIn:
     connections: int = 0
     hung_up: threading.Event = field(default_factory=threading.Event)
 
+    @staticmethod
+    def _pack_array(obj: Any) -> Any:
+        if isinstance(obj, np.ndarray):
+            return {b'__ndarray__': True, b'data': obj.tobytes(), b'dtype': obj.dtype.str, b'shape': obj.shape}
+        if isinstance(obj, np.generic):
+            return {b'__npgeneric__': True, b'data': obj.item(), b'dtype': obj.dtype.str}
+        return obj
+
+    @staticmethod
+    def _unpack_array(obj: dict) -> Any:
+        if b'__ndarray__' in obj:
+            return np.ndarray(buffer=obj[b'data'], dtype=np.dtype(obj[b'dtype']), shape=obj[b'shape'])
+        if b'__npgeneric__' in obj:
+            return np.dtype(obj[b'dtype']).type(obj[b'data'])
+        return obj
+
     def _handle(self, connection: ServerConnection) -> None:
         self.connections += 1
         if isinstance(self.metadata, str):
             connection.send(self.metadata)
             return
-        connection.send(msgpack.packb(self.metadata, default=_pack_array))
+        connection.send(msgpack.packb(self.metadata, default=self._pack_array))
         for frame in connection:
-            request = msgpack.unpackb(frame, object_hook=_unpack_array)
+            request = msgpack.unpackb(frame, object_hook=self._unpack_array)
             self.requests.append(request)
             if self.busy:
                 self.busy -= 1
@@ -168,7 +168,7 @@ class OptimistStandIn:
                 'server_timing': {'infer_ms': 1.0},
             }
             time.sleep(self.reply_delay_s)
-            connection.send(msgpack.packb(answer, default=_pack_array))
+            connection.send(msgpack.packb(answer, default=self._pack_array))
             if self.hang_ups:
                 self.hang_ups -= 1
                 connection.close()

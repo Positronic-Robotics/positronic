@@ -24,12 +24,6 @@ from positronic.utils import check_rgb_frame
 from positronic.vendors import optimist
 from positronic.vendors.optimist.wire import FPS, bimanual_state
 
-_QUAT = geom.Rotation.Representation.QUAT
-
-# Optimist's gripper axes (x approach, y jaw, z the cross product of the two) in the frame of `GRIPPER_SITE`, whose z
-# is the approach axis and whose x is the jaw axis.
-_OPTIMIST_AXES = geom.Rotation.from_rotation_matrix([[0, 1, 0], [0, 0, 1], [1, 0, 0]])
-
 
 class Rig(StrEnum):
     """The rigs that a session can name."""
@@ -38,6 +32,9 @@ class Rig(StrEnum):
     YAM = 'yam'
 
 
+# Optimist's gripper axes (x approach, y jaw, z the cross product of the two) in the frame of `GRIPPER_SITE`, whose z
+# is the approach axis and whose x is the jaw axis.
+_OPTIMIST_AXES = geom.Rotation.from_rotation_matrix([[0, 1, 0], [0, 0, 1], [1, 0, 0]])
 # The frame of each rig's poses: Optimist's gripper axes at the grasp point of the rig's gripper
 # (`yam_kinematics.YAM_GRASP_POINT_IN_FLANGE`). The ABC sim's crank gripper grasps at `GRIPPER_SITE`. The YAM's linear
 # gripper (`GripperType.LINEAR_4310`) closes on the wrist axis, at the origin of `YAM_GRASP_SITE_FRAME`.
@@ -165,6 +162,9 @@ class PromptMode(StrEnum):
     TASK_GRAPH = 'task_graph'
     # The decisions of a planner model, through Optimist's planner broker (`planner.py`).
     PLANNER = 'planner'
+
+
+_QUAT = geom.Rotation.Representation.QUAT
 
 
 def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:
