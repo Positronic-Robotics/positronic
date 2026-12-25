@@ -76,9 +76,8 @@ ATTR_PASS_FAILED = 'pass.failed'
 # durations and the instants `served.received_ns` and `served.sent_ns`, straight from the answer's own `timing` block.
 ATTR_SERVED_PREFIX = 'served.'
 
-# On `policy.submit`: the age in milliseconds of the newest frame of each camera that the harness reads, the oldest
-# of them, when the call starts. The history frames of a temporal stack do not count.
-ATTR_OBS_AGE_MS = 'obs.age_ms'
+# Time from observation selection to entry into the scheduled inference call, in episode milliseconds.
+ATTR_SAMPLE_AGE_MS = 'inference.sample_age_ms'
 # On `policy.submit`, in a sim that charges server time: the milliseconds of episode time that the call costs. It is the
 # server's own compute time, or the wall time from submission to completion for a call that reports none.
 ATTR_CHARGED_MS = 'charged_ms'
@@ -117,6 +116,7 @@ ATTR_STEP_RECORD_WAIT_MS = 'step.record_wait_ms'
 # The signal's name follows each prefix.
 ATTR_STEP_READ_MS_PREFIX = 'step.read_ms.'
 ATTR_STEP_CONVERT_MS_PREFIX = 'step.convert_ms.'
+ATTR_SIGNAL_AGE_MS_PREFIX = 'step.signal_age_ms.'
 # The two parts of a camera frame's age at the step's read: the wait from the driver's hand-off on the runtime clock,
 # and the driver's own time from capture to hand-off on the camera clock.
 ATTR_STEP_FRAME_WAIT_MS_PREFIX = 'step.frame_wait_ms.'

@@ -3,7 +3,8 @@
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Any
+from enum import StrEnum
+from typing import Any, ClassVar
 
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy.base import Obs, Policy
@@ -11,8 +12,20 @@ from positronic.policy.codecs import Codec
 from positronic.policy.needs import joined_needs_entry
 
 
+class OnDone(StrEnum):
+    """What a session answers after its model ends the episode as done."""
+
+    # The row that ends the run.
+    END = 'end'
+    # The arms hold the last targets until the episode ends by its own rule: a sim scores the episode at its own end.
+    HOLD = 'hold'
+
+
 class Model(ABC):
     """A loaded inference callable and the resources it owns."""
+
+    # Whether each session keeps its own state, so the calls of two sessions can run at the same time.
+    independent_sessions: ClassVar[bool] = False
 
     @abstractmethod
     def __call__(self, obs: Obs, *, session_id: str) -> Any: ...

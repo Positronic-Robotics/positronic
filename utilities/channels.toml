@@ -1,2 +1,14 @@
 # The channels whose keys only their codec reads. A channel joins in the change that gives it a codec and a
 # round-trip test. The format is in the docstring of `utilities/check_channel_reads.py`.
+
+[channels.env_arm_observation]
+keys = [
+    "positronic.simulator.env_server.protocol:OBS_JOINT_POS",
+    "positronic.simulator.env_server.protocol:OBS_JOINT_VEL",
+    "positronic.simulator.env_server.protocol:OBS_EEF_POS",
+    "positronic.simulator.env_server.protocol:OBS_EEF_QUAT",
+    "positronic.simulator.env_server.protocol:OBS_GRIP",
+    "positronic.simulator.env_server.protocol:OBS_ARM_ERROR",
+]
+codec = ["positronic/simulator/env_server/protocol.py"]
+test = "positronic/simulator/env_server/tests/test_protocol.py::test_an_arm_observation_round_trips_through_the_wire"

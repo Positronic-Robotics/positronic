@@ -7,14 +7,25 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
-from platform_client.enums import EndpointKind, Placement, RequestType, RigShape, StartPose, TeleopOperator, Wire
+from platform_client.enums import (
+    EndpointKind,
+    Placement,
+    RequestType,
+    RigShape,
+    StartPose,
+    StationName,
+    TeleopOperator,
+    Wire,
+)
 from platform_client.eval_plan import (
     _ENDPOINT_OVERRIDES,
     _PER_TASK_ONLY,
     ADDRESS_OF_WIRE,
     MAX_BEARER_TOKEN_LENGTH,
+    MAX_PROMPT_CHARS,
     REVEAL_SECRETS,
     SESSION_ROUTE,
     Cascade,
@@ -303,18 +314,55 @@ def test_a_plan_names_its_rig_shape_and_runs_on_a_franka_when_it_names_none():
     assert EvalPlan.model_validate(yam.model_dump(mode='json')) == yam
 
 
-@pytest.mark.parametrize('shape', [shape for shape in RigShape if shape is not RigShape.INVALID])
-def test_a_plan_names_each_rig_shape_it_takes(shape: RigShape):
-    plan = a_plan(rig_shape=slug_of(shape))
-    assert plan.rig_shape is shape
-    assert EvalPlan.model_validate(plan.model_dump(mode='json')) == plan
+@pytest.mark.parametrize('dagger', [None, True])
+def test_a_plan_carries_a_rig_shape_this_client_has_never_seen(dagger: bool | None):
+    plan = a_plan(rig_shape='hexapod', dagger=dagger)
+    assert plan.model_dump(mode='json')['rig_shape'] == 'hexapod'
+    assert EvalPlan.model_validate_json(plan.model_dump_json()) == plan
 
 
-@pytest.mark.parametrize('shape', ['ur5', 'sim'])
-def test_a_rig_shape_outside_the_closed_set_is_refused_with_the_shapes_it_takes(shape: str):
-    with pytest.raises(
-        ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab', 'abc' or 'trossen'"
-    ):
+def test_a_plan_carries_a_station_this_client_has_never_seen():
+    plan = a_plan(station='bench-b')
+    assert plan.model_dump(mode='json')['station'] == 'bench-b'
+    assert EvalPlan.model_validate_json(plan.model_dump_json()) == plan
+
+
+# A plan that a client with no `station` field dumped.
+RECORDED_PLAN = Path(__file__).with_name('recorded_plan.json')
+
+
+def test_a_recorded_plan_that_names_no_station_keeps_its_dump():
+    """The platform compares a retry with the stored plan over this dump, so a new key in it breaks each stored plan."""
+    recorded = json.loads(RECORDED_PLAN.read_text())
+    assert EvalPlan.model_validate(recorded).model_dump(mode='json') == recorded
+
+
+def test_a_plan_file_s_station_reaches_the_request():
+    fields = {
+        'request_type': PRIVATE,
+        'tasks': [SPOONS],
+        'endpoints': [BASELINE],
+        'episodes_per_endpoint': 2,
+        'station': 'bench-b',
+    }
+    plan = plan_with_secrets_read(EvalPlan[EndpointFile].model_validate(fields))
+    assert plan.station == StationName('bench-b')
+
+
+def test_a_plan_that_names_an_eval_names_no_station():
+    with pytest.raises(ValidationError, match='only a plan that states its tasks names a station'):
+        a_plan(tasks=[], eval='robolab.public_subset', station='bench-b')
+
+
+@pytest.mark.parametrize('station', ['', 'two words', 1])
+def test_a_plan_refuses_a_station_that_is_no_name(station: object):
+    with pytest.raises(ValidationError, match='station'):
+        a_plan(station=station)
+
+
+@pytest.mark.parametrize('shape', ['', 'two words', 1, None])
+def test_a_rig_shape_that_is_no_name_is_refused(shape: object):
+    with pytest.raises(ValidationError, match='rig_shape'):
         a_plan(rig_shape=shape)
 
 
@@ -951,6 +999,39 @@ def test_clutter_objects_name_each_object_once_and_name_at_least_one(names: list
         a_plan(tasks=[{'task_id': SPOONS, 'clutter_objects': names}])
 
 
+A_PROMPT = 'Put the steel spoon in the grey tote'
+
+
+def test_a_task_node_states_its_own_prompt_and_a_dump_sends_it_on_that_node_alone():
+    plan = a_plan(tasks=[SPOONS, {'task_id': SPOONS, 'prompt': A_PROMPT}])
+    assert (plan.tasks[0].prompt, plan.tasks[1].prompt) == (None, A_PROMPT)
+    for mode in ('python', 'json'):
+        sent = plan.model_dump(mode=mode)
+        assert 'prompt' not in sent['tasks'][0] and sent['tasks'][1]['prompt'] == A_PROMPT
+    assert EvalPlan.model_validate(plan.model_dump(mode='json')) == plan
+
+
+def test_a_prompt_drops_its_outer_whitespace():
+    plan = a_plan(tasks=[{'task_id': SPOONS, 'prompt': f'  {A_PROMPT}\n'}])
+    assert plan.tasks[0].prompt == A_PROMPT
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'match'),
+    [('', 'at least 1 character'), ('   ', 'at least 1 character'), ('x' * (MAX_PROMPT_CHARS + 1), 'at most')],
+)
+def test_a_prompt_states_some_words_and_stays_under_the_bound(prompt: str, match: str):
+    with pytest.raises(ValidationError, match=match):
+        a_plan(tasks=[{'task_id': SPOONS, 'prompt': prompt}])
+
+
+def test_only_a_task_node_states_a_prompt():
+    with pytest.raises(ValidationError, match='prompt'):
+        a_plan(prompt=A_PROMPT)
+    with pytest.raises(ValidationError, match='prompt'):
+        a_plan(endpoints=[{**BASELINE, 'prompt': A_PROMPT}, CANDIDATE])
+
+
 # No assertion below may find this value in a rendering of a plan.
 A_PASSWORD = 'the-registry-password'
 
@@ -1485,21 +1566,11 @@ def test_a_plan_that_states_its_tasks_takes_no_sample():
 
 
 @pytest.mark.parametrize(
-    'other',
-    [
-        *({'rig_shape': slug} for slug, shape in members_by_slug(RigShape).items() if not shape.is_real_robot),
-        {'eval': 'fake.smoke', 'tasks': []},
-        {'request_type': {'type': 'nebius_competition'}},
-    ],
+    'other', [{'eval': 'fake.smoke', 'tasks': []}, {'request_type': {'type': 'nebius_competition'}}]
 )
-def test_dagger_requires_a_private_plan_with_explicit_tasks_on_a_real_robot(other):
-    with pytest.raises(ValidationError, match='DAgger needs a private plan with explicit tasks on a real robot'):
+def test_dagger_requires_a_private_plan_with_explicit_tasks(other: dict[str, Any]):
+    with pytest.raises(ValidationError, match='DAgger needs a private plan with explicit tasks'):
         a_plan(**other, dagger=True)
-
-
-@pytest.mark.parametrize('shape', [slug for slug, shape in members_by_slug(RigShape).items() if shape.is_real_robot])
-def test_dagger_takes_a_private_plan_on_each_real_robot(shape: str):
-    assert a_plan(rig_shape=shape, dagger=True).dagger is True
 
 
 @pytest.mark.parametrize('option', ['true', 1, {'address': 'example.org'}])

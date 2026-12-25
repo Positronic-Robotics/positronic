@@ -142,3 +142,33 @@ def test_integer_range_includes_both_bounds(value):
 def test_integer_range_rejects_other_values(value):
     with pytest.raises(ValueError, match='offset must be an integer between -5 and -1'):
         serialization.check_int_range(value, -5, -1, 'offset')
+
+
+def test_a_png16_depth_image_keeps_each_value():
+    depth = np.array([[0, 1, 2, 65535], [1000, 1002, 9998, 10000], [3, 5, 7, 11]], dtype=np.uint16)[:, ::-1]
+
+    decoded = serialization.deserialise(serialization.serialise({'depth': serialization.encode_png16(depth)}))
+
+    assert decoded['depth'].dtype == np.uint16
+    np.testing.assert_array_equal(decoded['depth'], depth)
+
+
+def test_a_frame_encoder_writes_the_png16_image():
+    depth = np.arange(6 * 8, dtype=np.uint16).reshape(6, 8)[:, ::-1]
+    frames = []
+
+    def encode_frame(frame: np.ndarray) -> bytes:
+        frames.append(frame)
+        return serialization.pillow_png16(frame)
+
+    decoded = serialization.deserialise(serialization.serialise(serialization.encode_png16(depth, encode_frame)))
+
+    [frame] = frames
+    assert frame.flags.c_contiguous
+    np.testing.assert_array_equal(decoded, depth)
+
+
+@pytest.mark.parametrize(('shape', 'dtype'), [((6, 8, 1), np.uint16), ((0, 8), np.uint16), ((6, 8), np.float32)])
+def test_a_png16_depth_image_is_uint16_shaped_h_w(shape: tuple[int, ...], dtype: type[np.generic]):
+    with pytest.raises(ValueError, match='PNG16 depth image'):
+        serialization.encode_png16(np.zeros(shape, dtype=dtype))

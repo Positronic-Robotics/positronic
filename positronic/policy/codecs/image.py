@@ -1,24 +1,29 @@
 import os
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import astuple
 from enum import Enum
 from functools import partial
 from typing import Any, Self, TypeVar
 
 import cv2
 import numpy as np
-from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range, encode_jpeg
+from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range, encode_jpeg, encode_png16
 from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic_model_server.tree import map_leaves, update_at
 
+from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms import image
-from positronic.dataset.transforms.image import Resample, ResizeMode
+from positronic.dataset.transforms.image import CropBox, Resample, ResizeMode, fitted_size, zero_padded
 from positronic.gui.video_stream import AnnexBEncoder
+from positronic.policy.base import Obs, ProcessorRun
+from positronic.policy.needs import observations_entry
 from positronic.utils import check_positive_int
 
 from .base import Codec
+from .metadata import Metadata
 from .observation import SelectObservationFields
 
 # One pool for all image codecs: a new pool for each call costs about 2 ms of thread starts on a loaded Jetson.
@@ -137,7 +142,7 @@ class EncodeImages(Codec):
             return encode_jpeg(image, self._quality)
         return encode_jpeg(image, self._quality, opencv_jpeg)
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         images: list[np.ndarray] = []
 
         def collect(value: np.ndarray) -> np.ndarray:
@@ -183,7 +188,7 @@ class EncodeVideo(Codec):
             raise ValueError(f'Video path {list(path)!r} selects no uint8 RGB image of shape (H, W, 3)')
         return b''.join(unit.data for unit in self._encoders[path].encode(value))
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         for path in self._encoders:
             data = update_at(data, path, partial(self._encode_image, path))
         return data
@@ -200,20 +205,52 @@ class EncodeVideo(Codec):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
 
 
+class _TransformedOnRead(Mapping[str, Any]):
+    """An input whose ``fields`` come from ``transform``, which runs at the first read of one of them."""
+
+    def __init__(
+        self, unchanged: Mapping[str, Any], fields: frozenset[str | int], transform: Callable[[], Mapping[str, Any]]
+    ):
+        self._unchanged = unchanged
+        self._fields = fields
+        self._transform = transform
+        self._transformed: Mapping[str, Any] | None = None
+
+    def __getitem__(self, name: str) -> Any:
+        if name not in self._fields:
+            return self._unchanged[name]
+        # Two first reads at the same time both transform, and each gets the same values.
+        if self._transformed is None:
+            self._transformed = self._transform()
+        return self._transformed[name]
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._unchanged
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._unchanged)
+
+    def __len__(self) -> int:
+        return len(self._unchanged)
+
+
 class TransformImages(Codec):
     """Transform RGB images in nested observations, including temporal frame stacks.
 
     ``BOUND`` only shrinks to fit. ``PAD`` fits and pads to the exact size, preserving aspect ratio.
     ``STRETCH`` resizes to the exact size, allowing distortion. Width, height and mode are required.
+    ``crop`` cuts each frame to its box before the resize.
     ``paths=None`` finds arrays automatically. Each explicit path must select an RGB image or a stack
     of equally sized frames in the input. All selections must be valid before resizing; use separate
     codecs when one transformation depends on another.
     Other values, field names and decoded results pass through unchanged. ``Resample.LINEAR`` publishes
-    version 2.
+    version 2, and ``crop`` publishes version 3. Around a run, the codec checks the selections of each input, and
+    transforms the images at the first read of a field that holds one.
     """
 
     WIRE_NAME = 'transform_images'
-    WIRE_VERSION = 2
+    WIRE_VERSION = 3
+    LINEAR_VERSION = 2
     BILINEAR_OR_AREA_VERSION = 1
 
     def __init__(
@@ -224,6 +261,7 @@ class TransformImages(Codec):
         mode: ResizeMode,
         resample: Resample = Resample.BILINEAR,
         paths: list[list[str | int]] | None = None,
+        crop: CropBox | None = None,
     ):
         check_positive_int(width, 'width')
         check_positive_int(height, 'height')
@@ -232,30 +270,50 @@ class TransformImages(Codec):
         self._mode = mode
         self._resample = resample
         self._paths = None if paths is None else _image_paths(paths)
+        self._crop = crop
 
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
         args['resample'] = Resample(args.get('resample', Resample.BILINEAR.value))
         if 'mode' in args:
             args['mode'] = ResizeMode(args['mode'])
+        if 'crop' in args:
+            args['crop'] = CropBox(*args['crop'])
         return cls(**args)
 
     def transform_frame(self, frame: np.ndarray) -> np.ndarray:
-        """``frame`` as ``encode`` transforms it. A frame that the transform already made comes back as it is."""
+        """``frame`` as ``encode`` transforms it. With no crop, a frame that the transform already made comes back as
+        it is."""
+        if self._crop is not None:
+            frame = self._crop.crop(frame)
         return image.transform_frame(
             frame, width=self._width, height=self._height, mode=self._mode, resample=self._resample
         )
 
     def transform_frames(self, frames: Sequence[np.ndarray]) -> list[np.ndarray]:
         """Each frame as ``encode`` transforms it, in order. Large frames are transformed on parallel threads."""
-        pixels = sum(frame.shape[0] * frame.shape[1] for frame in frames if self._needs_resize(frame))
+        pixels = sum(frame.shape[0] * frame.shape[1] for frame in frames if self._changes_frame(frame))
         return _map_on_threads(self.transform_frame, frames, pixels)
 
-    def _needs_resize(self, frame: np.ndarray) -> bool:
+    def _changes_frame(self, frame: np.ndarray) -> bool:
+        if self._crop is not None:
+            return True
         height, width = frame.shape[:2]
         if self._mode is ResizeMode.BOUND:
             return height > self._height or width > self._width
         return (height, width) != (self._height, self._width)
+
+    @staticmethod
+    def _is_image(value: Any) -> bool:
+        return isinstance(value, np.ndarray) and value.ndim in (3, 4) and value.shape[-1] == 3
+
+    @classmethod
+    def _holds_image(cls, value: Any) -> bool:
+        if isinstance(value, Mapping):
+            return any(cls._holds_image(item) for item in value.values())
+        if isinstance(value, list | tuple):
+            return any(cls._holds_image(item) for item in value)
+        return cls._is_image(value)
 
     def _map_images(self, data: Any, transform: Callable[[np.ndarray], np.ndarray]) -> Any:
         def transform_value(value: Any) -> Any:
@@ -265,30 +323,62 @@ class TransformImages(Codec):
             return transform(value)
 
         if self._paths is None:
-
-            def transform_if_image(value: Any) -> Any:
-                is_rgb_image = isinstance(value, np.ndarray) and value.ndim in (3, 4) and value.shape[-1] == 3
-                return transform_value(value) if is_rgb_image else value
-
-            return map_leaves(data, transform_if_image)
+            return map_leaves(data, lambda value: transform_value(value) if self._is_image(value) else value)
         for path in self._paths:
             data = update_at(data, path, transform_value)
         return data
 
-    def encode(self, data):
+    def _collect_frames(self, data: Any) -> tuple[Any, list[np.ndarray]]:
+        """``data`` with its containers rebuilt as ``encode`` rebuilds them, and the frames that ``encode`` transforms.
+
+        It raises the error of ``encode`` for a selection that is not an RGB image or a frame stack.
+        """
         frames: list[np.ndarray] = []
 
         def collect(value: np.ndarray) -> np.ndarray:
             frames.extend([value] if value.ndim == 3 else value)
             return value
 
-        self._map_images(data, collect)
+        return self._map_images(data, collect), frames
+
+    def _replace_frames(self, data: Any, frames: Sequence[np.ndarray]) -> Any:
         scaled = iter(self.transform_frames(frames))
 
         def replace(value: np.ndarray) -> np.ndarray:
             return next(scaled) if value.ndim == 3 else np.stack([next(scaled) for _ in value])
 
         return self._map_images(data, replace)
+
+    def encode(self, data):
+        _, frames = self._collect_frames(data)
+        return self._replace_frames(data, frames)
+
+    def _encode_on_read(self, data: dict[str, Any]) -> Mapping[str, Any]:
+        """``encode(data)``, with the frames transformed at the first read of a field that holds one."""
+        unchanged, frames = self._collect_frames(data)
+        if self._paths is None:
+            fields = frozenset(name for name, value in data.items() if self._holds_image(value))
+        else:
+            fields = frozenset(path[0] for path in self._paths)
+        return _TransformedOnRead(unchanged, fields, partial(self._replace_frames, data, frames))
+
+    def _wrap_run(self, inner: ProcessorRun[Obs, Any]) -> ProcessorRun[Obs, Any]:
+        """Send each input to ``inner`` as ``_encode_on_read`` gives it, and each step back as ``inner`` yields it."""
+        encode = telemetry.traced(
+            telemetry_keys.SPAN_POLICY_ENCODE, telemetry.Level.STEP, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
+        )(self._encode_on_read)
+
+        @telemetry.traced(telemetry.component_name(self), telemetry.Level.STEP)
+        def send(obs: Obs) -> Any:
+            return inner.send(encode(dict(obs)))
+
+        obs = yield
+        while True:
+            try:
+                step = send(obs)
+            except StopIteration as end:
+                return end.value
+            obs = yield step
 
     def decode(self, data):
         return data
@@ -298,25 +388,94 @@ class TransformImages(Codec):
         raise NotImplementedError('Training recipes transform full-resolution signals with image.transform_frame')
 
     def to_spec(self):
+        if self._crop is not None:
+            version = self.WIRE_VERSION
+        elif self._resample is Resample.LINEAR:
+            version = self.LINEAR_VERSION
+        else:
+            version = self.BILINEAR_OR_AREA_VERSION
         return {
             NAME: self.WIRE_NAME,
-            VERSION: self.WIRE_VERSION if self._resample is Resample.LINEAR else self.BILINEAR_OR_AREA_VERSION,
+            VERSION: version,
             ARGS: {
                 'width': self._width,
                 'height': self._height,
                 'mode': self._mode.value,
                 'resample': self._resample.value,
                 'paths': None if self._paths is None else [list(path) for path in self._paths],
+                **({} if self._crop is None else {'crop': list(astuple(self._crop))}),
             },
         }
 
 
 def image_observation(images: dict[str, tuple[str, tuple[int, int]]], resample: Resample = Resample.BILINEAR) -> Codec:
-    """Select camera fields and resize each image with padding. One transform resizes the cameras of one size."""
-    result = SelectObservationFields({name: source for name, (source, _) in images.items()})
+    """Select camera fields and resize each image with padding. One transform resizes the cameras of one size.
+    ``meta`` states the cameras as needs."""
+    result: Codec = SelectObservationFields({name: source for name, (source, _) in images.items()})
+    if images:
+        result = Metadata(observations_entry(source for source, _ in images.values())) | result
     paths_by_size: dict[tuple[int, int], list[list[str | int]]] = defaultdict(list)
     for name, (_, (width, height)) in images.items():
         paths_by_size[width, height].append([name])
     for (width, height), paths in paths_by_size.items():
         result = result | TransformImages(width, height, mode=ResizeMode.PAD, resample=resample, paths=paths)
     return result
+
+
+def opencv_png16(depth: np.ndarray) -> bytes:
+    """One contiguous uint16 depth image shaped ``(H, W)`` as 16-bit PNG bytes, written by OpenCV."""
+    ok, buffer = cv2.imencode('.png', depth)
+    if not ok:
+        raise ValueError(f'OpenCV cannot write a PNG of a depth image of shape {depth.shape}')
+    return buffer.tobytes()
+
+
+def fitted_depth(depth: np.ndarray, width: int, height: int) -> np.ndarray:
+    """``depth`` scaled to fit ``width`` by ``height``, and padded with 0 (no depth).
+
+    It fits as ``image_observation`` fits an image of the same camera, so each depth stays on its pixel. Each pixel
+    takes the depth nearest to its centre, which keeps each value a depth that the camera measured: an average across
+    an edge is a depth of no surface.
+    """
+    h, w = depth.shape
+    tw, th = fitted_size(w, h, width, height)
+    if (tw, th) != (w, h):
+        depth = cv2.resize(np.ascontiguousarray(depth), (tw, th), interpolation=cv2.INTER_NEAREST_EXACT)
+    return depth if (tw, th) == (width, height) else zero_padded(depth, width, height)
+
+
+class EncodeDepth(Codec):
+    """Select uint16 depth images, fit each to its size, and send each as a 16-bit PNG, which keeps each value.
+
+    ``depths`` maps each output field to a depth key of the observation and a ``(width, height)``. The output holds
+    only these fields. ``meta`` states the depth keys as needs.
+    """
+
+    WIRE_NAME = 'encode_depth'
+
+    def __init__(self, depths: dict[str, tuple[str, tuple[int, int]]]):
+        if not depths:
+            raise ValueError('EncodeDepth needs at least one depth field')
+        for field, (_, (width, height)) in depths.items():
+            check_positive_int(width, f'{field} width')
+            check_positive_int(height, f'{field} height')
+        self._depths = dict(depths)
+
+    @classmethod
+    def from_spec_args(cls, **args: Any) -> Self:
+        depths = args.pop('depths')
+        return cls({field: (key, (width, height)) for field, (key, (width, height)) in depths.items()}, **args)
+
+    def encode(self, data: Obs) -> dict:
+        return {
+            field: encode_png16(fitted_depth(np.asarray(data[key]), width, height), opencv_png16)
+            for field, (key, (width, height)) in self._depths.items()
+        }
+
+    @property
+    def meta(self) -> dict:
+        return observations_entry(key for key, _ in self._depths.values())
+
+    def to_spec(self) -> dict[str, Any]:
+        depths = {field: [key, [width, height]] for field, (key, (width, height)) in self._depths.items()}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'depths': depths}}

@@ -43,6 +43,7 @@ object positions; a ``None`` seed draws one at random.
 import argparse
 import builtins
 import fcntl
+import logging
 import os
 import pathlib
 import random
@@ -73,6 +74,8 @@ with _config_dir.with_name(_config_dir.name + '.lock').open('w') as _config_lock
 
 from libero.libero import benchmark, get_libero_path  # noqa: E402  # pyright: ignore[reportMissingImports]
 from libero.libero.envs import OffScreenRenderEnv  # noqa: E402  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
 
 # An IK solve stops within these errors, so a Cartesian delta of a joint mode that is smaller moves no joint.
 _IK_POSITION_TOLERANCE = 1e-4  # m
@@ -106,6 +109,7 @@ class LiberoEnv(EnvProtocol):
         self._jnt_low = None
         self._jnt_high = None
         self._grip_open_aperture = None
+        self._grip = 0.0  # The last grip, which the arm keeps on a wire grip that is not finite.
 
     # LIBERO runs with ``hard_reset=True``, so each reset destroys and recreates the sim, model, and controller
     # objects; these read the live ones from the env rather than caching a copy that would go stale after a reset.
@@ -200,10 +204,12 @@ class LiberoEnv(EnvProtocol):
             # zero-pose-delta/open-gripper action openpi waits out as ``LIBERO_DUMMY_ACTION``.
             for _ in range(token.get('settle_steps', 10)):
                 raw, _reward, _done, _info = self._env.step(np.zeros(len(self._controller.input_max)).tolist() + [-1.0])
+        obs = self._observe(raw)
+        self._grip = obs[protocol.OBS_GRIP]
         # ``robot_meta`` is empty: the 3.10 server can't import positronic to emit the Panda model, so the eval
         # supplies it via ``static_meta`` (``bundled_panda_model``). ``meta`` carries the scene/task identity.
         return {
-            protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(raw)}],
+            protocol.SLOTS: [{protocol.FRAME_OBS: obs}],
             protocol.FRAME_META: self._meta,
             protocol.FRAME_ROBOT_META: {},
             protocol.FRAME_CONTROL_DT: self._control_dt,
@@ -212,10 +218,15 @@ class LiberoEnv(EnvProtocol):
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         (action,) = actions.values()  # LIBERO runs one scene per process, so this server serves one slot
         wire = protocol.single_arm(action)
-        arm = self._arm_action(wire[protocol.ROBOT_COMMAND])
+        command = wire[protocol.ROBOT_COMMAND]
+        if (reason := arm_action.refusal(command, self._cur_q().size)) is not None:
+            logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {reason}')
+            command = {protocol.COMMAND_TYPE: protocol.HOLD}
+        arm = self._arm_action(command)
+        self._grip = arm_action.applied_grip(wire[protocol.TARGET_GRIP], self._grip)
         # positronic grip in [0, 1] maps to robosuite's [-1, 1]; robosuite's PandaGripper opens at -1 and closes
         # at +1, so grip=1 closes.
-        grip = wire[protocol.TARGET_GRIP] * 2.0 - 1.0
+        grip = self._grip * 2.0 - 1.0
         # LIBERO's ``BDDLBaseDomain.step`` overrides robosuite's horizon-based ``done`` with ``_check_success()``,
         # so ``done`` is the task-success flag (the adapter's ``eval.success``), not a step-limit timeout.
         raw, _reward, done, _info = self._env.step(np.concatenate([arm, [grip]]).tolist())

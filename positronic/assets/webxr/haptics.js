@@ -6,22 +6,27 @@ const BUZZ = 'buzz';
 // The field of a reply on the controller channel with the count of the buzzes of each hand
 const BUZZ_COUNTS = 'buzz_counts';
 
-// Buzz each controller of `session` whose hand the `buzz` field of `message` names. A message with no `buzz` field and
-// a controller with no haptic actuator do nothing
-export function buzz(session, message) {
-  const hands = message[BUZZ] ?? [];
+// Pulse each controller of `session` whose hand is in `hands` at `intensity` from 0 to 1 for `ms`. A controller with no
+// haptic actuator does nothing
+export function pulse(session, hands, intensity, ms) {
   for (const inputSource of session.inputSources) {
     if (!hands.includes(inputSource.handedness) || !inputSource.gamepad) continue;
     const gamepad = inputSource.gamepad;
     const actuator = gamepad.hapticActuators?.[0];
     if (actuator?.pulse) {
-      actuator.pulse(BUZZ_INTENSITY, BUZZ_MS);
+      actuator.pulse(intensity, ms);
     } else if (gamepad.vibrationActuator?.playEffect) {
       gamepad.vibrationActuator.playEffect('dual-rumble', {
-        duration: BUZZ_MS, strongMagnitude: BUZZ_INTENSITY, weakMagnitude: BUZZ_INTENSITY,
+        duration: ms, strongMagnitude: intensity, weakMagnitude: intensity,
       });
     }
   }
+}
+
+// Buzz each controller of `session` whose hand the `buzz` field of `message` names. A message with no `buzz` field does
+// nothing
+export function buzz(session, message) {
+  pulse(session, message[BUZZ] ?? [], BUZZ_INTENSITY, BUZZ_MS);
 }
 
 // The buzzes of the messages of the service. A reply on the controller channel can be lost or come late, so it has the

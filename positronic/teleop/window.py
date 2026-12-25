@@ -1,37 +1,102 @@
 """The window of the teleop service on the station screen: a page that a browser on the station shows.
 
-It tells the station that a trial is human, takes Cancel, and shows the cameras of the run. Ready comes only from the
-headset or the phone.
+It tells the station that a trial is human, shows the lines of the view, takes Cancel, and shows the cameras of the run.
+It also tells each stereo feed of the run (`StereoFeed`) whether the service asks for its pairs, and takes the pairs, on
+a websocket. Ready comes from the headset, the phone, the pedal, or the keys of the window (`ControlSample`,
+`TeleopService.press_clutch_key`).
 """
 
+import asyncio
 import threading
 import time
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlparse
 
 import cv2
+import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, NonNegativeInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.status import WS_1008_POLICY_VIOLATION
 
-from .service import NotWaiting, Phase, TeleopService
+from .controls import Control, ControlSample
+from .service import Badge, NoLeaderTrial, NotWaiting, Phase, TeleopService
+from .stereo import STEREO_PATH, StereoMeta, StereoSwitch
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
 _HOST = '127.0.0.1'
+# How often the window reads whether the service asks a stereo feed for its pairs
+STEREO_SWITCH_POLL_SEC = 0.05
 
 
 class WindowStatus(BaseModel):
     phase: Phase
+    button_view: NonNegativeInt
     task: str
     control: bool
     cameras: list[str]
     tracked: bool
+    # Whether leader arms drive the arms, so the space key is the clutch
+    clutch_key: bool
+    # The time until the key clutch holds, 0 while it holds, or None while it is off
+    clutch_in: float | None
+    # Whether the keys of the window give the controls (`ControlSample`)
+    keys: bool
+    needs_window_prompt: bool
+    # The lines of the headset view with no task: what to press, and the state of each arm
+    lines: list[str]
 
 
-def window_app(service: TeleopService) -> FastAPI:
+def _decoded_rgb(jpeg: bytes) -> np.ndarray:
+    """The RGB image of ``jpeg``. Raise ``ValueError`` for bytes that are no JPEG image."""
+    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError('a stereo feed sent a message that is no JPEG image')
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+async def _switch_stereo_feed(service: TeleopService, websocket: WebSocket, camera: str) -> None:
+    """Send the feed of ``camera`` a `StereoSwitch` now and at each change of the ask of ``service``, until the feed
+    closes."""
+    sent: bool | None = None
+    while True:
+        if (on := service.asks_for_stereo(camera)) != sent:
+            try:
+                await websocket.send_text(StereoSwitch(on=on).model_dump_json())
+            except WebSocketDisconnect:
+                return  # A closed feed needs no switch.
+            sent = on
+        await asyncio.sleep(STEREO_SWITCH_POLL_SEC)
+
+
+def _add_control_route(app: FastAPI, service: TeleopService, keys: bool) -> None:
+    """The window confirms a prompt for a pedal or phone, or sends it with each key press."""
+    if not keys:
+
+        @app.post('/status')
+        async def report_prompt(button_view: NonNegativeInt, visible: bool = True) -> None:
+            service.report_window_prompt(button_view, visible=visible)
+
+        return
+
+    @app.post('/keys')
+    async def take_keys(
+        down: frozenset[Control],
+        presses: dict[Control, NonNegativeInt],
+        press_views: dict[Control, NonNegativeInt | None],
+        held_ms: dict[Control, NonNegativeInt],
+    ) -> None:
+        views = {control: press_views.get(control) for control in Control}
+        service.take_controls(ControlSample(down, presses, press_views=views, held_ms=held_ms))
+
+
+def window_app(service: TeleopService, keys: bool = False) -> FastAPI:
+    """The app of the window. With ``keys``, the keys of the window give the controls of the service."""
     app = FastAPI()
     # The window binds the loopback address. A page under another name, which a DNS rebind can point at it, gets no
     # answer, so the origin check below compares against a host that it can trust.
@@ -47,31 +112,49 @@ def window_app(service: TeleopService) -> FastAPI:
         return await call_next(request)
 
     @app.exception_handler(NotWaiting)
-    async def conflict(request: Request, exc: NotWaiting):
+    @app.exception_handler(NoLeaderTrial)
+    async def conflict(request: Request, exc: NotWaiting | NoLeaderTrial):
         return await http_exception_handler(request, HTTPException(409, str(exc)))
 
     def status() -> WindowStatus:
-        state = service.state()
+        state, text = service.text_snapshot(task=False)
         return WindowStatus(
             phase=state.phase,
+            button_view=state.button_view,
             task=state.task,
             control=state.control,
             cameras=list(state.cameras),
             tracked=state.tracked,
+            clutch_key=bool(service.leaders) and not state.waiting_for_robot,
+            clutch_in=state.key_clutch_in,
+            keys=keys,
+            needs_window_prompt=state.needs_window_prompt,
+            lines=[line.text if isinstance(line, Badge) else line for line in text.lines],
         )
 
     @app.get('/')
     async def page():
         return FileResponse(STATIC_DIR / 'window.html')
 
+    @app.get('/window-keys.js')
+    async def keys_module():
+        return FileResponse(STATIC_DIR / 'window-keys.js', media_type='text/javascript')
+
     @app.get('/status')
     async def get_status() -> WindowStatus:
         return status()
 
     @app.post('/cancel')
-    async def cancel() -> WindowStatus:
-        service.cancel_ready_wait()
+    async def cancel(button_view: NonNegativeInt) -> WindowStatus:
+        service.cancel_ready_wait(button_view)
         return status()
+
+    @app.post('/clutch')
+    async def clutch(button_view: NonNegativeInt, repeated: bool) -> WindowStatus:
+        service.press_clutch_key(button_view, repeated=repeated)
+        return status()
+
+    _add_control_route(app, service, keys)
 
     @app.get('/camera/{name}.jpg')
     async def camera(name: str) -> Response:
@@ -82,6 +165,24 @@ def window_app(service: TeleopService) -> FastAPI:
         encoded, jpeg = cv2.imencode('.jpg', cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
         assert encoded, 'OpenCV encodes an RGB image as JPEG'
         return Response(jpeg.tobytes(), media_type='image/jpeg', headers={'cache-control': 'no-store'})
+
+    @app.websocket(STEREO_PATH)
+    async def stereo(websocket: WebSocket, meta: Annotated[StereoMeta, Query()]) -> None:
+        """Tell the feed of ``meta.camera`` whether the service asks for its pairs, and take each message, a JPEG of a
+        stereo pair, until the feed closes."""
+        # A page in a browser of this host sends `Origin`, and `StereoFeed` sends none. So only a process of this host
+        # feeds pairs.
+        if websocket.headers.get('origin') is not None:
+            await websocket.close(WS_1008_POLICY_VIOLATION, 'a page cannot feed stereo pairs')
+            return
+        await websocket.accept()
+        switching = asyncio.create_task(_switch_stereo_feed(service, websocket, meta.camera))
+        try:
+            async for jpeg in websocket.iter_bytes():
+                pair = await run_in_threadpool(_decoded_rgb, jpeg)
+                service.take_stereo(meta.camera, pair, meta.hfov_deg)
+        finally:
+            switching.cancel()
 
     return app
 

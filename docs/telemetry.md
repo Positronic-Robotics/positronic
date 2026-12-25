@@ -115,9 +115,9 @@ The span names are the contract:
 | `env.step` | `episode` | — | the client-observed env step (materialisation included) |
 | `materialize` | `env.step` | — | client-side observation assembly (shared-memory image alloc + camera copies) |
 | `record.io` | `episode` | — | the recorder's serialize + append, at a step and at the open and close of the recording. A sample between two steps records no span: the next `harness.step` carries its time as `step.record_wait_ms` |
-| `harness.step` | `episode` | `step.late_ms`, `step.observe_ms`, `step.policy_ms`, `step.emit_ms`, `step.read_ms.<signal>`, `step.convert_ms.<signal>`, `step.frame_wait_ms.<signal>`, `step.frame_driver_ms.<signal>`, `step.gc_wait_ms`, `step.gc_ms`, `step.gc_generation`, `step.record_wait_ms` | one harness step: it reads the observations, calls the policy and emits the commands |
+| `harness.step` | `episode` | `step.late_ms`, `step.observe_ms`, `step.policy_ms`, `step.emit_ms`, `step.read_ms.<signal>`, `step.convert_ms.<signal>`, `step.signal_age_ms.<field>`, `step.frame_wait_ms.<signal>`, `step.frame_driver_ms.<signal>`, `step.gc_wait_ms`, `step.gc_ms`, `step.gc_generation`, `step.record_wait_ms` | one harness step: it reads the observations, calls the policy and emits the commands |
 | `<processor>` (the class name in snake case) | `harness.step`, or the processor that calls it | — | one call of one processor in the policy stack |
-| `policy.submit` | the processor span that submits the call | `obs.age_ms`; `charged_ms` in a sim that charges server time | one call on a worker thread |
+| `policy.submit` | the processor span that submits the call | `inference.sample_age_ms` for scheduled inference; `charged_ms` in a sim that charges server time | one call on a worker thread |
 | `policy.infer` | a processor span | `served.<name>` from the answer's `timing`; `wire.uplink_ms`, `wire.downlink_ms`, `wire.network_ms`; `wire.sent_alone` | one real inference round-trip, client-side image compression excluded (a scheduler replay gets none) |
 | `wire.send` | `policy.infer` | `wire.bytes`; `wire.new_connection`; on the first send of a connection, `wire.endpoint` (the URL that the client dialed) and `wire.connect_ms` (the time of that dial) | the send of one request |
 | `wire.recv` | `policy.infer` | — | the wait for one answer, from the end of its send |
@@ -151,14 +151,18 @@ A `harness.step` span holds the durations of one step in milliseconds, and one c
 - `step.observe_ms`: the time to read all observations. `step.read_ms.<signal>` is one receiver's read.
   `step.convert_ms.<signal>` is the serializer and the copy of a new message, and is absent when no new
   message arrived.
+- `step.signal_age_ms.<field>`: time from emission to the decision for each observation field with a known
+  emission time. Fields from one delivery share a timestamp. Reusing the delivery increases its age.
 - `step.frame_wait_ms.<signal>` and `step.frame_driver_ms.<signal>`: the two parts of the age of a camera frame
   when the step reads it. Their sum is the age of the frame. `step.frame_wait_ms` is the time from the driver's
   hand-off (the frame's `emitted` time) to the read, on the clock of the policy runtime. The step records it again
   each time it reads the same frame, so it grows until a new frame arrives. `step.frame_driver_ms` is the driver's
-  time from capture to hand-off, on the camera's own clock: the frame's `camera.handoff` stamp less its
-  `camera.capture` stamp. The ZED and Luxonis drivers stamp both. The OpenCV and V4L2 drivers stamp no capture
-  time, so their frames have no driver part. The ZED hand-off stamp reads the host clock. When that clock steps
-  back, the stamp stays above the last one until the clock passes it, and the driver part is wrong for that time.
+  time from capture to hand-off, on the clock of these two stamps: the frame's `camera.handoff` stamp less its
+  `camera.capture` stamp. The ZED, Luxonis and V4L2 drivers stamp both. A V4L2 driver stamps neither when the kernel
+  gives its frames no monotonic time. Its capture stamp is the kernel's time for the frame, which can be later than
+  the exposure. The OpenCV driver stamps no capture time. A frame with no capture time has no driver part. The ZED
+  hand-off stamp reads the host clock. When that clock steps back, the stamp stays above the last one until the clock
+  passes it, and the driver part is wrong for that time.
 - `step.policy_ms`: the policy call. Its processor spans are the children of the step.
 - `step.emit_ms`: the time to emit the commands.
 - `step.gc_wait_ms`: the garbage-collection time of the process from the end of the previous step to the start of
@@ -202,16 +206,18 @@ The `charged_ms` of a `policy.submit` span is the episode time that the call cos
 submission to completion for a server that reports none. The span's duration also holds the wait at the server, and
 `charged_ms` does not.
 
-The `obs.age_ms` of a `policy.submit` span is the time from the emission of a camera frame to the start of the
-call. The frame is the newest frame of each camera that the harness reads, and with several cameras the oldest of
-them. A remote deployment puts each of these cameras on the wire, and the server drops the cameras that its model does
-not use. So a slow camera that the model does not use still sets the age. A camera that a local codec drops before
-inference also sets the age.
-The harness reads both times on the policy runtime clock. On a real rig it is the monotonic clock of the host.
-In a simulation it is the world clock, so the age is simulated time and excludes the wall time of the simulator.
-The age uses the capture time in `Runtime.observed_ns` when the call is submitted. The harness sets it for each
-step. When `Periodic` reuses a sample on an answer wake-up, it also reuses its capture time. An observation with
-no camera gives no value.
+For dashboards using `obs.age_ms`, separate stale sensor data from delays inside the policy:
+
+- On `harness.step`, compare `step.signal_age_ms.<field>` across signals at the same decision. This measures
+  what the policy received, not which fields the model used.
+- On `policy.submit`, `inference.sample_age_ms` measures time from selection of the observation to the start
+  of scheduled inference, including sample reuse and worker queueing. Without a separate sampling time,
+  selection is the decision that issued the request. Synchronous `HoldLatestCommands` reports this on its
+  processor span at `step` level. Unrelated worker calls have no sample age.
+
+Both use the episode clock: host monotonic time on a rig and world time in simulation. Neither includes
+camera capture-to-emission latency. A call can reuse an earlier decision's sample, so do not add the ages
+from the submitting step and call unless that step selected the sample.
 
 ### Reading late steps and slow encodes
 

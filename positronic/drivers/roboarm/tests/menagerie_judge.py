@@ -13,6 +13,7 @@ import mujoco
 import numpy as np
 from scipy.spatial import ConvexHull
 from scipy.spatial.distance import cdist
+from shared_kinematics import hull_distance  # pyright: ignore[reportMissingImports]
 
 from positronic import geom
 
@@ -77,15 +78,10 @@ class MenagerieYam:
         self._arm_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in ARM_JOINTS]
         self._finger_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in FINGER_JOINTS]
         self.parts = self._parts()
-        self._geom_rows: list[tuple[int, slice, np.ndarray]] = []
-        self._part_starts = np.zeros(len(self.parts), dtype=np.intp)
-        row = 0
-        for i, part in enumerate(self.parts):
-            self._part_starts[i] = row
-            for g, local in zip(part.geoms, part.corners, strict=True):
-                self._geom_rows.append((g, slice(row, row + len(local)), local))
-                row += len(local)
-        self._world = np.empty((row, 3))
+        # The geoms of all parts, part after part, with the corners of each as contiguous x, y and z rows
+        self._geoms = np.array([g for part in self.parts for g in part.geoms])
+        self._corner_rows = [np.ascontiguousarray(local.T) for part in self.parts for local in part.corners]
+        self._part_starts = np.cumsum([0] + [len(part.geoms) for part in self.parts[:-1]])
 
     def pose(self, joints: np.ndarray, opening: float) -> None:
         """Set the arm joints and the fingers; ``opening`` is the open width as a fraction, 0 closed and 1 open."""
@@ -93,22 +89,23 @@ class MenagerieYam:
         self.data.qpos[self._finger_qpos] = np.clip(opening, 0.0, 1.0) * FINGER_TRAVEL_M
         mujoco.mj_kinematics(self.model, self.data)
 
-    def corners(self) -> np.ndarray:
-        """The hull corners of all parts in the world frame at the last pose, part after part."""
-        for g, rows, local in self._geom_rows:
-            self._world[rows] = local @ self.data.geom_xmat[g].reshape(3, 3).T + self.data.geom_xpos[g]
-        return self._world @ self._rotation.T + self._translation
-
     def side_distances(self, joints: np.ndarray, opening: float, sides: tuple[HalfSpace, ...]) -> np.ndarray:
         """The signed distance of each part (rows, in ``parts`` order) to each side (columns), in m.
 
-        The distance of a mesh to a plane is least at a corner of its hull, so this is exact for the mesh.
+        The distance of a mesh to a plane is least at a corner of its hull, so this is exact for the mesh. Each side
+        turns into the frame of each geom, which costs one product per corner.
         """
         self.pose(joints, opening)
-        norms = np.array([np.linalg.norm(s.normal) for s in sides])
-        normals = np.array([s.normal for s in sides]) / norms[:, None]
-        offsets = np.array([s.offset for s in sides]) / norms
-        return np.minimum.reduceat(self.corners() @ normals.T + offsets, self._part_starts, axis=0)
+        normals = np.array([s.normal for s in sides])
+        norms = np.linalg.norm(normals, axis=1)
+        normals = normals / norms[:, None]
+        offsets = np.array([s.offset for s in sides]) / norms + normals @ self._translation
+        in_model = normals @ self._rotation
+        distances = in_model @ self.data.geom_xpos[self._geoms].T  # one row per side, one column per geom
+        in_geoms = in_model @ self.data.geom_xmat[self._geoms].reshape(-1, 3, 3)
+        for column, (in_geom, corners) in enumerate(zip(in_geoms, self._corner_rows, strict=True)):
+            distances[:, column] += (in_geom @ corners).min(axis=1)
+        return np.minimum.reduceat(distances, self._part_starts, axis=1).T + offsets
 
 
 class Source(StrEnum):
@@ -175,79 +172,6 @@ class ArmGap:
     source: Source
 
 
-def _nearest_on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
-    """The point of the triangle ``a b c`` nearest to the origin, and the corners of the face, edge or corner that
-    holds it (Ericson, Real-Time Collision Detection, 5.1.5)."""
-    ab, ac = b - a, c - a
-    d1, d2 = -ab @ a, -ac @ a
-    if d1 <= 0 and d2 <= 0:
-        return a, [a]
-    d3, d4 = -ab @ b, -ac @ b
-    if d3 >= 0 and d4 <= d3:
-        return b, [b]
-    vc = d1 * d4 - d3 * d2
-    if vc <= 0 and d1 >= 0 and d3 <= 0:
-        return a + d1 / (d1 - d3) * ab, [a, b]
-    d5, d6 = -ab @ c, -ac @ c
-    if d6 >= 0 and d5 <= d6:
-        return c, [c]
-    vb = d5 * d2 - d1 * d6
-    if vb <= 0 and d2 >= 0 and d6 <= 0:
-        return a + d2 / (d2 - d6) * ac, [a, c]
-    va = d3 * d6 - d5 * d4
-    if va <= 0 and d4 - d3 >= 0 and d5 - d6 >= 0:
-        return b + (d4 - d3) / ((d4 - d3) + (d5 - d6)) * (c - b), [b, c]
-    total = va + vb + vc
-    return a + ab * (vb / total) + ac * (vc / total), [a, b, c]
-
-
-# A 4-point simplex whose fourth corner is this close to the plane of a face is flat
-_FLAT_SIMPLEX_M = 1e-9
-
-
-def _nearest_on_simplex(points: list[np.ndarray]) -> tuple[np.ndarray, list[np.ndarray]]:
-    """The point of the convex hull of ``points`` (1 to 4) nearest to the origin, and the fewest of ``points`` whose
-    hull holds it. Inside a tetrahedron the point is the origin."""
-    if len(points) == 1:
-        return points[0], points
-    if len(points) == 2:
-        a, b = points
-        ab = b - a
-        t = float(np.clip(-(a @ ab) / max(ab @ ab, 1e-300), 0.0, 1.0))
-        return a + t * ab, [a] if t == 0.0 else [b] if t == 1.0 else points
-    if len(points) == 3:
-        return _nearest_on_triangle(*points)
-    best: tuple[np.ndarray, list[np.ndarray]] | None = None
-    for k in range(4):
-        face = [p for i, p in enumerate(points) if i != k]
-        normal = np.cross(face[1] - face[0], face[2] - face[0])
-        corner_side = normal @ (points[k] - face[0])
-        # The origin is past this face when it and the fourth corner lie on opposite sides of it, or the simplex is flat
-        if (normal @ -face[0]) * corner_side < 0 or abs(corner_side) < _FLAT_SIMPLEX_M * np.linalg.norm(normal):
-            found = _nearest_on_triangle(*face)
-            if best is None or found[0] @ found[0] < best[0] @ best[0]:
-                best = found
-    return (np.zeros(3), points) if best is None else best
-
-
-# GJK stops where the squared distance improves by less than this
-_GJK_TOLERANCE_M2 = 1e-12
-
-
-def hull_distance(first: np.ndarray, second: np.ndarray) -> float:
-    """The distance between the convex hulls of two point sets (GJK), or 0 where the hulls meet."""
-    v = first[0] - second[0]
-    simplex: list[np.ndarray] = []
-    for _ in range(128):
-        w = first[np.argmin(first @ v)] - second[np.argmax(second @ v)]
-        if v @ v - v @ w <= _GJK_TOLERANCE_M2 or any(np.array_equal(w, p) for p in simplex):
-            break
-        v, simplex = _nearest_on_simplex([*simplex, w])
-        if v @ v <= _GJK_TOLERANCE_M2 or len(simplex) == 4:
-            return 0.0
-    return float(np.sqrt(v @ v))
-
-
 class MenagerieYamPair:
     """Two Menagerie YAM arms in one MuJoCo model, mounted at ``mounts`` in the world frame.
 
@@ -283,9 +207,18 @@ class MenagerieYamPair:
             start, count = model.mesh_vertadr[model.geom_dataid[g]], model.mesh_vertnum[model.geom_dataid[g]]
             vertices = np.asarray(model.mesh_vert[start : start + count], dtype=np.float64)
             self._corners[g] = vertices[ConvexHull(vertices).vertices]
-        # A sphere about the middle of each hull holds the hull
-        self._middle = {g: (c.min(axis=0) + c.max(axis=0)) / 2 for g, c in self._corners.items()}
-        self._reach = {g: float(np.max(np.linalg.norm(c - self._middle[g], axis=1))) for g, c in self._corners.items()}
+        # A sphere about the middle of each hull holds the hull: per arm, the middle of each hull in the frame of its
+        # geom, and the radius of the sphere
+        self._middles = [
+            np.array([(self._corners[g].min(axis=0) + self._corners[g].max(axis=0)) / 2 for g in geoms])
+            for geoms in self.geoms
+        ]
+        self._reach = [
+            np.array([
+                np.max(np.linalg.norm(self._corners[g] - m, axis=1)) for g, m in zip(geoms, middles, strict=True)
+            ])
+            for geoms, middles in zip(self.geoms, self._middles, strict=True)
+        ]
 
     def pose(self, joints: tuple[np.ndarray, np.ndarray], openings: tuple[float, float]) -> None:
         """Set the arm joints and the fingers of each arm; an opening is the open width as a fraction."""
@@ -303,11 +236,10 @@ class MenagerieYamPair:
         below ``below``; else ``below`` and no parts."""
         first, second = self.geoms
         middles = [
-            np.array([self.data.geom_xmat[g].reshape(3, 3) @ self._middle[g] + self.data.geom_xpos[g] for g in geoms])
-            for geoms in self.geoms
+            np.einsum('nij,nj->ni', self.data.geom_xmat[geoms].reshape(-1, 3, 3), mids) + self.data.geom_xpos[geoms]
+            for geoms, mids in zip(self.geoms, self._middles, strict=True)
         ]
-        reach = [np.array([self._reach[int(g)] for g in geoms]) for geoms in self.geoms]
-        bounds = cdist(middles[0], middles[1]) - reach[0][:, None] - reach[1][None, :]
+        bounds = cdist(middles[0], middles[1]) - self._reach[0][:, None] - self._reach[1][None, :]
         least, parts = below, ('', '')
         for k in np.argsort(bounds, axis=None):
             i, j = np.unravel_index(k, bounds.shape)

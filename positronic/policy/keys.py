@@ -56,6 +56,17 @@ LOG_META = 'policy_log'
 LOG_VERSION = 'version'
 LOG_DROPPED = 'dropped'
 LOG_REJECTED = 'rejected'
+# The static item f'{PRIVILEGED_FAULTS}.{name}' counts the ``pimm.SignalError`` messages that the Harness read from the
+# privileged input ``name`` in the episode in place of data. Each message counts once, and an error held from before
+# the episode counts at its first read. A camera driver holds one error until it is ready again, so one dropout of
+# any length counts 1; f'{PRIVILEGED_FAULT_NS}.{name}' gives how long the input held an error, from the first sample
+# that read it to the next sample that read data, or to the episode's end.
+PRIVILEGED_FAULTS = 'privileged_faults'
+PRIVILEGED_FAULT_NS = 'privileged_fault_ns'
+# The static item f'{PRIVILEGED_SAMPLES}.{name}' counts the samples of the privileged input ``name`` that the episode
+# holds. An input that sent nothing has 0 here and 0 faults. A value held from before the episode counts 1, except a
+# joint request, which the episode does not record. An input that sends only on an event can have 0 and be healthy.
+PRIVILEGED_SAMPLES = 'privileged_samples'
 
 OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'
@@ -66,6 +77,14 @@ ELAPSED_SEC = 'elapsed_sec'
 
 PLAN = 'plan'
 REPLAN_NOW = 'replan_now'
+
+
+class OBS:
+    """Time and tick of the current decision, even when reusing an older sample."""
+
+    TIME_NS = 'policy.time_ns'
+    TICK = 'policy.tick'
+    TIME_KEYS = (TIME_NS, TICK)
 
 
 class CallLog:

@@ -1,4 +1,5 @@
 import gc
+import logging
 import pickle
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -19,18 +20,9 @@ from positronic.cfg import video_encoder
 from positronic.dataset.signal import Kind
 from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME, SIGNAL_VERSION, SIGNAL_VERSION_KEY
-from positronic.dataset.video import FrameSize, LibavEncoder, VideoSignal, VideoSignalWriter
+from positronic.dataset.video import FrameSize, LibavEncoder, VideoSignal, VideoSignalWriter, preferred_or_fallback
 
-
-def _nvenc_opens() -> bool:
-    try:
-        video_encoder.nvenc_h264.instantiate().ensure_available()
-    except (UnknownCodecError, RuntimeError):
-        return False
-    return True
-
-
-NVENC_OPENS = _nvenc_opens()
+from .utils import references_a_collector_follows
 
 
 @pytest.fixture
@@ -256,6 +248,15 @@ class TestVideoEncoderSeam:
         assert encoder.sessions[0].writes == [(0, 0), (1, 1), (2, 2)]
         assert encoder.sessions[0].ended == 'finish'
 
+    def test_the_times_of_pending_frames_add_no_reference_for_a_collector_pass_to_follow(
+        self, video_paths: dict[str, Path]
+    ):
+        frames = 100
+        with VideoSignalWriter(video_paths['video'], video_paths['frames'], FakeEncoder()) as w:
+            for i in range(frames):
+                w.append(create_frame(i % 256, (6, 8, 3)), Time(world=10 * i, wall=1000 + i, step=i))
+            assert references_a_collector_follows(vars(w)) < frames
+
     def test_empty_writer_never_opens_the_encoder(self, video_paths):
         encoder = FakeEncoder()
         with VideoSignalWriter(video_paths['video'], video_paths['frames'], encoder):
@@ -380,6 +381,18 @@ class TestLibavEncoder:
         with pytest.raises(RuntimeError, match='cannot open an encoder session'):
             LibavEncoder(options=(('preset', 'no-such-preset'),)).ensure_available()
 
+    def test_the_check_opens_the_session_in_the_pix_fmt(self):
+        with pytest.raises(RuntimeError, match='cannot open an encoder session'):
+            LibavEncoder(pix_fmt='rgb24').ensure_available()
+
+    def test_the_pix_fmt_reaches_the_codec(self, video_paths: dict[str, Path]):
+        with VideoSignalWriter(video_paths['video'], video_paths['frames'], LibavEncoder(pix_fmt='yuv444p')) as w:
+            w.append(create_frame(40, (64, 96, 3)), Time(**{RECORDED_TIME: 1000}))
+
+        with av.open(str(video_paths['video'])) as container:
+            (stream,) = container.streams.video
+            assert stream.format.name == 'yuv444p'
+
     @staticmethod
     def _camera_clip(
         seed: int, frames: int, pan: tuple[int, int], object_speed: int, noise: float, texture: float
@@ -455,40 +468,74 @@ class TestLibavEncoder:
         mse = squared_error / (len(sources) * sources[0].size)
         return float(10 * np.log10(255**2 / mse)), ssim / len(sources)
 
-    @pytest.mark.skipif(not NVENC_OPENS, reason='needs a GPU and driver that open an NVENC session')
-    def test_nvenc_keeps_libx264_quality_within_1_1_times_its_size(
-        self, tmp_path: Path, record_property: Callable[[str, object], None]
+    @staticmethod
+    def _opens(encoder: LibavEncoder) -> bool:
+        try:
+            encoder.ensure_available()
+        except (UnknownCodecError, RuntimeError):
+            return False
+        return True
+
+    NEEDS_NVENC = pytest.mark.skipif(
+        not _opens(video_encoder.nvenc_h264.instantiate()), reason='needs a GPU and driver that open an NVENC session'
+    )
+    NEEDS_QSV = pytest.mark.skipif(
+        not _opens(video_encoder.qsv_h264.instantiate()),
+        reason='needs an Intel GPU and driver that open a Quick Sync session',
+    )
+
+    @pytest.mark.parametrize(
+        ('encoder', 'peer'),
+        [
+            pytest.param(video_encoder.nvenc_h264.instantiate(), LibavEncoder(), marks=NEEDS_NVENC, id='nvenc'),
+            pytest.param(
+                video_encoder.qsv_h264.instantiate(),
+                video_encoder.libx264_veryfast.instantiate(),
+                marks=NEEDS_QSV,
+                id='qsv',
+            ),
+        ],
+    )
+    def test_a_gpu_encoder_keeps_the_quality_of_its_libx264_peer_within_1_1_times_its_size(
+        self, tmp_path: Path, record_property: Callable[[str, object], None], encoder: LibavEncoder, peer: LibavEncoder
     ):
         streams = {
             'exterior': {'pan': (0, 0), 'object_speed': 8, 'noise': 0.092, 'texture': 1.18},
             'wrist': {'pan': (5, 2), 'object_speed': 4, 'noise': 0.462, 'texture': 1.06},
             'exterior_2': {'pan': (0, 0), 'object_speed': 14, 'noise': 0.119, 'texture': 1.67},
         }
-        sizes = {'nvenc': 0, 'x264': 0}
+        sizes = {'gpu': 0, 'x264': 0}
         scores = {}
         for seed, (stream, clip_shape) in enumerate(streams.items()):
             clip = self._camera_clip(seed, 60, **clip_shape)
             sources = [self._yuv420p(frame) for frame in clip]
-            for name, encoder in (('nvenc', video_encoder.nvenc_h264.instantiate()), ('x264', LibavEncoder())):
+            for name, candidate in (('gpu', encoder), ('x264', peer)):
                 path = tmp_path / f'{stream}.{name}.mp4'
-                sizes[name] += self._encode(encoder, clip, path)
+                sizes[name] += self._encode(candidate, clip, path)
                 scores[stream, name] = self._psnr_and_ssim(path, sources)
 
-        ratio = sizes['nvenc'] / sizes['x264']
+        ratio = sizes['gpu'] / sizes['x264']
         record_property('size_ratio', f'{ratio:.4f}')
         report = [f'size {ratio:.4f}x']
         passed = ratio <= 1.10
         for stream in streams:
-            (psnr, ssim), (x264_psnr, x264_ssim) = scores[stream, 'nvenc'], scores[stream, 'x264']
+            (psnr, ssim), (x264_psnr, x264_ssim) = scores[stream, 'gpu'], scores[stream, 'x264']
             line = f'{stream}: PSNR {psnr:.3f} vs {x264_psnr:.3f} dB, SSIM {ssim:.5f} vs {x264_ssim:.5f}'
             record_property(stream, line)
             report.append(line)
             passed = passed and psnr >= x264_psnr - 0.3 and ssim >= x264_ssim - 0.001
         assert passed, '; '.join(report)
 
-    @pytest.mark.skipif(not NVENC_OPENS, reason='needs a GPU and driver that open an NVENC session')
-    def test_nvenc_writes_a_file_that_reads_back_at_every_index(self, video_paths):
-        encoder = video_encoder.nvenc_h264.instantiate()
+    @pytest.mark.parametrize(
+        'encoder',
+        [
+            pytest.param(video_encoder.nvenc_h264.instantiate(), marks=NEEDS_NVENC, id='nvenc'),
+            pytest.param(video_encoder.qsv_h264.instantiate(), marks=NEEDS_QSV, id='qsv'),
+        ],
+    )
+    def test_a_gpu_encoder_writes_a_file_that_reads_back_at_every_index(
+        self, video_paths: dict[str, Path], encoder: LibavEncoder
+    ):
         frames = [create_frame(i * 4, (720, 1280, 3)) for i in range(45)]
         with VideoSignalWriter(video_paths['video'], video_paths['frames'], encoder) as w:
             for i, frame in enumerate(frames):
@@ -502,6 +549,28 @@ class TestLibavEncoder:
         with av.open(str(video_paths['video'])) as container:
             (stream,) = container.streams.video
             assert (stream.codec_context.name, stream.codec_context.profile) == ('h264', 'High')
+
+
+class TestPreferredOrFallback:
+    @pytest.mark.parametrize(
+        'preferred',
+        [LibavEncoder(codec='no-such-codec'), LibavEncoder(options=(('preset', 'no-such-preset'),))],
+        ids=['absent-codec', 'refused-session'],
+    )
+    def test_the_fallback_writes_when_the_preferred_encoder_cannot_run(
+        self, caplog: pytest.LogCaptureFixture, preferred: LibavEncoder
+    ):
+        fallback = LibavEncoder(options=(('preset', 'ultrafast'),))
+        with caplog.at_level(logging.ERROR):
+            assert preferred_or_fallback(preferred, fallback) is fallback
+        assert [r.levelno for r in caplog.records] == [logging.ERROR]
+        assert repr(preferred) in caplog.text
+
+    def test_the_preferred_encoder_writes_when_it_runs(self, caplog: pytest.LogCaptureFixture):
+        preferred = LibavEncoder(options=(('preset', 'ultrafast'),))
+        with caplog.at_level(logging.ERROR):
+            assert preferred_or_fallback(preferred, LibavEncoder()) is preferred
+        assert not caplog.records
 
 
 class TestVideoSignalStartLastTs:

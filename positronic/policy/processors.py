@@ -22,22 +22,23 @@ from functools import partial
 from math import inf
 from statistics import fmean
 from sys import maxsize
-from typing import Any, Self
+from typing import Any, Self, TypeVar
 
 import numpy as np
 from attr import asdict, dataclass, evolve
 from positronic_model_server.serialization import check_int_range
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
-from positronic import keys
+from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.serializers import Serializers, expand_suffixed
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.codecs import UnpackSamples
 from positronic.policy.episode_log import ARRAY_KINDS
-from positronic.policy.executor import check_synchronous_inference
-from positronic.policy.keys import ACTION_FPS, END, PlanLog
+from positronic.policy.executor import _episode_executor, check_synchronous_inference
+from positronic.policy.keys import ACTION_FPS, END, OBS, PlanLog
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 from positronic.utils.lazy import LazyDict, OverlayMapping
 
@@ -64,12 +65,33 @@ class EndOnField(Policy):
                 commands = dict(step.commands)
                 end = PolicyEnd(commands.pop(END))
                 if commands or step.outputs:
-                    yield Step(commands, runtime.time_ns, outputs=step.outputs)
+                    yield Step(commands, obs[OBS.TIME_NS], outputs=step.outputs)
                 return end
             obs = yield step
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
+
+
+T = TypeVar('T')
+
+
+def _timed_inference(
+    runtime: Runtime, infer: Callable[[Obs], T], sample_ns: int, span_name: str = telemetry_keys.SPAN_POLICY_SUBMIT
+) -> Callable[[Obs], T]:
+    """Stamp the call at entry, so the age includes time spent waiting for a worker."""
+    if not telemetry.enabled():
+        return infer
+    executor = _episode_executor(runtime)
+    if executor is None:
+        return infer
+
+    def call(obs: Obs) -> T:
+        age_ms = (executor._clock() - sample_ns) / 1e6
+        telemetry.set_span_attrs(span_name, **{telemetry_keys.ATTR_SAMPLE_AGE_MS: age_ms})
+        return infer(obs)
+
+    return call
 
 
 class HoldLatestCommands(Policy):
@@ -91,22 +113,25 @@ class HoldLatestCommands(Policy):
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
         if self._synchronous:
             check_synchronous_inference(runtime)
+        span_name = telemetry.component_name(self) if self._synchronous else telemetry_keys.SPAN_POLICY_SUBMIT
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None
-        next_poll_ns = runtime.time_ns
         obs = yield
+        next_poll_ns = obs[OBS.TIME_NS]
         try:
             while True:
-                now_ns = runtime.time_ns
+                now_ns = obs[OBS.TIME_NS]
                 if pending is not None and pending.done():
                     (latest,) = pending.result()
                     pending = None
                 if now_ns >= next_poll_ns:
                     if pending is None and END not in latest:
+                        request = OverlayMapping(obs, remove=OBS.TIME_KEYS)
+                        call = _timed_inference(runtime, infer, obs.get(policy_keys.OBS_TIME_NS, now_ns), span_name)
                         if self._synchronous:
-                            (latest,) = infer(obs)
+                            (latest,) = call(request)
                         else:
-                            pending = runtime.submit(infer, obs)
+                            pending = runtime.submit(call, request)
                     next_poll_ns = now_ns + self._period_ns
                 obs = yield Step(latest, next_poll_ns)
         finally:
@@ -443,6 +468,7 @@ class TrajectoryPlayer(Policy):
         )
 
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+        unpack = UnpackSamples()
         plan: deque[TrajectoryPlayer._Waypoint] = deque()
         current_wp: TrajectoryPlayer._Waypoint | None = None
         inner_resume_at_ns = 0
@@ -450,9 +476,9 @@ class TrajectoryPlayer(Policy):
         stats = self._Stats(runtime) if self._record_stats else None
         obs = yield
         while True:
-            now_ns = runtime.time_ns
+            now_ns = obs[OBS.TIME_NS]
             planned = None
-            if not recovering and self._need_recover(obs):
+            if not recovering and self._need_recover(unpack.encode(obs)):
                 plan.clear()
                 current_wp = None
                 inner_resume_at_ns = now_ns
@@ -506,8 +532,8 @@ class Periodic(Policy):
     ``fps`` sets the sampling rate, independently of action playback. Each sample copies the latest
     observation and adds ``SAMPLE_INDEX`` and its actual sampling time under ``obs_time_key`` (nanoseconds).
     Late ticks skip grid positions; unchanged camera frames are still sampled. Answer wakeups reuse
-    the last sample. Inner request deadlines are serviced on sampling ticks; ``REPLAN_NOW`` is
-    forwarded immediately.
+    the last sample with the current ``OBS.TIME_NS`` and ``OBS.TICK``. Inner request deadlines are serviced on
+    sampling ticks; ``REPLAN_NOW`` is forwarded immediately.
     """
 
     WIRE_NAME = 'periodic'
@@ -522,37 +548,29 @@ class Periodic(Policy):
 
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
-        origin_ns = next_sample_ns = runtime.time_ns
+        origin_ns = next_sample_ns = obs[OBS.TIME_NS]
         period_ns = (1 / self._fps) * 1e9
         next_index = 0
         sample: Obs = {}
-        sample_observed_ns: int | None = None
         while True:
-            now_ns = runtime.time_ns
+            now_ns = obs[OBS.TIME_NS]
             sampling = now_ns >= next_sample_ns
             if sampling:
                 index = max(next_index, int((now_ns - origin_ns) / period_ns))
-                sample = {
-                    **deepcopy(dict(OverlayMapping(obs, remove=(policy_keys.REPLAN_NOW,)))),
-                    policy_keys.SAMPLE_INDEX: index,
-                    self._obs_time_key: now_ns,
-                }
-                sample_observed_ns = runtime.observed_ns
+                sampled = OverlayMapping(obs, remove=(*OBS.TIME_KEYS, policy_keys.REPLAN_NOW))
+                sample = {**deepcopy(dict(sampled)), policy_keys.SAMPLE_INDEX: index, self._obs_time_key: now_ns}
                 next_index = index + 1
                 next_sample_ns = origin_ns + round(next_index * period_ns)
             step = Step({}, next_sample_ns)
             if sampling or runtime.has_ready_answers() or obs.get(policy_keys.REPLAN_NOW, False):
-                inner_obs = sample
+                current = {key: obs[key] for key in OBS.TIME_KEYS}
                 if policy_keys.REPLAN_NOW in obs:
-                    inner_obs = OverlayMapping(sample, add={policy_keys.REPLAN_NOW: obs[policy_keys.REPLAN_NOW]})
-                step_observed_ns = runtime.observed_ns
-                runtime.observed_ns = sample_observed_ns
+                    current[policy_keys.REPLAN_NOW] = obs[policy_keys.REPLAN_NOW]
+                inner_obs = OverlayMapping(sample, add=current)
                 try:
                     result = inner.send(inner_obs)
                 except StopIteration as end:
                     return end.value
-                finally:
-                    runtime.observed_ns = step_observed_ns
                 if result is None:
                     raise TypeError('Periodic requires its inner run to yield a Step')
                 resume_at_ns = (
@@ -840,11 +858,14 @@ class InferenceSchedule(Policy):
 
         def submit(self, infer: Callable[[Obs], Sequence[Commands] | None], obs: Obs, observation_time_ns: int) -> None:
             obs = OverlayMapping(
-                obs, add={policy_keys.CALL_ID: self.next_call_id, policy_keys.CALL_TIMINGS: self._timings}
+                obs,
+                add={policy_keys.CALL_ID: self.next_call_id, policy_keys.CALL_TIMINGS: self._timings},
+                remove=OBS.TIME_KEYS,
             )
+            call = _timed_inference(self._runtime, infer, observation_time_ns)
             self._pending.append(
                 self._PendingCall(
-                    answer=self._runtime.submit(infer, obs),
+                    answer=self._runtime.submit(call, obs),
                     observation_time_ns=observation_time_ns,
                     call_id=self.next_call_id,
                 )
@@ -875,7 +896,7 @@ class InferenceSchedule(Policy):
         obs = yield
         try:
             while True:
-                now_ns = runtime.time_ns
+                now_ns = obs[OBS.TIME_NS]
                 update = None
                 if obs.get(policy_keys.REPLAN_NOW, False):
                     first_valid_call_id = calls.next_call_id

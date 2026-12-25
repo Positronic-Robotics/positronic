@@ -13,8 +13,8 @@ from positronic.drivers import vendor_import
 from positronic.drivers.roboarm import BoxSide
 from positronic.drivers.roboarm import keys as roboarm_keys
 
-from ..guard import ArmGuard
-from ..models import bundled_yam_model
+from ..guard import ArmGuard, Attachment, refuse_box_past_rest, shared_arm
+from ..models import YAM_PARK_JOINTS, bundled_yam_model
 from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
 
 if TYPE_CHECKING:
@@ -24,7 +24,7 @@ _ARM_TABLE = 'yam'
 _GRIPPER_TABLE = 'linear_4310'
 _HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 # The clearance of each fingertip pad from each side, and of each other part
-PAD_MARGIN_M = 0.005
+PAD_MARGIN_M = 0.0
 RIGID_MARGIN_M = 0.010
 
 
@@ -43,20 +43,37 @@ def yam_box(
 
 Segment = tuple[np.ndarray, np.ndarray]
 
+# At the 2.0 of `shared_kinematics`, the fingers reach the desk about 1 s later, after a gripper that a policy closes.
+# From 6.0 on, an arm that follows its setpoint 0.09 s late passes the desk after a move at full speed.
+SLIDE_APPROACH_PER_S = 4.0
+
 
 class YamGuard(ArmGuard):
-    """Keeps the commands of one YAM arm inside ``box`` and its links clear of each other. With a side in ``box``, it
-    keeps the ``GuardReport`` since it took the box.
+    """Keeps the commands of one YAM arm inside ``box``, and its parts clear of each other where
+    ``clip_self_collision`` is on. With a side in ``box``, it keeps the ``GuardReport`` since it took the box.
 
-    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver. A side
-    whose name is not a ``BoxSide`` raises ValueError.
+    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
+    ``attachments`` join the box, the self pairs and the claims. Each pad stops at each side until ``let_pads_press``.
+    With ``slide_along_sides``, a side of each box takes only the part of a move toward it, so the arm goes on along it,
+    and a part nears a side at most at ``slide_approach_per_s`` times its distance to the side; None is
+    ``SLIDE_APPROACH_PER_S``.
+    A side whose name is not a ``BoxSide``, a box that the arm at ``YAM_PARK_JOINTS`` is past, or without
+    ``slide_along_sides`` a box whose ``side_rule`` is ``toward_part``, raises ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
     _CLAIM_SPACING_M = 0.02
     _CLAIM_SAMPLES = 16
 
-    def __init__(self, box: 'sk.Box', base_pose: geom.Transform3D):
+    def __init__(
+        self,
+        box: 'sk.Box',
+        base_pose: geom.Transform3D,
+        attachments: Sequence[Attachment] = (),
+        clip_self_collision: bool = True,
+        slide_along_sides: bool = False,
+        slide_approach_per_s: float | None = None,
+    ):
         super().__init__()
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
@@ -64,13 +81,16 @@ class YamGuard(ArmGuard):
         pose = np.eye(4)
         pose[:3, :3] = base_pose.rotation.as_rotation_matrix
         pose[:3, 3] = base_pose.translation
-        model = sk.load_arm(
+        model = shared_arm(
             bundled_yam_model()[roboarm_keys.URDF],
             sk.arm_table(_ARM_TABLE),
             sk.gripper_table(_GRIPPER_TABLE),
+            attachments,
+            clip_self_collision=clip_self_collision,
             base_pose=pose,
-            gripper_self_pairs=True,
         )
+        self.clip_self_collision, self.slide_along_sides = clip_self_collision, slide_along_sides
+        self.slide_approach_per_s = SLIDE_APPROACH_PER_S if slide_approach_per_s is None else slide_approach_per_s
         self._model, self._pose = model, pose
         self._sweeps = sk.guard(
             model, None, sk.GuardParams(swept_spacing=self._CLAIM_SPACING_M, max_swept_samples=self._CLAIM_SAMPLES)
@@ -78,24 +98,32 @@ class YamGuard(ArmGuard):
         self.set_box(box)
 
     def set_box(self, box: 'sk.Box') -> None:
-        """Keep the commands inside ``box`` from now on, and start a new report. A box that the guard refuses raises
-        ValueError and changes nothing."""
+        """Keep the commands inside ``box`` from now on, and start a new report. A box that the guard refuses, or that
+        the arm at park is past, raises ValueError and changes nothing."""
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
         if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
             raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
-        self.take(sk.guard(self._model, box), box, self._pose)
+        if box.side_rule == 'toward_part' and not self.slide_along_sides:
+            raise ValueError('the box slides along its sides (side_rule toward_part); set slide_along_sides on the arm')
+        params = None
+        if self.slide_along_sides:
+            box = box.model_copy(update={'side_rule': 'toward_part'})
+            params = sk.GuardParams(approach_gain=self.slide_approach_per_s)
+        guard = sk.guard(self._model, box, params)
+        refuse_box_past_rest(guard, YAM_PARK_JOINTS)
+        self.take(guard, box, self._pose)
 
     def swept(self, segments: Sequence[Segment], grow_m: float) -> np.ndarray:
         """Capsules that hold each part of the arm over each straight joint move of ``segments``, grown by ``grow_m``,
         in the ``arm_to_arm`` rows."""
-        rows = [
-            [*c.a, *c.b, c.radius + grow_m]
-            for q_from, q_to in segments
-            for c in self._sweeps.swept_capsules(q_from, q_to)
-        ]
-        return np.array(rows, dtype=np.float64).reshape(-1, 7)
+        capsules = [c for q_from, q_to in segments for c in self._sweeps.swept_capsules(q_from, q_to)]
+        rows = np.empty((len(capsules), 7))
+        rows[:, :3] = np.reshape([c.a for c in capsules], (-1, 3))
+        rows[:, 3:6] = np.reshape([c.b for c in capsules], (-1, 3))
+        rows[:, 6] = [c.radius + grow_m for c in capsules]
+        return rows
 
 
 @dataclass(frozen=True)

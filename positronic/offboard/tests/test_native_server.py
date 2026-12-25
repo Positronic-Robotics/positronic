@@ -35,6 +35,7 @@ from positronic.policy.processors import (
 from positronic.policy.remote import RemotePolicy
 from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
+from positronic.policy.tests.fakes import start_policy
 from positronic.utils import flatten_dict
 from positronic.utils.versions import resolve_version
 
@@ -143,7 +144,7 @@ def test_each_session_restores_complete_observations_from_field_changes(serving)
         policy = RemotePolicy(client.NAME, address)
         for episode in [steps, [steps[-1]]]:
             runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-            run = runtime.start(policy)
+            run = start_policy(runtime, policy)
             try:
                 for frame, (prompt, video) in enumerate(episode):
                     run.send({
@@ -354,7 +355,7 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
     now = [0]
     with serving(ObservingModel) as (client, address):
         runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(RemotePolicy(client.NAME, address))
+        run = start_policy(runtime, RemotePolicy(client.NAME, address))
         try:
             run.send({'index': 0, policy_keys.REPLAN_NOW: False})
             assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
@@ -411,7 +412,7 @@ def test_stack_failure_drains_sent_inference_before_closing_session(serving):
 
     with serving(BlockingModel) as (client, address):
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(RemotePolicy(client.NAME, address))
+        run = start_policy(runtime, RemotePolicy(client.NAME, address))
         releaser = threading.Timer(0.05, release.set)
         try:
             run.send({'image': np.zeros((8, 8, 3), dtype=np.uint8)})
@@ -450,7 +451,7 @@ def test_images_use_client_selection_and_explicit_output_paths(serving, image_ar
         try:
             codec = from_spec(description[spec.SEQ][-1])
             assert isinstance(codec, EncodeImages)
-            result = codec.wrap(session.infer)({'video': {'camera': image}, 'state': state})
+            result = codec.wrap(lambda obs: session.infer(dict(obs)))({'video': {'camera': image}, 'state': state})
             assert seen[0]['video']['camera'].shape == image.shape
             assert result['images'][0].shape == image.shape
             np.testing.assert_allclose(result['images'][0], image, atol=2)
@@ -493,7 +494,7 @@ def answering(answer, description):
 
 def first_step(client, address):
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(RemotePolicy(client.NAME, address))
+    run = start_policy(runtime, RemotePolicy(client.NAME, address))
     try:
         run.send({})
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
@@ -581,7 +582,7 @@ def test_remote_rtc_preserves_prefix_offsets_and_decodes_commands(serving, versi
     with serving(RTCModel) as (client, address):
         now = [1_000_000_000]
         runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(RemotePolicy(client.NAME, address))
+        run = start_policy(runtime, RemotePolicy(client.NAME, address))
         try:
             run.send({})
             assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
@@ -635,7 +636,7 @@ def test_remote_rtc_decodes_two_arm_actions_and_sends_the_prefix_as_model_action
     with serving(TwoArmModel) as (client, address):
         now = [1_000_000_000]
         runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(RemotePolicy(client.NAME, address))
+        run = start_policy(runtime, RemotePolicy(client.NAME, address))
         try:
             run.send({})
             assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY

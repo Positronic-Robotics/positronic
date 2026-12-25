@@ -6,11 +6,12 @@ from positronic import geom, keys
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH, YAM_WRIST_LINK, EEFrame
+from positronic.offboard.spec import OnDone
 from positronic.policy import keys as policy_keys
 from positronic.utils import package_assets_path
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
-from positronic.vendors.optimist.codecs import Camera, OnDone, PromptMode, Rig
+from positronic.vendors.optimist.codecs import Camera, PromptMode, Rig
 from positronic.vendors.optimist.tests.optimist_stand_in import chunk_of
 
 TASK = 'put the plastic bottles in the bin'

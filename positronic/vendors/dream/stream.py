@@ -13,13 +13,20 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
+from positronic.policy.keys import OBS
+from positronic.policy.needs import observations_entry
 from positronic.policy.processors import DelayEstimate, TrajectoryMerge
 from positronic.utils import check_finite_nonnegative, check_positive_int
+from positronic.utils.lazy import OverlayMapping
 from positronic.vendors import dream
+
+# The cameras that the stream uploads, in order.
+CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
 
 
 class DreamStream(Policy):
-    """Upload the cameras in order and keep one runtime call outstanding until its actions arrive."""
+    """Upload the cameras in order and keep one runtime call outstanding until its actions arrive. ``meta`` states
+    the cameras as needs."""
 
     WIRE_NAME = 'dream_stream'
 
@@ -37,10 +44,10 @@ class DreamStream(Policy):
         }
 
     def meta(self) -> dict:
-        return {policy_keys.ACTION_FPS: dream.FPS}
+        return {policy_keys.ACTION_FPS: dream.FPS, **observations_entry(CAMERAS)}
 
     def run(self, runtime: Runtime, infer: Callable[[Obs], list[dict] | None]) -> PolicyRun:
-        paths = [[name] for name in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)]
+        paths = [[name] for name in CAMERAS]
         encode = TransformImages(*dream.UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=paths) | EncodeVideo(
             paths, bitrate=self._bitrate, fps=dream.VIDEO_FPS
         )
@@ -68,13 +75,13 @@ class DreamStream(Policy):
             return []
 
         try:
-            yield from self._schedule(runtime, calls, upload, predict, sent)
+            yield from self._schedule(calls, upload, predict, sent)
         finally:
             stopping.set()
             calls.close()
             wire.shutdown()
 
-    def _schedule(self, runtime: Runtime, calls: ExecutionRuntime, upload: Callable, predict: Callable, sent: Event):
+    def _schedule(self, calls: ExecutionRuntime, upload: Callable, predict: Callable, sent: Event):
         delay = DelayEstimate.max(last=5, max_sec=self._max_lead_s).run()
         merge = TrajectoryMerge.after_previous()
         trajectory = prediction = video = None
@@ -83,7 +90,7 @@ class DreamStream(Policy):
         lead_s = 0.0
         obs = yield
         while True:
-            now = runtime.time_ns
+            now = obs[OBS.TIME_NS]
             index = obs[policy_keys.SAMPLE_INDEX]
             update = {}
             if obs.get(policy_keys.REPLAN_NOW):
@@ -103,13 +110,14 @@ class DreamStream(Policy):
                     update = asdict(trajectory, recurse=False)
 
             if (index != last_sample or replan) and video is None and (prediction is None or sent.is_set()):
+                request = OverlayMapping(obs, remove=OBS.TIME_KEYS)
                 remaining_s = 0.0 if trajectory is None else max(0.0, (trajectory.end_ns - now) / 1e9)
                 if prediction is None and (replan or remaining_s <= lead_s):
                     sent.clear()
                     prediction = calls.submit(
                         predict,
                         {
-                            **obs,
+                            **request,
                             dream.START_PREDICTION: True,
                             dream.ROWS_AHEAD: round(remaining_s * dream.FPS),
                             policy_keys.REPLAN_NOW: replan,
@@ -117,6 +125,6 @@ class DreamStream(Policy):
                     )
                     replan = False
                 elif index != last_sample:
-                    video = calls.submit(upload, dict(obs))
+                    video = calls.submit(upload, request)
                 last_sample = index
             obs = yield Step(update, now)

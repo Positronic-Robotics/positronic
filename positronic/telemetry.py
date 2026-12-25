@@ -152,7 +152,7 @@ _provider: 'TracerProvider | None' = None
 # The level of the bound provider. Unbound, a timing sink gets every span.
 _level = Level.STEP
 _anchors: ContextVar[tuple[Span, ...]] = ContextVar('positronic_telemetry_anchors', default=())
-_active_span: ContextVar[Span | None] = ContextVar('positronic_active_span', default=None)
+_active_spans: ContextVar[tuple[tuple[str, Span], ...]] = ContextVar('positronic_active_spans', default=())
 
 
 # The unbound fallback is a PRIVATE no-op, never ``trace.get_tracer``: a host application embedding this code
@@ -337,11 +337,13 @@ def _anchor_context() -> Any:
 def _anchor_parent() -> Any:
     """Use the ambient parent only within an owned trace; otherwise use the explicit anchor."""
     anchors = _anchors.get()
-    parent = anchors[-1] if anchors else _active_span.get()
-    if parent is not None:
-        current = trace.get_current_span().get_span_context()
-        if current.is_valid and current.trace_id == parent.get_span_context().trace_id:
-            return None
+    active = _active_spans.get()
+    if not anchors and not active:
+        return _anchor_context()
+    parent = anchors[-1] if anchors else active[-1][1]
+    current = trace.get_current_span().get_span_context()
+    if current.is_valid and current.trace_id == parent.get_span_context().trace_id:
+        return None
     return _anchor_context()
 
 
@@ -358,6 +360,14 @@ def set_attrs(span: Span, **attrs: Any) -> None:
     nothing."""
     if span.is_recording():
         span.set_attributes(_encode_attrs(attrs))
+
+
+def set_span_attrs(name: str, /, **attrs: Any) -> None:
+    """Stamp the nearest enclosing ``span`` or ``traced`` scope named ``name``, if present."""
+    for scope, span in reversed(_active_spans.get()):
+        if scope == name:
+            set_attrs(span, **attrs)
+            return
 
 
 _timing_sink: ContextVar[Callable[[str, int, int], None] | None] = ContextVar('timing_sink', default=None)
@@ -399,11 +409,11 @@ def _recorded_span(name: str, attrs: dict[str, Any]) -> Iterator[Span]:
         with _tracer().start_as_current_span(
             name, context=_anchor_parent(), attributes=_encode_attrs(attrs)
         ) as current:
-            token = _active_span.set(current)
+            token = _active_spans.set((*_active_spans.get(), (name, current)))
             try:
                 yield current
             finally:
-                _active_span.reset(token)
+                _active_spans.reset(token)
     finally:
         if sink is not None:
             sink(name, started, time.time_ns())

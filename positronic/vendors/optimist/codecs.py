@@ -16,6 +16,7 @@ from PIL import Image
 from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_GRASP_SITE_FRAME, EEFrame
+from positronic.offboard.spec import OnDone
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import AbsolutePositionAction, ChangeEEFrame, Codec, EndCommand
 from positronic.policy.codecs.metadata import ACTION
@@ -164,16 +165,6 @@ class PromptMode(StrEnum):
     TASK_GRAPH = 'task_graph'
     # The decisions of a planner model, through Optimist's planner broker (`planner.py`).
     PLANNER = 'planner'
-
-
-class OnDone(StrEnum):
-    """What a session answers after the task graph or the planner ends the episode."""
-
-    # The row that ends the run.
-    END = 'end'
-    # No new chunk, so the arms hold the last targets until the episode ends by its own rule: a sim scores the episode
-    # at its own end.
-    HOLD = 'hold'
 
 
 def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:

@@ -10,6 +10,7 @@ from positronic.dataset.transforms.episode import EpisodeTransform, map_signals
 from positronic.drivers.roboarm.ik import change_frame
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.policy import training
+from positronic.policy.base import Obs
 
 from .base import Codec, CommandsPathCodec
 
@@ -51,8 +52,9 @@ class ChangeEEFrame(CommandsPathCodec):
     def _moved(self, data: Mapping[str, Any], transform: geom.Transform3D) -> dict[str, Any]:
         return {key: change_frame(data[key], transform) for key in self._keys if key in data}
 
-    def encode(self, data):
-        moved = self._moved(data, self._frame.offset) | super().encode(data)
+    def encode(self, data: Obs) -> Obs:
+        moved = self._moved(data, self._frame.offset)
+        moved.update(super().encode(data))
         return {**data, **moved} if moved else data
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, Any]:
@@ -114,7 +116,7 @@ class ConvertPose(Codec):
         converted = pose * geom.Transform3D(rotation=self._rotation_offset)
         return converted.as_vector(self._output_rotation).astype(np.float32)
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         return {**data, **{key: self._convert(data[key]) for key in self._keys}}
 
     def decode(self, data: Any) -> Any:

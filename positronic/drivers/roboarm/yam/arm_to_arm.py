@@ -6,12 +6,15 @@ proposal that is clear of the space it keeps, so the claims of the two arms neve
 lost or out of order.
 """
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
+from types import ModuleType
 
 import numpy as np
-from scipy.spatial.distance import cdist
+
+from positronic.drivers import vendor_import
 
 
 @dataclass(frozen=True)
@@ -51,82 +54,31 @@ class Claim:
     heard_run: int | None = None  # the run of the other arm in the last message that this arm took
 
 
-def _row_dot(u: np.ndarray, v: np.ndarray) -> np.ndarray:
-    return np.einsum('ij,ij->i', u, v)
+_HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 
 
-def _segment_point_distances(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """The distance of each point to the segment ``a b`` in the same row."""
-    d = b - a
-    dd = _row_dot(d, d)
-    t = np.clip(np.where(dd > 0.0, _row_dot(points - a, d) / np.where(dd > 0.0, dd, 1.0), 0.0), 0.0, 1.0)
-    return np.linalg.norm(points - a - t[:, None] * d, axis=1)
+@functools.cache
+def _sk() -> ModuleType:
+    """The ``shared_kinematics`` module, whose C++ code checks the capsules."""
+    with vendor_import('shared_kinematics', 'the arm-to-arm guard', hint=_HINT):
+        import shared_kinematics  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-
-def _segment_distances(p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.ndarray) -> np.ndarray:
-    """The least distance between each segment ``p0 p1`` and the segment ``q0 q1`` in the same row.
-
-    It is where the two lines pass closest inside both segments, or at an end of one segment. It uses no fixed
-    tolerance, so it holds for short segments too."""
-    d0, d1, r = p1 - p0, q1 - q0, p0 - q0
-    a, e, b = _row_dot(d0, d0), _row_dot(d1, d1), _row_dot(d0, d1)
-    c, f = _row_dot(d0, r), _row_dot(d1, r)
-    denom = a * e - b * b
-    skew = denom > 0.0
-    safe = np.where(skew, denom, 1.0)
-    s = np.clip(np.where(skew, (b * f - c * e) / safe, 0.0), 0.0, 1.0)
-    t = np.clip(np.where(skew, (a * f - b * c) / safe, 0.0), 0.0, 1.0)
-    inside = np.linalg.norm(r + d0 * s[:, None] - d1 * t[:, None], axis=1)
-    ends = (
-        _segment_point_distances(p0, q0, q1),
-        _segment_point_distances(p1, q0, q1),
-        _segment_point_distances(q0, p0, p1),
-        _segment_point_distances(q1, p0, p1),
-    )
-    return np.minimum(inside, np.min(ends, axis=0))
+    return shared_kinematics
 
 
 def touching(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     """For each capsule of ``first``, whether it touches a capsule of ``second``."""
-    touches = np.zeros(len(first), dtype=bool)
-    if len(first) == 0 or len(second) == 0:
-        return touches
-    centers = [(c[:, :3] + c[:, 3:6]) / 2 for c in (first, second)]
-    bounds = [np.linalg.norm(c[:, 3:6] - c[:, :3], axis=1) / 2 + c[:, 6] for c in (first, second)]
-    i, j = np.nonzero(cdist(centers[0], centers[1]) < bounds[0][:, None] + bounds[1][None, :])
-    gaps = _segment_distances(first[i, :3], first[i, 3:6], second[j, :3], second[j, 3:6])
-    touches[i[gaps < first[i, 6] + second[j, 6]]] = True
-    return touches
+    return _sk().capsules_touching(first, second)
 
 
 def overlap(first: np.ndarray, second: np.ndarray) -> bool:
     """Whether a capsule of ``first`` touches a capsule of ``second``."""
-    return bool(np.any(touching(first, second)))
-
-
-def _point_segment_distances(points: np.ndarray, capsules: np.ndarray) -> np.ndarray:
-    """The distance of each point (rows) to the axis of each capsule (columns)."""
-    a, b = capsules[None, :, :3], capsules[None, :, 3:6]
-    d = b - a
-    dd = np.sum(d * d, axis=2)
-    along = np.sum((points[:, None, :] - a) * d, axis=2)
-    t = np.clip(np.where(dd > 0.0, along / np.where(dd > 0.0, dd, 1.0), 0.0), 0.0, 1.0)
-    return np.linalg.norm(points[:, None, :] - a - t[..., None] * d, axis=2)
+    return _sk().capsules_overlap(first, second)
 
 
 def lies_inside(inner: np.ndarray, outer: np.ndarray) -> bool:
     """Whether each capsule of ``inner`` lies inside one capsule of ``outer``."""
-    if len(inner) == 0:
-        return True
-    if len(outer) == 0:
-        return False
-    # The projection on the axis rounds off at about 1e-16 of the coordinates; with equal radii, room is zero.
-    roundoff = 1e-12 * max(np.max(np.abs(inner[:, :6])), np.max(np.abs(outer[:, :6])))
-    room = outer[None, :, 6] - inner[:, 6, None] + roundoff
-    ends_in = (_point_segment_distances(inner[:, :3], outer) <= room) & (
-        _point_segment_distances(inner[:, 3:6], outer) <= room
-    )
-    return bool(np.all(np.any(ends_in, axis=1)))
+    return _sk().capsules_lie_inside(inner, outer)
 
 
 def _overlaps_any(capsules: np.ndarray, others: Sequence[np.ndarray]) -> bool:

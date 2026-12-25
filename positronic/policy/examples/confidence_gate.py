@@ -45,7 +45,7 @@ def main() -> list[Step | None]:
     gate = Selector(Source(BASE, Role.DRIVER, base), Source(MANAGER, Role.HELPER, manager), pick=confidence_gate(0.5))
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(gate)) as run:
-            steps = [run.send({}) for _ in range(3)]
+            steps = [run.send(runtime.start_tick()) for _ in range(3)]
     for step in steps:
         assert step is not None
         print(step.outputs[CONTROL_SOURCE], dict(step.commands))

@@ -10,12 +10,13 @@ from __future__ import annotations
 from collections import Counter
 from typing import Annotated, Any, Self
 
-from platform_client.billing import CreditQuote, RequestBilling
+from platform_client.billing import Charge, CreditQuote, RequestBilling
 from platform_client.boards import BoardRef
 from platform_client.enums import (
     BoardVisibility,
     CameraVantage,
     EndpointKind,
+    Executor,
     KeyStatus,
     OnExhausted,
     Placement,
@@ -23,20 +24,23 @@ from platform_client.enums import (
     ReasonCode,
     RigShape,
     StartPose,
+    StationName,
     SubmissionStatus,
     TeleopOperator,
     Wire,
 )
 from platform_client.eval_plan import Clutter, EndpointAddress, SessionQuery
-from platform_client.ids import ApiKey, OrgSlug, SubmissionId, UserId
+from platform_client.ids import ApiKey, OrgSlug, ReportVersionId, SubmissionId, UserId
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged, slug_of
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    ConfigDict,
     Discriminator,
     Field,
+    SecretStr,
     SerializerFunctionWrapHandler,
     Tag,
     model_serializer,
@@ -265,6 +269,9 @@ class ResolvedTask(BaseModel):
     clutter_objects: list[str] = Field(default_factory=list)
     # The endpoint name each episode runs against, in the order the episodes run.
     episode_order: list[str] = Field(default_factory=list)
+    # The instruction the policy gets in each episode: the `prompt` the plan's task states, else the catalogue task's.
+    # None from a platform that does not state it.
+    instruction: str | None = None
 
     @property
     def episodes(self) -> int:
@@ -305,7 +312,7 @@ class ResolvedPlan(BaseModel):
 
     episodes_total: int = Field(ge=1)
     tasks: list[ResolvedTask] = Field(min_length=1)
-    rig_shape: Slugged[RigShape]
+    rig_shape: RigShape
     credit_quote: CreditQuote | None = None
     dagger: bool = False
     dagger_operator: Slugged[TeleopOperator] | None = None
@@ -392,6 +399,13 @@ class MeResponse(BaseModel):
         return next((limit for limit in self.quota if limit.key == key), None)
 
 
+class UserSettings(BaseModel):
+    """The settings of the caller: the answer of `users.settings.get`, and the body and the answer of
+    `users.settings.set`. `run_emails` says whether the caller gets the emails about the runs that they filed."""
+
+    run_emails: bool
+
+
 class _ReasonBearing(BaseModel):
     """A flat submission row whose `reason_code` is absent unless `status` is `errored`."""
 
@@ -409,7 +423,8 @@ class SubmissionCreateResponse(_ReasonBearing):
     """`submissions.create` — covers a fresh create, an idempotent replay, and an unpullable image.
 
     An unpullable image is a caller fault: the submission is terminal and charged, so it comes
-    back `errored` with a `reason_code` rather than as an error envelope.
+    back `errored` with a `reason_code` rather than as an error envelope. `console_url` is the address of
+    the run on the console, and is absent where the platform gives none.
     """
 
     submission_id: SubmissionId
@@ -417,6 +432,62 @@ class SubmissionCreateResponse(_ReasonBearing):
     # A rig plan as it will run. None on a plan the simulator runs, which names an eval.
     resolved: ResolvedPlan | None = None
     billing: RequestBilling | None = None
+    console_url: str | None = None
+
+
+class Success(BaseModel):
+    """The episodes that a verdict decided, and the ones that it calls a success. `provisional` is true for a run
+    that is not done: more verdicts come, and a label can change one."""
+
+    succeeded: int = Field(ge=0)
+    judged: int = Field(ge=0)
+    provisional: bool
+
+    @property
+    def rate(self) -> float | None:
+        return self.succeeded / self.judged if self.judged else None
+
+
+class Change(BaseModel):
+    """The success rate of a run minus the success rate of `reference`, in percentage points. `reference` is the
+    newest earlier plan that the current report of the run compares with, and that has a judged episode. `alias`
+    and `received_at` name it as its submitter knows it."""
+
+    reference: SubmissionId
+    alias: str | None
+    received_at: AwareDatetime
+    points: float
+
+
+class ReportVersion(BaseModel):
+    """One delivered report of a rig plan: the first report, or a correction. `current` marks the report that the
+    `report` link of the row opens.
+
+    `id` is the `version` that `submissions.report` takes. `console_url` is the address of the report on the console.
+    `link` opens the page of this one report, and is absent once the page expired. `what_changed` says what a
+    correction changed against the report before it, and is absent on the first report. A platform that does not send
+    these fields leaves each one absent.
+    """
+
+    id: ReportVersionId | None = None
+    delivered_at: AwareDatetime
+    current: bool
+    console_url: str | None = None
+    link: ReportLink | None = None
+    what_changed: str | None = None
+
+
+class Phase(BaseModel):
+    """What a run does now, or what it waits for.
+
+    `name` is `preparing`, `queued`, `starting`, `running`, `waiting_to_resume`, `awaiting_labels`, `scoring`,
+    `awaiting_report` or `done`. A platform can add a name. `queue_position` is the place in the queue of a run that
+    waits for one. `awaiting_label` counts the episodes that wait for their label.
+    """
+
+    name: str
+    queue_position: int | None = None
+    awaiting_label: int | None = None
 
 
 class SubmissionListRow(_ReasonBearing):
@@ -424,6 +495,14 @@ class SubmissionListRow(_ReasonBearing):
 
     `eval` is the name the catalogue expanded, and is absent on a run that stated its own tasks.
     `estimated_end_at` is the platform's estimate of `ended_at`; each time is absent until it is known.
+
+    `kind` names what runs it. `reason` is the text that names why a run failed or what a blocked run waits on.
+    `success` is absent until a verdict can decide an episode. `change` is absent where the run has no report, or its
+    report compares with no plan. `report` and `replay` are the links of a finished run. `report_versions` lists the
+    delivered reports of a rig plan, oldest first. `console_url` is the address of the run on the console. `phase` is
+    absent on a failed, cancelled or blocked run. `filed_by` is the name of the person who filed the run. `charge` is
+    absent on a run that the credit ledger does not hold. A platform that does not send these fields leaves each one
+    absent.
     """
 
     id: SubmissionId
@@ -435,6 +514,17 @@ class SubmissionListRow(_ReasonBearing):
     started_at: AwareDatetime | None = None
     ended_at: AwareDatetime | None = None
     estimated_end_at: AwareDatetime | None = None
+    kind: Slugged[Executor] | None = None
+    reason: str | None = None
+    success: Success | None = None
+    change: Change | None = None
+    report: ReportLink | None = None
+    replay: ReplayLink | None = None
+    report_versions: list[ReportVersion] = Field(default_factory=list)
+    console_url: str | None = None
+    phase: Phase | None = None
+    filed_by: str | None = None
+    charge: Charge | None = None
 
 
 class SubmissionListResponse(BaseModel):
@@ -478,6 +568,8 @@ class EvalView(BaseModel):
 EVALS_FIELD, EVAL_FIELD = 'evals', 'eval'
 # The fields of a finished view that hold its results, named for the same reason.
 OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD = 'outcome', 'report', 'replay'
+# The field of every view that holds its row of `submissions.list`, named for the same reason.
+SUMMARY_FIELD = 'summary'
 # The fields of an `EvalView` that a platform with no `evals` sends on the view itself.
 _PER_EVAL_FIELDS = frozenset(EvalView.model_fields) - {EVAL_FIELD, STATUS_FIELD}
 
@@ -491,6 +583,9 @@ class _TaggedView(BaseModel):
     read the first entry, and so do `scores` and `artifacts` where a variant has them. They are not serialized. A
     payload with no `evals` comes from an older platform: its `episodes`, `runs`, `scores` and `artifacts` make the
     one entry.
+
+    `summary` is the row of the submission that `submissions.list` gives. It is absent in a payload from a platform
+    that does not send it.
     """
 
     status: Slugged[SubmissionStatus]
@@ -499,6 +594,9 @@ class _TaggedView(BaseModel):
     resolved: ResolvedPlan | None = None
     # The failed run whose remaining trials this run takes (`EvalPlan.resumes`).
     resumes: SubmissionId | None = None
+    # The one station that runs the plan. None where the platform names no one station for this run.
+    station: StationName | None = None
+    summary: SubmissionListRow | None = None
 
     @model_validator(mode='before')
     @classmethod
@@ -645,11 +743,54 @@ SubmissionView = Annotated[
 ]
 
 
+class SubmissionEpisode(BaseModel):
+    """One episode of a run. `number` is its place from 1 in its `eval`, or in the rig plan, where `eval` is None.
+
+    `outcome` is `success`, `failure`, `timeout` or `safety` where the episode judges the policy, `error` for a fault of
+    the system, `discarded` where its setup or its task was invalid, and `unlabeled` while it waits for its label. It is
+    None for an episode that did not run, or whose attempt does not count. A platform can add an outcome. `replay` is
+    the page of this one episode, and `console_url` is the address of the episode on the console.
+    """
+
+    eval: EvalRef | None = None
+    number: int = Field(ge=1)
+    task: str
+    endpoint: str
+    outcome: str | None = None
+    duration_s: float | None = None
+    replay: ReplayLink | None = None
+    console_url: str | None = None
+
+
+class SubmissionEpisodesResponse(BaseModel):
+    """`submissions.episodes` — every episode of a run, in the order of the plan."""
+
+    episodes: list[SubmissionEpisode] = Field(default_factory=list)
+
+
+class ReplayGrant(BaseModel):
+    """`submissions.replay` — the address of a private replay page, and the grant that opens each file of that replay
+    until `grant_expires_at`. The grant is a credential: no dump, repr or validation error shows it."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    url: str
+    grant: SecretStr
+    grant_expires_at: AwareDatetime
+
+
 class CancelResponse(BaseModel):
     """`submissions.cancel`. `refunded` is false once the run started — started work is charged."""
 
     status: Slugged[SubmissionStatus]
     refunded: bool
+
+
+class StationResponse(BaseModel):  # NOLINT(dup_struct): an answer can gain a field, and StationRequest refuses one
+    """`submissions.station` — the station that the plan is set to after the call."""
+
+    id: SubmissionId
+    station: StationName
 
 
 class DataBackedReplayLink(BaseModel):

@@ -93,6 +93,7 @@ Defaults are experimental bounds for supervised testing:
 | `camera_keys` | `image.wrist`, `image.exterior` |
 | `camera_mounts` | none |
 | `arms` / `min_hand_distance` / `max_tracking_error` | `ONE_ARM` (one arm with no name) / 0.1 m / 0.005 m |
+| `control_mode` | none: the arm runs its native law |
 | `image_size` | 640 pixels on the longest edge; aspect ratio preserved |
 | `image_horizon` | Frames of the most recent 3 observations |
 | `images` | `always` |
@@ -104,6 +105,14 @@ Set, for example, `--policy.motion.max_translation=0.02` or `--policy.images=on_
 ```bash
 '--policy.camera_mounts=[{"camera": "image.wrist", "position_m": [-0.074, 0.031, -0.126], "view": [0.313, 0.008, 0.95], "image_up": [-0.95, -0.016, 0.313]}]'
 ```
+
+`--policy.control_mode` sets the control mode of every arm command. The native law of a Franka is a stiff position servo, and the workspace guard gives it no allowance to press into a surface. For contact with a table, as when the hand picks up a flat object, run the Franka under the DROID impedance:
+
+```bash
+--policy.control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE
+```
+
+An arm that runs only its native law refuses a command with a control mode.
 
 A path plays its waypoints in order, with no observation between them. Translation is linear and rotation follows the shortest spherical interpolation. The first segment starts from the latest measured pose, and each later segment from the previous bounded waypoint. Oversized translation and rotation are clamped independently to the per-segment limits, preserving the translation direction and shortest rotation path. A waypoint sets its gripper at the start of its segment. When the gripper changes, the hand holds still at the waypoint for `motion.grip_hold`. The processor waits one sampling period after the final command before requesting the next decision. The tool result and recorded acceptance contain the bounded waypoints, whether any was clamped, and the trajectory duration including that final period. The next observation reports the final waypoint as `previous_target` alongside the measured state; scheduling a path does not confirm arrival. Malformed tool arguments still require correction. The driver performs inverse kinematics and enforces its own joint constraints. These bounds are not collision detection or contact-force limits.
 
@@ -142,9 +151,9 @@ uv run --locked positronic eval run --eval=.sim.positronic.stack_cubes --eval.ti
   --policy.infer_timeout=600 --output_dir=~/datasets/llm-policy/remote
 ```
 
-Each session has its own conversation, and the end of the session drops it. One inference call is one decision, and it includes all corrections and pictures. A decision makes at most `max_invalid` API calls with `images=always`, and `(cameras + 1) × max_invalid` with `images=on_demand`, each up to `timeout` seconds. `--decision_timeout` (360 s by default) stops a decision before its next call, so one decision takes at most `decision_timeout + timeout` seconds: 480 s by default. Set the client's `--policy.infer_timeout` above that: 600 s here. The server sees a dropped client only when it sends the answer, so a reconnect during a decision waits for the dropped decision first, up to twice that bound. A decision that raises or passes its deadline fails the session, and every later call of that session fails. A path answers one part per call: its first segment, then each later segment and gripper hold. A call for a later part makes no model call. The client plays each part at `motion.fps` with the local cadence, and asks for the next part when it ends, so each waypoint and each gripper hold reaches the robot. Between two parts the hand holds still for one round trip. A path starts from the pose in the request, not from the pose when the answer arrives. `done` and call-budget exhaustion answer with the `end` field, and the episode records `eval.policy_end`.
+Each session has its own conversation, and the end of the session drops it. One inference call is one decision, and it includes all corrections and pictures. A decision makes at most `max_invalid` API calls with `images=always`, and `(cameras + 1) × max_invalid` with `images=on_demand`, each up to `timeout` seconds. `--decision_timeout` (360 s by default) stops a decision before its next call, so one decision takes at most `decision_timeout + timeout` seconds: 480 s by default. Set the client's `--policy.infer_timeout` above that: 600 s here. The server sees a dropped client only when it sends the answer, so the dropped decision runs to its end beside the session of the reconnect. A decision that raises or passes its deadline fails the session, and every later call of that session fails. A path answers one part per call: its first segment, then each later segment and gripper hold. A call for a later part makes no model call. The client plays each part at `motion.fps` with the local cadence, and asks for the next part when it ends, so each waypoint and each gripper hold reaches the robot. Between two parts the hand holds still for one round trip. A path starts from the pose in the request, not from the pose when the answer arrives. `done` and call-budget exhaustion answer with the `end` field, and the episode records `eval.policy_end`.
 
-The server runs one call at a time, so concurrent episodes wait for each other. Declare a platform endpoint for it with `max_concurrent_sessions: 1`, and start one server process for each parallel episode. The server runs no warmup inference, because each call to the provider is paid.
+Each session runs its calls on a thread of its own, so the sessions of concurrent episodes do not wait for each other. One server process serves all parallel episodes. The provider's rate limit and the CPU and memory of the host set how many it can serve. In a platform endpoint, set `max_concurrent_sessions` to that number. The server runs no warmup inference, because each call to the provider is paid.
 
 ### Find the transcript of a remote episode
 

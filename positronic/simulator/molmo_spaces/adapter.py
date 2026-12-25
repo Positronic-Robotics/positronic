@@ -135,15 +135,14 @@ class MolmoAdapter(WireCommandAdapter):
             )
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
-        grasp_pose = geom.Transform3D(
-            raw_obs[protocol.OBS_EEF_POS], geom.Rotation.from_quat(raw_obs[protocol.OBS_EEF_QUAT])
-        )
-        ee_pose = self._measure(grasp_pose, raw_obs[protocol.OBS_JOINT_POS])
+        observed = protocol.ArmObs.decode(raw_obs)
+        grasp_pose = geom.Transform3D(observed.eef_pos, geom.Rotation.from_quat(observed.eef_quat))
+        ee_pose = self._measure(grasp_pose, observed.joint_pos)
         state = MujocoFrankaState()
-        state.encode(raw_obs[protocol.OBS_JOINT_POS], raw_obs[protocol.OBS_JOINT_VEL], ee_pose)
-        if raw_obs[protocol.OBS_ARM_ERROR]:
+        state.encode(observed.joint_pos, observed.joint_vel, ee_pose)
+        if observed.arm_error:
             state.set_status(RobotStatus.ERROR)
-        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: float(raw_obs[protocol.OBS_GRIP])}
+        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: observed.grip}
         if self._cameras is None:
             raise RuntimeError('a MolmoSpaces adapter maps observations only after a reset token')
         for logical, candidates in self._cameras.items():
@@ -155,4 +154,9 @@ class MolmoAdapter(WireCommandAdapter):
         return {name: raw_obs[name] for name in (mapping.OBS_SIM_STATE, mapping.OBS_TASK_METRICS)}
 
     def terminal(self, result: dict[str, Any]) -> dict[str, Any] | None:
-        return {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])} if result[protocol.FRAME_DONE] else None
+        if not result[protocol.FRAME_DONE]:
+            return None
+        payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
+        if protocol.FRAME_FAULT in result:
+            payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
+        return payload

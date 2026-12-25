@@ -10,7 +10,7 @@ from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.dataset_viewer.web_app import app_state_restored, configure_tables
-from positronic.drivers.recording import HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_WORLD, REQUESTED_JOINTS
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 
@@ -145,6 +145,34 @@ def test_analysis_derives_duration_and_rates_on_the_recording_clock(timelines):
     assert analysis._effective_duration(eval_keys.DURATION, episode) == 10
     table = analysis.checkpoint_table()
     assert table.group_fn([episode])['UPH'] == 720
+
+
+@pytest.mark.parametrize(
+    ('signal', 'seconds'),
+    [(REQUESTED_JOINTS, [8, 9]), (keys.arm_signal(REQUESTED_JOINTS, 'left'), [10]), (REQUESTED_JOINTS, [11])],
+)
+def test_a_late_joint_request_keeps_its_receipt_time_without_changing_throughput(
+    signal: str, seconds: list[int]
+) -> None:
+    received = [s * 1_000_000_000 for s in seconds]
+    episode = EpisodeContainer({
+        keys.JOINTS: DummySignal([0, 10_000_000_000], [0, 1], timelines=(HARNESS_WORLD,)),
+        keys.GRIP: DummySignal([-1_000_000_000, 9_000_000_000], [1, 0], timelines=(HARNESS_WORLD,)),
+        signal: DummySignal(received, seconds, timelines=(HARNESS_WORLD,)),
+        'eval.successful_items': 2,
+        'eval.total_items': 3,
+        'checkpoint': 'test',
+        'model': 'test',
+    })
+    assert analysis.unified_uph(episode) == 720
+    assert analysis.uph(episode) == 720
+    assert analysis.phail_uph(episode) == 720
+    assert analysis._baseline_uph(episode, items=2) == 720
+    assert analysis._effective_duration(eval_keys.DURATION, episode) == 10
+    row = analysis.checkpoint_table().group_fn([episode])
+    assert row['UPH'] == 720 and row['MTBF'] == 10
+    assert list(episode[signal].timestamps(HARNESS_WORLD)) == received
+    assert episode.bounds(HARNESS_WORLD).start == received[0]
 
 
 @pytest.mark.parametrize('timeline', [HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME])
