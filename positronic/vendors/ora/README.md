@@ -50,7 +50,7 @@ kinematics. An arm that Ora's kinematics finds still in a chunk keeps the joints
 A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`.
 Each command sets a default.
 
-| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done | Stalled arm |
+| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done | Stalled arm or fast base turn |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `abc_sim` | 450x600, 450x600, 450x600 | 600x450 | 0.75 m | 0.3 | Ora's sim preset: text 0.0, actions 0.05 | hold | plays on |
 | `yam` | 320x512 (top rows), 200x320, 200x320 | 640x480 | 0.75 m | 0.3 | Ora's real preset: text 0.1, actions 0.6 | end | ends the run |
@@ -92,6 +92,11 @@ renders ABC's own cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X
   the measured joints of both arms and the last grip targets, with `end` set to `give_up`. So the arm does not push on
   against an obstacle. Each later request gets the same row. An arm that a guard of the rig keeps away from Ora's
   targets stalls in the same way.
+- When a chunk turns the base joint of an arm too fast on a real rig, the server stops the run too, and no row of that
+  chunk plays. Too fast is more than 1.57 rad/s (90 degrees/s) over 0.5 s of playback, which
+  `--model.base_speed_rad_s` and `--model.base_speed_seconds` set. An arm that Ora moves over its own base folds and
+  turns in this way, and it follows its targets, so it does not stall. The reply is a row that holds the last targets
+  of both arms, with `end` set to `give_up`, and each later request gets the same row.
 - The end of the session closes the Ora episode, if Ora has not closed it, and the kinematics session.
 
 ## Timing

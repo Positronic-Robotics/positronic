@@ -88,15 +88,15 @@ class OnDone(StrEnum):
 @dataclass(frozen=True)
 class Rig:
     """An Ora rig: the views of the top, left wrist and right wrist cameras, the largest frame (width, height) that the
-    client sends, the kinematics, the decode settings, the answer after Ora's done, and whether a stalled arm
-    stops the run."""
+    client sends, the kinematics, the decode settings, the answer after Ora's done, and whether the server
+    stops the run of an arm that stalls or turns its base too fast."""
 
     views: tuple[View, View, View]
     upload_size: tuple[int, int]
     kinematics: RigKinematics
     sampling: Sampling
     on_done: OnDone
-    stops_on_stall: bool
+    stops_arms: bool
 
 
 class RigName(StrEnum):
@@ -123,7 +123,7 @@ RIGS = {
         kinematics=YAM_KINEMATICS,
         sampling=SIM_SAMPLING,
         on_done=OnDone.HOLD,
-        stops_on_stall=False,
+        stops_arms=False,
     ),
     RigName.YAM: Rig(
         views=(View((320, 512), Alignment.TOP), View((200, 320)), View((200, 320))),
@@ -131,7 +131,7 @@ RIGS = {
         kinematics=YAM_KINEMATICS,
         sampling=REAL_SAMPLING,
         on_done=OnDone.END,
-        stops_on_stall=True,
+        stops_arms=True,
     ),
     RigName.YAM_BOX: Rig(
         views=(View((720, 1280), crop=(160, 180, 960, 540)), View((720, 1280), zoom=0.5), View((720, 1280), zoom=0.5)),
@@ -141,7 +141,7 @@ RIGS = {
         ),
         sampling=REAL_SAMPLING,
         on_done=OnDone.END,
-        stops_on_stall=True,
+        stops_arms=True,
     ),
 }
 

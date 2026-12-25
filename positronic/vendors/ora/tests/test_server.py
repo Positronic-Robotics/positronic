@@ -357,6 +357,39 @@ def test_a_server_with_wider_stall_limits_plays_on(start_server, checkout, setti
     assert set(_ends(replies)) == {None}
 
 
+# The stand-in's kinematics turns each joint by 0.01 rad per row, which is 0.3 rad/s at 30 Hz.
+SLOW_BASE = {'base_speed_rad_s': 0.25, 'base_speed_seconds': 0.5}
+
+
+def test_a_chunk_that_turns_a_base_too_fast_gives_up_the_run_and_holds_the_last_targets(start_server, checkout):
+    with _model(OraStandIn(), checkout, **SLOW_BASE) as model:
+        _, replies = _session(start_server, model, [_obs(640, 480)] * 5, query='rig=yam')
+
+    # The limit is 0.125 rad in 0.5 s. Two chunks turn 0.1 rad, and the third passes the limit.
+    assert _ends(replies) == [None, None, 'give_up', 'give_up', 'give_up']
+    last = replies[1][-1]
+    for reply in replies[2:]:
+        (row,) = reply
+        for arm in keys.BIMANUAL_ARMS:
+            np.testing.assert_allclose(_arm(row, arm)[0], _arm(last, arm)[0])
+            assert _arm(row, arm)[1] == pytest.approx(_arm(last, arm)[1])
+
+
+def test_a_dropped_plan_starts_the_base_turn_again(start_server, checkout):
+    observations = [_obs(640, 480), _obs(640, 480), _obs(640, 480, **{policy_keys.REPLAN_NOW: True}), _obs(640, 480)]
+    with _model(OraStandIn(), checkout, **SLOW_BASE) as model:
+        _, replies = _session(start_server, model, observations, query='rig=yam')
+
+    assert set(_ends(replies)) == {None}
+
+
+def test_the_abc_sim_rig_never_stops_a_fast_base_turn(start_server, checkout):
+    with _model(OraStandIn(), checkout, **SLOW_BASE) as model:
+        _, replies = _session(start_server, model, [_obs()] * 5)
+
+    assert set(_ends(replies)) == {None}
+
+
 def test_a_gripper_that_an_object_holds_open_does_not_stop_the_run(start_server, checkout):
     # The stand-in closes the left gripper, and the measured gripper stays open.
     with _model(OraStandIn(), checkout) as model:
