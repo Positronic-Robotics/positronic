@@ -35,6 +35,7 @@ from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.codecs import UnpackSamples
 from positronic.policy.episode_log import ARRAY_KINDS
 from positronic.policy.executor import check_synchronous_inference
 from positronic.policy.keys import ACTION_FPS, END, OBS, PlanLog
@@ -444,6 +445,7 @@ class TrajectoryPlayer(Policy):
         )
 
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+        unpack = UnpackSamples()
         plan: deque[TrajectoryPlayer._Waypoint] = deque()
         current_wp: TrajectoryPlayer._Waypoint | None = None
         inner_resume_at_ns = 0
@@ -453,7 +455,7 @@ class TrajectoryPlayer(Policy):
         while True:
             now_ns = obs[OBS.TIME_NS]
             planned = None
-            if not recovering and self._need_recover(obs):
+            if not recovering and self._need_recover(unpack.encode(obs)):
                 plan.clear()
                 current_wp = None
                 inner_resume_at_ns = now_ns

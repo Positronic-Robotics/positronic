@@ -15,7 +15,7 @@ from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -26,6 +26,7 @@ from positronic.policy.codecs import (
     SplitActionChunk,
     StateObservationCodec,
     TransformImages,
+    UnpackSamples,
 )
 from positronic.policy.codecs.base import CommandsPathCodec
 from positronic.policy.codecs.image import image_observation
@@ -43,6 +44,11 @@ from positronic.utils.lazy import OverlayMapping
 
 BIMANUAL_JOINTS_ACTION = 'bimanual_joints_action'
 BIMANUAL_CARTESIAN_ACTION = 'bimanual_cartesian_action'
+
+
+def value_only_stack(stack: Processor) -> Processor:
+    """Published v2 and v3 client stacks consume signal values, not timestamped samples."""
+    return Sequential(UnpackSamples(), stack)
 
 
 class _PackedArmActionsV1(CommandsPathCodec):

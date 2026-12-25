@@ -102,25 +102,9 @@ than silently moving a resize past a processor that might read the images.
 
 ### Signal samples
 
-Carry timing with the value it describes. Use a policy-level `Sample`, not a mutable timestamp on the
-runtime or a second mapping that must follow every field selection and rename. The proposed interface is:
-
-```python
-from __future__ import annotations
-
-from collections.abc import Callable
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class Sample[T]:
-    value: T
-    emitted_ns: int | None
-    received_ns: int | None
-
-    def map[U](self, transform: Callable[[T], U]) -> Sample[U]:
-        return Sample(transform(self.value), self.emitted_ns, self.received_ns)
-```
+Carry timing with the value it describes. [Sample](../base.py) holds `value`, `emitted_ns` and `received_ns`.
+The [harness](../harness.py) gives fields of one message the same stamps and reuses their samples until
+another delivery. The recorder still gets plain values and all original timelines.
 
 > Do not invent timestamps. An ordinary value is a valid input.
 
@@ -144,8 +128,16 @@ different clock; it is not the emission time.
 
 `frame.map(resize)` transforms the value and preserves both stamps. Selecting or renaming a field moves
 its sample intact. Combining independent samples does not imply a single timestamp for the result.
-An unpacking codec can expose `sample.value` and pass plain values through unchanged. Place it outside an
-existing policy or immediately before a model that only consumes values. Neither has to understand `Sample`.
+[UnpackSamples](../codecs/observation.py) exposes `sample.value` on access and passes plain fields through.
+Place it before a policy or model that consumes values. A guard can read this view while forwarding the
+original samples to its child.
+
+> Adapt a published contract where it enters the system, not throughout the new implementation.
+
+[Compatibility](../compatibility.py) puts `UnpackSamples` before a server-declared v2/v3 client stack, not
+before every local policy. When a server first needs samples on the client, introduce an explicitly opt-in,
+experimental stack declaration that older clients reject. Keep it out of `latest` and require matching builds
+while its semantics evolve. A client-side change alone needs no new inference messages.
 
 ### Measuring observation age
 
@@ -335,8 +327,9 @@ removing the `Runtime` argument. Keep the public signature change separate from 
 
 1. **Decision clock.** Supply `OBS.TIME_NS` and `OBS.TICK` at the outer boundary, including replay. Test same-time
    resumptions, sibling calls and the reuse of an older periodic sample.
-2. **Signal samples.** Introduce `Sample`, `Sample.map` and the unpacking codec. Move observation-age
-   measurement off `Runtime.observed_ns`. Verify the metric with controlled frame and worker times.
+2. **Signal samples.** Introduce `Sample`, `Sample.map` and the unpacking codec. In a separate PR, migrate
+   replay and move observation-age measurement off `Runtime.observed_ns`. Verify the metric with controlled
+   frame and worker times.
 3. **Run lifecycle and requirements.** Extract generator priming and closure from `Runtime.start`. Try the
    initial yield for requirements. Combine child needs and frames before the first observation, including
    requirements learned during a remote handshake. Account for recording needs separately.

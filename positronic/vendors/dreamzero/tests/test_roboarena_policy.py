@@ -22,6 +22,7 @@ from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.eval import InferenceCharge
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import RoboarenaClient
+from positronic.policy.base import Sample
 from positronic.policy.codecs import ACTION
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
@@ -494,7 +495,8 @@ class StopRun(Exception):
 class TestTheStack:
     def test_the_rig_s_own_observation_reaches_the_wire_as_that_server_requires_it(self):
         client = FakeClient(np.zeros((32, 8), dtype=np.float32))
-        one_inference(client, rig_observation())
+        obs = rig_observation()
+        one_inference(client, {name: value if name == rig.TASK else Sample(value, 0, 0) for name, value in obs.items()})
 
         sent = client.sent[0]
         assert set(sent) == REQUIRED

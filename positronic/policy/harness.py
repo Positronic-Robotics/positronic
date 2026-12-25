@@ -38,7 +38,7 @@ from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import Embodiment, InferenceCharge, Task, only_keep_written_signals
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
+from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
@@ -872,6 +872,9 @@ class Harness(pimm.ControlSystem):
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
                     values = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
+                    received_ns = message.time.get(RECEIVED_WORLD if self._embodiment.simulated else RECEIVED_WALL)
+                    if emitted_ns is not None or received_ns is not None:
+                        values = {key: Sample(value, emitted_ns, received_ns) for key, value in values.items()}
                     if keys.camera_of(name) is not None:
                         self._number_camera_outputs(values)
                     if is_frame and emitted_ns is not None:
@@ -884,7 +887,8 @@ class Harness(pimm.ControlSystem):
 
     def read_obs(self, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
         """Read sensors, reusing each signal's serialized fields until a new message arrives. Leave out every pose
-        in ``withheld_poses``.
+        in ``withheld_poses``. Timestamped signal fields are ``Sample`` instances. The task, statics and camera
+        delivery numbers remain plain values.
 
         Copy updated arrays because devices may reuse their buffers while inference still reads them.
         Return ``None`` if a required signal has no message, or after the episode read a fault of ``_ENDING_FAULTS``.

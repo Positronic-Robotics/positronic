@@ -2873,6 +2873,7 @@ def test_bare_commands_cross_the_wire_as_typed_commands(start_server, make_mock_
         telemetry_keys.SPAN_POLICY_SUBMIT,
         'inference_schedule',
         'trajectory_player',
+        'unpack_samples',
         'sequential',
         'remote_policy',
     ):

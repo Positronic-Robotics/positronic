@@ -62,8 +62,8 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Step
-from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields
+from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Sample, Step
+from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields, UnpackSamples
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
@@ -98,9 +98,10 @@ class StubPolicy(Policy):
         self.observations = []
 
     def run(self, runtime) -> PolicyRun:
+        unpack = UnpackSamples()
         obs = yield
         while True:
-            self.observations.append(obs)
+            self.observations.append(unpack.encode(obs))
             obs = yield Step(
                 {keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}, obs[OBS.TIME_NS] + 100_000_000
             )
@@ -128,7 +129,7 @@ class RemoteStubPolicy(StubPolicy):
         answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
         reply = Mock(return_value=Reply(answer, b''))
         session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
-        return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(
+        return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), UnpackSamples()).run(
             runtime,
             lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False).reply.result),
         )
@@ -230,7 +231,7 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     assert set(first) == {keys.WRIST_IMAGE, POSITION, keys.DESCRIPTOR, delivery, *OBS.TIME_KEYS}
     assert first[OBS.TIME_NS] == first[OBS.TICK] == 0
     assert first[keys.DESCRIPTOR] == 'test'
-    np.testing.assert_array_equal(first[keys.WRIST_IMAGE], [1, 2])
+    np.testing.assert_array_equal(first[keys.WRIST_IMAGE].value, [1, 2])
     assert all(serializer.call_count == 1 for serializer in serializers.values())
 
     step()
@@ -240,7 +241,7 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     emitters[keys.WRIST_IMAGE].emit(frame)
     step()
     repeated = calls[-1]
-    np.testing.assert_array_equal(repeated[keys.WRIST_IMAGE], first[keys.WRIST_IMAGE])
+    np.testing.assert_array_equal(repeated[keys.WRIST_IMAGE].value, first[keys.WRIST_IMAGE].value)
     assert repeated[delivery] > first[delivery]
 
     frame[:] = [4, 5]
@@ -248,9 +249,9 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     step()
     current = calls[-1]
     assert current[OBS.TIME_NS] == current[OBS.TICK] == 0
-    assert current[POSITION] == 3
-    np.testing.assert_array_equal(current[keys.WRIST_IMAGE], [4, 5])
-    np.testing.assert_array_equal(first[keys.WRIST_IMAGE], [1, 2])
+    assert current[POSITION] == Sample(3, 0, 0)
+    np.testing.assert_array_equal(current[keys.WRIST_IMAGE].value, [4, 5])
+    np.testing.assert_array_equal(first[keys.WRIST_IMAGE].value, [1, 2])
     assert serializers[keys.WRIST_IMAGE].call_count == 3
     assert serializers[POSITION].call_count == 1
 
@@ -262,6 +263,49 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     assert calls[-1][keys.WRIST_IMAGE] is current[keys.WRIST_IMAGE]
     assert serializers[keys.WRIST_IMAGE].call_count == 3
     assert serializers[POSITION].call_count == 1
+
+
+def test_policy_gets_the_message_times_across_reads_and_serialized_fields(observed_harness: tuple):
+    world, _, emitters, _, calls, step = observed_harness
+    clock = cast(VirtualClock, world.clock)
+    emitters[keys.WRIST_IMAGE].emit(np.array([1]))
+    clock.advance_to_ns(15)
+    emitters[POSITION].emit({'': 2, '.extra': 3})
+    clock.advance_to_ns(23)
+    step()
+    first = calls[-1]
+    assert first[OBS.TIME_NS] == 23
+    frame = first[keys.WRIST_IMAGE]
+    assert (frame.emitted_ns, frame.received_ns) == (0, 23)
+    assert first[POSITION] == Sample(2, 15, 23)
+    assert first[POSITION + '.extra'] == Sample(3, 15, 23)
+    assert first[keys.DESCRIPTOR] == 'test'
+    assert isinstance(first[keys.camera_delivery(keys.WRIST_IMAGE)], int)
+
+    clock.advance_to_ns(41)
+    emitters[POSITION].emit(4)
+    step()
+    second = calls[-1]
+    assert second[OBS.TIME_NS] == 41
+    assert second[keys.WRIST_IMAGE] is frame
+    assert second[POSITION] == Sample(4, 41, 41)
+    assert first[POSITION] == Sample(2, 15, 23)
+
+
+@pytest.mark.parametrize('simulated', [True, False])
+def test_read_obs_uses_only_the_episode_clock_and_leaves_unstamped_fields_plain(
+    observed_harness: tuple, simulated: bool
+):
+    _, harness, _, _, _, _ = observed_harness
+    harness._embodiment = replace(harness._embodiment, simulated=simulated)
+    stamp = pimm.Time(**{EMITTED_WORLD: 15, RECEIVED_WALL: 123})
+    harness.observations[POSITION] = Mock(read=Mock(return_value=pimm.Message(7, stamp)))
+    capture_only = pimm.Time(**{CAPTURE_TIME: 1234})
+    harness.observations[keys.WRIST_IMAGE] = Mock(read=Mock(return_value=pimm.Message(8, capture_only)))
+    obs = harness.read_obs(frozenset(), {})
+    assert obs is not None
+    assert obs[POSITION] == (Sample(7, 15, None) if simulated else Sample(7, None, 123))
+    assert obs[keys.WRIST_IMAGE] == 8
 
 
 def test_stamping_the_decision_does_not_read_an_unused_image(observed_harness: tuple, monkeypatch: pytest.MonkeyPatch):
@@ -292,14 +336,14 @@ def test_updated_observations_remove_fields_the_serializer_no_longer_returns(obs
     emitters[POSITION].emit({'': 2, '.extra': 3})
     step()
     first = calls[-1]
-    assert first[POSITION + '.extra'] == 3
+    assert first[POSITION + '.extra'].value == 3
 
     emitters[POSITION].emit({'': 4, '.extra': None})
     step()
-    assert calls[-1][POSITION] == 4
+    assert calls[-1][POSITION].value == 4
     assert POSITION + '.extra' not in calls[-1]
-    assert first[POSITION] == 2
-    assert first[POSITION + '.extra'] == 3
+    assert first[POSITION].value == 2
+    assert first[POSITION + '.extra'].value == 3
 
     emitters[POSITION].emit(None)
     step()
@@ -470,7 +514,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
                 obs = yield
                 while True:
                     observations.append(obs)
-                    obs = yield Step({MOTOR: int(obs[POSITION][0])}, obs[OBS.TIME_NS] + 100_000_000)
+                    obs = yield Step({MOTOR: int(obs[POSITION].value[0])}, obs[OBS.TIME_NS] + 100_000_000)
             finally:
                 closed.append(True)
 
@@ -502,7 +546,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     second = h.caller(Rollout(Task('second', None), Observe(), h.dataset))
     next(h.loop)
     assert h.serializer.call_count == 2
-    assert [obs[POSITION][0] for obs in observations] == [1, 2]
+    assert [obs[POSITION].value[0] for obs in observations] == [1, 2]
     assert h.commands.values == [(0, 1), (12_000_000, 2)]
     assert not second.done()
 
@@ -711,7 +755,7 @@ class Positions(Policy):
         try:
             obs = yield
             while True:
-                self.seen.append(obs[POSITION])
+                self.seen.append(obs[POSITION].value)
                 self.observations.append(obs)
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
         finally:
@@ -1168,7 +1212,7 @@ def test_simulated_act_cadence_and_uncharged_boundaries(delay, prepare):
     class CompletePolicy(Policy):
         def run(self, runtime):
             def infer(obs):
-                requests.append((world.clock.now_ns(), obs[POSITION]))
+                requests.append((world.clock.now_ns(), obs[POSITION].value))
                 time.sleep(delay)
                 return [{MOTOR: i} for i in range(1, 51)]
 
@@ -2498,7 +2542,7 @@ def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamp
     names = (keys.EXTERIOR_IMAGE, *(keys.camera_output(keys.EXTERIOR_IMAGE, output) for output in outputs))
     for obs in policy.observations:
         assert len({obs[keys.camera_delivery(name)] for name in names}) == 1
-    grabs = [[obs[name] for name in names] for obs in policy.observations]
+    grabs = [[obs[name].value for name in names] for obs in policy.observations]
     layout = [((2, 4, 3), np.uint8), ((1, 2, 3), np.uint8), ((3,), np.uint16)]
     assert [[(array.shape, array.dtype) for array in grab] for grab in grabs] == [layout] * 4
     assert [[int(array.flat[0]) for array in grab] for grab in grabs] == [[1] * 3, [3] * 3, [3] * 3, [4] * 3]
@@ -2520,7 +2564,7 @@ class KeepsItsArrays(Policy):
         number = np.zeros(1, np.int64)
         obs = yield
         while True:
-            kept = (obs[POSITION], obs[keys.EXTERIOR_IMAGE])
+            kept = (obs[POSITION].value, obs[keys.EXTERIOR_IMAGE].value)
             self.kept.append(kept)
             if self.overwrite:
                 for array in kept:
@@ -3085,7 +3129,7 @@ def test_policy_completion_resets_the_sampling_deadline(episode_harness):
             obs = yield
             answers.append(runtime.submit(release.wait))
             while True:
-                observations.append(obs[POSITION])
+                observations.append(obs[POSITION].value)
                 if answers[0].done():
                     answers[0].result()
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -3559,7 +3603,7 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
             while True:
                 inputs = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
                 assert inputs[-1][0] == POSITION
-                assert inputs[-1][1][0] == obs[POSITION][0]
+                assert inputs[-1][1][0] == obs[POSITION].value[0]
                 commands[0] += 1
                 calls.append(obs)
                 obs = yield Step({MOTOR: commands}, obs[OBS.TIME_NS] + 5_000_000)
@@ -3621,7 +3665,7 @@ def test_an_input_that_the_harness_reads_between_two_steps_goes_with_the_next_st
     h.world.clock.advance_to_ns(5_000_000)
     next(h.loop)
     assert not answer.done()
-    assert calls == [10, 20]
+    assert calls == [Sample(10, 0, 0), Sample(20, 1_000_000, 2_000_000)]
     records = h.dataset.episodes[0].records
     positions = [(data, ts[HARNESS_WORLD], ts[HARNESS_STEP]) for name, data, ts in records if name == POSITION]
     assert positions == [(10, 0, 0), (20, 2_000_000, 1)]
@@ -3689,8 +3733,8 @@ def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_ha
         def run(self, runtime):
             obs = yield
             while True:
-                observations.append(obs[POSITION])
-                obs[POSITION][:] = 99
+                observations.append(obs[POSITION].value)
+                obs[POSITION].value[:] = 99
                 obs = yield Step({}, obs[OBS.TIME_NS] + 5_000_000)
 
     frame = np.array([10])
@@ -4247,7 +4291,7 @@ def test_a_run_that_records_another_site_as_it_starts_is_refused_before_its_firs
 
 def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_refused():
     inner = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
+    policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     with pytest.raises(ValueError, match='Only one component'):
         run_robot_rollout(policy).result()
     assert inner.observations == []
@@ -4255,7 +4299,7 @@ def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_r
 
 def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_states_both():
     inner = RecordingFramesPolicy({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
+    policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert keys.EE_POSE in inner.observations[0]
 
