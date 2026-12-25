@@ -75,7 +75,8 @@ def env(droid: types.ModuleType) -> Any:
     env._faults = [None]
     env._grip = torch.zeros(1)
     env._measured_q = lambda: _MEASURED.clone()
-    env._robot = types.SimpleNamespace(data=types.SimpleNamespace(joint_vel=torch.zeros(1, _JOINTS)))
+    # Isaac Lab 3 gives an array that is no Torch tensor, so the env must convert it.
+    env._robot = types.SimpleNamespace(data=types.SimpleNamespace(joint_vel=np.zeros((1, _JOINTS), np.float32)))
     env._state_faults = [None]
     env._far_past_limit_solves = [0]
     env._motion_guard = sys.modules['motion_guard'].MotionGuard(1, sys.modules['motion_guard'].fr3_speed_limit)

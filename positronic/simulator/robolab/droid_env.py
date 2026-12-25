@@ -118,7 +118,7 @@ class DroidEnv(RobolabEnv):
         faults = super()._arm_faults()
         data = self._robot.data
         motion = self._motion_guard.faults(
-            self._measured_q().cpu().numpy(), data.joint_vel[:, self._joint_ids].cpu().numpy()
+            self._measured_q().cpu().numpy(), as_torch(data.joint_vel)[:, self._joint_ids].cpu().numpy()
         )
         return [fault or moved for fault, moved in zip(faults, motion, strict=True)]
 
