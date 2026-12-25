@@ -26,7 +26,7 @@ from pimm.logging import init_logging
 from positronic import geom
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import run_with_progress, wait_for_subprocess_ready
-from positronic.offboard.spec import Model, PolicyDeployment
+from positronic.offboard.spec import Model, OnDone, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
@@ -42,7 +42,7 @@ from positronic.policy.processors import (
 )
 from positronic.vendors import optimist
 from positronic.vendors.optimist import codecs
-from positronic.vendors.optimist.codecs import OnDone, PromptMode, Rig
+from positronic.vendors.optimist.codecs import PromptMode, Rig
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, NS, ChunkClock, History, Sample, Settle, request
 from positronic.vendors.optimist.task_graph import (
     Checker,
