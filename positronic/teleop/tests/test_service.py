@@ -5738,6 +5738,16 @@ def test_the_scripted_headset_completes_with_the_current_prompt_or_stops(monkeyp
     assert not any(hand.buttons)
 
 
+@pytest.mark.parametrize('confirm_tap', [Event.YES, Event.HAND_BACK, None])
+def test_the_scripted_headset_reads_the_action_of_a_tap_as_an_event(confirm_tap: Event | None):
+    sent = command.PageState(Phase.RUNNING, True, confirm_tap=confirm_tap)
+    hand = scripted_headset._Hand(cast(Any, None), 72, 30, 0.1, 0.02, 8)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=sent.to_json()))
+    with httpx.Client(base_url='http://localhost', transport=transport) as client:
+        state = scripted_headset._Page(client, hand, strict=False).state()
+    assert state.confirm_tap is confirm_tap
+
+
 @pytest.mark.timeout(30)
 def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(service: TeleopService):
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:

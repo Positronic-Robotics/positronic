@@ -217,7 +217,8 @@ class _Page:
             # The WebXR process can keep returning its last published state after the service stalls.
             if state.valid_until is None or not time.monotonic() < state.valid_until:
                 raise TimeoutError('Expired headset tracking or camera state')
-        return replace(state, phase=Phase(state.phase))
+        confirm_tap = None if state.confirm_tap is None else Event(state.confirm_tap)
+        return replace(state, phase=Phase(state.phase), confirm_tap=confirm_tap)
 
     def until(self, condition: Callable[[PageState], bool], within: float = math.inf) -> PageState | None:
         """The first page state that passes ``condition``, or ``None`` when none does within ``within`` seconds."""
@@ -403,7 +404,7 @@ class _Takeover:
         def selected(state: PageState, operator: bool) -> bool:
             if not has_views(state):
                 raise RuntimeError('The trial lost a camera feed')
-            if state.paused is not False or state.confirm_tap == Event.YES:
+            if state.paused is not False or state.confirm_tap is Event.YES:
                 raise RuntimeError('The scripted trial paused, needs approval or lost its takeover controls')
             return state.control == operator
 
