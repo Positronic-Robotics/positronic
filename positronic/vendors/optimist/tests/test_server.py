@@ -37,12 +37,6 @@ FIRST_CHUNK_CALL = int(np.ceil(HISTORY_SECONDS * server.SAMPLE_FPS))
 CALL_SEC = 0.1
 
 
-def _frame(red: int) -> np.ndarray:
-    frame = np.empty((480, 640, 3), dtype=np.uint8)
-    frame[...] = (red, 100, 200)
-    return frame
-
-
 @contextmanager
 def _model(stand_in: OptimistStandIn, **settings) -> Iterator[server.OptimistModel]:
     with stand_in.serve() as url:
@@ -65,6 +59,12 @@ class _Client:
         self.call = 0
         self._finished: list[dict[str, Any]] = []
 
+    @staticmethod
+    def _frame(red: int) -> np.ndarray:
+        frame = np.empty((480, 640, 3), dtype=np.uint8)
+        frame[...] = (red, 100, 200)
+        return frame
+
     def obs(self, **changes) -> dict[str, Any]:
         poses = {keys.LEFT_ARM: LEFT_POSE, keys.RIGHT_ARM: RIGHT_POSE}
         poses[self._arm] = geom.Transform3D(np.array([0.0, 0.0, self._lift_m * self.call])) * poses[self._arm]
@@ -73,9 +73,9 @@ class _Client:
             keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.0,
             keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 1.0,
             # The red channel of the top view numbers the call.
-            keys.EXTERIOR_IMAGE: _frame(self.call),
-            keys.WRIST_LEFT_IMAGE: _frame(0),
-            keys.WRIST_RIGHT_IMAGE: _frame(0),
+            keys.EXTERIOR_IMAGE: self._frame(self.call),
+            keys.WRIST_LEFT_IMAGE: self._frame(0),
+            keys.WRIST_RIGHT_IMAGE: self._frame(0),
             keys.TASK: TASK,
             policy_keys.OBS_TIME_NS: self.call * self._period_ns,
             policy_keys.CALL_ID: self.call,
@@ -297,16 +297,6 @@ def test_a_text_frame_in_place_of_the_metadata_raises_with_its_text():
         server_metadata(url, timeout_s=5.0)
 
 
-def _infer_once(stand_in: OptimistStandIn) -> np.ndarray:
-    """Infer the warm-up request once from a new `OptimistServer` on `stand_in`."""
-    with stand_in.serve() as url:
-        optimist = OptimistServer(url, Timeouts())
-        try:
-            return optimist.infer(server.warm_request(optimist.metadata))
-        finally:
-            optimist.close()
-
-
 @pytest.mark.parametrize(
     'change',
     [
@@ -347,8 +337,10 @@ def test_a_refused_request_fails_and_the_next_one_opens_a_new_connection():
 def test_a_busy_server_gets_the_request_again_on_the_same_connection(monkeypatch):
     monkeypatch.setattr(wire, 'BUSY_WAIT_S', 0.0)
     stand_in = OptimistStandIn(busy=2)
-
-    actions = _infer_once(stand_in)
+    with stand_in.serve() as url:
+        optimist = OptimistServer(url, Timeouts())
+        actions = optimist.infer(server.warm_request(optimist.metadata))
+        optimist.close()
 
     assert actions.shape == (90, 20)
     assert len(stand_in.requests) == 3
