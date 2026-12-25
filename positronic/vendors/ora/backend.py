@@ -51,6 +51,7 @@ def kinematics(station_mjcf: str, mount_height_m: float, continuity: float) -> Y
     return kin
 
 
+# NOLINT(dup_struct): `Operation` of `kinematics.py` cannot be shared, as this file runs in Ora's interpreter.
 class Operation(StrEnum):
     """The operations of a session."""
 
