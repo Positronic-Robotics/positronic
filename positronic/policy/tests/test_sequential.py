@@ -84,10 +84,10 @@ def test_codec_work_is_inside_submit(nested):
         lambda obs: [{'value': obs['encoded']}],
     )
     try:
-        first = run.send(runtime.start_tick(None))
+        first = run.send(runtime.start_tick())
         assert isinstance(first, Step)
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
-        completed = run.send(runtime.start_tick(None))
+        completed = run.send(runtime.start_tick())
         assert isinstance(completed, Step)
         assert dict(first.commands) | dict(completed.commands) == {'value': 52}
         assert completed.resume_at_ns == 100_000_000

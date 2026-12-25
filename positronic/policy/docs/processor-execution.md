@@ -144,16 +144,16 @@ while its semantics evolve. A client-side change alone needs no new inference me
 > Instrumentation should observe the computation. The computation should not have to maintain the
 > instrument’s model of what it is doing.
 
-[The observation-age metric](https://github.com/Positronic-Robotics/positronic/pull/1249) measures time
-from camera **emission** to worker start. In the example, a worker starting at 43 ms sees a frame aged
-28 ms, even if a newer frame reached the harness in the meantime. `Periodic` need only retain the sample;
-it must not save, replace and restore `Runtime.observed_ns` around a child call.
+A [rig latency study](https://github.com/Positronic-Robotics/internal/issues/3263) compared sensor delay
+with inference time and arm holds. A single age at worker start cannot distinguish a slow sensor from a
+policy reusing an old observation. [Measure the two delays separately](../../../docs/telemetry.md#reading-holds-and-observation-age).
 
-Measure at a boundary that understands observations, before unpacking discards timing. Generic submission
-cannot infer which frames a callable uses. The [documented metric](../../../docs/telemetry.md#reading-holds-and-observation-age)
-uses the oldest of the latest frames across cameras the harness reads. A [remote policy](../remote.py) can
-filter cameras before inference. Measuring only selected cameras would answer a different question; do not
-silently change the meaning of `obs.age_ms`.
+In the example, the frame is 10 ms old at the 25 ms decision. A worker starting at 43 ms receives a sample
+selected 18 ms ago, even though the current decision is at 40 ms. The harness knows each signal's emission;
+the schedule knows the sample it selected. Neither needs to tell generic submission what a callable reads.
+
+Replay selects a delivery by the episode's playback timeline. Only recorded emission and receipt times
+on the episode clock describe the signal. A harness read or a recording time cannot stand in for either.
 
 ### Snapshot cost and image ownership
 
@@ -328,19 +328,27 @@ removing the `Runtime` argument. Keep the public signature change separate from 
 1. **Decision clock.** Supply `OBS.TIME_NS` and `OBS.TICK` at the outer boundary, including replay. Test same-time
    resumptions, sibling calls and the reuse of an older periodic sample.
 2. **Signal samples.** Introduce `Sample`, `Sample.map` and the unpacking codec. In a separate PR, migrate
-   replay and move observation-age measurement off `Runtime.observed_ns`. Verify the metric with controlled
-   frame and worker times.
+   replay and separate signal age at decision time from sample age at inference start. Verify both with
+   controlled emission, sampling and worker times.
+   Attach sample age to the nearest enclosing span of the requested name. Skip it if that span is absent;
+   adding an intermediate span must not redirect the measurement. Reuse `policy.submit` for worker calls
+   rather than opening a second span around the same work.
 3. **Run lifecycle and requirements.** Extract generator priming and closure from `Runtime.start`. Try the
    initial yield for requirements. Combine child needs and frames before the first observation, including
    requirements learned during a remote handshake. Account for recording needs separately.
 4. **Reporting.** Separate scoped, write-only diagnostics from required episode records and startup data.
    Test early termination and server reporting before removing `record` and `set_metadata` from processors.
+   Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
+   Compare the cost with batched writes and preserve episode counts for samples taken between steps.
 5. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
 6. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
    `has_ready_answers()` checks with each child's declared interests. Add waiting and delegation helpers.
 7. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
    admission, cancellation and draining. Remove the remaining `Runtime` arguments separately.
+   Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
+   `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
+   timing report's grouping of encodes by call.
 8. **Serving.** Start one generator per session, then separate `Remote` from policy assembly. Compare a
    stateful run locally and remotely, including codec placement. Prefer preserving the wire over maintaining
    two Python APIs. Keep the server installation lightweight.

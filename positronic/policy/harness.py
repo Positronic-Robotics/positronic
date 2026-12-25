@@ -570,8 +570,6 @@ class Harness(pimm.ControlSystem):
         self._obs_by_signal: dict[str, dict[str, Any] | pimm.SignalError | None] = {}
         # The first fault of a kind in ``_ENDING_FAULTS`` that a signal carried in this episode.
         self._ending_fault: DeviceFault | None = None
-        # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
-        self._frame_ns_by_signal: dict[str, int] = {}
         self._camera_delivery = 0
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
@@ -862,13 +860,11 @@ class Harness(pimm.ControlSystem):
             if message is None or isinstance(message.data, pimm.SignalError):
                 error = message.data if message is not None else None
                 self._obs_by_signal[name] = error
-                self._frame_ns_by_signal.pop(name, None)
                 if self._ending_fault is None and isinstance(error, DeviceFault) and error.kind in _ENDING_FAULTS:
                     self._ending_fault = error
             else:
                 emitted_ns = message.time.get(EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL)
-                is_frame = keys.is_camera(name)
-                if is_frame:
+                if keys.is_camera(name):
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
                     values = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
@@ -877,8 +873,6 @@ class Harness(pimm.ControlSystem):
                         values = {key: Sample(value, emitted_ns, received_ns) for key, value in values.items()}
                     if keys.camera_of(name) is not None:
                         self._number_camera_outputs(values)
-                    if is_frame and emitted_ns is not None:
-                        self._frame_ns_by_signal[name] = emitted_ns
                     self._obs_by_signal[name] = values
         if self._writer is not None:
             for name, receiver in self.privileged.items():
@@ -932,6 +926,16 @@ class Harness(pimm.ControlSystem):
                 inputs[keys.camera_meta_of(image)] = meta
         return frozen_view(inputs)
 
+    def _signal_ages(self, obs: Obs, step_ms: dict[str, float]) -> None:
+        """Read stamps from the deliveries, without evaluating lazy observation fields."""
+        now_ns = obs[OBS.TIME_NS]
+        for fields in self._obs_by_signal.values():
+            if not isinstance(fields, dict):
+                continue
+            for name, field in fields.items():
+                if isinstance(field, Sample) and field.emitted_ns is not None and name in obs:
+                    step_ms[telemetry_keys.ATTR_SIGNAL_AGE_MS_PREFIX + name] = (now_ns - field.emitted_ns) / 1e6
+
     def _step(
         self,
         withheld_poses: frozenset[str],
@@ -963,11 +967,12 @@ class Harness(pimm.ControlSystem):
                 step_ms[telemetry_keys.ATTR_STEP_OBSERVE_MS] = (policy_started_ns - observe_started_ns) / 1e6
                 if obs is None:
                     return None
-                observed_ns = min(self._frame_ns_by_signal.values(), default=None)
-                obs = OverlayMapping(obs, add=runtime.start_tick(observed_ns))
+                obs = OverlayMapping(obs, add=runtime.start_tick())
                 if due_ns is None:
                     check(needs, obs.keys(), helpers=())
                 started_at_ns = obs[OBS.TIME_NS]
+                if span.is_recording():
+                    self._signal_ages(obs, step_ms)
                 try:
                     step = policy_run.send(obs)
                 except StopIteration as end:
@@ -1076,7 +1081,6 @@ class Harness(pimm.ControlSystem):
             self._privileged_fault_since_ns.clear()
             self._obs_by_signal.clear()
             self._ending_fault = None
-            self._frame_ns_by_signal.clear()
             self._recorded_instruction = None
             self._step_number = 0
             self._record_wait = _RecordWait()

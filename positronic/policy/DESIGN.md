@@ -524,8 +524,7 @@ wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `posit
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
-Add `executor.start_tick(observed_ns)` to each outer observation. `observed_ns`
-is the oldest camera frame's emission time on the episode clock, or `None` if unknown.
+Add `executor.start_tick()` to each outer observation for its decision time and tick.
 
 ```python
 # One runtime shared by the runs in an episode.
