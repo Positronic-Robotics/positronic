@@ -34,14 +34,23 @@ def _stub(monkeypatch: pytest.MonkeyPatch, name: str, **attrs: Any) -> None:
     monkeypatch.setitem(sys.modules, name, module)
 
 
+class _RobolabEnv:
+    """The base of ``DroidEnv``, with the faults of the arm state in ``_state_faults``."""
+
+    _state_faults: list[str | None]
+
+    def _arm_faults(self) -> list[str | None]:
+        return list(self._state_faults)
+
+
 @pytest.fixture
 def droid(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """``droid_env`` loaded with the env server's modules, and stubs for Isaac Lab, RoboLab and ``env``."""
-    for name in ('protocol', 'arm_action'):
+    for name in ('protocol', 'arm_action', 'motion_guard'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('keys', 'pose_ik', 'task_catalog'):
         monkeypatch.setitem(sys.modules, name, _load(name, _ROBOLAB_DIR / f'{name}.py'))
-    _stub(monkeypatch, 'env', RobolabEnv=object, args=types.SimpleNamespace(task_lib=None))
+    _stub(monkeypatch, 'env', RobolabEnv=_RobolabEnv, args=types.SimpleNamespace(task_lib=None))
     for name in ('isaaclab', 'isaaclab.utils', 'robolab', 'robolab.registrations', 'robolab.robots'):
         _stub(monkeypatch, name)
     pose_ops = ('matrix_from_quat', 'quat_from_matrix', 'quat_inv', 'quat_mul', 'subtract_frame_transforms')
@@ -66,6 +75,11 @@ def env(droid: types.ModuleType) -> Any:
     env._faults = [None]
     env._grip = torch.zeros(1)
     env._measured_q = lambda: _MEASURED.clone()
+    # Isaac Lab 3 gives an array that is no Torch tensor, so the env must convert it.
+    env._robot = types.SimpleNamespace(data=types.SimpleNamespace(joint_vel=np.zeros((1, _JOINTS), np.float32)))
+    env._state_faults = [None]
+    env._far_past_limit_solves = [0]
+    env._motion_guard = sys.modules['motion_guard'].MotionGuard(1, sys.modules['motion_guard'].fr3_speed_limit)
     env._eef_pose = lambda: (torch.zeros(1, 3), torch.tensor([[1.0, 0.0, 0.0, 0.0]]))
     return env
 
@@ -118,3 +132,31 @@ def test_a_slot_keeps_its_last_grip_when_the_wire_grip_is_not_finite(env: Any):
     action = env._action({0: protocol.single_arm_action(hold, float('nan'))})
 
     assert action[0, 7].item() == 1.0
+
+
+def _jump(env: Any, jumps: int) -> None:
+    """Step ``env`` with a target at the measured joints, then ``jumps`` targets that jump 0.5 rad on joint 0."""
+    protocol = sys.modules['protocol']
+    for step in range(jumps + 1):
+        q = _MEASURED[0].numpy() + np.eye(_JOINTS)[0] * 0.5 * (step % 2)
+        env._action({0: protocol.single_arm_action(_joint_pos(q), 0.0)})
+
+
+def test_a_slot_faults_at_its_second_target_jump_and_its_next_episode_starts_with_none(env: Any):
+    protocol = sys.modules['protocol']
+
+    _jump(env, 1)
+    assert env._arm_faults() == [None]
+    _jump(env, 1)
+    assert env._arm_faults() == [protocol.FAULT_TARGET_JUMPS]
+    env._end_episode([0])
+    assert env._arm_faults() == [None]
+
+
+def test_a_fault_of_the_arm_state_comes_before_a_fault_of_its_motion(env: Any):
+    protocol = sys.modules['protocol']
+    env._state_faults = [protocol.FAULT_NONFINITE_ARM]
+
+    _jump(env, 2)
+
+    assert env._arm_faults() == [protocol.FAULT_NONFINITE_ARM]
