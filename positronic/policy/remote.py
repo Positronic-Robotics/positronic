@@ -222,6 +222,13 @@ def call_log_fields(runtime: Runtime, call_id: int | None = None) -> cabc.Iterat
         fields[policy_keys.CallLog.ANSWERED_NS] = executor._clock()
 
 
+def _without_packed_dims(value: Any) -> Any:
+    """``value`` without the leading list layers of length 1 that a declared ``PackFields`` adds."""
+    while isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    return value
+
+
 class _RecordedInference:
     """The inference function of one remote run. It records each call as the series of ``policy_keys.CallLog``.
 
@@ -237,7 +244,7 @@ class _RecordedInference:
         self.answered_session_id = session.session_id
 
     def __call__(self, obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
-        with call_log_fields(self._runtime, obs.get(policy_keys.CALL_ID)) as fields:
+        with call_log_fields(self._runtime, _without_packed_dims(obs.get(policy_keys.CALL_ID))) as fields:
             trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
         self.answered_session_id = self._session.session_id
         self._runtime.record(policy_keys.CallLog.NAME, {**fields, **self._answered(obs, trip)})
