@@ -884,7 +884,7 @@ that filed it (§Eval plans).
 
 `partial=true` also lists a rig plan that runs, or that waits for its labels. The page then holds the whole
 recording of each episode so far that counts or that waits for its label. `complete` is false on each page, also
-on the last one, until the plan finishes. A list is whole only where each of its pages is complete. An episode that
+on the last one, until the plan ends. A list is whole only where each of its pages is complete. An episode that
 the lab rejects leaves the list and runs again, and its new recording has another key.
 
 `users.me` reports the plan's rules as a list of `QuotaLimit`, each with its own key, window and

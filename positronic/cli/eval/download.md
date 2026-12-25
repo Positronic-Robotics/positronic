@@ -40,7 +40,6 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir> --partial
 - An episode can wait for its label. `PlatformClient.list_episodes` gives such an episode the outcome `unlabeled`.
 - An episode that the lab rejects runs again under another path. The command does not delete the recording that you
   downloaded before. When the plan finishes, download it into a new directory: `<dir>` then holds no such recording.
-- A plan that is canceled or that fails gives no files.
 
 ## The files
 
@@ -48,4 +47,4 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir> --partial
 hold and where to start: `result.json`, then the episodes under `attempts/<n>/episodes/`.
 
 In Python, `PlatformClient.list_artifacts` gives the same files, one page at a time, each with a signed URL. Pass
-`partial=True` for a rig plan that runs. `complete` of a page is false until the plan finishes.
+`partial=True` for a rig plan that runs. `complete` of a page is false until the plan ends.
