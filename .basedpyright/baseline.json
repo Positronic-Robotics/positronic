@@ -52172,14 +52172,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 66,
-                    "endColumn": 75,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 60,
                     "endColumn": 69,
                     "lineCount": 1

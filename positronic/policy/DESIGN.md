@@ -194,10 +194,11 @@ the run processes an observation and returns control to the framework.
   counts as a timeout, and an env's own end in the same framework iteration
   ends the episode in its place. A run around another run returns what that
   run returned.
-- Observations contain the latest available sensor values, task, and rig descriptor.
-  They form a read-only snapshot: later sensor updates must not change an earlier
-  input. `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and
-  zero-based tick, even for an older `Periodic` sample. Neither goes to the model.
+- Each observation is a read-only snapshot of the latest sensor values, task and rig descriptor.
+  Sensor values carry their emission and receipt times on the episode clock when known.
+  Later updates must not change an earlier snapshot.
+- `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and zero-based tick,
+  even for an older `Periodic` sample. Neither goes to the model.
 - Returned commands are emitted towards the robot driver immediately.
 - Observations and commands are named channels. A channel value can be
   of any type, structured or unstructured (a robot command, an image).

@@ -20,6 +20,20 @@ class NotAnswered(RuntimeError):
 
 
 T = TypeVar('T')
+U = TypeVar('U')
+
+
+@dataclass(frozen=True)
+class Sample(Generic[T]):
+    """A signal value and its emission and first receipt on the episode clock, where known."""
+
+    value: T
+    emitted_ns: int | None
+    received_ns: int | None
+
+    def map(self, transform: Callable[[T], U]) -> Sample[U]:
+        """Change the representation of this measurement without changing its timestamps."""
+        return Sample(transform(self.value), self.emitted_ns, self.received_ns)
 
 
 class Answer(ABC, Generic[T]):

@@ -26,7 +26,7 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
-from positronic.policy.base import Answer, NotAnswered, Policy, PolicyEnd, QueueFull, Step
+from positronic.policy.base import Answer, NotAnswered, Policy, PolicyEnd, QueueFull, Sample, Step
 from positronic.policy.codecs import (
     ACTION,
     BinarizeGripInference,
@@ -1807,14 +1807,18 @@ def test_scheduler_replans_only_when_requested_by_the_observation(execution, mon
         run.close()
 
 
-def test_player_requests_replanning_only_at_the_start_of_recovery(execution):
+@pytest.mark.parametrize('status', [RobotStatus.ERROR, Sample(RobotStatus.ERROR, 1, 2)])
+def test_player_requests_replanning_only_at_the_start_of_recovery(
+    execution: tuple, status: RobotStatus | Sample[RobotStatus]
+):
     runtime, clock = execution
     inner = Mock(send=Mock(return_value=Step({}, PERIOD_NS)))
     run = start_policy(runtime, TrajectoryPlayer(replan_on_error=True), inner)
-    fault = {keys.ROBOT_STATUS: RobotStatus.ERROR}
+    fault = {keys.ROBOT_STATUS: status}
     try:
         run.send(fault)
         assert inner.send.call_args.args[0][policy_keys.REPLAN_NOW] is True
+        assert inner.send.call_args.args[0][keys.ROBOT_STATUS] is status
         clock.advance_to_ns(PERIOD_NS // 2)
         run.send(fault)
         assert inner.send.call_count == 1
