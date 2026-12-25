@@ -194,10 +194,11 @@ the run processes an observation and returns control to the framework.
   counts as a timeout, and an env's own end in the same framework iteration
   ends the episode in its place. A run around another run returns what that
   run returned.
-- Observations contain the latest available sensor values, task, and rig descriptor.
-  They form a read-only snapshot: later sensor updates must not change an earlier
-  input. `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and
-  zero-based tick, even for an older `Periodic` sample. Neither goes to the model.
+- Each observation is a read-only snapshot of the latest sensor values, task and rig descriptor.
+  Sensor values carry their emission and receipt times on the episode clock when known.
+  Later updates must not change an earlier snapshot.
+- `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and zero-based tick,
+  even for an older `Periodic` sample. Neither goes to the model.
 - Returned commands are emitted towards the robot driver immediately.
 - Observations and commands are named channels. A channel value can be
   of any type, structured or unstructured (a robot command, an image).
@@ -523,8 +524,7 @@ wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `posit
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
-Add `executor.start_tick(observed_ns)` to each outer observation. `observed_ns`
-is the oldest camera frame's emission time on the episode clock, or `None` if unknown.
+Add `executor.start_tick()` to each outer observation for its decision time and tick.
 
 ```python
 # One runtime shared by the runs in an episode.
@@ -581,15 +581,18 @@ class Hold(Policy):
 
 ```python
 class Codec:
-    def encode(self, data: dict) -> dict: ...
+    def encode(self, data: Obs) -> Obs: ...
 
     # `data` may be a list of commands; the codec decodes each one.
     def decode(self, data: Any) -> Any: ...
 
     def wrap(
-        self, function: Callable[[dict], Any] | ProcessorRun[Obs, Any]
+        self, function: Callable[[Obs], Any] | ProcessorRun[Obs, Any]
     ) -> Callable[[Obs], Any] | ProcessorRun[Obs, Any]: ...
 ```
+
+`encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
+its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
 
 For example, `runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)), infer)`
 passes the inference callable into the scheduler, and the scheduler's live run

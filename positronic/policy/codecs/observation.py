@@ -1,5 +1,5 @@
 import operator
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Any, Self
 
@@ -12,6 +12,7 @@ from positronic import keys
 from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get, Identity
+from positronic.policy.base import Obs, Sample
 
 from .base import Codec
 from .metadata import LEROBOT_FEATURES, lerobot_vector
@@ -20,7 +21,7 @@ from .metadata import LEROBOT_FEATURES, lerobot_vector
 TASK_FIELD = 'task'
 
 
-def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
+def bimanual_joints_state(data: Obs) -> np.ndarray:
     """The two-arm state: per arm, the joints and then the grip, left arm first. ``FlipGrip(arms=...)`` turns the grip
     into a gripper width for a model that reads one."""
     state = []
@@ -28,6 +29,34 @@ def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
         state.append(np.asarray(data[keys.arm_signal(keys.JOINTS, arm)]).reshape(-1))
         state.append(np.asarray(data[keys.arm_channel(keys.GRIP, arm)], dtype=np.float32).reshape(-1))
     return np.concatenate(state).astype(np.float32)
+
+
+class _SampleValues(Mapping[str, Any]):
+    def __init__(self, obs: Obs):
+        self._obs = obs
+
+    def __getitem__(self, name: str) -> Any:
+        field = self._obs[name]
+        return field.value if isinstance(field, Sample) else field
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._obs
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._obs)
+
+    def __len__(self) -> int:
+        return len(self._obs)
+
+
+class UnpackSamples(Codec):
+    """Expose top-level sample values. Plain fields and commands pass through unchanged."""
+
+    def encode(self, data: Obs) -> Obs:
+        return _SampleValues(data)
+
+    def decode(self, data: Any) -> Any:
+        return data
 
 
 class SelectObservationFields(Codec):
@@ -48,7 +77,7 @@ class SelectObservationFields(Codec):
         if unknown:
             raise ValueError(f'optional names fields that are not in mapping: {sorted(unknown)}')
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         return {
             name: data[source] for name, source in self._mapping.items() if source in data or name not in self._optional
         }
@@ -95,7 +124,7 @@ class ChangesOnly(Codec):
             args['comparators'] = resolved
         return cls(**args)
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         encoded = dict(data)
         changes = {}
         for name, compare in self._comparators.items():
@@ -260,7 +289,7 @@ class RenameObservationFields(Codec):
     def __init__(self, mapping: dict[str, str]):
         self._mapping = dict(mapping)
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         renamed: dict[str, Any] = {}
         for name, value in data.items():
             destination = self._mapping.get(name, name)
@@ -326,7 +355,7 @@ class StateObservationCodec(Codec):
         timeline = recording_timeline({name for signal in signals for name in signal.timelines})
         return transforms.concat(*signals, dtype=np.float32, timelines=(timeline,))
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         obs: dict[str, Any] = {}
 
         if keys.TASK in data:

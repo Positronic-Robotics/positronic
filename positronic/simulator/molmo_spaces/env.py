@@ -38,7 +38,10 @@ from typing import Any  # noqa: E402
 
 import arm_action  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
 import env_hook  # noqa: E402 -- positronic-free, on PYTHONPATH
+import fr3_motion  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mapping  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
+import motion_fault  # noqa: E402 -- positronic-free, on PYTHONPATH
+import motion_guard  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mujoco  # noqa: E402
 import mujoco_state  # noqa: E402 -- positronic-free, on PYTHONPATH
 import numpy as np  # noqa: E402
@@ -191,6 +194,9 @@ class MolmoSpacesEnv(EnvProtocol):
         self._control_dt: float | None = None
         self._judge: success_profile.Judge | None = None
         self._grip = 0.0  # The last grip, which the arm keeps on a wire grip that is not finite.
+        self._motion_guard = motion_guard.MotionGuard(1, fr3_motion.FR3_LIMITS)
+        self._fault: str | None = None  # The fault that ended the active episode.
+        self._succeeded = False  # Whether the judge found a success at a step of the active episode.
         self._meta: dict[str, Any] = {}
         self._camera_names: list[str] = []
 
@@ -391,6 +397,9 @@ class MolmoSpacesEnv(EnvProtocol):
         )
         self._hook = hook
         self._grip = 0.0  # The gripper starts open.
+        self._motion_guard.reset()
+        self._fault = None
+        self._succeeded = False
         obs, infos = self._task.reset()  # One observation dict and one info dict per environment.
         # The checks of a strict judge take the start poses of the task's bodies, so they come after the task reset.
         match profile:
@@ -426,6 +435,7 @@ class MolmoSpacesEnv(EnvProtocol):
         arm = arm_action.arm_targets(command, measured, ik=self._ik, read_eef=self._measured_eef_pose)
         if arm.refusal is not None:
             logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {arm.refusal}')
+        self._motion_guard.command(arm.q[None], [0])
         self._grip = arm_action.applied_grip(wire[protocol.TARGET_GRIP], self._grip)
         gripper = np.array([self._hook.grip_actuator(self._grip)], dtype=np.float32)
         return {mapping.MOLMO_ARM_GROUP: arm.q, mapping.MOLMO_GRIPPER_GROUP: gripper}, arm.refusal is not None
@@ -437,6 +447,13 @@ class MolmoSpacesEnv(EnvProtocol):
         if self._judge is None:
             raise RuntimeError('a MolmoSpaces env steps only after a reset')
         judged = self._judge.step(infos[0])
+        # As in RoboLab, a fault ends the episode as a failure, and a fault after the step of a success only ends it.
+        succeeded_earlier, self._succeeded = self._succeeded, self._succeeded or judged.success
+        fault = self._motion_fault()
+        if fault is not None and not succeeded_earlier:
+            self._fault = self._fault or fault
+        done = judged.done or fault is not None
+        success = judged.success and self._fault is None
         reward = float(np.asarray(rewards).ravel()[0])
         terminated = bool(np.asarray(term).ravel()[0])
         truncated = bool(np.asarray(trunc).ravel()[0])
@@ -445,15 +462,23 @@ class MolmoSpacesEnv(EnvProtocol):
             protocol.SLOTS: [
                 {
                     protocol.FRAME_OBS: self._observe(obs[0], metrics, arm_error=arm_error),
-                    protocol.FRAME_DONE: judged.done,
-                    protocol.FRAME_SUCCESS: judged.success,
+                    protocol.FRAME_DONE: done,
+                    protocol.FRAME_SUCCESS: success,
                     protocol.FRAME_REWARD: reward,
                     protocol.FRAME_TERMINATED: terminated,
                     protocol.FRAME_TRUNCATED: truncated,
+                    **({protocol.FRAME_FAULT: self._fault} if self._fault is not None else {}),
                 }
             ],
             protocol.FRAME_CONTROL_DT: self._control_dt,
         }
+
+    def _motion_fault(self) -> str | None:
+        """The fault of the arm's motion now (``motion_fault.motion_faults``), or ``None``."""
+        arm = self._robot_view.get_move_group(mapping.MOLMO_ARM_GROUP)
+        joint_pos, joint_vel = np.asarray(arm.joint_pos)[None], np.asarray(arm.joint_vel)[None]
+        (fault,) = motion_fault.motion_faults(self._motion_guard, joint_pos, joint_vel)
+        return fault
 
     def _measured_arm_q(self) -> np.ndarray:
         return np.asarray(self._robot_view.get_move_group(mapping.MOLMO_ARM_GROUP).joint_pos, dtype=np.float32)

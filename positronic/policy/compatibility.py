@@ -15,7 +15,7 @@ from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -26,6 +26,7 @@ from positronic.policy.codecs import (
     SplitActionChunk,
     StateObservationCodec,
     TransformImages,
+    UnpackSamples,
 )
 from positronic.policy.codecs.base import CommandsPathCodec
 from positronic.policy.codecs.image import image_observation
@@ -43,6 +44,11 @@ from positronic.utils.lazy import OverlayMapping
 
 BIMANUAL_JOINTS_ACTION = 'bimanual_joints_action'
 BIMANUAL_CARTESIAN_ACTION = 'bimanual_cartesian_action'
+
+
+def value_only_stack(stack: Processor) -> Processor:
+    """Published v2 and v3 client stacks consume signal values, not timestamped samples."""
+    return Sequential(UnpackSamples(), stack)
 
 
 class _PackedArmActionsV1(CommandsPathCodec):
@@ -67,7 +73,7 @@ class _PackedArmActionsV1(CommandsPathCodec):
             raise ValueError(f'Expected a {size}-D action, got shape {vector.shape}')
         return self._arms.decode(dict(zip(self._fields, vector.reshape(-1, self._width), strict=True)))
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         return super().encode(self._arms.encode(data))
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -208,7 +214,7 @@ class ObservationCodecV1(Codec):
         self._state_names = tuple(state)
         self._task_field = task_field
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, data: Obs) -> dict[str, Any]:
         # V1 inference gives state precedence over images, and images over the prompt.
         obs = {self._task_field: data[obs_keys.TASK]} if obs_keys.TASK in data else {}
         obs.update(self._images.encode(data))

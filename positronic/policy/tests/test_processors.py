@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import Future
 from contextlib import closing
 from datetime import date
+from pathlib import Path
 from sys import maxsize
 from typing import Any, cast
 from unittest.mock import Mock
@@ -18,7 +19,7 @@ from positronic_model_server.spec import ARGS, LATEST, NAME, SEQ, VERSION, compo
 import pimm
 from pimm.time import Time
 from pimm.world import VirtualClock
-from positronic import keys
+from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.command import JointPosition, PositionControl
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -26,7 +27,7 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
-from positronic.policy.base import Answer, NotAnswered, Policy, PolicyEnd, QueueFull, Step
+from positronic.policy.base import Answer, NotAnswered, Policy, PolicyEnd, QueueFull, Sample, Step
 from positronic.policy.codecs import (
     ACTION,
     BinarizeGripInference,
@@ -205,49 +206,61 @@ def test_answer_wakeup_keeps_sampled_plan_without_replaying_replan_signal(period
         run.close()
 
 
-class _RecordObservedTime(Policy):
-    def __init__(self) -> None:
-        self.observed_ns: list[int | None] = []
-
-    def run(self, runtime):
-        obs = yield
-        while True:
-            self.observed_ns.append(runtime.observed_ns)
-            obs = yield Step(obs, obs[OBS.TIME_NS] + 100_000_000)
-
-
-def test_answer_wakeup_gives_the_inner_run_the_capture_time_of_the_reused_sample(periodic_execution):
+def test_inference_age_uses_the_retained_periodic_sample_on_an_answer_wakeup(
+    periodic_execution: tuple[Executor, list[int]], tmp_path: Path
+):
     runtime, now = periodic_execution
-    inner = _RecordObservedTime()
-    run = start_policy(runtime, Sequential(Periodic(10), inner))
-    try:
-        runtime.start_tick(5)
-        run.send({POSITION: 0})
-        answer = runtime.submit(lambda: None)
-        assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
-        now[0] = 50_000_000
-        runtime.start_tick(40_000_000)
-        run.send({POSITION: 1})
-        assert inner.observed_ns == [5, 5]
-        assert runtime.observed_ns == 40_000_000
-        answer.result()
-    finally:
-        run.close()
+    policy = Sequential(Periodic(10), HoldLatestCommands(20))
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'periodic-age'):
+        with closing(start_policy(runtime, policy, lambda obs: [{}])) as run:
+            for time_ns in (0, 50_000_000, 100_000_000):
+                now[0] = time_ns
+                run.send({})
+                assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    calls = sorted((s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT), key=lambda s: s.start_ns)
+    assert [s.attrs[telemetry_keys.ATTR_SAMPLE_AGE_MS] for s in calls] == [0, 50, 0]
 
 
-def test_sampling_tick_gives_the_inner_run_the_capture_time_of_the_new_sample(periodic_execution):
+@pytest.mark.parametrize('level', [telemetry.Level.CALL, telemetry.Level.STEP])
+def test_synchronous_inference_age_belongs_only_to_the_polling_step(
+    periodic_execution: tuple[Executor, list[int]], tmp_path: Path, level: telemetry.Level
+):
     runtime, now = periodic_execution
-    inner = _RecordObservedTime()
-    run = start_policy(runtime, Sequential(Periodic(10), inner))
-    try:
-        runtime.start_tick(5)
-        run.send({POSITION: 0})
-        now[0] = 100_000_000
-        runtime.start_tick(90_000_000)
-        run.send({POSITION: 1})
-        assert inner.observed_ns == [5, 90_000_000]
-    finally:
-        run.close()
+    now[0] = 50_000_000
+    policy = HoldLatestCommands(10, synchronous=True)
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'sync-age', level), telemetry.span('outer'):
+        with closing(start_policy(runtime, policy, lambda obs: [{}])) as run:
+            run.send({policy_keys.OBS_TIME_NS: 20_000_000})
+            run.send({})
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    age = telemetry_keys.ATTR_SAMPLE_AGE_MS
+    ages = [(s.name, s.attrs[age]) for s in spans if age in s.attrs]
+    assert ages == ([(telemetry.component_name(policy), 30)] if level == telemetry.Level.STEP else [])
+
+
+def test_inference_age_uses_the_scheduled_sample_time_at_worker_entry(tmp_path: Path):
+    control = threading.current_thread()
+    runtime = Executor(
+        lambda: 40_000_000 if threading.current_thread() is control else 43_000_000,
+        simulated=True,
+        charge=InferenceCharge.NONE,
+    )
+    time_key = 'selected_ns'
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=DelayEstimate.max(),
+        obs_time_key=time_key,
+    )
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'sample-age'), closing(runtime):
+        with closing(start_policy(runtime, schedule, lambda obs: None)) as run:
+            run.send({time_key: 25_000_000, POSITION: Sample(1, 15_000_000, 23_000_000)})
+            assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    [call] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
+    assert call.attrs[telemetry_keys.ATTR_SAMPLE_AGE_MS] == 18
 
 
 def test_overlapping_samples_preserve_data_and_deliver_trajectories_in_submission_order(periodic_execution):
@@ -1807,14 +1820,18 @@ def test_scheduler_replans_only_when_requested_by_the_observation(execution, mon
         run.close()
 
 
-def test_player_requests_replanning_only_at_the_start_of_recovery(execution):
+@pytest.mark.parametrize('status', [RobotStatus.ERROR, Sample(RobotStatus.ERROR, 1, 2)])
+def test_player_requests_replanning_only_at_the_start_of_recovery(
+    execution: tuple, status: RobotStatus | Sample[RobotStatus]
+):
     runtime, clock = execution
     inner = Mock(send=Mock(return_value=Step({}, PERIOD_NS)))
     run = start_policy(runtime, TrajectoryPlayer(replan_on_error=True), inner)
-    fault = {keys.ROBOT_STATUS: RobotStatus.ERROR}
+    fault = {keys.ROBOT_STATUS: status}
     try:
         run.send(fault)
         assert inner.send.call_args.args[0][policy_keys.REPLAN_NOW] is True
+        assert inner.send.call_args.args[0][keys.ROBOT_STATUS] is status
         clock.advance_to_ns(PERIOD_NS // 2)
         run.send(fault)
         assert inner.send.call_count == 1

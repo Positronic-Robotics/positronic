@@ -80,27 +80,31 @@ retain an input across yields or pass it to a worker without defensively copying
 > An observation is a consistent selection of independently timestamped signal samples, not a claim that
 > every sensor captured its value at the same instant.
 
+### Codecs and image placement
+
+> A codec is a processor that transforms inputs on the way in and results on the way out.
+
+`encode` and `decode` are convenient for simple transformations. A stateful codec can keep its history in
+its run. Once `Async` can resume a processor, that run can live inside the submitted computation without
+having to masquerade as an `infer` function.
+
+`Codec.wrap` passes the observation mapping to `encode` directly. Selecting one field need not read another.
+A consumer that needs a dictionary, such as a serializer, makes one at that boundary.
+
+Requirements name the cameras. The server's codec specifies how to resize their images. For new stacks,
+let the schedule select the input, then resize eagerly inside the submitted call. This skips unused frames
+and keeps resizing off the control thread without a general lazy-transform API.
+
+**Follow-up:** retire `TransformImages._wrap_run`. Check [deployed stack orders](../codecs/tests/test_image.py)
+for pixel values, validation errors, resize counts and execution thread. Isolate any necessary
+[legacy behavior](https://github.com/Positronic-Robotics/positronic/pull/1849) in compatibility code rather
+than silently moving a resize past a processor that might read the images.
+
 ### Signal samples
 
-Carry timing with the value it describes. Use a policy-level `Sample`, not a mutable timestamp on the
-runtime or a second mapping that must follow every field selection and rename. The proposed interface is:
-
-```python
-from __future__ import annotations
-
-from collections.abc import Callable
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class Sample[T]:
-    value: T
-    emitted_ns: int | None
-    received_ns: int | None
-
-    def map[U](self, transform: Callable[[T], U]) -> Sample[U]:
-        return Sample(transform(self.value), self.emitted_ns, self.received_ns)
-```
+Carry timing with the value it describes. [Sample](../base.py) holds `value`, `emitted_ns` and `received_ns`.
+The [harness](../harness.py) gives fields of one message the same stamps and reuses their samples until
+another delivery. The recorder still gets plain values and all original timelines.
 
 > Do not invent timestamps. An ordinary value is a valid input.
 
@@ -124,24 +128,32 @@ different clock; it is not the emission time.
 
 `frame.map(resize)` transforms the value and preserves both stamps. Selecting or renaming a field moves
 its sample intact. Combining independent samples does not imply a single timestamp for the result.
-An unpacking codec can expose `sample.value` and pass plain values through unchanged. Place it outside an
-existing policy or immediately before a model that only consumes values. Neither has to understand `Sample`.
+[UnpackSamples](../codecs/observation.py) exposes `sample.value` on access and passes plain fields through.
+Place it before a policy or model that consumes values. A guard can read this view while forwarding the
+original samples to its child.
+
+> Adapt a published contract where it enters the system, not throughout the new implementation.
+
+[Compatibility](../compatibility.py) puts `UnpackSamples` before a server-declared v2/v3 client stack, not
+before every local policy. When a server first needs samples on the client, introduce an explicitly opt-in,
+experimental stack declaration that older clients reject. Keep it out of `latest` and require matching builds
+while its semantics evolve. A client-side change alone needs no new inference messages.
 
 ### Measuring observation age
 
 > Instrumentation should observe the computation. The computation should not have to maintain the
 > instrument’s model of what it is doing.
 
-[The observation-age metric](https://github.com/Positronic-Robotics/positronic/pull/1249) measures time
-from camera **emission** to worker start. In the example, a worker starting at 43 ms sees a frame aged
-28 ms, even if a newer frame reached the harness in the meantime. `Periodic` need only retain the sample;
-it must not save, replace and restore `Runtime.observed_ns` around a child call.
+A [rig latency study](https://github.com/Positronic-Robotics/internal/issues/3263) compared sensor delay
+with inference time and arm holds. A single age at worker start cannot distinguish a slow sensor from a
+policy reusing an old observation. [Measure the two delays separately](../../../docs/telemetry.md#reading-holds-and-observation-age).
 
-Measure at a boundary that understands observations, before unpacking discards timing. Generic submission
-cannot infer which frames a callable uses. The [documented metric](../../../docs/telemetry.md#reading-holds-and-observation-age)
-uses the oldest of the latest frames across cameras the harness reads. A [remote policy](../remote.py) can
-filter cameras before inference. Measuring only selected cameras would answer a different question; do not
-silently change the meaning of `obs.age_ms`.
+In the example, the frame is 10 ms old at the 25 ms decision. A worker starting at 43 ms receives a sample
+selected 18 ms ago, even though the current decision is at 40 ms. The harness knows each signal's emission;
+the schedule knows the sample it selected. Neither needs to tell generic submission what a callable reads.
+
+Replay selects a delivery by the episode's playback timeline. Only recorded emission and receipt times
+on the episode clock describe the signal. A harness read or a recording time cannot stand in for either.
 
 ### Snapshot cost and image ownership
 
@@ -315,19 +327,28 @@ removing the `Runtime` argument. Keep the public signature change separate from 
 
 1. **Decision clock.** Supply `OBS.TIME_NS` and `OBS.TICK` at the outer boundary, including replay. Test same-time
    resumptions, sibling calls and the reuse of an older periodic sample.
-2. **Signal samples.** Introduce `Sample`, `Sample.map` and the unpacking codec. Move observation-age
-   measurement off `Runtime.observed_ns`. Verify the metric with controlled frame and worker times.
+2. **Signal samples.** Introduce `Sample`, `Sample.map` and the unpacking codec. In a separate PR, migrate
+   replay and separate signal age at decision time from sample age at inference start. Verify both with
+   controlled emission, sampling and worker times.
+   Attach sample age to the nearest enclosing span of the requested name. Skip it if that span is absent;
+   adding an intermediate span must not redirect the measurement. Reuse `policy.submit` for worker calls
+   rather than opening a second span around the same work.
 3. **Run lifecycle and requirements.** Extract generator priming and closure from `Runtime.start`. Try the
    initial yield for requirements. Combine child needs and frames before the first observation, including
    requirements learned during a remote handshake. Account for recording needs separately.
 4. **Reporting.** Separate scoped, write-only diagnostics from required episode records and startup data.
    Test early termination and server reporting before removing `record` and `set_metadata` from processors.
+   Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
+   Compare the cost with batched writes and preserve episode counts for samples taken between steps.
 5. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
 6. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
    `has_ready_answers()` checks with each child's declared interests. Add waiting and delegation helpers.
 7. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
    admission, cancellation and draining. Remove the remaining `Runtime` arguments separately.
+   Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
+   `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
+   timing report's grouping of encodes by call.
 8. **Serving.** Start one generator per session, then separate `Remote` from policy assembly. Compare a
    stateful run locally and remotely, including codec placement. Prefer preserving the wire over maintaining
    two Python APIs. Keep the server installation lightweight.

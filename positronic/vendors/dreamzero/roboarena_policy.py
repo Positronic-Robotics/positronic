@@ -24,7 +24,7 @@ from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
 from positronic.policy import Policy, PolicyRun, Runtime, Sequential
-from positronic.policy.codecs import ACTION
+from positronic.policy.codecs import ACTION, UnpackSamples
 from positronic.policy.executor import report_server_time
 from positronic.policy.keys import ACTION_FPS, CallLog
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -108,7 +108,9 @@ def local_stack(config: Mapping[str, Any], binarize_grip: bool) -> Sequential:
     codec = CODEC.override(
         binarize_grip=(obs_keys.GRIP,) if binarize_grip else None, **{IMAGE_SIZE_OVERRIDE: image_size(config)}
     ).instantiate()
-    return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), codec)
+    return Sequential(
+        TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), UnpackSamples(), codec
+    )
 
 
 # The keys the chunk can arrive under in the server's reply, which is a mapping. The first key that the reply

@@ -807,7 +807,7 @@ class TestADroppedConnectionReconnects:
         dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
         reopened = _connection(_ready('second'), _answer(None), _answer(None))
         session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
-        infer = ChangesOnly(['prompt']).wrap(session.infer)
+        infer = ChangesOnly(['prompt']).wrap(lambda obs: session.infer(dict(obs)))
 
         infer({'prompt': 'pick', 'frame': 1})
         infer({'prompt': 'pick', 'frame': 2})
@@ -1395,7 +1395,7 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
     log = EpisodeLog(lambda: Time(world=now))
     with closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE, log=log)) as executor:
         with closing(ExecutionRuntime(executor)) as runtime, closing(runtime.start(policy)) as run:
-            step = run.send(executor.start_tick(None))
+            step = run.send(executor.start_tick())
             assert step is not None and step.resume_at_ns == 110_000_000
     series = _logged_series(log)
     assert _call(series, CallLog.SENT_NS) == [10_000_000]
@@ -2229,7 +2229,7 @@ RECEIVED = 'received'
 
 
 class _ReceivedKeys(Codec):
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> dict:
         return {RECEIVED: sorted(data)}
 
     def decode(self, data: Any) -> Any:
@@ -2873,6 +2873,7 @@ def test_bare_commands_cross_the_wire_as_typed_commands(start_server, make_mock_
         telemetry_keys.SPAN_POLICY_SUBMIT,
         'inference_schedule',
         'trajectory_player',
+        'unpack_samples',
         'sequential',
         'remote_policy',
     ):
