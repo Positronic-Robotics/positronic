@@ -229,6 +229,7 @@ def test_droid_robolab_passes_the_grip_in_full_to_the_binary_gripper_of_robolab(
     env._num_envs, env._env = 1, types.SimpleNamespace(device='cpu')
     env._grip = _zeros(1)
     env._joint_targets = lambda commands: _zeros(1, 7)
+    env._motion_guard = module.motion_guard.MotionGuard(1, module.motion_guard.fr3_speed_limit)
 
     sent = [float(env._action({0: protocol.single_arm_action(_HOLD, float(grip))})[0, 7]) for grip in _SWEEP]
 

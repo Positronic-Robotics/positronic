@@ -144,6 +144,10 @@ FRAME_FAULT = 'fault'
 FAULT_NONFINITE_ARM = 'nonfinite_arm_state'
 # The fault of a slot whose finite arm state is far outside what the arm can have (``arm_fault.arm_faults``).
 FAULT_ARM_OUT_OF_RANGE = 'arm_state_out_of_range'
+# The faults of a slot whose motion the operator of the real FR3 rig stops (``motion_guard.MotionGuard``): too many
+# jumps of the joint target, and a joint speed near the FR3 limit.
+FAULT_TARGET_JUMPS = 'arm_target_jumps'
+FAULT_JOINT_SPEED = 'arm_joint_speed'
 # An env answers the server one entry per slot under this field; the wire to a client carries one slot's frame.
 SLOTS = 'slots'
 
