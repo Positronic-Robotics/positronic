@@ -4,10 +4,13 @@ import json
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import urlencode
 
 import numpy as np
+import pos3
 import pytest
 from openpi_client import msgpack_numpy
 from platform_client.policy_container import WARMUP_DEADLINE_S
@@ -25,6 +28,9 @@ from positronic.drivers.roboarm.models import (
     parse_ee_frames,
 )
 from positronic.offboard import server_utils
+from positronic.offboard.client import InferenceClient
+from positronic.offboard.tests.conftest import StartServer
+from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION
 from positronic.policy.spec import from_spec
 from positronic.vendors import openpi
@@ -74,6 +80,40 @@ def test_a_bound_checkpoint_states_the_frame_it_was_trained_in(name, offset):
     deployment = COMMANDS[name].kwargs['pipeline'].instantiate()
     frame = parse_ee_frames(deployment.meta()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
     assert frame == EEFrame(site=GRIPPER_SITE, offset=offset)
+
+
+@pytest.mark.parametrize('terms', [None, '  test-only corrections v1  '])
+def test_only_the_server_can_declare_the_checkpoint_license(
+    start_server: StartServer, tmp_path: Path, terms: str | None
+):
+    (tmp_path / '0').mkdir()
+    command = COMMANDS['droid_jointpos'].override(**{'model.checkpoints_dir': str(tmp_path)})
+    if terms is not None:
+        command = command.override(**{'model.license': terms})
+    with pos3.mirror(), mock.patch('positronic.vendors.openpi.server.OpenpiSubprocess', autospec=True) as subprocess:
+        subprocess.return_value.client.infer.return_value = {openpi.ACTIONS: np.zeros((1, 8))}
+        model = command.kwargs['model'].instantiate()
+    served = start_server(model, command.kwargs['pipeline'])
+    for key in ('license', 'model.license'):
+        query = urlencode({key: json.dumps('client-terms')})
+        with pytest.raises(RuntimeError, match=key.split('.')[0]):
+            InferenceClient(*served.ws(query)).new_session()
+    with contextlib.closing(InferenceClient(*served.ws()).new_session()) as session:
+        assert session.metadata[policy_keys.CHECKPOINT_ID] == '0'
+        if terms is None:
+            assert policy_keys.LICENSE not in session.metadata
+        else:
+            assert session.metadata[policy_keys.LICENSE] == terms
+
+
+@pytest.mark.parametrize('terms', ['', ' \t', False, 7, ['test-only'], {'terms': 'test-only'}])
+def test_the_checkpoint_license_must_be_a_nonempty_string(terms: object):
+    command = COMMANDS['droid_jointpos'].override(**{'model.license': terms})
+    with (
+        mock.patch('positronic.vendors.openpi.server.OpenpiSubprocess', autospec=True),
+        pytest.raises(ValueError, match='license'),
+    ):
+        command.kwargs['model'].instantiate()
 
 
 @contextlib.contextmanager

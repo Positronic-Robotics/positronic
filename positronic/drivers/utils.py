@@ -1,4 +1,4 @@
-"""Shared by the drivers: the handles a run owns, and the moves a device is asked to make."""
+"""Shared by the drivers: the handles a run owns, the moves a device is asked to make, and the rate of its commands."""
 
 import logging
 import math
@@ -19,6 +19,45 @@ from positronic.telemetry_keys import ATTR_COMMAND_AGE_MS, ATTR_COMMAND_SYNC, SP
 logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
+
+
+@dataclass(frozen=True)
+class SendPeriod:
+    """The commands that a driver sent to its device in ``seconds``, and the longest time between two of them."""
+
+    count: int
+    seconds: float
+    longest_gap_s: float
+
+    @property
+    def rate_hz(self) -> float:
+        return self.count / self.seconds
+
+
+class SendRate:
+    """Counts the commands that a driver sends to its device, in periods of ``period_s`` or longer. A period ends at the
+    command that starts the next one."""
+
+    def __init__(self, period_s: float):
+        self._period_s = period_s
+        self._begun_at: float | None = None  # None before the first command
+        self._sent_at = 0.0
+        self._count = 0
+        self._longest_gap_s = 0.0
+
+    def sent(self, now: float) -> SendPeriod | None:
+        """Count a command sent at ``now``. Return the period that it ends, or None while the period goes on."""
+        if self._begun_at is None:
+            self._begun_at = self._sent_at = now
+            return None
+        self._count += 1
+        self._longest_gap_s = max(self._longest_gap_s, now - self._sent_at)
+        self._sent_at = now
+        if now - self._begun_at < self._period_s:
+            return None
+        period = SendPeriod(self._count, now - self._begun_at, self._longest_gap_s)
+        self._begun_at, self._count, self._longest_gap_s = now, 0, 0.0
+        return period
 
 
 class MoveStatus(Enum):
@@ -43,6 +82,23 @@ class RecoveryOutcome(Enum):
 
     CLEARED = auto()
     NOT_CLEARED = auto()
+
+
+class RecoveryAsReady(pimm.calls.Call[None, None]):
+    """A recover call that a driver answers as a ready call: an answer with no error is ``CLEARED``."""
+
+    def __init__(self, call: pimm.calls.Call[None, RecoveryOutcome]):
+        self._call = call
+
+    @property
+    def request(self) -> None:
+        return None
+
+    def set_result(self, value: None) -> None:
+        self._call.set_result(RecoveryOutcome.CLEARED)
+
+    def set_exception(self, exc: BaseException) -> None:
+        self._call.set_exception(exc)
 
 
 class RecoveryStep(Enum):
@@ -84,7 +140,8 @@ class CommandReceipt:
 
     read_ns: int  # epoch nanoseconds, the bound a span takes
     sync: bool
-    age_ms: float | None  # from the emit to the read; a call carries no emit time
+    emitted_wall_ns: int | None  # the command's monotonic emission time, absent on a call
+    _read_wall_ns: int = field(default_factory=time.monotonic_ns, init=False, repr=False)
     _recorded: bool = field(default=False, init=False, repr=False)
 
     def applied(self) -> None:
@@ -98,8 +155,8 @@ class CommandReceipt:
         if not telemetry.enabled(telemetry.Level.STEP):
             return
         attrs: dict[str, bool | float] = {ATTR_COMMAND_SYNC: self.sync}
-        if self.age_ms is not None:
-            attrs[ATTR_COMMAND_AGE_MS] = self.age_ms
+        if self.emitted_wall_ns is not None:
+            attrs[ATTR_COMMAND_AGE_MS] = (self._read_wall_ns - self.emitted_wall_ns) / 1e6
         telemetry.record_span(SPAN_DRIVER_COMMAND, self.read_ns, time.time_ns(), telemetry.Level.STEP, **attrs)
 
 
@@ -163,9 +220,9 @@ class Moves(Generic[T]):
         A call comes first, because a signal holds only its latest value and a setpoint read in the same tick
         would be lost. A device a move already owns is asked for nothing.
         """
-        request, age_ms = (None, None) if self.busy else self._read_request()
+        request, emitted_wall_ns = (None, None) if self.busy else self._read_request()
         sync = isinstance(request, pimm.calls.Call)
-        self._receipt = None if request is None else CommandReceipt(time.time_ns(), sync, age_ms)
+        self._receipt = None if request is None else CommandReceipt(time.time_ns(), sync, emitted_wall_ns)
         return request
 
     def take(self) -> CommandReceipt | None:
@@ -174,14 +231,13 @@ class Moves(Generic[T]):
         receipt, self._receipt = self._receipt, None
         return receipt
 
-    def _read_request(self) -> tuple[pimm.calls.Call[T, MoveStatus] | T | None, float | None]:
-        """The waiting call, else the new setpoint with its age in milliseconds since its emit."""
+    def _read_request(self) -> tuple[pimm.calls.Call[T, MoveStatus] | T | None, int | None]:
+        """The waiting call, else the new setpoint with its emission time."""
         if (call := next(self._sync_move.incoming(), None)) is not None:
             return call, None
         if (msg := pimm.read_updated(self._async_move)) is None:
             return None, None
-        emitted = msg.time.get(EMITTED_WALL)  # every clock stamps this timeline from the host monotonic clock
-        return pimm.message_value(msg), None if emitted is None else (time.monotonic_ns() - emitted) / 1e6
+        return pimm.message_value(msg), msg.time.get(EMITTED_WALL)
 
     def resumed(self, now: float) -> None:
         """The driver loop runs again at ``now``, after it gave control back to the world."""

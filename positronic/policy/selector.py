@@ -18,6 +18,7 @@ from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.policy.help import AnswerPress, Help, Requests
+from positronic.policy.keys import OBS
 from positronic.policy.needs import Needs, UnmetNeeds, joined_needs, stated_needs, unmet
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
@@ -347,9 +348,9 @@ class Selector(Policy):
                 values = self._recorded(turn, source, held) | help_values
                 if source in ended:
                     if owner != source or values:
-                        yield Step({}, runtime.time_ns, {control.CONTROL_SOURCE: source, **values})
+                        yield Step({}, obs[OBS.TIME_NS], {control.CONTROL_SOURCE: source, **values})
                     return self._end(runtime, source, ended[source])
                 owner = source
                 # While the rig holds, no source has a step when each source that has not ended pauses.
-                due = min((step.resume_at_ns for step in turn.steps.values()), default=runtime.time_ns)
+                due = min((step.resume_at_ns for step in turn.steps.values()), default=obs[OBS.TIME_NS])
                 obs = yield Step({} if held else turn.commands(), due, {control.CONTROL_SOURCE: source, **values})

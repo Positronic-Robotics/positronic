@@ -3,16 +3,23 @@
 This package provides drivers for various robot arms including Franka, Kinova, and SO-101.
 """
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
+from typing import TYPE_CHECKING
 
 import numpy as np
 
+import pimm
 from positronic import geom
+from positronic.drivers.recording import COMMAND_EMITTED_WALL
 
 # Import command submodule to make it accessible as roboarm.command
 from . import command
+
+if TYPE_CHECKING:
+    from positronic.drivers.utils import CommandReceipt
 
 
 class RobotStatus(IntEnum):
@@ -51,14 +58,28 @@ class GuardReport:
     """What the guard of an arm reports while the arm holds a workspace box. Counts and depths run from the time
     that the box was set."""
 
-    # Per side, the moves that the guard shortened or braked at that side.
+    # Per side, the commands that the box kept the arm short of at that side. A command counts once at a side, whether
+    # the IK, the clip of the target or a brake held it there.
     bindings: dict[BoxSide, int]
-    # The moves that the guard shortened or braked to keep the arm links apart.
+    # The commands that the arm itself kept the arm short of, so that its links stay apart.
     self_bindings: int
     # Per side, how far in metres a bounded part of the arm went past its floor at that side; 0 if none did.
     deepest: dict[BoxSide, float]
     # The joint target of the last move after the guard; None before the first move.
     committed_target: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class JointBrakeReport:
+    """What the joint range brake of an arm reports. The brake slows the reference of a joint near a limit of its
+    range, so that the joint stops at the limit. Counts run from the connection to the arm."""
+
+    # Per joint, the control ticks in which the brake slowed the reference
+    braked_ticks: np.ndarray
+    # Per joint, the targets that the brake moved inside the range where it can stop the joint
+    clamps: np.ndarray
+    # Per joint, the distance in rad from the measured position to the nearer limit of the range
+    margin: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -153,6 +174,20 @@ class State(ABC):
         """The report of the guard while the arm holds a workspace box; None with no box."""
         return None
 
+    # rules-allow: widened-contract — each arm with a joint range brake reports it here; an arm without one has none,
+    # as ee_wrench
+    @property
+    def joint_brake(self) -> JointBrakeReport | None:
+        """The report of the joint range brake of the arm; None where the arm has no such brake."""
+        return None
+
+    # rules-allow: widened-contract — each arm that names its faults counts them here; an arm that names none has no
+    # counts, as ee_wrench
+    @property
+    def fault_counts(self) -> np.ndarray | None:
+        """Per fault that the arm names, how many readings raised it; None where the arm names no fault."""
+        return None
+
     # rules-allow: widened-contract — each arm whose motors report a temperature reports it here; an arm with no such
     # report has none, as ee_wrench
     @property
@@ -168,6 +203,26 @@ class State(ABC):
         return None
 
 
+class JointTargetCommands(pimm.ControlSystemReceiver[command.CommandType]):
+    """The command port of an arm that reports the joint target it requests for each streamed command."""
+
+    def __init__(self, owner: pimm.ControlSystem):
+        super().__init__(owner)
+        self.requested_joints = pimm.ControlSystemEmitter[pimm.shared_memory.NumpySMAdapter](owner)
+
+    def report(self, target: np.ndarray, receipt: 'CommandReceipt | None') -> None:
+        if not self.requested_joints.num_bound or receipt is None or receipt.emitted_wall_ns is None:
+            return
+        stamp = pimm.Time(**{COMMAND_EMITTED_WALL: receipt.emitted_wall_ns})
+        try:
+            self.requested_joints.emit(pimm.shared_memory.NumpySMAdapter.lazy_init(target, None), time=stamp)
+        except (OSError, EOFError, BufferError) as exc:
+            # An optional recording can miss a request the arm has already received.
+            logging.getLogger(__name__).error(
+                'Cannot record the joint request at %d ns: %s', receipt.emitted_wall_ns, exc
+            )
+
+
 @dataclass(frozen=True)
 class Setpoint:
     """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed.
@@ -181,6 +236,8 @@ class Setpoint:
 __all__ = [
     'BoxSide',
     'GuardReport',
+    'JointBrakeReport',
+    'JointTargetCommands',
     'MotorTemperatures',
     'MoveHold',
     'RobotStatus',

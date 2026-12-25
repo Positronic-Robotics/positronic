@@ -18,13 +18,16 @@ from websockets.sync.server import ServerConnection, serve
 from pimm.time import Time
 from positronic import keys as rig
 from positronic.drivers.roboarm import RobotStatus
+from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.eval import InferenceCharge
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import RoboarenaClient
+from positronic.policy.base import Sample
 from positronic.policy.codecs import ACTION
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
 from positronic.policy.keys import CallLog
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.dreamzero import roboarena as wire
 from positronic.vendors.dreamzero import roboarena_policy
 
@@ -145,7 +148,9 @@ def start_stack(client, clock: Clock):
     Built through `local_stack` rather than here, so the test runs the stack a run executes.
     """
     runtime = Executor(clock, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(roboarena_policy.local_stack(ANNOUNCED), endpoint_over(client, ANNOUNCED, runtime))
+    run = start_policy(
+        runtime, roboarena_policy.local_stack(ANNOUNCED, binarize_grip=True), endpoint_over(client, ANNOUNCED, runtime)
+    )
     return runtime, run
 
 
@@ -387,7 +392,7 @@ class TestTheWire:
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
                 runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-                run = runtime.start(policy)
+                run = start_policy(runtime, policy)
                 runtime.close()
                 run.close()
 
@@ -400,7 +405,7 @@ class TestTheWire:
 
         with patch('positronic_wire.roboarena.connect', return_value=websocket_answering(serialize(ANNOUNCED))) as dial:
             runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-            run = runtime.start(policy)
+            run = start_policy(runtime, policy)
             runtime.close()
             run.close()
 
@@ -422,7 +427,7 @@ class TestTheWire:
         address = RoboarenaAddress('localhost', silent_after_announcing)
         policy = roboarena_policy.RoboarenaPolicy(address, infer_timeout=INFER_TIMEOUT_S)
         runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(policy)
+        run = start_policy(runtime, policy)
         started = time.monotonic()
         try:
             run.send(rig_observation())
@@ -441,7 +446,7 @@ class TestTheWire:
         sockets = [websocket_answering(serialize(config)) for config in (ANNOUNCED, second)]
         built = []
 
-        def record(config):
+        def record(config, *_):
             built.append(config)
             raise StopRun
 
@@ -456,6 +461,33 @@ class TestTheWire:
         assert [config[wire.RESOLUTION] for config in built] == [[180, 320], [144, 256]]
 
 
+def played_grip(policy, grip: float) -> float:
+    """The grip target of the first command that `policy` plays from a chunk whose every row grips at `grip`."""
+    chunk = np.zeros((32, FRANKA_JOINTS_GRIP_WIDTH), dtype=np.float32)
+    chunk[:, -1] = grip
+    websocket = websocket_answering(serialize(ANNOUNCED), serialize({roboarena_policy.ACTIONS_FIELDS[0]: chunk}))
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+    with patch('positronic_wire.roboarena.connect', return_value=websocket):
+        run = start_policy(runtime, policy)
+        try:
+            run.send(rig_observation())
+            wait_for_answer(runtime)
+            return run.send(rig_observation()).commands[rig.TARGET_GRIP]
+        finally:
+            runtime.close()
+            run.close()
+
+
+class TestTheGrip:
+    @pytest.mark.parametrize(('grip', 'target'), [(0.7, 1.0), (0.51, 1.0), (0.5, 0.0), (0.2, 0.0)])
+    def test_the_gripper_closes_above_half_and_opens_at_or_below_it(self, grip, target):
+        assert played_grip(roboarena_policy.RoboarenaPolicy(ADDRESS), grip) == target
+
+    def test_a_policy_that_does_not_binarize_plays_the_grip_that_the_server_answered(self):
+        policy = roboarena_policy.RoboarenaPolicy(ADDRESS, binarize_grip=False)
+        assert played_grip(policy, 0.7) == pytest.approx(0.7)
+
+
 class StopRun(Exception):
     """Ends a run as it is built, once the config it was built from is recorded."""
 
@@ -463,7 +495,8 @@ class StopRun(Exception):
 class TestTheStack:
     def test_the_rig_s_own_observation_reaches_the_wire_as_that_server_requires_it(self):
         client = FakeClient(np.zeros((32, 8), dtype=np.float32))
-        one_inference(client, rig_observation())
+        obs = rig_observation()
+        one_inference(client, {name: value if name == rig.TASK else Sample(value, 0, 0) for name, value in obs.items()})
 
         sent = client.sent[0]
         assert set(sent) == REQUIRED
@@ -524,7 +557,7 @@ def logged_episode(websocket, drive) -> dict[str, list]:
     log = EpisodeLog(lambda: Time(world=0))
     runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE, log=log)
     with patch('positronic_wire.roboarena.connect', return_value=websocket):
-        run = runtime.start(roboarena_policy.RoboarenaPolicy(ADDRESS))
+        run = start_policy(runtime, roboarena_policy.RoboarenaPolicy(ADDRESS))
         try:
             drive(runtime, run)
         finally:

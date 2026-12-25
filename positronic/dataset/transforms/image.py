@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 
@@ -29,14 +30,33 @@ class ResizeMode(Enum):
     STRETCH = 'stretch'
 
 
+@dataclass(frozen=True)
+class CropBox:
+    """A box in fractions of a frame's width and height: 0 is the left or top edge, 1 the right or bottom edge."""
+
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+    def __post_init__(self):
+        if not (0.0 <= self.left < self.right <= 1.0 and 0.0 <= self.top < self.bottom <= 1.0):
+            raise ValueError(f'A crop box must lie inside the frame and hold an area, got {self}')
+
+    def crop(self, frame: np.ndarray) -> np.ndarray:
+        height, width = frame.shape[:2]
+        rows = slice(round(self.top * height), round(self.bottom * height))
+        columns = slice(round(self.left * width), round(self.right * width))
+        return frame[rows, columns]
+
+
 def transform_frame(
     img: np.ndarray, width: int, height: int, *, mode: ResizeMode, resample: Resample = Resample.BILINEAR
 ) -> np.ndarray:
     """Bound without enlarging, fit and zero-pad, or stretch to the exact requested size."""
     h, w = img.shape[:2]
     if mode is ResizeMode.PAD:
-        ratio = max(w / width, h / height)
-        tw, th = int(w / ratio), int(h / ratio)
+        tw, th = fitted_size(w, h, width, height)
     elif mode is ResizeMode.BOUND:
         scale = min(1.0, width / w, height / h)
         tw, th = int(w * scale), int(h * scale)
@@ -51,11 +71,21 @@ def transform_frame(
     else:
         interpolation = cv2.INTER_AREA if resample is Resample.AREA else cv2.INTER_LINEAR
         resized = cv2.resize(np.ascontiguousarray(img), (tw, th), interpolation=interpolation)
-    if mode is not ResizeMode.PAD:
-        return resized
-    output = np.zeros((height, width, *resized.shape[2:]), dtype=resized.dtype)
+    return zero_padded(resized, width, height) if mode is ResizeMode.PAD else resized
+
+
+def fitted_size(w: int, h: int, width: int, height: int) -> tuple[int, int]:
+    """The size of a ``w`` by ``h`` frame scaled to fit ``width`` by ``height`` with its aspect ratio."""
+    ratio = max(w / width, h / height)
+    return int(w / ratio), int(h / ratio)
+
+
+def zero_padded(frame: np.ndarray, width: int, height: int) -> np.ndarray:
+    """``frame`` in the centre of a ``width`` by ``height`` frame of zeros."""
+    th, tw = frame.shape[:2]
+    output = np.zeros((height, width, *frame.shape[2:]), dtype=frame.dtype)
     x, y = (width - tw) // 2, (height - th) // 2
-    output[y : y + th, x : x + tw] = resized
+    output[y : y + th, x : x + tw] = frame
     return output
 
 

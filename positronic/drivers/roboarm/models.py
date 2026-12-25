@@ -249,6 +249,11 @@ def attach_robotiq_2f85(arm_root: ET.Element, meshes: dict[str, bytes]) -> dict:
     return gripper[roboarm_keys.GRIPPER]
 
 
+FRANKA_JOINT_NAMES = tuple(f'joint{i}' for i in range(1, 8))
+# A row of one Franka, the DROID state and joint-position action: the joints and then the grip.
+FRANKA_JOINTS_GRIP_WIDTH = len(FRANKA_JOINT_NAMES) + 1
+
+
 @lru_cache(maxsize=1)
 def bundled_franka_model() -> dict:
     """FR3 and Robotiq 2F-85 model metadata."""
@@ -260,13 +265,17 @@ def bundled_franka_model() -> dict:
     return {
         roboarm_keys.URDF: ET.tostring(arm_root, encoding='unicode'),
         roboarm_keys.MESHES: meshes,
-        roboarm_keys.JOINT_NAMES: [f'joint{i}' for i in range(1, 8)],
+        roboarm_keys.JOINT_NAMES: list(FRANKA_JOINT_NAMES),
         roboarm_keys.GRIPPER: gripper,
     }
 
 
 YAM_JOINT_NAMES = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6')
 YAM_JOINTS = len(YAM_JOINT_NAMES)
+# Where the driver parks the arm: joints 2 and 3 rest on their lower mechanical stops at zero.
+YAM_PARK_JOINTS = np.zeros(YAM_JOINTS)
+# The state and each action of a two-YAM policy: per arm, left first, the joints and then the grip.
+BIMANUAL_YAM_JOINTS_GRIP_WIDTH = (YAM_JOINTS + 1) * len(keys.BIMANUAL_ARMS)
 YAM_WRIST_LINK = 'link6'
 # The vendored YAM MJCF, relative to the package: the model the driver solves FK and IK on, at ``GRIPPER_SITE``.
 YAM_MJCF_PATH = 'assets/i2rt_yam/yam.xml'

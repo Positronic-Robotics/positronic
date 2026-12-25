@@ -7,31 +7,48 @@ import os
 import shutil
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 import pytest
 
 import pimm
-from pimm.tests.testing import MockClock
-from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
-from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
+from pimm.shared_memory import NumpySMAdapter
+from pimm.tests.testing import MockClock, wire_call
+from positronic import keys
+from positronic.drivers.camera import (
+    BASELINE,
+    CAMERA_MATRIX,
+    CAPTURE_TIME,
+    EYE_SIZE,
+    FRAME_NUMBER,
+    HANDOFF_TIME,
+    CameraFrame,
+    linux_video,
+    usb,
+    zed_isp,
+    zed_uvc,
+)
+from positronic.drivers.camera.tests.fakes import FakeExtensionUnit, StereoCopies, with_lost_blocks
 from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
     BT601_LIMITED,
     DEFAULT_RECTIFICATION,
     CameraMatrix,
+    Eye,
     Rectification,
     Resolution,
+    StereoReading,
     YuvToRgb,
     read_calibration,
-    rectified_left,
+    rectified,
 )
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.tests.testing_coutils import RecordingEmitter
+from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 ZED_2I_SERIAL = 20000001
@@ -327,6 +344,8 @@ class PixelFormat(enum.Enum):
 
 class BufferFlag(enum.IntFlag):
     ERROR = 0x40
+    TIMESTAMP_MONOTONIC = 0x2000
+    TIMESTAMP_MASK = 0xE000
 
 
 CONTROL_NAMES = (
@@ -367,12 +386,25 @@ class FakeControl:
 class FakeDevice:
     """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high.
 
-    The n-th read carries the n-th of ``flags``, and 0 after them. Its exposure starts n frames after the first.
+    The n-th read carries the n-th of ``flags``, and none after them. Its time is on the monotonic clock, and its
+    exposure starts n frames after the first.
+    The reads in ``torn_reads``, counted from 0, send ``frame`` as `_torn_frame` gives it. The reads in
+    ``shifted_reads`` send it with one lost block in mid-frame.
     """
 
-    def __init__(self, path: Path, frame: np.ndarray, size: tuple[int, int], flags: tuple[int, ...]):
+    def __init__(
+        self,
+        path: Path,
+        frame: np.ndarray,
+        size: tuple[int, int],
+        flags: tuple[int, ...],
+        torn_reads: frozenset[int] = frozenset(),
+        shifted_reads: frozenset[int] = frozenset(),
+    ):
         self.path, self.frame, self.size = path, frame, size
         self.flags = list(flags)
+        self.torn_reads = torn_reads
+        self.shifted_reads = shifted_reads
         self.reads = 0
         self.buffers: int | None = None
         self.info = types.SimpleNamespace(buffers=['capture'])
@@ -395,18 +427,31 @@ class FakeDevice:
     def set_fps(self, buffer_type, fps: int) -> None:
         pass
 
+    def _torn_frame(self) -> np.ndarray:
+        """``frame`` as a ZED can send it after a frame that lost USB data: zero bytes, then the start of ``frame``."""
+        # A ZED 2i sent this many zero bytes at 2560x720
+        zero_fill_bytes = 14_336
+        torn = np.roll(self.frame, zero_fill_bytes)
+        torn.reshape(-1)[:zero_fill_bytes] = 0
+        return torn
+
     def read(self, timeout: float | None) -> types.SimpleNamespace:
         width, height = self.size
         exposed_us = EXPOSED_AT_US + self.reads * FRAME_US
+        frame = self._torn_frame() if self.reads in self.torn_reads else self.frame
+        if self.reads in self.shifted_reads:
+            frame = with_lost_blocks(frame, height // 2, blocks=1)
+        sequence = self.reads
         self.reads += 1
         return types.SimpleNamespace(
-            data=self.frame.tobytes(),
+            data=frame.tobytes(),
             width=width,
             height=height,
             pixel_format=PixelFormat.YUYV,
-            flags=BufferFlag(self.flags.pop(0) if self.flags else 0),
+            flags=BufferFlag.TIMESTAMP_MONOTONIC | (self.flags.pop(0) if self.flags else 0),
             buff=types.SimpleNamespace(
-                timestamp=types.SimpleNamespace(secs=exposed_us // 1_000_000, usecs=exposed_us % 1_000_000)
+                sequence=sequence,
+                timestamp=types.SimpleNamespace(secs=exposed_us // 1_000_000, usecs=exposed_us % 1_000_000),
             ),
         )
 
@@ -440,32 +485,27 @@ def extension_unit(monkeypatch) -> FakeExtensionUnit:
     return unit
 
 
-@pytest.fixture(autouse=True)
-def _opencv_threads():
-    """Give OpenCV back the thread count that a camera run sets."""
-    threads = cv2.getNumThreads()
-    yield
-    cv2.setNumThreads(threads)
-
-
 def _camera(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     frame: np.ndarray,
     rectification: Rectification = DEFAULT_RECTIFICATION,
-    size=(2 * WIDTH, HEIGHT),
+    size: tuple[int, int] = (2 * WIDTH, HEIGHT),
     flags: tuple[int, ...] = (),
-    **options,
+    torn_reads: frozenset[int] = frozenset(),
+    shifted_reads: frozenset[int] = frozenset(),
+    **options: Any,
 ):
     """The driver for the ZED 2i fixture, whose capture node sends ``frame``, and the devices it opened."""
     opened: list[FakeDevice] = []
 
     def device(path: Path) -> FakeDevice:
-        opened.append(FakeDevice(path, frame, size, flags))
+        opened.append(FakeDevice(path, frame, size, flags, torn_reads, shifted_reads))
         return opened[-1]
 
     monkeypatch.setattr(linux_video, 'Device', device)
     monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
     monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
+    monkeypatch.setattr(linux_video, 'BufferFlag', BufferFlag)
     monkeypatch.setattr(zed_uvc, 'BufferFlag', BufferFlag)
     found = zed_uvc.video_node
     monkeypatch.setattr(
@@ -475,19 +515,23 @@ def _camera(
     return camera, opened
 
 
-def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]:
+def _messages(camera: zed_uvc.ZedUvcCamera, count: int) -> list[tuple[pimm.Time, np.ndarray]]:
+    """The times and the picture of each of the first ``count`` images."""
     clock, frames = MockClock(), RecordingEmitter()
     assert isinstance(camera.frame, pimm.ControlSystemEmitter)
     camera.frame._bind(frames, clock=clock)
     for command in camera.run(StopFlag(), clock):
         images = [(stamp, data) for stamp, data in frames.emitted if not isinstance(data, pimm.SignalError)]
-        if images:
-            stamp, data = images[0]
-            return stamp, Serializers.camera_images(data)
+        if len(images) >= count:
+            return [(stamp, data.array) for stamp, data in images]
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
-        assert clock.now() < 1.0, 'no image in 1 s'
-    raise AssertionError('the loop ended before it sent an image')
+        assert clock.now() < 1.0, f'fewer than {count} images in 1 s'
+    raise AssertionError(f'the loop ended before it sent {count} images')
+
+
+def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]:
+    return _messages(camera, 1)[0]
 
 
 def _first_image(camera: zed_uvc.ZedUvcCamera) -> np.ndarray:
@@ -595,6 +639,62 @@ def test_a_frame_with_the_error_flag_is_dropped_and_the_next_frame_is_sent(monke
     assert opened[0].reads == 2
 
 
+def test_a_full_size_frame_that_starts_with_zero_fill_is_dropped_and_the_frames_around_it_are_sent(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(
+        monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), flags=(0, BufferFlag.ERROR), torn_reads=frozenset({2})
+    )
+
+    stamps = [stamp for stamp, _ in _messages(camera, 2)]
+
+    assert [stamp[CAPTURE_TIME] for stamp in stamps] == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 3)]
+    assert [stamp[FRAME_NUMBER] for stamp in stamps] == [0, 3]
+
+
+def _textured_yuyv() -> np.ndarray:
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 0, 128, 128)
+    frame[..., 0] = np.random.default_rng(0).integers(60, 160, size=frame.shape[:2], dtype=np.uint8)
+    return frame
+
+
+def test_a_frame_whose_rows_are_shifted_from_mid_frame_on_is_dropped_and_the_frames_around_it_are_sent(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(monkeypatch, _textured_yuyv(), shifted_reads=frozenset({2, 4}))
+
+    capture_times = [stamp[CAPTURE_TIME] for stamp, _ in _messages(camera, 4)]
+
+    assert capture_times == [(EXPOSED_AT_US + n * FRAME_US) * 1_000 for n in (0, 1, 3, 5)]
+
+
+def test_a_ready_call_on_a_camera_that_opens_with_a_torn_frame_is_answered_after_the_next_frame(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), torn_reads=frozenset({0}))
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    with pimm.World() as world:
+        ready = pimm.calls.ControlSystemCaller[None, None](camera)
+        wire_call(world, ready, camera.ready)
+        answer = ready(None)
+        for command in camera.run(StopFlag(), clock):
+            assert isinstance(command, pimm.Sleep)
+            clock.advance(command.seconds)
+            if clock.now() >= 0.1:
+                break
+
+        assert answer.result() is None
+    assert frames.emitted[0][0][CAPTURE_TIME] == (EXPOSED_AT_US + FRAME_US) * 1_000
+
+
+def test_a_black_frame_is_sent(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 0, 128, 128))
+
+    assert not _first_image(camera).any()
+
+
 def test_each_image_carries_the_start_of_its_exposure_and_a_later_hand_off_on_the_monotonic_clock(monkeypatch):
     camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
     before = time.monotonic_ns()
@@ -635,13 +735,269 @@ def test_a_point_of_the_raw_left_image_is_where_the_calibration_puts_it_in_the_i
     image = _first_image(camera)
 
     calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
-    rotation, matrix = rectified_left(calibration, Rectification())
+    rotation, matrix = rectified(calibration, Rectification())
     left = calibration.left
     expected = cv2.undistortPoints(
         np.array([[raw_point]], dtype=np.float64), left.camera_matrix, left.distortion, R=rotation, P=matrix
     )[0, 0]
     brightest = np.unravel_index(np.argmax(image[..., 1]), image.shape[:2])
     assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
+
+
+def _stereo_switch(camera: zed_uvc.ZedUvcCamera) -> ManualCommandReceiver[bool]:
+    """The input that turns the stereo pairs of ``camera`` on and off, with no message yet."""
+    switch = ManualCommandReceiver[bool]()
+    camera.stereo_on._bind(switch)
+    return switch
+
+
+def _first_frame_and_pair_messages(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time, NumpySMAdapter], ...]:
+    """The time and the message of the first frame and of the first stereo pair, with ``stereo`` bound and on."""
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    camera.stereo._bind(pairs, clock=clock)
+    _stereo_switch(camera).push(True)
+    for command in camera.run(StopFlag(), clock):
+        if pairs.emitted:
+            return frames.emitted[0], pairs.emitted[0]
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        assert clock.now() < 1.0, 'no stereo pair in 1 s'
+    raise AssertionError('the loop ended before it sent a stereo pair')
+
+
+def _first_frame_and_pair(camera: zed_uvc.ZedUvcCamera) -> tuple[tuple[pimm.Time, np.ndarray], ...]:
+    """The time and the image of the first frame and of the first stereo pair, with ``stereo`` bound and on."""
+    return tuple((stamp, data.array.copy()) for stamp, data in _first_frame_and_pair_messages(camera))
+
+
+def test_a_bound_stereo_channel_sends_pairs_only_while_it_is_on_and_the_frames_go_on(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    camera.stereo._bind(pairs, clock=clock)
+    switch = _stereo_switch(camera)
+    loop = camera.run(StopFlag(), clock)
+
+    def drive(more_frames: int) -> None:
+        until = len(frames.emitted) + more_frames
+        while len(frames.emitted) < until:
+            command = next(loop)
+            assert isinstance(command, pimm.Sleep)
+            clock.advance(command.seconds)
+
+    drive(3)
+    assert not pairs.emitted
+    switch.push(True)
+    drive(3)
+    sent = len(pairs.emitted)
+    assert sent >= 2
+    switch.push(False)
+    drive(3)
+    assert len(pairs.emitted) == sent
+
+
+def test_a_bound_stereo_channel_sends_the_image_of_the_frame_on_the_left_and_the_right_image_beside_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 81, 90, 240)  # red on the left
+    frame[:, WIDTH:] = _yuyv(HEIGHT, WIDTH, 145, 54, 34)  # green on the right
+    camera, _ = _camera(monkeypatch, frame)
+
+    (_, image), (_, pair) = _first_frame_and_pair(camera)
+
+    assert pair.shape == (HEIGHT, 2 * WIDTH, 3) and pair.dtype == np.uint8
+    np.testing.assert_array_equal(pair[:, :WIDTH], image)
+    red, green, blue = (int(level) for level in np.median(pair[:, WIDTH:].reshape(-1, 3), axis=0))
+    assert green > 200 and red < 30 and blue < 30
+
+
+def test_a_point_of_the_raw_right_image_is_where_the_calibration_puts_it_in_the_right_half_of_the_pair(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    raw_point = (700, 400)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 16, 128, 128)
+    frame[raw_point[1] - 1 : raw_point[1] + 2, WIDTH + raw_point[0] - 1 : WIDTH + raw_point[0] + 2, 0] = 235
+    camera, _ = _camera(monkeypatch, frame)
+
+    _, (_, pair) = _first_frame_and_pair(camera)
+
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+    rotation, matrix = rectified(calibration, Rectification(), Eye.RIGHT)
+    right = calibration.right
+    expected = cv2.undistortPoints(
+        np.array([[raw_point]], dtype=np.float64), right.camera_matrix, right.distortion, R=rotation, P=matrix
+    )[0, 0]
+    image = pair[:, WIDTH:]
+    brightest = np.unravel_index(np.argmax(image[..., 1]), image.shape[:2])
+    assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
+
+
+def test_a_stereo_pair_carries_the_exposure_of_its_frame_and_a_hand_off_after_the_frame(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    (frame_time, _), (pair_time, _) = _first_frame_and_pair(camera)
+
+    assert pair_time[CAPTURE_TIME] == frame_time[CAPTURE_TIME] == EXPOSED_AT_US * 1_000
+    assert pair_time[HANDOFF_TIME] >= frame_time[HANDOFF_TIME]
+
+
+def test_the_run_sends_the_camera_matrix_and_the_size_of_the_image_as_the_meta_of_the_stereo_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    matrix = CameraMatrix(Resolution.HD720, 700.5, 701.25, 640.125, 360.0625)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, rectification=Rectification(camera=matrix))
+    clock, stereo_meta = MockClock(), RecordingEmitter()
+    camera.stereo_meta._bind(stereo_meta, clock=clock)
+
+    next(camera.run(StopFlag(), clock))
+
+    expected = [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
+    assert [meta for _, meta in stereo_meta.emitted] == [{CAMERA_MATRIX: expected, EYE_SIZE: [WIDTH, HEIGHT]}]
+
+
+def test_a_camera_with_no_stereo_reading_refuses_a_bound_stereo_channel(monkeypatch: pytest.MonkeyPatch):
+    rectification = Rectification(stereo=StereoReading.NONE)
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), rectification=rectification)
+
+    with pytest.raises(ValueError, match='StereoReading.NONE'):
+        _first_frame_and_pair(camera)
+
+
+def test_a_camera_with_no_stereo_reading_and_no_stereo_consumer_sends_frames(monkeypatch: pytest.MonkeyPatch):
+    rectification = Rectification(stereo=StereoReading.NONE)
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), rectification=rectification)
+
+    assert _first_image(camera).shape == (HEIGHT, WIDTH, 3)
+
+
+def test_a_camera_fault_goes_to_the_stereo_channel_too(
+    monkeypatch: pytest.MonkeyPatch, extension_unit: FakeExtensionUnit
+):
+    extension_unit.stuck = {0x80181510: 0}
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    clock, pairs = MockClock(), RecordingEmitter()
+    camera.stereo._bind(pairs, clock=clock)
+
+    error = _first_error(camera)
+
+    assert [data for _, data in pairs.emitted] == [error]
+
+
+RIGHT_SIZE = (640, 360)
+
+
+def _views(
+    camera: zed_uvc.ZedUvcCamera, count: int, before_each_read: Callable[[], None] = lambda: None
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The left view and the right view of each of the first ``count`` frames."""
+    clock, frames = MockClock(), StereoCopies()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        if len(frames.views) >= count:
+            return frames.views
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        assert clock.now() < 1.0, f'fewer than {count} frames in 1 s'
+        before_each_read()
+    raise AssertionError(f'the loop ended before it sent {count} frames')
+
+
+def test_each_frame_of_a_camera_with_a_right_size_holds_the_left_view_and_the_right_view_of_one_grab(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # The left sensor and the right sensor of each grab have the grey levels of one pair
+    levels = [(60, 180), (90, 150)]
+    grabs = [_yuyv(HEIGHT, 2 * WIDTH, left, 128, 128) for left, _ in levels]
+    for grab, (_, right) in zip(grabs, levels, strict=True):
+        grab[:, WIDTH:, 0] = right
+    camera, opened = _camera(monkeypatch, grabs[0], right_size=RIGHT_SIZE)
+
+    def next_grab() -> None:
+        opened[0].frame = grabs[opened[0].reads % 2]
+
+    views = _views(camera, 4, next_grab)
+
+    assert {(left.shape, right.shape, right.dtype.name) for left, right in views} == {
+        ((HEIGHT, WIDTH, 3), (360, 640, 3), 'uint8')
+    }
+    assert [(np.median(left), np.median(right)) for left, right in views] == levels * 2
+
+
+def _spot_frame(raw_point: tuple[int, int]) -> np.ndarray:
+    """A side-by-side frame with one soft bright spot, on a grey ground of level 40, at ``raw_point`` of the right
+    sensor."""
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 40, 128, 128)
+    y, x = np.indices((HEIGHT, WIDTH))
+    distance = np.hypot(x - raw_point[0], y - raw_point[1])
+    frame[:, WIDTH:, 0] = np.rint(40 + 160 * np.exp(-0.5 * (distance / 6) ** 2))
+    return frame
+
+
+def _spot_centre(image: np.ndarray) -> np.ndarray:
+    """The centre (x, y) of the brightness of the spot of `_spot_frame`, to a part of a pixel."""
+    brightness = image[..., 1] - 40.0
+    row, column = np.unravel_index(np.argmax(brightness), brightness.shape)
+    top, left = row - 25, column - 25
+    window = brightness[top : row + 26, left : column + 26]
+    y, x = np.indices(window.shape)
+    return np.array([left + (window * x).sum() / window.sum(), top + (window * y).sum() / window.sum()])
+
+
+@pytest.mark.parametrize('raw_point', [(300, 200), (900, 560)])
+@pytest.mark.parametrize('right_size', [RIGHT_SIZE, (416, 234), (WIDTH, HEIGHT)])
+def test_a_point_at_u_v_of_the_right_view_is_at_u_v_times_the_shrink_factor_of_the_full_size_right_image(
+    monkeypatch: pytest.MonkeyPatch, right_size: tuple[int, int], raw_point: tuple[int, int]
+):
+    camera, _ = _camera(monkeypatch, _spot_frame(raw_point), right_size=right_size)
+
+    (_, frame), (_, pair) = _first_frame_and_pair_messages(camera)
+
+    assert isinstance(frame, CameraFrame)
+    factor = np.array([WIDTH, HEIGHT]) / right_size
+    full_size_centre = _spot_centre(pair.array[:, WIDTH:])
+    # The grid of a resize puts the point (factor - 1) / (2 * factor) pixels away, which is 0.25 at 640x360
+    np.testing.assert_allclose(_spot_centre(frame.outputs[keys.RIGHT_VIEW]), full_size_centre / factor, atol=0.05)
+
+
+def test_the_right_view_and_the_left_view_are_the_same_with_the_stereo_pairs_on_and_off(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    noise = np.random.default_rng(0).integers(1, 256, size=(HEIGHT, 2 * WIDTH, 2), dtype=np.uint8)
+    without_pairs, _ = _camera(monkeypatch, noise, right_size=RIGHT_SIZE)
+    left, right = _views(without_pairs, 1)[0]
+    with_pairs, _ = _camera(monkeypatch, noise, right_size=RIGHT_SIZE)
+    alone, _ = _camera(monkeypatch, noise)
+
+    (_, frame), (_, pair) = _first_frame_and_pair_messages(with_pairs)
+    _, (_, pair_alone) = _first_frame_and_pair(alone)
+
+    assert isinstance(frame, CameraFrame)
+    np.testing.assert_array_equal(frame.outputs[keys.RIGHT_VIEW], right)
+    np.testing.assert_array_equal(frame.array, left)
+    np.testing.assert_array_equal(pair.array, pair_alone)
+
+
+def test_a_camera_with_no_right_size_sends_the_left_view_alone(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    (_, frame), _ = _first_frame_and_pair_messages(camera)
+
+    assert not isinstance(frame, CameraFrame)
+
+
+@pytest.mark.parametrize('right_size', [(0, 360), (WIDTH + 1, HEIGHT), (WIDTH, HEIGHT + 1)])
+def test_a_right_size_below_1_or_above_the_size_of_one_sensor_refuses_to_build(
+    monkeypatch: pytest.MonkeyPatch, right_size: tuple[int, int]
+):
+    with pytest.raises(ValueError, match='right_size'):
+        _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), right_size=right_size)
 
 
 # A focal length far below the sensor's, so the corners of the image see past the sensor
@@ -729,8 +1085,9 @@ def test_the_meta_of_a_camera_states_the_uvc_driver_its_serial_its_stream_and_it
 
     meta = camera.meta
 
-    assert {name: meta[name] for name in ('driver', 'serial', 'resolution', 'fps', 'gamma_preset')} == {
+    assert {name: meta[name] for name in ('driver', 'model', 'serial', 'resolution', 'fps', 'gamma_preset')} == {
         'driver': 'uvc',
+        'model': None,
         'serial': ZED_2I_SERIAL,
         'resolution': 'hd720',
         'fps': 30,
@@ -748,6 +1105,13 @@ def test_the_meta_of_a_camera_states_its_colour_conversion_its_sharpening_and_it
     assert meta['colour'] == {'matrix': [list(row) for row in BT601_FULL.matrix], 'y_offset': BT601_FULL.y_offset}
     assert meta['sharpening'] == 0.25
     assert meta['border_rgb'] == [40, 80, 120]
+
+
+def test_the_meta_of_a_camera_states_the_size_of_its_right_view(monkeypatch: pytest.MonkeyPatch):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+
+    assert _camera(monkeypatch, frame)[0].meta['right_size'] is None
+    assert _camera(monkeypatch, frame, right_size=RIGHT_SIZE)[0].meta['right_size'] == [640, 360]
 
 
 def test_the_meta_of_a_camera_states_the_sharpening_of_the_sdk_by_default(monkeypatch):
@@ -769,6 +1133,13 @@ def test_the_meta_of_a_camera_carries_the_factory_calibration_that_it_reads(monk
         np.testing.assert_array_equal(recorded[side]['distortion'], lens.distortion)
     np.testing.assert_array_equal(recorded['rotation_vector'], calibration.rotation_vector)
     np.testing.assert_array_equal(recorded['translation'], calibration.translation)
+
+
+def test_the_meta_of_a_camera_states_the_distance_between_its_lenses_in_metres(monkeypatch: pytest.MonkeyPatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    # The length of (119.69498, -0.06864, 0.66456) mm, the translation in the calibration file
+    assert camera.meta[BASELINE] == pytest.approx(0.119697, abs=1e-6)
 
 
 def test_the_meta_of_a_camera_with_a_camera_matrix_states_it_as_the_setting_and_as_the_camera_of_the_image(monkeypatch):
@@ -801,7 +1172,7 @@ def test_the_meta_of_a_camera_with_the_default_rectification_states_the_rectifie
         'camera': 'rectified',
         'focal_px': None,
     }
-    np.testing.assert_allclose(meta['camera_matrix'], rectified_left(calibration, DEFAULT_RECTIFICATION)[1])
+    np.testing.assert_allclose(meta['camera_matrix'], rectified(calibration, DEFAULT_RECTIFICATION)[1])
 
 
 def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):

@@ -275,6 +275,11 @@ def test_a_removed_guarded_class_is_found(config):
     assert changes(config, {'pkg/eval.py': b''}) == ['`Eval` is removed or moved']
 
 
+def test_an_edit_to_policy_base_is_guarded_but_edits_to_executor_and_harness_are_not(config):
+    paths = ['positronic/policy/base.py', 'positronic/policy/executor.py', 'positronic/policy/harness.py']
+    assert changes(config, {}, paths) == ['Changed guarded file: `positronic/policy/base.py`']
+
+
 def test_a_pimm_change_is_found(config):
     assert changes(config, {}, ['pimm/core.py', 'pimm/README.md']) == [
         'Changed guarded file: `pimm/core.py`',

@@ -92,6 +92,24 @@ before its first yield. Only one run on a runtime may write `needs`: a second wr
 opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
 Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
 
+Each output of a camera travels on ask (`keys.travels_on_ask`), for example a depth image or a right stereo view. So
+does the meta of a camera, `camera_meta.<camera>`. The declared stack, and so the server, gets an output or a meta only
+where those needs name its key. The key of a camera does not ask
+for its outputs. Where those needs name a camera (`keys.is_camera`), each camera travels on ask too:
+
+| The needs name | Of the cameras and their outputs, the server gets |
+|---|---|
+| no camera and no output | every camera, and no output |
+| `image.exterior` | `image.exterior` |
+| `image.exterior.depth` | every camera, and `image.exterior.depth` |
+| `image.exterior.right` | every camera, and `image.exterior.right` |
+| `image.exterior` and `image.exterior.right` | `image.exterior` and `image.exterior.right` |
+
+[Signals of a camera](../../CAMERA_OUTPUTS.md) gives the keys of the outputs. `image_observation` states the cameras
+that it reads as needs, so a server whose codec or client stack holds it gets only those cameras. The `encode_depth`
+codec states the depth keys that it reads, so a stack that holds it names them. A codec that reads another camera or an
+output must state it too, with `observations_entry`.
+
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
 it reads the pose frames. It checks the keys of the first observation before it gives that observation to the
 policy. The harness has no helpers, so a policy that needs a helper fails when it runs alone. The run stops before
@@ -107,8 +125,8 @@ The run gives the helpers: none
 ```
 
 A `Sequential` joins the needs of its components: each observation and helper once, and the pause when any
-component states it. The harness, a selector and a server join two statements in the same way. Codecs composed with
-`|` or `&` refuse two different `needs` entries.
+component states it. The harness, a selector, a server and codecs composed with `|` or `&` join two statements in the
+same way.
 
 The harness leaves out each pose whose frame the policy does not state, so a policy that needs `robot_state.ee_pose`
 must also state its frame.

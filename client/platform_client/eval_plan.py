@@ -19,6 +19,7 @@ from platform_client.enums import (
     RequestType,
     RigShape,
     StartPose,
+    StationName,
     TeleopOperator,
     Wire,
 )
@@ -36,6 +37,7 @@ from pydantic import (
     SerializationInfo,
     SerializerFunctionWrapHandler,
     StrictBool,
+    StringConstraints,
     field_serializer,
     model_serializer,
     model_validator,
@@ -231,7 +233,7 @@ ADDRESS_OF_WIRE: dict[Wire, type[EndpointAddress]] = {
 REVEAL_SECRETS = 'reveal_secrets'
 
 
-def _dumped(secret: SecretStr, info: SerializationInfo) -> str:
+def dump_secret(secret: SecretStr, info: SerializationInfo) -> str:
     """`secret` as a JSON dump writes it: plaintext under `REVEAL_SECRETS`, masked in every other dump."""
     return secret.get_secret_value() if (info.context or {}).get(REVEAL_SECRETS) else str(secret)
 
@@ -252,7 +254,7 @@ class RegistryCredential(BaseModel):
 
     @model_serializer(mode='plain', when_used='json')
     def _dump(self, info: SerializationInfo) -> dict[str, str]:
-        return {'username': self.username, 'password': _dumped(self.password, info)}
+        return {'username': self.username, 'password': dump_secret(self.password, info)}
 
 
 class RegistryCredentialFile(BaseModel):
@@ -592,7 +594,7 @@ class Endpoint(_EndpointBase):
 
     @field_serializer('auth_token', when_used='json')
     def _dump_token(self, token: SecretStr | None, info: SerializationInfo) -> str | None:
-        return None if token is None else _dumped(token, info)
+        return None if token is None else dump_secret(token, info)
 
     @property
     def states_an_image_credential(self) -> bool:
@@ -694,6 +696,9 @@ class Sample(BaseModel):
         return self
 
 
+MAX_PROMPT_CHARS = 500
+
+
 class TaskNode(Cascade, Generic[EndpointForm]):
     """One task of a plan, by its catalogue id, and what this plan changes for it.
 
@@ -702,8 +707,14 @@ class TaskNode(Cascade, Generic[EndpointForm]):
     by its place in the plan's list, not by `task_id`: a plan may carry two nodes of one task.
     """
 
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'prompt')
+
     task_id: TaskRef
     endpoints: list[EndpointForm] | None = Field(default=None, min_length=1)
+    # The instruction the policy gets in each episode of this node, in place of the catalogue task's.
+    prompt: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_PROMPT_CHARS)] | None
+    ) = None
 
     @model_validator(mode='before')
     @classmethod
@@ -733,12 +744,15 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         'dagger',
         'dagger_operator',
         'resumes',
+        'station',
     )
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
     # The rig shape a plan that states its tasks runs on.
-    rig_shape: Slugged[RigShape] = RigShape.franka
+    rig_shape: RigShape = RigShape.franka
+    # The one station of `rig_shape` that runs the plan. None lets each station of that shape run it.
+    station: StationName | None = None
     tasks: list[TaskNode[EndpointForm]] = Field(default_factory=list)
     # The eval whose tasks this plan runs. The catalogue expands it, so a plan states `tasks` or
     # names an eval, and both arrive at the same set.
@@ -761,13 +775,11 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
-    def _dagger_uses_an_attended_rig(self) -> Self:
+    def _dagger_fits_the_plan(self) -> Self:
         if self.dagger_operator is not None and not self.dagger:
             raise ValueError('dagger_operator requires dagger: true')
-        if self.dagger and (
-            not isinstance(self.request_type, PrivateEval) or self.names_an_eval or not self.rig_shape.is_real_robot
-        ):
-            raise ValueError('DAgger needs a private plan with explicit tasks on a real robot')
+        if self.dagger and (not isinstance(self.request_type, PrivateEval) or self.names_an_eval):
+            raise ValueError('DAgger needs a private plan with explicit tasks')
         if self.dagger:
             entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
             if any(entry.teleop is not None for entry in entries):
@@ -797,8 +809,17 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         # Refuse only a shape other than the default: a dump carries every field, the default included.
         if self.names_an_eval and self.rig_shape is not RigShape.franka:
             raise ValueError(
-                f'the plan names the eval {str(self.eval)!r} and the {slug_of(self.rig_shape)} rig shape: an eval runs '
+                f'the plan names the eval {str(self.eval)!r} and the {self.rig_shape} rig shape: an eval runs '
                 'on the embodiment it pins, and `rig_shape` names the embodiment of a plan that states its tasks'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_plan_that_states_its_tasks_names_a_station(self) -> Self:
+        if self.station is not None and self.names_an_eval:
+            raise ValueError(
+                f'the plan names the eval {str(self.eval)!r} and the station {str(self.station)!r}: only a plan that '
+                'states its tasks names a station'
             )
         return self
 

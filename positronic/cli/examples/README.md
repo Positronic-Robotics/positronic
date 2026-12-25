@@ -6,7 +6,6 @@ checkout, so nothing has to be installed first — `uv run` builds the environme
 | Script | What it shows |
 |---|---|
 | `walkthrough.py` | The whole flow through `PlatformClient`: register, submit, read quota, poll to a terminal status. |
-| `nebius_competition/submit_sample.py` | Submitting to one engagement's eval with a transaction key, and waiting for what it scored. |
 | `nebius_competition/standings.py` | The leaderboards of `nebius_competition` runs, and the rows of one leaderboard. No key. |
 
 ## From the command line
@@ -17,7 +16,7 @@ The same flow, with no Python of your own:
 platform-register --alias=<display name>            # in a checkout: uv run platform-register
 export POSITRONIC_PLATFORM_API_KEY=<the key it printed>
 
-uv run positronic eval run --eval=<name> --policy-image=org/policy@sha256:…
+uv run positronic eval run --eval=<name> --policy-image=org/policy@sha256:… --org=<org>
 uv run positronic eval status --id=<hex id>
 ```
 
@@ -30,11 +29,13 @@ uv run positronic eval run --from-file=positronic/cli/examples/rig_plan.yaml --o
 uv run positronic eval run --from-file=positronic/cli/examples/yam_plan.yaml --org=<org>
 ```
 
-`eval catalog` prints the tasks your org may put in a plan, each with the `embodiments` it runs on.
-`rig_plan.yaml` runs a task on the single-arm Franka. `yam_plan.yaml` states `rig_shape: yam`, so its
-tasks run on the bimanual YAM. Every task of a plan runs on the rig that its `rig_shape` names. A plan
-is refused when its `rig_shape` is not one of a task's `embodiments`, so put in one plan only the
-tasks laid out for that rig.
+`eval catalog` prints the tasks your org may put in a plan, each with the `embodiments` it runs on. It also
+prints the real robots that a new plan can name now, each with its `arms`, a title, a description and its stations.
+`rig_plan.yaml` runs a task on the single-arm Franka. `yam_plan.yaml` states `rig_shape: yam_d405`, so its
+tasks run on the bimanual YAM with D405 cameras. A plan runs on the rigs of its `rig_shape`, or
+on the one rig that its `station` names ([Choose the station](../../../client/README.md#choose-the-station)).
+A plan is refused when the `arms` of its `rig_shape` is not one of a task's `embodiments`, so put in one
+plan only the tasks laid out for that rig.
 
 Two or more endpoints in the plan make one blind sample: the operator is told no policy, and each
 episode records which one served it. The plan is a YAML or JSON file, and each endpoint in it names
@@ -52,21 +53,20 @@ never to both — so the eval is the whole of the choice. The platform owns the 
 from it; do not copy them from a document:
 
 ```bash
-uv run positronic/cli/examples/nebius_competition/standings.py
+uv run positronic eval catalog
 ```
 
-That prints the leaderboards of `nebius_competition` runs and the eval each one ranks, with no key. With
-a key, `eval run` with a name the platform does not offer answers with every eval on offer, with a
-leaderboard or without one.
+That prints the evals that your key may name. `eval run` with a name the platform does not offer
+answers with every eval on offer.
 
 ## From Python
 
 ```bash
-uv run positronic/cli/examples/walkthrough.py --eval=<name> --policy-image=<reference>
+uv run positronic/cli/examples/walkthrough.py --eval=<name> --policy-image=<reference> --org=<org>
 ```
 
-`--eval` takes one of the evals `standings.py` prints; with no `--eval`, the walkthrough prints them
-and stops. `--policy-image` names an image the platform can pull; there is no public one to default
+`--eval` takes one of the evals that `eval catalog` prints. `--org` names the organization that the
+run is for. `--policy-image` names an image the platform can pull; there is no public one to default
 to. [Submit a policy image](../../../docs/submit-a-policy-image.md) says what the platform requires
 of an image and how to build one from a `positro/<vendor>` base. The key comes from `POSITRONIC_PLATFORM_API_KEY`, else from the record `positronic account register` saves. A caller who
 holds a token of the platform's identity provider sets `POSITRONIC_PLATFORM_CREDENTIAL` instead,

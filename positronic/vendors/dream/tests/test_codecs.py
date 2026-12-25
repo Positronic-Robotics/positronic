@@ -4,6 +4,7 @@ from positronic import keys
 from positronic.drivers.roboarm import command
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION
+from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs
 
@@ -100,3 +101,7 @@ def test_a_row_decodes_to_a_joint_command_and_a_closed_fraction_per_arm():
     np.testing.assert_array_equal(right.positions, np.arange(6, 12))
     assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == 0.75
     assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == 0.0
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)

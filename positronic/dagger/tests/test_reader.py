@@ -1,4 +1,7 @@
 import weakref
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pos3
@@ -11,11 +14,11 @@ from positronic.dataset import Time
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.utilities.migrate_remote import migrate_dataset
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD, REQUESTED_JOINTS
 from positronic.eval import keys as eval_keys
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, CONTROL_SOURCE, MIX, NO_SOURCE
-from positronic.policy.dagger import BASE, MANAGER, Dagger
+from positronic.policy.dagger import BASE, HOLD, MANAGER, Dagger
 from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
 from positronic.teleop import protocol
 from positronic.utils import flatten_dict
@@ -35,9 +38,20 @@ FINISHED = {
 }
 LABELS = [keys.TARGET_EE_POSE, keys.TARGET_GRIP]
 TRUTH = f'{keys.ROBOT_STATE}.truth'
+HELD = f'{OUTPUT_PREFIX}{MANAGER}.{HOLD}'
 
 
-def write_record(root, sources, *, static=FINISHED, instructions=None, camera_steps=(), skip_grip=None, repeat_at=None):
+def write_record(
+    root: Path,
+    sources: Sequence[str],
+    *,
+    static: Mapping[str, Any] = FINISHED,
+    instructions: Mapping[int, str] | None = None,
+    camera_steps: Collection[int] = (),
+    skip_grip: int | None = None,
+    repeat_at: int | None = None,
+    held: Collection[int] = (),
+) -> str:
     instructions = {0: 'lift'} if instructions is None else instructions
     with LocalDatasetWriter(root) as writer, writer.new_episode() as episode:
         for name, value in static.items():
@@ -55,6 +69,8 @@ def write_record(root, sources, *, static=FINISHED, instructions=None, camera_st
             episode.append(TRUTH, float(i), observed)
             episode.append(f'{keys.JOINTS}.truth', float(i), observed)
             episode.append(SOURCE, source, observed)
+            if i in held:
+                episode.append(HELD, True, observed)
             episode.append(keys.TARGET_EE_POSE, np.array([10.0 + i]), Time(**{HARNESS_STEP: i, HARNESS_WORLD: ns + 1}))
             if i != skip_grip:
                 episode.append(keys.TARGET_GRIP, i / 10, Time(**{HARNESS_STEP: i, HARNESS_WORLD: ns + 2}))
@@ -77,6 +93,13 @@ def test_one_episode_per_instruction_and_run_of_manager_steps(tmp_path):
     assert all(META_UID not in ep.meta for ep in ds)
     assert list(ds[0][keys.TARGET_GRIP].values()) == [0.1, 0.2]
     np.testing.assert_array_equal(ds[0][keys.TARGET_EE_POSE].values(), [[11], [12]])
+
+
+def test_a_hold_step_of_the_manager_is_no_correction_and_ends_its_run(tmp_path: Path):
+    write_record(tmp_path, [BASE, MANAGER, MANAGER, MANAGER, MANAGER, BASE], held={1, 3})
+    ds = DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
+
+    assert [list(ep[keys.JOINTS].timestamps(HARNESS_STEP)) for ep in ds] == [[2], [4]]
 
 
 def test_camera_and_labels_stay_on_their_steps_through_migration(tmp_path):
@@ -163,6 +186,16 @@ def test_a_missing_sample_cannot_take_a_label_or_frame_from_another_step(tmp_pat
     write_record(tmp_path, [BASE, MANAGER, MANAGER], **options)
     with pytest.raises(ValueError, match=match):
         _ = DaggerDataset(LocalDataset(tmp_path), observations, LABELS, TERMS)[0]
+
+
+@pytest.mark.parametrize('signal', [REQUESTED_JOINTS, keys.arm_signal(REQUESTED_JOINTS, 'left')])
+def test_the_reader_refuses_a_joint_report_as_an_observation_or_a_label(tmp_path: Path, signal: str) -> None:
+    write_record(tmp_path, [BASE, MANAGER])
+    records = LocalDataset(tmp_path)
+    with pytest.raises(ValueError, match=signal):
+        DaggerDataset(records, [keys.JOINTS, signal], LABELS, TERMS)
+    with pytest.raises(ValueError, match=signal):
+        DaggerDataset(records, [keys.JOINTS], [*LABELS, signal], TERMS)
 
 
 def test_an_observation_name_does_not_include_child_signals(tmp_path):
