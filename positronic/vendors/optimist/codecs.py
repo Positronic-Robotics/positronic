@@ -160,6 +160,8 @@ class PromptMode(StrEnum):
     INSTRUCTION = 'instruction'
     # The steps of the task's graph; a checker model tells when a step is done.
     TASK_GRAPH = 'task_graph'
+    # The decisions of a planner model, through Optimist's planner broker (`planner.py`).
+    PLANNER = 'planner'
 
 
 _QUAT = geom.Rotation.Representation.QUAT
@@ -236,8 +238,8 @@ class OptimistObservationCodec(Codec):
         return {optimist.MODE: self._mode.value, optimist.ON_DONE: self._on_done.value}
 
 
-# What each rig answers after the task graph is done. The ABC sim scores an episode at its own end, so a policy end
-# would lose its verdict.
+# What each rig answers after the task graph or the planner is done. The ABC sim scores an episode at its own end, so a
+# policy end would lose its verdict.
 ON_DONE = {Rig.ABC_SIM: OnDone.HOLD, Rig.YAM: OnDone.END}
 
 

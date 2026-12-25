@@ -19,11 +19,21 @@ from positronic import geom, keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.vendors import optimist
-from positronic.vendors.optimist import TASK_GRAPHS, codecs, server, wire
+from positronic.vendors.optimist import PLANNER, TASK_GRAPHS, codecs, server, wire
 from positronic.vendors.optimist.codecs import Camera, Rig
 from positronic.vendors.optimist.episode import HISTORY_SECONDS, Settle, frame_offsets_s
 from positronic.vendors.optimist.task_graph import CheckerError
-from positronic.vendors.optimist.tests.optimist_stand_in import LAGS, METADATA, CheckerStandIn, OptimistStandIn
+from positronic.vendors.optimist.tests.optimist_stand_in import (
+    BROKER_LABEL,
+    DONE,
+    LAGS,
+    METADATA,
+    BrokerStandIn,
+    CheckerStandIn,
+    OptimistStandIn,
+    policy,
+    policy_until,
+)
 from positronic.vendors.optimist.wire import OptimistError, OptimistServer, Timeouts, server_metadata
 
 TASK = 'put the cup on the plate'
@@ -583,7 +593,7 @@ def test_a_server_with_no_graphs_refuses_the_task_graph_mode(start_server):
 
 def test_a_session_query_with_an_unknown_mode_is_refused(start_server):
     with _model(OptimistStandIn()) as model, pytest.raises(RuntimeError, match='Server error'):
-        with _session(start_server, model, 'mode=planner') as session:
+        with _session(start_server, model, 'mode=oracle') as session:
             _Client(session).step()
 
 
@@ -664,3 +674,56 @@ def test_a_settle_window_longer_than_the_history_sees_a_move_at_its_start(start_
         again = client.call - 1
 
     assert again == asked + 1 + round(settle.window_s * server.SAMPLE_FPS)
+
+
+def test_the_planner_mode_plays_the_prompts_of_the_planner_until_it_is_done(start_server):
+    stand_in = OptimistStandIn()
+    lift = policy_until('lift the cup', 'Is the cup in the air?', next_step='place the cup')
+    broker = BrokerStandIn([lift, policy('place the cup'), DONE], answers=[{'answer': 'no'}, {'answer': 'yes'}])
+    with broker.serve() as path, _model(stand_in, planner_socket=str(path)) as model:
+        assert model.meta()[PLANNER] == BROKER_LABEL
+        with _session(start_server, model, 'rig=yam&mode=planner') as session:
+            client = _Client(session)
+            replies = [client.until_reply() for _ in range(4)]
+
+    prompts = [sent['prompt'] for sent in _session_requests(stand_in)]
+    assert prompts == ['Now: lift the cup. Next: place the cup.'] * 2 + ['Now: place the cup.']
+    assert [len(reply) for reply in replies[:3]] == [45] * 3
+    assert replies[3] == [{policy_keys.END: 'complete'}]
+    assert broker.requests[0] == {'kind': 'settings', 'set': {}}
+    assert len(broker.decision_requests) == 3 and len(broker.checker_requests) == 2
+    assert {request['task'] for request in broker.decision_requests} == {TASK}
+
+
+def test_a_planner_that_fails_holds_the_arms_and_asks_again_after_the_retry_wait(start_server):
+    stand_in = OptimistStandIn()
+    broker = BrokerStandIn([{'error': 'RuntimeError: The planner exhausted its tool turns'}, policy('place the cup')])
+    with broker.serve() as path, _model(stand_in, planner_socket=str(path), planner_retry_s=1.0) as model:
+        with _session(start_server, model, 'mode=planner') as session:
+            client = _Client(session)
+            client.until_reply()
+            answered = client.call - 1
+
+    assert answered == FIRST_CHUNK_CALL + round(1.0 * server.SAMPLE_FPS)
+    assert len(broker.decision_requests) == 2
+    assert [sent['prompt'] for sent in _session_requests(stand_in)] == ['Now: place the cup.']
+
+
+def test_a_server_with_no_planner_refuses_the_planner_mode(start_server):
+    with _model(OptimistStandIn()) as model, _session(start_server, model, 'mode=planner') as session:
+        assert model.meta()[PLANNER] is None
+        with pytest.raises(RuntimeError, match='planner_socket'):
+            _Client(session).step()
+
+
+def test_a_call_budget_with_no_time_left_for_the_planner_fails_the_load(tmp_path):
+    with pytest.raises(ValueError, match='call_budget_s'):
+        with _model(OptimistStandIn(), planner_socket=str(tmp_path / 'none.sock'), call_budget_s=60.0):
+            pass
+
+
+def test_a_broker_that_does_not_answer_fails_the_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, 'WARMUP_DEADLINE_S', 0.1)
+    with pytest.raises(RuntimeError, match='did not become ready'):
+        with _model(OptimistStandIn(), planner_socket=str(tmp_path / 'none.sock')):
+            pass
