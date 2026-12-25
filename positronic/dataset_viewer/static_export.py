@@ -343,28 +343,6 @@ class _Recording:
     held: bool
 
 
-def _recordings(count: int, build_id: str, names: Sequence[str] | None, held: Collection[str]) -> list[_Recording]:
-    """The recording of each of `count` episodes, at its name when `names` are given, else at its index."""
-    if names is None:
-        if held:
-            raise ValueError('held_recordings are names, so they take recording_names')
-        return [_Recording(_large_file_path(episode_rrd_link(index), build_id), held=False) for index in range(count)]
-    if len(names) != count:
-        raise ValueError(f'recording_names holds {len(names)} names and dataset holds {count} episodes')
-    seen: set[str] = set()
-    for name in names:
-        if not name or not _is_token(name):
-            raise ValueError(
-                f'a recording name is 1 to {MAX_COMPONENT_BYTES} letters, digits, "_" and "-", got {name!r}'
-            )
-        if name.casefold() in seen:
-            raise ValueError(f'recording name {name!r} names two episodes on a filesystem that folds case')
-        seen.add(name.casefold())
-    # Outside the build directory, so the next build links the same path.
-    directory = PurePosixPath(episode_rrd_link(0)).parent
-    return [_Recording(directory / name, name in held) for name in names]
-
-
 @dataclass(frozen=True)
 class _EpisodeLinks:
     """The large files one episode page links, as the app spells each link, and the path a static host has each at."""
@@ -663,6 +641,28 @@ class ExportStep:
     files: list[ExportedFile]
 
 
+def _recordings(count: int, build_id: str, names: Sequence[str] | None, held: Collection[str]) -> list[_Recording]:
+    """The recording of each of `count` episodes, at its name when `names` are given, else at its index."""
+    if names is None:
+        if held:
+            raise ValueError('held_recordings are names, so they take recording_names')
+        return [_Recording(_large_file_path(episode_rrd_link(index), build_id), held=False) for index in range(count)]
+    if len(names) != count:
+        raise ValueError(f'recording_names holds {len(names)} names and dataset holds {count} episodes')
+    seen: set[str] = set()
+    for name in names:
+        if not name or not _is_token(name):
+            raise ValueError(
+                f'a recording name is 1 to {MAX_COMPONENT_BYTES} letters, digits, "_" and "-", got {name!r}'
+            )
+        if name.casefold() in seen:
+            raise ValueError(f'recording name {name!r} names two episodes on a filesystem that folds case')
+        seen.add(name.casefold())
+    # Outside the build directory, so the next build links the same path.
+    directory = PurePosixPath(episode_rrd_link(0)).parent
+    return [_Recording(directory / name, name in held) for name in names]
+
+
 def export_static(
     dataset: Dataset,
     out_dir: Path,
@@ -707,7 +707,8 @@ def export_static(
       same host can link it. A name stands for the content: a recording that changes takes another name.
     - `held_recordings` are the names the host already holds. The export neither builds nor writes such a recording,
       and decodes no video of its episode. It still writes the page, the downloads and the tables, which read the
-      times of every signal. So the episode keeps all its signals, and a video file may hold any bytes.
+      times of every signal. A dataset on disk lists a camera by its video file, so the file must exist, with any
+      content.
     - `summary_column` names a column of `ep_table_cfg` whose values the page header counts.
     - An export holds the app's state from its first step to its last. A second export in the process waits for
       it, and an export into the same directory is then refused.
