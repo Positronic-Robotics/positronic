@@ -734,8 +734,8 @@ llm_bimanual = llm.override(
     arms=keys.BIMANUAL_ARMS, camera_keys=(keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
 )
 
-# ``rig_notes`` for two YAM arms that face +x, with their bases about 0.6 m apart in y and a camera on each wrist.
-# For a hand that points down over the table, these yaw ranges keep joint 6 at least 0.5 rad from its limits.
+# ``rig_notes`` for two YAM arms that face +x, with their bases at x 0.3 and y +-0.3 and a camera on each wrist.
+# For a hand that points down at z 0.4, these limits on x and yaw keep joint 6 at least 0.3 rad from its limits.
 YAM_CLEARANCE = (
     'Each hand carries a camera about 0.12 m to its side, and a loose cable runs from that camera back to the forearm. '
     'Keep every gripper, held object and camera out of the space beside and behind the other hand, and do not close a '
@@ -743,9 +743,13 @@ YAM_CLEARANCE = (
     'Keep the hand positions at least 0.2 m apart unless both hands must work on one object or on objects side by '
     'side. When they must be closer, move one arm at a time, hold the other arm still, and leave the way you came. '
     'Do not cross the arms, and do not reach over or under the other arm. '
+    'Do not move a hand to x below 0.25: a wrist cannot turn freely there. Leave an object that is there, and go on '
+    'with the rest of the task. '
     'A turn of a hand about its approach axis winds its camera cable. When a hand points down, prefer yaw 0.4 to 2.0 '
     'for the left hand and yaw 1.1 to 2.75 for the right hand. Two yaws that differ by 3.14 give the same grasp: take '
-    'the one in this range. Turn back the way you came, and do not keep turning in one direction. '
-    'If a hand stops short of its target near the other arm, or the cable of an arm looks tight or caught, do not push '
-    'on and do not close the gripper: go back along the last path and look again.'
+    'the one in this range. When x is below 0.4, keep the yaw at 1.6 or less for the left hand and at 1.54 or more '
+    'for the right hand. Turn back the way you came, and do not keep turning in one direction. '
+    'If a measured hand is more than 0.1 m or 0.7 rad from its last target, or stops short of it near the other arm, '
+    'or the cable of an arm looks tight or caught, the hand is blocked. Do not push on and do not close the gripper: '
+    'go back along the last path and look again.'
 )
