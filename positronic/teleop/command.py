@@ -347,8 +347,9 @@ def operator_controls(
     if input_per_session:
         if webxr is None or not leaders:
             raise ValueError('an input for each session needs a headset and leader arms')
+        headset = operator_controls(webxr, None, None)
         leader = operator_controls(None, pedal, leaders)
-        return OperatorControls(HEADSET_CONTROL_NAMES, leader.window_keys, leader.names)
+        return OperatorControls(headset.names, leader.window_keys, leader.names)
     if webxr is not None:
         if pedal is not None:
             raise ValueError('the teleop service takes its controls from one of a headset and a pedal')

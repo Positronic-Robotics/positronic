@@ -44,9 +44,16 @@ def test_the_service_refuses_inputs_that_cannot_drive_it(tmp_path: Path, inputs:
         )
 
 
-def test_the_vr_view_names_the_buttons_on_both_supported_headsets():
+@pytest.mark.parametrize(
+    ('pedal', 'leaders', 'input_per_session'),
+    [(None, None, False), (PEDAL, LEADERS, True)],
+    ids=['headset_only', 'input_per_session'],
+)
+def test_the_vr_view_names_the_buttons_on_both_supported_headsets(
+    pedal: Pedal | None, leaders: dict[str | None, Any] | None, input_per_session: bool
+):
     vr = WebXR(port=0, session_mode=SessionMode.VR)
-    names = command.operator_controls(vr, None, None).names
+    names = command.operator_controls(vr, pedal, leaders, input_per_session).names
     assert names[Control.CLUTCH] == 'A/Cross'
     assert names[Control.CONFIRM] == 'B/Circle'
 
