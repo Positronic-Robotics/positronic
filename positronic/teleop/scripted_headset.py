@@ -44,8 +44,6 @@ from .service import Button, Event, Phase, TeleopService
 logger = logging.getLogger(__name__)
 
 _STATE_POLL_SEC = 0.05
-# A camera gap changes the prompt and cancels the hold for Complete.
-_COMPLETE_HOLDS = 3
 
 
 def _buttons(*down: Button) -> tuple[float, ...]:
@@ -270,6 +268,10 @@ def _press_until(
         # The page polls while the button is up, so a late effect of the press still ends the wait.
         if (state := page.until(acknowledged, within=hand.hold_sec)) is not None:
             return state
+
+
+# A camera gap changes the prompt and cancels the hold for Complete.
+_COMPLETE_HOLDS = 3
 
 
 def _complete(page: _Page, hand: _Hand, response_sec: float) -> None:
