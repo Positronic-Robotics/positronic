@@ -308,12 +308,15 @@ def test_read_obs_uses_only_the_episode_clock_and_leaves_unstamped_fields_plain(
     assert obs[keys.WRIST_IMAGE] == 8
 
 
-def test_stamping_the_decision_does_not_read_an_unused_image(observed_harness: tuple, monkeypatch: pytest.MonkeyPatch):
+def test_stamping_the_decision_does_not_read_an_unused_image(
+    observed_harness: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     _, harness, _, _, calls, step = observed_harness
     image = Mock(return_value=np.array([42]))
     snapshot = LazyDict({}, {keys.WRIST_IMAGE: image})
     monkeypatch.setattr(harness, 'read_obs', Mock(return_value=snapshot))
-    step()
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'lazy'):
+        step()
     obs = calls[-1]
     assert obs[OBS.TIME_NS] == obs[OBS.TICK] == 0
     image.assert_not_called()
@@ -2381,41 +2384,24 @@ def test_the_timing_report_reads_the_account_of_the_schedule_from_the_episode_sp
     assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == recorded(eval_keys.HOLD_MAX_MS)
 
 
-class _SubmitOnce(Policy):
-    def run(self, runtime: Runtime) -> PolicyRun:
-        obs = yield
-        runtime.submit(lambda: None)
-        while True:
-            obs = yield Step({}, obs[OBS.TIME_NS] + 10_000_000)
-
-
-def _age_of_submitted_call(tmp_path: Path, first: str, second: str) -> float:
-    """The observation age of a call that a policy submits 30 ms after ``first`` sends and 20 ms after ``second``."""
-    with (
-        _episode_ports(observed=(first, second)) as h,
-        telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-obs-age'),
-    ):
-        h.device_observations[first].emit(np.zeros(1))
-        h.world.clock.advance_to_ns(10_000_000)
-        h.device_observations[second].emit(np.zeros(1))
-        h.world.clock.advance_to_ns(30_000_000)
-        h.observation.emit(1)
-        h.caller(Rollout(Task('move', None), _SubmitOnce(), None))
-        next(h.loop)
-        h.world.request_stop()
-        list(h.loop)
-    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
-    [submit] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
-    return submit.attrs[telemetry_keys.ATTR_OBS_AGE_MS]
-
-
-def test_a_submitted_call_carries_the_age_of_the_oldest_camera_frame(tmp_path: Path):
-    assert _age_of_submitted_call(tmp_path, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE) == pytest.approx(30.0)
-
-
-def test_an_output_of_a_camera_on_a_port_of_its_own_is_not_a_camera_frame(tmp_path: Path):
-    depth = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
-    assert _age_of_submitted_call(tmp_path, depth, keys.EXTERIOR_IMAGE) == pytest.approx(20.0)
+def test_step_reports_signal_ages_at_each_decision_even_on_unchanged_reads(observed_harness: tuple, tmp_path: Path):
+    world, _, emitters, _, _, step = observed_harness
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'signal-age'):
+        emitters[keys.WRIST_IMAGE].emit(np.zeros(1))
+        world.clock.advance_to_ns(10_000_000)
+        emitters[POSITION].emit({'': 1, '.extra': 2})
+        world.clock.advance_to_ns(30_000_000)
+        step()
+        world.clock.advance_to_ns(40_000_000)
+        step()
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    first, second = sorted((s for s in spans if s.name == telemetry_keys.SPAN_HARNESS_STEP), key=lambda s: s.start_ns)
+    age = telemetry_keys.ATTR_SIGNAL_AGE_MS_PREFIX
+    assert first.attrs[age + keys.WRIST_IMAGE] == 30
+    assert first.attrs[age + POSITION] == first.attrs[age + POSITION + '.extra'] == 20
+    assert second.attrs[age + keys.WRIST_IMAGE] == 40
+    assert second.attrs[age + POSITION] == 30
+    assert age + keys.camera_delivery(keys.WRIST_IMAGE) not in first.attrs
 
 
 @pytest.mark.parametrize(

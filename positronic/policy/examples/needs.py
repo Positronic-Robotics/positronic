@@ -56,7 +56,7 @@ def base_needs_a_manager() -> tuple[UnmetNeeds, Step]:
     manager = Constant(Step({}, 10), Needs())
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(Dagger(base, manager))) as run:
-            step = run.send(dict.fromkeys(RIG_OBSERVATION_KEYS) | runtime.start_tick(None))
+            step = run.send(dict.fromkeys(RIG_OBSERVATION_KEYS) | runtime.start_tick())
     assert step is not None
     print(f'In Dagger: {step}')
     return alone, step

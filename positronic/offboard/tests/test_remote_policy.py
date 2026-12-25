@@ -1395,7 +1395,7 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
     log = EpisodeLog(lambda: Time(world=now))
     with closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE, log=log)) as executor:
         with closing(ExecutionRuntime(executor)) as runtime, closing(runtime.start(policy)) as run:
-            step = run.send(executor.start_tick(None))
+            step = run.send(executor.start_tick())
             assert step is not None and step.resume_at_ns == 110_000_000
     series = _logged_series(log)
     assert _call(series, CallLog.SENT_NS) == [10_000_000]
