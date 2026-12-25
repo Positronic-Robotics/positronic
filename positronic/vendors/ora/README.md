@@ -157,7 +157,7 @@ loopback, then the `yam` command. The session query sets another rig, for exampl
 image name go to the `yam` command.
 
 The image needs a Blackwell GPU. Ora's engine compiles its GPU kernels at the first start on a type of card, which
-takes about 15 minutes. To put the kernels in the image, start a first build once on the card, copy the kernels out of
+takes about 20 minutes. With its kernels in the image, a start takes about 2 minutes. To put the kernels in the image, start a first build once on the card, copy the kernels out of
 the container, and build again:
 
 ```bash

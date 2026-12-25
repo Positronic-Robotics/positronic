@@ -10,7 +10,7 @@
 # The image holds two Python environments. Ora's model server and Ora's kinematics run in Ora's environment, on
 # loopback. positronic's server answers on port 8000. docker/serve_ora.sh starts both.
 #
-# Ora's engine compiles GPU kernels for its card at the first start, which takes about 15 minutes. A build that gets the
+# Ora's engine compiles GPU kernels for its card at the first start, which takes about 20 minutes. A build that gets the
 # kernels of an earlier start as the build context `kernels` holds them, and starts in minutes:
 #   docker cp <a container that served>:/opt/ora-home/.cache/sglang <dir>
 #   make -C docker build-serve-ora ORA_KERNELS=<dir>
