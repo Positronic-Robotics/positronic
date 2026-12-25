@@ -23,16 +23,6 @@ _HOME = np.zeros(_JOINTS)
 _STILL = np.zeros(_JOINTS)
 
 
-def _target(jump: float, joint: int = 0) -> np.ndarray:
-    return (np.eye(_JOINTS)[joint] * jump)[None]
-
-
-def _command_jumps(guard: MotionGuard, jumps: int, jump: float, joint: int = 0) -> None:
-    """Command a first target, then ``jumps`` changes of ``jump`` rad on ``joint``."""
-    for step in range(jumps + 1):
-        guard.command(_target(jump * (step % 2), joint), [0])
-
-
 def _stops(
     guard: MotionGuard, joint_vel: np.ndarray = _STILL, joint_pos: np.ndarray = _HOME
 ) -> list[MotionStop | None]:
@@ -41,6 +31,16 @@ def _stops(
 
 def test_a_still_arm_has_no_stop():
     assert _stops(MotionGuard(1, _LIMITS)) == [None]
+
+
+def _target(jump: float, joint: int = 0) -> np.ndarray:
+    return (np.eye(_JOINTS)[joint] * jump)[None]
+
+
+def _command_jumps(guard: MotionGuard, jumps: int, jump: float, joint: int = 0) -> None:
+    """Command a first target, then ``jumps`` changes of ``jump`` rad on ``joint``."""
+    for step in range(jumps + 1):
+        guard.command(_target(jump * (step % 2), joint), [0])
 
 
 @pytest.mark.parametrize('joint', range(_JOINTS))
