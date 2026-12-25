@@ -24,8 +24,6 @@ from positronic.utils import check_rgb_frame
 from positronic.vendors import optimist
 from positronic.vendors.optimist.wire import FPS, bimanual_state
 
-_QUAT = geom.Rotation.Representation.QUAT
-
 # Optimist's gripper axes (x approach, y jaw, z the cross product of the two) in the frame of `GRIPPER_SITE`, whose z
 # is the approach axis and whose x is the jaw axis.
 _OPTIMIST_AXES = geom.Rotation.from_rotation_matrix([[0, 1, 0], [0, 0, 1], [1, 0, 0]])
@@ -163,6 +161,9 @@ class PromptMode(StrEnum):
     INSTRUCTION = 'instruction'
     # The steps of the task's graph; a checker model tells when a step is done.
     TASK_GRAPH = 'task_graph'
+
+
+_QUAT = geom.Rotation.Representation.QUAT
 
 
 def gripper_poses(inputs: dict[str, Any]) -> np.ndarray:

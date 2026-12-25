@@ -15,9 +15,25 @@ from positronic.vendors.optimist.codecs import Camera, PromptMode, Rig
 from positronic.vendors.optimist.tests.optimist_stand_in import chunk_of
 
 TASK = 'put the plastic bottles in the bin'
-_QUAT = geom.Rotation.Representation.QUAT
 LEFT_POSE = geom.Transform3D(np.array([0.3, 0.2, 0.1]), geom.Rotation.from_euler([0.1, -0.4, 0.7]))
 RIGHT_POSE = geom.Transform3D(np.array([0.35, -0.25, 0.15]), geom.Rotation.from_euler([-0.6, 0.2, 1.9]))
+
+
+def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
+    # The windows that Optimist's `crop_window_pixels` gives in a 640x360 frame for 192x256 tiles.
+    # The top window of Optimist's own client: 65 %, at the centre.
+    assert codecs.CameraCrop(scale=0.65).window((360, 640)) == (63, 164, 234, 312)
+    assert codecs.WRIST_CROP.window((360, 640)) == (14, 92, 342, 456)
+
+
+def test_on_the_abc_sim_the_top_window_keeps_95_percent_at_the_bottom_right():
+    # The top camera of the ABC sim (416x260) shows the table and both arms low and right of its centre.
+    assert codecs.TOP_CROPS[Rig.ABC_SIM].instantiate().window((360, 576)) == (18, 96, 342, 456)
+
+
+def test_on_the_yam_the_top_window_keeps_95_percent_at_the_bottom_a_little_right():
+    # The top camera of the YAM rig (960x600) shows the table and both arms low and a little right of its centre.
+    assert codecs.TOP_CROPS[Rig.YAM].instantiate().window((360, 576)) == (18, 84, 342, 456)
 
 
 def _view(red: int, height: int = 600, width: int = 960) -> np.ndarray:
@@ -25,6 +41,9 @@ def _view(red: int, height: int = 600, width: int = 960) -> np.ndarray:
     view = np.empty((height, width, 3), dtype=np.uint8)
     view[...] = (red, 100, 200)
     return view
+
+
+_QUAT = geom.Rotation.Representation.QUAT
 
 
 def _obs(**changes) -> dict:
@@ -46,23 +65,6 @@ def _obs(**changes) -> dict:
 
 def _codec(mode: PromptMode = PromptMode.INSTRUCTION, rig: Rig = Rig.ABC_SIM):
     return codecs.yam_bimanual.override(mode=mode, rig=rig, top_crop=codecs.TOP_CROPS[rig]).instantiate()
-
-
-def test_each_view_cuts_the_mean_window_of_optimists_training_crops():
-    # The windows that Optimist's `crop_window_pixels` gives in a 640x360 frame for 192x256 tiles.
-    # The top window of Optimist's own client: 65 %, at the centre.
-    assert codecs.CameraCrop(scale=0.65).window((360, 640)) == (63, 164, 234, 312)
-    assert codecs.WRIST_CROP.window((360, 640)) == (14, 92, 342, 456)
-
-
-def test_on_the_abc_sim_the_top_window_keeps_95_percent_at_the_bottom_right():
-    # The top camera of the ABC sim (416x260) shows the table and both arms low and right of its centre.
-    assert codecs.TOP_CROPS[Rig.ABC_SIM].instantiate().window((360, 576)) == (18, 96, 342, 456)
-
-
-def test_on_the_yam_the_top_window_keeps_95_percent_at_the_bottom_a_little_right():
-    # The top camera of the YAM rig (960x600) shows the table and both arms low and a little right of its centre.
-    assert codecs.TOP_CROPS[Rig.YAM].instantiate().window((360, 576)) == (18, 84, 342, 456)
 
 
 def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():
