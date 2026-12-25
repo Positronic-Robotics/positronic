@@ -164,10 +164,6 @@ JPEG_QUALITY = 92
 WARM_QUESTION = 'Is the table empty?'
 
 
-class _Reply(BaseModel):
-    answer: str
-
-
 @dataclass(frozen=True)
 class CheckerModel:
     """The checker model and the settings of its answers. The defaults are those of Optimist's catalogue entry
@@ -178,6 +174,10 @@ class CheckerModel:
     temperature: float = 1.0
     # The server's chat template reads it, so the values that it takes depend on the model.
     reasoning_effort: str = 'low'
+
+
+class _Reply(BaseModel):
+    answer: str
 
 
 class Checker:

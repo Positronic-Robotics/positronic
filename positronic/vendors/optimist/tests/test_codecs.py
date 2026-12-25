@@ -75,6 +75,9 @@ def test_the_composite_tiles_the_top_and_the_wrist_views_in_a_row():
         np.testing.assert_array_equal(composite[:, 256 * index : 256 * (index + 1)], _view(red, 192, 256))
 
 
+FRAME_SHAPES = [(360, 640), (260, 416), (480, 640)]
+
+
 def _gradient(height: int, width: int) -> np.ndarray:
     """A frame whose red level grows from 0 to 255 over its columns, and whose green level grows over its rows."""
     frame = np.zeros((height, width, 3), dtype=np.uint8)
@@ -108,9 +111,6 @@ def _windows(rig: Rig, height: int, width: int) -> dict[Camera, tuple[float, flo
             columns * width / source[1],
         )
     return windows
-
-
-FRAME_SHAPES = [(360, 640), (260, 416), (480, 640)]
 
 
 @pytest.mark.parametrize('rig', list(Rig))
