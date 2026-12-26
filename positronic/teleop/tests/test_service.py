@@ -6394,7 +6394,18 @@ def test_the_headset_page_reads_each_field_of_the_stereo_layout():
 # The part of the travel of a Quest 3 trigger that reads 0
 DEAD_ZONE = 0.17
 QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']
-needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
+
+
+def _node_has_register_hooks() -> bool:
+    if shutil.which('node') is None:
+        return False
+    script = "process.exit(typeof require('node:module').registerHooks === 'function' ? 0 : 1)"
+    return subprocess.run(['node', '-e', script], check=False).returncode == 0
+
+
+needs_node = pytest.mark.skipif(
+    not _node_has_register_hooks(), reason='the page modules run under node 22.15 or later, which has registerHooks'
+)
 
 
 # The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
