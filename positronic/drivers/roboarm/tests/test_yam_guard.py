@@ -756,6 +756,7 @@ def test_a_servo_that_slides_a_sagging_arm_along_the_desk_keeps_the_hand_over_th
     kinematics = YamKinematics()
     hands = [harness.RIGHT_MOUNT * kinematics.fk(q) for q in joints[at >= 3.5]]
     off = np.array([hand.translation[:2] - OVER_DESK_HAND.translation[:2] for hand in hands])
+    np.testing.assert_allclose(off[-1, 1], along[-1], atol=0.002)
     off[:, 1] -= np.clip(off[:, 1], along[-1], along[0])
     assert np.max(np.linalg.norm(off, axis=1)) < 0.01
     assert max((OVER_DESK_HAND.rotation.inv * hand.rotation).angle for hand in hands) < np.radians(3.0)
