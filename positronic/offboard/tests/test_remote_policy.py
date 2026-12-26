@@ -1343,7 +1343,7 @@ def _run_logged_calls(policy: RemotePolicy, obs: Obs, times_ns: tuple[int, ...] 
     log = EpisodeLog(lambda: Time(world=0))
     now = [0]
     runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
-    with telemetry.records_to(log.put):
+    with telemetry.records_to(log):
         run = start_policy(runtime, policy)
         try:
             for now[0] in times_ns:
@@ -1395,7 +1395,7 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
     session.infer.side_effect = infer
     log = EpisodeLog(lambda: Time(world=now))
     with (
-        telemetry.records_to(log.put),
+        telemetry.records_to(log),
         closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE)) as executor,
     ):
         with closing(ExecutionRuntime(executor)) as runtime, closing(policy.run(runtime)) as run:
@@ -1411,7 +1411,7 @@ def test_a_remote_call_that_fails_records_its_error_and_no_answer(served):
     address, _, _ = served()
     log = EpisodeLog(lambda: Time(world=0))
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    with telemetry.records_to(log.put):
+    with telemetry.records_to(log):
         run = start_policy(runtime, RemotePolicy('websocket', address))
         try:
             run.send({'fail': True})
@@ -2026,8 +2026,10 @@ def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
         for index in range(capacity):
             run.send({policy_keys.OBS_TIME_NS: index * 100_000_000})
         assert all(event.wait(timeout=2) for event in started)
-        run.send({policy_keys.OBS_TIME_NS: capacity * 100_000_000})
-        assert runtime.metadata_snapshot()[policy_keys.SKIPPED_SAMPLES] == 1
+        log = EpisodeLog()
+        with telemetry.records_to(log):
+            run.send({policy_keys.OBS_TIME_NS: capacity * 100_000_000})
+        assert log.statics[policy_keys.SKIPPED_SAMPLES] == 1
         assert session.infer.call_count == capacity
         release.set()
         completed = 0

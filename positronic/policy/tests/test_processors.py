@@ -2,12 +2,13 @@
 
 import json
 import threading
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future
 from contextlib import closing
 from datetime import date
 from pathlib import Path
 from sys import maxsize
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -438,7 +439,14 @@ def test_matching_sampling_and_request_rates_deliver_every_observation(periodic_
         run.close()
 
 
-def test_periodic_capacity_skips_samples_and_preserves_recovery_intent():
+@pytest.fixture
+def statics() -> Iterator[dict[str, Any]]:
+    log = EpisodeLog()
+    with telemetry.records_to(log):
+        yield log.statics
+
+
+def test_periodic_capacity_skips_samples_and_preserves_recovery_intent(statics: dict[str, Any]):
     now = [0]
     runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE, max_in_flight=2)
     started, release = threading.Event(), threading.Event()
@@ -457,7 +465,7 @@ def test_periodic_capacity_skips_samples_and_preserves_recovery_intent():
         run.send({})
         now[0] = 200_000_000
         run.send({policy_keys.REPLAN_NOW: True})
-        assert runtime.metadata_snapshot()[policy_keys.SKIPPED_SAMPLES] == 1
+        assert statics[policy_keys.SKIPPED_SAMPLES] == 1
         release.set()
         completed = 0
         while completed < 2:
@@ -727,230 +735,181 @@ def test_last_action_keeps_its_full_period(execution, monkeypatch):
         run.close()
 
 
-def test_late_wake_merges_due_channels_and_keeps_absolute_deadlines(execution):
+def _trajectory(values: Iterable[Any], start_ns: int = 0, *, fps: int = 10) -> dict[str, Any]:
+    commands = [{MOTOR: value} for value in values]
+    return asdict(Trajectory(commands, start_ns, fps, start_ns + round(len(commands) / fps * 1e9)), recurse=False)
+
+
+def _play_trajectories(
+    execution: tuple[Executor, VirtualClock], *updates: Step, ticks_ms: Iterable[int], record_stats: bool = True
+) -> list[Step]:
+    """Feed successive updates when the player asks for them, at the given control ticks."""
     runtime, clock = execution
+    inner = Mock(send=Mock(side_effect=updates))
+    steps = []
+    with closing(start_policy(runtime, TrajectoryPlayer(record_stats=record_stats), inner)) as run:
+        for now_ms in ticks_ms:
+            clock.advance_to_ns(now_ms * 1_000_000)
+            steps.append(run.send({}))
+    return steps
+
+
+def test_late_wake_merges_due_channels_and_keeps_absolute_deadlines(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
     chunk = [{MOTOR: 1}, {POSITION: 2}, {MOTOR: 3}, {MOTOR: 4}]
-    inner = Mock(
-        send=Mock(return_value=Step(asdict(Trajectory(chunk, 0, 10, 400_000_000), recurse=False), 400_000_000))
-    )
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    run.send({})
-    clock.advance_to_ns(225_000_000)
-    assert run.send({}) == Step({POSITION: 2, MOTOR: 3}, 300_000_000)
-    run.close()
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 1
+    update = Step(asdict(Trajectory(chunk, 0, 10, 400_000_000), recurse=False), 400_000_000)
+    steps = _play_trajectories(execution, update, ticks_ms=[0, 225])
+    assert steps[-1] == Step({POSITION: 2, MOTOR: 3}, 300_000_000)
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 1
 
 
-def test_an_overrun_skips_all_but_the_last_due_waypoint_and_counts_the_skip(execution):
-    runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step(_trajectory(range(5)), 500_000_000)))
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    emitted = []
-    for now in (0, 100_000_000, 350_000_000, 400_000_000):
-        clock.advance_to_ns(now)
-        emitted.append(run.send({}).commands[MOTOR])
-    assert emitted == [0, 1, 3, 4]
-    prefix = eval_keys.SCHEDULE
-    assert runtime.metadata_snapshot() == {
-        f'{prefix}.{eval_keys.SCHEDULED}': 5,
-        f'{prefix}.{eval_keys.EMITTED}': 4,
-        f'{prefix}.{eval_keys.DROPPED}': 1,
-        f'{prefix}.{eval_keys.LATE_SUM_MS}': 50.0,
-        f'{prefix}.{eval_keys.LATE_P50_MS}': 0.0,
-        f'{prefix}.{eval_keys.LATE_P90_MS}': pytest.approx(35.0),
-        f'{prefix}.{eval_keys.LATE_MAX_MS}': 50.0,
-        f'{prefix}.{eval_keys.GAP_MAX_MS}': 250.0,
-        f'{prefix}.{eval_keys.HOLD_SUM_MS}': 0.0,
-        f'{prefix}.{eval_keys.HOLD_MAX_MS}': 0.0,
+def test_an_overrun_skips_all_but_the_last_due_waypoint_and_counts_the_skip(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    steps = _play_trajectories(execution, Step(_trajectory(range(5)), 500_000_000), ticks_ms=[0, 100, 350, 400])
+    assert [step.commands[MOTOR] for step in steps] == [0, 1, 3, 4]
+    assert statics[eval_keys.SCHEDULE] == {
+        eval_keys.SCHEDULED: 5,
+        eval_keys.EMITTED: 4,
+        eval_keys.DROPPED: 1,
+        eval_keys.LATE_SUM_MS: 50.0,
+        eval_keys.LATE_P50_MS: 0.0,
+        eval_keys.LATE_P90_MS: pytest.approx(35.0),
+        eval_keys.LATE_MAX_MS: 50.0,
+        eval_keys.GAP_MAX_MS: 250.0,
+        eval_keys.HOLD_SUM_MS: 0.0,
+        eval_keys.HOLD_MAX_MS: 0.0,
     }
-    run.close()
 
 
-def test_a_schedule_without_stats_writes_no_metadata(execution):
-    runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step(_trajectory(range(5)), 500_000_000)))
-    run = start_policy(runtime, TrajectoryPlayer(record_stats=False), inner)
-    for now in (0, 100_000_000, 350_000_000):
-        clock.advance_to_ns(now)
-        run.send({})
-    run.close()
-    assert runtime.metadata_snapshot() == {}
+def test_a_player_with_stats_disabled_omits_the_schedule(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(execution, Step(_trajectory(range(5)), 500_000_000), ticks_ms=[0, 100, 350], record_stats=False)
+    assert eval_keys.SCHEDULE not in statics
 
 
-def test_a_new_chunk_counts_the_due_waypoints_it_replaces_as_dropped(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(5)), 600_000_000),
-                Step(_trajectory(range(5), 600_000_000), 1_100_000_000),
-            ]
-        )
+def test_a_new_chunk_counts_the_due_waypoints_it_replaces_as_dropped(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    steps = _play_trajectories(
+        execution,
+        Step(_trajectory(range(5)), 600_000_000),
+        Step(_trajectory(range(5), 600_000_000), 1_100_000_000),
+        ticks_ms=[0, 600],
     )
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    emitted = []
-    try:
-        for now in (0, 600_000_000):
-            clock.advance_to_ns(now)
-            emitted.append(run.send({}).commands[MOTOR])
-    finally:
-        run.close()
-    assert emitted == [0, 0]
-    prefix = eval_keys.SCHEDULE
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.SCHEDULED}'] == 10
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.EMITTED}'] == 2
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.DROPPED}'] == 4
+    assert [step.commands[MOTOR] for step in steps] == [0, 0]
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.SCHEDULED] == 10
+    assert schedule[eval_keys.EMITTED] == 2
+    assert schedule[eval_keys.DROPPED] == 4
 
 
-def test_a_new_chunk_excludes_the_gap_from_the_previous_chunk(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 300_000_000),
-                Step(_trajectory(range(3), 300_000_000), 600_000_000),
-            ]
-        )
+def test_a_new_chunk_excludes_the_gap_from_the_previous_chunk(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    steps = _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), 300_000_000),
+        Step(_trajectory(range(3), 300_000_000), 600_000_000),
+        ticks_ms=[0, 100, 300, 305],
     )
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    emitted = []
-    try:
-        for now in (0, 100_000_000, 300_000_000, 305_000_000):
-            clock.advance_to_ns(now)
-            emitted.append(run.send({}).commands.get(MOTOR))
-    finally:
-        run.close()
-    assert emitted == [0, 1, 0, None]
-    prefix = eval_keys.SCHEDULE
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.DROPPED}'] == 1
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.GAP_MAX_MS}'] == 100.0
+    assert [step.commands.get(MOTOR) for step in steps] == [0, 1, 0, None]
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.DROPPED] == 1
+    assert schedule[eval_keys.GAP_MAX_MS] == 100.0
 
 
-def test_a_chunk_that_starts_after_the_plan_end_counts_the_hold_from_that_end(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 450_000_000),
-                Step(_trajectory(range(3), 450_000_000), 600_000_000),
-                Step(_trajectory(range(3), 600_000_000), 1_000_000_000),
-                Step(_trajectory(range(3), 1_000_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_chunk_that_starts_after_the_plan_end_counts_the_hold_from_that_end(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), 450_000_000),
+        Step(_trajectory(range(3), 450_000_000), 600_000_000),
+        Step(_trajectory(range(3), 600_000_000), 1_000_000_000),
+        Step(_trajectory(range(3), 1_000_000_000), 2_000_000_000),
+        ticks_ms=[0, 100, 200, 300, 450, 550, 600, 700, 800, 1000],
     )
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 300, 450, 550, 600, 700, 800, 1000):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
     # The plan ends at 300 ms and 900 ms; the chunk that arrives at 600 ms replaces a plan that ends at 750 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 250.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}'] == 150.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 250.0
+    assert schedule[eval_keys.HOLD_MAX_MS] == 150.0
 
 
-def test_a_chunk_that_replaces_the_plan_tail_counts_the_hold_from_its_start(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 100_000_000),
-                Step(_trajectory(range(3), 200_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_chunk_that_replaces_the_plan_tail_counts_the_hold_from_its_start(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), 100_000_000),
+        Step(_trajectory(range(3), 200_000_000), 2_000_000_000),
+        ticks_ms=[0, 100, 350],
     )
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 350):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
     # The second chunk replaces the first from 200 ms, and its first round runs at 350 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 150.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 150.0
 
 
-def test_a_queued_chunk_whose_tail_is_replaced_counts_the_hold_from_the_new_start(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 100_000_000),
-                Step(_trajectory(range(3), 300_000_000), 200_000_000),
-                Step(_trajectory(range(3), 400_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_queued_chunk_whose_tail_is_replaced_counts_the_hold_from_the_new_start(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), 100_000_000),
+        Step(_trajectory(range(3), 300_000_000), 200_000_000),
+        Step(_trajectory(range(3), 400_000_000), 2_000_000_000),
+        ticks_ms=[0, 100, 200, 300, 450],
     )
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 300, 450):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
     # The third chunk replaces the queued second chunk from 400 ms, and its first round runs at 450 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 50.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 50.0
 
 
-def test_a_queued_chunk_counts_the_hold_from_the_end_of_the_chunk_before_it(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 100_000_000),
-                Step(_trajectory(range(3), 300_000_000), 200_000_000),
-                Step(_trajectory(range(2), 700_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_queued_chunk_counts_the_hold_from_the_end_of_the_chunk_before_it(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), 100_000_000),
+        Step(_trajectory(range(3), 300_000_000), 200_000_000),
+        Step(_trajectory(range(2), 700_000_000), 2_000_000_000),
+        ticks_ms=[0, 100, 200, 300, 400, 500, 700, 800],
     )
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 300, 400, 500, 700, 800):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
     # Both later chunks are queued at 200 ms; the arm holds from 600 ms until the third chunk starts at 700 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 100.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}'] == 100.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 100.0
+    assert schedule[eval_keys.HOLD_MAX_MS] == 100.0
 
 
-def test_a_chunk_that_opens_with_an_empty_waypoint_counts_the_hold_to_its_first_command(execution):
-    runtime, clock = execution
+def test_a_chunk_that_opens_with_an_empty_waypoint_counts_the_hold_to_its_first_command(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
     opens_empty = asdict(Trajectory([{}, {MOTOR: 1}, {MOTOR: 2}], 400_000_000, 10, 700_000_000), recurse=False)
-    inner = Mock(send=Mock(side_effect=[Step(_trajectory(range(3)), 400_000_000), Step(opens_empty, 2_000_000_000)]))
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 400, 500, 600):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), 400_000_000),
+        Step(opens_empty, 2_000_000_000),
+        ticks_ms=[0, 100, 200, 400, 500, 600],
+    )
     # The plan ends at 300 ms; the empty waypoint at 400 ms sends nothing, so the arm holds until 500 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 200.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 100.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 200.0
+    assert schedule[eval_keys.GAP_MAX_MS] == 100.0
 
 
 @pytest.mark.parametrize('late_ms', [[0], [0, 10], [0, 5, 30, 10, 20], list(range(0, 1000, 7))])
-def test_late_percentiles_match_numpy(execution, late_ms):
-    runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step(_trajectory(range(len(late_ms)), fps=1), len(late_ms) * 1_000_000_000)))
-    run = start_policy(runtime, TrajectoryPlayer(), inner)
-    for index, late in enumerate(late_ms):
-        clock.advance_to_ns(index * 1_000_000_000 + late * 1_000_000)
-        run.send({})
-    run.close()
-    prefix = eval_keys.SCHEDULE
+def test_late_percentiles_match_numpy(
+    execution: tuple[Executor, VirtualClock], late_ms: list[int], statics: dict[str, Any]
+):
+    update = Step(_trajectory(range(len(late_ms)), fps=1), len(late_ms) * 1_000_000_000)
+    _play_trajectories(execution, update, ticks_ms=[index * 1000 + late for index, late in enumerate(late_ms)])
     p50, p90 = np.percentile(late_ms, (50, 90))
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.LATE_P50_MS}'] == pytest.approx(p50)
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.LATE_P90_MS}'] == pytest.approx(p90)
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.LATE_MAX_MS}'] == max(late_ms)
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.LATE_P50_MS] == pytest.approx(p50)
+    assert schedule[eval_keys.LATE_P90_MS] == pytest.approx(p90)
+    assert schedule[eval_keys.LATE_MAX_MS] == max(late_ms)
 
 
 def test_horizon_cuts_commands_but_preserves_boundary(execution, monkeypatch):
@@ -1086,7 +1045,7 @@ def logged_execution(monkeypatch):
     with pimm.World(virtual_time=True) as world:
         log = EpisodeLog(lambda: Time(world=world.clock.now_ns()))
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        with telemetry.records_to(log.put), closing(runtime):
+        with telemetry.records_to(log), closing(runtime):
             yield runtime, cast(VirtualClock, world.clock), log
 
 
@@ -1228,11 +1187,6 @@ def test_hold_latest_commands_polls_a_pending_reply_on_its_own_deadlines(executi
     run.close()
 
 
-def _trajectory(values, start_ns=0, *, fps=10):
-    commands = [{MOTOR: value} for value in values]
-    return asdict(Trajectory(commands, start_ns, fps, start_ns + round(len(commands) / fps * 1e9)), recurse=False)
-
-
 def test_player_waypoint_wakeups_do_not_advance_the_inner_run(execution):
     runtime, clock = execution
     inner_run = Mock(send=Mock(return_value=Step(_trajectory([0, 1, 2]), 500_000_000, outputs={'sample': 42})))
@@ -1272,7 +1226,7 @@ def test_player_checks_global_readiness_once_without_spinning(execution, monkeyp
         run.close()
 
 
-def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tail(execution):
+def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tail(execution, statics: dict[str, Any]):
     runtime, clock = execution
     first = _trajectory(['a0', 'a1', 'a2', 'a3'])
     second = _trajectory(['b0', 'b1'], 200_000_000, fps=20)
@@ -1293,7 +1247,7 @@ def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tai
         prefix = inner_run.send.call_args.args[0][policy_keys.PLAN]
         assert [point.commands[MOTOR] for point in prefix] == ['b1']
         assert [point.due_ns for point in prefix] == [250_000_000]
-        assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 2
+        assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 2
     finally:
         run.close()
 
@@ -1360,7 +1314,6 @@ def test_player_context_is_one_remaining_plan_with_exact_replacement_times(execu
         assert context[POSITION] == 44
         assert [point.commands[MOTOR] for point in context['remaining']] == [1, 2, 4, 5]
         assert [point.due_ns for point in context['remaining']] == [100_000_000, 200_000_000, 250_000_000, 350_000_000]
-        assert runtime.metadata_snapshot() == {}
     finally:
         run.close()
 
@@ -1481,7 +1434,9 @@ def test_trajectory_rejects_an_end_outside_its_duration(end_ns):
         Trajectory([{MOTOR: 1}, {MOTOR: 2}], 0, 10, end_ns)
 
 
-def test_chunked_history_only_answer_preserves_playback_and_updates_duration(execution, monkeypatch):
+def test_chunked_history_only_answer_preserves_playback_and_updates_duration(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
     model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -1502,7 +1457,7 @@ def test_chunked_history_only_answer_preserves_playback_and_updates_duration(exe
         model.answer_with(None)
         assert run.send({}).commands == {}
         assert estimate_run.update.call_args.args[0] == pytest.approx(0.05)
-        assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.SCHEDULED}'] == 3
+        assert statics[eval_keys.SCHEDULE][eval_keys.SCHEDULED] == 3
     finally:
         run.close()
 
@@ -1591,7 +1546,14 @@ class ObservingModel(SlowModel):
 @pytest.mark.parametrize('status', list(RobotStatus))
 @pytest.mark.parametrize('arm', [None, *keys.BIMANUAL_ARMS])
 @pytest.mark.parametrize('replan_on_error', [False, True])
-def test_errors_bring_inference_and_playback_forward_when_enabled(execution, monkeypatch, status, arm, replan_on_error):
+def test_errors_bring_inference_and_playback_forward_when_enabled(
+    execution: tuple[Executor, VirtualClock],
+    monkeypatch: pytest.MonkeyPatch,
+    status: RobotStatus,
+    arm: str | None,
+    replan_on_error: bool,
+    statics: dict[str, Any],
+):
     runtime, clock = execution
     model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -1616,7 +1578,7 @@ def test_errors_bring_inference_and_playback_forward_when_enabled(execution, mon
                 initial,
                 {**obs, policy_keys.REPLAN_NOW: True, CALL_ID: 1, CALL_TIMINGS: [{CALL_ID: 0, ELAPSED_SEC: 0.0}]},
             ]
-            assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 4
+            assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 4
         else:
             assert step == Step({MOTOR: (1, 1)}, 2 * PERIOD_NS)
             assert model.requests == [initial]
@@ -1625,7 +1587,12 @@ def test_errors_bring_inference_and_playback_forward_when_enabled(execution, mon
 
 
 @pytest.mark.parametrize('initial_status', [RobotStatus.AVAILABLE, RobotStatus.ERROR])
-def test_repeated_errors_keep_one_recovery_request_and_play_its_answer(execution, monkeypatch, initial_status):
+def test_repeated_errors_keep_one_recovery_request_and_play_its_answer(
+    execution: tuple[Executor, VirtualClock],
+    monkeypatch: pytest.MonkeyPatch,
+    initial_status: RobotStatus,
+    statics: dict[str, Any],
+):
     runtime, clock = execution
     model = ObservingModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -1640,7 +1607,7 @@ def test_repeated_errors_keep_one_recovery_request_and_play_its_answer(execution
             step = run.send(fault)
             assert step.commands == {}
             assert len(model.calls) == 2
-        assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 4
+        assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 4
         assert model.seen == [0, 1]
         model.answer('b', length=5)
         assert run.send(fault) == Step({MOTOR: 'b0'}, 3 * PERIOD_NS)
@@ -1892,7 +1859,13 @@ def test_v2_keeps_its_chunk_and_inference_deadline_on_error(execution, monkeypat
     [{}, {'record_stats': False}, {'replan_on_error': False}, {'record_stats': False, 'replan_on_error': False}],
 )
 @pytest.mark.parametrize('version', [3, LATEST])
-def test_v3_specs_preserve_playback_and_recovery_options(execution, monkeypatch, options, version):
+def test_v3_specs_preserve_playback_and_recovery_options(
+    execution: tuple[Executor, VirtualClock],
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, bool],
+    version: int | Literal['latest'],
+    statics: dict[str, Any],
+):
     runtime, clock = execution
     model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -1918,9 +1891,7 @@ def test_v3_specs_preserve_playback_and_recovery_options(execution, monkeypatch,
             step = run.send({keys.ROBOT_STATUS: RobotStatus.ERROR})
         assert step.commands == ({MOTOR: 0} if replans else {})
         assert len(model.calls) == (2 if replans else 1)
-        assert (f'{eval_keys.SCHEDULE}.{eval_keys.SCHEDULED}' in runtime.metadata_snapshot()) == options.get(
-            'record_stats', True
-        )
+        assert (eval_keys.SCHEDULE in statics) == options.get('record_stats', True)
     finally:
         run.close()
 
@@ -1972,7 +1943,7 @@ def test_legacy_rtc_reports_measured_delays_and_resets_its_estimate_between_runs
             pending.clear()
 
 
-def test_a_slow_answer_is_asked_for_when_the_last_waypoint_is_due(execution, monkeypatch):
+def test_a_slow_answer_is_asked_for_when_the_last_waypoint_is_due(execution, monkeypatch, statics: dict[str, Any]):
     runtime, clock = execution
     model = ObservingModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -1995,7 +1966,7 @@ def test_a_slow_answer_is_asked_for_when_the_last_waypoint_is_due(execution, mon
     # Inference starts on the final waypoint's tick, using the observation read before that command.
     assert [command for command in rig.executed if command != '--'] == ['a0', 'a1', 'a2', 'b0', 'b1', 'b2', 'c0', 'c1']
     assert model.seen == ['--', 'a1', 'b1']
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 0
 
 
 def test_a_fast_answer_is_asked_for_its_delay_before_the_chunk_ends(execution, monkeypatch):
@@ -2053,7 +2024,9 @@ def test_a_lead_of_the_whole_chunk_calls_again_in_the_round_that_reads_the_answe
     assert model.seen == ['--', '--', 'a0']
 
 
-def test_an_early_answer_keeps_a_late_final_waypoint_and_observes_the_previous_one(execution, monkeypatch):
+def test_an_early_answer_keeps_a_late_final_waypoint_and_observes_the_previous_one(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
     first = Future()
     answers = iter([first, None])
@@ -2087,13 +2060,14 @@ def test_an_early_answer_keeps_a_late_final_waypoint_and_observes_the_previous_o
     # The late tick requests inference before emitting a2; the ready answer waits until the chunk ends.
     assert seen == ['--', 'a1']
     assert [command for command in rig.executed if command != '--'] == ['a0', 'a1', 'a2', 'b0', 'b1', 'b2']
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 150.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.DROPPED] == 0
+    assert schedule[eval_keys.GAP_MAX_MS] == 150.0
 
 
 @pytest.mark.parametrize('first_new_ms, new_index', [(500, 0), (650, 1)])
 def test_prefetched_chunk_resets_gap_when_execution_crosses_its_boundary(
-    execution, monkeypatch, first_new_ms, new_index
+    execution, monkeypatch, first_new_ms, new_index, statics: dict[str, Any]
 ):
     runtime, clock = execution
     model = SlowModel(clock)
@@ -2118,14 +2092,14 @@ def test_prefetched_chunk_resets_gap_when_execution_crosses_its_boundary(
     finally:
         run.close()
     assert [time for time, _ in model.calls] == [0, 300_000_000]
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 100.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.SCHEDULED}'] == 10
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.EMITTED}'] == 6
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == new_index
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.GAP_MAX_MS] == 100.0
+    assert schedule[eval_keys.SCHEDULED] == 10
+    assert schedule[eval_keys.EMITTED] == 6
+    assert schedule[eval_keys.DROPPED] == new_index
 
 
-def test_answer_between_emits_keeps_the_old_chunk_gap_history(execution, monkeypatch):
+def test_answer_between_emits_keeps_the_old_chunk_gap_history(execution, monkeypatch, statics: dict[str, Any]):
     runtime, clock = execution
     model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -2152,10 +2126,12 @@ def test_answer_between_emits_keeps_the_old_chunk_gap_history(execution, monkeyp
         assert run.send({}).commands == {MOTOR: 'a2'}
     finally:
         run.close()
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 150.0
+    assert statics[eval_keys.SCHEDULE][eval_keys.GAP_MAX_MS] == 150.0
 
 
-def test_an_early_answer_keeps_every_remaining_action_and_wakes_between_waypoints(execution, monkeypatch):
+def test_an_early_answer_keeps_every_remaining_action_and_wakes_between_waypoints(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
     model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -2186,7 +2162,7 @@ def test_an_early_answer_keeps_every_remaining_action_and_wakes_between_waypoint
     finally:
         run.close()
     assert [time for time, _ in model.calls] == [0, 350_000_000]
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 0
 
 
 @pytest.mark.parametrize('lead_sec', [0.3, 10.0, 1e308])
@@ -2321,7 +2297,9 @@ def test_an_empty_chunk_resumes_inference_without_using_the_lead_as_a_delay(exec
         run.close()
 
 
-def test_an_early_empty_answer_retries_while_the_old_chunk_keeps_running(execution, monkeypatch):
+def test_an_early_empty_answer_retries_while_the_old_chunk_keeps_running(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
     model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
@@ -2355,7 +2333,7 @@ def test_an_early_empty_answer_retries_while_the_old_chunk_keeps_running(executi
     finally:
         run.close()
     assert [time for time, _ in model.calls] == [0, 350_000_000, 360_000_000]
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 0
 
 
 def test_lead_and_handoff_use_the_horizon_truncated_end(execution, monkeypatch):
@@ -2536,7 +2514,6 @@ def test_rtc_uses_the_players_plan_and_consumes_its_key(execution, monkeypatch):
         assert model.calls[-1] == (1_200_000_000, [f'old{i}' for i in range(2, 10)])
         assert all(policy_keys.PLAN not in request for request in model.requests)
         assert model.requests[-1][POSITION] == 43
-        assert runtime.metadata_snapshot() == {}
     finally:
         run.close()
 

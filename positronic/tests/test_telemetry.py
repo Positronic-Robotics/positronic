@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import psutil
 import pynvml
@@ -139,35 +140,47 @@ def test_named_attributes_follow_the_nearest_matching_scope(tmp_path: Path):
     assert intermediate.attrs == {}
 
 
+class _Recorder:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, Any]] = []
+        self.statics: dict[str, Any] = {}
+
+    def append(self, name: str, value: Any) -> None:
+        self.events.append((name, value))
+
+    def set_static(self, name: str, value: Any) -> None:
+        self.statics[name] = value
+
+
 @pytest.mark.parametrize('level', list(telemetry.Level))
 def test_records_keep_the_same_series_with_or_without_step_spans(tmp_path: Path, level: telemetry.Level):
-    records: list[tuple[str, int]] = []
+    recorder = _Recorder()
 
     @telemetry.instrument(scope='model')
     def predict(value: int) -> None:
-        telemetry.record('prediction', value)
+        telemetry.append('prediction', value)
 
     @telemetry.instrument(profile=telemetry.Level.STEP, scope='base')
     def decide() -> Generator[None, int, None]:
-        telemetry.record('start', 1)
+        telemetry.append('start', 1)
         try:
             value = yield
             while True:
                 predict(value)
                 value = yield
         finally:
-            telemetry.record('stop', 1)
+            telemetry.append('stop', 1)
 
     with telemetry.bind(tmp_path, HARNESS_PROCESS, 'scopes', level=level):
-        with telemetry.records_to(lambda name, value: records.append((name, value))), telemetry.scope('dagger'):
+        with telemetry.records_to(recorder), telemetry.scope('dagger'):
             run = decide()
             next(run)
             run.send(2)
-            telemetry.record('between', 3)
+            telemetry.append('between', 3)
             run.send(4)
             run.close()
-            telemetry.record('after', 5)
-    assert records == [
+            telemetry.append('after', 5)
+    assert recorder.events == [
         ('dagger.base.start', 1),
         ('dagger.base.model.prediction', 2),
         ('dagger.between', 3),
@@ -180,27 +193,41 @@ def test_records_keep_the_same_series_with_or_without_step_spans(tmp_path: Path,
     assert [(s.name, s.attrs[telemetry.ATTR_SCOPE]) for s in spans] == expected
 
 
+def test_one_recorder_receives_series_and_static_values_under_the_same_scope():
+    recorder = _Recorder()
+    with telemetry.records_to(recorder), telemetry.scope('base'):
+        telemetry.set_static('plan', 1)
+        with telemetry.scope('model'):
+            with telemetry.records_to(None):
+                telemetry.set_static('disabled', 2)
+            telemetry.append('plan', 3)
+            telemetry.set_static('plan', 4)
+    telemetry.set_static('plan', 5)
+    assert recorder.statics == {'base.plan': 1, 'base.model.plan': 4}
+    assert recorder.events == [('base.model.plan', 3)]
+
+
 def test_scoped_recording_without_profiling_restores_the_parent_after_throw():
-    names: list[str] = []
+    recorder = _Recorder()
 
     @telemetry.instrument(scope='worker')
     def work() -> Generator[None, None, None]:
         try:
             yield
         except ValueError:
-            telemetry.record('failed', True)
+            telemetry.append('failed', True)
             raise
 
-    with telemetry.records_to(lambda name, _: names.append(name)):
+    with telemetry.records_to(recorder):
         run = work()
         next(run)
         with pytest.raises(ValueError, match='bad input'):
             run.throw(ValueError('bad input'))
         with telemetry.records_to(None):
-            telemetry.record('disabled', True)
-        telemetry.record('done', True)
-    telemetry.record('unbound', True)
-    assert names == ['worker.failed', 'done']
+            telemetry.append('disabled', True)
+        telemetry.append('done', True)
+    telemetry.append('unbound', True)
+    assert recorder.events == [('worker.failed', True), ('done', True)]
 
 
 def test_instrument_times_calls_and_generator_resumptions_but_not_suspension(tmp_path: Path):

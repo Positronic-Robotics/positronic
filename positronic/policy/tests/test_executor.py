@@ -816,12 +816,17 @@ def test_closing_an_execution_leaves_other_executions_usable(executors):
 def test_a_submitted_function_inherits_the_recording_scope():
     stamps = iter(range(1, 100))
     log = EpisodeLog(lambda: Time(world=next(stamps)))
+
+    def report() -> None:
+        telemetry.append('call', {'id': 2})
+        telemetry.set_static('calls', 1)
+
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         execution = ExecutionRuntime(runtime)
         try:
-            with telemetry.records_to(log.put), telemetry.scope('base'):
-                telemetry.record('plan', 1)
-                answer = execution.submit(telemetry.record, 'call', {'id': 2})
+            with telemetry.records_to(log), telemetry.scope('base'):
+                telemetry.append('plan', 1)
+                answer = execution.submit(report)
             assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
             answer.result()
         finally:
@@ -829,3 +834,4 @@ def test_a_submitted_function_inherits_the_recording_scope():
     written = []
     log.drain(lambda series, value, time: written.append((series, value, time['world'])))
     assert written == [('base.plan', 1, 1), ('base.call.id', 2, 2)]
+    assert log.statics == {'base.calls': 1}

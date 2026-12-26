@@ -81,11 +81,16 @@ and resolves its dependencies at run time, so a timed eval inside it names the e
 
 ## Scopes and recording
 
-`telemetry.record(name, value)` sends a value to the current `telemetry.records_to(sink)` callback. It does
-nothing without a sink. The [harness](../positronic/policy/DESIGN.md#recording-and-logging) supplies the episode
-log, independently of profiling. Submitted calls inherit the scope and sink at submission.
+`telemetry.records_to(recorder)` binds one destination for `telemetry.append(name, value)` and
+`telemetry.set_static(name, value)`. Both operations use the current scope and do nothing without a recorder.
+Submitted calls inherit the scope and recorder at submission.
 
-`with telemetry.scope('base'):` prefixes series names and labels spans with a `scope` attribute. Nested scopes
+The [harness](../positronic/policy/DESIGN.md#recording-and-logging) binds an `EpisodeLog`. `append` adds a
+timestamped sample to a series. `set_static` keeps the latest value without a timestamp or a copy. Do not
+mutate it after publishing; publish a new value instead. Without a dataset writer, profiling uses a log
+that keeps only static values and ignores series.
+
+`with telemetry.scope('base'):` prefixes series and static names and labels spans with a `scope` attribute. Nested scopes
 join with dots. Span names stay unchanged. Set `scope` on a generator's decorator rather than holding a context
 manager open across a yield:
 
@@ -93,7 +98,7 @@ manager open across a yield:
 @telemetry.instrument(profile=telemetry.Level.STEP, scope='model')
 def predict(obs):
     prediction = model(obs)
-    telemetry.record('confidence', prediction.confidence)
+    telemetry.append('confidence', prediction.confidence)
     return prediction
 ```
 
@@ -134,7 +139,7 @@ The span names are the contract:
 | Span | Parent | Attributes | Measures |
 |---|---|---|---|
 | `eval.pass` | root | `run.id`, policy name | one eval sweep (its wall is `W_pass`) |
-| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms`, `episode.waypoints.hold_sum_ms`, `episode.waypoints.hold_max_ms` | one rollout's wall |
+| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms` | one rollout's wall |
 | `reset` | `episode` | — | scene reset (the harness readying the rig + the producer publishing what it drew) |
 | `env.step` | `episode` | — | the client-observed env step (materialisation included) |
 | `materialize` | `env.step` | — | client-side observation assembly (shared-memory image alloc + camera copies) |
@@ -219,8 +224,9 @@ uv run python -c "import sys,numpy as np;from positronic import telemetry as t, 
 
 ### Reading holds and observation age
 
-The `episode` span carries `episode.waypoints.hold_sum_ms` and `episode.waypoints.hold_max_ms` when a
-`TrajectoryPlayer` plays the trajectories of the policy. A hold is the time from the end of the plan to the first
+The `episode` span and dataset use the same `inference.policy.eval.schedule.*` names for `TrajectoryPlayer`
+statistics, including `hold_sum_ms` and `hold_max_ms`. The timing report also reads legacy spans with the
+`episode.waypoints.*` prefix. A hold is the time from the end of the plan to the first
 command of the next chunk. During a hold the arm keeps its last target. The wait for the first chunk does not
 count, and a hold that the episode end cuts does not count. The hold share of a rollout is
 `hold_sum_ms / 1000 / episode.virtual_s`.

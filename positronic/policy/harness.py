@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
-from functools import partial
+from functools import cache, partial
 from typing import Any
 
 import numpy as np
@@ -250,27 +250,6 @@ class _EpisodeTelemetry:
         with self._encodes_lock:  # two integer adds; the workers and the harness thread count at once
             encodes.bins[bisect_left(self._SLOW_ENCODE_NS, encode_ns)] += 1
             encodes.sum_ns += encode_ns
-
-    # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
-    _SCHEDULE_ATTRS = {
-        attr: f'{eval_keys.SCHEDULE}.{name}'
-        for attr, name in (
-            (telemetry_keys.ATTR_WAYPOINTS_SCHEDULED, eval_keys.SCHEDULED),
-            (telemetry_keys.ATTR_WAYPOINTS_EMITTED, eval_keys.EMITTED),
-            (telemetry_keys.ATTR_WAYPOINTS_DROPPED, eval_keys.DROPPED),
-            (telemetry_keys.ATTR_WAYPOINTS_LATE_SUM_MS, eval_keys.LATE_SUM_MS),
-            (telemetry_keys.ATTR_WAYPOINTS_LATE_MAX_MS, eval_keys.LATE_MAX_MS),
-            (telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS, eval_keys.HOLD_SUM_MS),
-            (telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS, eval_keys.HOLD_MAX_MS),
-        )
-    }
-
-    def describe_schedule(self, policy_meta: dict[str, Any]) -> None:
-        """Copy the schedule's account from the policy's recorded metadata onto the open episode span."""
-        if self._span is None:
-            return
-        account = {attr: policy_meta[name] for attr, name in self._SCHEDULE_ATTRS.items() if name in policy_meta}
-        telemetry.set_attrs(self._span, **account)
 
     @staticmethod
     def _at_or_above(histogram: list[int]) -> list[int]:
@@ -515,8 +494,8 @@ class Harness(pimm.ControlSystem):
     pass resets the sampling deadline. The episode statics count the error messages of each privileged input under
     ``policy_keys.PRIVILEGED_FAULTS``, the time it held an error under ``policy_keys.PRIVILEGED_FAULT_NS`` and its
     recorded samples under ``policy_keys.PRIVILEGED_SAMPLES``. Harness appends commands after emission and waits for
-    writer finalization before answering the rollout. A rollout without a writer records nothing. Each pass of the
-    episode loop moves the values that the policy records with ``telemetry.record`` into the recording for at most
+    writer finalization before answering the rollout. Without a writer, profiling keeps static values but no series.
+    Each pass of the episode loop moves values reported with ``telemetry.append`` into the recording for at most
     ``LOG_DRAIN_BUDGET_NS``, and the episode end moves the rest. A ``done`` payload that names an item outside
     ``eval_keys.NAMESPACE`` fails the episode.
 
@@ -684,16 +663,18 @@ class Harness(pimm.ControlSystem):
         return statics
 
     @staticmethod
-    def _recorded_policy_meta(own_meta: dict[str, Any], runtime_meta: dict[str, Any]) -> dict[str, Any]:
-        """The policy's own metadata and what it set on the runtime, under the names the recording uses."""
-        merged = deepcopy(flatten_dict(own_meta)) | flatten_dict(runtime_meta)
+    def _recorded_policy_meta(
+        own_meta: dict[str, Any], runtime_meta: dict[str, Any], statics: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Include static telemetry only in the recording and spans, never in the policy's startup declarations."""
+        merged = flatten_dict(statics) | deepcopy(flatten_dict(own_meta)) | flatten_dict(runtime_meta)
         return {f'{policy_keys.POLICY_META}.{k}': v for k, v in merged.items()}
 
     def _now_ns(self) -> int:
         assert self._clock is not None, 'the episode clock is available only inside run'
         return self._clock.now_ns()
 
-    def _build_episode_meta(self, rollout: Rollout, runtime: Executor) -> dict[str, Any]:
+    def _build_episode_meta(self, rollout: Rollout, policy_meta: dict[str, Any]) -> dict[str, Any]:
         task = rollout.task
         meta = self._statics()
         meta[eval_keys.UNIVERSE] = 'sim' if self._embodiment.simulated else 'real'
@@ -704,7 +685,7 @@ class Harness(pimm.ControlSystem):
             meta[eval_keys.MAX_REAL_TIME_FACTOR] = rollout.max_real_time_factor
         if task.timeout_sec is not None:  # the recorder takes no nulls, and an unbounded episode has none
             meta[eval_keys.TIMEOUT] = task.timeout_sec
-        meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
+        meta.update(policy_meta)
         meta.update(task.meta)
         now_ns = self._now_ns()
         for name in self.privileged:
@@ -1111,11 +1092,6 @@ class Harness(pimm.ControlSystem):
             f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}': log.rejected,
         }
 
-    @staticmethod
-    def _log_scope(log: EpisodeLog | None) -> AbstractContextManager[None]:
-        """Bind only while running policy code, never across a yield to the scheduler."""
-        return telemetry.records_to(log.put if log is not None else None)
-
     def _rollout(
         self,
         should_stop: pimm.SignalReceiver,
@@ -1136,7 +1112,7 @@ class Harness(pimm.ControlSystem):
         while not should_stop.value and payload is None:
             sampled_ns = self._now_ns()
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
-                with self._log_scope(log):
+                with telemetry.records_to(log):
                     stepped = self._step(
                         withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps
                     )
@@ -1192,7 +1168,7 @@ class Harness(pimm.ControlSystem):
         task = rollout.task
         self._telemetry.begin(task.meta)
         # Name the policy before the reset, so that an episode that ends in its reset still names it.
-        self._telemetry.describe_policy(lambda: self._recorded_policy_meta(rollout.policy.meta(), {}))
+        self._telemetry.describe_policy(lambda: self._recorded_policy_meta(rollout.policy.meta(), {}, {}))
         with telemetry.span(telemetry_keys.SPAN_RESET):
             yield from self._prepare(should_stop, task.prepare_args)
         if should_stop.value:
@@ -1201,18 +1177,30 @@ class Harness(pimm.ControlSystem):
         # end it. A goal that came while the scene was set stays, so the policy gets it from the first observation.
         pimm.read_updated(self.done)
 
-        log = EpisodeLog(self._record_time) if rollout.writer is not None else None
+        log = None
+        if rollout.writer is not None:
+            log = EpisodeLog(self._record_time)
+        elif telemetry.enabled():
+            log = EpisodeLog()
         runtime = Executor(
             clock.now_ns,
             simulated=self._embodiment.simulated,
             charge=task.inference_charge,
             max_real_time_factor=rollout.max_real_time_factor,
         )
+
+        @cache
+        def final_policy_meta() -> dict[str, Any]:
+            """The recording and the episode span share one snapshot, even if a worker reports later."""
+            return self._recorded_policy_meta(
+                rollout.policy.meta(), runtime.metadata_snapshot(), log.statics if log is not None else {}
+            )
+
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
             policy_run = None
             try:
-                with cancel_opening_if(rollout.cancelled), self._log_scope(log):
+                with cancel_opening_if(rollout.cancelled), telemetry.records_to(log):
                     policy_run = rollout.policy.run(runtime)
                     next(policy_run)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
@@ -1239,7 +1227,7 @@ class Harness(pimm.ControlSystem):
                         if self._writer is not None:
                             log_meta = self._finish_log(log)
                             static = only_keep_written_signals(
-                                self._build_episode_meta(rollout, runtime) | log_meta | (payload or {}),
+                                self._build_episode_meta(rollout, final_policy_meta()) | log_meta | (payload or {}),
                                 self._recorded_signals,
                             )
                             for name, value in static.items():
@@ -1247,11 +1235,10 @@ class Harness(pimm.ControlSystem):
                 finally:
                     self.deadline_ns.emit(None)
             finally:
+                if log is not None:
+                    log.close()
                 # Write the server's metadata before cleanup, so that a cleanup failure keeps it on the span.
-                self._telemetry.describe_policy(
-                    lambda: self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot())
-                )
-                self._telemetry.describe_schedule(runtime.metadata_snapshot())
+                self._telemetry.describe_policy(final_policy_meta)
                 # Cleanup stops at the first error. Later resources may remain open; do not add nested
                 # finally blocks to guarantee their closure.
                 logging.info('Closing the policy runtime')
@@ -1259,7 +1246,7 @@ class Harness(pimm.ControlSystem):
                 logging.info('Policy runtime closed')
                 if policy_run is not None:
                     logging.info('Closing the policy')
-                    with self._log_scope(log):
+                    with telemetry.records_to(log):
                         policy_run.close()
                     logging.info('Policy closed')
 

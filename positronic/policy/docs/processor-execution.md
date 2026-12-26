@@ -282,13 +282,14 @@ select the input type: a deadline and an answer can coincide.
 ## Removing the processor's dependency on Runtime
 
 A run needs its inputs and its explicit dependencies. The harness still needs a clock, workers and a recorder.
-Moving those responsibilities out of `run` requires separating three uses of `set_metadata`:
+Separate startup requirements, episode facts and telemetry:
 
 | Information | Consumer | Consequence for the design |
 | --- | --- | --- |
 | Needs and pose frames learned during preparation | [Harness](../harness.py) and [selector](../selector.py) before control starts | Expose a run's requirements at startup, even without recording. |
 | Effective server parameters, session identity and source outcome | Episode readers, including the [DAgger dataset](../../dagger/reader.py) | Preserve the facts needed to interpret an episode, including on early termination. |
-| Usage, transcript, skipped samples and schedule statistics | Episode records and telemetry | Decide which values need a final summary and which are better recorded as events. |
+| Skipped samples and schedule statistics | Episode records and profiling | Publish the latest totals with `telemetry.set_static` before cleanup. |
+| Usage and transcript | Episode and server records | Decide which values need a final summary and which are better recorded as events. |
 
 > A processor must be able to describe what it needs without a recorder, and report what it did without
 > changing its computation.
@@ -341,26 +342,31 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    rather than opening a second span around the same work.
 3. **Run startup.** Let the caller prime and close the generator. Built-in processors decorate `run` to trace each
    resumption. Callers need no knowledge of instrumentation. Leave requirements and metadata unchanged.
-4. **Reporting.** Use explicit telemetry scopes for roles such as `base` and `manager`. Prefix recorded series
-   and label spans with the same path. Profiling a processor must not change its recorded series.
-   Separate required episode records and startup data before removing `set_metadata`. Test early termination
-   and server reporting.
+4. **Reporting.** Use the same scoped names for timestamped series (`telemetry.append`) and static values
+   (`telemetry.set_static`), independent of profiling. Store schedule totals under the same names in the dataset
+   and episode span. The timing report, not the harness, interprets these fields and reads legacy spans.
+   Separate required episode records and startup data before removing `Runtime.set_metadata()`. Test early
+   termination and server reporting.
    Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
    Compare the cost with batched writes and preserve episode counts for samples taken between steps.
-5. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
+5. **Policy identification and requirements.** Immediately after removing `Runtime.set_metadata()`, split
+   `meta()` into policy and server identification, startup requirements and static telemetry. Remove
+   `_EpisodeTelemetry.describe_policy()` once scalar statics reach the episode span directly. Preserve policy
+   identity when reset fails and server identity when cleanup fails. Do this before changing answer visibility.
+6. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
-6. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
+7. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
    `has_ready_answers()` checks with each child's declared interests. Add waiting and delegation helpers.
-7. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
+8. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
    admission, cancellation and draining. Remove the remaining `Runtime` arguments separately.
    Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
    `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
    timing report's grouping of encodes by call.
-8. **Processors inside servers.** Let a model session run a composition of processors around the loaded model.
+9. **Processors inside servers.** Let a model session run a composition of processors around the loaded model.
    Try moving [DreamZero's frame history and prediction cadence](../../vendors/dreamzero/serving/server.py)
    into a processor. Verify that sessions share weights but not history, and that the same stack runs locally.
    Keep the server installation lightweight.
-9. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
+10. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
    a stateful run locally and remotely, including codec placement. Preserve the wire where possible.
 
 Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.
