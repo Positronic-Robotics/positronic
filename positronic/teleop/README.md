@@ -104,9 +104,9 @@ confirms that the person holds the controller. The window on the laptop offers o
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
 
-While control of an arm is on, the service logs the hand pose and the target of the arm (`Hand pose: ...`). It logs
-one line at each press of the clutch, one at each release, and one each 0.5 s between them. The episode does not
-record these poses.
+While control of an arm is on, the service logs the hand pose and the target of the arm before the lead cap
+(`Hand pose: ...`). It logs one line at each press of the clutch, one at each release, and one each 0.5 s between them.
+The episode does not record these poses.
 
 When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
 command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
@@ -670,6 +670,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
 | `hand_cutoff_hz` | the cutoff of a first-order low-pass filter on the pose of each controller that drives an arm, in Hz, or `None` for no filter. A cutoff `f` lags the hand by `1 / (2 pi f)` s: 32 ms at 5 Hz. The filter acts only while control of the arm is on | `None` |
+| `lead_cap_m`, `lead_cap_deg` | the cap on how far the target of an arm leads the pose of the arm: a shift in metres and a turn in degrees, for example `0.04` and `15`. `None` caps that part not at all. A target past the cap stays at the cap, on the way from the pose of the arm to the target. So the arm does not chase a target out of its reach, and it follows the hand again when the target comes back into the cap. A fast move of the hand can also reach the cap, and the arm then follows the move at the cap | `None` |
 | `tool_rotation` | in the wrist view of an arm, a turn of the hand turns its gripper about its own axes (see [Tool rotation](#tool-rotation)), or `None` for the `--tool_rotation` of the service | `None` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query

@@ -68,7 +68,7 @@ from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
-from .clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
+from .clutch import CONTROLLER_AXES, HandFilter, LeadCap, OperatorPosition, Tracker
 from .contact import ContactChange, ContactSense
 from .controls import Control, ControlSample, hand_back_tap_sec
 from .leader import KeyClutch, LeaderArm, LeaderFollow, LeaderLink
@@ -757,6 +757,8 @@ class TeleopService:
         self._follows: dict[str | None, LeaderFollow] = {}
         # The filter of the pose of the hand of each arm, from Ready on, when the session asks for one
         self._hand_filters: dict[str | None, HandFilter] = {}
+        # The cap on the lead of each target, from Ready on
+        self._lead_cap = LeadCap()
         # The operator position of the trial, from Ready on, or None in UMI mode
         self._operator_position: OperatorPosition | None = None
         # The `time.monotonic_ns()` instant of the last log of the hand pose of each arm of the trial
@@ -1420,7 +1422,7 @@ class TeleopService:
         self._touch_trial = None
         self._touch_grip = None
         self._touch_after = self._shown_image_count
-        self._hand_filters, self._follows = {}, {}
+        self._hand_filters, self._follows, self._lead_cap = {}, {}, LeadCap()
         self._use_input(self._inputs[self.default_input])
         self._operator_position, self._hand_logged_ns = None, {}
         self._free_leaders()
@@ -2130,6 +2132,7 @@ class TeleopService:
                 }
                 if (cutoff := settings.hand_cutoff_hz) is not None:
                     self._hand_filters = {arm: HandFilter(cutoff) for arm in settings.arms.value}
+                self._lead_cap = settings.lead_cap()
                 self._operator_position = settings.operator_position
                 # In UMI mode control comes on with the trackers
                 for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
@@ -2455,7 +2458,7 @@ class TeleopService:
         self, arm: str | None, control: str, hand: geom.Transform3D | None, target: geom.Transform3D | None
     ) -> None:
         """Log the ``hand`` pose of the controller of ``arm`` in the headset frame, before the hand filter, and the
-        ``target`` of the arm in the robot frame. ``control`` is on, held or off. Hold the lock."""
+        ``target`` of the arm in the robot frame, before the lead cap. ``control`` is on, held or off. Hold the lock."""
         self._hand_logged_ns[arm] = time.monotonic_ns()
         operator = 'none' if self._operator_position is None else self._operator_position.name
         turn = self._turn_name(self._trackers[arm].tool_rotation)
@@ -2467,8 +2470,8 @@ class TeleopService:
     def _drive_arm(
         self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot: _ArmState
     ) -> tuple[geom.Transform3D, float] | None:
-        """Apply clutch presses and return a target and a grip only while the controller drives the arm. Hold the
-        lock."""
+        """Apply clutch presses and return a target and a grip only while the controller drives the arm. The lead cap
+        holds the target near the pose in ``robot``. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self._trial_input.clutch_name(controller)
         pose = None if sample is None else sample.poses.get(controller)
@@ -2519,6 +2522,7 @@ class TeleopService:
         if tracker.on and target is not None:
             if time.monotonic_ns() - self._hand_logged_ns.get(arm, -math.inf) >= self.HAND_LOG_SEC * 1e9:
                 self._log_hand(arm, 'held', hand, target)
+            target = self._lead_cap.hold(target, robot.pose)
             trigger = 0.0 if buttons is None else float(buttons.values[Button.TRIGGER])
             # Each change of control starts the grip again.
             if engaged or arm not in self._grips:

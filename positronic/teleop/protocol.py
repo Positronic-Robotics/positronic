@@ -7,6 +7,7 @@ request is the observation that the stack encodes, and the reply is a chunk of o
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass
@@ -26,7 +27,7 @@ from positronic.policy.dagger import HOLD
 from positronic.policy.keys import ANSWER
 from positronic.utils import check_finite_positive, check_positive_int
 
-from .clutch import OperatorPosition
+from .clutch import LeadCap, OperatorPosition
 
 # The fields of a frame request. Each camera image of the session is a field under its camera name.
 TASK = 'task'
@@ -121,6 +122,7 @@ class SessionParams:
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
+    A ``LeadCap`` holds the target of each arm at most ``lead_cap_m`` and ``lead_cap_deg`` from the pose of the arm.
     With ``takeover``, A takes, pauses or resumes all arms. A tap of B hands back. Tracking loss stops the trial.
     ``stereo_camera`` names one of the cameras that the headset shows in stereo, or ``None`` for no stereo. While the
     session is open, the service asks the `StereoFeed` of that camera in the run for its stereo pairs.
@@ -139,6 +141,8 @@ class SessionParams:
     video_bitrate: int | None = None
     video_fps: int = 30
     hand_cutoff_hz: float | None = None
+    lead_cap_m: float | None = None
+    lead_cap_deg: float | None = None
     takeover: bool = False
     stereo_camera: str | None = None
     remote: bool = False
@@ -170,6 +174,9 @@ class SessionParams:
         check_positive_int(self.video_fps, 'video_fps')
         if self.hand_cutoff_hz is not None:
             check_finite_positive(self.hand_cutoff_hz, 'hand_cutoff_hz')
+        for name, cap in (('lead_cap_m', self.lead_cap_m), ('lead_cap_deg', self.lead_cap_deg)):
+            if cap is not None:
+                check_finite_positive(cap, name)
         if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):
             raise ValueError(f'a camera name must not be a field of a frame request, got {sorted(fields)}')
         for name, camera in (('headset_camera', self.headset_camera), ('stereo_camera', self.stereo_camera)):
@@ -196,6 +203,11 @@ class SessionParams:
     def operator(self) -> geom.Transform3D | None:
         """The transform of the operator position, or ``None`` in UMI mode."""
         return None if self.operator_position is None else self.operator_position.value
+
+    def lead_cap(self) -> LeadCap:
+        """The cap on the lead of each target."""
+        turn = None if self.lead_cap_deg is None else math.radians(self.lead_cap_deg)
+        return LeadCap(self.lead_cap_m, turn)
 
 
 def session_query(**params: Any) -> str:
