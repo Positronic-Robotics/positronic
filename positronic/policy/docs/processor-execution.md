@@ -293,10 +293,9 @@ Moving those responsibilities out of `run` requires separating three uses of `se
 > A processor must be able to describe what it needs without a recorder, and report what it did without
 > changing its computation.
 
-Static configuration already has `meta()`. Try returning run requirements at the initial yield, before the
-first input. A remote run can then report what it learned when opening the session. A parent must combine
-its children's declarations. A diagnostic log cannot replace that handshake. Conversely, [episode logging](../DESIGN.md#recording-and-logging)
-can drop samples. Do not rely on it for a fact that changes control or determines whether data qualifies for training.
+Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
+its session opens. Whether that calls for a startup handshake is open. [Episode logging](../DESIGN.md#recording-and-logging)
+can drop samples, so it cannot carry a fact that changes control or determines whether data qualifies for training.
 
 For server reporting, distinguish what belongs in a reply from what belongs in a diagnostic stream. The
 [LLM server](../../vendors/llm/server.py) returns cumulative usage with each reply and writes a separate session
@@ -319,6 +318,13 @@ required episode records remain open.
 4. **What crosses a session boundary?** Test input order under pipelining, generator return versus exception,
    a disconnect during a wait and cleanup. An uncaught exception closes a Python generator. Retrying after a
    state change is not necessarily safe.
+5. **Who may see which signals?** Distinguish what the harness exposes to each policy from what a server
+   requests and what the recorder retains. Filtering at transmission cannot undo earlier disclosure.
+6. **Which inputs need declarations?** Test a field renamed before a remote call and a selector whose
+   children need different inputs. What must be checked before either child runs? How should pose frames
+   be checked without `meta()`? Does any policy need rig information before its first observation?
+7. **Who advances a child?** Compare a suspended program with a model producing shadow predictions during
+   takeover. Revisit helper dependencies, `pause_while_not_driving`, handback and commands withheld by a parent.
 
 ## Migration plan
 
@@ -333,11 +339,12 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    Attach sample age to the nearest enclosing span of the requested name. Skip it if that span is absent;
    adding an intermediate span must not redirect the measurement. Reuse `policy.submit` for worker calls
    rather than opening a second span around the same work.
-3. **Run lifecycle and requirements.** Extract generator priming and closure from `Runtime.start`. Try the
-   initial yield for requirements. Combine child needs and frames before the first observation, including
-   requirements learned during a remote handshake. Account for recording needs separately.
-4. **Reporting.** Separate scoped, write-only diagnostics from required episode records and startup data.
-   Test early termination and server reporting before removing `record` and `set_metadata` from processors.
+3. **Run startup.** Let the caller prime and close the generator. Built-in processors decorate `run` to trace each
+   resumption. Callers need no knowledge of instrumentation. Leave requirements and metadata unchanged.
+4. **Reporting.** Use explicit telemetry scopes for roles such as `base` and `manager`. Prefix recorded series
+   and label spans with the same path. Profiling a processor must not change its recorded series.
+   Separate required episode records and startup data before removing `set_metadata`. Test early termination
+   and server reporting.
    Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
    Compare the cost with batched writes and preserve episode counts for samples taken between steps.
 5. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
@@ -349,8 +356,11 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
    `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
    timing report's grouping of encodes by call.
-8. **Serving.** Start one generator per session, then separate `Remote` from policy assembly. Compare a
-   stateful run locally and remotely, including codec placement. Prefer preserving the wire over maintaining
-   two Python APIs. Keep the server installation lightweight.
+8. **Processors inside servers.** Let a model session run a composition of processors around the loaded model.
+   Try moving [DreamZero's frame history and prediction cadence](../../vendors/dreamzero/serving/server.py)
+   into a processor. Verify that sessions share weights but not history, and that the same stack runs locally.
+   Keep the server installation lightweight.
+9. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
+   a stateful run locally and remotely, including codec placement. Preserve the wire where possible.
 
 Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.

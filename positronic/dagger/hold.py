@@ -17,7 +17,7 @@ from typing import Annotated, Any
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from positronic import geom, keys
+from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -223,12 +223,13 @@ class SwitchHold(Policy):
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         hold = _Hold(self._channels, self._step_limits)
         unpack = UnpackSamples()
-        run = runtime.start(self._policy)
+        run = self._policy.run(runtime)
         try:
-            obs = yield
+            obs = yield next(run)
             while True:
                 values = unpack.encode(obs)
                 try:
