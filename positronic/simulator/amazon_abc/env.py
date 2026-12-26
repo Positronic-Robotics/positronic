@@ -125,7 +125,7 @@ class AbcEnv(EnvProtocol):
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
         self._build(token)
         self._env.forget_arm_state()  # ABC otherwise starts each episode where the last one left the arms
-        obs, _info = self._env.reset(seed=token.get(mapping.TOKEN_SEED), randomize=True)
+        self._env.reset(seed=token.get(mapping.TOKEN_SEED), randomize=True)
         # A reset recompiles the scene and renumbers every joint and site.
         self._arms = [_Arm(self._env.model, name) for name in self._env.robot_names]
         control_dt = self._control_dt()
@@ -135,11 +135,12 @@ class AbcEnv(EnvProtocol):
                 f'The ABC scene of {token[mapping.TOKEN_TASK]} steps every {control_dt}s, but the eval converts its '
                 f'timeout to steps at {mapping.ABC_CONTROL_DT}s'
             )
+        camera_fit.keep_near_clip(self._env.model)
         if mapping.CameraView(token[mapping.TOKEN_CAMERA_VIEW]) is mapping.CameraView.ZED_X:
             camera_fit.place_cameras(
                 camera_fit.ZED_X_FIT, self._env.model, self._env.data, [arm.base_body_id for arm in self._arms]
             )
-            obs = self._env.get_obs()  # The reset rendered the scene before the cameras moved.
+        obs = self._env.get_obs()  # The reset rendered the scene before the cameras changed.
         self._goal = None
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs, self._task_eval()), **self._advance_goal(obs)}],

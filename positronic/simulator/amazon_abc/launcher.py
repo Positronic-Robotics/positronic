@@ -1,6 +1,6 @@
 """Launches the ABC env server as a subprocess and owns its lifetime.
 
-The server runs in an interpreter of its own: ABC needs MuJoCo 3.8 and positronic locks 3.5.
+The server runs in an interpreter of its own, with the package versions of ``abc_constraints.txt``.
 """
 
 import json
@@ -33,9 +33,14 @@ _ABC_SRC = _ABC_CACHE / 'src'
 # ABC declares ``requires-python = ">=3.10"``, so uv would otherwise inherit positronic's interpreter.
 _ABC_PYTHON = '3.12'
 # Installing the ABC project itself would pull its CUDA torch and mujoco-warp.
-_ABC_DEPS = ('mujoco~=3.8.0', 'gymnasium>=1.1', 'numpy', 'tyro')
+# ABC declares ``mujoco~=3.8.0``; the constraints pin a later MuJoCo.
+_ABC_DEPS = ('mujoco', 'gymnasium>=1.1', 'numpy', 'tyro')
 # ABC's contact-rich tasks score differently on another MuJoCo, so every version is pinned.
 _ABC_CONSTRAINTS = Path(__file__).parent / 'abc_constraints.txt'
+# In a positronic checkout, uv applies the `exclude-newer` of its `pyproject.toml`, which is older than MuJoCo 4.0.1.
+_MUJOCO_PACKAGES = ('mujoco', 'mujoco-core', 'mujoco-studio', 'mujoco-studio-wasm')
+_MUJOCO_CUTOFF = '2026-11-12T00:00:00Z'
+_ABC_CUTOFFS = [f'--exclude-newer-package={package}={_MUJOCO_CUTOFF}' for package in _MUJOCO_PACKAGES]
 
 _PREPARE_SCRIPT = Path('prepare.py')
 _PREPARE_ONE_TASK = '--sim-task'
@@ -50,7 +55,7 @@ def ensure_abc(tasks: Sequence[str] | None) -> Path:
         src = ensure_pinned_checkout(_ABC_REPO, _ABC_COMMIT, _ABC_SRC)
         venv = _ABC_SRC / '.venv'
         python = ensure_venv(venv, _ABC_PYTHON)
-        uv_pip_install(venv, ['-c', str(_ABC_CONSTRAINTS), *_ABC_DEPS, *SERVER_DEPS])
+        uv_pip_install(venv, [*_ABC_CUTOFFS, '-c', str(_ABC_CONSTRAINTS), *_ABC_DEPS, *SERVER_DEPS])
         assets = [_PREPARE_EVERY_TASK, _PREPARE_ROBOCASA] if tasks is None else [_PREPARE_ONE_TASK, *tasks]
         subprocess.run([str(python), str(_PREPARE_SCRIPT), *assets], cwd=str(src), check=True)
     return python

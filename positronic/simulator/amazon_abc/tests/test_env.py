@@ -210,7 +210,17 @@ def test_the_d405_view_keeps_abcs_own_cameras(env, scene):
         np.testing.assert_array_equal(scene.model.cam_pos[c], stock[name][0])
         np.testing.assert_array_equal(scene.model.cam_quat[c], stock[name][1])
         assert scene.model.cam_fovy[c] == 58
-    assert scene.renders == 0
+
+
+@pytest.mark.parametrize(('extent', 'near'), [(3.0, 0.042), (4.2, 0.042), (5.0, 0.05)])
+def test_a_reset_moves_the_near_clip_plane_out_and_renders_the_frame_again(
+    env: Any, scene: _FakeScene, extent: float, near: float
+):
+    scene.model.stat.extent = extent
+    env.reset({**_TOKEN, mapping.TOKEN_CAMERA_VIEW: mapping.CameraView.D405.value})
+
+    assert scene.model.vis.map.znear * scene.model.stat.extent == pytest.approx(near)
+    assert scene.renders == 1
 
 
 def test_the_zed_x_view_places_the_top_camera_from_the_arm_mounts_and_renders_the_frame_again(env, scene):
