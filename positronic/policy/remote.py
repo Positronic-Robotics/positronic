@@ -344,6 +344,7 @@ class RemotePolicy(Policy):
         unasked = [name for name in on_ask if name not in asked.observations]
         return OverlayMapping(obs, remove=unasked) if unasked else obs
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
@@ -385,8 +386,8 @@ class RemotePolicy(Policy):
 
             recorded_usage = None
             infer = _RecordedInference(runtime, session, compress_images, self._jpeg_quality)
-            run = execution.start(value_only_stack(stack), infer)
-            obs = yield
+            run = value_only_stack(stack).run(execution, infer)
+            obs = yield next(run)
             while True:
                 try:
                     step = run.send(self._without_unasked(obs, asked))

@@ -2,8 +2,9 @@
 
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 
 import numpy as np
@@ -96,7 +97,12 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             session.close()
 
 
-def test_runtime_start_passes_arguments_to_remote_model_preparation(serving):
+def test_priming_passes_arguments_to_remote_model_preparation(
+    serving: Callable[
+        [Callable[[], Model]],
+        AbstractContextManager[tuple[wire.ClientWire[wire.HostPortAddress], wire.HostPortAddress]],
+    ],
+):
     received = []
 
     class TargetModel(Model):
@@ -108,7 +114,7 @@ def test_runtime_start_passes_arguments_to_remote_model_preparation(serving):
     with serving(partial(TargetModel, parameters={'fps': 20})) as (client, address):
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         try:
-            runtime.start(RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
+            start_policy(runtime, RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
         finally:
             runtime.close()
     ((config, actual, params, source),) = received
@@ -465,7 +471,7 @@ def test_remote_policy_derives_client_metadata_without_changing_the_server_repor
         policy = RemotePolicy(client.NAME, address)
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         try:
-            runtime.start(policy).close()
+            start_policy(runtime, policy).close()
         finally:
             runtime.close()
         metadata = flatten_dict(runtime.metadata_snapshot())

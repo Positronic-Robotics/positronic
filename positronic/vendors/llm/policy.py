@@ -36,7 +36,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
-from positronic import geom, keys
+from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
@@ -627,6 +627,7 @@ class LLMPolicy(Policy):
             'image_horizon': self.image_horizon,
         })
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         with self.endpoint.open() as client:
             if client.api_key_fingerprint is not None:

@@ -206,7 +206,8 @@ def observed_harness():
             receiver._bind(physical_receiver)
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        policy_run = runtime.start(Observe())
+        policy_run = Observe().run(runtime)
+        next(policy_run)
         step = partial(
             harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
         )
@@ -2115,6 +2116,7 @@ def test_step_spans_carry_the_step_durations_and_parent_the_policy(episode_harne
     h = episode_harness
 
     class EveryTenMs(Policy):
+        @telemetry.trace(level=telemetry.Level.STEP)
         def run(self, runtime):
             obs = yield
             while True:
@@ -4331,7 +4333,8 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
             return PolicyEnd.COMPLETE
 
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
-    run = runtime.start(Slow())
+    run = Slow().run(runtime)
+    next(run)
     try:
         assert (
             h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
@@ -4367,7 +4370,8 @@ def test_robot_observation_serialization_and_typed_command_emission():
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(policy)
+        run = policy.run(runtime)
+        next(run)
         try:
             harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
         finally:

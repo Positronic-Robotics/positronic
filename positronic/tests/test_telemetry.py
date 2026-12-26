@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 import psutil
 import pynvml
 import pytest
+from opentelemetry import trace as otel
 from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
@@ -135,6 +137,67 @@ def test_named_attributes_follow_the_nearest_matching_scope(tmp_path: Path):
     assert outer.attrs == {'outer': 2}
     assert inner.attrs == {'inner': 1}
     assert intermediate.attrs == {}
+
+
+def test_trace_times_calls_and_generator_resumptions_but_not_suspension(tmp_path: Path):
+    @telemetry.trace
+    def increment(value: int) -> int:
+        return value + 1
+
+    @telemetry.trace
+    def counter() -> Generator[str, int, int]:
+        value = yield 'ready'
+        yield str(increment(value))
+        return value
+
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'trace'):
+        run = counter()
+        assert next(run) == 'ready'
+        assert run.send(2) == '3'
+        with telemetry.span('between'):
+            pass
+        with pytest.raises(StopIteration) as done:
+            run.send(0)
+        assert done.value.value == 2
+    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS)))
+    first, last = sorted((s for s in spans if s.name == 'counter'), key=lambda s: s.start_ns)
+    [child] = [s for s in spans if s.name == 'increment']
+    [between] = [s for s in spans if s.name == 'between']
+    assert child.parent_id == first.span_id
+    assert between.parent_id is None
+    assert first.end_ns <= between.start_ns <= between.end_ns <= last.start_ns
+
+
+def test_trace_names_an_inherited_method_for_the_concrete_instance():
+    class Base:
+        @telemetry.trace(level=telemetry.Level.STEP)
+        def run(self) -> Generator[int, int, None]:
+            value = yield 0
+            yield value
+
+    class DerivedProcessor(Base):
+        pass
+
+    names: list[str] = []
+    with telemetry.timings_to(lambda name, *_: names.append(name)):
+        for processor in (Base(), DerivedProcessor()):
+            run = processor.run()
+            assert next(run) == 0
+            assert run.send(1) == 1
+            run.close()
+    assert names == ['base', 'derived_processor']
+
+
+def test_trace_times_a_regular_factory_not_the_generator_it_returns():
+    def factory() -> Generator[int, None, None]:
+        return (i for i in range(2))
+
+    names: list[str] = []
+    with telemetry.timings_to(lambda name, *_: names.append(name)):
+        run = telemetry.trace(factory)()
+        assert names == ['factory']
+        assert list(run) == [0, 1]
+        assert names == ['factory']
 
 
 def test_timing_sink_without_exporter_reports_failures_and_restores_scope(monkeypatch):
@@ -314,7 +377,7 @@ def test_unbound_span_never_touches_global_tracer(monkeypatch):
     def _boom(*args, **kwargs):
         raise AssertionError('unbound telemetry must not consult the global tracer provider')
 
-    monkeypatch.setattr(telemetry.trace, 'get_tracer', _boom)
+    monkeypatch.setattr(otel, 'get_tracer', _boom)
     with telemetry.span('probe', index=0):
         pass
 

@@ -61,7 +61,7 @@ class Rollout:
     """One trial, its policy definition, its unopened recording writer, and the cap on the rate of its clock.
 
     The harness creates and owns the runtime and the generator returned by
-    ``runtime.start(policy)``. The policy supplies its own dependencies.
+    ``policy.run(runtime)``. The policy supplies its own dependencies.
     A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
     per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
     Opening waits can poll ``cancelled`` until the policy first yields. If the rollout crosses a process boundary,
@@ -432,7 +432,7 @@ def policy_end(end: StopIteration) -> PolicyEnd:
 
 
 def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
-    """The frames that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
+    """The frames that ``policy`` states. Call it after priming the run, before the first observation.
 
     The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
     starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
@@ -444,7 +444,7 @@ def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
 
 
 def policy_needs(policy: Policy, runtime: Executor) -> Needs:
-    """The needs that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
+    """The needs that ``policy`` states. Call it after priming the run, before the first observation.
 
     The policy states its needs as ``NEEDS`` in ``meta()``, and its run can write more to ``runtime`` as it starts, as a
     remote run does once its session opens.
@@ -1206,7 +1206,8 @@ class Harness(pimm.ControlSystem):
             policy_run = None
             try:
                 with cancel_opening_if(rollout.cancelled):
-                    policy_run = runtime.start(rollout.policy)
+                    policy_run = rollout.policy.run(runtime)
+                    next(policy_run)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
                 needs = policy_needs(rollout.policy, runtime)

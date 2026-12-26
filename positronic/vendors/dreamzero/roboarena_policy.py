@@ -10,7 +10,6 @@ the keys come from the announced config and the message is held to them before i
 import time
 import uuid
 from collections.abc import Mapping
-from contextlib import closing
 from threading import Lock
 from typing import Any
 
@@ -19,6 +18,7 @@ from positronic_model_server.serialization import check_int_range, serialize
 from positronic_wire import roboarena as roboarena_wire
 
 from positronic import keys as obs_keys
+from positronic import telemetry
 from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
@@ -226,6 +226,7 @@ class RoboarenaPolicy(Policy):
         self._infer_timeout = infer_timeout
         self._binarize_grip = binarize_grip
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         client = RoboarenaClient(
             self._address.host,
@@ -239,14 +240,8 @@ class RoboarenaPolicy(Policy):
         config = client.connect()
         try:
             endpoint = RoboarenaEndpoint(runtime, client, config, connection_lock)
-            with closing(runtime.start(local_stack(config, self._binarize_grip), endpoint)) as stack:
-                obs = yield
-                while True:
-                    try:
-                        step = stack.send(obs)
-                    except StopIteration as end:
-                        return end.value
-                    obs = yield step
+            local = local_stack(config, self._binarize_grip)
+            return (yield from local.run(runtime, endpoint))
         finally:
             with connection_lock:
                 client.close()

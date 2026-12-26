@@ -94,6 +94,7 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
             return 42
 
     class Submit(Policy):
+        @telemetry.trace(level=telemetry.Level.STEP)
         def run(self, runtime):
             yield
             answer = runtime.submit(work)
@@ -103,7 +104,8 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
             return PolicyEnd.COMPLETE
 
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'async-stack'):
-        run = runtime.start(Submit())
+        run = Submit().run(runtime)
+        next(run)
         try:
             assert run.send({}) == Step({}, 1)
             release.set()

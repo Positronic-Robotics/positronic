@@ -1,5 +1,6 @@
 import json
 from collections.abc import Sequence
+from contextlib import closing
 from typing import Any
 
 import numpy as np
@@ -20,7 +21,7 @@ from positronic.keys import (
     TARGET_EE_POSE,
     TARGET_GRIP,
 )
-from positronic.policy.base import Policy, PolicyEnd, Sample, Step
+from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Sample, Step
 from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
@@ -379,6 +380,20 @@ def test_a_delta_of_the_base_in_an_earlier_step_does_not_hold_the_rig_after_hand
     steps = _held_steps(base, [{}, teleop, teleop, {}], [{_Q: [1.0, 1.0], GRIP: 0.0}] * 4)
     assert steps[3].commands == {TARGET_GRIP: 0.0}
     assert _sources(steps) == [B, M, M, B]
+
+
+def test_the_hold_forwards_its_policy_first_yield():
+    initial = Step({}, 0)
+
+    class Wrapped(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            yield initial
+            return PolicyEnd.COMPLETE
+
+    policy = SwitchHold(Wrapped(), CHANNELS, {None: LIMIT})
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with closing(policy.run(runtime)) as run:
+            assert next(run) is initial
 
 
 def test_the_hold_ends_with_the_end_of_its_policy_and_closes_its_run():

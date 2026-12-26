@@ -8,7 +8,8 @@ Describe a local stack without creating episode state::
     from positronic.policy.sequential import Sequential
 
     definition = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=20))
-    episode = runtime.start(definition, infer)
+    episode = definition.run(runtime, infer)
+    next(episode)
     step = episode.send(obs)
 """
 
@@ -54,6 +55,7 @@ class EndOnField(Policy):
     WIRE_NAME = 'end_on_field'
     WIRE_VERSION = 1
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         while True:
@@ -110,6 +112,7 @@ class HoldLatestCommands(Policy):
         self._period_ns = max(1, round(1e9 / fps))
         self._synchronous = synchronous
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
         if self._synchronous:
             check_synchronous_inference(runtime)
@@ -467,6 +470,7 @@ class TrajectoryPlayer(Policy):
             obs, add=LazyDict({}, {self._plan_key: partial(self._remaining_plan, tuple(plan), current, now_ns)})
         )
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         unpack = UnpackSamples()
         plan: deque[TrajectoryPlayer._Waypoint] = deque()
@@ -546,6 +550,7 @@ class Periodic(Policy):
         self._fps = fps
         self._obs_time_key = obs_time_key
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         origin_ns = next_sample_ns = obs[OBS.TIME_NS]
@@ -884,6 +889,7 @@ class InferenceSchedule(Policy):
             for call in self._pending:
                 call.answer.cancel()
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands] | None]) -> PolicyRun:
         duration = self._latency_estimate.run()
         timing = self._request_timing.run()

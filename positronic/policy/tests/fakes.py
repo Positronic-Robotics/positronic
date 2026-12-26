@@ -17,9 +17,9 @@ def start_policy(
 
     def drive() -> PolicyRun:
         assert isinstance(policy, Processor)
-        run = runtime.start(policy, *args, **kwargs)
+        run = policy.run(runtime, *args, **kwargs)
         try:
-            obs = yield
+            obs = yield next(run)
             while True:
                 obs = OverlayMapping(obs, add=runtime.start_tick())
                 try:

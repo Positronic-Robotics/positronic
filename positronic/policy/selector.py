@@ -9,6 +9,7 @@ from typing import Any
 
 from attr import evolve
 
+from positronic import telemetry
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
@@ -173,7 +174,9 @@ class Selector(Policy):
             frames: dict[str, EEFrame] = {}
             for name, source in self._sources.items():
                 child = workers.enter_context(closing(_SourceRuntime(runtime, name, source.policy.meta())))
-                run = runs.enter_context(closing(child.start(source.policy)))
+                run = source.policy.run(child)
+                next(run)
+                runs.enter_context(closing(run))
                 children[name] = (child, run)
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
             if frames:
@@ -315,6 +318,7 @@ class Selector(Policy):
                 values |= control.shadow_values(name, step.commands)
         return values
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._runs(runtime) as started:
             owner: str | None = None

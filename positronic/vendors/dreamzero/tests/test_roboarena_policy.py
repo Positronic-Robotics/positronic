@@ -418,7 +418,7 @@ class TestTheWire:
             policy = roboarena_policy.RoboarenaPolicy(address, connect_deadline=CONNECT_DEADLINE_S)
             started = time.monotonic()
             with pytest.raises(ConnectRefused):
-                Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
+                next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)))
 
         assert time.monotonic() - started < CONNECT_DEADLINE_S + DEADLINE_SLACK_S
 
@@ -456,7 +456,7 @@ class TestTheWire:
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
                 with pytest.raises(StopRun):
-                    Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
+                    next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)))
 
         assert [config[wire.RESOLUTION] for config in built] == [[180, 320], [144, 256]]
 
