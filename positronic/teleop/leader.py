@@ -1,12 +1,16 @@
 """Leader arms: arms that a person moves by hand, whose joints the teleop service sends as the targets of the follower
 arms. A leader and its follower are the same arm model, so a joint target needs no inverse kinematics."""
 
+import logging
+import math
+import time
 from dataclasses import dataclass
+from enum import Enum
 from typing import Protocol
 
 import numpy as np
 
-from positronic.utils import check_finite_nonnegative, check_finite_positive
+from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 
 @dataclass(frozen=True)
@@ -17,6 +21,13 @@ class LeaderReading:
     joints: np.ndarray
     grip: float
     taken_ns: int
+
+
+class RestOutcome(Enum):
+    """Where a leader arm is after its travel to rest."""
+
+    AT_REST = 'at rest'
+    NOT_AT_REST = 'not at rest'
 
 
 class LeaderArm(Protocol):
@@ -34,6 +45,81 @@ class LeaderArm(Protocol):
     def __enter__(self) -> 'LeaderArm': ...
 
     def __exit__(self, *exc: object) -> None: ...
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RestCheck:
+    """How a leader arm checks its travel to rest: each joint within ``tolerance_rad`` of rest, in a reading taken
+    once the travel ends. The travel may start, and the reading may come, ``margin_s`` late. A travel that starts
+    again, as after a reconnect, counts as a new travel, and the check ends after ``max_travels`` travels."""
+
+    tolerance_rad: float = 0.05
+    margin_s: float = 2.0
+    max_travels: int = 3
+
+    def __post_init__(self):
+        check_finite_positive(self.tolerance_rad, 'tolerance_rad')
+        check_finite_positive(self.margin_s, 'margin_s')
+        check_positive_int(self.max_travels, 'max_travels')
+
+
+# The rest check of a leader arm that names none
+DEFAULT_REST_CHECK = RestCheck()
+
+
+class TravellingLeader(Protocol):
+    """A leader arm whose motors drive its travels, and that reports the running travel."""
+
+    def reading(self) -> LeaderReading | None: ...
+
+    def travel_to(self, joints: np.ndarray | None) -> None: ...
+
+    def travel_started(self) -> bool:
+        """Whether the arm runs the target of the last ``travel_to``."""
+        ...
+
+    def travel_ends(self) -> float:
+        """The ``time.monotonic()`` instant at which the running travel ends."""
+        ...
+
+
+def travel_to_rest(
+    leader: TravellingLeader, name: str, rest: np.ndarray, check: RestCheck, poll_s: float
+) -> RestOutcome:
+    """Drive ``leader`` to ``rest``, and wait for the end of that travel and a reading at rest after it. ``name`` names
+    the leader in the log, and ``poll_s`` is the time between two looks at the leader."""
+    if leader.reading() is None:
+        logger.error(f'{name} gave no reading, so it does not travel to rest')
+        return RestOutcome.NOT_AT_REST
+    leader.travel_to(rest)
+    deadline = max(time.monotonic(), leader.travel_ends()) + check.margin_s
+    while not leader.travel_started() and time.monotonic() < deadline:
+        time.sleep(poll_s)
+    if not leader.travel_started():
+        logger.error(f'{name} did not start its travel to rest, and it can fall when idle')
+        return RestOutcome.NOT_AT_REST
+    ends, travels = leader.travel_ends(), 1
+    while True:
+        latest = leader.travel_ends()
+        # A link that is down has no running travel
+        if latest != ends and math.isfinite(latest):
+            if travels == check.max_travels:
+                logger.error(f'{name} started its travel to rest {travels + 1} times, and it can fall when idle')
+                return RestOutcome.NOT_AT_REST
+            ends, travels = latest, travels + 1
+        reading = leader.reading()
+        assert reading is not None
+        gap = float(np.max(np.abs(reading.joints - rest)))
+        if reading.taken_ns >= ends * 1e9 and gap <= check.tolerance_rad:
+            logger.info(f'{name} is at rest')
+            return RestOutcome.AT_REST
+        if time.monotonic() >= ends + check.margin_s:
+            logger.error(f'{name} is {gap:.2f} rad from rest, and it can fall when it goes idle')
+            return RestOutcome.NOT_AT_REST
+        time.sleep(poll_s)
 
 
 class LeaderFollow:
