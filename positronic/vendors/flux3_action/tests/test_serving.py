@@ -12,6 +12,7 @@ import pytest
 from positronic_model_server import serialization, server_wire, websocket_wire
 from positronic_model_server.protocol import AUTH_HEADER, bearer
 from positronic_model_server.server import ModelServer
+from positronic_model_server.spec import SEQ
 from positronic_wire import websocket, wire
 
 from positronic import keys as obs_keys
@@ -22,6 +23,7 @@ from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.processors import ConstantDuration, InferenceSchedule, RequestTiming, TrajectoryMerge
 from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.flux3_action.serving import keys, recipe, server
 
@@ -241,12 +243,45 @@ def test_ordinary_model_cannot_enable_unwarmed_rtc(rtc):
         ('compress_images', 1),
         ('image_mappings', {}),
         (keys.RTC.FIELD, {}),
+        (keys.INFERENCE_LEAD, -0.1),
+        (keys.INFERENCE_LEAD, True),
+        (keys.INFERENCE_LEAD, '0.4'),
+        (keys.INFERENCE_LEAD, float('inf')),
     ],
 )
 def test_invalid_session_settings_fail(name, value, rtc):
     served = model(rtc=rtc)
     with pytest.raises(ValueError):
         served.prepare_session({**served.parameters, name: value})
+
+
+@pytest.mark.parametrize(('settings', 'lead_sec'), [({}, 0.0), ({keys.INFERENCE_LEAD: 0.4}, 0.4)])
+def test_session_inference_lead_requests_before_the_chunk_ends(settings, lead_sec):
+    native = NativePolicy()
+    served = model(native)
+    session = served.prepare_session({**served.parameters, **settings})
+
+    schedule = InferenceSchedule(
+        fps=native.config.fps,
+        request_timing=RequestTiming.before_end(),
+        merge=TrajectoryMerge.after_previous(),
+        latency_estimate=ConstantDuration(lead_sec),
+    )
+    assert schedule.to_spec() in spec.from_spec(session.client_stack).to_spec()[SEQ]
+
+
+def test_launch_inference_lead_is_the_session_default():
+    served = server.Flux3Model(
+        NativePolicy(), metadata={}, rtc=None, image_mappings=recipe.droid_cameras(), inference_lead=0.4
+    )
+
+    assert served.parameters[keys.INFERENCE_LEAD] == 0.4
+
+
+def test_rtc_refuses_an_inference_lead(rtc):
+    served = model(rtc=rtc)
+    with pytest.raises(ValueError, match='call_after_sec'):
+        served.prepare_session({**served.parameters, keys.INFERENCE_LEAD: 0.4})
 
 
 def test_rtc_refuses_playback_horizon_and_prediction_after_chunk_end(rtc):
