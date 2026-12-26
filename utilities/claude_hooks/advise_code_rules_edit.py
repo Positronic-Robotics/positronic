@@ -12,7 +12,6 @@ payload on stdin, prints JSON to stdout, exits 0. Stdlib-only so it runs without
 from __future__ import annotations
 
 import json
-import os
 import sys
 
 import hook_payload
@@ -33,7 +32,7 @@ def advises(payload: dict) -> bool:
     shell well enough to tell those apart is a parser this does not need. Advice on a command that
     merely mentions the file costs a line; missing the way an agent most often writes one does not.
     """
-    if os.path.basename(hook_payload.target_path(payload)) == RULES_FILE:
+    if (target := hook_payload.target_path(payload)) is not None and target.name == RULES_FILE:
         return True
     return RULES_FILE in hook_payload.command(payload)
 
