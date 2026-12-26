@@ -1,6 +1,7 @@
 """The workspace guard of the Trossen driver: what reaches the arm with a guard and with none. The guard needs
 ``shared_kinematics`` 0.1.2 or later, which carries the WidowX AI tables."""
 
+import functools
 import pickle
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmi
 sk = pytest.importorskip('shared_kinematics')
 
 DESK = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)})  # the desk top at the arm base
+NO_BOX_META = {roboarm_keys.GRIPPER_FORCE_CAP: None}  # the arm meta with no box and no gripper force cap
 # Joint 1 leans the arm forward from home: with no guard the gripper goes 7 cm below the desk top
 BELOW = np.array([0.0, 2.2, 1.178, 0.0, 0.0, 0.0])
 # Joint 1 lifts the arm back from home: the gripper stays 20 cm above the desk top
@@ -74,10 +76,10 @@ def _gripper_height(joints: np.ndarray) -> float:
 
 
 def _streamed(
-    guard: Guard | None, target: np.ndarray, states: RecordingEmitter | None = None
+    guard: Guard | None, target: np.ndarray, states: RecordingEmitter | None = None, arm: FakeArm | None = None
 ) -> tuple[FakeArm, np.ndarray]:
     """The setpoints that a streamed joint target puts on the link, after the travel home."""
-    arm = FakeArm()
+    arm = arm or FakeArm()
     driver, loop = _driven(arm, guard, states=states)
     commands = ManualCommandReceiver()
     driver.commands._bind(commands)
@@ -104,6 +106,151 @@ def test_a_desk_stops_the_gripper_at_its_capsules_unless_the_guard_turns_the_hul
     at_hulls, _ = _streamed(Guard(DESK, gripper_hulls=True), BELOW)
     at_capsules, _ = _streamed(Guard(DESK), BELOW)
     assert _gripper_height(_held(at_hulls)) < _gripper_height(_held(at_capsules)) - 0.003
+
+
+# The desk with an allowance of 30 mm for each pad
+SOFT_DESK = WorkspaceBox(DESK.sides, finger_bend_travel=0.03)
+
+
+@functools.cache
+def _over_the_desk() -> TrossenGuard:
+    return TrossenGuard(Guard(DESK))
+
+
+def _lowest_pad(joints: np.ndarray) -> float:
+    rows = _over_the_desk()._guard.distances(joints).planes
+    return min(row.distance for row in rows if row.floor == 0.0)
+
+
+def test_a_streamed_target_takes_a_pad_into_the_allowance_of_the_desk():
+    _, setpoints = _streamed(Guard(SOFT_DESK), BELOW)
+    assert -0.03 <= min(_lowest_pad(q) for q in setpoints) < -0.02
+
+
+def test_with_an_integral_gain_the_pads_of_a_stream_stop_at_the_desk():
+    arm = FakeArm()
+    arm.velocity_ki = 0.004
+    _, setpoints = _streamed(Guard(SOFT_DESK), BELOW, arm=arm)
+    assert min(_lowest_pad(q) for q in setpoints) >= 0.0
+
+
+def test_a_planned_move_stops_the_pads_at_the_desk_and_leaves_the_allowance(world: pimm.World):
+    arm = FakeArm()
+    driver, loop = _driven(arm, Guard(SOFT_DESK))
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
+    wire_call(world, caller, driver.sync_move)
+
+    def moved(target: np.ndarray) -> MoveStatus:
+        answer = caller(command.JointPosition(target))
+        _answered(loop, answer, ticks=1500)
+        return answer.result()
+
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop)
+    assert moved(BELOW) is MoveStatus.BOUNDED
+    assert _lowest_pad(_held(arm)) >= 0.0
+    commands.push(command.JointPosition(BELOW))
+    _settle(loop, 600)
+    assert _lowest_pad(_held(arm)) < -0.02
+    assert moved(ABOVE) is MoveStatus.ARRIVED
+
+
+# Joint 1 leans the arm forward: the pads of an ArmOnTheDesk hang about 1 cm over the desk
+JUST_OVER = np.array([0.0, 1.81, 1.178, 0.0, 0.0, 0.0])
+
+
+class ArmOnTheDesk(FakeArm):
+    """An arm that hangs under its goal by its weight, on a desk that carries its lowest pad and gives by
+    ``give_m_per_n``."""
+
+    STIFFNESS = np.array([128.0, 128.0, 128.0, 80.0, 40.0, 40.0])
+    DESK_Z = -0.001  # just under the side of the box, so a pad on the desk is past the side
+
+    def __init__(self, give_m_per_n: float = 0.0):
+        super().__init__()
+        self._give = give_m_per_n
+        self.compensation_efforts = np.array([0.0, -16.0, 8.0, 0.0, 0.0, 0.0])
+        self.stiffness = ArmOnTheDesk.STIFFNESS
+        self.press = self.most_press = 0.0
+        self._free = self._position.copy()
+        self._guard = _over_the_desk()._guard
+
+    def _servo(self) -> None:
+        self._position = self._free
+        super()._servo()
+        self._free = self._position.copy()
+        hanging = self._free[:ARM] - self.compensation_efforts / self.stiffness
+        q, self.press = hanging, 0.0
+        for _ in range(4):
+            lowest = min(
+                (row for row in self._guard.distances(q, opening=0.0).planes if row.floor == 0.0),
+                key=lambda row: row.distance,
+            )
+            give = lowest.gradient / self.stiffness
+            above = lowest.distance - self.DESK_Z + lowest.gradient @ (hanging - q)
+            self.press = max(0.0, -above / (give @ lowest.gradient + self._give))
+            q = hanging + self.press * give
+        self._position[:ARM] = q
+        self.most_press = max(self.most_press, self.press)
+
+
+@pytest.mark.parametrize(
+    ('box', 'give_m_per_n'),
+    [(DESK, 0.0), (SOFT_DESK, 0.0), (DESK, 5e-4)],
+    ids=['no allowance', 'allowance', 'a desk that gives'],
+)
+def test_a_blocking_move_onto_the_desk_ends_with_the_press_at_the_cap(
+    world: pimm.World, box: WorkspaceBox, give_m_per_n: float
+):
+    arm = ArmOnTheDesk(give_m_per_n)
+    clock = MockClock()
+    driver, loop = _driven(arm, Guard(box), clock)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
+    wire_call(world, caller, driver.sync_move)
+    _homed(loop)
+    answer = caller(command.JointPosition(BELOW))
+    presses = []
+    for _ in range(1500):
+        next(loop)
+        clock.advance(0.01)
+        presses.append(arm.press)
+    assert answer.result() is MoveStatus.BOUNDED
+    assert max(presses) > 1.5 * box.press_cap
+    assert 0.9 * box.press_cap < presses[-1] < 1.01 * box.press_cap
+
+
+def test_a_blocking_move_from_just_over_the_desk_starts_toward_its_target(world: pimm.World):
+    arm = ArmOnTheDesk()
+    clock = MockClock()
+    driver, loop = _driven(arm, Guard(DESK), clock)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
+    wire_call(world, caller, driver.sync_move)
+
+    def moved(target: np.ndarray) -> None:
+        answer = caller(command.JointPosition(target))
+        for _ in range(1000):
+            next(loop)
+            clock.advance(0.01)
+        assert answer.done()
+
+    _homed(loop)
+    moved(JUST_OVER)
+    over = _lowest_pad(arm._position[:ARM])
+    assert 0.005 < over < 0.02 and arm.press == 0.0
+    arm.goals.clear()
+    moved(BELOW)
+    assert _lowest_pad(np.array(arm.goals[0][:ARM])) == pytest.approx(0.0, abs=0.002)
+
+
+@pytest.mark.parametrize('effort_correction', [1.0, 0.5])
+def test_a_stream_onto_the_desk_presses_an_arm_that_hangs_by_its_weight_with_the_cap(effort_correction: float):
+    arm = ArmOnTheDesk()
+    arm.effort_corrections = [effort_correction] * 7
+    arm.stiffness = ArmOnTheDesk.STIFFNESS / effort_correction
+    _streamed(Guard(SOFT_DESK), BELOW, arm=arm)
+    assert arm.most_press < 1.05 * SOFT_DESK.press_cap
+    assert arm.press > 0.9 * SOFT_DESK.press_cap
 
 
 def test_with_a_desk_a_streamed_target_above_it_reaches_the_arm():
@@ -359,9 +506,9 @@ def test_the_arm_meta_carries_the_box_of_the_guard_with_the_base_pose_and_the_ha
     }
 
 
-def test_an_arm_with_no_box_sends_an_empty_arm_meta():
-    assert _arm_meta(Guard(box=None)) == {}
-    assert _arm_meta(None) == {}
+def test_an_arm_with_no_box_sends_an_arm_meta_with_no_box():
+    assert _arm_meta(Guard(box=None)) == NO_BOX_META
+    assert _arm_meta(None) == NO_BOX_META
 
 
 @dataclass
@@ -411,12 +558,43 @@ class _Bench:
         return self.states.emitted[-1][1].guard
 
 
+def test_with_an_old_gripper_report_a_stream_presses_an_open_finger_no_deeper_past_the_press_cap(world: pimm.World):
+    """Joint 5 rolls the hand by 1 rad, so an open finger is about 25 mm lower than the closed ones."""
+    on_the_desk, below = np.array([0.0, 1.985, 1.178, 0.0, 0.0, 1.0]), np.array([0.0, 2.1, 1.178, 0.0, 0.0, 1.0])
+    guard = Guard(WorkspaceBox(DESK.sides, finger_bend_travel=0.03, press_cap=3.0), gripper_hulls=True)
+    bench = _Bench(world, guard).at_rest()
+    grip = ManualCommandReceiver()
+    bench.driver.target_grip._bind(grip)
+    grip.push(0.0)
+
+    model = TrossenGuard(guard)._guard
+
+    def finger_height(joints: np.ndarray, opening: float) -> float:
+        return min(row.distance for row in model.distances(joints, opening=opening).planes)
+
+    bench.commands.push(command.JointPosition(on_the_desk))
+    bench.run_for(3.0)
+    assert finger_height(bench.arm._position[:ARM], 1.0) < 0.0 < finger_height(bench.arm._position[:ARM], 0.0)
+    bench.arm.blocked = True  # the desk holds the arm there
+    bench.commands.push(command.JointPosition(below))
+    bench.run_for(2.0)
+    capped = _held(bench.arm)
+    assert finger_height(below, 1.0) < finger_height(capped, 1.0) - 0.01
+
+    bench.clock.set(np.ceil(bench.clock.now()))
+    next(bench.loop)
+    bench.arm.frozen = True
+    bench.clock.advance(sk.GripperReport.FRESH_S)  # the oldest report with which the link still counts as up
+    next(bench.loop)
+    assert finger_height(_held(bench.arm), 1.0) >= finger_height(capped, 1.0) - 1e-6
+
+
 DESK_HASH = bounds_hash(shared_box(DESK).planes(), np.eye(4), DESK.touch_speed, DESK.press_cap)
 
 
 def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of_its_arm_meta(world):
     bench = _Bench(world, Guard(box=None)).at_rest()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
     assert bench.set_bounds(DESK).result() == DESK_HASH
     assert bench.arm_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == DESK_HASH
     assert bench.report == GuardReport(dict.fromkeys(BoxSide, 0), 0, dict.fromkeys(BoxSide, 0.0), None)
@@ -480,7 +658,7 @@ def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing(wo
     bench.run_for(6.0)
     with pytest.raises(RuntimeError, match='at rest'):
         refused.result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
     assert bench.report is None
     np.testing.assert_allclose(_held(bench.arm), BELOW, atol=1e-6)
 
@@ -494,7 +672,7 @@ def test_a_set_bounds_call_during_a_blocking_move_is_refused_and_changes_nothing
     assert move.result() is MoveStatus.ARRIVED
     with pytest.raises(RuntimeError, match='at rest'):
         refused.result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_a_set_bounds_call_after_a_blocking_move_waits_for_the_end_of_its_plan(world):
@@ -517,13 +695,13 @@ def test_a_set_bounds_call_during_the_travel_home_is_refused(world):
     bench.run_for(4.0)
     with pytest.raises(RuntimeError, match='travelled home'):
         refused.result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_a_set_bounds_call_with_no_box_turns_the_box_off_and_keeps_the_self_collision_clip(world):
     bench = _Bench(world, Guard(DESK)).at_rest()
     assert bench.set_bounds(None).result() is None
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
     bench.commands.push(command.JointPosition(BELOW))
     bench.run_for(6.0)
     np.testing.assert_allclose(_held(bench.arm), BELOW, atol=1e-6)
@@ -538,7 +716,7 @@ def test_with_no_guard_a_set_bounds_call_with_a_box_is_refused_and_one_with_none
     with pytest.raises(ValueError, match='needs a guard'):
         bench.set_bounds(DESK).result()
     assert bench.set_bounds(None).result() is None
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_each_arm_of_the_trossen_embodiment_takes_a_box_at_rest(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
@@ -575,7 +753,7 @@ def test_a_set_bounds_call_while_the_link_is_down_answers_with_a_connection_erro
     bench.arm.raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
     with pytest.raises(ConnectionError):
         bench.set_bounds(DESK).result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box(world):

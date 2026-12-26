@@ -288,6 +288,12 @@ class GuardTally:
             self._holds.hold(clip)
         return committed
 
+    def yielded(self, target: np.ndarray, side: str) -> None:
+        """Keep ``target`` as the committed target that took the place of the last one, and hold the command at
+        ``side``."""
+        self._committed_target = target
+        self._holds.hold_at(side)
+
     def record_depth(self, distances: 'sk.Distances') -> None:
         """Keep, per side, the deepest pass of a bounded part past its floor in ``distances``."""
         for row in distances.planes:
@@ -312,6 +318,13 @@ class JointSpring:
     sag: np.ndarray
 
 
+# `ArmGuard.ease` reads the press of a pad lower than this over a side, in m: the `PressParams.zone` of the
+# `shared_kinematics` headers
+_TOUCH_ZONE_M = 0.025
+# A press this near to the cap counts as at the cap, in N
+_AT_THE_CAP_N = 1e-3
+
+
 class ArmGuard:
     """The checks of one arm on the ``shared_kinematics`` guard that ``take`` sets: the clip of each move, the step of
     each tick, the report since the guard took a box with a side, and the box as the arm meta holds it."""
@@ -324,10 +337,12 @@ class ArmGuard:
     # A slid step this close to its target, in rad, is the target: only the rounding of the guard differs
     _ROUNDING_RAD = 1e-9
 
-    def __init__(self, *, pads_press: bool = False) -> None:
+    def __init__(self) -> None:
         self._tally: GuardTally | None = None
-        self._pads_press = pads_press  # as `let_pads_press` sets it
-        self._press_cap: float | None = None  # in N; None where the box lets no pad past a side
+        self._pads_press = False
+        self._cap: float | None = None  # the press cap of the box, in N
+        self._press_cap: float | None = None  # the same; None where the box lets no pad past a side
+        self._pads: set[str] = set()  # the bodies of the finger pads
         self._slides = False  # whether a step at a side goes on along it, as `sk.Box.side_rule` says
         self._bounds_meta: dict[str, Any] | None = None
         # The capsule sets of other bodies last given, and the same as `shared_kinematics` bodies
@@ -339,13 +354,15 @@ class ArmGuard:
     def take(self, guard: 'sk.Guard', box: 'sk.Box | None', base_pose: np.ndarray) -> None:
         """Check with ``guard`` from now on, and start a new report where ``box`` has a side. ``base_pose`` places the
         arm base in the frame of ``box``."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
         planes = [] if box is None else box.planes()
+        self._pads = {body.capsule.name for body in guard.model.bodies if body.role == sk.Role.PAD}
+        self._cap = None if box is None else box.press_cap
         self._guard_with_allowance = self._guard_without_allowance = guard
         self._press_cap = None
         self._slides = box is not None and box.side_rule == 'toward_part'
         if box is not None and any(plane.pad_allowance > 0.0 for plane in planes):
-            import shared_kinematics as sk  # noqa: PLC0415
-
             self._press_cap = box.press_cap
             no_allowance = box.model_copy(update={'finger_bend_travel': 0.0})
             self._guard_without_allowance = sk.guard(guard.model, no_allowance, guard.params)
@@ -444,6 +461,46 @@ class ArmGuard:
         if self._tally is None:
             return np.asarray(clip.q, dtype=np.float64)
         return self._tally.commit(q_to, clip, new_command=new_command)
+
+    def clip_plan(self, q_from: np.ndarray, q_to: np.ndarray) -> np.ndarray:
+        """``clip`` of a move that the controller of the arm plans, with each pad kept inside the sides: no step of the
+        driver limits the press of such a move."""
+        return np.asarray(self._guard_without_allowance.clip(q_from, q_to).q, dtype=np.float64)
+
+    def commit_plan(self, q_from: np.ndarray, q_to: np.ndarray) -> np.ndarray:
+        """``commit`` of a move that the controller of the arm plans, with each pad kept inside the sides."""
+        clip = self._guard_without_allowance.clip(q_from, q_to)
+        if self._tally is None:
+            return np.asarray(clip.q, dtype=np.float64)
+        return self._tally.commit(q_to, clip, new_command=True)
+
+    def ease(
+        self, sent: np.ndarray, read: np.ndarray, spring: JointSpring, measured: 'sk.Opening | float | None' = None
+    ) -> np.ndarray | None:
+        """``sent`` raised off each side that a pad presses with more than the press cap of the box, to a press at the
+        cap, for an arm that rests at ``read`` with the gripper at the opening ``measured``, or at any opening for None.
+        None where no pad does. A desk that gives follows the arm up, so the press can need more than one call. The
+        report keeps the raised joints, and counts a hold of the command at the side."""
+        if self._cap is None or self._tally is None:
+            return None
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        rows = [
+            row
+            for row in self._guard.distances(read, **self._opening_kwargs(measured)).planes
+            if row.body in self._pads and row.distance < _TOUCH_ZONE_M
+        ]
+        if not rows:
+            return None
+        gradients, stiffness = np.array([row.gradient for row in rows]), np.diag(spring.stiffness)
+        free = read - spring.sag  # the joints that would hold the arm here with no press
+        press = sk.cap_press(gradients=gradients, stiffness=stiffness, q=free, ref=sent, next=sent, cap=self._cap).press
+        most = int(np.argmax(press))
+        if press[most] <= self._cap + _AT_THE_CAP_N:
+            return None
+        eased = sk.cap_press(gradients=gradients, stiffness=stiffness, q=free, ref=free, next=sent, cap=self._cap).q
+        self._tally.yielded(eased, rows[most].side)
+        return eased
 
     def _capped(
         self,

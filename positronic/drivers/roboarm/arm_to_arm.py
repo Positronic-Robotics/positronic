@@ -1,0 +1,315 @@
+"""The arm-to-arm guard of one arm of a pair: it stops each step that brings a part of the arm too near a part of the
+other arm.
+
+Each arm sends the capsules of its parts to the other arm in each control tick, as an ``ArmPose`` through a pimm port.
+A step is checked at the joints sent and at the joints read, against the other arm at its joints sent and read. An arm
+that hears nothing from the other arm holds still.
+"""
+
+import logging
+from collections import deque
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+import pimm
+from pimm.logging import LogEvery
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SharedSpace:
+    """How an arm shares its work space with one other arm.
+
+    A part of the arm keeps ``arm_gap_m`` from each part of the other arm. A finger may touch a finger. Where each arm
+    holds the other for ``mutual_hold_s``, the arm that ``goes_back`` goes back along its own path, ``back_rad`` at
+    most, and waits ``wait_s`` at most for the other arm to move on. Exactly one arm of a pair goes back.
+
+    An arm holds still while the newest pose of the other arm is older than ``silent_s``. A blocking move waits
+    ``meet_timeout_s`` at most for a pose of the other arm, and ``blocked_timeout_s`` longer than a free move while the
+    other arm is in its way.
+    """
+
+    goes_back: bool
+    arm_gap_m: float = 0.025
+    mutual_hold_s: float = 0.3
+    back_rad: float = 0.5
+    wait_s: float = 1.0
+    silent_s: float = 0.06
+    meet_timeout_s: float = 30.0
+    blocked_timeout_s: float = 10.0
+
+
+@dataclass(frozen=True)
+class PartCapsules:
+    """The parts of an arm in the world frame, one capsule per row: the ends ``a`` and ``b``, then the radius, in m."""
+
+    rigid: np.ndarray  # the links, the gripper body and the attachments
+    fingers: np.ndarray
+
+
+@dataclass(frozen=True)
+class ArmPose:
+    """What one arm sends to the other arm."""
+
+    at: float  # the time of the send, on the clock that both arms read
+    sent: PartCapsules  # at the joints sent
+    read: PartCapsules  # at the joints read
+    held_s: float  # how long the other arm holds this arm
+    parked: bool = False  # the arm parked and let go, so this pose stands until a newer one comes
+
+
+@dataclass(frozen=True)
+class ArmParts:
+    """The parts of one arm: its model, and the indices of the fingers in the bodies of the model."""
+
+    model: 'sk.ArmModel'
+    fingers: Collection[int]
+
+
+class GapChecks:
+    """The checks of the ``parts`` of one arm against the parts of another arm. Each pair keeps ``gap_m``, but a finger
+    and a finger keep nothing."""
+
+    def __init__(self, parts: ArmParts, gap_m: float):
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        model, params = parts.model, sk.GuardParams(other_clearance=gap_m)
+        finger, rigid = [], []
+        for i, body in enumerate(model.bodies):
+            (finger if i in parts.fingers else rigid).append(body)
+        self._rigid, self._fingers = (
+            sk.guard(sk.ArmModel(model.chain, bodies, model.self_collision, model.base_pose), None, params)
+            for bodies in (rigid, finger)
+        )
+
+    @staticmethod
+    def _rows(capsules: Sequence['sk.WorldCapsule']) -> np.ndarray:
+        return np.array([[*c.a, *c.b, c.radius] for c in capsules], dtype=np.float64).reshape(-1, 7)
+
+    def at(self, joints: np.ndarray) -> PartCapsules:
+        rigid, fingers = (self._rows(guard.capsules_at(joints)) for guard in (self._rigid, self._fingers))
+        return PartCapsules(rigid, fingers)
+
+    @staticmethod
+    def _bodies(rows: np.ndarray) -> list['sk.WorldCapsule']:
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        return [sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in rows]
+
+    def clear_step(self, starts: Sequence[np.ndarray], step: np.ndarray, others: Sequence[PartCapsules]) -> np.ndarray:
+        """``step``, or the part of it, with one slide, that each check lets through from each of ``starts``. A pair
+        nearer than the gap may only stay or go apart."""
+        rigid = [self._bodies(other.rigid) for other in others]
+        fingers = [self._bodies(other.fingers) for other in others]
+        for start in starts:
+            for guard, bodies in ((self._rigid, [*rigid, *fingers]), (self._fingers, rigid)):
+                clip = guard.clip(start, start + step, bodies)
+                if clip.others_bound:
+                    step = np.asarray(clip.q, dtype=np.float64) - start
+        return step
+
+
+class _Mode(Enum):
+    FOLLOW = auto()  # the arm follows its command
+    BACK = auto()  # it goes back along its own path
+    WAIT = auto()  # it waits for the other arm to move on
+
+
+class ArmToArmGuard:
+    """Keeps the parts of one arm clear of the other arm, and sends its own pose to the other arm."""
+
+    # A step that keeps less than half of its joint motion is held. A smaller step counts as rest
+    _STEP_RAD = 1e-4
+    # A free time up to this long does not end a hold
+    _HOLD_GAP_S = 0.055
+    # The points of the path that the arm keeps, and the joint distance between two of them
+    _PATH_POINTS, _PATH_SPACING_RAD = 400, 0.01
+    # A path point this near counts as reached
+    _REACHED_RAD = 0.02
+    _BACK_TIMEOUT_S = 2.0
+    # The arm goes back or waits at least this long before it looks whether the other arm moves on
+    _SETTLE_S = 0.1
+    # An arm that goes back and does not move for this long is blocked
+    _STUCK_S = 0.2
+    # The other arm rests when no capsule end gets this far from where it was, for this long
+    _REST_M, _REST_S = 2e-4, 0.05
+    # How often a cut step goes through the other checks of the arm and back before the arm holds
+    _ROUNDS = 3
+    _ROUNDING_RAD = 1e-9
+    _LOG_EVERY_S = 5.0
+
+    def __init__(
+        self,
+        parts: ArmParts,
+        shared: SharedSpace,
+        out: pimm.SignalEmitter[ArmPose],
+        other: pimm.SignalReceiver[ArmPose],
+        clock: pimm.Clock,
+    ):
+        self.shared = shared
+        self._checks = GapChecks(parts, shared.arm_gap_m)
+        self._out, self._in, self._clock = out, other, clock
+        self._log = LogEvery(logger, clock, self._LOG_EVERY_S)
+        self._pose: ArmPose | None = None  # the newest pose of the other arm
+        self._other_moved_at = -np.inf
+        self._other_rest: np.ndarray | None = None  # the rigid parts of the other arm when it moved last
+        self._last: ArmPose | None = None  # the pose that this arm sent last
+        self.holding = False  # the last step was held
+        self.held_commands = 0  # the commands that the other arm kept this arm short of
+        self._counted = True  # the command in force is in ``held_commands``
+        self._held_since: float | None = None
+        self._free_since: float | None = None
+        self._mode = _Mode.FOLLOW
+        self._since = -np.inf  # when the mode began
+        self._path: deque[np.ndarray] = deque(maxlen=self._PATH_POINTS)  # where the arm was, the newest point last
+        self._turned_at = np.zeros(0)  # the joints where the arm turned back, or waits
+        # When the arm that goes back moved last, and its joints then
+        self._stepped_at, self._stepped_to = -np.inf, self._turned_at
+
+    def _listen(self) -> None:
+        """Take the newest pose of the other arm."""
+        message = self._in.read()
+        if message is None or message.data is self._pose:
+            return
+        pose, last = message.data, self._pose
+        # A clock that stands still between two events gives the pose of a park the time of the pose before it
+        if last is not None and (pose.at, pose.parked) <= (last.at, last.parked):
+            return
+        if self._other_rest is None or np.max(np.abs(pose.sent.rigid - self._other_rest)) > self._REST_M:
+            self._other_moved_at, self._other_rest = pose.at, pose.sent.rigid
+        self._pose = pose
+
+    @property
+    def silent(self) -> bool:
+        """Whether the newest pose of the other arm is missing or too old to move by."""
+        self._listen()
+        pose = self._pose
+        return pose is None or not (pose.parked or self._clock.now() - pose.at <= self.shared.silent_s)
+
+    @property
+    def other_arm_in_the_way(self) -> bool:
+        """Whether the other arm held the last step, or this arm makes way for it."""
+        return self.holding or self._mode is not _Mode.FOLLOW
+
+    def start_command(self) -> None:
+        """A new command is in force: it counts once in ``held_commands`` where the other arm holds it."""
+        self._counted = False
+
+    def way_out(self, sent: np.ndarray) -> np.ndarray | None:
+        """The joints to go to from ``sent`` in place of the command, while the arm goes back or waits; else None."""
+        if self._mode is _Mode.FOLLOW:
+            return None
+        if self._mode is _Mode.WAIT:
+            return self._turned_at
+        while len(self._path) > 1 and np.max(np.abs(self._path[-1] - sent)) < self._REACHED_RAD:
+            self._path.pop()
+        return self._path[-1]
+
+    def step(
+        self,
+        sent: np.ndarray,
+        read: np.ndarray,
+        joints: np.ndarray,
+        checked: Callable[[np.ndarray], np.ndarray],
+        *,
+        shutting_down: bool,
+    ) -> np.ndarray:
+        """The joints to send in place of ``joints``, from the joints ``sent`` last and the joints ``read``. The other
+        arm gets the pose of the arm there. ``checked`` gives joints that the other checks of the arm let through: a
+        cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is silent."""
+        silent = self.silent
+        admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, checked)
+        now = self._clock.now()
+        wanted = np.max(np.abs(joints - sent))
+        self.holding = bool(wanted > self._STEP_RAD and np.max(np.abs(admitted - sent)) < wanted / 2)
+        if self.holding:
+            self._report_hold(silent)
+        self._advance(admitted, now, blocked=self.holding and not silent)
+        held_s = 0.0 if self._held_since is None else now - self._held_since
+        self._last = ArmPose(now, self._checks.at(admitted), self._checks.at(read), held_s)
+        self._out.emit(self._last)
+        return admitted
+
+    def _admitted(
+        self, sent: np.ndarray, read: np.ndarray, joints: np.ndarray, checked: Callable[[np.ndarray], np.ndarray]
+    ) -> np.ndarray:
+        if self._pose is None:
+            return joints
+        for _ in range(self._ROUNDS):
+            step = joints - sent
+            clear = self._checks.clear_step((read, sent), step, (self._pose.sent, self._pose.read))
+            if np.max(np.abs(clear - step)) <= self._ROUNDING_RAD:
+                return joints
+            # A slide turns joints that the step did not turn; no joint goes farther than the farthest one of the step
+            most, farthest = np.max(np.abs(step)), np.max(np.abs(clear))
+            joints = checked(sent + clear * min(1.0, most / max(farthest, 1e-12)))
+        return sent
+
+    def _report_hold(self, silent: bool) -> None:
+        if not self._counted:
+            self.held_commands += 1
+            self._counted = True
+        if silent:
+            self._log.warning('The arm holds still: it hears nothing from the other arm', key='silent')
+
+    def _enter(self, mode: _Mode, now: float, at: np.ndarray) -> None:
+        self._mode, self._since, self._turned_at = mode, now, at.copy()
+        self._held_since = self._free_since = None
+
+    def _advance(self, sent: np.ndarray, now: float, *, blocked: bool) -> None:
+        """Choose what the arm does after the step to ``sent``. ``blocked`` says that the other arm held the step."""
+        match self._mode:
+            case _Mode.FOLLOW:
+                self._time_hold(now, blocked)
+                if not self._path or np.max(np.abs(sent - self._path[-1])) > self._PATH_SPACING_RAD:
+                    self._path.append(sent.copy())
+                if self.shared.goes_back and blocked and self._each_arm_holds_the_other(now):
+                    logger.info('Each arm holds the other, so this arm goes back along its path')
+                    self._enter(_Mode.BACK, now, sent)
+                    self._stepped_at, self._stepped_to = now, sent.copy()
+            case _Mode.BACK:
+                if np.max(np.abs(sent - self._stepped_to)) > self._STEP_RAD:
+                    self._stepped_at, self._stepped_to = now, sent.copy()
+                if self._back_ends(sent, now):
+                    self._enter(_Mode.WAIT, now, sent)
+            case _Mode.WAIT:
+                waited, rested = now - self._since, now - self._other_moved_at
+                if waited >= self.shared.wait_s or (waited > self._SETTLE_S and rested > self._REST_S):
+                    self._enter(_Mode.FOLLOW, now, sent)
+
+    def _time_hold(self, now: float, blocked: bool) -> None:
+        if blocked:
+            self._held_since, self._free_since = now if self._held_since is None else self._held_since, None
+        elif self._free_since is None:
+            self._free_since = now
+        elif now - self._free_since > self._HOLD_GAP_S:
+            self._held_since = None
+
+    def _each_arm_holds_the_other(self, now: float) -> bool:
+        since, least = self._held_since, self.shared.mutual_hold_s
+        return since is not None and now - since >= least and self._pose is not None and self._pose.held_s >= least
+
+    def _back_ends(self, sent: np.ndarray, now: float) -> bool:
+        gone = now - self._since
+        other_is_free = self._pose is not None and self._pose.held_s == 0.0 and gone > self._SETTLE_S
+        at_the_start = len(self._path) == 1 and np.max(np.abs(self._path[0] - sent)) < self._REACHED_RAD
+        return bool(
+            np.max(np.abs(sent - self._turned_at)) >= self.shared.back_rad
+            or at_the_start
+            or other_is_free
+            or gone > self._BACK_TIMEOUT_S
+            or now - self._stepped_at > self._STUCK_S
+        )
+
+    def send_parked_pose(self) -> None:
+        """Tell the other arm that this arm parked and lets go: its last pose stands."""
+        if self._last is not None:
+            self._out.emit(ArmPose(self._clock.now(), self._last.sent, self._last.read, 0.0, parked=True))
