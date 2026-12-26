@@ -24,6 +24,7 @@ from platform_client.enums import (
     Executor,
     KeyStatus,
     OnExhausted,
+    OwnTaskState,
     Placement,
     QuotaSubject,
     ReasonCode,
@@ -125,6 +126,8 @@ START_POSE_VALUES = {
 
 TELEOP_OPERATOR_VALUES = {'INVALID': 0, 'rig_operator': 1, 'remote': 2}
 
+OWN_TASK_STATE_VALUES = {'INVALID': 0, 'waiting': 1, 'approved': 2, 'refused': 3, 'changed': 4, 'withdrawn': 5}
+
 PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (BillingMode, {'INVALID': 0, 'packaged': 1, 'pay_as_you_go': 2}),
     (BillingRole, {'INVALID': 0, 'none': 1, 'spender': 2}),
@@ -144,6 +147,7 @@ PERSISTED_ENUMS: list[tuple[type[IntEnum], dict[str, int]]] = [
     (Executor, EXECUTOR_VALUES),
     (StartPose, START_POSE_VALUES),
     (TeleopOperator, TELEOP_OPERATOR_VALUES),
+    (OwnTaskState, OWN_TASK_STATE_VALUES),
 ]
 
 

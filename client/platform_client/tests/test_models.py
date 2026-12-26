@@ -551,6 +551,11 @@ def test_a_task_summary_reads_the_embodiments_the_task_runs_on():
     assert TaskSummary.model_validate(TASK_SUMMARY_WIRE).embodiments == [RigShape.yam]
 
 
+def test_a_task_summary_that_does_not_say_whose_task_it_is_reads_a_task_of_the_catalogue():
+    assert TaskSummary.model_validate(TASK_SUMMARY_WIRE).own is False
+    assert TaskSummary.model_validate({**TASK_SUMMARY_WIRE, 'own': True}).own is True
+
+
 def test_a_task_summary_that_names_one_embodiment_and_no_list_is_refused():
     with pytest.raises(ValidationError, match='embodiments'):
         TaskSummary.model_validate({'id': 'fold-the-towel', 'embodiment': 'yam', 'task': 'Fold the towel'})

@@ -22,7 +22,7 @@ class TaskSummary(BaseModel):
     or ask `random` to draw from. `external_cameras` is keyed by the mount name the task defines.
     `default_cap_per_episode_sec` applies when the plan states no cap. `clutter` applies when the
     plan states none; a task carrying neither draws no clutter objects. `start_pose` applies when
-    the plan states none.
+    the plan states none. `own` is true for a task that an organization of the caller wrote for itself.
     """
 
     id: TaskRef
@@ -37,6 +37,7 @@ class TaskSummary(BaseModel):
     default_cap_per_episode_sec: int | None = None
     clutter: Clutter | None = None
     start_pose: Slugged[StartPose] = StartPose.nominal
+    own: bool = False
 
 
 class EvalSummary(BaseModel):
