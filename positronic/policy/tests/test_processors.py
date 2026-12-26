@@ -2,7 +2,7 @@
 
 import json
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from concurrent.futures import Future
 from contextlib import closing
 from datetime import date
@@ -437,13 +437,6 @@ def test_matching_sampling_and_request_rates_deliver_every_observation(periodic_
         assert requests == list(indices)
     finally:
         run.close()
-
-
-@pytest.fixture
-def statics() -> Iterator[dict[str, Any]]:
-    log = EpisodeLog()
-    with telemetry.records_to(log):
-        yield log.statics
 
 
 def test_periodic_capacity_skips_samples_and_preserves_recovery_intent(statics: dict[str, Any]):
