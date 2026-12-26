@@ -77,9 +77,8 @@ def test_the_parts_of_an_arm_hold_the_meshes_of_its_links_and_its_gripper(openin
     model = MenagerieYam(geom.Transform3D.identity)
     joints = np.array([0.3, 1.0, 1.2, 0.2, -0.3, 0.4])
     model.pose(joints, opening)
-    corners = np.split(model.corners(), model._part_starts[1:])
     parts = GapChecks(yam_parts(geom.Transform3D.identity, ()), 0.025).at(joints)
-    for part, points in zip(model.parts, corners, strict=True):
+    for part, points in zip(model.parts, model.corners(), strict=True):
         rows = parts.fingers if part.body.endswith('_finger') else parts.rigid
         a, along = rows[:, :3], rows[:, 3:6] - rows[:, :3]
         offset = points[:, None] - a

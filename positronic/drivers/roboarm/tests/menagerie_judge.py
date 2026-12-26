@@ -89,6 +89,17 @@ class MenagerieYam:
         self.data.qpos[self._finger_qpos] = np.clip(opening, 0.0, 1.0) * FINGER_TRAVEL_M
         mujoco.mj_kinematics(self.model, self.data)
 
+    def corners(self) -> list[np.ndarray]:
+        """The corners of the hulls of each part, in the world frame at the last pose."""
+        in_model = [
+            np.concatenate([
+                local @ self.data.geom_xmat[g].reshape(3, 3).T + self.data.geom_xpos[g]
+                for g, local in zip(part.geoms, part.corners, strict=True)
+            ])
+            for part in self.parts
+        ]
+        return [corners @ self._rotation.T + self._translation for corners in in_model]
+
     def side_distances(self, joints: np.ndarray, opening: float, sides: tuple[HalfSpace, ...]) -> np.ndarray:
         """The signed distance of each part (rows, in ``parts`` order) to each side (columns), in m.
 
