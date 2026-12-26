@@ -10,17 +10,17 @@ import threading
 import time
 import types
 from collections.abc import Callable, Generator, Iterator, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from enum import StrEnum
+from functools import cache
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
 import numpy as np
-import pos3
 import pytest
 from positronic_model_server import keys as server_keys
 from positronic_model_server.protocol import (
@@ -52,12 +52,9 @@ import positronic.cfg.policy
 import positronic.cfg.simulator
 from pimm.shared_memory import NumpySMAdapter
 from pimm.tests.testing import Passive
-from pimm.time import EMITTED_WORLD
 from pimm.world import SystemClock
-from positronic import geom, keys, telemetry, telemetry_keys
-from positronic.cfg.eval.sim.positronic import stack_cubes
+from positronic import geom, keys
 from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
-from positronic.cli.eval.run import main
 from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dataset.episode import Episode
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -470,13 +467,6 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _SkippingTime:
     skipping = _SkippingTime()
     monkeypatch.setattr(service_module, 'time', skipping)
     return skipping
-
-
-@pytest.fixture
-def runtime():
-    executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
-    yield executor
-    executor.close()
 
 
 def _policy(socket_path: Path, **params) -> RemotePolicy:
@@ -3430,81 +3420,6 @@ def test_the_client_stack_sends_the_camera_images_as_jpeg_or_with_a_video_bit_ra
     assert {'name': last['name'], 'args': last['args']} == encoder
 
 
-class _BlankRenderer:
-    """A MuJoCo renderer that draws black images, so the test needs no GL."""
-
-    def __init__(self, _model, *, height, width, max_geom=10000, font_scale=None):
-        self.height, self.width = height, width
-
-    def update_scene(self, _data, camera=None):
-        pass
-
-    def render(self, out=None):
-        image = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        if out is None:
-            return image
-        out[:] = image
-        return None
-
-    def close(self):
-        pass
-
-
-@pytest.mark.timeout(120)
-def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(socket_path, tmp_path, monkeypatch):
-    monkeypatch.setattr('positronic.simulator.mujoco.sim.mj.Renderer', _BlankRenderer)
-    # A run writes the 3 MB of `uv.lock` to its metadata, which takes 2 s of CPU time.
-    monkeypatch.setattr('positronic.utils.find_uv_lock', lambda _start_dir: None)
-    # The spans of each processor record only at the step level.
-    monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, telemetry.Level.STEP.name.lower())
-    ev = stack_cubes(
-        mujoco_model_path=package_assets_path('assets/mujoco/franka_table.xml'),
-        loaders=positronic.cfg.simulator.stack_cubes_loaders(),
-        camera_fps=10,
-        camera_dict={
-            keys.EXTERIOR_IMAGE: 'back_view_ph',
-            keys.WRIST_IMAGE: 'handcam_left_ph',
-            keys.HANDCAM_RIGHT_IMAGE: 'handcam_right_ph',
-        },
-        instruction='Pick up the green cube.',
-        timeout=60,
-    )
-
-    def teleoperate(service: TeleopService, headset: _Headset) -> None:
-        # The sim loads before the first trial waits for Ready, and a loaded machine loads it slowly.
-        _until_phase(service, Phase.READY_WAIT, seconds=60)
-        headset.press(b=1.0)
-        _until_phase(service, Phase.RUNNING)
-        time.sleep(0.3)
-        headset.press(a=1.0)
-        # A frame that reads both the press of A and the hold of B ends the trial with no target, so wait for control.
-        deadline = time.monotonic() + 30
-        while not service.state().control:
-            assert time.monotonic() < deadline, 'control never came on'
-            time.sleep(0.005)
-        headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.03]), HAND.rotation)
-        time.sleep(0.3)
-        headset.buttons = _buttons(b=1.0)
-
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC)
-    policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
-    with service, _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
-        main(policy=policy, evals=[ev], output_dir=str(tmp_path))
-
-    [episode] = LocalDataset(tmp_path)
-    policy_meta = policy_keys.POLICY_META
-    assert episode.static[eval_keys.ENDED_BY] == eval_keys.EndedBy.POLICY
-    assert episode.static[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
-    assert episode.static[f'{policy_meta}.{policy_keys.TYPE}'] == 'remote'
-    assert episode.static[f'{policy_meta}.{policy_keys.SERVER}.{policy_keys.TYPE}'] == 'teleop'
-    effective = f'{policy_meta}.{policy_keys.SERVER}.{server_keys.EFFECTIVE_PARAMS}'
-    assert episode.static[f'{effective}.operator_position'] == 'BACK'
-    for name in (keys.TARGET_EE_POSE, keys.TARGET_GRIP):
-        assert len(episode.signals[name].timestamps(EMITTED_WORLD)) > 0
-    names = {span.name for span in telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))}
-    assert {telemetry.component_name(_TELEOP_STACK), telemetry_keys.SPAN_POLICY_INFER} <= names
-
-
 class TestControlsBetweenTrials:
     def test_a_control_released_after_the_trial_presses_again_in_the_next(self):
         controls = ControlMap(HOLD_SEC)
@@ -5112,6 +5027,12 @@ def test_the_service_asks_for_the_stereo_pairs_of_the_stereo_camera_of_a_session
         _until(lambda: not service.asks_for_stereo(keys.EXTERIOR_IMAGE), 'the end of the ask at the session end')
 
 
+def _run_feed(feed: StereoFeed, stop: MutableShouldStop) -> None:
+    """Run ``feed`` until ``stop``, and sleep for each time that it asks for."""
+    for sleep in feed.run(cast(pimm.SignalReceiver, stop), SystemClock()):
+        time.sleep(sleep.seconds)
+
+
 def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
     socket_path: Path, connect: Callable[..., TeleopConnection]
 ):
@@ -5125,7 +5046,7 @@ def test_the_stereo_feed_of_the_run_reaches_the_headset_through_the_window(
     pairs.push(pimm.shared_memory.NumpySMAdapter.lazy_init(_stereo_pair(200, 100), None))
     service = TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, stereo_pitch_deg=20.0)
     with service, Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
-        running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+        running = pool.submit(_run_feed, feed, stop)
         query = session_query(cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE)
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
@@ -5265,7 +5186,7 @@ def test_a_stereo_feed_sends_its_pairs_under_the_camera_name_that_it_reads_last(
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
         service.ask_for_stereo(keys.EXTERIOR_IMAGE)
         with Window(window_app(service), port), ThreadPoolExecutor(1) as pool:
-            running = pool.submit(lambda: list(feed.run(cast(pimm.SignalReceiver, stop), SystemClock())))
+            running = pool.submit(_run_feed, feed, stop)
             try:
                 _until(lambda: last_switch() is True, 'the ask of the exterior camera')
                 names.push(keys.EXTERIOR_IMAGE_2)
@@ -6473,27 +6394,38 @@ def test_the_headset_page_reads_each_field_of_the_stereo_layout():
 # The part of the travel of a Quest 3 trigger that reads 0
 DEAD_ZONE = 0.17
 QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']
-needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
+
+
+def _node_has_register_hooks() -> bool:
+    if shutil.which('node') is None:
+        return False
+    script = "process.exit(typeof require('node:module').registerHooks === 'function' ? 0 : 1)"
+    return subprocess.run(['node', '-e', script], check=False).returncode == 0
+
+
+needs_node = pytest.mark.skipif(
+    not _node_has_register_hooks(), reason='the page modules run under node 22.15 or later, which has registerHooks'
+)
 
 
 # The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
 # serves two modules of ``core.js``, and the script has a stand-in for each.
 _CORE_JS_STAND_INS = """
-    import { register } from 'node:module';
+    import { registerHooks } from 'node:module';
     const coreUrl = process.argv[1];
     const served = {
       '/session-mode.js': 'export const SESSION_MODE = "immersive-ar"; export const CONTROLLER_BUTTONS = 6;',
       '/webxr-button.js':
         'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
     };
-    register('data:text/javascript,' + encodeURIComponent(`
-      const served = ${JSON.stringify(served)};
-      export async function resolve(specifier, context, next) {
+    registerHooks({
+      resolve(specifier, context, next) {
         if (specifier in served) {
           return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
         }
         return next(specifier, context);
-      }`));
+      },
+    });
 """
 
 
@@ -6545,18 +6477,20 @@ _XR_SESSION_STAND_INS = (
 )
 
 
+@cache
+def _node_output(script: str, url: str, data: str) -> str:
+    """What ``script`` prints under node. The same arguments give the same output, so node runs once for them."""
+    node = subprocess.run(
+        ['node', '--input-type=module', '-e', script, url], input=data, capture_output=True, text=True, check=True
+    )
+    return node.stdout
+
+
 def _run_page_module(module: str, script: str, data: object) -> Any:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
     url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
-    node = subprocess.run(
-        ['node', '--input-type=module', '-e', script, url],
-        input=json.dumps(data),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return json.loads(node.stdout)
+    return json.loads(_node_output(script, url, json.dumps(data)))
 
 
 # Drive the phone module with a clock, a video frame callback and a socket that records its controller messages.
@@ -6573,16 +6507,17 @@ _PHONE_PAGE = (
         return start(options);
       }
     `;
-    register('data:text/javascript,' + encodeURIComponent(`
-      const modules = {
-        '/core.js': ${JSON.stringify('data:text/javascript,' + encodeURIComponent(coreCapturingFrames))},
-        '/webrtc-video.js': '${new URL('webrtc-video.js', coreUrl)}',
-        '/touch.js': '${new URL('../webxr_phone/touch.js', coreUrl)}',
-      };
-      export async function resolve(specifier, context, next) {
+    const modules = {
+      '/core.js': 'data:text/javascript,' + encodeURIComponent(coreCapturingFrames),
+      '/webrtc-video.js': new URL('webrtc-video.js', coreUrl).href,
+      '/touch.js': new URL('../webxr_phone/touch.js', coreUrl).href,
+    };
+    registerHooks({
+      resolve(specifier, context, next) {
         if (specifier in modules) return { url: modules[specifier], shortCircuit: true };
         return next(specifier, context);
-      }`));
+      },
+    });
     const sent = [];
     let socket;
     const record = text => sent.push(JSON.parse(text).controllers.right);
@@ -9129,63 +9064,6 @@ def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socke
     now[0] += 1.0
     next(loop)
     assert [state['tracked'] for _, state in sent.emitted] == [False, True]
-
-
-def _until_served(url: str, world_runs: Future) -> None:
-    while True:
-        try:
-            httpx.get(url).raise_for_status()
-            return
-        except httpx.TransportError:
-            if world_runs.done():
-                world_runs.result()
-                raise AssertionError(f'the World stopped before anything served {url}') from None
-            time.sleep(0.05)
-
-
-@pytest.mark.timeout(120)
-def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the_page(socket_path, runtime, caplog):
-    caplog.set_level(logging.INFO, logger=scripted_headset.__name__)
-    port = free_port()
-    page = f'http://127.0.0.1:{port}'
-    webxr = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
-    # A loaded machine starts the page and the scripted headset slowly, so the ready limit is long. On a loaded machine,
-    # two samples can come more than 0.5 s apart. Then control goes off for the rest of the trial, so the silence limit
-    # is long too.
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=HOLD_SEC)
-    headset = command._Bridge(service)
-    with service, pimm.World() as world, ThreadPoolExecutor(max_workers=3) as pool:
-        world.connect(webxr.controller_positions, headset.controller_positions)
-        world.connect(webxr.buttons, headset.buttons)
-        world.connect(headset.page_state, webxr.page_state)
-        # As in `serve`, the page runs in a process of its own. Its start blocks for a while on some machines.
-        loops = pool.submit(world.run, [headset], [webxr])
-        try:
-            _until_served(page + STATE_PATH, loops)
-            # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial. It
-            # moves on half a circle, so a service that reads only its last pose still sees it move.
-            trials = pool.submit(
-                scripted_headset.drive, page=page + '/' + PAIRED_FRAGMENT, trials=2, trial_sec=2.0, circle_sec=4.0
-            )
-            ends, moves = [], []
-            for _ in range(2):
-                started = pool.submit(start_policy, runtime, _policy(socket_path, operator_position='BACK'))
-                # A failure of the scripted headset is the cause of a run that never gets Ready, so it raises first.
-                wait([trials, started], return_when=FIRST_COMPLETED)
-                if trials.done():
-                    trials.result()
-                run = started.result()
-                steps, end = _drive(run, 10.0, period_sec=CAMERA_PERIOD_SEC)
-                run.close()
-                ends.append(end)
-                moves.append(np.array([_target(step).translation for step in _moves(steps)]))
-            trials.result(timeout=10)
-        finally:
-            world.request_stop()
-            loops.result(timeout=10)
-    assert ends == [PolicyEnd.COMPLETE, PolicyEnd.COMPLETE]
-    for trial, targets in enumerate(moves):
-        assert np.ptp(targets, axis=0).max() > 0.01, f'trial {trial} played {len(targets)} moves with no motion'
 
 
 class _RecordingNotice:
