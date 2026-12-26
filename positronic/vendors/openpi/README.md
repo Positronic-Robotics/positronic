@@ -28,8 +28,9 @@ OpenPI supports multiple codecs for different use cases:
 
 Both DROID codecs execute each chunk under DROID's impedance gains (`codecs.droid_execution`; see [Control mode](../../policy/codecs/README.md#control-mode)).
 
-Use the `libero` server preset with its matching codec: the server converts predictions into physical units,
-and the codec builds robot commands.
+Use the `libero` server preset with its matching codec and model input: `LiberoModelInput` makes the state and the
+rotated images of the checkpoint, the server converts predictions into physical units, and the codec builds robot
+commands.
 
 ## 1. Prepare Data
 

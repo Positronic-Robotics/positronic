@@ -104,7 +104,7 @@ training. `Sequential` combines codecs and processors such as `ChunkedSchedule`.
 The [Codecs Guide](../positronic/policy/codecs/README.md) lists the available conversions.
 
 A server builds one callable `Model` at launch. A `PolicyDeployment` holds the client
-processor stack and an optional server codec, which a session may retune.
+processor stack, an optional server codec and an optional model input, which a session may retune.
 `RemotePolicy` opens a session and builds the declared stack around the remote call.
 
 ## The wire format
@@ -309,7 +309,9 @@ server.serve([WebsocketWire(ServedHostPort('0.0.0.0', 8000))])
 
 Return a full ordered chunk, with no timestamp entries. The client scheduler owns
 cadence and the execution horizon. Add a server codec with `codec=your_codec` if
-the model takes encoded inputs and returns model-native outputs. Client codecs
+the model takes encoded inputs and returns action arrays. Put the format that only your model
+has, such as its field names or its image layout, in `model_input=your_model_input`, a codec that runs between
+`codec` and the model ([`server.PolicyServer`](../positronic/offboard/README.md#serverpolicyserver)). Client codecs
 belong in `local`, where they can mix with processors. For example,
 `TransformImages(224, 224, mode=ResizeMode.BOUND)` before the remote call limits upload volume.
 The client JPEG-encodes each frame before it sends it. Set `compress_images=False` on the

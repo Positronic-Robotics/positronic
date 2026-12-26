@@ -31,7 +31,7 @@ uv run --python 3.13 --extra molmoact2 python -m positronic.vendors.molmoact2.se
 ```
 
 The server serves the HuggingFace model through a named policy pipeline, the codec. `droid` is the
-default subcommand; `droid_3cam` and `yam_bimanual` are the others. The codec lives server-side, so clients send raw
+default subcommand; `droid_3cam` and `yam_bimanual` are the others. The codec and the model input live server-side, so clients send raw
 observations and receive decoded joint commands. Each pipeline asks the client to send its camera frames as JPEG
 (`--pipeline.compress_images`, true by default), and the server decodes them before the codec. `--websocket`, `--grpc` and
 `--idle_timeout_min` are the server's flags: each wire carries the address it binds, so
@@ -69,7 +69,8 @@ See the [offboard README](../../offboard/README.md) for the session-param rules.
 ## Codec
 
 A [codec](../../policy/codecs/README.md) maps raw recordings into the state/action space the model expects. The DROID
-checkpoint takes three cameras, ordered `[exterior_1, exterior_2, wrist]` (source: [`codecs.py`](./codecs.py)):
+checkpoint takes three cameras, ordered `[exterior_1, exterior_2, wrist]`. The model input `MolmoAct2ModelInput` makes that list from
+the views that the codec sends (source: [`codecs.py`](./codecs.py)):
 
 | Codec | Observation | Action |
 |-------|-------------|--------|

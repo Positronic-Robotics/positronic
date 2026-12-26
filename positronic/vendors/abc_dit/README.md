@@ -12,16 +12,16 @@ on real teleoperation data and on sim data of five ABC tasks:
 | load plates into tabletop dish rack | sim load plates into tabletop dish rack | load the plates into the dish rack |
 | hang mug on mug rack | sim hang the mug on the mug rack | — |
 
-By default the codec sends the sim prompt for each instruction, and refuses an instruction outside this table. The
-release sidecar `abc_dit_xl_200k_model.json` records the same map by task name. With `prompts=real`, the codec sends
+By default the model input sends the sim prompt for each instruction, and refuses an instruction outside this table. The
+release sidecar `abc_dit_xl_200k_model.json` records the same map by task name. With `prompts=real`, the model input sends
 the prompt of ABC's real teleoperation data in its place. ABC's dataloader makes that prompt from the task folder
 name in the [ABC-130k release](https://huggingface.co/datasets/XDOF/ABC-130k), with underscores as spaces, for
 example `load_the_plates_into_the_dish_rack`. The release holds no real data of the mug rack task, so `prompts=real`
 refuses that instruction. The release also holds `throw_the_plastic_bottles_in_the_bin`, a separate task. ABC's sim has no success evaluator for
 `hang_mug_on_mug_rack`, so that task scores no successes.
 
-With `prompts=real`, the codec also accepts tasks that only ABC's real data holds, such as
-`build the wood block tower`. The instruction of such a task is its prompt, so the codec sends it as it is.
+With `prompts=real`, the model input also accepts tasks that only ABC's real data holds, such as
+`build the wood block tower`. The instruction of such a task is its prompt, so the model input sends it as it is.
 
 ## Licences
 
@@ -38,7 +38,8 @@ The policy runs in ABC's own interpreter, as ABC's websocket policy server `depl
 each encoded observation. Each request carries standard normal flow noise from one generator, seeded at 0, as ABC's
 sim eval draws it.
 
-The [codec](codecs.py) handles all embodiment conversion:
+The codec `multitask_200k` converts the views, the state and the actions. The model input `AbcModelInput` puts the
+images channels first and sets the prompt. Both are in [codecs.py](codecs.py):
 
 | Direction | Conversion |
 | --- | --- |
@@ -87,7 +88,7 @@ The session metadata names the client schedule under `local_stack`, and the crop
 prompt for each task instruction and the action prefix length under `abc_dit.*`.
 
 ABC trained the five sim tasks under prompts that start with `sim `, within about 3553 hours of real teleoperation
-data and 98 hours of sim data. The codec's `prompt_prefix` sets that prefix, and `sim_prefix=false`
+data and 98 hours of sim data. The `prompt_prefix` of `AbcModelInput` sets that prefix, and `sim_prefix=false`
 sends the same prompts without it.
 
 ## Setup

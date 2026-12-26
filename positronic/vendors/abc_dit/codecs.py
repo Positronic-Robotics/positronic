@@ -1,5 +1,6 @@
-"""The server-side codecs of ABC-DiT. They encode a bimanual YAM observation as a request to ABC's policy server, and
-decode its 14-D actions as one joint command and one grip target per arm."""
+"""The codec of ABC-DiT, which prepares the views and the state of a bimanual YAM observation and decodes each 14-D
+action as one joint command and one grip target per arm, and the model input that makes a request to ABC's policy
+server."""
 
 from dataclasses import dataclass
 from enum import StrEnum
@@ -11,11 +12,18 @@ from positronic_model_server.serialization import check_int_range
 
 from positronic import keys
 from positronic.cfg import codecs
-from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy.base import Obs
-from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
+from positronic.policy.codecs import (
+    Codec,
+    FlipGrip,
+    Metadata,
+    ResizeMode,
+    SelectObservationFields,
+    StateObservationCodec,
+    TransformImages,
+)
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import abc_dit
@@ -31,9 +39,6 @@ CHUNK_LENGTH = 30
 # The longest action prefix that `abc_dit_xl_200k_model.pt` trained on. Its sidecar records `max_action_prefix` 8, which
 # ABC's training samples as an exclusive bound.
 MAX_PREFIX_LENGTH = 7
-
-
-FULL_FRAME = CropBox(0.0, 0.0, 1.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -52,66 +57,48 @@ class ActionPrefix:
         check_int_range(self.executed, self.length, CHUNK_LENGTH - self.length, 'executed')
 
 
-# The session metadata fields that name what the codec does: the crop box of each view, in fractions of the frame,
-# the prompt prefix, the prompt it sends for each task instruction, and the length of the action prefix (0 for none).
+# The session metadata fields that name what the server does: the crop box of each view, in fractions of the frame, the
+# prompt prefix, the prompt it sends for each task instruction, and the length of the action prefix (0 for none).
 CROPS_META = 'abc_dit.crops'
 PROMPT_PREFIX_META = 'abc_dit.prompt_prefix'
 PROMPTS_META = 'abc_dit.prompts'
 PREFIX_LENGTH_META = 'abc_dit.prefix_length'
 
 
-class AbcObservationCodec(Codec):
-    """Encodes a bimanual YAM observation as a request to ABC's policy server.
+# The camera of each view of ABC.
+CAMERAS = {
+    abc_dit.TOP_CAMERA: keys.EXTERIOR_IMAGE,
+    abc_dit.LEFT_CAMERA: keys.WRIST_LEFT_IMAGE,
+    abc_dit.RIGHT_CAMERA: keys.WRIST_RIGHT_IMAGE,
+}
 
-    Each view is cropped to its box in ``crops``, keyed by the observation's image key, and then goes as a
-    channels-first ``uint8`` RGB image under its ABC camera name. A view with no box goes whole. The state is 14-D:
-    per arm, 6 joints then the grip, left arm first. ``FlipGrip`` turns the grip into the gripper width that ABC
-    reads. ``prompts`` maps a task instruction to the prompt that the checkpoint trained under, after
-    ``prompt_prefix``, and an instruction it does not hold is refused. With
+
+class AbcModelInput(Codec):
+    """The request of ABC's policy server, from the views, the state and the task that ``multitask_200k`` sends.
+
+    Each view goes as a channels-first ``uint8`` RGB image. ``prompts`` maps a task instruction to the prompt that the
+    checkpoint trained under, after ``prompt_prefix``, and an instruction it does not hold is refused. With
     ``action_prefix``, each request also carries ABC's prefix length and the number of actions the client plays.
-    ``meta`` states the cameras as needs.
     """
 
-    def __init__(
-        self,
-        prompts: dict[str, str],
-        prompt_prefix: str = '',
-        crops: dict[str, CropBox] | None = None,
-        top_camera: str = keys.EXTERIOR_IMAGE,
-        left_camera: str = keys.WRIST_LEFT_IMAGE,
-        right_camera: str = keys.WRIST_RIGHT_IMAGE,
-        action_prefix: ActionPrefix | None = None,
-    ):
+    def __init__(self, prompts: dict[str, str], prompt_prefix: str = '', action_prefix: ActionPrefix | None = None):
+        self._prompts = {task: prompt_prefix + prompt for task, prompt in prompts.items()}
         self._prompt_prefix = prompt_prefix
         self._action_prefix = action_prefix
-        self._prompts = {task: prompt_prefix + prompt for task, prompt in prompts.items()}
-        self._cameras = {
-            abc_dit.TOP_CAMERA: top_camera,
-            abc_dit.LEFT_CAMERA: left_camera,
-            abc_dit.RIGHT_CAMERA: right_camera,
-        }
-        self._crops = dict(crops or {})
-        if unknown := set(self._crops) - set(self._cameras.values()):
-            raise ValueError(f'Crop boxes name no camera of this codec: {sorted(unknown)}')
 
     @staticmethod
-    def _channels_first_view(frame: Any, key: str, box: CropBox) -> np.ndarray:
+    def _channels_first(frame: Any, camera: str) -> np.ndarray:
         frame = np.asarray(frame)
-        check_rgb_frame(frame, f"image '{key}'")
-        width, height = VIEW_SIZE
-        frame = image.transform_frame(box.crop(frame), width, height, mode=image.ResizeMode.PAD)
+        check_rgb_frame(frame, f"image '{camera}'")
         return np.ascontiguousarray(frame.transpose(2, 0, 1))
 
-    def encode(self, inputs: Obs) -> dict[str, Any]:
-        task = inputs.get(keys.TASK, '')
+    def encode(self, data: Obs) -> dict[str, Any]:
+        task = data.get(keys.TASK, '')
         if task not in self._prompts:
             raise ValueError(f'The checkpoint has no prompt for the task {task!r}; it knows {sorted(self._prompts)}')
         request = {
-            abc_dit.STATE: bimanual_joints_state(inputs),
-            abc_dit.IMAGES: {
-                name: self._channels_first_view(inputs[key], key, self._crops.get(key, FULL_FRAME))
-                for name, key in self._cameras.items()
-            },
+            abc_dit.STATE: data[abc_dit.STATE],
+            abc_dit.IMAGES: {camera: self._channels_first(data[camera], camera) for camera in CAMERAS},
             abc_dit.PROMPT: self._prompts[task],
         }
         if self._action_prefix is not None:
@@ -119,15 +106,15 @@ class AbcObservationCodec(Codec):
             request[abc_dit.EXECUTED_ACTIONS] = self._action_prefix.executed
         return request
 
+    def decode(self, data: Any) -> Any:
+        return data
+
     @property
     def meta(self) -> dict[str, Any]:
-        prefix = self._action_prefix
         return {
-            CROPS_META: {key: [box.left, box.top, box.right, box.bottom] for key, box in self._crops.items()},
             PROMPT_PREFIX_META: self._prompt_prefix,
             PROMPTS_META: dict(self._prompts),
-            PREFIX_LENGTH_META: 0 if prefix is None else prefix.length,
-            **observations_entry(self._cameras.values()),
+            PREFIX_LENGTH_META: 0 if self._action_prefix is None else self._action_prefix.length,
         }
 
 
@@ -178,6 +165,7 @@ YAMBOX_CROPS = {
     keys.WRIST_RIGHT_IMAGE: CropBox(1 / 12, 0.0, 11 / 12, 1.0),
 }
 
+FULL_FRAME = CropBox(0.0, 0.0, 1.0, 1.0)
 # The whole exterior frame, where the arm bases lie 0.48 of the width apart (ABC's top view: 0.47).
 YAMBOX_WIDE_TOP_CROPS = {**YAMBOX_CROPS, keys.EXTERIOR_IMAGE: FULL_FRAME}
 
@@ -193,20 +181,25 @@ class Crop(StrEnum):
 CROPS = {Crop.NONE: {}, Crop.YAMBOX: YAMBOX_CROPS, Crop.YAMBOX_WIDE_TOP: YAMBOX_WIDE_TOP_CROPS}
 
 
-@cfn.config(
-    training_fps=FPS, prompts=MULTITASK_200K_PROMPTS, prompt_prefix=SIM_PROMPT_PREFIX, crops=None, action_prefix=None
-)
-def multitask_200k(
-    training_fps: float,
-    prompts: dict[str, str],
-    prompt_prefix: str,
-    crops: dict[str, CropBox] | None,
-    action_prefix: ActionPrefix | None,
-):
+@cfn.config(training_fps=FPS, crops=None)
+def multitask_200k(training_fps: float, crops: dict[str, CropBox] | None):
     """The codec of the multi-task checkpoint, with each arm's grip in the gripper width (1 = open) that ABC speaks.
-    ``prompts``, ``prompt_prefix``, ``crops`` and ``action_prefix`` go to ``AbcObservationCodec``."""
-    obs = AbcObservationCodec(prompts=prompts, prompt_prefix=prompt_prefix, crops=crops, action_prefix=action_prefix)
+
+    Each view is cut to the box in ``crops`` of its camera, and then fits ABC's view size with a pad. A view with no
+    box goes whole. The state is 14-D: per arm, 6 joints then the grip, left arm first. ``meta`` states the cameras as
+    needs.
+    """
+    crops = crops or {}
+    if unknown := crops.keys() - CAMERAS.values():
+        raise ValueError(f'Crop boxes name no camera of this codec: {sorted(unknown)}')
+    boxes = {camera: [box.left, box.top, box.right, box.bottom] for camera, box in crops.items()}
+    views = Metadata({CROPS_META: boxes, **observations_entry(CAMERAS.values())}) | SelectObservationFields(CAMERAS)
+    for view, camera in CAMERAS.items():
+        views |= TransformImages(*VIEW_SIZE, mode=ResizeMode.PAD, crop=crops.get(camera), paths=[[view]])
+    state = {abc_dit.STATE: codecs.joints_state_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS)}
     pair = codecs.compose(
-        obs=obs, action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS), training_fps=training_fps
+        obs=views & StateObservationCodec(state, keys.TASK),
+        action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS),
+        training_fps=training_fps,
     )
     return FlipGrip(arms=keys.BIMANUAL_ARMS) | pair

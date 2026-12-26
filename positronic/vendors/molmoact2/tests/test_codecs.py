@@ -8,7 +8,7 @@ from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.policy.needs import stated_needs
 from positronic.vendors import molmoact2
 from positronic.vendors.molmoact2 import codecs
-from positronic.vendors.molmoact2.codecs import droid, droid_3cam, yam_bimanual
+from positronic.vendors.molmoact2.codecs import MolmoAct2ModelInput, droid, droid_3cam, yam_bimanual
 
 TOP, LEFT, RIGHT = keys.EXTERIOR_IMAGE, 'image.wrist_left', 'image.wrist_right'
 
@@ -24,14 +24,18 @@ def _droid_obs() -> dict:
     }
 
 
+def _model_input(codec, obs: dict) -> dict:
+    return (codec.instantiate() | MolmoAct2ModelInput()).encode(obs)
+
+
 def test_droid_3cam_sends_both_exterior_views_then_the_wrist():
-    encoded = droid_3cam.instantiate().encode(_droid_obs())
+    encoded = _model_input(droid_3cam, _droid_obs())
 
     assert [int(img[0, 0, 0]) for img in encoded[molmoact2.IMAGES]] == [1, 2, 3]
 
 
 def test_droid_sends_the_first_exterior_view_in_both_exterior_slots():
-    encoded = droid.instantiate().encode(_droid_obs())
+    encoded = _model_input(droid, _droid_obs())
 
     assert [int(img[0, 0, 0]) for img in encoded[molmoact2.IMAGES]] == [1, 1, 3]
 
@@ -42,6 +46,19 @@ def test_droid_3cam_refuses_an_observation_without_a_second_exterior_view():
 
     with pytest.raises(KeyError, match=keys.EXTERIOR_IMAGE_2):
         droid_3cam.instantiate().encode(obs)
+
+
+@pytest.mark.parametrize(('codec', 'sent'), [(droid, 2), (droid_3cam, 3)], ids=['droid', 'droid_3cam'])
+def test_a_camera_that_fills_two_views_in_a_row_is_sent_once(codec, sent):
+    assert sum(view in codec.instantiate().encode(_droid_obs()) for view in molmoact2.VIEWS) == sent
+
+
+def test_a_model_input_without_its_first_view_is_refused():
+    encoded = droid.instantiate().encode(_droid_obs())
+    del encoded[molmoact2.VIEWS[0]]
+
+    with pytest.raises(KeyError, match=molmoact2.VIEWS[0]):
+        MolmoAct2ModelInput().encode(encoded)
 
 
 @pytest.mark.parametrize(
@@ -70,7 +87,7 @@ def _obs() -> dict:
 
 
 def test_observation_packs_left_arm_first_with_vendor_grip_widths():
-    encoded = yam_bimanual.instantiate().encode(_obs())
+    encoded = _model_input(yam_bimanual, _obs())
 
     expected = np.concatenate([np.arange(6), [1.0], np.arange(6, 12), [0.0]]).astype(np.float32)
     np.testing.assert_array_equal(encoded[molmoact2.STATE], expected)

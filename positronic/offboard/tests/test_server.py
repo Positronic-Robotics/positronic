@@ -1140,6 +1140,72 @@ def _codec_valued_pipe(codec: Codec):
     return PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)), codec)
 
 
+class _Shift(Codec):
+    """Adds ``by`` to the observation and takes it from the action. ``meta`` states ``by`` under ``name``."""
+
+    def __init__(self, name: str, by: float):
+        self._name, self._by = name, by
+
+    def encode(self, data: Obs) -> dict[str, Any]:
+        return {'x': data['x'] + self._by}
+
+    def _decode_single(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {'x': data['x'] - self._by}
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        return {self._name: self._by}
+
+
+class _Double(Codec):
+    def encode(self, data: Obs) -> dict[str, Any]:
+        return {'x': data['x'] * 2}
+
+    def _decode_single(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {'x': data['x'] * 2}
+
+
+class _EchoModel(Model):
+    """Answers each observation with itself, and keeps it in ``received``."""
+
+    def __init__(self):
+        self.received: list[Obs] = []
+
+    def __call__(self, obs: Obs, *, session_id: str):
+        self.received.append(obs)
+        return [obs]
+
+
+def _model_input_pipe(by: float = 1.0):
+    return PolicyDeployment(
+        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)),
+        _Double(),
+        model_input=_Shift('shift', by),
+    )
+
+
+@pytest.mark.parametrize(('query', 'by'), [([], 1.0), ([('by', '5')], 5.0)], ids=['launched', 'session'])
+def test_the_model_input_runs_inside_the_codec_and_takes_a_session_param(
+    start_server: StartServer, query: list[tuple[str, str]], by: float
+):
+    model = _EchoModel()
+    host, port, *_ = start_server(model, cfn.Config(_model_input_pipe))
+    session = _param_session(host, port, query)
+    try:
+        assert session.metadata['shift'] == by
+        assert session.infer({'x': 3.0}) == [{'x': 12.0}]
+    finally:
+        session.close()
+    assert model.received == [{'x': 6.0 + by}]
+
+
+def test_a_codec_and_a_model_input_that_disagree_on_metadata_are_refused():
+    local = ChunkedSchedule(fps=10)
+
+    with pytest.raises(ValueError, match='disagree on metadata'):
+        PolicyDeployment(local, _Shift('shift', 1.0), model_input=_Shift('shift', 2.0))
+
+
 def test_import_string_session_params_rejected(param_server, start_server, make_mock_model):
     host, port = param_server
     with pytest.raises(RuntimeError, match='import syntax'):

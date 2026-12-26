@@ -1,0 +1,751 @@
+{
+ "libero": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "change_ee_frame",
+     "version": 2,
+     "args": {
+      "site": "gripper",
+      "transform": [
+       0.0,
+       0.0,
+       -0.04525,
+       0.9238795325107985,
+       0.0,
+       0.0,
+       -0.3826834323662685
+      ],
+      "keys": [
+       "robot_state.ee_pose",
+       "robot_command.pose",
+       "robot_command"
+      ]
+     }
+    },
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 20.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.25
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 224,
+      "height": 224,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 20.0,
+   "needs": {
+    "observations": [
+     "image.wrist",
+     "image.exterior"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.25,
+   "ee_frames": {
+    "robot_state.ee_pose": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    },
+    "robot_command.pose": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    },
+    "robot_command": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    }
+   }
+  },
+  "model_input": {
+   "observation/state": {
+    "dtype": "float32",
+    "shape": [
+     8
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.3624371588230133,
+     -2.5971145629882812,
+     1.7216588258743286,
+     0.03903539851307869,
+     -0.039034415036439896
+    ]
+   },
+   "observation/wrist_image": {
+    "dtype": "uint8",
+    "shape": [
+     224,
+     224,
+     3
+    ],
+    "sha256": "0be53fe8457b0668dfac2569fa952f455db3f7ea8875374e4f6f3fc395ac20c0"
+   },
+   "observation/image": {
+    "dtype": "uint8",
+    "shape": [
+     224,
+     224,
+     3
+    ],
+    "sha256": "da62673770e921e1b8f8de20a9c0f75004e1d857e6b3304d9e6b3f8a3b22572f"
+   },
+   "prompt": "open the drawer"
+  },
+  "commands": [
+   {
+    "robot_command": {
+     "command": {
+      "type": "cartesian_delta",
+      "delta": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.6265404784005448,
+        0.8255111545554434,
+        0.21327155153435973,
+        0.6477070293631527,
+        -0.7169759740862063,
+        0.25772282921133643,
+        0.7538718407590446,
+        0.5541653587154594,
+        -0.35295609204309797,
+        0.11023997380319756,
+        0.42290212553604156,
+        0.8994447956339335
+       ]
+      },
+      "frame": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     }
+    },
+    "target_grip": 0.6317071082430643
+   },
+   {
+    "robot_command": {
+     "command": {
+      "type": "cartesian_delta",
+      "delta": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        -0.9945229996597038,
+        0.7148085531751387,
+        -0.9328288493890713,
+        0.5698829595343574,
+        -0.7290479211982608,
+        -0.37910755865434353,
+        0.458794312184853,
+        0.6650457638439992,
+        -0.5892553869927534,
+        0.681719290866255,
+        0.16187421224409507,
+        0.7134812876811585
+       ]
+      },
+      "frame": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     }
+    },
+    "target_grip": 0.08292244049818343
+   }
+  ]
+ },
+ "no_task": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "change_ee_frame",
+     "version": 2,
+     "args": {
+      "site": "gripper",
+      "transform": [
+       0.0,
+       0.0,
+       -0.04525,
+       0.9238795325107985,
+       0.0,
+       0.0,
+       -0.3826834323662685
+      ],
+      "keys": [
+       "robot_state.ee_pose",
+       "robot_command.pose",
+       "robot_command"
+      ]
+     }
+    },
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 20.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.25
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 224,
+      "height": 224,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 20.0,
+   "needs": {
+    "observations": [
+     "image.wrist",
+     "image.exterior"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.25,
+   "ee_frames": {
+    "robot_state.ee_pose": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    },
+    "robot_command.pose": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    },
+    "robot_command": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    }
+   }
+  },
+  "model_input": {
+   "observation/state": {
+    "dtype": "float32",
+    "shape": [
+     8
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.3624371588230133,
+     -2.5971145629882812,
+     1.7216588258743286,
+     0.03903539851307869,
+     -0.039034415036439896
+    ]
+   },
+   "observation/wrist_image": {
+    "dtype": "uint8",
+    "shape": [
+     224,
+     224,
+     3
+    ],
+    "sha256": "0be53fe8457b0668dfac2569fa952f455db3f7ea8875374e4f6f3fc395ac20c0"
+   },
+   "observation/image": {
+    "dtype": "uint8",
+    "shape": [
+     224,
+     224,
+     3
+    ],
+    "sha256": "da62673770e921e1b8f8de20a9c0f75004e1d857e6b3304d9e6b3f8a3b22572f"
+   }
+  },
+  "commands": [
+   {
+    "robot_command": {
+     "command": {
+      "type": "cartesian_delta",
+      "delta": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.6265404784005448,
+        0.8255111545554434,
+        0.21327155153435973,
+        0.6477070293631527,
+        -0.7169759740862063,
+        0.25772282921133643,
+        0.7538718407590446,
+        0.5541653587154594,
+        -0.35295609204309797,
+        0.11023997380319756,
+        0.42290212553604156,
+        0.8994447956339335
+       ]
+      },
+      "frame": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     }
+    },
+    "target_grip": 0.6317071082430643
+   },
+   {
+    "robot_command": {
+     "command": {
+      "type": "cartesian_delta",
+      "delta": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        -0.9945229996597038,
+        0.7148085531751387,
+        -0.9328288493890713,
+        0.5698829595343574,
+        -0.7290479211982608,
+        -0.37910755865434353,
+        0.458794312184853,
+        0.6650457638439992,
+        -0.5892553869927534,
+        0.681719290866255,
+        0.16187421224409507,
+        0.7134812876811585
+       ]
+      },
+      "frame": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     }
+    },
+    "target_grip": 0.08292244049818343
+   }
+  ]
+ },
+ "other_cameras": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "change_ee_frame",
+     "version": 2,
+     "args": {
+      "site": "gripper",
+      "transform": [
+       0.0,
+       0.0,
+       -0.04525,
+       0.9238795325107985,
+       0.0,
+       0.0,
+       -0.3826834323662685
+      ],
+      "keys": [
+       "robot_state.ee_pose",
+       "robot_command.pose",
+       "robot_command"
+      ]
+     }
+    },
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 20.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.25
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 224,
+      "height": 224,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 20.0,
+   "needs": {
+    "observations": [
+     "image.wrist_left",
+     "image.exterior_2"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.25,
+   "ee_frames": {
+    "robot_state.ee_pose": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    },
+    "robot_command.pose": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    },
+    "robot_command": {
+     "site": "gripper",
+     "offset": [
+      0.0,
+      0.0,
+      -0.04525,
+      0.9238795325107985,
+      0.0,
+      0.0,
+      -0.3826834323662685
+     ]
+    }
+   }
+  },
+  "model_input": {
+   "observation/state": {
+    "dtype": "float32",
+    "shape": [
+     8
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.3624371588230133,
+     -2.5971145629882812,
+     1.7216588258743286,
+     0.03903539851307869,
+     -0.039034415036439896
+    ]
+   },
+   "observation/wrist_image": {
+    "dtype": "uint8",
+    "shape": [
+     224,
+     224,
+     3
+    ],
+    "sha256": "3454cf7238a604808a0b44fac115001de23d5001790a683afb488976bca3b86e"
+   },
+   "observation/image": {
+    "dtype": "uint8",
+    "shape": [
+     224,
+     224,
+     3
+    ],
+    "sha256": "3c2acef7ba89403b7ed7cc2b0916b617d7bef08a8c2437bfd3692da767aa6ca3"
+   },
+   "prompt": "open the drawer"
+  },
+  "commands": [
+   {
+    "robot_command": {
+     "command": {
+      "type": "cartesian_delta",
+      "delta": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.6265404784005448,
+        0.8255111545554434,
+        0.21327155153435973,
+        0.6477070293631527,
+        -0.7169759740862063,
+        0.25772282921133643,
+        0.7538718407590446,
+        0.5541653587154594,
+        -0.35295609204309797,
+        0.11023997380319756,
+        0.42290212553604156,
+        0.8994447956339335
+       ]
+      },
+      "frame": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     }
+    },
+    "target_grip": 0.6317071082430643
+   },
+   {
+    "robot_command": {
+     "command": {
+      "type": "cartesian_delta",
+      "delta": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        -0.9945229996597038,
+        0.7148085531751387,
+        -0.9328288493890713,
+        0.5698829595343574,
+        -0.7290479211982608,
+        -0.37910755865434353,
+        0.458794312184853,
+        0.6650457638439992,
+        -0.5892553869927534,
+        0.681719290866255,
+        0.16187421224409507,
+        0.7134812876811585
+       ]
+      },
+      "frame": {
+       "dtype": "float64",
+       "shape": [
+        12
+       ],
+       "values": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     }
+    },
+    "target_grip": 0.08292244049818343
+   }
+  ]
+ }
+}

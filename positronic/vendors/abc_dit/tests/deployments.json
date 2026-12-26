@@ -1,0 +1,1556 @@
+{
+ "multitask_200k": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 30.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.5
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 224,
+      "height": 168,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 30.0,
+   "abc_dit.crops": {},
+   "abc_dit.prompt_prefix": "sim ",
+   "abc_dit.prompts": {
+    "put the plastic bottles in the bin": "sim throw plastic bottles in bin",
+    "sweep away paper scraps from the table": "sim sweep away paper scraps from the table",
+    "turn mug right side up": "sim turn mug right side up",
+    "load plates into tabletop dish rack": "sim load plates into tabletop dish rack",
+    "hang mug on mug rack": "sim hang the mug on the mug rack"
+   },
+   "abc_dit.prefix_length": 0,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.5
+  },
+  "model_input": {
+   "state": {
+    "dtype": "float32",
+    "shape": [
+     14
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648,
+     0.14259572327136993,
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341,
+     0.9664144515991211
+    ]
+   },
+   "images": {
+    "top": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "ae5f05d29203882e6581a12efcc83ce0c8ff09114346b0994d53dc7ae8cad1f9"
+    },
+    "left": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "569738dbe3d76b5949aa180e747eca3cfee6286de3305c98377934a26023f5e9"
+    },
+    "right": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "74f9477cacb03ec16ff6034f55b02929e98197a660873ae3735136438b3e2b91"
+    }
+   },
+   "prompt": "sim turn mug right side up"
+  },
+  "commands": [
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554446220398,
+        0.17565561830997467,
+        0.8631789088249207,
+        0.5414612293243408,
+        0.2997118830680847,
+        0.42268723249435425
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.9716803282499313,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649831772,
+        0.6706244349479675,
+        0.6471894979476929,
+        0.615385115146637,
+        0.38367754220962524,
+        0.997209906578064
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.019164681434631348
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419874191284,
+        0.6504592895507812,
+        0.6884467601776123,
+        0.3889214098453522,
+        0.1350965052843094,
+        0.721488356590271
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456742286682,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.3102418780326843,
+        0.48583537340164185,
+        0.8894878625869751,
+        0.9340435266494751,
+        0.35779520869255066,
+        0.5715298056602478
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781305968761444
+   }
+  ]
+ },
+ "multitask_200k_yambox_crop": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 30.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.5
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 448,
+      "height": 336,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 30.0,
+   "abc_dit.crops": {
+    "image.exterior": [
+     0.26666666666666666,
+     0.32,
+     0.8333333333333334,
+     1.0
+    ],
+    "image.wrist_left": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ],
+    "image.wrist_right": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ]
+   },
+   "abc_dit.prompt_prefix": "sim ",
+   "abc_dit.prompts": {
+    "put the plastic bottles in the bin": "sim throw plastic bottles in bin",
+    "sweep away paper scraps from the table": "sim sweep away paper scraps from the table",
+    "turn mug right side up": "sim turn mug right side up",
+    "load plates into tabletop dish rack": "sim load plates into tabletop dish rack",
+    "hang mug on mug rack": "sim hang the mug on the mug rack"
+   },
+   "abc_dit.prefix_length": 0,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.5
+  },
+  "model_input": {
+   "state": {
+    "dtype": "float32",
+    "shape": [
+     14
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648,
+     0.14259572327136993,
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341,
+     0.9664144515991211
+    ]
+   },
+   "images": {
+    "top": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "8d695415d1bbe9b4869025d8dab6e2d08901fdea5f7a1acd352a8586a1bd76ba"
+    },
+    "left": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "981bad3d8474bb3696dd7ff7e3fd28849d64dded24d4bfd1669d4c8ef852b4b9"
+    },
+    "right": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "bcb9c6bac7ecba306d2bc7ac40f78aa314812657f9b4e7c840ae2090a4245139"
+    }
+   },
+   "prompt": "sim turn mug right side up"
+  },
+  "commands": [
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554446220398,
+        0.17565561830997467,
+        0.8631789088249207,
+        0.5414612293243408,
+        0.2997118830680847,
+        0.42268723249435425
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.9716803282499313,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649831772,
+        0.6706244349479675,
+        0.6471894979476929,
+        0.615385115146637,
+        0.38367754220962524,
+        0.997209906578064
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.019164681434631348
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419874191284,
+        0.6504592895507812,
+        0.6884467601776123,
+        0.3889214098453522,
+        0.1350965052843094,
+        0.721488356590271
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456742286682,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.3102418780326843,
+        0.48583537340164185,
+        0.8894878625869751,
+        0.9340435266494751,
+        0.35779520869255066,
+        0.5715298056602478
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781305968761444
+   }
+  ]
+ },
+ "multitask_200k_yambox_crop_no_sim_prefix": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 30.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.5
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 448,
+      "height": 336,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 30.0,
+   "abc_dit.crops": {
+    "image.exterior": [
+     0.26666666666666666,
+     0.32,
+     0.8333333333333334,
+     1.0
+    ],
+    "image.wrist_left": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ],
+    "image.wrist_right": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ]
+   },
+   "abc_dit.prompt_prefix": "",
+   "abc_dit.prompts": {
+    "put the plastic bottles in the bin": "throw plastic bottles in bin",
+    "sweep away paper scraps from the table": "sweep away paper scraps from the table",
+    "turn mug right side up": "turn mug right side up",
+    "load plates into tabletop dish rack": "load plates into tabletop dish rack",
+    "hang mug on mug rack": "hang the mug on the mug rack"
+   },
+   "abc_dit.prefix_length": 0,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.5
+  },
+  "model_input": {
+   "state": {
+    "dtype": "float32",
+    "shape": [
+     14
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648,
+     0.14259572327136993,
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341,
+     0.9664144515991211
+    ]
+   },
+   "images": {
+    "top": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "8d695415d1bbe9b4869025d8dab6e2d08901fdea5f7a1acd352a8586a1bd76ba"
+    },
+    "left": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "981bad3d8474bb3696dd7ff7e3fd28849d64dded24d4bfd1669d4c8ef852b4b9"
+    },
+    "right": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "bcb9c6bac7ecba306d2bc7ac40f78aa314812657f9b4e7c840ae2090a4245139"
+    }
+   },
+   "prompt": "turn mug right side up"
+  },
+  "commands": [
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554446220398,
+        0.17565561830997467,
+        0.8631789088249207,
+        0.5414612293243408,
+        0.2997118830680847,
+        0.42268723249435425
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.9716803282499313,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649831772,
+        0.6706244349479675,
+        0.6471894979476929,
+        0.615385115146637,
+        0.38367754220962524,
+        0.997209906578064
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.019164681434631348
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419874191284,
+        0.6504592895507812,
+        0.6884467601776123,
+        0.3889214098453522,
+        0.1350965052843094,
+        0.721488356590271
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456742286682,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.3102418780326843,
+        0.48583537340164185,
+        0.8894878625869751,
+        0.9340435266494751,
+        0.35779520869255066,
+        0.5715298056602478
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781305968761444
+   }
+  ]
+ },
+ "multitask_200k_yambox_wide_top_rtc": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 30.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.5333333333333333
+      },
+      "latency_estimate": 0.23333333333333334,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 448,
+      "height": 336,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 30.0,
+   "abc_dit.crops": {
+    "image.exterior": [
+     0.0,
+     0.0,
+     1.0,
+     1.0
+    ],
+    "image.wrist_left": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ],
+    "image.wrist_right": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ]
+   },
+   "abc_dit.prompt_prefix": "sim ",
+   "abc_dit.prompts": {
+    "put the plastic bottles in the bin": "sim throw plastic bottles in bin",
+    "sweep away paper scraps from the table": "sim sweep away paper scraps from the table",
+    "turn mug right side up": "sim turn mug right side up",
+    "load plates into tabletop dish rack": "sim load plates into tabletop dish rack",
+    "hang mug on mug rack": "sim hang the mug on the mug rack"
+   },
+   "abc_dit.prefix_length": 4,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.5333333333333333
+  },
+  "model_input": {
+   "state": {
+    "dtype": "float32",
+    "shape": [
+     14
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648,
+     0.14259572327136993,
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341,
+     0.9664144515991211
+    ]
+   },
+   "images": {
+    "top": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "ae5f05d29203882e6581a12efcc83ce0c8ff09114346b0994d53dc7ae8cad1f9"
+    },
+    "left": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "981bad3d8474bb3696dd7ff7e3fd28849d64dded24d4bfd1669d4c8ef852b4b9"
+    },
+    "right": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "bcb9c6bac7ecba306d2bc7ac40f78aa314812657f9b4e7c840ae2090a4245139"
+    }
+   },
+   "prompt": "sim turn mug right side up",
+   "prefix_length": 4,
+   "executed_actions": 16
+  },
+  "commands": [
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554446220398,
+        0.17565561830997467,
+        0.8631789088249207,
+        0.5414612293243408,
+        0.2997118830680847,
+        0.42268723249435425
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.9716803282499313,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649831772,
+        0.6706244349479675,
+        0.6471894979476929,
+        0.615385115146637,
+        0.38367754220962524,
+        0.997209906578064
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.019164681434631348
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419874191284,
+        0.6504592895507812,
+        0.6884467601776123,
+        0.3889214098453522,
+        0.1350965052843094,
+        0.721488356590271
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456742286682,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.3102418780326843,
+        0.48583537340164185,
+        0.8894878625869751,
+        0.9340435266494751,
+        0.35779520869255066,
+        0.5715298056602478
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781305968761444
+   }
+  ]
+ },
+ "yambox_rtc": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 30.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.5333333333333333
+      },
+      "latency_estimate": 0.23333333333333334,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 448,
+      "height": 336,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 30.0,
+   "abc_dit.crops": {
+    "image.exterior": [
+     0.26666666666666666,
+     0.32,
+     0.8333333333333334,
+     1.0
+    ],
+    "image.wrist_left": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ],
+    "image.wrist_right": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ]
+   },
+   "abc_dit.prompt_prefix": "sim ",
+   "abc_dit.prompts": {
+    "put the plastic bottles in the bin": "sim throw plastic bottles in bin",
+    "sweep away paper scraps from the table": "sim sweep away paper scraps from the table",
+    "turn mug right side up": "sim turn mug right side up",
+    "load plates into tabletop dish rack": "sim load plates into tabletop dish rack",
+    "hang mug on mug rack": "sim hang the mug on the mug rack"
+   },
+   "abc_dit.prefix_length": 4,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.5333333333333333
+  },
+  "model_input": {
+   "state": {
+    "dtype": "float32",
+    "shape": [
+     14
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648,
+     0.14259572327136993,
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341,
+     0.9664144515991211
+    ]
+   },
+   "images": {
+    "top": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "8d695415d1bbe9b4869025d8dab6e2d08901fdea5f7a1acd352a8586a1bd76ba"
+    },
+    "left": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "981bad3d8474bb3696dd7ff7e3fd28849d64dded24d4bfd1669d4c8ef852b4b9"
+    },
+    "right": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "bcb9c6bac7ecba306d2bc7ac40f78aa314812657f9b4e7c840ae2090a4245139"
+    }
+   },
+   "prompt": "sim turn mug right side up",
+   "prefix_length": 4,
+   "executed_actions": 16
+  },
+  "commands": [
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554446220398,
+        0.17565561830997467,
+        0.8631789088249207,
+        0.5414612293243408,
+        0.2997118830680847,
+        0.42268723249435425
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.9716803282499313,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649831772,
+        0.6706244349479675,
+        0.6471894979476929,
+        0.615385115146637,
+        0.38367754220962524,
+        0.997209906578064
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.019164681434631348
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419874191284,
+        0.6504592895507812,
+        0.6884467601776123,
+        0.3889214098453522,
+        0.1350965052843094,
+        0.721488356590271
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456742286682,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.3102418780326843,
+        0.48583537340164185,
+        0.8894878625869751,
+        0.9340435266494751,
+        0.35779520869255066,
+        0.5715298056602478
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781305968761444
+   }
+  ]
+ },
+ "wide_top_no_sim_prefix": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 30.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.5
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 448,
+      "height": 336,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 30.0,
+   "abc_dit.crops": {
+    "image.exterior": [
+     0.0,
+     0.0,
+     1.0,
+     1.0
+    ],
+    "image.wrist_left": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ],
+    "image.wrist_right": [
+     0.08333333333333333,
+     0.0,
+     0.9166666666666666,
+     1.0
+    ]
+   },
+   "abc_dit.prompt_prefix": "",
+   "abc_dit.prompts": {
+    "put the plastic bottles in the bin": "throw plastic bottles in bin",
+    "sweep away paper scraps from the table": "sweep away paper scraps from the table",
+    "turn mug right side up": "turn mug right side up",
+    "load plates into tabletop dish rack": "load plates into tabletop dish rack",
+    "hang mug on mug rack": "hang the mug on the mug rack"
+   },
+   "abc_dit.prefix_length": 0,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.5
+  },
+  "model_input": {
+   "state": {
+    "dtype": "float32",
+    "shape": [
+     14
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648,
+     0.14259572327136993,
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341,
+     0.9664144515991211
+    ]
+   },
+   "images": {
+    "top": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "ae5f05d29203882e6581a12efcc83ce0c8ff09114346b0994d53dc7ae8cad1f9"
+    },
+    "left": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "981bad3d8474bb3696dd7ff7e3fd28849d64dded24d4bfd1669d4c8ef852b4b9"
+    },
+    "right": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "bcb9c6bac7ecba306d2bc7ac40f78aa314812657f9b4e7c840ae2090a4245139"
+    }
+   },
+   "prompt": "turn mug right side up"
+  },
+  "commands": [
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554446220398,
+        0.17565561830997467,
+        0.8631789088249207,
+        0.5414612293243408,
+        0.2997118830680847,
+        0.42268723249435425
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.9716803282499313,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649831772,
+        0.6706244349479675,
+        0.6471894979476929,
+        0.615385115146637,
+        0.38367754220962524,
+        0.997209906578064
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.019164681434631348
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419874191284,
+        0.6504592895507812,
+        0.6884467601776123,
+        0.3889214098453522,
+        0.1350965052843094,
+        0.721488356590271
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456742286682,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.3102418780326843,
+        0.48583537340164185,
+        0.8894878625869751,
+        0.9340435266494751,
+        0.35779520869255066,
+        0.5715298056602478
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781305968761444
+   }
+  ]
+ },
+ "real_prompts": {
+  "local_stack": {
+   "seq": [
+    {
+     "name": "trajectory_player",
+     "version": 1,
+     "args": {
+      "plan_key": null,
+      "record_stats": true,
+      "replan_on_error": true
+     }
+    },
+    {
+     "name": "inference_schedule",
+     "version": 1,
+     "args": {
+      "fps": 30.0,
+      "request_timing": {
+       "reference": "before_end",
+       "seconds": 0.0
+      },
+      "merge": {
+       "start": "after_previous",
+       "horizon_sec": 0.5
+      },
+      "latency_estimate": 0.0,
+      "obs_time_key": "obs_time_ns"
+     }
+    },
+    {
+     "name": "transform_images",
+     "version": 1,
+     "args": {
+      "width": 224,
+      "height": 168,
+      "mode": "bound",
+      "resample": "bilinear",
+      "paths": null
+     }
+    }
+   ]
+  },
+  "compress_images": true,
+  "meta": {
+   "action_fps": 30.0,
+   "abc_dit.crops": {},
+   "abc_dit.prompt_prefix": "",
+   "abc_dit.prompts": {
+    "put the plastic bottles in the bin": "put the plastic bottles in the bin",
+    "sweep away paper scraps from the table": "sweep away the paper scraps from the table",
+    "turn mug right side up": "turn the mug right side up",
+    "load plates into tabletop dish rack": "load the plates into the dish rack",
+    "unload the plates from the dish rack": "unload the plates from the dish rack",
+    "load the cups into the dish rack": "load the cups into the dish rack",
+    "put the screwdriver in the bin": "put the screwdriver in the bin",
+    "place and organize the fake fruits in the fruit bowl": "place and organize the fake fruits in the fruit bowl",
+    "build the wood block tower": "build the wood block tower",
+    "place the snacks into the paper bag": "place the snacks into the paper bag",
+    "take the snacks out of the paper bag": "take the snacks out of the paper bag"
+   },
+   "abc_dit.prefix_length": 0,
+   "needs": {
+    "observations": [
+     "image.exterior",
+     "image.wrist_left",
+     "image.wrist_right"
+    ],
+    "helpers": [],
+    "pause_while_not_driving": false
+   },
+   "action_horizon_sec": 0.5
+  },
+  "model_input": {
+   "state": {
+    "dtype": "float32",
+    "shape": [
+     14
+    ],
+    "values": [
+     0.2739233672618866,
+     -0.46042656898498535,
+     -0.9180529713630676,
+     -0.9669447541236877,
+     0.62654048204422,
+     0.8255111575126648,
+     0.14259572327136993,
+     0.21327155828475952,
+     0.4589931070804596,
+     0.08724997937679291,
+     0.8701448440551758,
+     0.6317071318626404,
+     -0.9945229887962341,
+     0.9664144515991211
+    ]
+   },
+   "images": {
+    "top": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "ae5f05d29203882e6581a12efcc83ce0c8ff09114346b0994d53dc7ae8cad1f9"
+    },
+    "left": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "569738dbe3d76b5949aa180e747eca3cfee6286de3305c98377934a26023f5e9"
+    },
+    "right": {
+     "dtype": "uint8",
+     "shape": [
+      3,
+      168,
+      224
+     ],
+     "sha256": "74f9477cacb03ec16ff6034f55b02929e98197a660873ae3735136438b3e2b91"
+    }
+   },
+   "prompt": "turn the mug right side up"
+  },
+  "commands": [
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.7296554446220398,
+        0.17565561830997467,
+        0.8631789088249207,
+        0.5414612293243408,
+        0.2997118830680847,
+        0.42268723249435425
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.9716803282499313,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.12428327649831772,
+        0.6706244349479675,
+        0.6471894979476929,
+        0.615385115146637,
+        0.38367754220962524,
+        0.997209906578064
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.019164681434631348
+   },
+   {
+    "robot_command.left": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.6855419874191284,
+        0.6504592895507812,
+        0.6884467601776123,
+        0.3889214098453522,
+        0.1350965052843094,
+        0.721488356590271
+       ]
+      }
+     }
+    },
+    "target_grip.left": 0.4746456742286682,
+    "robot_command.right": {
+     "command": {
+      "type": "joint_pos",
+      "positions": {
+       "dtype": "float32",
+       "shape": [
+        6
+       ],
+       "values": [
+        0.3102418780326843,
+        0.48583537340164185,
+        0.8894878625869751,
+        0.9340435266494751,
+        0.35779520869255066,
+        0.5715298056602478
+       ]
+      }
+     }
+    },
+    "target_grip.right": 0.6781305968761444
+   }
+  ]
+ }
+}

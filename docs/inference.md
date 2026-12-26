@@ -7,7 +7,7 @@ Deploy trained policies for evaluation and production use. Positronic supports l
 Positronic's unified session protocol connects any hardware to any model (LeRobot, GR00T, OpenPI); the same frames cross either wire, a websocket or gRPC. A heavy model (OpenPI needs ~62GB, GR00T ~8GB) runs on GPU hardware separate from the robot/simulator machine.
 
 Each server loads one model at launch and serves it through a `PolicyDeployment`: a
-client processor stack and an optional server codec. The handshake declares the
+client processor stack, an optional server codec and an optional model input. The handshake declares the
 client stack, which `RemotePolicy` builds automatically. Each vendor supplies named
 deployment configs as server subcommands, such as `groot-server droid`.
 

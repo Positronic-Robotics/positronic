@@ -33,8 +33,8 @@ def _obs(**changes) -> dict:
     return {**obs, **changes}
 
 
-def _encode(obs: dict, **overrides) -> dict:
-    return codecs.yam_bimanual.override(**overrides).instantiate().encode(obs)
+def _encode(obs: dict) -> dict:
+    return (codecs.yam_bimanual.instantiate() | codecs.DreamModelInput(crop_to_aspect=True)).encode(obs)
 
 
 def test_each_arm_goes_to_its_station_slot_with_the_gripper_opening():

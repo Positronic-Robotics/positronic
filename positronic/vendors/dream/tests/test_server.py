@@ -6,6 +6,7 @@ import threading
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import Mock
 
 import cv2
@@ -18,6 +19,7 @@ import pimm
 from positronic import keys
 from positronic.eval import InferenceCharge
 from positronic.offboard.client import InferenceClient
+from positronic.offboard.tests.deployment_snapshot import check_snapshots, snapshot
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION, EncodeVideo
 from positronic.policy.executor import Executor, WaitStatus
@@ -749,3 +751,39 @@ def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks(charge):
     # The first chunk starts when it comes, from an arm that held still. A later one starts on time.
     assert max(now - planned for now, planned in moving[KEPT:]) <= period_ns
     assert len(moving) / len(played[first:]) > 0.95
+
+
+def test_each_request_of_the_client_keeps_the_model_input_the_commands_and_the_metadata():
+    rng = np.random.default_rng(0)
+    upload = {
+        **{keys.arm_signal(keys.JOINTS, arm): rng.uniform(-1, 1, 6) for arm in keys.BIMANUAL_ARMS},
+        **{keys.arm_channel(keys.GRIP, arm): rng.uniform() for arm in keys.BIMANUAL_ARMS},
+        keys.EXTERIOR_IMAGE: b'top',
+        keys.WRIST_LEFT_IMAGE: b'left',
+        keys.WRIST_RIGHT_IMAGE: b'right',
+        policy_keys.SAMPLE_INDEX: 3,
+        keys.JOINTS: np.zeros(7),
+    }
+    start = {
+        **upload,
+        keys.TASK: 'fold the towel',
+        dream.START_PREDICTION: True,
+        dream.ROWS_AHEAD: 12,
+        policy_keys.REPLAN_NOW: True,
+    }
+    chunk = [{keys.arm_channel(ACTION, arm): rng.uniform(0, 1, 7) for arm in keys.BIMANUAL_ARMS} for _ in range(2)]
+    chunk[0] = {**chunk[0], dream.PREDICTION_SECONDS: 1.25}
+    read = {dream.READ_PREDICTION: True}
+    stretched = server.pipeline.override_data(crop_to_aspect=False, max_lead_s=0.4)
+
+    check_snapshots(
+        Path(__file__).with_name('deployments.json'),
+        {
+            'upload': snapshot(server.pipeline.instantiate(), upload, None),
+            'start': snapshot(server.pipeline.instantiate(), start, None),
+            'pending': snapshot(server.pipeline.instantiate(), read, None),
+            'chunk': snapshot(server.pipeline.instantiate(), read, chunk),
+            'empty_chunk': snapshot(server.pipeline.instantiate(), read, []),
+            'stretched': snapshot(stretched.instantiate(), start, None),
+        },
+    )

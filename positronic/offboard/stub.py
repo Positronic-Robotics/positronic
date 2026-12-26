@@ -43,7 +43,7 @@ class Delay(Codec):
 @cfn.config(delay_sec=0.0)
 def pipeline(delay_sec: float) -> PolicyDeployment:
     return PolicyDeployment(
-        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=15)), Delay(delay_sec)
+        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=15)), model_input=Delay(delay_sec)
     )
 
 

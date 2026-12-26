@@ -1,5 +1,6 @@
 """Configuration for policy codecs (observation encoders and action decoders)."""
 
+from collections.abc import Sequence
 from functools import reduce
 from operator import and_
 
@@ -128,6 +129,15 @@ def absolute_pos_action(rotation_rep: str | None, tgt_ee_pose_key: str, tgt_grip
 
     rot_rep = RotRep(rotation_rep) if rotation_rep else RotRep.QUAT
     return AbsolutePositionAction(tgt_ee_pose_key, tgt_grip_key, rotation_rep=rot_rep)
+
+
+def joints_state_for_arms(arms: Sequence[str], num_joints: int) -> dict[str, int]:
+    """The state fields of the named arms and their sizes: per arm, the joints and then the grip."""
+    return {
+        field: size
+        for arm in arms
+        for field, size in ((keys.arm_signal(keys.JOINTS, arm), num_joints), (keys.arm_channel(keys.GRIP, arm), 1))
+    }
 
 
 def joint_actions_for_arms(arms, num_joints):
