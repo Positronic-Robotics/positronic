@@ -122,7 +122,7 @@ def _pair_gaps(one: PartCapsules, other: PartCapsules) -> np.ndarray:
 
 
 # The kind of each row of ``PartCapsules.rigid`` of a YAM arm with a camera
-RIGID = ('link',) * 8 + ('housing',) * 2 + ('camera',)
+RIGID = ('link',) * len(sk.arm_table('yam').capsules) + ('housing',) * 2 + ('camera',)
 FINGER = 'finger'
 
 
