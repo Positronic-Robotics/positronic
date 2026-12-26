@@ -204,11 +204,6 @@ class Selector(Policy):
                 ])
             )
 
-    @staticmethod
-    def _end(runtime: Runtime, name: str, end: PolicyEnd) -> PolicyEnd:
-        runtime.set_metadata(f'{control.CONTROL_END}.{name}', end.value)
-        return end
-
     def _call(
         self,
         runs: Mapping[str, Callable[[Obs], Step | PolicyEnd]],
@@ -340,7 +335,8 @@ class Selector(Policy):
                     started.runs, order, paused, ended, OverlayMapping(obs, add=self._observed(requests)), holding
                 )
                 if isinstance(turn, tuple):
-                    return self._end(runtime, *turn)
+                    source, end = turn
+                    break
                 source, held, help_values = turn.source, False, {}
                 if source not in ended:
                     helping = any(self._sources[name].role is Role.HELPER for name in turn.uses)
@@ -352,8 +348,12 @@ class Selector(Policy):
                 if source in ended:
                     if owner != source or values:
                         yield Step({}, obs[OBS.TIME_NS], {control.CONTROL_SOURCE: source, **values})
-                    return self._end(runtime, source, ended[source])
+                    end = ended[source]
+                    break
                 owner = source
                 # While the rig holds, no source has a step when each source that has not ended pauses.
                 due = min((step.resume_at_ns for step in turn.steps.values()), default=obs[OBS.TIME_NS])
                 obs = yield Step({} if held else turn.commands(), due, {control.CONTROL_SOURCE: source, **values})
+
+            telemetry.set_static(f'{control.CONTROL_END}.{source}', end.value)
+            return end

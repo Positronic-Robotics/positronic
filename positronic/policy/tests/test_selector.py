@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from typing import Any
 
 import pytest
 
@@ -58,10 +59,6 @@ def runtime():
         yield runtime
 
 
-def ends(runtime):
-    return {k: v for k, v in runtime.metadata_snapshot().items() if k.startswith(control.CONTROL_END)}
-
-
 def test_the_loop_calls_each_helper_before_each_driver(runtime):
     calls = []
     model = Script('model', calls, Step({'joint': 1}, 10), Step({'joint': 2}, 20))
@@ -100,7 +97,7 @@ def test_helper_work_does_not_advance_the_decision_clock_of_the_driver():
             assert step.resume_at_ns == 100_000_000
 
 
-def test_a_helper_end_ends_the_run_at_once_whatever_the_rule_picks(runtime):
+def test_a_helper_end_ends_the_run_at_once_whatever_the_rule_picks(runtime: Executor, statics: dict[str, Any]):
     calls = []
     model = Script('model', calls, Step({'joint': 1}, 10), Step({'joint': 2}, 10))
     person = Script('person', calls, Step({}, 10), PolicyEnd.GIVE_UP)
@@ -113,10 +110,10 @@ def test_a_helper_end_ends_the_run_at_once_whatever_the_rule_picks(runtime):
             run.send({})
     assert stop.value.value is PolicyEnd.GIVE_UP
     assert calls == ['person', 'model', 'person']
-    assert ends(runtime) == {f'{control.CONTROL_END}.person': 'give_up'}
+    assert statics == {f'{control.CONTROL_END}.person': 'give_up'}
 
 
-def test_a_driver_end_ends_the_run_at_the_first_step_where_no_helper_drives(runtime):
+def test_a_driver_end_ends_the_run_at_the_first_step_where_no_helper_drives(runtime: Executor, statics: dict[str, Any]):
     calls = []
     program = Script('program', calls, PolicyEnd.COMPLETE)
     model = Script('model', calls, Step({'joint': 1}, 10), Step({'joint': 2}, 10))
@@ -130,12 +127,12 @@ def test_a_driver_end_ends_the_run_at_the_first_step_where_no_helper_drives(runt
     with closing(start_policy(runtime, selector)) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'person', 'shadow.model.joint': 1})
         assert run.send({}) == Step({}, 0, {SOURCE: 'program', 'shadow.model.joint': 2})
-        assert ends(runtime) == {}
+        assert statics == {}
         with pytest.raises(StopIteration) as stop:
             run.send({})
     assert stop.value.value is PolicyEnd.COMPLETE
     assert calls == ['person', 'program', 'model', 'person', 'model']
-    assert ends(runtime) == {f'{control.CONTROL_END}.program': 'complete'}
+    assert statics == {f'{control.CONTROL_END}.program': 'complete'}
 
 
 def test_each_source_that_does_not_drive_records_its_outputs_and_its_commands_as_its_shadow(runtime):
@@ -240,7 +237,7 @@ def test_a_source_that_states_nothing_is_called_on_each_step_and_records_its_sha
     assert calls == ['person', 'model'] * 3
 
 
-def test_a_source_that_pauses_and_ends_when_the_rule_picks_it_ends_the_run(runtime):
+def test_a_source_that_pauses_and_ends_when_the_rule_picks_it_ends_the_run(runtime: Executor, statics: dict[str, Any]):
     calls = []
     program = PausedScript('program', calls, PolicyEnd.COMPLETE)
     person = Script('person', calls, Step({'grip': 1}, 20), Step({}, 20))
@@ -256,7 +253,7 @@ def test_a_source_that_pauses_and_ends_when_the_rule_picks_it_ends_the_run(runti
             run.send({})
     assert stop.value.value is PolicyEnd.COMPLETE
     assert calls == ['person', 'person', 'program']
-    assert ends(runtime) == {f'{control.CONTROL_END}.program': 'complete'}
+    assert statics == {f'{control.CONTROL_END}.program': 'complete'}
 
 
 def test_the_rule_picks_the_driver_when_each_source_pauses(runtime):
