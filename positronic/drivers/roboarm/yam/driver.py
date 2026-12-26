@@ -49,6 +49,7 @@ from ..arm_state import SixJointState
 from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
+from ..joint_range import JointRange, narrowed, reaching
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
@@ -563,27 +564,16 @@ class _Arm(DriverRun[command.CommandType]):
         return lambda q: JointSpring(stiffness, sag=-lack * gravity.torque(q) / stiffness)
 
     @functools.cached_property
-    def _chain_range(self) -> tuple[np.ndarray, np.ndarray]:
+    def _chain_range(self) -> JointRange:
         """The limits the chain reports, less ``_CHAIN_LIMIT_MARGIN_RAD``."""
         limits = np.asarray(self._robot_info[_JOINT_LIMITS], dtype=np.float64)
         margin = self._CHAIN_LIMIT_MARGIN_RAD
         return limits[:, 0] + margin, limits[:, 1] - margin
 
     @functools.cached_property
-    def _joint_range(self) -> tuple[np.ndarray, np.ndarray]:
+    def _joint_range(self) -> JointRange:
         """The range of each joint target: ``_chain_range``, with joint 1 also inside ``joint1_range``."""
-        lower, upper = (limits.copy() for limits in self._chain_range)
-        if self._joint1_range is not None:
-            lower[0], upper[0] = max(lower[0], self._joint1_range[0]), min(upper[0], self._joint1_range[1])
-        return lower, upper
-
-    def _step_range(self, sent: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """The range in which the guard checks a step from the joints ``sent``: ``_joint_range``, reaching to a ``sent``
-        past it but inside ``_chain_range``. A person can turn joint 1 past ``joint1_range`` while the motors are off.
-        The guard then checks each step back from where the arm is, and not from the limit."""
-        lower, upper = self._joint_range
-        lowest, highest = self._chain_range
-        return np.clip(sent, lowest, lower), np.clip(sent, upper, highest)
+        return self._chain_range if self._joint1_range is None else narrowed(self._chain_range, 0, self._joint1_range)
 
     def emit_meta(self) -> None:
         """Emit the settings that the chain reports it runs this arm with, and the ``ee_mass`` it was opened with, which
@@ -724,7 +714,7 @@ class _Arm(DriverRun[command.CommandType]):
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
-                step_range = self._step_range(sent)
+                step_range = reaching(self._joint_range, sent, self._chain_range)
                 inside = np.clip(joints, *step_range)
                 gripper, now = self._gripper(obs, grip), self.clock.now()
                 guarded = self._guard.step(
