@@ -290,7 +290,7 @@ Separate startup requirements, episode facts and telemetry:
 | Effective server parameters and session identity | Episode readers | Preserve the facts needed to interpret an episode, including on early termination. |
 | Source outcome | [DAgger dataset](../../dagger/reader.py) | Publish the source and its end with `telemetry.set_static` when the selector returns, not while a driver waits for handback. |
 | Skipped samples and schedule statistics | Episode records and profiling | Publish the latest totals with `telemetry.set_static` before cleanup. |
-| Usage and transcript | Episode and server records | Decide which values need a final summary and which are better recorded as events. |
+| LLM usage and transcript | Episode and server records | Publish cumulative usage and the local transcript as static values. Keep the served transcript in the session record. |
 
 > A processor must be able to describe what it needs without a recorder, and report what it did without
 > changing its computation.
@@ -369,6 +369,9 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    into a processor. Verify that sessions share weights but not history, and that the same stack runs locally.
    Keep the server installation lightweight.
 10. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
-   a stateful run locally and remotely, including codec placement. Preserve the wire where possible.
+    a stateful run locally and remotely, including codec placement. Preserve the wire where possible.
+    Replace `Model.usage()` with generic telemetry propagation across the remote boundary. Start with
+    cumulative usage; keep transcripts on the server. Decide which fields cross, how scopes compose and
+    how to represent timestamps from different clocks.
 
 Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.

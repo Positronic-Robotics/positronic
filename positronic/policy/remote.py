@@ -411,7 +411,7 @@ class RemotePolicy(Policy):
                     # Each answer carries the totals so far, so the latest one holds what the episode spent.
                     if (usage := session.usage) != recorded_usage:
                         recorded_usage = usage
-                        runtime.set_metadata(policy_keys.USAGE, recorded_usage)
+                        telemetry.set_static(policy_keys.USAGE, recorded_usage)
                 obs = yield step
         finally:
             self._close_stack(execution, run)
