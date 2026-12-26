@@ -32,7 +32,7 @@ from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.drivers.roboarm.stall import Stall, StallWatch, Tracking
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
-from positronic.offboard.spec import Model, PolicyDeployment
+from positronic.offboard.spec import Model, OnDone, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
@@ -219,7 +219,7 @@ class _Episode:
 
     def after_done(self, joints: np.ndarray) -> list[dict[str, Any]]:
         """The row that ends the run, or one chunk of the last joint targets, or of `joints` before the first chunk."""
-        if self._on_done is codecs.OnDone.END:
+        if self._on_done is OnDone.END:
             return [self._end_row(PolicyEnd.COMPLETE)]
         return _commands(np.tile(joints if self._tail is None else self._tail, (ACTION_SHAPE[0], 1)))
 
@@ -407,7 +407,7 @@ MAX_CHUNK_SEC = CHUNK_SEC / MIN_SPEED
 def pipeline(rig: str) -> PolicyDeployment:
     """The views, the kinematics and the decode settings of the Ora rig `rig` of `codecs.RIGS`, which a session sets in
     its URL query. The client sends each frame at most at the upload size of the rig, plays each row at 30 Hz, asks
-    for the next chunk when a chunk starts, and ends the run on the row that ends it (`codecs.OnDone.END`). The codec
+    for the next chunk when a chunk starts, and ends the run on the row that ends it (`OnDone.END`). The codec
     runs on this server."""
     # The session query gives a string, which becomes its enum here.
     try:

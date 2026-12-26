@@ -14,6 +14,7 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.offboard.spec import OnDone
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import Codec, EndCommand, bimanual_joints_state
 from positronic.utils import check_rgb_frame
@@ -74,15 +75,6 @@ class View:
             out_height, out_width = self.shape
             frame = cv2.resize(np.ascontiguousarray(frame), (out_width, out_height), interpolation=cv2.INTER_LINEAR)
         return np.ascontiguousarray(frame, dtype=np.uint8)
-
-
-class OnDone(StrEnum):
-    """What a session answers after Ora ends its episode as done."""
-
-    # The row that ends the run.
-    END = 'end'
-    # The last joint targets, until the episode ends by its own rule: a sim scores the episode at its own end.
-    HOLD = 'hold'
 
 
 @dataclass(frozen=True)
