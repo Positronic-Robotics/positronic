@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +10,9 @@ import uvicorn.server
 from positronic_wire import registry
 from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
+from positronic.eval import InferenceCharge
 from positronic.offboard.client import InferenceClient, InferenceSession
+from positronic.policy.executor import Executor
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +31,13 @@ def socket_path():
     # A Unix socket path has a short length limit, so it does not go under the long pytest directory.
     with tempfile.TemporaryDirectory(prefix='teleop-') as directory:
         yield Path(directory) / 'teleop.sock'
+
+
+@pytest.fixture
+def runtime():
+    executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
+    yield executor
+    executor.close()
 
 
 class TeleopConnection:
