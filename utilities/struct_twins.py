@@ -77,11 +77,16 @@ def files_at(rev: str, paths: list[PurePosixPath], cwd: Path) -> dict[PurePosixP
     return {path: git_bytes('show', f'{rev}:{path}', cwd=cwd) for path in held}
 
 
+class Base(NamedTuple):
+    name: str  # as written: `Right.Base`
+    imported_from: str | None  # `a.b` where the file binds the first part of the name with `from a.b import`
+
+
 @dataclass(frozen=True)
 class RawClass:
     name: str  # with the classes and functions around it: `Left.Item`
     line: int
-    bases: tuple[str, ...]  # as written: `Right.Base`
+    bases: tuple[Base, ...]
     own: tuple[str, ...]
     kind: Kind
     members: tuple[str, ...]  # the names it assigns: its members where a custom enum base makes it an enum
@@ -153,15 +158,15 @@ STRUCT_BASES = frozenset({'BaseModel', 'RootModel', 'NamedTuple', 'TypedDict', '
 ENUM_BASES = frozenset({'Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag'})
 
 
-def _raw_class(node: ast.ClassDef, name: str, lines: list[str]) -> RawClass:
-    bases, nolint = tuple(_name(b) for b in node.bases), _nolint(node, lines)
-    short = {_last(b) for b in bases}
+def _raw_class(node: ast.ClassDef, name: str, lines: list[str], modules: dict[str, str]) -> RawClass:
+    bases = tuple(Base(n, modules.get(n.partition('.')[0])) for n in map(_name, node.bases))
+    short, nolint = {_last(b.name) for b in bases}, _nolint(node, lines)
     assigned = [(t, s.value) for s in node.body if isinstance(s, ast.Assign) for t in s.targets]
     assigned += [(s.target, s.value) for s in node.body if isinstance(s, ast.AnnAssign) and s.value]  # `ON: int = 1`
     names = [(t.id, value) for t, value in assigned if isinstance(t, ast.Name)]
     ignored = {n for name, value in names if name == '_ignore_' for n in ignored_names(value) or ()}
     members = tuple(name for name, _ in names if not name.startswith('_') and name not in ignored)
-    if 'Protocol' in short or any(b.endswith(('Exception', 'Error')) for b in bases):
+    if 'Protocol' in short or any(b.name.endswith(('Exception', 'Error')) for b in bases):
         return RawClass(name, node.lineno, bases, (), Kind.OTHER, (), nolint)
     if ENUM_BASES & short:
         return RawClass(name, node.lineno, bases, members, Kind.ENUM, members, nolint)
@@ -201,6 +206,18 @@ HAS_CLASS = re.compile(rb'\bclass\b')  # a class statement holds the word, whate
 STATEMENT_LISTS = ('body', 'orelse', 'finalbody', 'handlers', 'cases')
 
 
+def _import_modules(tree: ast.Module) -> dict[str, str]:
+    """The module of each name that an absolute `from` import binds outside the functions and classes of `tree`."""
+    found, todo = {}, [tree]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            found.update((alias.asname or alias.name, node.module) for alias in node.names)
+        elif not isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            todo.extend(child for name in STATEMENT_LISTS for child in getattr(node, name, ()))
+    return found
+
+
 def classes_of(source: bytes, where: str) -> list[RawClass]:
     """Every class in `source`, nested ones too. A file that does not parse gives none and an error in the log."""
     if not HAS_CLASS.search(source):
@@ -215,10 +232,11 @@ def classes_of(source: bytes, where: str) -> list[RawClass]:
     if '\r' in text:  # the parser also ends a line at '\r\n' and at '\r'
         text = text.replace('\r\n', '\n').replace('\r', '\n')
     lines, found, todo, marks = text.split('\n'), [], [(tree, '')], _word_lines(text, 'class')
+    modules = _import_modules(tree)
     while todo:  # a class statement sits only in a statement list, so expressions are not walked
         node, scope = todo.pop()
         if isinstance(node, ast.ClassDef):
-            found.append(_raw_class(node, scope + node.name, lines))
+            found.append(_raw_class(node, scope + node.name, lines, modules))
         if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
             scope = f'{scope}{node.name}.'
         statements = (child for name in STATEMENT_LISTS for child in getattr(node, name, ()))
@@ -368,7 +386,8 @@ class Tree:
         if class_at not in done:
             entered.add(class_at)
             path, raw = class_at
-            bases = [b for n in raw.bases if (b := self._base(n, path, raw.name, files, by_name)) and b not in entered]
+            found = (self._base(base.name, path, raw.name, files, by_name) for base in raw.bases)
+            bases = [base for base in found if base and base not in entered]
             orders = [self._order(base, files, by_name, done, entered) for base in bases]
             entered.discard(class_at)
             merged = self._merge([*orders, bases])
@@ -397,8 +416,22 @@ class Tree:
         is_enum, names, given = kind is Kind.ENUM, frozenset(fields), frozenset(inherited.items())
         return Struct(Ref(self.name, path, raw.name), raw.line, is_enum, names, given, refs, raw.nolint)
 
+    @staticmethod
+    def _without_outside_bases(files: dict[PurePosixPath, list[RawClass]]) -> dict[PurePosixPath, list[RawClass]]:
+        """`files` without each base that comes from a module outside them: a class of `files` can have its name."""
+        dotted = {path.with_suffix('').parts for path in files}
+        # Each run of path parts: `client/app/state.py` is imported as `app.state`, and its directory as `app`.
+        modules = {'.'.join(p[i:j]) for p in dotted for i in range(len(p)) for j in range(i + 1, len(p) + 1)}
+
+        def without(raw: RawClass) -> RawClass:
+            bases = tuple(b for b in raw.bases if b.imported_from is None or b.imported_from in modules)
+            return raw if len(bases) == len(raw.bases) else replace(raw, bases=bases)
+
+        return {path: [without(raw) for raw in found] for path, found in files.items()}
+
     def structs(self, files: dict[PurePosixPath, list[RawClass]]) -> dict[Ref, Struct]:
         """Each struct of `files` (`self.files`, or the tree at `rev`) by its ref, with the fields of its bases."""
+        files = self._without_outside_bases(files)
         by_name: dict[str, list[ClassAt]] = {}
         for path, found in files.items():
             for raw in found:
